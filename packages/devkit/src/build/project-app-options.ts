@@ -17,15 +17,6 @@ function validateRenderTaskYield(value: unknown): void {
     throw new TypeError("devkitAppOptions.renderTaskYield must be 'none' or 'features'");
 }
 
-/** Background requests in flight: an integer 1..4, matching the RHI bound; no clamping. */
-function validateBackgroundPipelineLibraryConcurrency(value: unknown): void {
-  if (value === undefined) return;
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > 4)
-    throw new TypeError(
-      'devkitAppOptions.backgroundPipelineLibraryConcurrency must be an integer in 1..4',
-    );
-}
-
 /** Host text is closed; apps may add phase ids to the progress-label map. */
 function validateLoadingLabels(value: unknown): void {
   if (value === undefined) return;
@@ -175,7 +166,6 @@ const appOptionChecks: OptionChecks<Required<DevKitAppOptions>> = {
         'devkitAppOptions.vfxDependencies requires unique selected feature identities',
       );
   },
-  backgroundPipelineLibraryConcurrency: validateBackgroundPipelineLibraryConcurrency,
   wechat: validateWechatOptions,
   desktop: validateDesktopOptions,
   time: validateTimeOptions,
@@ -188,8 +178,6 @@ const appOptionChecks: OptionChecks<Required<DevKitAppOptions>> = {
     const invalid = validateRenderProfile(value);
     if (invalid !== undefined) throw new TypeError(invalid);
   },
-  pipelineLibrary: null,
-  backgroundPipelineLibrary: null,
 };
 
 function checkOptions<T>(options: Partial<T>, checks: OptionChecks<T>) {

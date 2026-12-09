@@ -278,16 +278,6 @@ describe('standalone host', () => {
       const facts = await readProjectFacts(root);
       if (!facts.ok) throw facts.error;
       const identities: string[] = [];
-      const pipelineLibrary = {
-        version: 1,
-        backend: 'webgpu',
-        shaders: [],
-        bindGroupLayouts: [],
-        pipelineLayouts: [],
-        renderPipelines: [],
-        computePipelines: [],
-      };
-      const backgroundPipelineLibrary = { ...pipelineLibrary, shaders: [{ code: 'background' }] };
       const time = {
         fixedDeltaSeconds: 1 / 20,
         maxStepsPerUpdate: 2,
@@ -320,9 +310,6 @@ describe('standalone host', () => {
                     textureMipSkip: 2,
                     assetBudgetBytes: budget * 16,
                     standardProfile,
-                    pipelineLibrary,
-                    backgroundPipelineLibrary,
-                    backgroundPipelineLibraryConcurrency: 3,
                     time,
                     renderTaskYield: 'features',
                     wechat: { maxRenderShortSide: 480 },
@@ -367,20 +354,12 @@ describe('standalone host', () => {
             expect(call).not.toContain(
               '...(textureMipSkip === undefined ? {} : { textureMipSkip }),',
             );
-            expect(call.match(/\bpipelineLibrary,/g)).toHaveLength(2);
-            expect(
-              call.split(
-                '...(backgroundPipelineLibrary === undefined ? {} : { backgroundPipelineLibrary }),',
-              ),
-            ).toHaveLength(3);
             // Both placements receive the stub selected by ?forgeax-gpu-stub=1.
             expect(call.split('...(gpuStub === undefined ? {} : { gpuStub }),')).toHaveLength(3);
             assertRenderBackendOverrides(source, call);
             // Both execution placements receive the admitted AssetRegistry content budget.
             expect(source).toContain(`"assetBudgetBytes":${budget * 16}`);
             expect(source).toContain(`"time":${JSON.stringify(time)}`);
-            // Both placements forward the configured background request count; omission emits nothing.
-            expect(call.split('backgroundPipelineLibraryConcurrency: 3,')).toHaveLength(3);
             const appCall = (
               await transformWithOxc(
                 call
@@ -430,8 +409,6 @@ describe('standalone host', () => {
                   animation: {},
                   dynamicGeometryMeshBudgetBytes: budget,
                   textureMipSkip: 2,
-                  pipelineLibrary,
-                  backgroundPipelineLibrary,
                   gpuStub: undefined,
                   renderBackend: undefined,
                   executionWorkers: {},
@@ -487,34 +464,6 @@ describe('standalone host', () => {
                 maxStepsPerUpdate: 2,
               });
             }
-            expect(
-              JSON.parse(
-                await readFile(resolve(config.root ?? '', 'pipeline-library.json'), 'utf8'),
-              ),
-            ).toEqual(pipelineLibrary);
-            expect(source).toContain(
-              "import pipelineLibraryUrl from './pipeline-library.json?url'",
-            );
-            expect(source.indexOf('await fetch(pipelineLibraryUrl)')).toBeLessThan(
-              source.indexOf('const result = await createApp('),
-            );
-            // The background library is a separate asset whose fetch starts before
-            // the blocking startup fetch and never fails the App.
-            expect(
-              JSON.parse(
-                await readFile(
-                  resolve(config.root ?? '', 'background-pipeline-library.json'),
-                  'utf8',
-                ),
-              ),
-            ).toEqual(backgroundPipelineLibrary);
-            expect(source).toContain(
-              "import backgroundPipelineLibraryUrl from './background-pipeline-library.json?url'",
-            );
-            expect(source.indexOf('fetch(backgroundPipelineLibraryUrl)')).toBeLessThan(
-              source.indexOf('await fetch(pipelineLibraryUrl)'),
-            );
-            expect(source).toContain('.catch((cause) => {');
             // Execute the generated renderer-realm hook, including failure propagation.
             const bootstrap = await readFile(
               resolve(config.root ?? '', 'execution-bootstrap.ts'),
@@ -746,10 +695,10 @@ describe('standalone host', () => {
       const start = windowSource.indexOf('async function previewRhiDiagnostic');
       const end = windowSource.indexOf('const previewVfxHosts', start);
       expect(start).toBeGreaterThan(0);
-      const source = windowSource
-        .slice(start, end)
-        .replaceAll("import('@forgeax/engine/rhi-webgpu')", 'Promise.resolve(testBackend)')
-        .replaceAll("import('@forgeax/engine/rhi-wgpu')", 'Promise.resolve(testBackend)');
+      const source = windowSource.slice(start, end);
+      // The window never builds an RHI device of its own.
+      expect(source).not.toContain('rhi-wgpu');
+      expect(source).not.toContain('attachRecorder(');
       const callbackStart = windowSource.indexOf(
         'async ({ context, canvas: previewCanvas, asset, targetId }) => {',
       );
@@ -816,13 +765,12 @@ describe('standalone host', () => {
           dispose: vi.fn(async () => ({ ok: true })),
           deviceLost: vi.fn(),
         };
-        const ensureReady = vi.fn(async () => {});
         const remove = vi.fn();
         const uploadTape = vi.fn(async () => ({
           ok: true,
           value: { kind: 'rhi-tape', path: '/evidence/own.rhitape' },
         }));
-        const canvas = { dataset: {} as Record<string, string> };
+        const canvas = { dataset: {} as Record<string, string>, getContext: () => null };
         const subscribe = vi.fn((_canvas: unknown, callback: (event: unknown) => void) => {
           listener = callback;
           return remove;
@@ -830,8 +778,8 @@ describe('standalone host', () => {
         const create = runInNewContext(`${source} previewRhiDiagnostic`, {
           navigator: hasGpu ? { gpu: {} } : {},
           AbortController,
-          testBackend: { ...(hasGpu ? {} : { ensureReady }) },
-          attachRecorder: () => ({ ok: true, value: attachment }),
+          attachGpuDeviceRecorder: async () => ({ ok: true, value: attachment }),
+          createKernelJournalRecorder: () => attachment,
           subscribeBrowserFrameSubmitted: subscribe,
           uploadTape,
         });
@@ -840,6 +788,12 @@ describe('standalone host', () => {
           canvas,
           'actual-child',
         );
+        // The recorder attaches when the App's kernel reports its device; without WebGPU the
+        // kernel hands over its call journal instead.
+        expect('rhi' in diagnostic.options).toBe(false);
+        expect(diagnostic.options.gpuDeviceObserver.journalBudgetBytes).toBeGreaterThan(0);
+        if (hasGpu) await diagnostic.options.gpuDeviceObserver.deviceCreated({});
+        else diagnostic.options.gpuDeviceObserver.journalCreated(() => ({ ok: false, reason: '' }));
         await diagnostic.arm('world-4');
         expect(attachment.captureFrames).toHaveBeenCalledWith(4, {
           seed: { maxResourceBytes: 0 },
@@ -847,7 +801,6 @@ describe('standalone host', () => {
         });
         expect(attachment.frameBoundary).toHaveBeenCalledOnce();
         expect(subscribe.mock.calls[0]?.[0]).toBe(canvas);
-        expect(ensureReady).toHaveBeenCalledTimes(hasGpu ? 0 : 1);
         for (let frameId = 1; frameId <= 4; frameId++)
           listener({
             frameId,

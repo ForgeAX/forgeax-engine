@@ -81,7 +81,7 @@ export async function activate({ app, graphics, ui, canvas, gameProjection, gene
     if (failures.length) throw new AggregateError(failures, ${JSON.stringify(`${target} game cleanup failed`)});
   };
   try {
-    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), statePlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
+    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), statePlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}), ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: options => app.execution.inspectRenderer(options) } : {}), setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
     if (engineRoot !== null) fibers.push((await activateExecutionRoot(app.pluginContext, { guid: engineRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} })).fiber);
     if (frontendRoot !== null && active()) {
       const frontend = app.pluginContext.isolate('assets').isolate('gameHost').isolate('pluginPrograms');
@@ -131,13 +131,16 @@ export function nativeHostSource(
     : player
       ? 'nativePackageUrl'
       : "'https://forgeax.package/'";
-  const rhi =
+  // The kernel owns the device on every player. The desktop window's canvas hands out the
+  // textures of its WebGPU context; the WeChat canvas gives its WebGL2 context; the native
+  // Player passes the kernel it created on its own device.
+  const device =
     platform.target === 'wechat'
       ? platform.rhiDebug
-        ? 'rhi: recorder.backend.rhi, rhiInstrumentation: createRhiInstrumentation(recorder),'
-        : 'rhi,'
+        ? "renderBackend: 'webgl2', gpuDeviceObserver: recording.observer,"
+        : "renderBackend: 'webgl2',"
       : desktop
-        ? 'rhi: window.rhi,'
+        ? ''
         : 'kernel, outputFormat,';
   const readShaderManifest = native
     ? `async url => {
@@ -179,7 +182,7 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     graphics: `const gameFeatures = createGameRenderFeatures();
   const gameVfx = createGameVfx({ dependencies: ${JSON.stringify(options.vfxDependencies ?? [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
   ${native ? 'const ' : ''}graphics = value(await createKernelCompatRenderer(canvas, {
-    ${rhi}
+    ${device}
     standardProfile: configured.standardProfile,
     assetBudgetBytes: configured.assetBudgetBytes,
     textureMipSkip: configured.textureMipSkip,
@@ -187,9 +190,6 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     maxRenderShortSide: configured.sceneMaxRenderShortSide,
     outputColorSpace: configured.outputColorSpace,
     featureTextureReadbackBudgetBytes: configured.featureTextureReadbackBudgetBytes,
-    pipelineLibrary: ${JSON.stringify(options.pipelineLibrary)},
-    backgroundPipelineLibrary: ${JSON.stringify(options.backgroundPipelineLibrary)},
-    backgroundPipelineLibraryConcurrency: ${JSON.stringify(options.backgroundPipelineLibraryConcurrency)},
     features: [gameVfx.feature, ...gameFeatures.features],
     ${platform.target === 'wechat' && platform.cpuProfile ? 'profiler,' : ''}
     ui: { kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) },

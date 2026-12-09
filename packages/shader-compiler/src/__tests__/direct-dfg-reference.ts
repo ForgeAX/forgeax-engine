@@ -18,16 +18,51 @@ const encoded =
 
 export const referenceBytes = Uint8Array.from(atob(encoded), (value) => value.charCodeAt(0));
 
-// Independent double-precision oracle for the UE Lazarov coefficients and the
-// Engine nonnegative projection, with perceptual roughness (not roughness²).
+// Independent double-precision oracle for the dual-scale rational + Bernstein
+// GGX DFG fit (g = a/(a+v), h = r/(r+sqrt(v)), RMS ~0.0038) with perceptual roughness.
 export function referenceFit(roughness: number, cosine: number): readonly [number, number] {
   const r = Math.min(1, Math.max(0, roughness));
-  const n = Math.min(1, Math.max(0, cosine));
-  const x = 1 - r;
-  const a004 = Math.min(x * x, 2 ** (-9.28 * n)) * x + 0.0425 - 0.0275 * r;
-  const energy = 1 - 0.55 * r;
-  const b = Math.min(energy, Math.max(0, 1.04 * a004 + 0.022 * r - 0.04));
-  return [energy - b, b];
+  const v = Math.min(1, Math.max(0, cosine));
+  const a = r * r;
+  const sv = Math.sqrt(v);
+  const g = a / Math.max(a + v, 1e-5);
+  const h = r / Math.max(r + sv, 1e-5);
+  const h2 = h * h;
+  const omr = 1 - r;
+  const omr2 = omr * omr;
+  const oms = 1 - sv;
+  const oms2 = oms * oms;
+  const br0 = 4 * r * omr2 * omr;
+  const br1 = 6 * a * omr2;
+  const br2 = 4 * a * r * omr;
+  const br3 = a * a;
+  const bs0 = oms2 * oms;
+  const bs1 = 3 * sv * oms2;
+  const bs2 = 3 * v * oms;
+  const bs3 = v * sv;
+  const essLoss =
+    br0 * (0.0556640625 * bs0 - 0.106201171875 * bs1 - 0.041259765625 * bs2 + 0.1103515625 * bs3) +
+    br1 * (-0.068359375 * bs0 + 0.1943359375 * bs1 - 0.07373046875 * bs2 - 0.340576171875 * bs3) +
+    br2 *
+      (0.036376953125 * bs0 + 0.011962890625 * bs1 + 0.34619140625 * bs2 + 0.391845703125 * bs3) +
+    br3 * (-0.018310546875 * bs0 + 0.3056640625 * bs1 + 0.4658203125 * bs2 + 0.60791015625 * bs3) +
+    0.611572265625 * g * (1 - g) -
+    0.27978515625 * h * (1 - h) -
+    0.08154296875 * g * omr +
+    0.1259765625 * h * omr;
+  const energy = Math.min(1, Math.max(0, 1 - essLoss));
+  const u = 1 - v;
+  const u2 = u * u;
+  const f5 = u2 * u2 * u;
+  const biasDelta =
+    u *
+      (r * (5.422661 - 8.505972 * sv + 3.180477 * v) +
+        a * (3.077133 - 3.356553 * r + 0.563756 * a + 4.118037 * sv - 1.485924 * v) +
+        g * (-0.625405 + 0.611493 * g - 2.779054 * r + 1.770059 * a) +
+        h * (-0.840801 + 2.454665 * h - 0.903527 * h2 - 4.303969 * r - 0.457661 * a)) +
+    f5 * (-2.773794 * r + 1.604709 * a + 0.694344 * h - 0.865551 * h2 - 0.253131 * g);
+  const bias = Math.min(energy, Math.max(0, f5 + biasDelta));
+  return [energy - bias, bias];
 }
 
 export const dfgTestReflectance = [
@@ -42,18 +77,11 @@ export const dfgTestReflectance = [
 export function referenceFitCompensation(
   r: number,
   nv: number,
-  nl: number,
+  _nl: number,
   f0: readonly number[],
 ): readonly number[] {
   const v = referenceFit(r, nv);
-  const l = referenceFit(r, nl);
-  const f90 = Math.min(1, Math.max(0, 50 * Math.max(...f0)));
-  const loss = (1 - v[0] - v[1]) * (1 - l[0] - l[1]);
-  return f0.map((f) => {
-    const average = f + (f90 - f) * 0.047619;
-    return (
-      ((f * v[0] + f90 * v[1]) * (f * l[0] + f90 * l[1]) * average * loss) /
-      (1 - loss * average * average + 1e-6)
-    );
-  });
+  const ess = Math.max(v[0] + v[1], 1e-4);
+  const scale = Math.max(1 / ess - 1, 0);
+  return f0.map((f) => f * scale);
 }

@@ -16,7 +16,7 @@ import {
   openReplay,
   tapeDigest,
 } from '../../../packages/rhi-debug/dist/index.mjs';
-import * as gpu from '../../../packages/rhi-webgpu/dist/index.mjs';
+import * as gpu from '../../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 import { readBuffer } from '../scene/render.mjs';
 
 const raster = resolve(process.argv[2] ?? 'artifacts/sponza-raster/controls-384');

@@ -62,8 +62,6 @@
     "@forgeax/engine-preview": "workspace:*",
     "@forgeax/engine-project": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-null": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-rhi-wgpu-native": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-render-kernel": "workspace:*",

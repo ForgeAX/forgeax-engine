@@ -27,7 +27,7 @@ interface DawnPack {
 
 async function loadDawnRhi(): Promise<DawnPack | undefined> {
   try {
-    return (await import('@forgeax/engine-rhi-webgpu')) as unknown as DawnPack;
+    return (await import('../webgpu-adapter/index')) as unknown as DawnPack;
   } catch {
     return undefined;
   }

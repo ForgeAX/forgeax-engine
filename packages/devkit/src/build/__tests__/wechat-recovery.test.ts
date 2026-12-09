@@ -393,10 +393,10 @@ async function generatedHost(
         new URL('../../../../wgpu-wasm/scripts/native-build.mjs', import.meta.url).href
       );
       const loader = await import(
-        new URL('../../../../rhi-wgpu/src/internal/wasm-loader.ts', import.meta.url).href
+        new URL('../../../../render-kernel/src/kernel-module.ts', import.meta.url).href
       );
-      loader.__resetForTests();
-      cleanup.push(async () => loader.__resetForTests());
+      loader.resetKernelModuleForTests();
+      cleanup.push(async () => loader.resetKernelModuleForTests());
       await mkdir(resolve(directory, 'node_modules/@forgeax'), { recursive: true });
       await symlink(
         fileURLToPath(new URL('../../../../engine', import.meta.url)),
@@ -432,7 +432,7 @@ async function generatedHost(
       });
       scope.WXWebAssembly = { instantiate };
       scope.nativeWgpu = native;
-      scope.ensureReady = loader.ensureRhiWgpuReady;
+      scope.ensureReady = loader.ensureKernelModuleReady;
       return { instantiate, cause, native };
     },
     holdUi: (stage: 'resource' | 'result') => {

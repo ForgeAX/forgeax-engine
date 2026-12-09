@@ -3,7 +3,6 @@ import test from 'node:test';
 import {
   closeBrowserBounded,
   evaluatePixelVerdict,
-  requestReplayDeviceForTape,
   runCaptureLiveUploadTransaction,
   VerifyFailure,
 } from '../../../apps/shared/scripts/rhi-debug-verify.mjs';
@@ -104,37 +103,6 @@ test('rhi-debug verify browser cleanup reports a bounded timeout and clears its 
     globalThis.setTimeout = originalSetTimeout;
     globalThis.clearTimeout = originalClearTimeout;
   }
-});
-
-test('rhi-debug replay device request follows adapter limits without masking failures', async () => {
-  const tape = {
-    header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
-    bootstrap: [],
-    events: [],
-    blobs: [],
-  };
-  let requested;
-  const adapter = {
-    features: new Set(),
-    limits: { maxUniformBufferBindingSize: 65_536, maxTextureDimension2D: 4_096 },
-    requestDevice: async (descriptor) => {
-      requested = descriptor;
-      if (descriptor.requiredLimits.maxUniformBufferBindingSize > 65_536) {
-        return { ok: false, error: { code: 'limit-exceeded' } };
-      }
-      return { ok: true, value: { id: 'fresh-device' } };
-    },
-  };
-  const result = await requestReplayDeviceForTape(adapter, tape);
-  assert.equal(result.ok, true);
-  assert.deepEqual(requested.requiredLimits, adapter.limits);
-
-  const expected = { ok: false, error: { code: 'limit-exceeded' } };
-  const rejected = await requestReplayDeviceForTape(
-    { ...adapter, requestDevice: async () => expected },
-    tape,
-  );
-  assert.equal(rejected, expected);
 });
 
 test('rhi-debug snapshots submitted pixels before capture completion can expire the canvas', async () => {

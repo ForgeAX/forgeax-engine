@@ -2,7 +2,7 @@
 #import forgeax_material::surface_v1::{SurfaceInput, SurfaceData}
 #import forgeax_material::standard_surface_maps::{SurfaceProjection, SurfaceTriplanarSamples, surfaceUv, surfaceProjection, surfaceTriplanarObjectSpace, surfaceTriplanarSamples, surfaceSample, surfaceChannel, sampleStandardBaseColor, sampleStandardAlpha, sampledStandardOpacity, resolveStandardCoverage, evaluateStandardCoverageOnly}
 #import forgeax_material::surface_sampling::{sampleSurfaceTexture, surfaceTextureFootprint}
-#import forgeax_pbr::tbn::{decodeTangentSpaceNormalRg, scaleTangentSpaceNormal, applyTBN, perturbBumpNormal}
+#import forgeax_pbr::tbn::{decodeTangentSpaceNormalRg, scaleTangentSpaceNormal, applyTBN, applyTBNOrDerivatives, safeNormalizeNormal, perturbBumpNormal}
 
 // The default Surface owns only base facts. Standard's generated Material
 // interface remains the source of the scalar and texture values; the
@@ -112,9 +112,16 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
   let alpha = sampleStandardAlpha(input, materialValue, triplanar, projection, baseSample,
     true, metallicRoughnessSample, metallicSample);
   let faceDirection = select(-1.0, 1.0, input.frontFacing);
-  var normal = normalize(input.vertexNormalWS) * faceDirection;
+  var normal = safeNormalizeNormal(input.vertexNormalWS) * faceDirection;
   var usesNormal = false;
 #ifdef NORMAL_TEXTURE_AVAILABLE
+#ifndef RAY_SURFACE_CONTEXT
+  let normalPosDx = dpdx(input.positionWS);
+  let normalPosDy = dpdy(input.positionWS);
+  let normalUvForGrad = surfaceUv(input, materialValue.normalTextureCoordinatesTransform, materialValue.normalTextureCoordinatesMetadata, materialValue.normalTextureCoordinatesRotation) * materialValue.normalTextureCoordinatesMetadata.zw;
+  let normalUvDx = dpdx(normalUvForGrad);
+  let normalUvDy = dpdy(normalUvForGrad);
+#endif
   if (standardUsesNormalTexture()) {
   let transform = materialValue.normalTextureCoordinatesTransform;
   let metadata = materialValue.normalTextureCoordinatesMetadata;
@@ -138,8 +145,13 @@ fn evaluate_standard_surface(sourceInput : SurfaceInput, materialValue : Materia
       let normalOS = vec3<f32>((normalSample.rg * 2.0 - 1.0) * materialValue.normalScale, normalSample.b * 2.0 - 1.0);
       normal = surfaceObjectNormalToWorld(input, normalOS) * faceDirection;
     } else {
-      normal = applyTBN(input.vertexNormalWS, input.tangentWS,
-        scaleTangentSpaceNormal(decodeTangentSpaceNormalRg(normalSample.rg), materialValue.normalScale)) * faceDirection;
+      let decodedTn = scaleTangentSpaceNormal(decodeTangentSpaceNormalRg(normalSample.rg), materialValue.normalScale);
+#ifndef RAY_SURFACE_CONTEXT
+      normal = applyTBNOrDerivatives(input.vertexNormalWS, input.tangentWS,
+        normalPosDx, normalPosDy, normalUvDx, normalUvDy, decodedTn) * faceDirection;
+#else
+      normal = applyTBN(input.vertexNormalWS, input.tangentWS, decodedTn) * faceDirection;
+#endif
     }
   }
   usesNormal = true;

@@ -13,8 +13,10 @@ import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   assertNoRetiredPackageFiles,
+  CONSUMER_EXCLUDED_SKILLS,
   ENGINE_TEMPLATES,
   fetchWithRetry,
+  filterConsumerCapabilities,
   ignoresProjectState,
   normalizePackageArchive,
   waitForNpmPublications,
@@ -27,6 +29,36 @@ const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../.
 
 afterEach(async () => {
   await Promise.all(tempRoots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+});
+
+describe('consumer skill and capability filtering', () => {
+  it('excludes engine-contributor-only skills from consumer packages', () => {
+    for (const id of [
+      'forgeax-engine-debug',
+      'forgeax-engine-evolve',
+      'forgeax-engine-performance',
+      'forgeax-engine-rhi',
+      'forgeax-scriptable-pack-review',
+    ])
+      expect(CONSUMER_EXCLUDED_SKILLS.has(id), id).toBe(true);
+    for (const id of ['forgeax-engine-authoring', 'forgeax-engine-cli', 'forgeax-engine-rhi-debug'])
+      expect(CONSUMER_EXCLUDED_SKILLS.has(id), id).toBe(false);
+  });
+
+  it('filters out internal release and experimental rows from consumer capability catalog', () => {
+    const filtered = filterConsumerCapabilities([
+      { name: 'Standard PBR', form: 'built-in' },
+      { name: 'SDK source mode', form: 'development' },
+      { name: 'Verified Candidate / Promotion', form: 'development' },
+      { name: 'URP/HDRP parity asset configuration', form: 'test-experimental' },
+      { name: 'Experimental probe', form: 'test-experimental' },
+      { name: 'Rapier 3D physics', form: 'opt-in' },
+    ]);
+    expect(filtered).toEqual([
+      { name: 'Standard PBR', form: 'built-in' },
+      { name: 'Rapier 3D physics', form: 'opt-in' },
+    ]);
+  });
 });
 
 describe('ignoresProjectState', () => {

@@ -22,6 +22,14 @@
       "types": "./dist/browser.d.ts",
       "import": "./dist/browser.mjs"
     },
+    "./webgpu-adapter": {
+      "types": "./dist/webgpu-adapter/index.d.ts",
+      "import": "./dist/webgpu-adapter/index.mjs"
+    },
+    "./null-adapter": {
+      "types": "./dist/null-adapter/index.d.ts",
+      "import": "./dist/null-adapter/index.mjs"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",
@@ -39,19 +47,15 @@
   },
   "dependencies": {
     "@forgeax/engine-math": "workspace:*",
+    "@forgeax/engine-platform": "workspace:*",
     "@noble/hashes": "^2.2.0",
     "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "pako": "^1.0.11"
   },
   "devDependencies": {
-    "@forgeax/engine-rhi-null": "workspace:*",
     "@types/node": "^20.14.0",
     "@webgpu/types": "^0.1.74"
-  },
-  "peerDependencies": {
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
-    "@forgeax/engine-rhi-wgpu": "workspace:*"
   },
   "forgeax": {
     "metrics": {

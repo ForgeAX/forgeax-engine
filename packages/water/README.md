@@ -172,6 +172,13 @@ Disabling WaveFoam restores the existing static/no-simulation material path.
   and use `pow(clamp(age / lifetime, 0, 1), power)` afterward. A zero-lifetime
   direct impulse draws once even when that frame has no solver callback. Splash
   lifetimes must be positive; nonfinite and negative lifetimes are rejected.
+- With a render Worker, gameplay still calls `enqueueImpulse` on its own World's water
+  system. Each frame the Water Scene plugin moves those impulses onto the engine-owned
+  `WaterFluidImpulseStream` component of the simulation entity, which is replicated; the
+  render Worker's water system enqueues the ones it has not applied. The stream keeps a
+  frame's impulses whole and up to 16 from earlier frames, so a render Worker that applies
+  several source frames as one delta can lose the oldest of the earlier ones. An impulse lands
+  in the first frame the render Worker prepares after the delta that carries it.
 - Queued inputs become active only after complete graph submission. Every active
   outer frame redraws all current records, then ages them by the full outer delta,
   retaining only `lifetime > elapsed - startOffset`. Catch-up never ages per step.

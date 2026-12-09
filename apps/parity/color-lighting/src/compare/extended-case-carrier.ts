@@ -1,10 +1,9 @@
-import type { RenderInspection } from '@forgeax/engine-render';
+import type { RenderError, RenderInspection } from '@forgeax/engine-render';
 import {
   deriveExtendedLightingCapability,
   EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES,
 } from './extended-lighting-contract';
 import type { SceneCase } from '../contracts/types';
-import { readbackRgba16float } from '../capture/rhi-readback';
 import {
   buildLightingReferenceEvidence,
   buildRecoveryLightingReferenceEvidence,
@@ -387,12 +386,14 @@ async function recoverThreeTimes(
 
 function extendedLightingCapability(session: Awaited<ReturnType<typeof createExtendedLightingRuntime>>) {
   const inspection = session.inspect();
-  const result = deriveExtendedLightingCapability(session.device);
+  // The renderer's inspection is the device authority: its kernel owns the GPU device.
+  const limits = inspection.limits ?? {};
+  const result = deriveExtendedLightingCapability({ caps: inspection.capabilities, limits });
   return {
     requiredSampledTextures: EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES,
-    maxSampledTexturesPerShaderStage: session.device.limits.maxSampledTexturesPerShaderStage ?? null,
-    maxTextureArrayLayers: session.device.limits.maxTextureArrayLayers ?? null,
-    maxUniformBuffersPerShaderStage: session.device.limits.maxUniformBuffersPerShaderStage ?? null,
+    maxSampledTexturesPerShaderStage: limits.maxSampledTexturesPerShaderStage ?? null,
+    maxTextureArrayLayers: limits.maxTextureArrayLayers ?? null,
+    maxUniformBuffersPerShaderStage: limits.maxUniformBuffersPerShaderStage ?? null,
     storageBuffer: inspection.capabilities.storageBuffer,
     rgba16floatRenderable: inspection.capabilities.rgba16floatRenderable,
     samplerAliasing: inspection.capabilities.samplerAliasing,
@@ -430,6 +431,52 @@ function endRecoveryDisposal(
   disposal: ReturnType<typeof beginRecoveryDisposal>,
 ) {
   if (disposal !== undefined) input.onRecoveryPhase?.({ ...disposal, edge: 'end' });
+}
+
+const EXPECTED_CONTROLLED_LOSS_HINT =
+  'device-lost reason: unknown; message: controlled comparison loss';
+
+function isExpectedControlledDeviceLossError(error: RenderError): boolean {
+  return (
+    error.code === 'device-operation-failed' &&
+    error.detail.operation === 'renderer-event' &&
+    error.detail.cause.code === 'device-lost' &&
+    error.detail.cause.hint === EXPECTED_CONTROLLED_LOSS_HINT
+  );
+}
+
+function serializeRenderError(error: RenderError): Record<string, unknown> {
+  return {
+    code: error.code,
+    expected: error.expected,
+    hint: error.hint,
+    ...('detail' in error ? { detail: error.detail } : {}),
+  };
+}
+
+function assertExtendedLightingCarrierErrors(
+  caseId: RequiredExtendedLightingCaseId,
+  initialRenderErrors: readonly unknown[],
+  recoveryErrors: readonly RenderError[],
+  postRecoveryErrors: readonly RenderError[],
+  recovery: ExtendedLightingRecoveryReceipt | undefined,
+): void {
+  const unexpectedRecoveryErrors = recoveryErrors.filter(
+    (error) => !isExpectedControlledDeviceLossError(error),
+  );
+  const unexpectedRenderErrors = [
+    ...initialRenderErrors,
+    ...unexpectedRecoveryErrors.map(serializeRenderError),
+    ...postRecoveryErrors.map(serializeRenderError),
+  ];
+  if (unexpectedRenderErrors.length > 0) {
+    throw new Error(`${caseId} renderer emitted errors: ${JSON.stringify(unexpectedRenderErrors)}`);
+  }
+  if (recovery !== undefined && recoveryErrors.length !== recovery.cycles) {
+    throw new Error(
+      `${caseId} expected ${recovery.cycles} controlled device-lost errors during recovery, got ${recoveryErrors.length}`,
+    );
+  }
 }
 
 export async function runExtendedLightingCarrier(input: {
@@ -479,6 +526,14 @@ export async function runExtendedLightingCarrier(input: {
       resourceGeneration: inspection.renderScene.gpuDriven.resourceGeneration ?? null,
     });
   };
+  const initialRenderErrors = session.renderErrors.slice();
+  const recoveryErrors: RenderError[] = [];
+  const postRecoveryErrors: RenderError[] = [];
+  let inRecovery = false;
+  const removeErrorListener = session.observationHost.onError((error) => {
+    if (inRecovery) recoveryErrors.push(error);
+    else postRecoveryErrors.push(error);
+  });
   try {
     emit('initialization', 'end');
     const capability = extendedLightingCapability(session);
@@ -486,12 +541,18 @@ export async function runExtendedLightingCarrier(input: {
       || caseId === 'spot-modifiers'
       || caseId === 'recovery';
     const unsupported = requiresExtendedLighting && !capability.admitted;
-    const recovery = caseId === 'recovery' && !unsupported ? await recoverThreeTimes(session, input.onRecoveryPhase) : undefined;
+    let recovery: ExtendedLightingRecoveryReceipt | undefined;
+    if (caseId === 'recovery' && !unsupported) {
+      inRecovery = true;
+      try {
+        recovery = await recoverThreeTimes(session, input.onRecoveryPhase);
+      } finally {
+        inRecovery = false;
+      }
+    }
     emit('hdr-observe', 'start');
     const observation = await session.observationHost.observeCurrentFrame({
       semantic: 'linear-hdr',
-      readback: (lease: Parameters<typeof readbackRgba16float>[1]) =>
-        readbackRgba16float(session.device, lease),
     });
     if (!observation.ok) throw observation.error;
     emit('hdr-observe', 'end');
@@ -502,12 +563,13 @@ export async function runExtendedLightingCarrier(input: {
     if (nonBlackPixels === 0) throw new Error(`${caseId} final display is all black`);
     const inspection = session.inspect();
     if (inspection.state !== 'alive') throw new Error(`${caseId} renderer state is ${inspection.state}`);
-    const unexpectedRenderErrors = session.renderErrors.filter(
-      (error) => !(caseId === 'recovery' && error.code === 'device-lost'),
+    assertExtendedLightingCarrierErrors(
+      caseId,
+      initialRenderErrors,
+      recoveryErrors,
+      postRecoveryErrors,
+      recovery,
     );
-    if (unexpectedRenderErrors.length > 0) {
-      throw new Error(`${caseId} renderer emitted errors: ${JSON.stringify(unexpectedRenderErrors)}`);
-    }
     if ((caseId === 'rect-area' || caseId === 'spot-modifiers' || caseId === 'recovery')
       && !unsupported
       && inspection.extendedLighting.accepted === undefined) {
@@ -563,6 +625,7 @@ export async function runExtendedLightingCarrier(input: {
       ...(recovery === undefined ? {} : { recovery }),
     };
   } finally {
+    removeErrorListener();
     const disposal = beginRecoveryDisposal(input, session);
     await session.dispose();
     endRecoveryDisposal(input, disposal);

@@ -1,69 +1,89 @@
-// Precomputed separable Gaussian bloom kernels matching Three.js r187 UnrealBloomPass
-// (5 mip levels with bilinear-merged tap pairs, radii [6, 10, 14, 18, 22]).
+// Precomputed zero-allocation UBO bank for #5410 coarse-to-fine Bloom accumulation.
+// Uses normalized convex weights on `rg11b10ufloat` targets (`packed = true`) so every
+// intermediate attachment stays within full packed float range without truncation bias.
 
 export const BLOOM_MIP_SCALES = [0.5, 0.25, 0.125, 0.0625, 0.03125] as const;
-const BLOOM_KERNEL_RADII = [6, 10, 14, 18, 22] as const;
-const BLOOM_BLUR_UBO_FLOATS = 28; // vec4 step_meta + array<vec4<f32>, 6> pairs = 112 bytes
+export const BLOOM_LEVEL_COUNT = BLOOM_MIP_SCALES.length;
+const BLOOM_STAGE_UBO_FLOATS = 4;
 
 export interface BloomBlurUboBank {
+  /** Horizontal stage UBOs (`level 0..4`): `[level, 0, 0, packed]`. */
+  readonly horizF32: readonly Float32Array[];
+  readonly horizBytes: readonly Uint8Array[];
+  /** Vertical + coarse-to-fine merge UBOs (`level 0..4`): `[level, weight, coarserWeight, packed]`. */
+  readonly vertF32: readonly Float32Array[];
+  readonly vertBytes: readonly Uint8Array[];
+  /** Legacy interleaved view (`[h0, v0, h1, v1, ...]`) kept for frame payload compatibility. */
   readonly f32: readonly Float32Array[];
   readonly bytes: readonly Uint8Array[];
 }
 
-function fillBloomKernelWeights(out: Float32Array, kernelRadius: number): void {
-  const sigma = kernelRadius / 3;
-  const invTwoSigmaSq = -0.5 / (sigma * sigma);
-  const coeff0 = 0.39894 / sigma;
-  const coeffs: number[] = [];
-  for (let i = 0; i < kernelRadius; i++) {
-    coeffs.push(coeff0 * Math.exp(i * i * invTwoSigmaSq));
-  }
-  out[2] = coeffs[0] as number;
-  let pairCount = 0;
-  for (let i = 1; i < kernelRadius; i += 2) {
-    const wa = coeffs[i] as number;
-    const wb = i + 1 < kernelRadius ? (coeffs[i + 1] as number) : 0;
-    const w = wa + wb;
-    const offset = (i * wa + (i + 1) * wb) / w;
-    out[4 + pairCount * 2] = offset;
-    out[5 + pairCount * 2] = w;
-    pairCount++;
-  }
-  out[3] = pairCount;
+export function computeBloomStageWeights(
+  level: number,
+  levelCount: number,
+  radius: number,
+  packed: boolean,
+): { readonly weight: number; readonly coarserWeight: number } {
+  const factor = 1 - 0.2 * level;
+  const scale = 1 - 2 * radius;
+  const first = packed ? level : 0;
+  const count = levelCount - first;
+  const sum = count * (1 - 0.2 * first - 0.1 * (count - 1));
+  const denom = sum * scale + 1.2 * count * radius;
+  const weight = denom > 1e-6 ? (factor * scale + 1.2 * radius) / denom : 1 / Math.max(1, count);
+  const hasCoarser = level + 1 < levelCount;
+  const coarserWeight = hasCoarser ? (packed ? 1 - weight : 1) : 0;
+  return { weight, coarserWeight };
 }
 
 export function createBloomBlurUboBank(): BloomBlurUboBank {
+  const horizF32: Float32Array[] = [];
+  const horizBytes: Uint8Array[] = [];
+  const vertF32: Float32Array[] = [];
+  const vertBytes: Uint8Array[] = [];
   const f32: Float32Array[] = [];
   const bytes: Uint8Array[] = [];
-  for (let i = 0; i < BLOOM_KERNEL_RADII.length; i++) {
-    const radius = BLOOM_KERNEL_RADII[i] as number;
-    const h = new Float32Array(BLOOM_BLUR_UBO_FLOATS);
-    const v = new Float32Array(BLOOM_BLUR_UBO_FLOATS);
-    fillBloomKernelWeights(h, radius);
-    fillBloomKernelWeights(v, radius);
+  for (let level = 0; level < BLOOM_LEVEL_COUNT; level++) {
+    const h = new Float32Array(BLOOM_STAGE_UBO_FLOATS);
+    const v = new Float32Array(BLOOM_STAGE_UBO_FLOATS);
+    h[0] = level;
+    v[0] = level;
+    const hBytes = new Uint8Array(h.buffer, h.byteOffset, h.byteLength);
+    const vBytes = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    horizF32.push(h);
+    horizBytes.push(hBytes);
+    vertF32.push(v);
+    vertBytes.push(vBytes);
     f32.push(h, v);
-    bytes.push(
-      new Uint8Array(h.buffer, h.byteOffset, h.byteLength),
-      new Uint8Array(v.buffer, v.byteOffset, v.byteLength),
-    );
+    bytes.push(hBytes, vBytes);
   }
-  return { f32, bytes };
+  updateBloomBlurParams({ horizF32, horizBytes, vertF32, vertBytes, f32, bytes }, 0.4, false);
+  return { horizF32, horizBytes, vertF32, vertBytes, f32, bytes };
 }
 
-export function updateBloomBlurStepSizes(
+export function updateBloomBlurParams(
   bank: BloomBlurUboBank,
-  width: number,
-  height: number,
+  radius: number,
+  packed: boolean,
 ): void {
-  for (let i = 0; i < BLOOM_MIP_SCALES.length; i++) {
-    const scale = BLOOM_MIP_SCALES[i] as number;
-    const mw = Math.max(1, Math.round(width * scale));
-    const mh = Math.max(1, Math.round(height * scale));
-    const h = bank.f32[i * 2] as Float32Array;
-    const v = bank.f32[i * 2 + 1] as Float32Array;
-    h[0] = 1 / mw;
+  const packedFlag = packed ? 1 : 0;
+  const clampedRadius = Math.max(0, Math.min(1, Number.isFinite(radius) ? radius : 0.4));
+  for (let level = 0; level < BLOOM_LEVEL_COUNT; level++) {
+    const h = bank.horizF32[level] as Float32Array;
+    h[0] = level;
     h[1] = 0;
-    v[0] = 0;
-    v[1] = 1 / mh;
+    h[2] = 0;
+    h[3] = packedFlag;
+    const v = bank.vertF32[level] as Float32Array;
+    const { weight, coarserWeight } = computeBloomStageWeights(
+      level,
+      BLOOM_LEVEL_COUNT,
+      clampedRadius,
+      packed,
+    );
+    v[0] = level;
+    v[1] = weight;
+    v[2] = coarserWeight;
+    v[3] = packedFlag;
   }
 }

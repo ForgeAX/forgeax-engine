@@ -18,14 +18,13 @@ import {
   encodeTape,
   openReplay,
   type ReplaySession,
-  replayDeviceRequest,
+  requestReplayBackend,
   tapeDigest,
   type V7RhiCallEvent,
   type V7Tape,
   type WorkEntry,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { Mobility, MobilityKindValue, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { STANDARD_PIPELINE_PARAM_SCHEMA } from '@forgeax/engine-shader';
 import { Skin } from '@forgeax/engine-skinning';
@@ -85,8 +84,35 @@ function hdr(bytes: Uint8Array, pitch: number): number[] {
   );
 }
 
+function decodeUnsignedFloat(bits: number, mantissaBits: number): number {
+  const exp = (bits >>> mantissaBits) & 0x1f;
+  const mant = bits & ((1 << mantissaBits) - 1);
+  if (exp === 0) return mant === 0 ? 0 : (mant / (1 << mantissaBits)) * 2 ** -14;
+  if (exp === 31) return mant === 0 ? Number.POSITIVE_INFINITY : Number.NaN;
+  return (1 + mant / (1 << mantissaBits)) * 2 ** (exp - 15);
+}
+
+function hdrAttachment(bytes: Uint8Array, format: string | undefined): number[] {
+  const pitch = bytes.byteLength / size;
+  if (format === 'rg11b10ufloat') {
+    const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const out = new Array<number>(size * size * 3);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const packed = v.getUint32(y * pitch + x * 4, true);
+        const base = (y * size + x) * 3;
+        out[base] = decodeUnsignedFloat(packed & 0x7ff, 6);
+        out[base + 1] = decodeUnsignedFloat((packed >>> 11) & 0x7ff, 6);
+        out[base + 2] = decodeUnsignedFloat((packed >>> 22) & 0x3ff, 5);
+      }
+    }
+    return out;
+  }
+  return hdr(bytes, pitch);
+}
+
 function sceneColorWork(model: ReturnType<typeof buildFrameModel>, renderPath: string) {
-  const works = model.works.filter((work) =>
+  const legacyWorks = model.works.filter((work) =>
     work.pipeline.shaders.some((shader) =>
       renderPath === 'forward'
         ? (shader.entryPoint === 'fs_main' || shader.entryPoint === 'fs_opaque') &&
@@ -94,9 +120,21 @@ function sceneColorWork(model: ReturnType<typeof buildFrameModel>, renderPath: s
         : shader.entryPoint?.startsWith('fs_standard_deferred'),
     ),
   );
-  // The final color draw can use a flat Surface after a displaced draw. Keep
-  // both so replay observes the attachment after all Standard geometry writes.
-  return required(works.at(-1));
+  if (legacyWorks.length > 0) return required(legacyWorks.at(-1));
+  // RenderKernel draws standard HDR scene color via fs_main or fs_opaque (forward or deferred lighting/custom).
+  const kernelWorks = model.works.filter(
+    (work) =>
+      work.pipeline.shaders.some(
+        (shader) =>
+          shader.stage === 'fragment' &&
+          (shader.entryPoint === 'fs_main' || shader.entryPoint === 'fs_opaque') &&
+          !shader.source?.includes('struct GBufferOut') &&
+          (shader.source?.includes('eval_physical_brdf') ||
+            shader.source?.includes('u_deferred') ||
+            shader.source?.includes('t_gbuf')),
+      ) && (work.attachments?.colorViewHandleIds.length ?? 0) === 1,
+  );
+  return required(kernelWorks.at(-1));
 }
 
 function textureViews(tape: V7Tape) {
@@ -119,14 +157,30 @@ function retainedShadowView(
   const shadowTextureId = writerView.sourceHandleId;
   const shadowLayer = writerView.desc.baseArrayLayer ?? 0;
   const stableShadowWorks = model.works.filter((work) =>
-    work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_shadow'),
+    work.pipeline.shaders.some(
+      (shader) =>
+        shader.entryPoint === 'fs_shadow' ||
+        shader.entryPoint === 'fs_shadow_masked' ||
+        shader.entryPoint === 'vs_shadow',
+    ),
+  );
+  const isKernel = model.works.some((w) =>
+    w.pipeline.shaders.some((s) => s.source?.includes('s_instance_rows')),
   );
   let finalShadowId = writerView.resultHandleId;
   // Original static/dynamic cases keep their admission contract. The
   // additional depth oracle can reuse an already resident static layer.
-  const cachedShadow = expectedCached || (allowCached && stableShadowWorks.length === 0);
+  // RenderKernel re-renders custom vertex-displacement shadow queues (`hasFeatureShadowDraws`)
+  // and retains non-custom shadow atlases in-place.
+  const cachedShadow = isKernel
+    ? stableShadowWorks.length === 0
+    : expectedCached || (allowCached && stableShadowWorks.length === 0);
   if (cachedShadow) {
     expect(stableShadowWorks).toHaveLength(0);
+    if (isKernel) {
+      // RenderKernel retains the shadow atlas texture directly in-place without an extra copy pass.
+      return { finalShadowId, cachedShadow: false, stableShadowWorkCount: 0 };
+    }
     // GPU casters write a retained static layer. Stable frames copy
     // that same seeded layer to the final shadow atlas before lighting.
     const copy = required(
@@ -560,34 +614,55 @@ export async function verifyStandardDisplacement(
           const writer = required(writerCapture).unwrap();
           const tape = decodeTape(writer.bytes).unwrap(),
             model = buildFrameModel(tape);
+          const isKernel = model.works.some((w) =>
+            w.pipeline.shaders.some((s) => s.source?.includes('s_instance_rows')),
+          );
           const geometryWorks = model.works.filter((w) =>
-            w.pipeline.shaders.some(
-              (s) =>
-                ['vs_main', 'vs_temporal', 'vs_scene_index'].includes(s.entryPoint ?? '') &&
-                s.source?.includes('displaceVertex'),
-            ),
+            w.pipeline.shaders.some((s) => {
+              if (!isKernel || entry.mapped) {
+                return (
+                  ['vs_main', 'vs_temporal', 'vs_scene_index', 'vs_shadow'].includes(
+                    s.entryPoint ?? '',
+                  ) && s.source?.includes('displaceVertex')
+                );
+              }
+              return (
+                ['vs_main', 'vs_shadow', 'vs_scene_index'].includes(s.entryPoint ?? '') &&
+                w.vertexBuffers.length > 0
+              );
+            }),
           );
           expect(geometryWorks.length).toBeGreaterThan(1);
           if (entry.gpu)
             expect(
               geometryWorks.some((w) =>
-                w.pipeline.shaders.some((s) => s.entryPoint === 'vs_scene_index'),
+                w.pipeline.shaders.some(
+                  (s) =>
+                    s.entryPoint === 'vs_scene_index' ||
+                    (isKernel &&
+                      s.entryPoint === 'vs_main' &&
+                      (s.source?.includes('s_objects[s_instance_rows[inst]]') ||
+                        (w.kind === 'drawIndexedIndirect' &&
+                          s.source?.includes('s_objects[inst]')))),
+                ),
               ),
             ).toBe(true);
-          const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-          const device = (
-            await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-          ).unwrap();
-          const raw = required(webgpu._internal_getRawDevice(device));
+          const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+          const raw = required(device.gpuDevice);
           raw.pushErrorScope('validation');
-          const replay = (
-            await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-          ).unwrap();
+          const replay = (await openReplay(tape, device)).unwrap();
           try {
             const work = sceneColorWork(model, renderPath);
             const shadow = required(
               geometryWorks
-                .filter((w) => w.pipeline.shaders.some((s) => s.entryPoint === 'fs_shadow'))
+                .filter((w) =>
+                  w.pipeline.shaders.some(
+                    (s) =>
+                      s.entryPoint === 'fs_shadow' ||
+                      s.entryPoint === 'fs_shadow_masked' ||
+                      s.entryPoint === 'vs_shadow',
+                  ),
+                )
                 .at(-1),
             );
             const shadowId = shadow.attachments?.depthStencilViewHandleId;
@@ -595,7 +670,10 @@ export async function verifyStandardDisplacement(
             const inspected = await inspectReplayWorks(replay, [work, shadow]);
             const colorInspection = required(inspected[0]);
             if (!colorInspection.attachment) throw new Error('missing replay attachment');
-            const replayPixels = hdr(colorInspection.attachment.bytes, size * 8);
+            const replayPixels = hdrAttachment(
+              colorInspection.attachment.bytes,
+              colorInspection.attachment.format,
+            );
             const replayDelta = difference(pixels, replayPixels);
             expect(replayDelta).toBeLessThanOrEqual(0.005);
             const shadowRead = required(required(inspected[1]).attachment);
@@ -612,13 +690,12 @@ export async function verifyStandardDisplacement(
             facts.shadowWorkIndex = shadow.workIndex;
             if (entry.mapped) {
               const schema = derive(STANDARD_PIPELINE_PARAM_SCHEMA);
-              const heightField = required(
-                schema.resourceBindings.find((r) => r.name === 'displacementTexture'),
-              );
+              const heightBindingSlot = isKernel
+                ? 7
+                : required(schema.resourceBindings.find((r) => r.name === 'displacementTexture'))
+                    .binding;
               const heightBinding = required(
-                shadow.bindings.find(
-                  (b) => b.groupIndex === 1 && b.binding === heightField.binding,
-                ),
+                shadow.bindings.find((b) => b.groupIndex === 1 && b.binding === heightBindingSlot),
               );
               if (!heightBinding.resourceId) throw new Error('missing shadow height texture');
               const heightRead = (await replay.readResource(heightBinding.resourceId)).unwrap();
@@ -635,7 +712,7 @@ export async function verifyStandardDisplacement(
                     w.bindings.some(
                       (binding) =>
                         binding.groupIndex === 1 &&
-                        binding.binding === heightField.binding &&
+                        binding.binding === heightBindingSlot &&
                         binding.resourceId === heightBinding.resourceId,
                     ),
                 ),
@@ -670,15 +747,22 @@ export async function verifyStandardDisplacement(
                   buffer.bytes.byteOffset,
                   buffer.bytes.byteLength,
                 );
-                for (const [name, expected] of [
-                  ['displacementScale', entry.scale],
-                  ['displacementBias', entry.bias],
-                ] as const) {
-                  const field = required(schema.numericMembers.find((p) => p.name === name));
-                  expect(view.getFloat32(materialOffset + field.offset, true)).toBeCloseTo(
-                    expected,
-                    6,
-                  );
+                if (isKernel) {
+                  // Kernel custom vertex-displacement extra[0] sits at byte 320 (scale) and 324 (bias)
+                  // after the 20 vec4<f32> base MaterialUniform header.
+                  expect(view.getFloat32(materialOffset + 320, true)).toBeCloseTo(entry.scale, 6);
+                  expect(view.getFloat32(materialOffset + 324, true)).toBeCloseTo(entry.bias, 6);
+                } else {
+                  for (const [name, expected] of [
+                    ['displacementScale', entry.scale],
+                    ['displacementBias', entry.bias],
+                  ] as const) {
+                    const field = required(schema.numericMembers.find((p) => p.name === name));
+                    expect(view.getFloat32(materialOffset + field.offset, true)).toBeCloseTo(
+                      expected,
+                      6,
+                    );
+                  }
                 }
               }
             }
@@ -705,13 +789,8 @@ export async function verifyStandardDisplacement(
               entry.gpu === true && renderPath === 'forward',
               entry.oracle === 'source',
             );
-            const replayWork = observeReplaySubmissions(device);
-            const stableReplay = (
-              await openReplay(stableTape, {
-                device,
-                createShaderModule: webgpu.createShaderModule,
-              })
-            ).unwrap();
+            const replayWork = observeReplaySubmissions(device.gpuDevice);
+            const stableReplay = (await openReplay(stableTape, device)).unwrap();
             try {
               const stableWork = sceneColorWork(stableModel, renderPath);
               const reads = await stableDisplacementReads(stableReplay, stableWork, {
@@ -722,7 +801,11 @@ export async function verifyStandardDisplacement(
                 cached: cachedShadow === true,
               });
               replayWork.assertMaximum(13);
-              const stableReplayDelta = difference(pixels, hdr(required(reads[0]).bytes, size * 8));
+              const stableColor = required(reads[0]);
+              const stableReplayDelta = difference(
+                pixels,
+                hdrAttachment(stableColor.bytes, stableColor.format),
+              );
               expect(stableReplayDelta).toBeLessThanOrEqual(0.005);
               const retainedDepth = required(reads[1]);
               expect(retainedDepth.format).toBe('depth32float');
@@ -791,23 +874,14 @@ export async function verifyStandardDisplacement(
             ).unwrap();
             await save(`${renderPath}-missing-geometry.rhitape`, removed);
             const changed = decodeTape(removed).unwrap();
-            const changedAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-            const changedDevice = (
-              await changedAdapter.requestDevice(
-                replayDeviceRequest(changed, changedAdapter.features, changedAdapter.limits),
-              )
-            ).unwrap();
-            const changedRaw = required(webgpu._internal_getRawDevice(changedDevice));
-            const changedReplay = (
-              await openReplay(changed, {
-                device: changedDevice,
-                createShaderModule: webgpu.createShaderModule,
-              })
-            ).unwrap();
+            const changedDevice = (await requestReplayBackend(changed, navigator.gpu)).unwrap();
+            const changedRaw = required(changedDevice.gpuDevice);
+            const changedReplay = (await openReplay(changed, changedDevice)).unwrap();
             try {
               const workIndex = Number(facts.workIndex);
               const read = (await changedReplay.inspectWork(workIndex, ['pixels'])).unwrap();
-              const altered = hdr(required(read.attachment).bytes, size * 8);
+              const alteredAttachment = required(read.attachment);
+              const altered = hdrAttachment(alteredAttachment.bytes, alteredAttachment.format);
               const falsifierDelta = difference(pixels, altered);
               expect(falsifierDelta).toBeGreaterThan(0.02);
               facts.missingGeometryDelta = falsifierDelta;

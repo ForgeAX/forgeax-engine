@@ -1,5 +1,5 @@
 import type { RenderBundle, Result, RhiRenderCommands } from '@forgeax/engine-rhi';
-import * as backend from '@forgeax/engine-rhi-webgpu';
+import * as backend from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect, vi } from 'vitest';
 import { buildFrameModel } from '../../../rhi-debug/src/frame-model';
 import { decodeTape } from '../../../rhi-debug/src/protocol/codec';

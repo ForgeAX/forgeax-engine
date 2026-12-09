@@ -30,12 +30,12 @@ describe('volumetric fog Dawn fixture source contract', () => {
     );
     expect(smokeSource).toContain('transparency: baselineTransparency, observation: graphObservation');
     expect(smokeSource).toContain('graphObservation.frameId !== baselineReceipt.frameId');
-    expect(smokeSource).toContain("baselinePassNames.includes('transparent')");
+    expect(smokeSource).toContain("baselinePassNames.includes('standard-forward-transparent')");
     expect(smokeSource).toContain('baselineTransparency.sortedDrawCount');
   });
 
   it('checks volumetric pass labels from the exact submitted RHI frame', () => {
-    expect(smokeSource).toContain('rhiRecorder.captureFrame()');
+    expect(smokeSource).toContain('rhiRecorder.recorder.captureFrame()');
     expect(smokeSource).toContain('baselineTape.tape.events');
     expect(smokeSource).toContain("event.kind === 'beginComputePass'");
     expect(smokeSource).toContain("event.kind === 'beginRenderPass'");

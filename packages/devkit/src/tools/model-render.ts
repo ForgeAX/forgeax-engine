@@ -46,7 +46,7 @@ import {
   type MeshAsset,
   type TextureAsset,
 } from '@forgeax/engine-types';
-import { nodeGpu } from '../node-gpu.js';
+import { nodeGpu, withNavigatorGpu } from '../node-gpu.js';
 import { completeCommand, rejectCommand } from '../types.js';
 import { publishPng, toolRunDirectory } from './evidence-image.js';
 import type { AnalysisMode, MaterialsMode } from './model-image-commands.js';
@@ -169,6 +169,10 @@ const FOV = Math.PI / 5;
 /** Share of each side an orthographic sheet keeps free for dimension lines. */
 const ORTHO_MARGIN = 0.14;
 const CLEAR: readonly [number, number, number, number] = [0.11, 0.12, 0.14, 1];
+/** Second clear color of a subject-mask draw, far from CLEAR in every channel. */
+const MASK_CLEAR: readonly [number, number, number, number] = [0.9, 0.1, 0.9, 1];
+/** Summed 8-bit channel change above which a pixel counts as uncovered. */
+const MASK_DELTA = 160;
 const SLOT_PALETTE: readonly (readonly [number, number, number])[] = [
   [0.62, 0.64, 0.66],
   [0.3, 0.45, 0.62],
@@ -214,6 +218,7 @@ interface RenderArgs extends CommonArgs {
   readonly combs?: boolean | { readonly scale?: number; readonly samples?: number };
   readonly overlays?: readonly OverlayKind[];
   readonly annotate?: boolean;
+  readonly alpha?: boolean;
   readonly measure?: readonly MeasureSpan[];
   readonly xray?: string;
   readonly explode?: CaptureRequest['explode'];
@@ -334,7 +339,30 @@ export function orthoScale(
   return scale;
 }
 
+/** A copy of a view whose background pixels are transparent, so image tools key the subject exactly. */
+function withSubjectAlpha(rgba: Uint8Array, free: Uint8Array): Uint8Array {
+  const out = rgba.slice();
+  for (let p = 0; p < free.length; p++) if (free[p] === 1) out[p * 4 + 3] = 0;
+  return out;
+}
+
 /** Share of pixels that differ from the clear color: the per-view falsifier. */
+/** 1 where two draws of one view over different clear colors differ: the uncovered pixels. */
+export function changedMask(a: Uint8Array, b: Uint8Array): Uint8Array {
+  const free = new Uint8Array(a.length / 4);
+  for (let i = 0; i < free.length; i++) {
+    const p = i * 4;
+    const delta =
+      Math.abs((a[p] as number) - (b[p] as number)) +
+      Math.abs((a[p + 1] as number) - (b[p + 1] as number)) +
+      Math.abs((a[p + 2] as number) - (b[p + 2] as number));
+    // An opaque surface is identical in both draws; an antialiased edge counts as subject
+    // while the surface holds at least half of the pixel.
+    free[i] = delta > MASK_DELTA ? 1 : 0;
+  }
+  return free;
+}
+
 function coverage(rgba: Uint8Array, background: Uint8Array): number {
   const free = freeMask(rgba, background);
   let covered = 0;
@@ -637,18 +665,36 @@ async function modelRenderGpu(projectRoot: string) {
       });
 }
 
+/** When wanted, draws the current view again over MASK_CLEAR and appends its uncovered pixels. */
+async function pushSubjectMask(
+  row: Uint8Array[],
+  wanted: boolean,
+  image: Uint8Array,
+  draw: () => Promise<Uint8Array>,
+  clear: (color: readonly [number, number, number, number]) => void,
+): Promise<void> {
+  if (!wanted) return;
+  // A pixel no surface covers follows the clear color; a covered one does not.
+  clear(MASK_CLEAR);
+  row.push(changedMask(image, await draw()));
+  clear(CLEAR);
+}
+
 async function renderStates(
   gpu: GPU,
   states: readonly RenderState[],
   set: CameraSet,
   signal: AbortSignal | undefined,
   plan?: MaterialPlan,
+  subjectMasks = false,
 ): Promise<
   | {
       readonly ok: true;
       readonly value: {
         readonly materialBinding: readonly MaterialBinding[];
         readonly images: Uint8Array[][];
+        /** Per state and view, 1 where no surface covers the pixel; empty unless requested. */
+        readonly free: Uint8Array[][];
         readonly background: Uint8Array;
         readonly coverage: number[][];
         readonly cameras: PlacedCamera[];
@@ -660,34 +706,26 @@ async function renderStates(
 > {
   signal?.throwIfAborted();
   const { width, height } = set;
-  const { requestAdapterFrom, rhi } = await import('@forgeax/engine-rhi-webgpu');
   const { buildEngineShaderTemplateManifest } = await import('@forgeax/engine-vite-plugin-shader');
   signal?.throwIfAborted();
   const target = offscreenTarget(width, height);
-  // The Renderer asks the explicit GPU for its adapter; keep the info of that very request.
+  // The Renderer's kernel asks the explicit GPU for its adapter; keep the info of that request.
   let adapterInfo: Partial<GPUAdapterInfo> | undefined;
-  const host = await createKernelCompatRenderer(target.canvas as never, {
-    width,
-    height,
-    rhi: {
-      ...rhi,
-      requestAdapter: (options?: Parameters<typeof requestAdapterFrom>[1]) =>
-        requestAdapterFrom(
-          {
-            requestAdapter: async (opts: unknown) => {
-              const adapter = await gpu.requestAdapter(opts as GPURequestAdapterOptions);
-              adapterInfo = adapter?.info;
-              return adapter;
-            },
-          } as never,
-          options,
-        ),
-    } as never,
-    bundler: {
-      shaderManifestUrl: 'forgeax-model-render:/shaders/manifest.json',
-      readShaderManifest: async () => JSON.stringify(await buildEngineShaderTemplateManifest()),
+  const host = await withNavigatorGpu(
+    gpu,
+    () =>
+      createKernelCompatRenderer(target.canvas as never, {
+        width,
+        height,
+        bundler: {
+          shaderManifestUrl: 'forgeax-model-render:/shaders/manifest.json',
+          readShaderManifest: async () => JSON.stringify(await buildEngineShaderTemplateManifest()),
+        },
+      }),
+    (adapter) => {
+      adapterInfo = adapter?.info;
     },
-  });
+  );
   if (!host.ok) {
     await target.destroy();
     return fail(
@@ -793,6 +831,7 @@ async function renderStates(
         return handle;
       };
       const images: Uint8Array[][] = [];
+      const free: Uint8Array[][] = [];
       for (const state of states) {
         const slots = state.mesh.materialSlots.map(
           (slot) =>
@@ -867,6 +906,7 @@ async function renderStates(
             await display.set({ mode: state.mode, overlays: state.overlays as never });
           }
           const row: Uint8Array[] = [];
+          const freeRow: Uint8Array[] = [];
           for (const placement of placed.cameras) {
             signal?.throwIfAborted();
             world.set(camera, Transform, {
@@ -874,9 +914,14 @@ async function renderStates(
               quat: frameQuaternion(viewFrame(placement.view)),
             } as never);
             showAnalysis(placement);
-            row.push(await draw());
+            const image = await draw();
+            row.push(image);
+            await pushSubjectMask(freeRow, subjectMasks, image, draw, (color) =>
+              world.set(camera, Camera, { ...placed.camera, clearColor: [...color] } as never),
+            );
           }
           images.push(row);
+          free.push(freeRow);
         } finally {
           await fiber?.dispose();
           world.despawn(subject).unwrap();
@@ -903,6 +948,7 @@ async function renderStates(
       return completeCommand({
         materialBinding,
         images,
+        free,
         background,
         coverage: covered,
         cameras: placed.cameras,
@@ -1383,6 +1429,8 @@ async function publishModelViews(
   for (const [index, view] of views.entries()) {
     const image = images[index] as Uint8Array;
     const placement = rendered.cameras[index] as PlacedCamera;
+    // The subject mask is taken before the sheet layer draws over the background.
+    const free = rendered.free[0]?.[index];
     const annotation =
       annotate && placement.mapping !== undefined
         ? annotateView(
@@ -1398,7 +1446,10 @@ async function publishModelViews(
     facts.push({
       view: viewName(view),
       ...(typeof view === 'object' ? { direction: viewDirection(view) } : {}),
-      image: await out.publish(`view-${viewName(view)}.png`, encodePng(width, height, image)),
+      image: await out.publish(
+        `view-${viewName(view)}.png`,
+        encodePng(width, height, free === undefined ? image : withSubjectAlpha(image, free)),
+      ),
       coverage: rendered.coverage[0]?.[index],
       camera: {
         eye: placement.eye.map((n) => Math.round(n * 1e4) / 1e4),
@@ -1548,7 +1599,14 @@ export async function renderModel(
   if ('ok' in display) return display;
   const { mode, state, analysis, combs } = display;
   const cameras = modelCameras(args, views, payload.bounds, 512);
-  const rendered = await renderStates(gpu.value, [state], cameras, context.signal, plan);
+  const rendered = await renderStates(
+    gpu.value,
+    [state],
+    cameras,
+    context.signal,
+    plan,
+    args.alpha === true,
+  );
   if (!rendered.ok) return rendered;
   const out = await publisher(projectRoot, 'model-render');
   const { sheet, facts } = await publishModelViews(out, args, payload, cameras, rendered.value);

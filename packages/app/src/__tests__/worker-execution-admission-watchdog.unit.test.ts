@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ExecutionDiagnosticEvent } from '../execution/diagnostic-events';
 import type { EngineToHostMessage, ExecutionFrameMessage } from '../execution/protocol';
 import { FrameCreditLedger } from '../execution/protocol';
+import { serializeBridgeResult } from '../internal/browser-remote-bridge';
 import { workerSelection } from './execution-fixtures';
 
 type SessionListener = (message: EngineToHostMessage) => void;
@@ -1437,6 +1438,45 @@ describe('Worker frame admission watchdog', () => {
     expect(app.lastError?.code).toBe('app-system-update-failed');
     expect(app.execution.report().world.identity).toBeNull();
     expect(probes.sessionDispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('relays the producer fault when terminal owner loss interrupts an admitted RHI capture', async () => {
+    const { app, frame } = await createRunningApp('render-worker');
+    const request = app.remoteEval?.('return await rhiCapture.captureFrame()', frame.worldIdentity);
+    if (request === undefined) throw new Error('Worker App exposes remoteEval');
+    const reply = request.then(
+      (value) => serializeBridgeResult({ ok: true, value }),
+      (error) => serializeBridgeResult({ ok: false, error }),
+    );
+    void request.started.catch(() => undefined);
+    const inspect = probes.sessionPost.mock.calls.at(-1)?.[0];
+    if (inspect?.kind !== 'inspect') throw new Error('The App must post the remote inspection');
+    listener()({
+      kind: 'inspect-started',
+      requestId: inspect.requestId,
+      worldIdentity: frame.worldIdentity,
+    });
+    await request.started;
+    const detail = { stage: 'transport', cause: 'Render Worker frame timed out' };
+    listener()({
+      kind: 'fault',
+      source: 'runtime',
+      worldIdentity: frame.worldIdentity,
+      code: 'render-worker-failed',
+      expected: 'Render Worker completes the requested operation',
+      hint: 'inspect the original cause and repair the failing producer',
+      detail,
+      partialWrite: false,
+      retryable: false,
+    });
+    try {
+      expect(await reply).toMatchObject({
+        ok: false,
+        error: { code: 'app-system-update-failed', detail: { cause: detail } },
+      });
+    } finally {
+      await app.dispose();
+    }
   });
 
   it('rejects reentrant and later inspection after terminal owner loss without posting work', async () => {

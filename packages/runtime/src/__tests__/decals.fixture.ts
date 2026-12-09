@@ -20,9 +20,8 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { ChildOf, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { assert, expect } from 'vitest';
@@ -233,7 +232,9 @@ export async function verifyDecals(
     expect(renderer.inspect().perFramePassNames.filter((p) => p.startsWith('decal-'))).toEqual([]);
     world.set(decal, ProjectedDecal, { opacity: 1 }).unwrap();
     for (let i = 0; i < settleFrames; i++) await draw();
-    const initialCapture = recorder.captureFrame();
+    // Diagnostic and binding-only captures omit live resource seeds; replayed tapes below keep full seeds.
+    const noSeed = { seed: { maxResourceBytes: 0 } } as const;
+    const initialCapture = recorder.captureFrame(noSeed);
     (await recorder.frameBoundary()).unwrap();
     const on = await observe('gpu-red');
     const decalGeneration = observedGeneration;
@@ -269,7 +270,7 @@ export async function verifyDecals(
         { component: MeshRenderer, data: { materials: [receiverMaterial] } },
       )
       .unwrap();
-    const occlusionCapture = recorder.captureFrame();
+    const occlusionCapture = recorder.captureFrame(noSeed);
     (await recorder.frameBoundary()).unwrap();
     const occluded = await observe('occluded');
     (await recorder.frameBoundary()).unwrap();
@@ -282,7 +283,7 @@ export async function verifyDecals(
         { component: ProjectedDecal, data: { material: green, order: 1, roughnessOpacity: 0 } },
       )
       .unwrap();
-    const overlapCapture = recorder.captureFrame();
+    const overlapCapture = recorder.captureFrame(noSeed);
     (await recorder.frameBoundary()).unwrap();
     const overlap = await observe('overlap-green');
     (await recorder.frameBoundary()).unwrap();
@@ -368,18 +369,17 @@ export async function verifyDecals(
       )
       .at(-1);
     if (!projectWork || !applyWork) throw new Error('missing decal work in real frame');
-    const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const device = (
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-    ).unwrap();
-    const replay = (
-      await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-    ).unwrap();
+    const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+    const replay = (await openReplay(tape, device)).unwrap();
     try {
       // Last HDR writer before tone/output conversion owns the live linear observation.
-      const hdrWork =
+      const deferredWork =
         lighting ??
         model.works.find((w) => w.pipeline.shaders.some((s) => s.source?.includes('fs_deferred')));
+      const hdrWork =
+        deferredWork !== undefined && deferredWork.workIndex > applyWork.workIndex
+          ? deferredWork
+          : applyWork;
       if (!hdrWork) throw new Error('missing deferred lighting work');
       const inspections = await inspectReplayWorks(replay, [projectWork, applyWork, hdrWork]);
       for (const inspected of inspections.slice(0, 2)) {
@@ -417,12 +417,7 @@ export async function verifyDecals(
         },
         { compression: 'gzip' },
       ).unwrap();
-      const falsifier = (
-        await openReplay(decodeTape(changed).unwrap(), {
-          device,
-          createShaderModule: webgpu.createShaderModule,
-        })
-      ).unwrap();
+      const falsifier = (await openReplay(decodeTape(changed).unwrap(), device)).unwrap();
       try {
         const inspect = (await falsifier.inspectWork(hdrWork.workIndex, ['pixels'])).unwrap();
         if (!inspect.attachment) throw new Error('missing falsifier pixels');
@@ -489,7 +484,13 @@ export async function verifyDecals(
     (await recorder.frameBoundary()).unwrap();
     const meshTape = (await meshCapture).unwrap();
     await save('mesh.rhitape', compactTape(meshTape).bytes);
-    await verifyMeshDecalReplay(meshTape.bytes, meshPixels, save, meshReplay);
+    await verifyMeshDecalReplay(
+      meshTape.bytes,
+      meshPixels,
+      save,
+      meshReplay,
+      renderer.inspect().capabilities.backendKind,
+    );
     expect(patch(meshPixels, 50, 50)[0]).toBeGreaterThan(patch(meshPixels, 50, 50)[2] * 2);
     expect(patch(meshPixels, 50, 77)[2]).toBeGreaterThan(patch(meshPixels, 50, 77)[0] * 2);
     const firstMeshPass = meshPaint.passes?.[0];
@@ -506,7 +507,7 @@ export async function verifyDecals(
       })
       .unwrap();
     world.set(meshEntity, MeshRenderer, { materials: [wrongBias] }).unwrap();
-    const wrongBiasCapture = recorder.captureFrame();
+    const wrongBiasCapture = recorder.captureFrame(noSeed);
     (await recorder.frameBoundary()).unwrap();
     const noBias = await observe('mesh-wrong-bias');
     (await recorder.frameBoundary()).unwrap();

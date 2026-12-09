@@ -50,13 +50,13 @@ import {
   WaterBodyInstance,
   WaterExclusionMode,
   WaterExclusionVolume,
+  WaterFluidImpulseStream,
   WaterFluidSimulation,
   WaterTerrainProvider,
   WaterZoneInstance,
 } from '@forgeax/engine-scene';
 
 import { terrainTranslationValid } from '@forgeax/engine-terrain';
-
 import {
   type Asset,
   type AssetError,
@@ -76,7 +76,6 @@ import {
   type WaterBodyAsset,
   type WaterZoneAsset,
 } from '@forgeax/engine-types';
-
 import {
   buildWaterPhysicsCandidateInput,
   validateWaterRuntimeBody,
@@ -100,12 +99,10 @@ import {
   type WaterZoneTerrainProviderInput,
   waterBodyQueryPrismParts,
 } from '@forgeax/engine-water';
-
 import { requireWaterValue, waterBodyReferences } from '@forgeax/engine-water/internal';
-
 import { installWaterBuoyancy } from './water-buoyancy.js';
-
 import { installWaterContactProbes } from './water-contact-probes.js';
+import { appendImpulseRows, freshImpulses } from './water-fluid-impulse-stream';
 
 import {
   WaterBuoyancy,
@@ -225,6 +222,53 @@ function waterDependencyRevision(
 export interface WaterScenePluginOptions {
   /** Packed Physics membership/filter groups for every camera's underwater trace. */
   readonly underwaterTraceFilterMask?: number;
+  /**
+   * `'publish'` when another World steps this World's fluid simulations (a render Worker): the
+   * impulses gameplay enqueues here are carried to it on `WaterFluidImpulseStream`.
+   */
+  readonly fluidImpulses?: 'publish';
+}
+
+/** Which way a World carries fluid impulses, and the stream sequence each receiver has applied. */
+const fluidImpulseRoutes = new WeakMap<
+  World,
+  { readonly route: 'publish' | 'receive'; readonly applied: Map<number, number> }
+>();
+
+function publishFluidImpulses(world: World, water: WaterSystem, instanceId: string): void {
+  const entity = Number(instanceId.slice('scene-entity:'.length)) as EntityHandle;
+  const taken = water.fluid.takePendingImpulses(instanceId);
+  const current = world.hasComponent(entity, WaterFluidImpulseStream)
+    ? world.get(entity, WaterFluidImpulseStream)
+    : undefined;
+  if (current === undefined) {
+    // Present from the start, so the receiver knows the stream before its first impulse.
+    world.addComponent(entity, { component: WaterFluidImpulseStream, data: {} }).unwrap();
+  }
+  if (taken.length === 0) return;
+  world
+    .set(entity, WaterFluidImpulseStream, {
+      sequence: ((current?.ok ? current.value.sequence : 0) + taken.length) >>> 0,
+      rows: appendImpulseRows(current?.ok ? current.value.rows : [], taken),
+    })
+    .unwrap();
+}
+
+function receiveFluidImpulses(
+  world: World,
+  water: WaterSystem,
+  instanceId: string,
+  applied: Map<number, number>,
+): void {
+  const entity = Number(instanceId.slice('scene-entity:'.length)) as EntityHandle;
+  if (!world.hasComponent(entity, WaterFluidImpulseStream)) return;
+  const stream = world.get(entity, WaterFluidImpulseStream);
+  if (!stream.ok) return;
+  const { sequence, rows } = stream.value;
+  const fresh = freshImpulses(sequence, rows, applied.get(entity));
+  applied.set(entity, sequence);
+  // The source already admitted each one; a refusal here (capacity, a moved grid) drops it.
+  for (const impulse of fresh) water.fluid.enqueueImpulse(instanceId, impulse);
 }
 
 export function waterScenePlugin(options: WaterScenePluginOptions = {}): Plugin {
@@ -256,6 +300,8 @@ export function waterScenePlugin(options: WaterScenePluginOptions = {}): Plugin 
         system.setUnderwaterTraceFilterMask(options.underwaterTraceFilterMask).unwrap();
       world.insertResource(WATER_SYSTEM_RESOURCE, system);
       world.insertResource(WATER_SCENE_STATUS_RESOURCE, status);
+      if (options.fluidImpulses === 'publish')
+        fluidImpulseRoutes.set(world, { route: 'publish', applied: new Map() });
       const releaseBuoyancy = installWaterBuoyancy(world, system, (entity) =>
         waterSceneSnapshot(world, entity),
       );
@@ -345,6 +391,7 @@ export function installWaterRenderWorld(world: World, assets: AssetRegistry): Wa
   if (lifecycle) lifecycle.assetRegistry = assets;
   world.insertResource(WATER_SYSTEM_RESOURCE, system);
   world.insertResource(WATER_SCENE_STATUS_RESOURCE, status);
+  fluidImpulseRoutes.set(world, { route: 'receive', applied: new Map() });
   return {
     reconcile: () => {
       if (!states.get(world)?.disposing) reconcileWaterScene(world, assetAccess, system, status);
@@ -3086,6 +3133,11 @@ export function reconcileWaterScene(
   collectFluidInputs();
   const reconciled = water.fluid.reconcile(fluidInputs);
   if (!reconciled.ok) fluidFailures.push(reconciled.error);
+  const impulses = fluidImpulseRoutes.get(world);
+  if (impulses !== undefined)
+    for (const { instanceId } of fluidInputs)
+      if (impulses.route === 'publish') publishFluidImpulses(world, water, instanceId);
+      else receiveFluidImpulses(world, water, instanceId, impulses.applied);
   if (status) status.waterFluidFailures = Object.freeze(fluidFailures);
 }
 

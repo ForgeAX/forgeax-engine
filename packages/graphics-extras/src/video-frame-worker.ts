@@ -240,7 +240,13 @@ function createProvider(
   };
   const open = (entity: EntityHandle, clip: AssetHandle<'video'>): FrameConsumer | undefined => {
     const asset = world.assets?.read<'video', VideoAsset>(clip);
-    if (asset === undefined || !asset.ok) return undefined;
+    if (
+      asset === undefined ||
+      !asset.ok ||
+      asset.value.kind !== 'video' ||
+      typeof asset.value.url !== 'string'
+    )
+      return undefined;
     const consumer = new FrameConsumer(endpoint.nextId(), entity, clip, playState(world, entity));
     endpoint.claim(consumer.id, (notice) => receive(consumer, notice));
     let rows = consumers.get(entity);

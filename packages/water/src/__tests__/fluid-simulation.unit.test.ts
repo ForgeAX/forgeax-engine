@@ -172,6 +172,20 @@ describe('Water fluid source admission and submission', () => {
     expect(frame(system, 0.41).impulses).toEqual([]);
   });
 
+  it('hands unconsumed impulses to a caller that carries them to another World', () => {
+    const { system } = mounted();
+    system.submit(frame(system, 0)).unwrap();
+    system.enqueueImpulse('local-fluid', force).unwrap();
+    system.enqueueImpulse('local-fluid', { ...force, radiusM: force.radiusM / 2 }).unwrap();
+    const taken = system.takePendingImpulses('local-fluid');
+    expect(taken.map((impulse) => impulse.radiusM)).toEqual([force.radiusM, force.radiusM / 2]);
+    // They are gone from this system: no frame steps them and the queue has room again.
+    expect(system.inspect()['local-fluid']?.queuedImpulses).toBe(0);
+    expect(frame(system, 0.31).steps.every((step) => step.impulses.length === 0)).toBe(true);
+    expect(system.takePendingImpulses('local-fluid')).toEqual([]);
+    expect(system.takePendingImpulses('missing')).toEqual([]);
+  });
+
   it('advances foam once per accepted outer frame, including zero-substep frames', () => {
     const { system } = mounted();
     const initial = frame(system, 0);

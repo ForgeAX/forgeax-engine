@@ -84,6 +84,9 @@ function includePassResources(
       if (dispatch.bindings !== undefined) include(dispatch.bindings);
       if (dispatch.kind === 'indirect') include(dispatch.resource);
     }
+  } else if (pass.kind === 'deformation-texture') {
+    include(pass.bindings);
+    include(pass.destination);
   } else if (pass.kind === 'copy') {
     for (const copy of pass.copies) {
       include(copy.source);

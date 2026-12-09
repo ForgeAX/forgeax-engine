@@ -18,6 +18,7 @@ it.each(PROCEDURAL_RENDER_CASES)(
       renderer = new WebGPURenderer({
         canvas: surface.canvas as unknown as OffscreenCanvas,
         forgeax: {
+          headless: true,
           bundler: {
             shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()),
           },

@@ -1,4 +1,5 @@
 export * from './ecs-asset-sync';
+export * from './ecs-env-sync';
 export {
   type ExtractedKernelWorldView,
   type ExtractWorldToKernelOptions,

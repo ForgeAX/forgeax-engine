@@ -1,4 +1,3 @@
-import { RHI_COMMAND_COUNTS } from '@forgeax/engine-rhi-webgpu';
 import {
   type Camera,
   type CubeCamera,
@@ -197,17 +196,12 @@ export class WebGLRenderer extends WebGPURenderer {
   private renderCall(draw: () => void): void {
     const { info } = this;
     if (info.autoReset) info.reset();
-    const draws = RHI_COMMAND_COUNTS.draws;
-    const vertices = RHI_COMMAND_COUNTS.drawVertices;
     this.skipUnprepared(draw);
     const direct = this.directRenderCounts();
+    // The kernel reports what the frame drew; a frame it did not submit adds nothing.
     if (direct !== undefined) {
       info.render.calls += direct.calls;
       info.render.triangles += direct.triangles;
-    } else {
-      // Native passes draw triangle lists; commands are encoded within the call.
-      info.render.calls += RHI_COMMAND_COUNTS.draws - draws;
-      info.render.triangles += Math.floor((RHI_COMMAND_COUNTS.drawVertices - vertices) / 3);
     }
     if (this.getRenderTarget() !== null) return;
     info.render.frame++;

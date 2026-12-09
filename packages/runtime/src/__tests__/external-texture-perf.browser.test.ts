@@ -1,9 +1,7 @@
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { Camera, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { scenePlugin, Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -28,32 +26,35 @@ function stats(values: number[]) {
   };
 }
 
-async function measure(width: number, height: number, mode: 'zero-copy' | 'copy') {
+/**
+ * `zero-copy` binds the video in a `texture_external` slot the kernel imports each frame;
+ * `copy` binds it in an ordinary slot, so the kernel copies each frame into a texture.
+ */
+type Mode = 'zero-copy' | 'copy';
+
+async function measure(width: number, height: number, mode: Mode) {
   const display = document.createElement('canvas');
   display.width = display.height = 256;
   document.body.append(display);
   const counters = { importExternal: 0, copies: 0 };
   const host = renderValue(
     await createKernelCompatRenderer(display, {
-      rhi: webgpu.rhi,
       shaderManifestUrl: '/shaders/manifest.json',
       gpuPassTiming: { maxPassesPerFrame: 64, maxFramesInFlight: 2, retentionFrames: 8 },
-      rhiInstrumentation: {
-        resolveSurfaceDevice: (device) => {
-          const raw = webgpu._internal_getRawDevice(device);
-          if (raw !== undefined) {
-            const importExternal = raw.importExternalTexture.bind(raw);
-            raw.importExternalTexture = (descriptor) => {
-              counters.importExternal += 1;
-              return importExternal(descriptor);
-            };
-            const copy = raw.queue.copyExternalImageToTexture.bind(raw.queue);
-            raw.queue.copyExternalImageToTexture = (...args) => {
-              counters.copies += 1;
-              return copy(...args);
-            };
-          }
-          return ok(device);
+      gpuDeviceObserver: {
+        deviceCreated(raw: GPUDevice) {
+          const importExternal = raw.importExternalTexture.bind(raw);
+          raw.importExternalTexture = (descriptor) => {
+            counters.importExternal += 1;
+            return importExternal(descriptor);
+          };
+          // The kernel's WASM calls the prototype method, so its copies are counted there.
+          const queue = raw.queue;
+          const copy = GPUQueue.prototype.copyExternalImageToTexture;
+          queue.copyExternalImageToTexture = function (...args) {
+            counters.copies += 1;
+            return copy.apply(this, args);
+          };
         },
       },
     }),
@@ -157,7 +158,12 @@ async function measure(width: number, height: number, mode: 'zero-copy' | 'copy'
     }
     const imports = counters.importExternal - before.importExternal;
     const copies = counters.copies - before.copies;
-    if (mode === 'zero-copy') {
+    if (mode === 'kernel') {
+      // The kernel owns its device and imports each frame on it.
+      expect(host.kernelRenderer.device).toBeUndefined();
+      expect(imports).toBeGreaterThanOrEqual(FRAMES);
+      expect(copies).toBe(0);
+    } else if (mode === 'zero-copy') {
       expect(imports).toBeGreaterThanOrEqual(FRAMES);
       expect(copies).toBe(0);
     } else {

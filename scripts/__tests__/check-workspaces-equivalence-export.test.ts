@@ -23,8 +23,6 @@ const EXPECTED_WORKSPACE_MEMBERS: ReadonlySet<string> = new Set([
   'packages/math',
   'packages/naga',
   'packages/rhi',
-  'packages/rhi-webgpu',
-  'packages/rhi-wgpu',
   'packages/shader',
   'packages/shader-compiler',
   'packages/types',

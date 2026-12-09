@@ -323,8 +323,8 @@ receipt admission and benchmarked GPU runner routing.
 
 ## PR CI repair workflow
 
-For RenderKernel Dawn pixel parity failures in `loadRenderKernelWasm`, verify the
-Core artifact contains `packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm`.
+For RenderKernel Dawn failures while loading the kernel module, verify the Core artifact
+contains `packages/wgpu-wasm/pkg` with its `provenance.json`.
 The [Dawn guide](../../scripts/ci/README.md) describes its source build.
 
 Use the representative required lanes in the

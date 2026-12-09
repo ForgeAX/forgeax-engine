@@ -8,7 +8,6 @@ import { captureIblGpuCase, serializeIblGpuCaseResult } from './adapters/ibl-ada
 import { projectObservation, type AttachmentEvidence } from './capture/attachment-readback';
 import { readCanvasPixels } from './capture/canvas-readback';
 import { probeReadback } from './capture/readback-probe';
-import { readbackRgba16float } from './capture/rhi-readback';
 import { TONE_CASES_BY_ID, TONE_REQUIRED_CASES } from './report/tone-required';
 import { inspectToneRamp } from './report/tone-report';
 import type { CaptureConfig, CaptureEnvelope } from './capture/named-capture';
@@ -37,7 +36,6 @@ import {
   makeTransparencyWorld,
 } from './adapters/transparency-post-adapter';
 import { World } from '@forgeax/engine-ecs';
-import type { RhiDevice } from '@forgeax/engine-rhi';
 
 import {
   createKernelCompatRenderer,
@@ -370,7 +368,6 @@ async function hashRawBytes(bytes: Uint8Array): Promise<string> {
 
 async function captureDirectEvidence(
   legacyHost: KernelCompatDebugDrawHost,
-  device: RhiDevice,
   sceneCase: SceneCase,
   pixels: Uint8Array,
   renderErrors: readonly string[],
@@ -380,7 +377,6 @@ async function captureDirectEvidence(
   }
   const observationResult = await legacyHost.observeCurrentFrame({
     semantic: 'linear-hdr',
-    readback: (lease: Parameters<typeof readbackRgba16float>[1]) => readbackRgba16float(device, lease),
   });
   if (!observationResult.ok) {
     const detail = (observationResult.error as unknown as { detail?: { reason?: string; recovery?: string } }).detail;
@@ -842,11 +838,9 @@ async function recordLinearHdrDiagnostics(
   sceneCase: SceneCase,
   diagnostics: AlphaCaptureDiagnostics,
 ): Promise<void> {
-  const { legacyHost, debugDrawHost } = context;
+  const { legacyHost } = context;
   const observation = await legacyHost.observeCurrentFrame({
     semantic: 'linear-hdr',
-    readback: (lease: Parameters<typeof readbackRgba16float>[1]) =>
-      readbackRgba16float(debugDrawHost.device!, lease),
   });
   if (!observation.ok) return;
   const offset = (Math.floor(sceneCase.scene.height / 2) * sceneCase.scene.width + Math.floor(sceneCase.scene.width / 2)) * 8;
@@ -963,7 +957,7 @@ async function captureForgeaxInContext(
   fallbackBackendId?: 'webkit-webgl2' | 'chromium-webgl2',
   diagnostics?: AlphaCaptureDiagnostics,
 ) {
-  const { canvas, renderer, legacyHost, debugDrawHost, rendererKind } = context;
+  const { canvas, renderer, legacyHost, rendererKind } = context;
   canvas.width = sceneCase.scene.width;
   canvas.height = sceneCase.scene.height;
   const directCase = m4DirectLightCasesById.get(sceneCase.caseId);
@@ -998,7 +992,7 @@ async function captureForgeaxInContext(
     const m2Case = m2AlphaCasesById.get(sceneCase.caseId);
     if (m2Case !== undefined) assertM2AlphaReadback(m2Case, pixels);
     if (directCase !== undefined && rendererKind === 'webgpu') {
-      const capture = await captureDirectEvidence(legacyHost, debugDrawHost.device!, sceneCase, pixels, renderErrors);
+      const capture = await captureDirectEvidence(legacyHost, sceneCase, pixels, renderErrors);
       directProducerMetadata.set(sceneCase.caseId, capture.metadata);
       return { linear: [], final: Array.from(pixels), config: directReadbackConfig(sceneCase), observations: capture.evidence };
     }

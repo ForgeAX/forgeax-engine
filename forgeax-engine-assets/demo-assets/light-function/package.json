@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Light Function textures, media projections, WGSL modules, and material packs for ForgeaX.",
+  "description": "Light Function textures, media projections, and WGSL evaluation modules for ForgeaX.",
   "files": ["assets", "README.md"],
   "exports": {
     "./package.json": "./package.json",

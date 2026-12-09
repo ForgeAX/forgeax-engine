@@ -1,10 +1,9 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { verifyGeneratedLods } from './generated-lod.fixture';
 import type { startGeneratedLodServer } from './generated-lod.server';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 
 declare module 'vitest/browser' {
   interface BrowserCommands {
@@ -20,15 +19,15 @@ it('renders generated Mesh LODs through HTTP/Catalog and verifies fresh RHI repl
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 128;
   document.body.append(canvas);
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = recordKernelDevice(canvas);
   try {
-    const host = await createKernelCompatRenderer(canvas, { rhi: recorder.backend.rhi });
+    const host = await createKernelCompatRenderer(canvas, recording.options);
     if (!host.ok) throw host.error;
     try {
       await verifyGeneratedLods(
         host.value.renderer,
         host.value.assets,
-        recorder,
+        recording.recorder,
         server,
         async (name, bytes) => {
           let binary = '';
@@ -45,7 +44,7 @@ it('renders generated Mesh LODs through HTTP/Catalog and verifies fresh RHI repl
       await host.value.renderer.dispose();
     }
   } finally {
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     canvas.remove();
     await commands.stopGeneratedLod(server.url);
   }

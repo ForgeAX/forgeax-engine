@@ -1,6 +1,6 @@
 {
   "id": "empty",
-  "purpose": "无预置实体的中性游戏工程",
+  "purpose": "Neutral game project with zero preset entities",
   "defaultIdentity": { "name": "empty-game", "packageName": "@local/empty-game" },
   "journeys": ["typecheck", "unit"]
 }

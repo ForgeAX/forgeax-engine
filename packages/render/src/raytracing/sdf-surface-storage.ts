@@ -3,10 +3,7 @@ import { SDF_SURFACE_POOL_LAYOUT } from '@forgeax/engine-shader';
 import { ok, type Result } from '@forgeax/engine-types';
 import { type RayReferenceError, rayReferenceFailure } from './scene';
 import { packSampledField, SdfFieldUpload } from './sdf-field-storage';
-import {
-  readSdfSceneCandidateDirectory,
-  type SdfSceneCandidateDirectory,
-} from './sdf-scene-candidates';
+import type { SdfSceneCandidateDirectory } from './sdf-scene-candidates';
 import {
   planSdfSurfaceCoverage,
   type SdfSurfaceCoverage,
@@ -208,18 +205,6 @@ function rowHeader(
   ]);
 }
 
-/** Reuse an admitted shared Mesh region while keeping placement coefficients per row. */
-export function packSdfSurfaceRowHeader(
-  row: SdfSurfacePoolRow,
-  region: SdfSurfaceMeshRegion,
-  coverageFirst: number,
-): Result<Uint32Array, RayReferenceError> {
-  const header = rowHeader(row, region, coverageFirst);
-  return header === null
-    ? rayReferenceFailure('surface pool coefficient exceeds the normal finite f32 domain')
-    : ok(header);
-}
-
 function admitSurfaceRows(rows: readonly (SdfSurfacePoolRow | undefined)[]) {
   const fields = new Set<SampledField>();
   for (const row of rows) {
@@ -310,158 +295,4 @@ export function packSdfSurfacePool(
   for (const item of prepared) copyMesh(words, item.field, item.region, item.samples);
   const retainedCoverage = writeSdfSurfaceCoverage(coverage.value, words);
   return ok({ words, headerCapacity, meshes, coverage: retainedCoverage });
-}
-
-function normalCoefficient(word: number) {
-  return word === 0 || (word >= 0x00800000 && word < 0x7f800000);
-}
-function headerCounts(words: Uint32Array, first: number): readonly number[] | null {
-  const vertices = words[first + 9] ?? 0,
-    primitives = words[first + 11] ?? 0,
-    nodes = words[first + 13] ?? 0,
-    active = words[first + 15] ?? 0,
-    flags = words[first + 17] ?? 0;
-  if (
-    vertices < 3 ||
-    vertices > SDF_SURFACE_POOL_LAYOUT.maxVertices ||
-    primitives < 1 ||
-    primitives > SDF_SURFACE_POOL_LAYOUT.maxPrimitives ||
-    nodes < 1 ||
-    nodes > SDF_SURFACE_POOL_LAYOUT.maxNodes ||
-    active < 1 ||
-    active > primitives ||
-    flags !== Math.ceil(primitives / 32)
-  )
-    return null;
-  return [words[first + 5] ?? 0, vertices * 3, primitives * 3, nodes * 8, active, flags];
-}
-function checkedSpans(
-  words: Uint32Array,
-  first: number,
-  lengths: readonly number[],
-  reservedEnd: number,
-  used: number,
-) {
-  const start = words[first] ?? 0,
-    end = words[first + 1] ?? 0;
-  if (start < reservedEnd || start % 4 || end > used || end <= start) return false;
-  let next = start;
-  for (const [index, length] of lengths.entries()) {
-    const offset = words[first + ([4, 8, 10, 12, 14, 16][index] ?? -1)] ?? 0;
-    if (offset !== next || length < 1 || length > end - next) return false;
-    next = align(next + length);
-  }
-  return next === end;
-}
-function sidednessTailValid(words: Uint32Array, first: number) {
-  const tailBits = (words[first + 11] ?? 0) & 31;
-  if (tailBits === 0) return true;
-  const offset = (words[first + 16] ?? 0) + (words[first + 17] ?? 0) - 1;
-  return (words[offset] ?? 0xffffffff) >>> tailBits === 0;
-}
-function coveragePayloadValid(
-  words: Uint32Array,
-  pointer: number,
-  primitiveCount: number,
-  reserved: number,
-  meshFirst: number,
-) {
-  const layout = SDF_SURFACE_POOL_LAYOUT,
-    count = Math.ceil(primitiveCount / 32);
-  if (
-    pointer < reserved ||
-    pointer % 4 !== 0 ||
-    pointer > meshFirst ||
-    layout.coveragePayloadWords + align(count) > meshFirst - pointer ||
-    words[pointer] !== layout.coverageMagic ||
-    words[pointer + 1] !== primitiveCount ||
-    words[pointer + 2] !== count ||
-    words[pointer + 3] !== 0
-  )
-    return false;
-  const tail = primitiveCount & 31;
-  return (
-    tail === 0 ||
-    (words[pointer + layout.coveragePayloadWords + count - 1] ?? 0xffffffff) >>> tail === 0
-  );
-}
-function coverageValid(words: Uint32Array, first: number, row: number, capacity: number) {
-  const layout = SDF_SURFACE_POOL_LAYOUT,
-    record = SCENE_WORDS + capacity * SDF_SURFACE_ROW_WORDS + row * layout.coverageRecordWords,
-    primitiveCount = words[first + 11] ?? 0,
-    mode = words[record + 2] ?? 0xffffffff,
-    pointer = words[record + 3] ?? 0xffffffff;
-  if (
-    words[first + 3] !== record ||
-    words[record] !== row ||
-    words[record + 1] !== primitiveCount ||
-    mode > 2
-  )
-    return false;
-  if (mode < 2) return pointer === 0;
-  return coveragePayloadValid(
-    words,
-    pointer,
-    primitiveCount,
-    SCENE_WORDS + capacity * (SDF_SURFACE_ROW_WORDS + layout.coverageRecordWords),
-    words[first] ?? 0,
-  );
-}
-function sceneHeaderValid(words: Uint32Array, row: number, instanceCapacity: number) {
-  const capacity = words[2] ?? 0,
-    used = words[3] ?? 0;
-  if (
-    capacity < 1 ||
-    capacity > MAX_ROWS ||
-    words.length > SDF_SURFACE_POOL_MAX_BYTES / 4 ||
-    capacity !== instanceCapacity ||
-    words[0] !== SDF_SURFACE_POOL_MAGIC ||
-    (words[1] !== SDF_SURFACE_POOL_VERSION &&
-      words[1] !== SDF_SURFACE_POOL_LAYOUT.indexedVersion) ||
-    !Number.isInteger(row) ||
-    row < 0 ||
-    row >= capacity ||
-    used > words.length ||
-    used <
-      SCENE_WORDS + capacity * (SDF_SURFACE_ROW_WORDS + SDF_SURFACE_POOL_LAYOUT.coverageRecordWords)
-  )
-    return false;
-  return true;
-}
-/** CPU admission mirror; GPU consumers still need real raw-word/span guards.
- * Extra allocated headroom is allowed, but never treated as published source words. */
-export function validateSdfSurfacePoolHeader(
-  words: Uint32Array,
-  row: number,
-  instanceCapacity: number,
-): Result<void, RayReferenceError> {
-  if (!sceneHeaderValid(words, row, instanceCapacity))
-    return rayReferenceFailure('invalid surface pool scene header or bound allocation');
-  const capacity = words[2] ?? 0,
-    directory = readSdfSceneCandidateDirectory(words);
-  if (!directory.ok) return directory;
-  const used = directory.value?.geometryEnd ?? words[3] ?? 0;
-  const first = SCENE_WORDS + row * SDF_SURFACE_ROW_WORDS;
-  if (
-    words[first + 2] !== 1 ||
-    (words[first + 7] ?? 0xffffffff) > 1 ||
-    ![6, 18, 19].every((offset) => normalCoefficient(words[first + offset] ?? 0xffffffff))
-  )
-    return rayReferenceFailure('surface row is unavailable or has unknown flags or coefficients');
-  const lengths = headerCounts(words, first);
-  if (
-    !lengths ||
-    !checkedSpans(
-      words,
-      first,
-      lengths,
-      SCENE_WORDS +
-        capacity * (SDF_SURFACE_ROW_WORDS + SDF_SURFACE_POOL_LAYOUT.coverageRecordWords),
-      used,
-    ) ||
-    !coverageValid(words, first, row, capacity) ||
-    !sidednessTailValid(words, first)
-  )
-    return rayReferenceFailure('surface row channel counts or spans are not canonical');
-  return ok(undefined);
 }

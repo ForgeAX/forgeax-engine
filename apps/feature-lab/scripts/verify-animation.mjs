@@ -132,7 +132,7 @@ try {
         await page.evaluate(
           async ({ root, slug, enabled }) => {
             const debug = await import(`/@fs/${root}/packages/rhi-debug/dist/index.mjs`);
-            const backend = await import(`/@fs/${root}/packages/rhi-webgpu/dist/index.mjs`);
+            const backend = await import(`/@fs/${root}/packages/rhi-debug/dist/webgpu-adapter/index.mjs`);
             const captured = (await window.__forgeax.captureFrame()).unwrap();
             const tag = `${slug}.${enabled ? 'on' : 'off'}`;
             for (let offset = 0; offset < captured.bytes.length; offset += 1048576) {

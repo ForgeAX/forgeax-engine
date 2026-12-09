@@ -5,7 +5,10 @@ export function cloudRendererParameterNames(
 ): readonly string[] {
   return Object.keys(parameters)
     .sort()
-    .filter((name) => parameters[name]?.kind !== 'static');
+    .filter((name) => {
+      const kind = parameters[name]?.kind;
+      return kind !== 'static' && kind !== 'texture';
+    });
 }
 
 /** Packs the resolved values by `cloudRendererParameterSlots`. */
@@ -54,19 +57,11 @@ export function cloudRendererParameterSlots(
   });
 }
 
-/**
- * The medium of one cooked program variant as kernel WGSL: the author's
- * `evaluateCloudMedium`, the types it is written against, the variant's switches, and
- * `cloud_program_parameters`, which rebuilds `CloudParameters` from the frame's parameter slots.
- * It declares no binding and no entry point; the kernel cloud trace appends its own.
- */
-export function cloudMediumModule(
+function formatCloudModuleWrapper(
   source: string,
   parameters: Readonly<Record<string, CloudParameter>>,
   switches: Readonly<Record<string, boolean>>,
 ): string {
-  if (Object.values(parameters).some((parameter) => parameter.kind === 'texture'))
-    throw new Error('Textureless cloud renderer received texture parameters');
   const slots = cloudRendererParameterSlots(parameters);
   const last = slots[slots.length - 1];
   if (last !== undefined && last.offset + last.width > CLOUD_PROGRAM_PARAMETER_VEC4S * 4)
@@ -89,4 +84,95 @@ fn cloud_program_parameters(data: array<vec4f, ${CLOUD_PROGRAM_PARAMETER_VEC4S}>
   return CloudParameters(${values.length ? values.join(', ') : '0.0'});
 }
 `;
+}
+
+/**
+ * The medium of one cooked program variant as kernel WGSL: the author's
+ * `evaluateCloudMedium`, the types it is written against, the variant's switches, and
+ * `cloud_program_parameters`, which rebuilds `CloudParameters` from the frame's parameter slots.
+ * It declares no binding and no entry point; the kernel cloud trace appends its own.
+ */
+export function cloudMediumModule(
+  source: string,
+  parameters: Readonly<Record<string, CloudParameter>>,
+  switches: Readonly<Record<string, boolean>>,
+): string {
+  if (Object.values(parameters).some((parameter) => parameter.kind === 'texture'))
+    throw new Error('Textureless cloud renderer received texture parameters');
+  return formatCloudModuleWrapper(source, parameters, switches);
+}
+
+function isOneArgEvaluateCloudMedium(source: string): boolean {
+  const match = /\bfn\s+evaluateCloudMedium\s*\(([^)]*)\)/.exec(source);
+  if (match === null) return false;
+  const params = match[1]?.trim() ?? '';
+  if (params.length === 0) return false;
+  let angleDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < params.length; i++) {
+    const ch = params[i];
+    if (ch === '<') angleDepth++;
+    else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1);
+    else if (ch === '(') parenDepth++;
+    else if (ch === ')') parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === ',' && angleDepth === 0 && parenDepth === 0) return false;
+  }
+  return true;
+}
+
+function stripAuthoredProgramBindings(
+  source: string,
+  textureNames: readonly string[],
+): { readonly code: string; readonly samplerName: string | undefined } {
+  let samplerName: string | undefined;
+  const textureSet = new Set(textureNames);
+  const code = source.replace(
+    /@group\(\s*\d+\s*\)\s*@binding\(\s*\d+\s*\)\s*var\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([^;]+);/g,
+    (full, name: string, typeExpr: string) => {
+      const normalizedType = typeExpr.replace(/\s+/g, '');
+      if (normalizedType === 'sampler') {
+        samplerName ??= name;
+        return '';
+      }
+      if (textureSet.has(name) && /^texture_(?:2d|3d)<f32>$/.test(normalizedType)) {
+        return '';
+      }
+      return full;
+    },
+  );
+  return { code, samplerName };
+}
+
+/**
+ * Adapts either an already-wrapped `cloudMediumModule` or raw authored `evaluateCloudMedium` WGSL
+ * (including 1-argument `evaluateCloudMedium(ctx)` and texture/sampler bindings) into the kernel
+ * program medium contract.
+ */
+export function adaptCloudProgramModule(
+  source: string,
+  parameters: Readonly<Record<string, CloudParameter>>,
+  switches: Readonly<Record<string, boolean>>,
+  textureNames: readonly string[],
+): { readonly wgsl: string; readonly samplerName: string | undefined } {
+  const { code: stripped, samplerName } =
+    textureNames.length > 0
+      ? stripAuthoredProgramBindings(source, textureNames)
+      : { code: source, samplerName: undefined };
+  if (/\bfn\s+cloud_program_parameters\s*\(/.test(stripped)) {
+    return {
+      wgsl: stripped,
+      samplerName: textureNames.length > 0 ? (samplerName ?? 'cloudSampler') : undefined,
+    };
+  }
+  let body = stripped;
+  if (isOneArgEvaluateCloudMedium(body)) {
+    body = `${body.replace(/\bfn\s+evaluateCloudMedium\b/, 'fn _authored_evaluateCloudMedium')}
+fn evaluateCloudMedium(ctx: CloudMediumContext, _params: CloudParameters) -> CloudMediumSample {
+  return _authored_evaluateCloudMedium(ctx);
+}`;
+  }
+  return {
+    wgsl: formatCloudModuleWrapper(body, parameters, switches),
+    samplerName: textureNames.length > 0 ? (samplerName ?? 'cloudSampler') : undefined,
+  };
 }

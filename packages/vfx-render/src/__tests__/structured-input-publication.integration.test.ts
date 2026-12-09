@@ -1,7 +1,7 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssetRegistry } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
-import { rhi } from '@forgeax/engine-rhi-null';
+import { rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import {
   createVfxStructuredInputBank,
   ParticleEffectPlayer,

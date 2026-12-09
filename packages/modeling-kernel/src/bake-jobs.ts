@@ -1460,16 +1460,23 @@ export function rustBakeRunFull(
   return ok({ ok: true, value: { ...meta, values } });
 }
 
+// A session handle is only meaningful in the runtime that issued it: handles are counted per
+// WASM instance, so after re-initialization the same number names a different session.
 const bakeSessionRegistry =
   typeof FinalizationRegistry !== 'undefined'
-    ? new FinalizationRegistry<bigint>((handle) => {
-        rustBakeDisposeFull(handle);
-      })
+    ? new FinalizationRegistry<{ wasm: ModelingKernelWasmExports | undefined; handle: bigint }>(
+        (entry) => {
+          if (entry.wasm === undefined) rustBakeDisposeFull(entry.handle);
+          else invokeModelingRpcRaw('rpc.bake.dispose_full', prependU64(entry.handle), entry.wasm);
+        },
+      )
     : undefined;
 
 /** Register a bake session handle for GC cleanup if callers forget to call dispose(). */
 export function registerBakeSessionFinalizer(token: object, handle: bigint): void {
-  bakeSessionRegistry?.register(token, handle, token);
+  const native = getNativeModelingExtensionRegistry()?.has(MODELING_EXTENSION_NAME) === true;
+  const wasm = native ? undefined : getModelingKernelWasm();
+  bakeSessionRegistry?.register(token, { wasm, handle }, token);
 }
 
 /** Unregister a bake session handle once explicitly disposed. */

@@ -9,7 +9,7 @@ description: >-
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-> Pure functions, out-parameter-first, SoA-friendly math. Functions that write output storage require an explicit `out` to reuse caller-owned buffers. Returning the same `out` is allowed; optional/default output allocation is forbidden. Covers `@forgeax/engine-math`.
+> Pure functions, out-parameter-first, SoA-friendly math. Functions that write output storage require an explicit `out` to reuse caller-owned buffers. Returning the same `out` is allowed; optional/default output allocation is forbidden. Covers `@forgeax/engine/math`.
 
 ## Mental model
 
@@ -32,10 +32,10 @@ Namespaces (`vec3` / `mat4` / `quat` / `color` ...) group pure functions with `o
 | `quat.right/up/forward(out, q)` | `=> Vec3` | Local basis vectors expressed in world space: right=q·+X / up=q·+Y / forward=q·−Z. Matches `mat4.getRight/getUp/getForward` and Bevy `Transform::local_x`/`local_y`/`forward`. Use for movement/aiming along local orientation instead of manual `transformVec3(out, q, [0,0,-1])`; unit quaternion input gives unit vectors. |
 | `color.srgbToLinear/linearToSrgb/fromHex/toHex` | out-param / value | Color-space conversion. |
 | `easing.cubicInOut / smoothstep / smootherstep / elasticInOut(t)` | `=> number` | Scalar time remapping, clamped to [0,1]. `cubicInOut` / `smoothstep` / `smootherstep` ease in/out; `elasticInOut` preserves elastic overshoot, like Bevy `EaseFunction`. Use for animation/UI/camera transitions instead of hand-written polynomials; `easing` is an extensible namespace. |
-| `screenToRay(out, sx, sy, vpW, vpH, view, proj)` | `=> Ray` | Screen coordinates to world ray. |
-| `worldToScreen(out, worldPos, viewProj, canvasW, canvasH)` | `=> { onScreen, behind }` | World coordinates to screen pixels; dual of `screenToRay`. |
-| `rayAabbIntersects(ray, aabb)` | `=> RayAabbResult` | Ray/bounding-box intersection. |
-| `rayTriangleIntersects(r, a, b, c)` | `=> RayTriResult` | Double-sided Moller-Trumbore ray/triangle intersection. |
+| `ray.screenToRay(out, sx, sy, vpW, vpH, view, proj)` | `=> Ray` | Screen coordinates to world ray. |
+| `ray.worldToScreen(out, worldPos, viewProj, canvasW, canvasH)` | `=> { onScreen, behind }` | World coordinates to screen pixels; dual of `ray.screenToRay`. |
+| `ray.rayAabbIntersects(r, aabb)` | `=> RayAabbResult` | Ray/bounding-box intersection. |
+| `ray.rayTriangleIntersects(r, a, b, c)` | `=> RayTriResult` | Double-sided Moller-Trumbore ray/triangle intersection. |
 | `mat4.computeViewProj(out, eye, target, up, fov, aspect, near, far)` | `=> Mat4` | Convenience composition: perspective * lookAt, plain numeric parameters, no dependencies. |
 
 > [!NOTE]
@@ -63,100 +63,31 @@ flowchart LR
 
 ## Usage skeleton
 
-```ts
-import { mat4, vec3 } from '@forgeax/engine-math';
-import { GlobalTransform } from '@forgeax/engine-scene';
-
-// read world-space pose off GlobalTransform.world (a live 16-float column-major Float32Array)
-const worldMat = world.get(entity, GlobalTransform).unwrap().world;
-const pos = mat4.getTranslation(vec3.create(), worldMat); // m[12..14]
-const fwd = mat4.getForward(vec3.create(), worldMat);     // -Z basis
-const up = mat4.getUp(vec3.create(), worldMat);           // +Y basis
-
-// out-param idiom: allocate once, reuse across frames
-const tmp = vec3.create();
-vec3.scale(tmp, fwd, 5);          // tmp = fwd * 5
-vec3.add(pos, pos, tmp);          // pos = pos + tmp (writes into pos, returns it)
-```
-
-```ts
-import { screenToRay, rayAabbIntersects, ray as rayNs } from '@forgeax/engine-math';
-
-const r = screenToRay(rayNs.create(new Float32Array(6)), mouseX, mouseY, vpW, vpH, viewMat, projMat);
-const hit = rayAabbIntersects(r, entityAabb); // hit.hit -> boolean
-```
-
-```ts
-import { ray, mat4, vec2 } from '@forgeax/engine-math';
-
-// world -> screen: project a 3D point to pixels, y-down from top-left.
-const vp = mat4.computeViewProj(mat4.create(), eye, target, up, fovY, aspect, 0.1, 100);
-const out = vec2.create();
-const r = ray.worldToScreen(out, worldPos, vp, canvasW, canvasH);
-if (r.onScreen && !r.behind) {
-  // out[0], out[1] are valid pixels for DOM overlays or HUD anchors.
-}
-```
-
-```ts
-import { pickVertexOnEntity, pickVertex } from '@forgeax/engine-picking';
-
-// propagateTransforms must have run for this frame (D-9 precondition).
-propagateTransforms(world);
-
-// Nearest vertex on one entity; omitted limit -> VertexHit|undefined.
-const hit = pickVertexOnEntity(world, cameraEntity, sx, sy, w, h, entity);
-if (hit) {
-  // hit.worldPos / vertexIndex / screenDist / worldDist / deformed
-}
-
-// Whole-scene query with limit -> VertexHit[], ascending screenDist.
-const candidates = pickVertex(world, cameraEntity, sx, sy, w, h, { limit: 5 });
-```
+See the compiled end-to-end example in [`math-picking.ts`](../../packages/engine/examples/math-picking.ts), covering `GlobalTransform.world` pose reads (`mat4.getTranslation/getForward/getUp`), reusable out-parameter vector math, `ray.screenToRay` + `ray.rayAabbIntersects`, `mat4.computeViewProj` + `ray.worldToScreen`, and `propagateTransforms` + `pickVertexOnEntity` / `pickVertex`.
 
 > [!NOTE]
 > `pickTriangle` and `pickVertex*` read CPU mesh geometry. Loading a scene with `{ usage: 'render' }` (the `game-3d` template default) releases CPU vertex/index buffers after upload, so `pickTriangle` returns `{ status: 'unavailable', reason: 'cpu-geometry-unavailable' }`. Omit `{ usage: 'render' }` or load pickable meshes with default usage.
 
 ## worldToScreen: world coordinates to screen pixels
 
-`ray.worldToScreen` is the dual of `screenToRay`: project a world-space 3D point back to screen pixels. It computes `mat4 * vec4` internally to preserve pre-division `w`; `projectPoint` discards `w` and cannot be reused.
-
-```ts
-import { ray, mat4 } from '@forgeax/engine-math';
-
-const vp = mat4.computeViewProj(mat4.create(), eye, target, up, fovY, aspect, near, far);
-const out = vec2.create();
-const result = ray.worldToScreen(out, worldPos, vp, canvas.width, canvas.height);
-// result.onScreen -- NDC xyz are all inside clip space.
-// result.behind -- behind the camera (w < 0); out is meaningless.
-// !onScreen && !behind: outside the frustum but in front; out remains valid for screen-edge clamping.
-```
+`ray.worldToScreen(out, worldPos, vp, canvasW, canvasH)` is the dual of `ray.screenToRay`: project a world-space 3D point back to screen pixels (see [`math-picking.ts`](../../packages/engine/examples/math-picking.ts)). It computes `mat4 * vec4` internally to preserve pre-division `w`; `projectPoint` discards `w` and cannot be reused.
 
 - **Out parameter**: the first argument is `Vec2`, written with y-down, top-left pixel coordinates: `px = (ndc.x * 0.5 + 0.5) * w`, `py = (1 - (ndc.y * 0.5 + 0.5)) * h`.
-- **Plain-data flags**: returns `{ onScreen: boolean, behind: boolean }`.
+- **Plain-data flags**: returns `{ onScreen: boolean, behind: boolean }`. When `behind` is true (`w < 0`), `out` is meaningless; when `!onScreen && !behind`, `out` remains valid for screen-edge clamping.
 - **Degenerate canvas**: `canvasW <= 0 || canvasH <= 0` returns `{ onScreen: false, behind: false }`, leaving `out` unchanged.
-- **Barrel import**: `import { ray } from '@forgeax/engine-math'; ray.worldToScreen(...)`; symmetric with the `screenToRay` namespace.
+- **Namespace import**: `import { ray } from '@forgeax/engine/math'; ray.worldToScreen(...)`; symmetric with `ray.screenToRay`.
 
 ## computeViewProj: perspective and view composition
 
-`mat4.computeViewProj` composes `mat4.perspective * mat4.lookAt` using plain numbers and Vec3Like arguments. It has no runtime POD dependency and follows the abstraction of `lookAt` / `perspective` (charter P4).
+`mat4.computeViewProj(out, eye, target, up, fovYRadians, aspect, near, far)` composes `mat4.perspective * mat4.lookAt` using plain numbers and `Vec3Like` arguments without coupling to engine components (see [`math-picking.ts`](../../packages/engine/examples/math-picking.ts)).
 
-```ts
-const vp = mat4.computeViewProj(mat4.create(), eye, target, up, fovY, aspect, near, far);
-// Equivalent to:
-// const view = mat4.lookAt(mat4.create(), eye, target, up);
-// const proj = mat4.perspective(mat4.create(), fovY, aspect, near, far);
-// const vp = mat4.multiply(mat4.create(), proj, view);
-```
-
-- **Signature**: `computeViewProj(out, eye, target, up, fovYRadians, aspect, near, far): Mat4`.
 - **Out-parameter style**: writes and returns the first argument.
-- **Composition**: a convenience operation, identified in JSDoc; internally `lookAt` + `perspective`, then `multiply`.
-- **Typical use**: supply `worldToScreen` for 3D-to-2D projection, without coupling to engine components.
+- **Composition**: convenience equivalent of `lookAt` + `perspective` + `multiply`.
+- **Typical use**: supply `ray.worldToScreen` for 3D-to-2D projection, without coupling to engine components.
 
 ## Screen picking: vertex queries (pickVertex / pickVertexOnEntity)
 
-> Vertex picking queries without editing. Import from `@forgeax/engine-runtime`; it composes `rayTriangleIntersects` and `screenToRay`.
+> Vertex picking queries without editing. Import from `@forgeax/engine/picking`; it composes `rayTriangleIntersects` and `screenToRay`.
 
 | Function / type | Form | Purpose |
 |:--|:--|:--|
@@ -172,32 +103,20 @@ const vp = mat4.computeViewProj(mat4.create(), eye, target, up, fovY, aspect, ne
 
 **Degenerate input**: skip triangle-strip, line, and point submeshes; only triangle-list participates. Without indices, use successive triples. Skip Uint16Array positions, matching `computeAABB`; exclude NaN/Inf vertices. Empty meshes return `undefined` / `[]`.
 
-**Errors**: reuse `PickError`; the only thrown error is `camera-component-missing`. Missing/empty/degraded vertices return `undefined` / `[]` as recoverable misses without interrupting batch queries.
-
-```ts
-import { pickVertexOnEntity, pickVertex, type VertexHit } from '@forgeax/engine-picking';
-
-const hit = pickVertexOnEntity(world, cameraEntity, sx, sy, w, h, entity);
-if (hit) {
-  const { entity, vertexIndex, worldPos, screenDist, worldDist, deformed } = hit;
-  // worldPos: Vec3Like (Float32Array-like), world-space coords
-  // deformed: true when mesh is Morph/Skin evaluated -> worldPos is current pose
-}
-```
+**Errors**: reuse `PickError`; the only thrown error is `camera-component-missing`. Missing/empty/degraded vertices return `undefined` / `[]` as recoverable misses without interrupting batch queries. See [`math-picking.ts`](../../packages/engine/examples/math-picking.ts) for `pickVertexOnEntity` and `pickVertex`.
 
 ## Pitfalls
 
 - **Out parameters overwrite buffers**: `vec3.add(out, a, b)` writes and returns `out`. `const c = vec3.add(a, a, b)` overwrites `a`; use a separate buffer to preserve it.
 - **Column-major layout**: `GlobalTransform.world` matches GPU/WGSL `mat4x4<f32>`; translation is column 3 (`world[12..14]`). A newly spawned `GlobalTransform` with `data: {}` is identity before its first propagation, not uninitialized data.
-- **Silent degenerate fallback**: invalid math input (zero-length normalization, perspective division with `w'=0`) falls back to safe values such as `(0,0,0)` without throwing. Callers own guards; this thin math layer prioritizes performance over charter P3. See the README's degenerate-input table.
+- **Silent degenerate fallback**: invalid math input (zero-length normalization, perspective division with `w'=0`) falls back to safe values such as `(0,0,0)` without throwing. Callers own guards for hot-path performance; see the README's degenerate-input table.
 - **Check `worldToScreen.behind`** before screen-edge clamping: when true, `out` is meaningless and can project behind-camera points into an opposite quadrant.
 - **Run `propagateTransforms` before vertex picking**, as with `pick()`. Queries read `GlobalTransform.world` directly without propagation; newly spawned entities otherwise retain identity and yield incorrect `worldPos` without crashing.
 - **Current CPU pose only**: vertex and triangle queries share Morph-then-Skin projection. Unavailable vertex poses yield no candidates; use `pickTriangle` for a structured unavailable result. Propagate joints first. Custom shaders, displacement and alpha coverage are not reconstructed.
-- For higher-level rendering/picking symptoms, see [`forgeax-engine-debug`](../forgeax-engine-debug/SKILL.md).
+- For GPU rendering anomalies, see [`forgeax-engine-rhi-debug`](../forgeax-engine-rhi-debug/SKILL.md).
 
 ## Further reading
 
-- Namespace/function quick reference, naming, degenerate-input policy, and three NDC projection modes: `packages/math/README.md`; README and `count-math-exports.mjs` own export counts.
-- Pose helpers (`getTranslation/getForward/getUp/getRight`): `packages/math/src/mat4.ts`.
-- Picking (`screenToRay` / `rayAabbIntersects` / `rayTriangleIntersects` / `mat4.unproject` / `worldToScreen`): `packages/math/src/ray.ts` and `packages/math/src/mat4.ts`; runtime `pick(...)`: `packages/runtime/README.md` Picking; vertex helpers: Vertex Picking.
-- Derived `GlobalTransform.world` contract: `packages/runtime/README.md`, Transform: local TRS + world mat4.
+- Namespace/function quick reference, naming, degenerate-input policy, and NDC projection modes: [`packages/math/README.md`](../../packages/math/README.md).
+- Picking (`pick`, `pickTriangle`, `pickVertex`, `pickVertexOnEntity`): [`packages/picking/README.md`](../../packages/picking/README.md).
+- Derived `GlobalTransform.world` contract: [`packages/scene/README.md`](../../packages/scene/README.md).

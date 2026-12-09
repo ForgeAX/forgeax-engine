@@ -23,6 +23,7 @@ export {
   type AssetOutputProduct,
 } from './scriptable-pack.js';
 export {
+  BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS,
   createAssetOutputProducerRegistry,
   createSceneAssetOutputProducer,
   materialAssetOutputProducer,

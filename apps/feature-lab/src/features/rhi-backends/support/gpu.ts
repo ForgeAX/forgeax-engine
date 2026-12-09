@@ -1,5 +1,5 @@
 import type { Buffer, RhiDevice, ShaderModule } from '@forgeax/engine/rhi';
-import { createShaderModule, rhi } from '@forgeax/engine/rhi-webgpu';
+import { createShaderModule, rhi } from '@forgeax/engine/rhi-debug/webgpu-adapter';
 import type { CheckList } from '../../../lab/feature';
 
 export interface WebGpuDevice {

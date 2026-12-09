@@ -5,8 +5,6 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { AmbientOcclusion } from '../../components/ambient-occlusion';
@@ -25,18 +23,7 @@ import { ScreenSpaceReflection } from '../../components/screen-space-reflection'
 import { Materials } from '../../materials';
 import { VolumetricFog } from '../../volume/component';
 import { KernelRenderHost } from '../kernel-render-host';
-
-async function createDawnKernel() {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
-  return kernel;
-}
+import { createOwnedHeadlessKernel as createDawnKernel } from './owned-kernel.fixture';
 
 function meanLuma(pixels: Uint8Array): number {
   let sum = 0;
@@ -177,8 +164,8 @@ describe('KernelRenderHost Wave M2B-1 ECS auto-wiring [dawn-metal-gpu]', () => {
       expect(tsrNames).toContain('kernel.atmosphere-sky');
       expect(tsrNames).toContain('kernel.gtao');
       expect(tsrNames).toContain('kernel.ssr');
-      expect(tsrNames).toContain('kernel.taa');
-      expect(tsrNames).toContain('kernel.volumetric-media');
+      expect(tsrNames).toContain('kernel.tsr');
+      expect(tsrNames).toContain('kernel.volumetric-fog');
 
       const rbTsr = (await host.readbackTicket(4101)).unwrap();
       expect(meanLuma(rbTsr.pixels)).toBeGreaterThan(20);

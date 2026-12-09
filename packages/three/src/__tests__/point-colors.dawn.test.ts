@@ -11,6 +11,7 @@ for (const mode of pointColorModes)
     const renderer = new WebGPURenderer({
       canvas: surface.canvas as unknown as OffscreenCanvas,
       forgeax: {
+        headless: true,
         bundler: {
           shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()),
         },

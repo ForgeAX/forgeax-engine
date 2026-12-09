@@ -1033,13 +1033,30 @@ pub(crate) fn build_inline_layout_into(
             .and_then(|parent_id| nodes[parent_id].primary_styles())
     });
 
-    let parley_style = root_node_style
-        .as_ref()
-        .map(|s| stylo_to_parley::style(inline_context_root_node_id, s))
-        .unwrap_or_else(|| parley::TextStyle {
+    let parley_style = if let Some(ref s) = root_node_style {
+        let style_ptr = std::ptr::from_ref(&**s) as usize;
+        if let Some((cached_ptr, cached_id, ref cached_style)) = text_layout.cached_root_style {
+            if cached_ptr == style_ptr && cached_id == inline_context_root_node_id {
+                cached_style.clone()
+            } else {
+                let fresh = stylo_to_parley::style(inline_context_root_node_id, s);
+                text_layout.cached_root_style =
+                    Some((style_ptr, inline_context_root_node_id, fresh.clone()));
+                fresh
+            }
+        } else {
+            let fresh = stylo_to_parley::style(inline_context_root_node_id, s);
+            text_layout.cached_root_style =
+                Some((style_ptr, inline_context_root_node_id, fresh.clone()));
+            fresh
+        }
+    } else {
+        text_layout.cached_root_style = None;
+        parley::TextStyle {
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
-        });
+        }
+    };
 
     // Create a parley tree builder
     let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);

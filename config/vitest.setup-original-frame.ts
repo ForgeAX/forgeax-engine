@@ -10,7 +10,7 @@ async function prepareRecorder() {
   try {
     const [{ attachRecorder }, webgpu, { ok }] = await Promise.all([
       import('@forgeax/engine-rhi-debug'),
-      import('@forgeax/engine-rhi-webgpu'),
+      import('@forgeax/engine-rhi-debug/webgpu-adapter'),
       import('@forgeax/engine-types'),
     ]);
     const attached = attachRecorder(webgpu);

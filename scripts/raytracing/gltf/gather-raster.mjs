@@ -15,7 +15,7 @@ import {
   readbackTexturePixels,
   tapeDigest,
 } from '../../../packages/rhi-debug/dist/index.mjs';
-import * as gpu from '../../../packages/rhi-webgpu/dist/index.mjs';
+import * as gpu from '../../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 import { readBuffer } from '../scene/render.mjs';
 
 // Offline stage carrier. Each output pixel is one explicitly sampled raster

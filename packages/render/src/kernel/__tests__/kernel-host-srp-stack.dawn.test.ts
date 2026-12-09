@@ -1,19 +1,15 @@
 // Dual-backend E2E integration test for unified KernelRenderHost + full SRP feature stack
 // (AtmosphereSky, GTAO, SSR, VolumetricFog, VFX multi-emitter, DebugDrawSource bridge, TAA, SMAA)
-// driving a real ECS World across BOTH Dawn WebGPU (`rhi-replay`) and Native Rust wgpu (Metal).
+// driving a real ECS World across BOTH Dawn WebGPU (the WASM kernel on its own device) and Native Rust wgpu (Metal).
 
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
-import {
-  createRenderKernel,
-  type RenderKernelExecutionTarget,
-} from '@forgeax/engine-render-kernel';
+import type { RenderKernelExecutionTarget } from '@forgeax/engine-render-kernel';
 import {
   createNativeRenderKernel,
   isNativeRenderKernelAvailable,
 } from '@forgeax/engine-render-kernel/native';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { Camera, perspective } from '../../components/camera';
@@ -23,6 +19,7 @@ import { MeshRenderer } from '../../components/mesh-renderer';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
 import { Materials } from '../../materials';
 import { KernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 
 interface BackendFixture {
   readonly kind: 'dawn' | 'native';
@@ -31,14 +28,7 @@ interface BackendFixture {
 }
 
 async function createDawnFixture(): Promise<BackendFixture> {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   return {
     kind: 'dawn',
     kernel,
@@ -62,7 +52,7 @@ async function createNativeFixture(): Promise<BackendFixture | undefined> {
 }
 
 const BACKENDS = [
-  { label: 'dawn-rhi-replay', create: createDawnFixture },
+  { label: 'dawn-wgpu-wasm', create: createDawnFixture },
   { label: 'native-rust-wgpu', create: createNativeFixture },
 ] as const;
 

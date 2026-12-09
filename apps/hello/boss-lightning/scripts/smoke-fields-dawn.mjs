@@ -9,17 +9,16 @@ import { World } from '@forgeax/engine-ecs';
 import { encodePng } from '@forgeax/engine-image/png';
 import { buildProfileModel, createProfiler } from '@forgeax/engine-profiler';
 import {
-  attachRecorder,
   buildFrameModel,
   buildResourceLifecycle,
   decodeTape,
+  kernelDeviceRecorder,
   openReplay,
   readbackImage,
-  replayDeviceRequest,
+  requestReplayBackend,
   tapeDigest,
   toRgba8,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { VFX_PARTICLE_CORE_LAYOUT, vfxParticleCoreField } from '@forgeax/engine-vfx';
@@ -143,9 +142,17 @@ const bufferName = (label) => {
   } catch {}
   return label ?? '';
 };
+// Counted on the device itself, before a recorder wraps it: a wrapper installed after the
+// recorder would also see the recorder forwarding each submission.
+let queueSubmissions = 0;
 const instrumentDevice = (device) => {
   if (instrumentedDevice !== undefined) return;
   instrumentedDevice = device;
+  const nativeSubmit = device.queue.submit.bind(device.queue);
+  device.queue.submit = (commands) => {
+    queueSubmissions++;
+    return nativeSubmit(commands);
+  };
   if (!performanceRun) {
     const entryPoints = new WeakMap();
     const createPipeline = device.createComputePipeline.bind(device);
@@ -270,14 +277,7 @@ navigator.gpu.requestAdapter = async (...args) => {
   };
   return adapter;
 };
-const recorder = performanceRun ? undefined : unwrap(attachRecorder(webgpu));
-const rhi =
-  recorder === undefined
-    ? webgpu.rhi
-    : Object.assign(Object.create(recorder.backend.rhi), {
-        createShaderModule: recorder.backend.createShaderModule,
-        createShaderModuleImmediate: recorder.backend.createShaderModuleImmediate,
-      });
+const recording = performanceRun ? undefined : kernelDeviceRecorder();
 const host = createVfxRuntimeHost({ camera: fieldCamera });
 if (performanceRun) {
   const extract = host.feature.extract.bind(host.feature);
@@ -294,13 +294,11 @@ const profiler = performanceRun ? createProfiler() : undefined;
 const constructionStart = performance.now();
 const assembly = unwrap(
   await createKernelCompatRenderer(shim.mockCanvas, { features: [host.feature],
-      rhi,
       ...(profiler ? { profiler } : {}),
-      ...(recorder
-        ? { rhiInstrumentation: { resolveSurfaceDevice: recorder.backend.unwrapDeviceForSurface } }
-        : { gpuPassTiming: {} }), bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(dist,'shaders/manifest.json')) } }),
+      ...(recording ? { gpuDeviceObserver: recording.observer } : { gpuPassTiming: {} }), bundler: { shaderManifestUrl: processShaderManifestUrl(resolve(dist,'shaders/manifest.json')) } }),
 );
 const { renderer, assets } = assembly;
+const recorder = recording?.recorder;
 const world = new World({ assets });
 const device = shim.sharedDevice;
 const coldRendererMs = performance.now() - constructionStart;
@@ -344,13 +342,8 @@ const profileSession = profiler
   ? unwrap(profiler.startCapture({ frameLimit: limit, eventLimit: 20000, detail: 'nested' }))
   : undefined;
 const frames = [];
-let simulationTicks = 0,
-  queueSubmissions = 0;
-const nativeSubmit = device.queue.submit.bind(device.queue);
-device.queue.submit = (commands) => {
-  queueSubmissions++;
-  return nativeSubmit(commands);
-};
+let simulationTicks = 0;
+queueSubmissions = 0;
 const sceneEffectEmitterCount = () => (key === 'shared' ? 2 : 1);
 let tapeBytes;
 const readNativeBuffer = async (buffer, size) => {
@@ -633,19 +626,13 @@ try {
     assert(particles);
     const field = update.bindings.find((b) => b.binding === 17);
     assert.equal(field !== undefined, key !== 'off');
-    const adapter = unwrap(await webgpu.rhi.requestAdapter());
-    const replayDevice = unwrap(
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits)),
-    );
-    const nativeReplayDevice = unwrap(replayDevice.nativeDevice());
+    const replayDevice = unwrap(await requestReplayBackend(tape, navigator.gpu));
+    const nativeReplayDevice = replayDevice.gpuDevice;
     assert.notEqual(nativeReplayDevice, device, 'replay must use a fresh physical device');
     let replay;
     try {
       replay = unwrap(
-        await openReplay(tape, {
-          device: replayDevice,
-          createShaderModule: webgpu.createShaderModule,
-        }),
+        await openReplay(tape, replayDevice),
       );
       const read = unwrap(await replay.readResourceAtWork(particles.resourceId, update.workIndex));
       writeFileSync(resolve(output, 'fresh-replay-core.bin'), read.bytes);

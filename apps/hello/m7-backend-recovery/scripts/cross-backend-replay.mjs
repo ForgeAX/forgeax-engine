@@ -7,8 +7,8 @@ import { buildFrameModel, decodeTape, openReplay, replayDeviceRequest } from '@f
 import {
   createShaderModule as createNullShaderModule,
   rhi as nullRhi,
-} from '@forgeax/engine-rhi-null';
-import { createShaderModule, disposeDevice, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+} from '@forgeax/engine-rhi-debug/null-adapter';
+import { createShaderModule, disposeDevice, rhi as webgpuRhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { teardownDawnInstance } from '../../../../scripts/lib/dawn-teardown.mjs';
 
 

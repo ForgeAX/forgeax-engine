@@ -364,9 +364,9 @@ export function wechatHostSource(
   const assembly = nativeHostSource(appOptions, { target: 'wechat', rhiDebug, cpuProfile });
   return `import { createWechatPlatform, createWechatWasmHost, createWechatWgpuHost, createWechatInputBackend, createWechatAudioBackend, createWechatPackageFetcher, createWechatRecordStore, createWechatFileStore } from '@forgeax/engine/platform-wechat';
 import { inspectUi } from '@forgeax/engine/ui';
-import { ensureReady, rhi } from '@forgeax/engine/rhi-wgpu';
+import { ensureKernelModuleReady as ensureReady } from '@forgeax/engine/render-kernel';
 import * as nativeWgpu from ${JSON.stringify(resolve(native, 'wgpu-native.mjs'))};
-${rhiDebug ? "import { attachRecorder } from '@forgeax/engine/rhi-debug';\nimport { createRhiCapture, createRhiInstrumentation } from '@forgeax/engine/app';\nimport { createShaderModule, createShaderModuleImmediate } from '@forgeax/engine/rhi-wgpu';" : ''}
+${rhiDebug ? "import { createKernelDeviceRecorder, createRhiCapture } from '@forgeax/engine/app';" : ''}
 ${cpuProfile ? "import { createProfiler } from '@forgeax/engine/profiler';" : ''}
 import { inspectPluginFiber } from '@forgeax/engine/plugin';
 import { audioBackendPlugin, audioPlugin } from '@forgeax/engine/audio';
@@ -501,7 +501,7 @@ async function boot(identity, reload) {
   startup.bindInput(enabled => input.setInputAllowed?.(enabled));
   advance('wgpu');
   await ensureReady({ initFn: async () => { await nativeWgpu.initializeNativeWgpu(wgpuHost ??= createWechatWgpuHost(native, 'payload/wasm/wgpu.wasm.br', [canvas]).unwrap()); return nativeWgpu; } });
-  ${rhiDebug ? `const recorder = value(attachRecorder({ rhi, createShaderModule, createShaderModuleImmediate })); releases.push(async () => value(await recorder.dispose())); const rhiCapture = createRhiCapture(recorder);` : ''}
+  ${rhiDebug ? `const recording = createKernelDeviceRecorder(() => undefined, async () => { throw new Error('a WeChat kernel has no WebGPU device to record'); }); releases.push(async () => value(await recording.attachment.dispose())); const rhiCapture = createRhiCapture(recording.attachment);` : ''}
   advance('graphics');
   ${assembly.graphics}
   releases.push(() => graphics.renderer.dispose());

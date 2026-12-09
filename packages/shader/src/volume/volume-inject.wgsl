@@ -16,8 +16,21 @@ struct View {
   temporalPreviousViewProj : mat4x4<f32>, temporalProjection : vec4<f32>, temporalPreviousCameraPos : vec4<f32>,
 };
 
+#ifdef VOLUME_KERNEL_PIPELINE
+struct VolumeShadowAtlasParams {
+  // x: cols, y: rows, z: dirCascadeCount, w: hasShadow (0|1)
+  atlas : vec4<f32>,
+  // Spot shadow tile index [0..3] -> atlas tile slot index (< 0 means unshadowed)
+  spotSlots : vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> view : View;
+@group(0) @binding(1) var shadowMap : texture_depth_2d;
+@group(0) @binding(2) var shadowSampler : sampler_comparison;
+#else
 @group(0) @binding(3) var shadowMap : texture_depth_2d_array;
 @group(0) @binding(4) var shadowSampler : sampler_comparison;
+#endif
 
 struct VolumeParams {
   bounds_min : vec4<f32>,
@@ -40,6 +53,14 @@ struct ClusterUniform {
 };
 
 struct VolumeSet { scene : VolumeParams, members : array<VolumeParams, 11>, };
+#ifdef VOLUME_KERNEL_PIPELINE
+@group(0) @binding(3) var<uniform> volume_set : VolumeSet;
+var<private> volume_params : VolumeParams;
+@group(0) @binding(4) var volume_froxel : texture_storage_2d_array<rgba8unorm, write>;
+@group(0) @binding(5) var<storage, read> light_data : array<DirectLightSlot>;
+@group(0) @binding(6) var<uniform> cluster_uniform : ClusterUniform;
+@group(0) @binding(7) var<uniform> shadow_atlas : VolumeShadowAtlasParams;
+#else
 @group(0) @binding(5) var<uniform> volume_set : VolumeSet;
 var<private> volume_params : VolumeParams;
 @group(0) @binding(6) var volume_froxel : texture_storage_2d_array<rgba8unorm, write>;
@@ -47,6 +68,7 @@ var<private> volume_params : VolumeParams;
 @group(0) @binding(8) var<uniform> cluster_uniform : ClusterUniform;
 @group(0) @binding(9) var spotShadowMap : texture_depth_2d_array;
 @group(0) @binding(0) var<uniform> view : View;
+#endif
 
 fn reconstruct_world(uv : vec2<f32>, depth : f32) -> vec3<f32> {
   // WebGPU NDC depth is already [0, 1]; only XY needs the [-1, 1] remap.
@@ -78,6 +100,32 @@ fn camera_view_depth(world_position : vec3<f32>) -> f32 {
   return select(max(clip.w, 0.0), max(orthographic_depth, 0.0), view.temporalProjection.z >= 0.5);
 }
 
+#ifdef VOLUME_KERNEL_PIPELINE
+fn sample_tiled_shadow_atlas(tile_uv : vec2<f32>, atlas_slot : u32, ref_depth : f32) -> f32 {
+  if (shadow_atlas.atlas.w < 0.5) { return 1.0; }
+  let cols_u = max(u32(round(shadow_atlas.atlas.x)), 1u);
+  let rows_f = max(shadow_atlas.atlas.y, 1.0);
+  let cols_f = f32(cols_u);
+  let col = f32(atlas_slot % cols_u);
+  let row = f32(atlas_slot / cols_u);
+  let rect_min = vec2<f32>(col / cols_f, row / rows_f);
+  let rect_size = vec2<f32>(1.0 / cols_f, 1.0 / rows_f);
+  let dims = max(vec2<f32>(textureDimensions(shadowMap, 0)), vec2<f32>(1.0));
+  let texel = 1.0 / dims;
+  let uv_lo = rect_min + texel;
+  let uv_hi = rect_min + rect_size - texel;
+  let center_uv = clamp(rect_min + tile_uv * rect_size, uv_lo, uv_hi);
+  var lit = 0.0;
+  for (var dy = -1i; dy <= 1i; dy = dy + 1i) {
+    for (var dx = -1i; dx <= 1i; dx = dx + 1i) {
+      let sample_uv = clamp(center_uv + vec2<f32>(f32(dx), f32(dy)) * texel, uv_lo, uv_hi);
+      lit = lit + textureSampleCompareLevel(shadowMap, shadowSampler, sample_uv, ref_depth);
+    }
+  }
+  return lit * (1.0 / 9.0);
+}
+#endif
+
 fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
   if (view.cascadeCount < 1.0) { return 1.0; }
   let count = u32(max(view.cascadeCount, 1.0));
@@ -97,6 +145,10 @@ fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
   let projected = clip.xyz / max(abs(clip.w), 1e-5);
   let tile_uv = vec2<f32>(projected.x * 0.5 + 0.5, -projected.y * 0.5 + 0.5);
   if (!(tile_uv.x >= 0.0 && tile_uv.x <= 1.0 && tile_uv.y >= 0.0 && tile_uv.y <= 1.0 && projected.z >= 0.0 && projected.z <= 1.0)) { return 1.0; }
+#ifdef VOLUME_KERNEL_PIPELINE
+  let ref_depth = clamp(projected.z - max(view.depthBias, 0.0015), 0.0, 1.0);
+  return sample_tiled_shadow_atlas(tile_uv, layer, ref_depth);
+#else
   let shadow_size = vec2<f32>(textureDimensions(shadowMap, 0));
   let filter_profile = clamp(u32(round(view.directionalShadowFilter.x)), 1u, 6u);
   if (filter_profile == 6u) {
@@ -117,6 +169,7 @@ fn volume_cascade(world_position : vec3<f32>, view_depth : f32) -> f32 {
     shadowMap, shadowSampler, tile_uv, i32(layer), 1.0 / shadow_size, projected.z,
     0.0, view.depthBias, 1.0, volume_kernel,
   );
+#endif
 }
 
 fn shadowAtlasTile(light : DirectLightSlot) -> i32 {
@@ -160,11 +213,18 @@ fn spot_shadow_visibility_at(world_position : vec3<f32>) -> f32 {
   if (any(local_uv < vec2<f32>(0.0)) || any(local_uv > vec2<f32>(1.0)) || projected.z < 0.0 || projected.z > 1.0) {
     return 1.0;
   }
+#ifdef VOLUME_KERNEL_PIPELINE
+  let raw_atlas_slot = shadow_atlas.spotSlots[tile];
+  if (raw_atlas_slot < 0.0) { return 1.0; }
+  let ref_depth = clamp(projected.z - max(abs(light.auxiliary.x), 0.0015), 0.0, 1.0);
+  return sample_tiled_shadow_atlas(local_uv, u32(round(raw_atlas_slot)), ref_depth);
+#else
   let shadow_size = vec2<f32>(textureDimensions(spotShadowMap, 0));
   return sample_shadow_2d_punctual(
     spotShadowMap, shadowSampler, local_uv, i32(tile), 1.0 / shadow_size, projected.z + light.auxiliary.x,
     f32(max((light.metadata.x >> 8u) & 0xffu, 1u)), local_uv * shadow_size, vec2<f32>(1.0),
   );
+#endif
 }
 
 fn shadow_visibility_at(world_position : vec3<f32>) -> f32 {

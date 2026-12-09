@@ -7,15 +7,15 @@ import {
   type Renderer,
 } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type EncodedTape,
+  kernelDeviceRecorder,
   type RecorderAttachment,
   summarizeFrame,
   tapeDigest,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import type * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import {
   ParticleEffectPlayer,
@@ -90,20 +90,45 @@ export function observeVfxGpu(gpu: GPU) {
   return { provider, adapters };
 }
 
+/**
+ * RHI Debug and device evidence for a renderer whose kernel owns its device: pass `observer`
+ * as the renderer's `gpuDeviceObserver`; `recorder` exists once the renderer does.
+ */
 export function createVfxEvidenceBackend(loader: unknown) {
-  const observed = observeVfxGpu(navigator.gpu);
-  const recorder = attachRecorder({
-    ...webgpu,
-    rhi: {
-      ...webgpu.rhi,
-      requestAdapter: (options) =>
-        webgpu.requestAdapterFrom(
-          observed.provider,
-          options ?? { powerPreference: 'high-performance' },
-        ),
+  const recording = kernelDeviceRecorder();
+  const devices: unknown[] = [];
+  return {
+    observer: {
+      async deviceCreated(device: GPUDevice) {
+        const info = (device as GPUDevice & { readonly adapterInfo?: GPUAdapterInfo }).adapterInfo;
+        const errors: { name: string; message: string }[] = [];
+        device.addEventListener('uncapturederror', (event) => {
+          errors.push({ name: event.error.constructor.name, message: event.error.message });
+        });
+        devices.push({
+          ordinal: devices.length,
+          info:
+            info === undefined
+              ? undefined
+              : {
+                  vendor: info.vendor,
+                  architecture: info.architecture,
+                  device: info.device,
+                  description: info.description,
+                },
+          features: [...device.features],
+          limits: numericLimits(device.limits),
+          errors,
+        });
+        await recording.observer.deviceCreated(device);
+      },
     },
-  }).unwrap();
-  return { recorder, metadata: () => ({ loader, adapters: observed.adapters }) };
+    get recorder() {
+      return recording.recorder;
+    },
+    metadata: () => ({ loader, devices }),
+    dispose: () => recording.dispose(),
+  };
 }
 
 export interface VfxFrameDiagnostics {

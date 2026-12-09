@@ -237,6 +237,27 @@ impl NativeRenderKernelHandle {
             )
             .map_err(map_err)
     }
+
+    pub(crate) fn queue_ui_compositor_raster(
+        &self,
+        revision: u32,
+        pending: forgeax_render_kernel_wgpu::PendingUiCompositorRaster,
+    ) -> Result<()> {
+        self.rt()?
+            .queue_vello_compositor_raster(revision, pending)
+            .map_err(map_err)
+    }
+
+    pub(crate) fn queue_ui_compositor_only(
+        &self,
+        id: u32,
+        revision: u32,
+        plan: forgeax_render_kernel_wgpu::UiCompositorPlan,
+    ) -> Result<()> {
+        self.rt()?
+            .queue_vello_compositor_only(id, revision, plan)
+            .map_err(map_err)
+    }
 }
 
 #[napi]

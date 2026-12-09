@@ -15,8 +15,7 @@ import {
   MeshRenderer,
   type RenderResult,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
 import { buildTerrainAssets } from '@forgeax/engine-terrain/cook';
@@ -28,7 +27,6 @@ import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixt
 import { createMaterialPackCooker } from '../../../shader-compiler/src/material/pack-cooker';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { luminanceRgba16f } from './contact-shadow.fixture';
-import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { shadowTestManifestUrl } from './shadow-test-manifest.fixture';
 
@@ -62,13 +60,15 @@ it.each([
   timeout: 900_000,
 }, async ({ receiver, renderPath, cascades }) => {
   const artifactDir = process.env.TERRAIN_NEAR_ARTIFACT_DIR;
-  const recorder = artifactDir === undefined ? undefined : attachRecorder(webgpu).unwrap();
-  const target = offscreenCanvas(SIZE);
-  const host = await createKernelCompatRenderer(target.canvas, {
-    rhi: recorder?.backend.rhi ?? webgpu.rhi,
+  const recording = artifactDir === undefined ? undefined : kernelDeviceRecorder();
+  const host = await createKernelCompatRenderer(null, {
+    width: SIZE,
+    height: SIZE,
+    ...(recording === undefined ? {} : { gpuDeviceObserver: recording.observer }),
     bundler: { shaderManifestUrl: manifestUrl },
   });
   if (!host.ok) throw new Error(JSON.stringify(host.error));
+  const recorder = recording?.recorder;
   const renderer = host.value.renderer;
   const original = renderer.inspect().profile;
   const errors: unknown[] = [];
@@ -355,8 +355,7 @@ it.each([
     unsubscribe();
     unwrap(renderer.setProfile(original));
     renderer.dispose();
-    if (recorder !== undefined) (await recorder.dispose()).unwrap();
-    target.destroy();
+    await recording?.dispose();
   }
   if (artifactDir !== undefined) {
     mkdirSync(artifactDir, { recursive: true });

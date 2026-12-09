@@ -1,11 +1,8 @@
 import { World } from '@forgeax/engine-ecs';
 import { Camera, DirectionalLight, samplerContribution } from '@forgeax/engine-render';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
-import { ok, standardSurfaceParameters } from '@forgeax/engine-types';
+import { standardSurfaceParameters } from '@forgeax/engine-types';
 import { assert, expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -15,6 +12,7 @@ import {
   captureForwardGtaoLinearHdr,
   rgba16FloatPixel,
 } from './helpers/forward-gtao-capture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 
 it.each([
   { backend: 'webgpu', encoding: 'weights' },
@@ -28,17 +26,13 @@ it.each([
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
-  const recorder = attachRecorder(backend === 'webgpu' ? webgpu : wgpu).unwrap();
+  const recording = recordKernelDevice(canvas, backend);
   const created = await createKernelCompatRenderer(canvas, {
-    rhi: recorder.backend.rhi,
-    rhiInstrumentation: {
-      resolveSurfaceDevice: (device) =>
-        ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-    },
+    ...recording.options,
   });
   if (!created.ok) {
     canvas.remove();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     throw created.error;
   }
   const host = created.value;
@@ -132,10 +126,10 @@ it.each([
   };
   const read = async (): Promise<number[][]> => {
     if (backend === 'wgpu-webgl2' && state === 3) {
-      const pending = recorder.captureFrame();
-      (await recorder.frameBoundary()).unwrap();
+      const pending = recording.recorder.captureFrame();
+      (await recording.recorder.frameBoundary()).unwrap();
       await draw();
-      (await recorder.frameBoundary()).unwrap();
+      (await recording.recorder.frameBoundary()).unwrap();
       const capturedFrame = await pending;
       if (capturedFrame.ok) editFrameBase64 = base64Bytes(capturedFrame.value.bytes);
     }
@@ -233,7 +227,7 @@ it.each([
     unsubscribe();
     lease.dispose();
     await host.renderer.dispose();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     canvas.remove();
   }
 });

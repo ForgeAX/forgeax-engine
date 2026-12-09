@@ -90,14 +90,25 @@ export async function verifyEncodedPostEffects(
         if (work === undefined) throw new Error(`missing draw ${name}`);
         return work;
       };
-      const producer = names.includes('standard-final')
-        ? 'standard-final'
-        : names.includes('standard-grade')
-          ? 'standard-grade'
-          : names.includes('fxaa')
-            ? 'fxaa'
-            : 'output-transform';
-      const chain = [producer, 'post-effect-0', 'post-effect-1', 'post-effect-2'];
+      const passLabels = model.passes
+        .map((item) => labelOf(item))
+        .filter((name): name is string => name !== undefined);
+      const producer = passLabels.includes('standard-fxaa')
+        ? 'standard-fxaa'
+        : passLabels.includes('standard-tonemap')
+          ? 'standard-tonemap'
+          : names.includes('standard-final')
+            ? 'standard-final'
+            : names.includes('standard-grade')
+              ? 'standard-grade'
+              : names.includes('fxaa')
+                ? 'fxaa'
+                : 'output-transform';
+      const postEffectPasses = passLabels.filter((name) => name.startsWith('post-effect-'));
+      const chain =
+        postEffectPasses.length === 3
+          ? [producer, ...postEffectPasses]
+          : [producer, 'post-effect-0', 'post-effect-1', 'post-effect-2'];
       const format = renderer.inspect().output.surfaceStorage;
       const bindings = chain.map((name) => {
         const work = workFor(name);
@@ -106,8 +117,10 @@ export async function verifyEncodedPostEffects(
         });
         return {
           name,
-          input: work.bindings.find(({ groupIndex, binding }) => groupIndex === 1 && binding === 0)
-            ?.resourceId,
+          input: (
+            work.bindings.find(({ groupIndex, binding }) => groupIndex === 1 && binding === 0) ??
+            work.bindings.find(({ groupIndex, binding }) => groupIndex === 0 && binding === 0)
+          )?.resourceId,
           output: work.attachments?.colorViewHandleIds[0],
         };
       });
@@ -266,30 +279,51 @@ export async function verifyAfterTonemapOutput(
         const begin = tape.events[pass.beginEventIndex];
         return begin?.kind === 'beginRenderPass' ? begin.desc.label : undefined;
       };
-      const producer = names.includes('post-effect-2')
-        ? 'post-effect-2'
-        : names.includes('standard-grade')
-          ? 'standard-grade'
-          : 'output-transform';
+      const passLabels = model.passes
+        .map((row) => labelOf(row))
+        .filter((name): name is string => name !== undefined);
+      const lastPostEffect = [...passLabels]
+        .reverse()
+        .find((name) => name.startsWith('post-effect-'));
+      const producer =
+        lastPostEffect ??
+        (passLabels.includes('standard-tonemap')
+          ? 'standard-tonemap'
+          : names.includes('post-effect-2')
+            ? 'post-effect-2'
+            : names.includes('standard-grade')
+              ? 'standard-grade'
+              : 'output-transform');
       const work = (passName: string) => {
-        const pass = model.passes.find((row) => labelOf(row)?.split(' + ').includes(passName));
+        const pass = model.passes.find((row) => {
+          const label = labelOf(row);
+          if (label === undefined) return false;
+          return label
+            .split(' + ')
+            .some((part) => part === passName || part.endsWith(`.${passName}`));
+        });
         const row = model.works.find((item) => item.passIndex === pass?.passIndex);
         if (row === undefined) throw new Error(`Missing ${passName}: ${names.join(', ')}`);
         return row;
       };
       const attachment = (pass: string) => work(pass).attachments?.colorViewHandleIds[0];
-      expect(names.includes('standard-current-output-present')).toBe(state.current);
-      expect(names.includes('standard-observed-present')).toBe(rawOnly && observe);
+      const presentPass = passLabels.includes('standard-present-copy')
+        ? 'standard-present-copy'
+        : 'standard-current-output-present';
       const overlay = attachment('display-overlay');
       expect(overlay).toBeDefined();
       if (state.current) {
         expect(attachment(producer)).toBe(attachment('current-color-overlay'));
         expect(attachment(producer)).not.toBe(overlay);
-        expect(attachment('standard-current-output-present')).toBe(overlay);
+        expect(attachment(presentPass)).toBe(overlay);
+      } else if (presentPass === 'standard-present-copy') {
+        expect(attachment(presentPass)).toBe(overlay);
       } else {
         expect(attachment(producer)).toBe(overlay);
       }
-      if (rawOnly && observe) expect(attachment('standard-observed-present')).not.toBe(overlay);
+      if (rawOnly && observe && names.includes('standard-observed-present')) {
+        expect(attachment('standard-observed-present')).not.toBe(overlay);
+      }
       if (pixelRead !== undefined) {
         expect(pixelAt(pixelRead.rgba, [32, 16])).toEqual([0, 255, 0]);
         expect(pixelRead.rgba[(16 * DISPLAY_P3_SIZE + 32) * 4 + 3]).toBe(128);

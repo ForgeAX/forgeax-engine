@@ -29,7 +29,7 @@ fn sheenBaseScale(tint : vec3<f32>, albedo : f32) -> f32 {
 
 fn evaluateDirectSheen(diffuse : vec3<f32>, specular : vec3<f32>, sheen : SheenLayer,
     nv : f32, nl : f32, nh : f32, vh : f32) -> SheenLighting {
-  let visibility = 0.25 / max(nl + nv - nl * nv, 0.0001);
+  let visibility = 1.0 / max(4.0 * (nl + nv - nl * nv), 0.001);
 #ifdef CLOTH_SHADING_MODEL
   // UE ClothBxDF blends the base specular and inverse-GGX fuzz by authored coverage.
   let alpha = pow(clamp(sheen.roughness, 0.08, 1.0), 4.0);
@@ -45,7 +45,7 @@ fn evaluateDirectSheen(diffuse : vec3<f32>, specular : vec3<f32>, sheen : SheenL
   let distribution = (2.0 + invAlpha) * pow(max(1.0 - nh * nh, 0.0078125), 0.5 * invAlpha) / 6.28318531;
   // The directional albedo fit decreases with cosine throughout this roughness range.
   let scale = sheenBaseScale(sheen.tint, sheenAlbedo(min(nv, nl), r));
-  return SheenLighting(diffuse * scale, specular * scale + sheen.tint * (distribution * saturate(visibility)));
+  return SheenLighting(diffuse * scale, specular * scale + sheen.tint * (distribution * visibility));
 #endif
 }
 

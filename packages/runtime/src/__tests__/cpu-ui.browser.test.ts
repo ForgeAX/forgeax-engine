@@ -1,6 +1,5 @@
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
-import { ensureReady, rhi as wgpu } from '../../../rhi-wgpu/src/index';
 import { verifyCpuUiComposition, verifyCpuUiFailure } from './cpu-ui.fixture';
 
 const save = async (name: string, pixels: Uint8Array) => {
@@ -48,7 +47,6 @@ it.each([
 ])('submits scene and UI against one real wgpu WebGL2 surface texture (CameraView=%s)', {
   timeout: 180_000,
 }, async (cameraViews) => {
-  await ensureReady();
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
@@ -57,7 +55,7 @@ it.each([
       canvas,
       '/shaders/manifest.json',
       (name, pixels) => save(`webgl2-${cameraViews ? 'views-' : ''}${name}`, pixels),
-      wgpu,
+      'webgl2',
       cameraViews,
     );
   } finally {

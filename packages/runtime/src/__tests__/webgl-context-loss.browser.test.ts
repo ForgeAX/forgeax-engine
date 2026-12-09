@@ -1,7 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { Camera, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -13,9 +12,14 @@ it('recovers real WebGL context loss and assets through a replacement Renderer g
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = 64;
   document.body.append(canvas);
-  const created = await createKernelCompatRenderer(canvas, { rhi: wgpu.rhi });
+  const created = await createKernelCompatRenderer(canvas, { renderBackend: 'webgl2' });
   if (!created.ok) throw created.error;
+  expect(created.value.kernelRenderer.kernelBackendKind).toBe('rust-wgpu-wasm');
   const { renderer, assets } = created.value;
+  const states: string[] = [];
+  renderer.subscribe((event) => {
+    if (event.kind === 'state-changed') states.push(event.current);
+  });
   const world = new World({ assets });
   const mesh = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
   const material = assets.create(Materials.unlit([0.8, 0.1, 0.2, 1])).unwrap();
@@ -29,7 +33,10 @@ it('recovers real WebGL context loss and assets through a replacement Renderer g
   world
     .spawn(
       { component: Transform },
-      { component: Camera, data: { fov: Math.PI / 3, aspect: 1, near: 0.1, far: 20, tonemap: 0 } },
+      {
+        component: Camera,
+        data: { fov: Math.PI / 3, aspect: 1, near: 0.1, far: 20, tonemap: 0 },
+      },
     )
     .unwrap();
   const attached = renderer.attach(world);
@@ -79,6 +86,8 @@ it('recovers real WebGL context loss and assets through a replacement Renderer g
     const results = await Promise.all([first, second]);
     for (const result of results) if (!result.ok) throw result.error;
     expect(renderer.state()).toBe('alive');
+    // Two concurrent recover() calls share one rebuild through the documented lifecycle.
+    expect(states).toEqual(['device-lost', 'recovering', 'alive']);
     phase = 'restored-frames';
     for (let frame = 0; frame < 60; frame++) await drawReadyFrame(renderer, request);
     expect(await sample()).toEqual(before);

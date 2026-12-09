@@ -55,8 +55,6 @@ import { perspective } from '@forgeax/engine-render';
 import { EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { SceneInstance } from '@forgeax/engine-render';
 
-import { ok } from '@forgeax/engine-types';
-import * as rhiWebgpu from '@forgeax/engine-rhi-webgpu';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 
 const FOX_SCENE_GUID = '019eb2ce-6232-74a0-8da7-00be6d2f8774';
@@ -92,23 +90,24 @@ const gpuPassTimingVisualMode: GpuPassTimingVisualMode =
 const gpuPassTimingVisualCapture = visualParams.get('gpu-pass-timing-capture') === '1';
 document.documentElement.dataset.gpuPassTiming = gpuPassTimingVisualMode;
 
-async function visualRhi(): Promise<typeof rhiWebgpu.rhi | undefined> {
-  if (gpuPassTimingVisualMode !== 'unsupported') return undefined;
-  // The visual unsupported mode uses the real browser RHI with admission
-  // filtered at the adapter boundary. Unit/browser refusal tests still cover
-  // the renderer's structured unavailable observation; this hook only makes
-  // the same hello-skin target reproducibly render that branch for evidence.
-  const browserRhi = rhiWebgpu;
-  const requestAdapter = browserRhi.rhi.requestAdapter;
-  browserRhi.rhi.requestAdapter = async (...args) => {
-    const result = await requestAdapter(...args);
-    if (!result.ok) return result;
-    return ok({
-      ...result.value,
-      features: new Set([...result.value.features].filter((feature) => feature !== 'timestamp-query')),
-    });
-  };
-  return browserRhi.rhi;
+/**
+ * The visual unsupported mode hides `timestamp-query` at the browser's adapter, which is
+ * where the renderer's kernel reads its features. Unit and browser refusal tests cover the
+ * renderer's structured unavailable observation; this only makes the same hello-skin target
+ * reproducibly render that branch for evidence.
+ */
+function hideTimestampQuery(): void {
+  if (gpuPassTimingVisualMode !== 'unsupported' || typeof GPUAdapter === 'undefined') return;
+  const features = Object.getOwnPropertyDescriptor(GPUAdapter.prototype, 'features');
+  if (features?.get === undefined) return;
+  const read = features.get;
+  Object.defineProperty(GPUAdapter.prototype, 'features', {
+    configurable: true,
+    get(this: GPUAdapter) {
+      const all = read.call(this) as GPUSupportedFeatures;
+      return new Set([...all].filter((feature) => feature !== 'timestamp-query'));
+    },
+  });
 }
 
 const canvas = document.querySelector<HTMLCanvasElement>('#app');
@@ -127,14 +126,13 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
     ...forgeaxBundlerAdapter(),
     importTransport: createRuntimeAssetImportTransport(runtimeBinding),
   };
-  const explicitRhi = await visualRhi();
+  hideTimestampQuery();
   const appOptions =
     gpuPassTimingVisualMode === 'off'
-      ? { plugins: [skinningPlugin()], ...(explicitRhi === undefined ? {} : { rhi: explicitRhi }) }
+      ? { plugins: [skinningPlugin()] }
       : {
           plugins: [skinningPlugin()],
           gpuPassTiming: GPU_PASS_TIMING_OPTIONS,
-          ...(explicitRhi === undefined ? {} : { rhi: explicitRhi }),
         };
   const appRes = await createApp(target, { ...appOptions, ...(runtimeBinding === undefined ? {} : { assetRuntimeBinding: runtimeBinding }) }, bundler);
   if (!appRes.ok) {

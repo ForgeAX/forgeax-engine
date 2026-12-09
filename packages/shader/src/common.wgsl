@@ -101,6 +101,12 @@ fn clampLinearHdr(color : vec3<f32>) -> vec3<f32> {
   return clamp(color, vec3<f32>(0.0), vec3<f32>(65504.0));
 }
 
+// Clamp to IEEE-754 f16 finite range (< 65504) and reject negative / NaN values
+// (WGSL NaN >= 0.0 is false, preventing rgba16float Inf/NaN fireflies).
+fn sanitizeHdr(color : vec3<f32>) -> vec3<f32> {
+  return select(vec3<f32>(0.0), min(color, vec3<f32>(65000.0)), color >= vec3<f32>(0.0));
+}
+
 // Shared linear-LDR -> display-sRGB OETF for raw swap-chain storage writes.
 // The high branch deliberately locks Three.js r184's reference literal
 // (`0.41666`) instead of spelling the mathematically exact `1.0 / 2.4`.
@@ -341,8 +347,19 @@ fn meshGBufferObjectFlags(flags : u32) -> u32 {
   return select(1u, 0u, (flags & 4u) != 0u) | select(0u, 2u, (flags & 8u) != 0u);
 }
 
-// Inverse-transpose direction without a redundant uploaded normal matrix.
-// Match engine-math's singular fallback; preserve determinant sign for mirrors.
+// Determinant sign (+1 or -1) of the upper 3x3 linear transform.
+// Negative determinants correspond to mirrored instances/meshes.
+fn transformDeterminantSign(worldFromLocal: mat4x4<f32>) -> f32 {
+  let a = worldFromLocal[0].xyz;
+  let b = worldFromLocal[1].xyz;
+  let c = worldFromLocal[2].xyz;
+  return select(1.0, -1.0, dot(a, cross(b, c)) < 0.0);
+}
+
+// Inverse-transpose normal transform without a redundant uploaded normal matrix:
+// (cofactor(M) * normal) * sign(det(M)) preserves outward normals on mirrored
+// negative-determinant instances without dividing by a near-zero determinant,
+// while matching engine-math's singular fallback (|det| < 1e-8 -> identity).
 fn transformNormal(worldFromLocal: mat4x4<f32>, normal: vec3<f32>) -> vec3<f32> {
   let a = worldFromLocal[0].xyz;
   let b = worldFromLocal[1].xyz;
@@ -351,8 +368,18 @@ fn transformNormal(worldFromLocal: mat4x4<f32>, normal: vec3<f32>) -> vec3<f32> 
   let cof1 = cross(c, a);
   let cof2 = cross(a, b);
   let det = dot(a, cof0);
-  if (abs(det) < 1e-8) { return normal; }
-  return (cof0 * normal.x + cof1 * normal.y + cof2 * normal.z) / det;
+  if (abs(det) < 1e-8) {
+    let nLen2 = dot(normal, normal);
+    return select(vec3<f32>(0.0, 1.0, 0.0), normal * inverseSqrt(nLen2), nLen2 > 1e-12);
+  }
+  let detSign = select(1.0, -1.0, det < 0.0);
+  let wn = (cof0 * normal.x + cof1 * normal.y + cof2 * normal.z) * detSign;
+  let len2 = dot(wn, wn);
+  if (len2 > 1e-12) {
+    return wn * inverseSqrt(len2);
+  }
+  let nLen2 = dot(normal, normal);
+  return select(vec3<f32>(0.0, 1.0, 0.0), normal * inverseSqrt(nLen2), nLen2 > 1e-12);
 }
 
 // One automatic directional bias budget, shared by caster and receiver.

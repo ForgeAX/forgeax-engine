@@ -4,9 +4,9 @@
 // Two modes via URL hash:
 //   #mode=a  over-capacity: spawn 15000 mesh entities, verify non-black frame
 //                           after SSBO ceiling truncation (WS1 graceful degrade).
-//   #mode=b  bad-submit:    submit a command buffer referencing a destroyed buffer,
-//                           verify onError receives queue-submit-failed + no panic +
-//                           next frame still renders (WS2 on_uncaptured_error isolation).
+//   #mode=b  bad-submit:    fail one frame's submit on the device the renderer owns,
+//                           verify the failure is reported + no panic +
+//                           the next frame still renders (WS2 failed-submit isolation).
 //
 // Exposes window.__r5Probe for the e2e script to read results.
 
@@ -140,8 +140,17 @@ async function main(): Promise<void> {
   }
 
   try {
+    // Mode b arms this once: the renderer's own device then rejects exactly one frame.
+    let submitFaultArmed = false;
     const constructed = await createKernelCompatRenderer(canvas, {
       bundler: forgeaxBundlerAdapter(),
+      deviceFaults: {
+        beforeSubmit: () => {
+          if (!submitFaultArmed) return undefined;
+          submitFaultArmed = false;
+          return { code: 'queue-submit-failed', hint: 'r5 probe rejected this submit' };
+        },
+      },
     });
     if (!constructed.ok) {
       const error = constructed.error as unknown as { readonly code?: string; readonly hint?: string; readonly message: string };
@@ -153,7 +162,6 @@ async function main(): Promise<void> {
       return;
     }
     const renderer = constructed.value.renderer;
-    const host = constructed.value.debugDrawHost;
     // Module-lifetime keepalive for the renderer. hello-triangle's index.ts
     // holds its renderer reachable via an infinite recursive rAF closure;
     // this probe runs finite loops and lets main() return, so without a
@@ -268,60 +276,14 @@ const primitiveTriangle = sceneAssets.create(createPrimitiveMesh('triangle').unw
       log('baseline picture ready, frame=' + P.baselineFrameId);
       await nextAnimationFrame();
 
-      // Trigger a submit-period validation error on the engine's OWN live
-      // device (host-owned device), not a freshly-spun second device. On the
-      // Channel-3 (wgpu-wasm WebGL2) path a second adapter request without a
-      // compatibleSurface fails `adapter-unavailable` (rhi-wgpu requestAdapter
-      // requires a compatible surface for GL adapter enumeration), so a
-      // second-device approach can never reach the bad submit on WebKit.
-      // Reusing the host-owned device is also exactly what AC-06 asks: the
-      // SAME host instance must survive the bad submit and render the next frame.
+      // Fail one submit on the renderer's own device, on WebGPU and WebGL2 alike. AC-06 asks
+      // that the same renderer survives it and renders the next frame.
       try {
-        const dev = host.device!;
-
-        // Buffer with COPY_SRC | COPY_DST so copyBufferToBuffer is structurally
-        // valid; destroying it before submit makes the submitted command buffer
-        // reference a destroyed resource -> submit-period validation error.
-        const bRes = dev.createBuffer({
-          label: 'r5p',
-          size: 64,
-          usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
-        });
-        if (!bRes.ok) {
-          P.badSubmitResult = { ok: false, reason: 'buffer-create-failed', code: bRes.error.code };
-          log('badSubmit: buffer failed ' + bRes.error.code);
-          log('READY_FOR_SCREENSHOT');
-          _resolveReady();
-          return;
-        }
-        const buf = bRes.value;
-
-        const eRes = dev.createCommandEncoder({ label: 'r5p-enc' });
-        if (!eRes.ok) {
-          P.badSubmitResult = { ok: false, reason: 'encoder-create-failed', code: eRes.error.code };
-          log('badSubmit: encoder failed ' + eRes.error.code);
-          log('READY_FOR_SCREENSHOT');
-          _resolveReady();
-          return;
-        }
-        const enc = eRes.value;
-        enc.copyBufferToBuffer(buf, 0, buf, 0, 64);
-        const cbRes = enc.finish();
-        if (!cbRes.ok) {
-          P.badSubmitResult = { ok: false, reason: 'finish-failed', code: cbRes.error.code };
-          log('badSubmit: finish failed ' + cbRes.error.code);
-          log('READY_FOR_SCREENSHOT');
-          _resolveReady();
-          return;
-        }
-        const cb = cbRes.value;
-
-        // Destroy the buffer AFTER recording / finishing but BEFORE submit so
-        // the in-flight command buffer references a destroyed resource.
-        dev.destroyBuffer(buf);
-
         const submitOnErrorStart = P.onErrorEvents.length;
-        const sRes = dev.queue.submit([cb]);
+        submitFaultArmed = true;
+        world.update().unwrap();
+        const rejected = renderer.draw({ source: lease });
+        const sRes = rejected.ok ? await rejected.value.completed : rejected;
         P.badSubmitDone = true;
         P.badSubmitResult = sRes.ok
           ? { ok: true }

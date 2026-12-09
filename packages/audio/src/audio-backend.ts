@@ -6,6 +6,13 @@ import type { AcousticEnvironment, AcousticRoutes } from './acoustic-regions';
 import type { AudioBus } from './audio-buses';
 import type { MusicCommand, MusicState } from './music';
 
+export type AudioSpatialModel = 'equalpower' | 'hrtf';
+
+export const AudioSpatialModelValue = Object.freeze({
+  equalpower: 0,
+  hrtf: 1,
+} as const);
+
 export const AudioSource = defineComponent('AudioSource', {
   clip: { type: 'asset<audio>' },
   playing: { type: 'bool', default: false },
@@ -15,6 +22,11 @@ export const AudioSource = defineComponent('AudioSource', {
   fromPosition: { type: 'f32', default: 0 },
   volume: { type: 'f32', default: 1.0 },
   spatialBlend: { type: 'f32', default: 0 },
+  spatialModel: {
+    type: 'enum',
+    default: AudioSpatialModelValue.equalpower,
+    labels: AudioSpatialModelValue,
+  },
   coneInnerAngle: { type: 'f32', default: 360 },
   coneOuterAngle: { type: 'f32', default: 360 },
   coneOuterGain: { type: 'f32', default: 0 },
@@ -37,6 +49,8 @@ export interface AudioPlayOptions {
   readonly loop: boolean;
   readonly volume: number;
   readonly spatialBlend: number;
+  /** Spatial panning kernel: `'equalpower'` (default) or `'hrtf'` for XR binaural audio. */
+  readonly spatialModel?: AudioSpatialModel;
   readonly bus: BusName;
   /** World position and normalized local -Z forward; origin/-Z when omitted. */
   readonly sourcePose?: AudioSourcePose;

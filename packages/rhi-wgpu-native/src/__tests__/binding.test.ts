@@ -30,10 +30,6 @@ describe('rhi-wgpu-native without a built addon', () => {
     expect(installed.ok).toBe(false);
     if (!installed.ok) expect(installed.error.code).toBe('adapter-unavailable');
 
-    const adapter = await native.rhi.requestAdapter();
-    expect(adapter.ok).toBe(false);
-    if (!adapter.ok) expect(adapter.error.code).toBe('adapter-unavailable');
-
     expect(native.nativeWgpuVersion()).toBeNull();
   });
 });

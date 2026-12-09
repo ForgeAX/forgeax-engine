@@ -39,19 +39,22 @@ import {
   type ExecutionFaultMessage,
   type ExecutionFrameMessage,
   FrameCreditLedger,
-  PIPELINE_PREPARATION_FIELDS,
   RENDER_HOST_FIELDS,
   rendererStartupFields,
   renderPipelineCapacityOf,
   withCompletedFrameEvidence,
 } from './protocol';
+import { rendererInspectionFailure } from './renderer-inspection';
 import { createExecutionReport, executionAudioReport } from './report';
 import type {
   ExecutionCapabilities,
   ExecutionMeasurement,
+  ExecutionRendererInspectionOptions,
+  ExecutionRendererInspectionResult,
   ExecutionReport,
   ExecutionSelection,
 } from './types';
+import { freezeGiDiagnostics, serializeConfigurationResult } from './worker-configuration-bridge';
 
 function percentile(sorted: ArrayLike<number>, fraction: number): number {
   return (
@@ -171,7 +174,7 @@ function runtimeError(message: ExecutionFaultMessage): AppErrorType {
     });
   return makeAppError('app-system-update-failed', {
     cause: message.detail,
-    systemName: message.systemName,
+    ...(message.systemName === undefined ? {} : { systemName: message.systemName }),
   });
 }
 
@@ -245,6 +248,7 @@ export async function createWorkerExecutionApp(
         'time',
         'animation',
         'startup',
+        'configuration',
         ...RENDER_HOST_FIELDS,
       ]),
       ...forwardGpuStub(options.appOptions),
@@ -264,6 +268,26 @@ export async function createWorkerExecutionApp(
   }
 
   const session: EngineWorkerSession = started.value;
+  if (session.ready.startup !== undefined)
+    options.appOptions.configurationControl?.adoptStartupPlan?.(session.ready.startup);
+  let latestGiDiagnostics = freezeGiDiagnostics(session.ready.gi);
+  let nextRendererInspectId = 1;
+  const pendingRendererInspections = new Map<
+    number,
+    {
+      readonly worldIdentity: string;
+      resolve(
+        result: ExecutionRendererInspectionResult<
+          Partial<import('@forgeax/engine-render').RenderInspection>
+        >,
+      ): void;
+    }
+  >();
+  const settlePendingRendererInspections = (reason: 'disposed' | 'stale-session'): void => {
+    const failed = rendererInspectionFailure(reason);
+    for (const entry of [...pendingRendererInspections.values()]) entry.resolve(failed);
+    pendingRendererInspections.clear();
+  };
   const configurationRequests = new ConfigurationRequests();
   const profiler = options.appOptions.profiler;
   const phaseCatalogRegistration = profiler?.registerPhaseCatalog('app', APP_PHASE_CATALOG);
@@ -510,6 +534,7 @@ export async function createWorkerExecutionApp(
   let disposal: ReturnType<EngineWorkerSession['dispose']> | undefined;
   const disposeSession = () => {
     configurationRequests.dispose();
+    settlePendingRendererInspections('disposed');
     resetBrowserFrameProgress(canvas);
     rebuildResolve?.(err(lifecycleError('app-not-started')));
     rebuildResolve = undefined;
@@ -1024,6 +1049,7 @@ export async function createWorkerExecutionApp(
   };
   const onRenderReady = (message: HostMessage<'render-ready'>): void => {
     if (message.epoch !== renderEpoch || state === 'stopped' || state === 'faulted') return;
+    if (message.gi !== undefined) latestGiDiagnostics = freezeGiDiagnostics(message.gi);
     const recovered = report.render?.state === 'rebuilding';
     if (report.render !== undefined)
       report = {
@@ -1042,6 +1068,7 @@ export async function createWorkerExecutionApp(
     if (state === 'running') scheduleFrame();
   };
   const onRenderLost = (message: HostMessage<'render-lost'>): void => {
+    latestGiDiagnostics = undefined;
     if (message.epoch <= renderEpoch || state === 'stopped' || state === 'faulted') return;
     renderEpoch = message.epoch;
     renderRecoveryFloor = ledger.inspect().completed;
@@ -1063,7 +1090,6 @@ export async function createWorkerExecutionApp(
         kind: 'render-replace',
         epoch: renderEpoch,
         canvas: offscreen,
-        ...rendererStartupFields(options.appOptions, PIPELINE_PREPARATION_FIELDS),
       },
       [offscreen],
     );
@@ -1106,6 +1132,7 @@ export async function createWorkerExecutionApp(
       message.frame.frameId <= (report.render?.completedFrame ?? 0)
     )
       return;
+    if (message.gi !== undefined) latestGiDiagnostics = freezeGiDiagnostics(message.gi);
     retireRenderFrames(message.frame.frameId);
     updateRenderProgress('completed', message.frame.frameId);
     traceAdmission('host-ack-accepted', 'render-complete', message);
@@ -1363,11 +1390,64 @@ export async function createWorkerExecutionApp(
     pending.reject(cancelled);
     pending.startedReject(cancelled);
   };
+  function onHostConfigurationSetQuality(
+    message: Extract<EngineToHostMessage, { readonly kind: 'host-configuration-set-quality' }>,
+  ): void {
+    const control = options.appOptions.configurationControl;
+    if (
+      control === undefined ||
+      disposal !== undefined ||
+      report.world.identity !== message.worldIdentity
+    ) {
+      const stale = staleConfiguration('the Host configuration control is unavailable');
+      if (control !== undefined) {
+        session.post(
+          serializeConfigurationResult(
+            message.requestId,
+            message.worldIdentity,
+            control.inspect(),
+            err(stale),
+          ),
+        );
+      }
+      return;
+    }
+    void control.setQuality(message.selection).then((result) => {
+      if (disposal !== undefined) return;
+      try {
+        session.post(
+          serializeConfigurationResult(
+            message.requestId,
+            message.worldIdentity,
+            control.inspect(),
+            result,
+          ),
+        );
+      } catch {
+        // Worker session closed while settling host quality reply.
+      }
+    });
+  }
   function receiveHostControl(message: EngineToHostMessage): boolean {
     switch (message.kind) {
       case 'configuration-result':
-        configurationRequests.receive(message);
+        configurationRequests.receive(message, (accepted) => {
+          if (accepted.gi !== undefined) latestGiDiagnostics = freezeGiDiagnostics(accepted.gi);
+        });
         return true;
+      case 'host-configuration-set-quality':
+        onHostConfigurationSetQuality(message);
+        return true;
+      case 'renderer-inspect-result': {
+        const entry = pendingRendererInspections.get(message.requestId);
+        if (entry !== undefined && entry.worldIdentity === message.worldIdentity) {
+          pendingRendererInspections.delete(message.requestId);
+          if (message.result.ok && message.result.value.gi !== undefined)
+            latestGiDiagnostics = freezeGiDiagnostics(message.result.value.gi);
+          entry.resolve(message.result);
+        }
+        return true;
+      }
       case 'surface-request':
         onSurfaceRequest(message);
         return true;
@@ -1486,6 +1566,54 @@ export async function createWorkerExecutionApp(
   };
 
   const execution: ConfiguredExecutionControl = {
+    readGiDiagnostics: () =>
+      disposal !== undefined || state === 'stopped' ? undefined : latestGiDiagnostics,
+    inspectRenderer: <
+      K extends
+        keyof import('@forgeax/engine-render').RenderInspection = keyof import('@forgeax/engine-render').RenderInspection,
+    >(
+      inspectOptions?: ExecutionRendererInspectionOptions<K>,
+    ): Promise<
+      ExecutionRendererInspectionResult<Pick<import('@forgeax/engine-render').RenderInspection, K>>
+    > => {
+      if (inspectOptions?.signal?.aborted)
+        return Promise.resolve(rendererInspectionFailure('cancelled'));
+      const world = report.world.identity;
+      if (world === null || disposal !== undefined || state === 'stopped')
+        return Promise.resolve(rendererInspectionFailure('not-ready'));
+      const requestId = nextRendererInspectId++;
+      return new Promise((resolve) => {
+        const onAbort = () => {
+          if (!pendingRendererInspections.delete(requestId)) return;
+          resolve(rendererInspectionFailure('cancelled'));
+        };
+        inspectOptions?.signal?.addEventListener('abort', onAbort, { once: true });
+        pendingRendererInspections.set(requestId, {
+          worldIdentity: world,
+          resolve: (result) => {
+            inspectOptions?.signal?.removeEventListener('abort', onAbort);
+            resolve(
+              result as ExecutionRendererInspectionResult<
+                Pick<import('@forgeax/engine-render').RenderInspection, K>
+              >,
+            );
+          },
+        });
+        try {
+          session.post({
+            kind: 'renderer-inspect',
+            requestId,
+            worldIdentity: world,
+            ...(inspectOptions?.fields === undefined ? {} : { fields: [...inspectOptions.fields] }),
+          });
+        } catch (cause) {
+          if (pendingRendererInspections.delete(requestId)) {
+            inspectOptions?.signal?.removeEventListener('abort', onAbort);
+            resolve(rendererInspectionFailure('transport', cause));
+          }
+        }
+      });
+    },
     applyConfiguration: async (plan, previousRevision) => {
       const world = report.world.identity;
       if (world === null || disposal !== undefined)
@@ -1512,6 +1640,7 @@ export async function createWorkerExecutionApp(
       }),
     rebuild: () => {
       configurationRequests.invalidate('the World is rebuilding');
+      settlePendingRendererInspections('stale-session');
       if (rebuildInFlight !== undefined) return rebuildInFlight;
       if (state !== 'faulted' || report.world.identity === null)
         return Promise.resolve(
@@ -1538,9 +1667,6 @@ export async function createWorkerExecutionApp(
             kind: 'rebuild',
             worldIdentity: report.world.identity as string,
             canvas: offscreen,
-            ...(options.appOptions.pipelineLibrary === undefined
-              ? {}
-              : { pipelineLibrary: options.appOptions.pipelineLibrary }),
           },
           [offscreen],
         );

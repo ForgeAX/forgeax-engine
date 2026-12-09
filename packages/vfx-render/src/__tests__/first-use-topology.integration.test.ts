@@ -1,11 +1,8 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 
 import { World } from '@forgeax/engine-ecs';
-import { rhi } from '@forgeax/engine-rhi-null';
 import type { MeshAsset } from '@forgeax/engine-types';
-import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
-import { createRenderFeatureGpuWorkOwner } from '../../../render/src/features/prepared-gpu-work';
 import { cookedEffectFixture } from '../../../vfx/src/__tests__/cooked-effect-fixture';
 import { effectFixtureReference } from '../../../vfx/src/__tests__/runtime-effect-fixture';
 import {
@@ -301,73 +298,6 @@ for (let mask = 0; mask < 32; mask += 1) {
     expect(program(2)).toEqual(first);
   });
 }
-
-it.each([
-  { name: 'dust', kind: 'billboard' as const, capacity: 9, sorting: 'view-depth', count: 6 },
-  { name: 'chips', kind: 'mesh' as const, capacity: 7, sorting: 'none', count: 5 },
-  { name: 'sparks', kind: 'mesh' as const, capacity: 9, sorting: 'none', count: 5 },
-  { name: 'one block', kind: 'mesh' as const, capacity: 256, sorting: 'none', count: 5 },
-  { name: 'two blocks', kind: 'mesh' as const, capacity: 257, sorting: 'none', count: 7 },
-  {
-    name: 'sorted two blocks',
-    kind: 'billboard' as const,
-    capacity: 257,
-    sorting: 'view-depth',
-    count: 8,
-  },
-])('creates only $count first-use compute pipelines for $name', async ({
-  kind,
-  capacity,
-  sorting,
-  count,
-}) => {
-  const fixture = await createFixture([kind], capacity, false);
-  for (const renderer of fixture.renderers) renderer.sorting = sorting;
-  fixture.commit();
-  const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-  const shader = (await rhi.createShaderModule(device, { code: fixture.emitter.wgsl })).unwrap();
-  const pipelines = vi.spyOn(device, 'createComputePipeline');
-  const owner = createRenderFeatureGpuWorkOwner({
-    getDevice: () => device,
-    getShaderModuleFactory: () => ({ createShaderModule: () => ok(shader) }),
-  });
-  const prepare = (name: string, generation = 1) => {
-    pipelines.mockClear();
-    const descriptor = fixture.program(generation);
-    const session = owner.beginFeature('forgeax.vfx-render.gpu-particles', generation, 'immediate');
-    session.prepareProgram(name, descriptor).unwrap();
-    for (const lease of session.commitFrame()) lease.release().unwrap();
-    return pipelines.mock.calls.map(([pipeline]) => pipeline.compute.entryPoint);
-  };
-  try {
-    expect(prepare('first-player')).toHaveLength(count + (capacity <= 256 ? 2 : 0));
-    fixture.intent.spawnCount = 0;
-    expect(prepare('first-player')).toEqual([]);
-    expect(prepare('second-player')).toEqual([]);
-    // A change between no sorting and sorting changes the contract once;
-    // switching back must reuse the original descriptor's compiled program.
-    for (const renderer of fixture.renderers)
-      renderer.sorting = sorting === 'none' ? 'view-depth' : 'none';
-    fixture.commit();
-    expect(prepare('second-player')).toHaveLength(
-      count + (capacity <= 256 ? 2 : 0) + (sorting === 'none' ? 1 : -1),
-    );
-    for (const renderer of fixture.renderers) renderer.sorting = sorting;
-    fixture.commit();
-    expect(prepare('second-player')).toEqual([]);
-    fixture.emitter.capacity = capacity > 256 ? 256 : 257;
-    fixture.commit();
-    expect(prepare('second-player')).toHaveLength(count + (capacity > 256 ? -2 : 4));
-    fixture.emitter.capacity = capacity;
-    fixture.commit();
-    expect(prepare('second-player')).toEqual([]);
-    // Rebuild the same required set through the existing generation owner.
-    expect(prepare('second-player', 2)).toHaveLength(count + (capacity <= 256 ? 2 : 0));
-  } finally {
-    owner.dispose().unwrap();
-    pipelines.mockRestore();
-  }
-});
 
 it.each([
   { capacity: 4, stages: false, events: false },

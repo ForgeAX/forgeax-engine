@@ -75,7 +75,8 @@ fn depthAndCoverageAt(uv : vec2<f32>) -> DepthSample {
   let size = vec2<i32>(textureDimensions(sceneDepth));
   let pixel = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - vec2<i32>(1));
 #ifndef DOF_MSAA
-  let depth = linearDepth(textureLoad(sceneDepth, pixel, 0));
+  let raw = textureLoad(sceneDepth, pixel, 0);
+  let depth = linearDepth(raw);
   let valid = depth > 0.0 && validNumber(depth);
   // Single-sample depth has one valid sample when the linearized value is
   // usable. This coverage travels with the CoC for silhouette-aware passes.

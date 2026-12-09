@@ -8,9 +8,12 @@ import {
 } from '../../../naga/src/index';
 import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
 import commonSource from '../common.wgsl?raw';
-import { isEngineMaterial, LIGHT_FUNCTION_ATLAS_DEBUG_PIP_WGSL } from '../index.js';
-import LIGHT_FUNCTION_V1_WGSL from '../light-function_v1.wgsl?raw';
-import LIGHT_FUNCTION_ATLAS_BAKE_WGSL from '../light-function-atlas-bake.wgsl?raw';
+import {
+  isEngineMaterial,
+  LIGHT_FUNCTION_ATLAS_BAKE_WGSL,
+  LIGHT_FUNCTION_ATLAS_DEBUG_PIP_WGSL,
+  LIGHT_FUNCTION_V1_WGSL,
+} from '../index.js';
 import lightingLightFunctionSource from '../lighting-light-function.wgsl?raw';
 import lightingPunctualSource from '../lighting-punctual.wgsl?raw';
 import singleLayerMediumSource from '../single-layer-medium.wgsl?raw';
@@ -280,7 +283,44 @@ fn fs_main(@location(0) worldPos : vec3<f32>) -> @location(0) vec4<f32> {
     expect(sample).toContain('acos(clamp(d.y, -1.0, 1.0)) * LF_INV_PI');
     expect(sample).toContain('if (lv.z <= 1e-5)');
     expect(sample).toContain('unpack2x16float(packedMeta).y');
-    expect(sample).toContain('unpack2x16unorm(bitcast<u32>(info.params.z))');
+    expect(sample).toContain('let packedMinUv = bitcast<u32>(info.params.z);');
+    expect(sample).toContain('f32(packedMinUv & 0xffffu)');
+    expect(sample).toContain('f32((packedMinUv >> 16u) & 0xffffu)');
+    expect(sample).toContain('* (1.0 / 65536.0)');
+    expect(sample).not.toContain('unpack2x16unorm');
+  });
+
+  it('rejects rect back-halfspace in both perspective and ortho modes and returns zero directly on OOB or CLAMP out-of-range', () => {
+    const sample = lightingLightFunctionSource;
+    const fnBody = sample.slice(sample.indexOf('fn evaluateLightFunctionInfo('));
+
+    // LF_TYPE_RECT must gate lv.z <= 1e-5 before branching on tanOuter > 0.0 so ortho mode rejects behind-emitter fragments.
+    const rectStart = fnBody.indexOf('} else if (lightType == LF_TYPE_RECT) {');
+    const rectEnd = fnBody.indexOf('} else {', rectStart + 1);
+    expect(rectStart).toBeGreaterThan(0);
+    expect(rectEnd).toBeGreaterThan(rectStart);
+    const rectBlock = fnBody.slice(rectStart, rectEnd);
+    const backGate = rectBlock.indexOf('if (lv.z <= 1e-5)');
+    const tanBranch = rectBlock.indexOf('tanOuter > 0.0');
+    expect(backGate).toBeGreaterThan(0);
+    expect(backGate).toBeLessThan(tanBranch);
+
+    // outOfBounds must return vec3<f32>(0.0) directly (never resurrecting brightness via applyLightFunctionFade).
+    const oobStart = fnBody.indexOf('if (outOfBounds) {');
+    const clampStart = fnBody.indexOf('if (uvMode == LF_UV_MODE_CLAMP) {');
+    const atlasSampleStart = fnBody.indexOf('let atlasUv =');
+    expect(oobStart).toBeGreaterThan(0);
+    expect(clampStart).toBeGreaterThan(oobStart);
+    expect(atlasSampleStart).toBeGreaterThan(clampStart);
+
+    const oobBlock = fnBody.slice(oobStart, clampStart);
+    expect(oobBlock).toContain('return vec3<f32>(0.0);');
+    expect(oobBlock).not.toContain('applyLightFunctionFade');
+
+    // CLAMP out-of-range must also return vec3<f32>(0.0) directly so clipped projector regions stay dark at all distances.
+    const clampBlock = fnBody.slice(clampStart, atlasSampleStart);
+    expect(clampBlock).toContain('return vec3<f32>(0.0);');
+    expect(clampBlock).not.toContain('applyLightFunctionFade');
   });
 
   it('validates standalone LIGHT_FUNCTION_ATLAS_DEBUG_PIP_WGSL with Naga', async () => {

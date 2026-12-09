@@ -31,7 +31,7 @@ fn main() -> @location(0) vec4<f32> {
 }`;
 
 async function loadDawn(): Promise<DawnPack> {
-  return (await import('@forgeax/engine-rhi-webgpu')) as unknown as DawnPack;
+  return (await import('../webgpu-adapter/index')) as unknown as DawnPack;
 }
 
 async function freshDevice(pack: DawnPack) {

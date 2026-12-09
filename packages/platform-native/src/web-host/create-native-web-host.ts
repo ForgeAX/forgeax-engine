@@ -3,7 +3,7 @@ import { getNativeCodecHost, registerNativeBasisTranscoder } from '@forgeax/engi
 import {
   createNativeRenderKernel,
   createNativeWindowPointerLock,
-  decodeNativeImageRgba,
+  decodeNativeImageRgbaAsync,
   dispatchNativeWindowUiInput,
   loadNativeCanvas2DBinding,
   loadNativeCodecTranscoder,
@@ -1341,14 +1341,14 @@ export async function createNativeWebHost(
   });
   target.fetch = nativeFetch;
 
-  const nativeCreateImageBitmap = createNativeImageBitmapFactory(decodeNativeImageRgba);
+  const nativeCreateImageBitmap = createNativeImageBitmapFactory(decodeNativeImageRgbaAsync);
   target.ImageBitmap = NativeImageBitmap;
   target.createImageBitmap = nativeCreateImageBitmap;
 
   const NativeImage = createNativeImage(async (source) => {
     const response = await nativeFetch(source);
     if (!response.ok) throw new Error(`Image fetch failed (${response.status}): ${source}`);
-    const decoded = decodeNativeImageRgba(new Uint8Array(await response.arrayBuffer()));
+    const decoded = await decodeNativeImageRgbaAsync(new Uint8Array(await response.arrayBuffer()));
     if (!decoded.ok) throw decoded.error;
     return decoded.value;
   });

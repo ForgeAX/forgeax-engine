@@ -90,12 +90,13 @@ describe('direct-kernel Three.js compatibility regressions', () => {
 
     expect(cam.coordinateSystem).toBe(WebGLCoordinateSystem);
     expect(Array.from(cam.projectionMatrix.elements)).toEqual(Array.from(originalProj));
+    // Remaps WebGL [-1, 1] -> WebGPU [0, 1] -> Reverse-Z [1, 0]: z_rev = 0.5 * w - 0.5 * z_webgl.
     expect(input.proj?.[10]).toBeCloseTo(
-      0.5 * (originalProj[10] ?? 0) + 0.5 * (originalProj[11] ?? 0),
+      0.5 * (originalProj[11] ?? 0) - 0.5 * (originalProj[10] ?? 0),
       6,
     );
     expect(input.proj?.[14]).toBeCloseTo(
-      0.5 * (originalProj[14] ?? 0) + 0.5 * (originalProj[15] ?? 0),
+      0.5 * (originalProj[15] ?? 0) - 0.5 * (originalProj[14] ?? 0),
       6,
     );
   });
@@ -131,8 +132,9 @@ describe('direct-kernel Three.js compatibility regressions', () => {
       }
     }
     blurCubemapBaseHalfFaces(cubeU16, size, 0.25);
-    const leftEdge = DataUtils.fromHalfFloat(cubeU16[(0 * size + 3) * 4] ?? 0);
-    const rightEdge = DataUtils.fromHalfFloat(cubeU16[(0 * size + 4) * 4] ?? 0);
+    const midRow = size >> 1;
+    const leftEdge = DataUtils.fromHalfFloat(cubeU16[(midRow * size + 3) * 4] ?? 0);
+    const rightEdge = DataUtils.fromHalfFloat(cubeU16[(midRow * size + 4) * 4] ?? 0);
     expect(leftEdge).toBeLessThan(0.95);
     expect(leftEdge).toBeGreaterThan(0.45);
     expect(rightEdge).toBeGreaterThan(0.05);

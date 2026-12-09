@@ -9,30 +9,6 @@ description: >-
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-## Engine Content textures
-
-Use ordinary Scriptable Packs for Engine Content textures. The checker publishes
-a deterministic byte texture. Water surface, volume and impulse Packs publish
-`texture-generator` and independent `gpu-texture` outputs. The Pack cooker
-publishes programs and descriptors. Renderer generates pixels at residency.
-
-For mip selection and authoring, use the [GPU texture Pack contract](../../packages/pack/README.md#runtime-gpu-texture-declarations).
-The impulse recipe reads an unsharpened transient pyramid and writes all nine custom levels.
-
-Retain output dimensions, color spaces, mip policies and sampler contracts when
-changing generation. Check stored pixels, mip filtering and the actual material
-consumer. Follow the [Content contract](../../packages/content/README.md) when
-upgrading saved Water surface GUIDs.
-
-## River Bake Publication
-
-River Bake uses `prepareWaterRiverBake` to derive ordinary Pack
-recipe/texture outputs from a completed current GPU capture. Admit/replace and
-persist the complete Runtime Pack publication before decoding and publishing
-its query grid for the current Body generation. Keep stable source keys/GUIDs,
-content identity, failed-replacement retention and cold-reload recovery in the
-existing asset owner. See the [Water entry](../../packages/water/README.md#advanced-simulation-entry).
-
 ## Procedural content
 
 For a finite same-kind startup roster, use `assets.loadMany(guids, kind, { signal })`.
@@ -63,19 +39,6 @@ Choose the owner by when the content is known, not by how it is computed:
 
 When authorized to adapt a copied author source to a different SDK, retain immutable originals and work outside active asset roots. Update real dependencies and APIs, regenerate locks with the package manager, compile and cook against the target SDK, then export/import the verified source closure with its identities and provenance. A locked-version rejection is not proof that adaptation is unsupported; changing only version labels or cloning GUIDs is not a migration.
 
-## Collected pipeline recipes
-
-Pass collected version-1 recipes through the build root's `pipelineLibrary` and
-`backgroundPipelineLibrary`. DevKit owns compute entry projection and exact
-content deduplication during cooking, including already-projected input. It keeps
-first occurrence order, reindexes dependencies and retains original-source aliases;
-startup overlap is removed only from the background output. Startup-owned
-dependencies unused by the remaining recipes and aliases are also omitted, with
-indices rewritten; unrelated unused rows remain. Do not add a
-parallel game-side identity/cache owner or discard distinct state variants by label.
-This is machine-independent preparation; final native compilation still belongs
-to the target device. See the [collection contract](../../packages/devkit/README.md#collect-and-prepare-gameplay-pipelines).
-
 ## View Pack parameters
 
 For a View parameter request, edit the selected Pack's `parameters` array. Start
@@ -91,12 +54,7 @@ support; a proposed design or visible control alone does not.
 | Change generated geometry, image or topology | `name`, `type`, `default`; read `context.values` in `build` | **Generate** |
 | Adjust an existing field permitted by its domain owner | Same descriptor plus `apply: { asset, path }` | Immediately; **Save** persists |
 
-For a Sun intensity field, add this descriptor to the existing array:
-
-```ts
-{ name: 'sunIntensity', type: 'f32', default: 3.2,
-  apply: { asset: 'scene/showcase', path: ['entities', 'sun', 'components', 'DirectionalLight', 'intensity'] } }
-```
+For a Sun intensity field, add a parameter descriptor to the existing array with `name: 'sunIntensity'`, `type: 'f32'`, `default: 3.2`, and `apply: { asset: 'scene/showcase', path: ['entities', 'sun', 'components', 'DirectionalLight', 'intensity'] }`.
 
 Move the existing authored intensity into `default` and remove its original leaf
 assignment. Keep the containing `DirectionalLight` object and all unrelated
@@ -169,7 +127,7 @@ byte-backed 2D brushes remain supported. See the
 Basic meshes (`cube`, `sphere`, `cylinder`, `cone`, `torus`, `capsule`,
 `plane`, `quad`, `nine-slice-quad`, `triangle`), a mipmapped checker
 texture/sampler and a default Standard material are ordinary Pack assets in
-`@forgeax/engine-content`. Both SDK templates mount them with forge.json
+`@forgeax/engine/content`. Both templates mount them with `forge.json`
 `"assetLibraries": ["@forgeax/engine/content"]`; `asset list` then shows them
 under `@forgeax/engine/content/<file>.pack.ts`. Reference them by the GUID
 strings in `EngineContent` from `@forgeax/engine/content` and load them like
@@ -204,49 +162,14 @@ Use these entry points:
 2. Bind `SpotLight.iesProfile` to a build-time cooked `IesProfileAsset` and `SpotLight.cookie` / `RectAreaLight.sourceTexture` to a regular `TextureAsset` (one shared light-texture slice per handle; uncompressed sources are projected on the CPU, BC/ETC2/ASTC KTX2 sources are resampled on the GPU from level 0 when the device enables the matching compression feature); `rollDeg` expresses orientation only.
 3. Use `inspect` to read `subject`, `execution`, `lifecycle`, `lastKnownGood`, and `sourceKey`, then invoke the owner's `rebuild`/`cold-cook`.
 
-IES has no runtime source parser; cookies use the existing texture registry. Catalog is a projection, DDC is cache evidence, and Pack/Meta retain authored authority. Do not claim readiness without `accepted` or `verified` evidence.
-
-For slow Meta startup in builds or live dev, enable `FORGEAX_WORKSPACE_TIMING=1`
-and inspect `forgeax.pack-ddc.timing` in the owning log. Trace the adapter through
-shared source-package production before changing cache policy; Meta publication
-uses `DdcEntryInput` to derive its receipt digest from the staging capture, and the
-DDC lifecycle validates staged publication before its ordinary lease/head fence.
-Never pass an unchecked readback token or skip artifact closure checks. Both routes use
-[the existing Pack product DDC](../../packages/import/README.md).
-
-For unchanged live Meta publications, use `readImportPublication` and serve its
-returned Pack and artifact bytes with the restored Catalog revision. Prepare HTTP
-compression for those exact restored bodies. Require complete artifact and
-output-digest agreement plus the DDC head fence; product hits alone are insufficient.
-Misses, corruption, changed content and active writers keep ordinary publication.
-Do not use rollback's `restoreImportPublication` as a warm-read operation.
-
-For live resource transport, keep one fresh source fence per HTTP request and
-recheck scope identity, generation, session state and authority before dispatch.
-Reuse only the fence already completed by that request; do not share it across
-requests or weaken artifact integrity. Keep accepted-byte recovery separate from
-new production when a scope is degraded.
-When projecting a Catalog into its runtime scope, preserve each producer's shared
-publication envelope for that response and canonical source path. Per-row copies
-make wire-table validation and JSON encoding repeat its entire output closure.
-Keep current/LKG locators scoped and all receipt/failure fields intact; a new
-projection or binding must build its own scoped envelopes.
+IES has no runtime source parser; cookies use the existing texture registry. Catalog is a projection, DDC is cache evidence, and Pack/Meta retain authored authority.
 
 > [!IMPORTANT]
 > Material assets follow one route inside the catalog: authored `MaterialAsset` with `passes` and `values` -> cook record and artifact -> `load(guid, 'material')` -> runtime asset handle. Keep `parent` references, texture references, module identifiers, and per-slot `coordinates` transforms in the same package graph. For recovery, repair the producer or cook output, then retry loading or explicitly reload the existing handle.
 
-## M5 asset authority index
+## Asset authority and recovery
 
-Start with [`schemas/asset-authority.schema.json`](../../schemas/asset-authority.schema.json) and its gate [`check-asset-authority-audit.mjs`](../../scripts/forgeax/check-asset-authority-audit.mjs). Pack or external source plus Meta is author authority. Import and native cook produce validated outputs. DDC is disposable cache evidence, Catalog is a projection, and runtime only reads the validated projection. Editor writes go through the asset-authoring gateway.
-
-For any category, inspect the `subject`, `execution`, `lifecycle`, `lastKnownGood`, and `sourceKey` fields before choosing recovery. The AI path is `inspect` -> `rebuild` or `cold-cook`; `preview-LKG` is read-only, while `override`, `promote`, and `stop-publish` are explicit gateway or publication operations. Take identity from those fields, not a suffix, path, cache hit, or message text.
-
-For repeated production Meta imports, inspect the host's sealed producer identity
-and existing Pack product DDC before proposing another cache. Follow the
-[Import cache boundary](../../packages/import/README.md): a verified hit must
-skip import and native Cook, while changed source, sibling bytes, Meta settings
-or producer identities must miss. Retain importer/Cooker call counts in a
-cold/warm regression and verify the current publication after cache restoration.
+Pack or external source plus `.meta.json` is author authority. Import and native cook produce validated outputs, DDC is disposable cache evidence, Catalog is a projection, and runtime reads the validated projection. Inspect `subject`, `execution`, `lifecycle`, `lastKnownGood`, and `sourceKey` before rebuilding or cold-cooking. See [GPU texture Pack declarations](../../packages/pack/README.md#runtime-gpu-texture-declarations) and [Import cache boundaries](../../packages/import/README.md) when diagnosing Pack/Meta cooks.
 
 ### Transmission/refraction
 
@@ -278,13 +201,7 @@ that a payload is cooked or current. Register the source, call
 `subscribeCatalog`, and only then call `enumerateCatalog` so the editor pinned consumer
 cannot miss an update between its initial snapshot and its live subscription.
 Merge both snapshots and deltas by GUID, and dispose the
-subscription with the host.
-
-```ts
-const stop = assets.subscribeCatalog((delta) => mergeRowsByGuid(delta));
-const snapshot = await assets.enumerateCatalog();
-if (snapshot.ok) mergeRowsByGuid(snapshot.value);
-```
+subscription with the host. See the compiled example in [`material-assets.ts`](../../packages/engine/examples/material-assets.ts).
 
 Vite's dev transport uses `reloadAssetHost()` to refresh the source after an
 import or HMR change; a static build still navigates the same Pack v2 rows.
@@ -389,7 +306,7 @@ self-contained; provide the host snapshot source before using
 
 For external Pack and Meta dependencies, pass the current inventory
 declarations, native cookers, and available GUIDs to
-`createDeclaredPackAssetSnapshotSource` from `@forgeax/engine-import`.
+`createDeclaredPackAssetSnapshotSource` from `@forgeax/engine/import`.
 
 ## MaterialAsset catalog recovery
 
@@ -446,25 +363,3 @@ For a generator that can run in a separate realm, declare
 Worker's task pool and yield through `context.task` in long loops. All asset
 reads must belong to the fixed dependency closure. See the
 [Runtime Pack execution contract](../../packages/import/README.md#runtime-pack-production-and-durable-content).
-
-Run `pnpm --filter @forgeax/engine-devkit test:runtime-browser` under an owned
-Xvfb display for the real Worker JS/TS x dev/build paths. The same gate belongs
-to `pnpm test:browser` and Actions browser shard 1. Keep the full hello/learn
-60-frame smoke and Dawn rosters; Node producer tests alone do not prove browser
-module delivery or native plugin execution.
-
-## Cached asset thumbnails
-
-Use `engine.assets.thumbnails` with the current project ID and at most 32 GUIDs.
-Subscribe to workspace `thumbnailEpoch` for progressive `queued` / `cooking` /
-`ready` results. The Engine queue reuses ordinary resource/SceneAsset previews
-and one retained renderer; do not add a View-side loader, renderer or cache.
-Transparent PNGs are disposable DDC outputs. Source publication dependencies,
-the Preview preset and producer bytes determine invalidation; inspect a failed
-row's structured error before retrying the owning asset pipeline. See
-[DevKit's thumbnail contract](../../packages/devkit/README.md#progressive-asset-thumbnails).
-
-When compiler filesystem analysis needs imports, use the captured source
-snapshot's `imports(path, { includeTypeOnly: true })` fact. Inventory owns runtime
-import filtering; compiler policy keeps its conservative raw-import interpretation.
-Always preserve current-byte and resolution verification at publication.

@@ -1,31 +1,7 @@
 // @ts-nocheck — remaining legacy assertions are migrated separately.
 // biome-ignore-all lint/complexity/noUselessLoneBlockStatements: source test block isolation
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 
-vi.mock('@forgeax/engine-rhi-wgpu', () => {
-  return {
-    rhi: {
-      requestAdapter: async () => ({
-        ok: false,
-        error: {
-          code: 'adapter-unavailable',
-          expected: 'adapter available',
-          hint: 'default mock fail',
-        },
-      }),
-      getPreferredCanvasFormat: () => 'bgra8unorm',
-      acquireCanvasContext: () => ({
-        ok: false,
-        error: {
-          code: 'webgpu-runtime-error',
-          expected: 'context available',
-          hint: 'default mock fail',
-        },
-      }),
-    },
-    ensureReady: async () => undefined,
-  };
-});
 {
   // --- from hdrp-light-budget.test.ts ---
 

@@ -1,5 +1,5 @@
 import { err, ok, type RhiDevice, RhiError } from '@forgeax/engine-rhi';
-import { rhi } from '@forgeax/engine-rhi-null';
+import { rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { expect, it, vi } from 'vitest';
 import { DeviceScope } from '../device/device-scope';
 import { GpuBuffer, GpuTexture } from '../gpu-resource';

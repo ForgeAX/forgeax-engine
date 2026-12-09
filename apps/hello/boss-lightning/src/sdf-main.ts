@@ -41,12 +41,12 @@ const vfx = createVfxRuntimeHost({
 });
 const assembled = await createApp(canvas, {
   plugins: [scenePlugin()], features: [vfx.feature], assetRuntimeBinding: runtimeBinding,
-  ...(recoveryProbe ? { rhiInstrumentation: {
+  ...(recoveryProbe ? { deviceFaults: {
             // Exercise the existing host-loss seam on real GPU generations. A projected
             // unexpected loss is a recovery fixture, not evidence of a driver reset.
-            deviceLost: (device) => Promise.race([device.lost, new Promise<Awaited<typeof device.lost>>((resolve) => {
+            deviceLost: () => new Promise<{ reason: string; message: string }>((resolve) => {
       signalLoss = () => resolve({ reason: 'unknown', message: 'SDF recovery fixture host loss' });
-    })]),
+    }),
           },
         } : {}),
 }, forgeaxBundlerAdapter(),

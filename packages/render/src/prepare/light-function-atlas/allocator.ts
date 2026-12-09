@@ -1,7 +1,7 @@
 // @forgeax/engine-render — Stateless Phase 1 Light Function Atlas allocator.
 //
 // Phase 1 policy (aligned with UE5 stateless full rebake):
-// - Physical Atlas texture is reused across frames by `LightFunctionAtlasGpuResources`.
+// - Physical Atlas texture is reused across frames by `KernelIdLightFunctionAtlas`.
 // - Slot table resets and deduplicates by `materialInstanceId` every frame
 //   (entity-local video materials isolate per `(materialInstanceId, entityKey)`).
 // - All `edgeSize * edgeSize` physical tiles (`0 .. edgeSize^2 - 1`) store active
@@ -187,7 +187,13 @@ export class LightFunctionAtlasAllocator {
     const maxSlots = edgeSize * edgeSize;
     const format = settings.format;
     const formatFlags = lightFunctionAtlasFormatFlags(format);
-    const uvScale = (slotResolution - 1) / atlasResolution;
+    // Power-of-two atlases (up to 32768) have exact u16/65536 minUv encoding and use the
+    // exact half-texel span; non-power-of-two edgeSizes deduct 2/65536 to offset ceil rounding.
+    const isPowerOfTwoAtlas =
+      atlasResolution > 0 && (atlasResolution & (atlasResolution - 1)) === 0;
+    const uvScale = isPowerOfTwoAtlas
+      ? (slotResolution - 1) / atlasResolution
+      : Math.max(0, (slotResolution - 1) / atlasResolution - 2 / 65536);
 
     this.activeSortEntries.length = 0;
     this.activeSlots.length = 0;

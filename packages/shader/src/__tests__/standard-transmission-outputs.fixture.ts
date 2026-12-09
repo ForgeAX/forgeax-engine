@@ -255,9 +255,10 @@ export async function testStandardTransmissionOutputs(
         }
         // The complete identity oracle skips the full-shadow lean rows and admits
         // unused projector aliases in both the baseline and portable inline SSR rows.
+        // Extended lighting aliases 204 full-lighting + 12 simple-shadow lean pairs.
         const fullShadowLeanRows = 96 + 24;
         const unusedProjectorPairs = 16 + 8;
-        const unusedExtendedLightingPairs = 210;
+        const unusedExtendedLightingPairs = 204 + 12;
         expect(choices.size).toBe(
           rows.length - fullShadowLeanRows - unusedProjectorPairs - unusedExtendedLightingPairs,
         );

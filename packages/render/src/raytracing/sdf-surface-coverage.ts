@@ -1,5 +1,5 @@
 import { SDF_SURFACE_POOL_LAYOUT } from '@forgeax/engine-shader';
-import { type MeshAsset, ok, type Result } from '@forgeax/engine-types';
+import { ok, type Result } from '@forgeax/engine-types';
 import { type RayReferenceError, rayReferenceFailure } from './scene';
 
 /** Placement qualification; the Mesh continues to own all canonical geometry. */
@@ -21,70 +21,6 @@ export function snapshotSdfSurfaceCoverage(
     copies.set(coverage.opaquePrimitives, bits);
   }
   return Object.freeze({ kind: 'partial', opaquePrimitives: bits });
-}
-
-/** Derive once from the admitted whole-Mesh section namespace and effective materials. */
-export function deriveSdfSurfaceCoverage(
-  mesh: Pick<MeshAsset, 'submeshes' | 'indices'>,
-  materials: readonly { readonly alphaCoverageOmitted: boolean }[],
-  primitiveCount: number,
-): Result<SdfSurfaceCoverage, RayReferenceError> {
-  if (materials.length !== mesh.submeshes.length || primitiveCount < 1)
-    return rayReferenceFailure('surface coverage requires every actual Mesh section');
-  let end = 0;
-  const ranges: { first: number; end: number; opaque: boolean }[] = [];
-  for (const [index, section] of mesh.submeshes.entries()) {
-    const first = mesh.indices === undefined ? end : section.indexOffset / 3;
-    const count = (mesh.indices === undefined ? section.vertexCount : section.indexCount) / 3;
-    const material = materials[index];
-    if (
-      !Number.isSafeInteger(first) ||
-      !Number.isSafeInteger(count) ||
-      first !== end ||
-      count < 1 ||
-      first + count > primitiveCount ||
-      section.topology !== 'triangle-list' ||
-      typeof material?.alphaCoverageOmitted !== 'boolean'
-    )
-      return rayReferenceFailure(
-        'surface coverage must partition the canonical primitive namespace',
-      );
-    end = first + count;
-    ranges.push({ first, end, opaque: !material.alphaCoverageOmitted });
-  }
-  if (end !== primitiveCount)
-    return rayReferenceFailure(
-      'surface coverage must retain the complete canonical primitive namespace',
-    );
-  if (ranges.every((range) => range.opaque)) return ok('opaque');
-  if (ranges.every((range) => !range.opaque)) return ok('unknown');
-  const bits = new Uint32Array(Math.ceil(primitiveCount / 32));
-  for (const range of ranges) if (range.opaque) markOpaque(bits, range.first, range.end);
-  return ok({ kind: 'partial', opaquePrimitives: bits });
-}
-
-function markOpaque(bits: Uint32Array, first: number, end: number): void {
-  while (first < end) {
-    const offset = first & 31;
-    const count = Math.min(end - first, 32 - offset);
-    const word = first >>> 5;
-    bits[word] = ((bits[word] ?? 0) | ((0xffffffff >>> (32 - count)) << offset)) >>> 0;
-    first += count;
-  }
-}
-
-export function sameSdfSurfaceCoverage(
-  left: SdfSurfaceCoverage | undefined,
-  right: SdfSurfaceCoverage | undefined,
-): boolean {
-  const a = left ?? 'opaque',
-    b = right ?? 'opaque';
-  if (a === b) return true;
-  if (typeof a === 'string' || typeof b === 'string') return false;
-  return (
-    a.opaquePrimitives.length === b.opaquePrimitives.length &&
-    a.opaquePrimitives.every((word, index) => word === b.opaquePrimitives[index])
-  );
 }
 
 export interface SdfSurfaceCoveragePattern {

@@ -1,5 +1,4 @@
-import type { FrameReceipt, RhiBackendInstrumentation } from '@forgeax/engine-render';
-import { RhiError } from '@forgeax/engine-rhi';
+import type { FrameReceipt } from '@forgeax/engine-render';
 import type {
   CaptureFrameOptions,
   EncodedTape,
@@ -284,79 +283,6 @@ function describeFailure(cause: unknown): string {
     if (typeof hint === 'string') return hint;
   }
   return String(cause);
-}
-
-export function createRhiInstrumentation(
-  attachment: RecorderAttachment,
-): RhiBackendInstrumentation {
-  return {
-    resolvePipelineReference(device, pipeline) {
-      return attachment.readPipelineReference(device, pipeline, attachment.captureGeneration);
-    },
-    isCaptureGenerationCurrent(generation) {
-      return attachment.captureGeneration === generation;
-    },
-    resolveSurfaceDevice(device) {
-      // The recorder owns backend selection: native raw identity or Null's
-      // recorded factories. Do not unwrap its resolved device a second time.
-      const resolved = attachment.backend.unwrapDeviceForSurface(device);
-      if (resolved.ok) return resolved;
-      return err(
-        new RhiError({
-          code: 'rhi-not-available',
-          expected: 'the recorder can resolve the wrapped surface device',
-          hint: resolved.error.hint,
-        }),
-      );
-    },
-    onFrameBoundary() {
-      void attachment.frameBoundary();
-    },
-    onDeviceLost() {
-      attachment.deviceLost();
-    },
-  };
-}
-
-/**
- * Keep the recorder and an explicitly injected host capability on one
- * instrumentation seam. The recorder must retain surface-device resolution,
- * frame-boundary, and loss notification ownership, while fixture/host hooks
- * such as submit fault injection and device-loss projection must survive the
- * debug wrapper as well.
- */
-export function mergeRhiInstrumentation(
-  recorder: RhiBackendInstrumentation,
-  host: RhiBackendInstrumentation | undefined,
-): RhiBackendInstrumentation {
-  if (host === undefined) return recorder;
-  const onFrameBoundary =
-    recorder.onFrameBoundary === undefined && host.onFrameBoundary === undefined
-      ? undefined
-      : () => {
-          recorder.onFrameBoundary?.();
-          host.onFrameBoundary?.();
-        };
-  const onDeviceLost =
-    recorder.onDeviceLost === undefined && host.onDeviceLost === undefined
-      ? undefined
-      : () => {
-          recorder.onDeviceLost?.();
-          host.onDeviceLost?.();
-        };
-  return {
-    ...recorder,
-    ...(host.beforeSubmit === undefined ? {} : { beforeSubmit: host.beforeSubmit }),
-    ...(host.deviceLost === undefined ? {} : { deviceLost: host.deviceLost }),
-    ...(onFrameBoundary === undefined ? {} : { onFrameBoundary }),
-    ...(onDeviceLost === undefined ? {} : { onDeviceLost }),
-    // The recorder's resolver selects its backend's surface device. A host resolver
-    // is retained only when no recorder resolver exists; replacing the recorder
-    // resolver would make the debug attachment unable to configure the surface.
-    ...(recorder.resolveSurfaceDevice !== undefined || host.resolveSurfaceDevice === undefined
-      ? {}
-      : { resolveSurfaceDevice: host.resolveSurfaceDevice }),
-  };
 }
 
 export function toArtifact(

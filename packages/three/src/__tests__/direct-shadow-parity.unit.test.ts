@@ -1,10 +1,13 @@
 import { MeshStandardNodeMaterial } from 'three/src/materials/nodes/NodeMaterials.js';
 import {
+  BackSide,
   BoxGeometry,
   Color,
   DataTexture,
   DirectionalLight,
   DoubleSide,
+  FrontSide,
+  MeshStandardMaterial,
   NoToneMapping,
   PerspectiveCamera,
   PointLight,
@@ -17,6 +20,7 @@ import {
 } from 'three/src/Three.Core.js';
 import { positionLocal, vec3 } from 'three/src/Three.TSL.js';
 import { describe, expect, it } from 'vitest';
+import { ThreeDirectAssetCache } from '../direct/direct-asset-cache';
 import { extractDirectCameraInput, extractDirectLighting } from '../direct/direct-camera-env';
 import { prepareDirectNodeSurface } from '../direct/direct-node-surface';
 
@@ -295,5 +299,100 @@ describe('direct shadow parity (layer mask, asymmetric frustum, bias, alphaTest 
     });
     const compiledStatic = prepareDirectNodeSurface(staticLeaf, false, undefined, geo);
     expect(compiledStatic?.shadowShaderKey).toBeUndefined();
+  });
+
+  it('registers custom cullMode="none" shadow shader when shadowSide = DoubleSide while keeping ordinary DoubleSide on default shadow pipeline', () => {
+    const registeredShaders = new Map<string, { cullMode?: string; skinned?: boolean }>();
+    const materialSpecs: Array<{ key: string; customShadowShaderKey?: string }> = [];
+    const materialRecords = new Map<string, { materialId: number; queue: number }>();
+    let nextMatId = 100;
+    const stubRenderer = {
+      supportsScene4Bgl: true,
+      getSamplerId: () => undefined,
+      getMaterialRecord: (key: string) => materialRecords.get(key),
+      ensureTexture: () => ({ ok: true, value: 1 }),
+      ensureSampler: () => ({ ok: true, value: 1 }),
+      registerCustomShader(
+        key: string,
+        _wgsl: string,
+        opts: { cullMode?: string; skinned?: boolean },
+      ) {
+        registeredShaders.set(key, opts);
+        return { ok: true, value: registeredShaders.size };
+      },
+      ensureMaterial(spec: { key: string; customShadowShaderKey?: string }) {
+        materialSpecs.push(spec);
+        const id = nextMatId++;
+        materialRecords.set(spec.key, { materialId: id, queue: 2000 });
+        return { ok: true, value: id };
+      },
+      removeMaterial() {},
+      removeTexture() {},
+      removeSampler() {},
+      removeMesh() {},
+    };
+    const cache = new ThreeDirectAssetCache(stubRenderer as never);
+
+    // 1. Ordinary DoubleSide (shadowSide === null) must NOT generate a custom shadow shader.
+    const plainDouble = new MeshStandardMaterial({ side: DoubleSide });
+    const plainDoubleEntry = cache.ensureMaterial(plainDouble, false);
+    expect(plainDoubleEntry?.customShadowShaderKey).toBeUndefined();
+    expect(materialSpecs.at(-1)?.customShadowShaderKey).toBeUndefined();
+    expect(registeredShaders.has('three-mat-shadow-cull-none')).toBe(false);
+
+    // 2. FrontSide material dynamically cycling shadowSide Front -> Back -> Double -> null.
+    const mat = new MeshStandardMaterial({ side: FrontSide, shadowSide: FrontSide });
+    expect(cache.ensureMaterial(mat, false)?.customShadowShaderKey).toBe(
+      'three-mat-shadow-cull-back',
+    );
+    expect(registeredShaders.get('three-mat-shadow-cull-back')?.cullMode).toBe('back');
+
+    cache.beginFrameEpoch();
+    mat.shadowSide = BackSide;
+    expect(cache.ensureMaterial(mat, false)?.customShadowShaderKey).toBe(
+      'three-mat-shadow-cull-front',
+    );
+    expect(registeredShaders.get('three-mat-shadow-cull-front')?.cullMode).toBe('front');
+
+    cache.beginFrameEpoch();
+    mat.shadowSide = DoubleSide;
+    expect(cache.ensureMaterial(mat, false)?.customShadowShaderKey).toBe(
+      'three-mat-shadow-cull-none',
+    );
+    expect(materialSpecs.at(-1)?.customShadowShaderKey).toBe('three-mat-shadow-cull-none');
+    expect(registeredShaders.get('three-mat-shadow-cull-none')).toMatchObject({
+      cullMode: 'none',
+      skinned: false,
+    });
+
+    cache.beginFrameEpoch();
+    mat.shadowSide = null;
+    expect(cache.ensureMaterial(mat, false)?.customShadowShaderKey).toBe(
+      'three-mat-shadow-cull-front',
+    );
+
+    // 3. BackSide + skinned mesh with explicit shadowSide = DoubleSide.
+    const skinnedBack = new MeshStandardMaterial({ side: BackSide, shadowSide: DoubleSide });
+    expect(cache.ensureMaterial(skinnedBack, true)?.customShadowShaderKey).toBe(
+      'three-mat-shadow-cull-skinned-none',
+    );
+    expect(registeredShaders.get('three-mat-shadow-cull-skinned-none')).toMatchObject({
+      cullMode: 'none',
+      skinned: true,
+    });
+
+    // 4. warmMaterialShadersOnly pre-warms shadowSide = DoubleSide without pre-uploading VRAM.
+    registeredShaders.clear();
+    const freshCache = new ThreeDirectAssetCache(stubRenderer as never);
+    freshCache.warmMaterialShadersOnly(new MeshStandardMaterial({ side: DoubleSide }), false);
+    expect(registeredShaders.has('three-mat-shadow-cull-none')).toBe(false);
+    freshCache.warmMaterialShadersOnly(
+      new MeshStandardMaterial({ side: FrontSide, shadowSide: DoubleSide }),
+      false,
+    );
+    expect(registeredShaders.get('three-mat-shadow-cull-none')).toMatchObject({
+      cullMode: 'none',
+      skinned: false,
+    });
   });
 });

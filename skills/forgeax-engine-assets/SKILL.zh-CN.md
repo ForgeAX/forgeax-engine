@@ -38,10 +38,6 @@ prepareWaterRiverBake 从 completed current GPU capture 派生普通 Pack recipe
 
 获准把复制 author source 适配到不同 SDK 时，保留不可变原件，在 active asset root 外工作。更新真实 dependency/API，用包管理器重建 lock，对目标 SDK compile/cook，再导出导入验证过的 source closure/identity/provenance。locked-version 拒绝不证明无法适配，只改版本标签或 clone GUID 不算迁移。
 
-## 收集的 pipeline recipe
-
-version1 recipe 经 build root pipelineLibrary/backgroundPipelineLibrary 输入。DevKit cook 时拥有 compute entry projection、精确 content dedup（含已投影输入），保留首次顺序、重排 dependency index、原 source alias。startup overlap 仅从 background 移除，同时移除剩余 recipe/alias 不用的 startup-owned deps 并重写 index，无关 unused row 保留。不能加 game-side identity/cache owner，不能按 label 丢不同 state variant。这是机器无关准备，最终 native compilation 仍归 target device。见[收集契约](../../packages/devkit/README.md#collect-and-prepare-gameplay-pipelines)。
-
 ## View Pack 参数
 
 View 参数请求编辑所选 Pack parameters array。从 Inspector → Expose 开始，取得 project、exact target、source、reflected type、current value、resolved apply path。无选字段时 Pack panel 的 Add parameter with Agent 提供 source context。forgeax project engine status --root <project> --json 解析选定 Engine，用该安装；另一 CLI schema 可能不同。支持情况以当前实现/命令结果为准，设计提案或可见控件不证明支持。

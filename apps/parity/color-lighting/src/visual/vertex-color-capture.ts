@@ -15,9 +15,8 @@ import {
   TONEMAP_LINEAR,
   perspective,
 } from '@forgeax/engine-render';
-import type { RhiDevice, Texture } from '@forgeax/engine-rhi';
 import { Transform } from '@forgeax/engine-scene';
-import { err, ok, type MeshAsset, type VertexAttributeMap } from '@forgeax/engine-types';
+import { type MeshAsset, type VertexAttributeMap } from '@forgeax/engine-types';
 import {
   BufferAttribute,
   BufferGeometry,
@@ -375,60 +374,11 @@ function decodeHalfPixels(bytes: Uint8Array): number[] {
   return values;
 }
 
-async function copyTextureBytes(
-  device: RhiDevice,
-  texture: Texture,
-  width: number,
-  height: number,
-  bytesPerPixel: number,
-): Promise<Uint8Array> {
-  const rowBytes = width * bytesPerPixel;
-  const alignedRowBytes = Math.ceil(rowBytes / 256) * 256;
-  const buffer = device.createBuffer({ size: alignedRowBytes * height, usage: 0x08 | 0x01 });
-  if (!buffer.ok) throw new Error(buffer.error.code);
-  const encoder = device.createCommandEncoder({});
-  if (!encoder.ok) throw new Error(encoder.error.code);
-  encoder.value.copyTextureToBuffer(
-    { texture },
-    { buffer: buffer.value, offset: 0, bytesPerRow: alignedRowBytes, rowsPerImage: height },
-    { width, height, depthOrArrayLayers: 1 },
-  );
-  const finished = encoder.value.finish();
-  if (!finished.ok) throw new Error(finished.error.code);
-  const submitted = device.queue.submit([finished.value]);
-  if (!submitted.ok) throw new Error(submitted.error.code);
-  await device.queue.onSubmittedWorkDone();
-  const mapped = await buffer.value.mapAsync(0x01);
-  if (!mapped.ok) throw new Error(mapped.error.code);
-  const range = mapped.value.getMappedRange();
-  if (!range.ok) throw new Error(range.error.code);
-  const bytes = new Uint8Array(rowBytes * height);
-  const full = new Uint8Array(range.value);
-  for (let row = 0; row < height; row += 1) {
-    bytes.set(full.subarray(row * alignedRowBytes, row * alignedRowBytes + rowBytes), row * rowBytes);
-  }
-  mapped.value.unmap();
-  const destroyed = device.destroyBuffer(buffer.value);
-  if (!destroyed.ok) throw new Error(destroyed.error.code);
-  return bytes;
-}
-
 async function copyForgeaxObservation(
   host: KernelCompatDebugDrawHost,
-  device: RhiDevice,
 ): Promise<Uint8Array> {
   const observation = await host.observeCurrentFrame({
     semantic: 'linear-hdr',
-    readback: async (lease: {
-      readonly descriptor: { readonly size: { readonly width: number; readonly height: number } };
-      beginReadback(): { ok: true; value: { texture: Texture } } | { ok: false; error: { hint: string } };
-    }) => {
-      const source = lease.beginReadback();
-      if (!source.ok) return err(new Error(source.error.hint));
-      const width = lease.descriptor.size.width;
-      const height = lease.descriptor.size.height;
-      return ok(await copyTextureBytes(device, source.value.texture, width, height, 8));
-    },
   });
   if (!observation.ok) {
     throw new Error(`ForgeAX copyTextureToBuffer readback unavailable: ${observation.error.code}`);
@@ -484,7 +434,6 @@ async function captureForgeaxWithAssembly(
 ): Promise<VertexColorCaptureOutput> {
   const { renderer, debugDrawHost } = assembly;
   const legacyHost = debugDrawHost;
-  const device = debugDrawHost.device!;
   const assets = new AssetRegistry({ shaderRegistry: assembly.assets.shaderRegistry });
   const world = setupWorld(assets, fixture, vertexColorFalsifier === 'white-color');
   try {
@@ -516,7 +465,7 @@ async function captureForgeaxWithAssembly(
     const finalBytes = normalizeCanvasReadbackBytes(packed, format);
     // The receipt owns a real GPU display copy before canvas retirement. HDR
     // remains an independent native attachment read from the same scene frame.
-    const bytes = await copyForgeaxObservation(legacyHost, device);
+    const bytes = await copyForgeaxObservation(legacyHost);
     const sourceFixtureHash = VERTEX_COLOR_REQUIRED_CASES.find((entry) => entry.caseId === fixture.caseId)?.sourceFixtureHash;
     if (sourceFixtureHash === undefined) throw new Error(`missing fixture hash for ${fixture.caseId}`);
     return {

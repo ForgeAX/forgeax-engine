@@ -189,6 +189,7 @@ settings:
 
 overrides:
   '@forgeax/app-light-function>@forgeax-assets/light-function': link:./forgeax-engine-assets/demo-assets/light-function
+  '@forgeax/app-light-function>@forgeax-assets/light-function-materials': link:./forgeax-engine-assets/demo-assets/light-function-materials
   '@forgeax/app-vc-ue5>@forgeax-assets/ue-volumetric-clouds': link:./forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue
   '@forgeax/app-vc-ue5>@forgeax-assets/volumetric-clouds': link:./forgeax-engine-assets/demo-assets/volumetric-clouds
   '@hono/node-server': 2.1.6
@@ -278,12 +279,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:packages/rhi-debug
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:packages/rhi-null
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:packages/runtime
@@ -4474,9 +4469,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -5426,12 +5418,9 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
+      '@forgeax/engine-rhi-debug':
         specifier: workspace:*
-        version: link:../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../packages/rhi-wgpu
+        version: link:../../packages/rhi-debug
     devDependencies:
       '@forgeax/engine-dawn-node':
         specifier: workspace:*
@@ -5580,9 +5569,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../packages/rhi-webgpu
       '@forgeax/engine-shader':
         specifier: workspace:*
         version: link:../../packages/shader
@@ -5992,9 +5978,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-shader-compiler':
         specifier: workspace:*
         version: link:../../../packages/shader-compiler
@@ -6235,12 +6218,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -6437,21 +6414,12 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../packages/render
-      '@forgeax/engine-rhi':
-        specifier: workspace:*
-        version: link:../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../../../packages/scene
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../../../packages/types
     devDependencies:
       '@forgeax/engine-dawn-node':
         specifier: workspace:*
@@ -6722,9 +6690,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-vite-plugin-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-rhi-debug
@@ -6777,9 +6742,6 @@ importers:
       '@forgeax/engine-import':
         specifier: workspace:*
         version: link:../../../packages/import
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-vite-plugin-pack':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-pack
@@ -6816,9 +6778,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../packages/render
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -6896,9 +6855,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-rhi-wgpu-native':
         specifier: workspace:*
         version: link:../../../packages/rhi-wgpu-native
@@ -7067,9 +7023,6 @@ importers:
       '@forgeax/engine-dawn-node':
         specifier: workspace:*
         version: link:../../../packages/dawn-node
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-shader
@@ -7340,12 +7293,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-null
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       playwright:
         specifier: ^1.50.0
         version: 1.63.0
@@ -7562,9 +7509,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -7673,9 +7617,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-shader':
         specifier: workspace:*
         version: link:../../../packages/shader
@@ -7823,9 +7764,6 @@ importers:
       '@forgeax/engine-image':
         specifier: workspace:*
         version: link:../../../packages/image
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-shader
@@ -8012,9 +7950,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -8400,9 +8335,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-shader':
         specifier: workspace:*
         version: link:../../../packages/shader
@@ -8596,9 +8528,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../packages/rhi
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -8685,12 +8614,9 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
+      '@forgeax/engine-rhi-debug':
         specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-wgpu
+        version: link:../../../packages/rhi-debug
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -8863,9 +8789,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-vite-plugin-pack':
         specifier: workspace:*
         version: link:../../../packages/vite-plugin-pack
@@ -9004,9 +8927,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -9236,12 +9156,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -9303,12 +9217,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -9434,12 +9342,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -9507,12 +9409,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -9580,12 +9476,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -9708,12 +9598,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -9775,12 +9659,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -9839,12 +9717,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -9952,12 +9824,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10013,12 +9879,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10080,12 +9940,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10141,12 +9995,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10248,12 +10096,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10318,12 +10160,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10379,12 +10215,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../../packages/runtime
@@ -10443,12 +10273,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10507,12 +10331,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10574,12 +10392,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10635,12 +10447,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10705,12 +10511,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10772,12 +10572,6 @@ importers:
       '@forgeax/engine-pack':
         specifier: workspace:*
         version: link:../../../../packages/pack
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10833,12 +10627,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10903,12 +10691,6 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../../../../packages/render
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -10970,12 +10752,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -11052,12 +10828,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../../../../packages/rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../../packages/runtime
@@ -11214,6 +10984,9 @@ importers:
       '@forgeax-assets/light-function':
         specifier: link:../../forgeax-engine-assets/demo-assets/light-function
         version: link:../../forgeax-engine-assets/demo-assets/light-function
+      '@forgeax-assets/light-function-materials':
+        specifier: link:../../forgeax-engine-assets/demo-assets/light-function-materials
+        version: link:../../forgeax-engine-assets/demo-assets/light-function-materials
       '@forgeax/engine':
         specifier: workspace:*
         version: link:../../packages/engine
@@ -11337,9 +11110,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -11389,9 +11159,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -11432,9 +11199,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -11490,9 +11254,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -11572,9 +11333,6 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../../../packages/rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../../packages/rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../../../packages/runtime
@@ -11871,9 +11629,6 @@ importers:
       '@forgeax/engine-import':
         specifier: workspace:*
         version: link:../../packages/import
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../../packages/rhi-null
       '@forgeax/engine-shader-compiler':
         specifier: workspace:*
         version: link:../../packages/shader-compiler
@@ -11971,9 +11726,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../packages/rhi-webgpu
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../../packages/types
@@ -12182,9 +11934,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../../packages/rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../../packages/rhi-webgpu
       '@forgeax/engine-vite-plugin-rhi-debug':
         specifier: workspace:*
         version: link:../../packages/vite-plugin-rhi-debug
@@ -12684,6 +12433,40 @@ importers:
         specifier: 8.3.5
         version: 8.3.5(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1)
 
+  apps/xr-lab:
+    dependencies:
+      '@forgeax/engine-audio':
+        specifier: workspace:*
+        version: link:../../packages/audio
+      '@forgeax/engine-ecs':
+        specifier: workspace:*
+        version: link:../../packages/ecs
+      '@forgeax/engine-math':
+        specifier: workspace:*
+        version: link:../../packages/math
+      '@forgeax/engine-physics':
+        specifier: workspace:*
+        version: link:../../packages/physics
+      '@forgeax/engine-physics-rapier3d':
+        specifier: workspace:*
+        version: link:../../packages/physics-rapier3d
+      '@forgeax/engine-render':
+        specifier: workspace:*
+        version: link:../../packages/render
+      '@forgeax/engine-scene':
+        specifier: workspace:*
+        version: link:../../packages/scene
+      '@forgeax/engine-xr':
+        specifier: workspace:*
+        version: link:../../packages/xr
+    devDependencies:
+      typescript:
+        specifier: 6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: 4.1.12
+        version: 4.1.12(patch_hash=496c76f1a8b4ec26f15bbb22059308e3036d6a15d89e123b0ced97dd45534cf2)(@types/node@20.19.43)(@vitest/browser-playwright@4.1.12)(@vitest/coverage-v8@4.1.12)(jsdom@26.1.0(supports-color@7.2.0))(vite@8.3.5(@types/node@20.19.43)(esbuild@0.28.2)(jiti@1.21.7)(tsx@4.20.6)(yaml@2.9.1))
+
   packages/animation:
     dependencies:
       '@forgeax/engine-assets-runtime':
@@ -12801,12 +12584,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../rhi-wgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../runtime
@@ -12823,9 +12600,6 @@ importers:
         specifier: workspace:*
         version: link:../types
     devDependencies:
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../rhi-null
       '@forgeax/engine-skinning':
         specifier: workspace:*
         version: link:../skinning
@@ -13044,12 +12818,6 @@ importers:
       '@forgeax/engine-math':
         specifier: workspace:*
         version: link:../math
-      '@forgeax/engine-rhi':
-        specifier: workspace:*
-        version: link:../rhi
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../types
     devDependencies:
       '@webgpu/types':
         specifier: ^0.1.74
@@ -13153,12 +12921,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../rhi-debug
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../rhi-null
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../rhi-webgpu
       '@forgeax/engine-rhi-wgpu-native':
         specifier: workspace:*
         version: link:../rhi-wgpu-native
@@ -13428,15 +13190,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../rhi-debug
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../rhi-null
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../rhi-wgpu
       '@forgeax/engine-rhi-wgpu-native':
         specifier: workspace:*
         version: link:../rhi-wgpu-native
@@ -13500,6 +13253,9 @@ importers:
       '@forgeax/engine-wgpu-wasm':
         specifier: workspace:*
         version: link:../wgpu-wasm
+      '@forgeax/engine-xr':
+        specifier: workspace:*
+        version: link:../xr
 
   packages/fbx:
     dependencies:
@@ -14221,9 +13977,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../rhi-webgpu
       '@forgeax/engine-shader':
         specifier: workspace:*
         version: link:../shader
@@ -14494,18 +14247,15 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../rhi-debug
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../rhi-null
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../rhi-webgpu
       '@forgeax/engine-shader-compiler':
         specifier: workspace:*
         version: link:../shader-compiler
       '@forgeax/engine-vite-plugin-shader':
         specifier: workspace:*
         version: link:../vite-plugin-shader
+      '@forgeax/engine-wgpu-wasm':
+        specifier: workspace:*
+        version: link:../wgpu-wasm
       '@webgpu/types':
         specifier: ^0.1.74
         version: 0.1.74
@@ -14518,9 +14268,15 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../rhi
+      '@forgeax/engine-shader':
+        specifier: workspace:*
+        version: link:../shader
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
+      '@forgeax/engine-wgpu-wasm':
+        specifier: workspace:*
+        version: link:../wgpu-wasm
     devDependencies:
       '@forgeax/engine-dawn-node':
         specifier: workspace:*
@@ -14528,12 +14284,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../rhi-debug
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../rhi-null
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../rhi-webgpu
       '@webgpu/types':
         specifier: ^0.1.74
         version: 0.1.74
@@ -14552,15 +14302,12 @@ importers:
       '@forgeax/engine-math':
         specifier: workspace:*
         version: link:../math
+      '@forgeax/engine-platform':
+        specifier: workspace:*
+        version: link:../platform
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../rhi
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../rhi-wgpu
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -14571,54 +14318,9 @@ importers:
         specifier: ^1.0.11
         version: 1.0.11
     devDependencies:
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../rhi-null
       '@types/node':
         specifier: ^20.14.0
         version: 20.19.43
-      '@webgpu/types':
-        specifier: ^0.1.74
-        version: 0.1.74
-
-  packages/rhi-null:
-    dependencies:
-      '@forgeax/engine-rhi':
-        specifier: workspace:*
-        version: link:../rhi
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../types
-      '@webgpu/types':
-        specifier: ^0.1.74
-        version: 0.1.74
-
-  packages/rhi-webgpu:
-    dependencies:
-      '@forgeax/engine-platform':
-        specifier: workspace:*
-        version: link:../platform
-      '@forgeax/engine-rhi':
-        specifier: workspace:*
-        version: link:../rhi
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../types
-      '@webgpu/types':
-        specifier: ^0.1.74
-        version: 0.1.74
-
-  packages/rhi-wgpu:
-    dependencies:
-      '@forgeax/engine-rhi':
-        specifier: workspace:*
-        version: link:../rhi
-      '@forgeax/engine-types':
-        specifier: workspace:*
-        version: link:../types
-      '@forgeax/engine-wgpu-wasm':
-        specifier: workspace:*
-        version: link:../wgpu-wasm
       '@webgpu/types':
         specifier: ^0.1.74
         version: 0.1.74
@@ -14628,9 +14330,9 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../rhi
-      '@forgeax/engine-rhi-webgpu':
+      '@forgeax/engine-rhi-debug':
         specifier: workspace:*
-        version: link:../rhi-webgpu
+        version: link:../rhi-debug
       '@forgeax/engine-types':
         specifier: workspace:*
         version: link:../types
@@ -14697,18 +14399,12 @@ importers:
       '@forgeax/engine-render':
         specifier: workspace:*
         version: link:../render
+      '@forgeax/engine-render-kernel':
+        specifier: workspace:*
+        version: link:../render-kernel
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../rhi
-      '@forgeax/engine-rhi-null':
-        specifier: workspace:*
-        version: link:../rhi-null
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../rhi-webgpu
-      '@forgeax/engine-rhi-wgpu':
-        specifier: workspace:*
-        version: link:../rhi-wgpu
       '@forgeax/engine-scene':
         specifier: workspace:*
         version: link:../scene
@@ -14918,9 +14614,6 @@ importers:
       '@forgeax/engine-rhi-debug':
         specifier: workspace:*
         version: link:../rhi-debug
-      '@forgeax/engine-rhi-webgpu':
-        specifier: workspace:*
-        version: link:../rhi-webgpu
       '@forgeax/engine-runtime':
         specifier: workspace:*
         version: link:../runtime
@@ -14946,6 +14639,9 @@ importers:
       '@forgeax/engine':
         specifier: workspace:*
         version: link:../engine
+      '@forgeax/engine-wgpu-wasm':
+        specifier: workspace:*
+        version: link:../wgpu-wasm
       '@webgpu/types':
         specifier: ^0.1.74
         version: 0.1.74
@@ -15079,12 +14775,15 @@ importers:
       '@forgeax/engine-rhi':
         specifier: workspace:*
         version: link:../rhi
-      '@forgeax/engine-rhi-webgpu':
+      '@forgeax/engine-rhi-debug':
         specifier: workspace:*
-        version: link:../rhi-webgpu
+        version: link:../rhi-debug
       '@forgeax/engine-vfx-compiler':
         specifier: workspace:*
         version: link:../vfx-compiler
+      '@forgeax/engine-wgpu-wasm':
+        specifier: workspace:*
+        version: link:../wgpu-wasm
       '@webgpu/types':
         specifier: ^0.1.74
         version: 0.1.74
@@ -15271,6 +14970,21 @@ importers:
       '@noble/hashes':
         specifier: ^2.2.0
         version: 2.4.0
+
+  packages/xr:
+    dependencies:
+      '@forgeax/engine-ecs':
+        specifier: workspace:*
+        version: link:../ecs
+      '@forgeax/engine-math':
+        specifier: workspace:*
+        version: link:../math
+      '@forgeax/engine-scene':
+        specifier: workspace:*
+        version: link:../scene
+      '@forgeax/engine-types':
+        specifier: workspace:*
+        version: link:../types
 
   templates/empty:
     dependencies:

@@ -3,17 +3,19 @@ import { definePackageId } from '@forgeax/engine/pack/source';
 import type { PackageId } from '@forgeax/engine/pack/source';
 import type { AssetGuid as AssetGuidType } from '@forgeax/engine/types';
 import {
-  LF_MATERIAL_KEYS,
-  LF_MATERIAL_REFS,
   LF_MEDIA_GUIDS,
   LF_MEDIA_REFS,
   LF_SAMPLER_KEYS,
   LF_SAMPLER_REFS,
-  LF_STRESS_LIGHT_COUNT,
   LF_TEXTURE_GENERATOR_NAMES,
   LF_TEXTURE_KEYS,
   LF_TEXTURE_REFS,
 } from '@forgeax-assets/light-function/references';
+import {
+  LF_MATERIAL_KEYS,
+  LF_MATERIAL_REFS,
+  LF_STRESS_LIGHT_COUNT,
+} from '@forgeax-assets/light-function-materials/references';
 
 export {
   LF_MATERIAL_KEYS,

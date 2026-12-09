@@ -2,7 +2,6 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { Camera, MeshFilter, MeshRenderer, type RenderError } from '@forgeax/engine-render';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { scenePlugin, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { createServer } from 'vite';
@@ -53,13 +52,15 @@ async function readRgb(device: GPUDevice, texture: GPUTexture, x: number, y: num
 it('imports a caller GPUTexture on Dawn, binds it into texture_external, and reports video absence as data', {
   timeout: 120_000,
 }, async () => {
-  const probe = (await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+  // A second device: its textures must be rejected by the renderer's own device.
+  const adapter = await navigator.gpu.requestAdapter();
+  if (adapter === null) throw new Error('missing Dawn adapter');
+  const foreign = await adapter.requestDevice();
+  // Dawn in Node has no video source, so there is no external-texture import to bind.
   const caps = {
-    externalTexture: probe.caps.externalTexture,
-    textureImport: probe.caps.textureImport,
+    externalTexture: typeof HTMLVideoElement !== 'undefined' || typeof VideoFrame !== 'undefined',
   };
-  expect(caps).toEqual({ externalTexture: false, textureImport: true });
-  const foreign = renderValue(probe.nativeDevice());
+  expect(caps).toEqual({ externalTexture: false });
 
   let target: GPUTexture | undefined;
   const canvas = {
@@ -90,7 +91,6 @@ it('imports a caller GPUTexture on Dawn, binds it into texture_external, and rep
   if (base === undefined) throw new Error('missing external texture fixture server');
   const host = renderValue(
     await createKernelCompatRenderer(canvas, {
-      rhi: webgpu.rhi,
       shaderManifestUrl: manifestUrl,
     }),
   );

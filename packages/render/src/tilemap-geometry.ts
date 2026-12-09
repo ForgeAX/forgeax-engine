@@ -126,10 +126,6 @@ export function tilemapCellMatrix(
   );
 }
 
-export function tilemapRegionMesh(tileset: TilesetAsset, regionIndex: number): MeshAsset {
-  return tilemapMesh(tileset, [{ regionIndex, matrix: mat4.identity(mat4.create()) }]);
-}
-
 export interface TilemapCellGeometry {
   readonly regionIndex: number;
   readonly matrix: Float32Array;

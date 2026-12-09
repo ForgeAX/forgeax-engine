@@ -1,7 +1,7 @@
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
 import { readbackTexturePixels } from '../readback';
 import { replayDeviceRequest } from '../replay/device-request';
+import * as webgpu from '../webgpu-adapter/index';
 
 function equal(actual: unknown, expected: unknown, label: string): void {
   if (JSON.stringify(actual) !== JSON.stringify(expected)) {

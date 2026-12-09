@@ -5,7 +5,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "sideEffects": false,
-  "description": "Merged wgpu 30 + naga 30 wasm-bindgen crate exposing RHI + shader-pipeline raw bindings to JS; consumed by @forgeax/engine-rhi-wgpu + @forgeax/engine-naga thin shells. AI engine users do not import this package directly.",
+  "description": "Merged wgpu 30 + naga 30 wasm-bindgen crate exposing the render kernel and shader-pipeline raw bindings to JS; consumed by @forgeax/engine-render-kernel and @forgeax/engine-naga. AI engine users do not import this package directly.",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -67,7 +67,7 @@
       },
       "fps": {
         "enabled": false,
-        "reason": "merged wasm crate is consumed by thin shells; fps reported by hello-triangle / hello-cube apps that drive rhi-wgpu / naga"
+        "reason": "merged wasm crate is consumed by thin shells; fps reported by hello-triangle / hello-cube apps that drive the render kernel / naga"
       },
       "bench": {
         "enabled": false,

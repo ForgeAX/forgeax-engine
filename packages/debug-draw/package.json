@@ -27,9 +27,7 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-math": "workspace:*",
-    "@forgeax/engine-types": "workspace:*"
+    "@forgeax/engine-math": "workspace:*"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.74"

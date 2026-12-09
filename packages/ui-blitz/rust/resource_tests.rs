@@ -573,18 +573,32 @@ fn paint_vello_gpu_skips_identical_fingerprint_even_with_backdrop_filter() {
 
     let first = doc.paint_vello_gpu(&mut scene, &mut resources, true).unwrap();
     assert!(first.is_some(), "initial paint must emit scene");
-    assert!(scene.has_backdrop_filter());
+    assert!(
+        scene.has_backdrop_filter() || !first.as_ref().unwrap().backdrop_blur_rects.is_empty(),
+        "backdrop-filter must be encoded either in Vello scene or decoupled backdrop_blur_rects"
+    );
     assert_eq!(doc.last_paint_profile().dirty_paints, 1);
 
-    // Visual-candidate attribute mutation (data-*) marks dirty, but yields identical visual
-    // fingerprint: must skip re-queuing because WgpuKernelExecutor retains the identical
-    // scene for live backdrop compositing.
+    // Unstyled data-* attribute mutation marks layout_resolved dirty, resolves with zero
+    // Stylo damage, and skips CPU paint_scene completely without incrementing paint_attempts.
     doc.set_attribute(hud, "data-state", Some("tooltip-1".to_owned()))
         .unwrap();
     assert!(doc.is_dirty());
     let second = doc.paint_vello_gpu(&mut scene, &mut resources, true).unwrap();
     assert!(
         second.is_none(),
+        "zero-damage attribute mutation must skip CPU paint_scene and GPU re-queue"
+    );
+    assert_eq!(doc.last_paint_profile().dirty_paints, 1);
+    assert_eq!(doc.last_paint_profile().paint_attempts, 1);
+
+    // Stylo-damaged but visually identical mutation (cursor change) runs paint_scene,
+    // computes an identical visual fingerprint, and skips GPU re-queuing even with backdrop-filter.
+    doc.set_style(hud, "cursor", "pointer", "").unwrap();
+    assert!(doc.is_dirty());
+    let second_fp = doc.paint_vello_gpu(&mut scene, &mut resources, true).unwrap();
+    assert!(
+        second_fp.is_none(),
         "identical fingerprint with backdrop-filter must skip redundant GPU UI re-queue"
     );
     assert_eq!(doc.last_paint_profile().dirty_paints, 1);
@@ -811,4 +825,289 @@ fn resource_transport_caches_loaded_urls_coalesces_inflight_and_skips_caching_er
         0,
         "second clear_transient_caches must report 0 freed bytes"
     );
+}
+
+#[test]
+fn batch_geometry_matches_individual_queries_and_paint_only_styles_preserve_layout_version() {
+    let mut doc = UiDocument::new(
+        "<style>body{margin:0}#box{box-sizing:content-box;width:100px;height:40px;padding:6px 8px;border:2px solid #fff;border-radius:10px}#hid{display:none}</style><div id='box'></div><div id='hid'></div>",
+        320,
+        200,
+        2.0,
+        vec![],
+    )
+    .unwrap();
+    let box_id = doc.query(doc.root(), "#box").unwrap()[0];
+    let hid_id = doc.query(doc.root(), "#hid").unwrap()[0];
+
+    let single_resize = doc.resize_box_metrics(box_id).unwrap();
+    let single_layer = doc.element_layer_rect(box_id).unwrap();
+    let batch = doc.batch_geometry(&[box_id, hid_id]);
+    assert_eq!(batch.len(), 28);
+    assert_eq!(&batch[0..7], single_resize.as_slice());
+    assert_eq!(&batch[7..14], single_layer.as_slice());
+    // Hidden element has zero box metrics and zero layer width/height.
+    assert_eq!(batch[14 + 2], 0.0);
+    assert_eq!(batch[14 + 9], 0.0);
+
+    // Pure paint and steady-state transform updates mark dirty for repaint without bumping
+    // layout_version (once an element already has a transform containing block, updating its
+    // transform matrix only triggers overflow/transform updates, not Taffy relayout).
+    doc.set_style(box_id, "transform", "translate(12px, 4px)", "").unwrap();
+    let _ = doc.paint().unwrap();
+    let v0 = doc.layout_version();
+    doc.set_style(box_id, "opacity", "0.5", "").unwrap();
+    doc.set_style(box_id, "transform", "translate(24px, 8px)", "").unwrap();
+    doc.set_style(box_id, "color", "#ff0000", "").unwrap();
+    assert!(doc.is_dirty(), "visual/transform style must still mark dirty");
+    assert_eq!(
+        doc.layout_version(),
+        v0,
+        "non-layout CSS properties must not bump layout_version"
+    );
+
+    // Box-sizing / width change MUST bump layout_version.
+    doc.set_style(box_id, "width", "150px", "").unwrap();
+    assert!(
+        doc.layout_version() > v0,
+        "layout-affecting width mutation must bump layout_version"
+    );
+    assert_eq!(doc.rect(box_id).unwrap()[2], 170.0);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[test]
+fn display_list_recorder_matches_direct_gpu_painter_and_replays_into_vello_scene() {
+    let html = "<style>body{margin:0}#card{position:absolute;left:12px;top:14px;width:96px;height:48px;border-radius:10px;background:rgba(10,20,30,0.6);backdrop-filter:blur(8px);box-shadow:0 4px 12px rgba(0,0,0,0.4);color:#fff}</style><div id='card'>HUD</div>";
+    let mut doc = UiDocument::new(html, 200, 120, 1.0, vec![]).unwrap();
+
+    let mut scene_direct = vello_gpu::Scene::new(200, 120);
+    let mut res_direct = vello_gpu::Resources::default();
+    let direct_imgs = doc
+        .paint_vello_gpu(&mut scene_direct, &mut res_direct, true)
+        .unwrap()
+        .expect("initial direct paint must emit images");
+
+    // Reset dirty & fingerprint on the same document so FontData blob IDs match.
+    doc.reset_gpu_image_cache();
+    doc.mark_dirty();
+    let recorded = doc
+        .record_vello_display_list(true)
+        .unwrap()
+        .expect("initial recorded display list must emit");
+    assert_eq!(
+        recorded.images.fingerprint, direct_imgs.fingerprint,
+        "display list fingerprint must match DirectGpuPainter identically"
+    );
+    assert_eq!(
+        recorded.images.backdrop_blur_rects,
+        direct_imgs.backdrop_blur_rects
+    );
+
+    let mut scene_replayed = vello_gpu::Scene::new(200, 120);
+    let mut res_replayed = vello_gpu::Resources::default();
+    recorded.replay_into(&mut scene_replayed, &mut res_replayed);
+
+    // Transform inline style updates geometry and emits a new display list without relayout.
+    let card_id = doc.query(doc.root(), "#card").unwrap()[0];
+    doc.set_style(card_id, "transform", "translate(10px, 6px)", "")
+        .unwrap();
+    let r = doc.rect(card_id).unwrap();
+    assert!((r[0] - 22.0).abs() < 0.5 && (r[1] - 20.0).abs() < 0.5);
+    let moved = doc
+        .record_vello_display_list(true)
+        .unwrap()
+        .expect("transform update must emit a new display list");
+    assert_ne!(moved.images.fingerprint, recorded.images.fingerprint);
+    moved.replay_into(&mut scene_replayed, &mut res_replayed);
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[test]
+fn subtree_display_cache_replays_static_siblings_when_dynamic_node_updates() {
+    let html = "<style>body{margin:0}#static-panel{position:absolute;left:8px;top:8px;width:90px;height:40px;border-radius:8px;background:#223344;color:#fff}#dyn{position:absolute;left:120px;top:8px;width:40px;height:40px;border-radius:20px;background:#ff3344}</style><div id='static-panel'><span>Static HUD</span></div><div id='dyn'></div>";
+    let mut doc = UiDocument::new(html, 200, 100, 1.0, vec![]).unwrap();
+    let dyn_id = doc.query(doc.root(), "#dyn").unwrap()[0];
+
+    // First frame populates subtree cache.
+    let dl1 = doc.record_vello_display_list(true).unwrap().unwrap();
+    let hits_after_first = doc.subtree_cache.hits;
+
+    // Moving only `#dyn` via inline transform must replay `#static-panel` from cache.
+    doc.set_style(dyn_id, "transform", "translate(14px, 6px)", "")
+        .unwrap();
+    let dl2 = doc.record_vello_display_list(true).unwrap().unwrap();
+    assert!(
+        doc.subtree_cache.hits > hits_after_first,
+        "static sibling subtree must hit SubtreeDisplayCache on unrelated transform update"
+    );
+    assert_ne!(dl1.images.fingerprint, dl2.images.fingerprint);
+    assert_eq!(dl1.ops.len(), dl2.ops.len());
+}
+
+#[test]
+fn has_selector_invalidation_tolerates_newly_inserted_unstyled_element() {
+    let html = "<style>#host:has(.child) { color: #ff0000; } #host { color: #0000ff; }</style><div id='host'><div id='a'></div></div>";
+    let mut doc = UiDocument::new(html, 200, 100, 1.0, vec![]).unwrap();
+    let host = doc.query(doc.root(), "#host").unwrap()[0];
+    assert_eq!(doc.computed_style(host, "color").unwrap(), "rgb(0, 0, 255)");
+
+    // Create a detached element, mutate inline styles before insertion, then insert into
+    // a connected parent with `:has()` dependencies. Must not panic on unstyled ElementData.
+    let child = doc.create_element("div").unwrap();
+    doc.set_attribute(child, "class", Some("child".into())).unwrap();
+    doc.set_style(child, "--custom-token", "16px", "").unwrap();
+    doc.insert(host, child, 0).unwrap();
+
+    assert_eq!(doc.computed_style(host, "color").unwrap(), "rgb(255, 0, 0)");
+}
+
+#[test]
+fn speculative_subtree_relayout_handles_fixed_hit_and_growth_fallback() {
+    let html = r#"
+        <style>
+            body { margin: 0; }
+            #wrap { display: flex; flex-direction: column; width: 300px; }
+            #fixed { width: 200px; height: 40px; }
+            #bar { display: block; width: 20%; height: 10px; }
+            #auto { width: 200px; }
+            #grow { display: block; width: 100px; height: 20px; }
+            #after { height: 30px; }
+        </style>
+        <div id="wrap">
+            <div id="fixed"><i id="bar"></i></div>
+            <div id="auto"><div id="grow"></div></div>
+            <div id="after"></div>
+        </div>
+    "#;
+    let mut doc = UiDocument::new(html, 400, 300, 1.0, vec![]).unwrap();
+    let bar = doc.query(doc.root(), "#bar").unwrap()[0];
+    let grow = doc.query(doc.root(), "#grow").unwrap()[0];
+    let after = doc.query(doc.root(), "#after").unwrap()[0];
+
+    let bar_r0 = doc.rect(bar).unwrap();
+    let after_r0 = doc.rect(after).unwrap();
+    assert!((bar_r0[2] - 40.0).abs() < 0.5);
+    assert!((after_r0[1] - 60.0).abs() < 0.5);
+
+    // 1. Inside fixed-size container: speculative subtree relayout updates `#bar` without moving `#after`.
+    doc.set_style(bar, "width", "75%", "").unwrap();
+    let bar_r1 = doc.rect(bar).unwrap();
+    let after_r1 = doc.rect(after).unwrap();
+    assert!((bar_r1[2] - 150.0).abs() < 0.5);
+    assert!((after_r1[1] - 60.0).abs() < 0.5);
+
+    // 2. Inside auto-height container: growth changes outer size and must fall back cleanly, shifting `#after`.
+    doc.set_style(grow, "height", "80px", "").unwrap();
+    let after_r2 = doc.rect(after).unwrap();
+    assert!((after_r2[1] - 120.0).abs() < 0.5);
+}
+
+#[test]
+fn persistent_selector_caches_invalidate_on_has_class_toggle() {
+    let html = r#"
+        <style>
+            #root:has(.alert) #target { color: rgb(255, 0, 0); }
+            #target { color: rgb(0, 0, 255); }
+        </style>
+        <div id="root">
+            <div id="flag" class="idle"></div>
+            <div id="target">status</div>
+        </div>
+    "#;
+    let mut doc = UiDocument::new(html, 300, 200, 1.0, vec![]).unwrap();
+    let flag = doc.query(doc.root(), "#flag").unwrap()[0];
+    let target = doc.query(doc.root(), "#target").unwrap()[0];
+
+    assert_eq!(doc.computed_style(target, "color").unwrap(), "rgb(0, 0, 255)");
+
+    // Unrelated class toggle keeps persistent `:has()` cache warm and preserves styles.
+    doc.set_attribute(flag, "class", Some("idle other".into())).unwrap();
+    assert_eq!(doc.computed_style(target, "color").unwrap(), "rgb(0, 0, 255)");
+
+    // Adding `:has()`-referenced class must invalidate cached `:has()` results immediately.
+    doc.set_attribute(flag, "class", Some("idle alert".into())).unwrap();
+    assert_eq!(doc.computed_style(target, "color").unwrap(), "rgb(255, 0, 0)");
+
+    // Removing `:has()`-referenced class must restore the non-matching style.
+    doc.set_attribute(flag, "class", Some("idle".into())).unwrap();
+    assert_eq!(doc.computed_style(target, "color").unwrap(), "rgb(0, 0, 255)");
+
+    // Adding a brand-new attribute referenced by a selector must invalidate even when
+    // the attribute did not exist on the element prior to mutation.
+    let mut doc2 = UiDocument::new(
+        r#"<style>#el[data-state="hot"] { color: rgb(255, 0, 0); } #el { color: rgb(0, 128, 0); }</style><div id="el" class="base">x</div>"#,
+        200,
+        100,
+        1.0,
+        vec![],
+    )
+    .unwrap();
+    let el = doc2.query(doc2.root(), "#el").unwrap()[0];
+    assert_eq!(doc2.computed_style(el, "color").unwrap(), "rgb(0, 128, 0)");
+    doc2.set_attribute(el, "data-state", Some("hot".into())).unwrap();
+    assert_eq!(doc2.computed_style(el, "color").unwrap(), "rgb(255, 0, 0)");
+    doc2.set_attribute(el, "data-state", None).unwrap();
+    assert_eq!(doc2.computed_style(el, "color").unwrap(), "rgb(0, 128, 0)");
+
+    // Positive `:has()` live-token fast-reject must track dynamic element insertion/removal
+    // and never falsely reject `:not(:has(...))`.
+    let mut doc3 = UiDocument::new(
+        r#"<style>
+            #wrap:not(:has(.missing)) #out { background-color: rgb(10, 20, 30); }
+            #wrap:has(.alpha, .beta) #out { color: rgb(200, 10, 10); }
+            #out { color: rgb(10, 10, 200); }
+        </style><div id="wrap"><div id="out">hi</div></div>"#,
+        200,
+        100,
+        1.0,
+        vec![],
+    )
+    .unwrap();
+    let wrap = doc3.query(doc3.root(), "#wrap").unwrap()[0];
+    let out = doc3.query(doc3.root(), "#out").unwrap()[0];
+    assert_eq!(doc3.computed_style(out, "background-color").unwrap(), "rgb(10, 20, 30)");
+    assert_eq!(doc3.computed_style(out, "color").unwrap(), "rgb(10, 10, 200)");
+    let child = doc3.create_element("div").unwrap();
+    doc3.set_attribute(child, "class", Some("beta".into())).unwrap();
+    doc3.insert(wrap, child, 0).unwrap();
+    assert_eq!(doc3.computed_style(out, "color").unwrap(), "rgb(200, 10, 10)");
+    doc3.remove(child).unwrap();
+    assert_eq!(doc3.computed_style(out, "color").unwrap(), "rgb(10, 10, 200)");
+
+    // Positive `:has()` live-token fast-reject for tag names, attributes, and `:not(:empty)`.
+    let mut doc4 = UiDocument::new(
+        r#"<style>
+            #w:has(x-tag) #t { color: rgb(255, 0, 0); }
+            #w:has([data-flag]) #t { background-color: rgb(0, 255, 0); }
+            #w:has(.slot:not(:empty)) #t { border-top-color: rgb(0, 0, 255); }
+            #t { color: rgb(1, 2, 3); background-color: rgb(4, 5, 6); border-top: 1px solid rgb(7, 8, 9); }
+        </style><div id="w"><div class="slot" id="slot"></div><div id="t">ok</div></div>"#,
+        200,
+        100,
+        1.0,
+        vec![],
+    )
+    .unwrap();
+    let w = doc4.query(doc4.root(), "#w").unwrap()[0];
+    let slot = doc4.query(doc4.root(), "#slot").unwrap()[0];
+    let t = doc4.query(doc4.root(), "#t").unwrap()[0];
+    assert_eq!(doc4.computed_style(t, "color").unwrap(), "rgb(1, 2, 3)");
+    assert_eq!(doc4.computed_style(t, "background-color").unwrap(), "rgb(4, 5, 6)");
+    assert_eq!(doc4.computed_style(t, "border-top-color").unwrap(), "rgb(7, 8, 9)");
+
+    let xtag = doc4.create_element("x-tag").unwrap();
+    doc4.insert(w, xtag, 0).unwrap();
+    assert_eq!(doc4.computed_style(t, "color").unwrap(), "rgb(255, 0, 0)");
+    doc4.set_attribute(xtag, "data-flag", Some("1".into())).unwrap();
+    assert_eq!(doc4.computed_style(t, "background-color").unwrap(), "rgb(0, 255, 0)");
+    let item = doc4.create_element("span").unwrap();
+    doc4.insert(slot, item, 0).unwrap();
+    assert_eq!(doc4.computed_style(t, "border-top-color").unwrap(), "rgb(0, 0, 255)");
+    doc4.remove(item).unwrap();
+    assert_eq!(doc4.computed_style(t, "border-top-color").unwrap(), "rgb(7, 8, 9)");
+    doc4.set_attribute(xtag, "data-flag", None).unwrap();
+    assert_eq!(doc4.computed_style(t, "background-color").unwrap(), "rgb(4, 5, 6)");
+    doc4.remove(xtag).unwrap();
+    assert_eq!(doc4.computed_style(t, "color").unwrap(), "rgb(1, 2, 3)");
 }

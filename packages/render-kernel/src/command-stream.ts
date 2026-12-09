@@ -28,6 +28,7 @@ export const CMD_END_RENDER_PASS = 0x14;
 export const CMD_SET_VIEWPORT = 0x15;
 export const CMD_SET_SCISSOR = 0x16;
 export const CMD_SET_STENCIL_REF = 0x17;
+export const CMD_DRAW_OCCLUSION_RETEST = 0x18;
 export const CMD_BEGIN_COMPUTE_PASS = 0x20;
 export const CMD_DISPATCH = 0x21;
 export const CMD_DISPATCH_INDIRECT = 0x22;
@@ -82,6 +83,16 @@ export const SORT_MATERIAL_PSO = 3;
 export const DRAW_FLAG_INSTANCING = 1 << 0;
 export const DRAW_FLAG_GPU_DRIVEN = 1 << 1;
 export const DRAW_FLAG_SHADOW_CASTER_ONLY = 1 << 2;
+export const DRAW_FLAG_SORT_BY_QUEUE = 1 << 3;
+export const DRAW_FLAG_STATIC_ONLY = 1 << 4;
+export const DRAW_FLAG_DYNAMIC_ONLY = 1 << 5;
+/** The list's instance-row slots are published as the frame's occlusion candidates. */
+export const DRAW_FLAG_OCCLUSION_CANDIDATES = 1 << 6;
+/**
+ * With `DRAW_FLAG_OCCLUSION_CANDIDATES`: the list's indexed single-object draws are drawn
+ * indirectly, with instance counts and rows that a GPU pass must fill in the same frame.
+ */
+export const DRAW_FLAG_OCCLUSION_INDIRECT = 1 << 7;
 
 export const BINDING_KIND_TEXTURE = 0;
 export const BINDING_KIND_DYNAMIC_TEXTURE = 1;
@@ -92,11 +103,20 @@ export const BINDING_KIND_UNIFORM_SLICE = 5;
 export const BINDING_KIND_SCENE_TLAS = 6;
 export const BINDING_KIND_SCENE_RT_INSTANCES = 7;
 export const BINDING_KIND_SCENE_RT_TRIANGLES = 8;
+export const BINDING_KIND_SCENE_BOUNDS = 9;
+export const BINDING_KIND_SCENE_INSTANCE_ROWS = 10;
+export const BINDING_KIND_SCENE_OCCLUSION_ARGS = 11;
+export const BINDING_KIND_SCENE_SLOT_DRAW = 12;
+export const BINDING_KIND_SCENE_VISIBLE_ROWS = 13;
+export const BINDING_KIND_SCENE_RETEST_ARGS = 14;
+export const BINDING_KIND_SCENE_RETEST_ROWS = 15;
 
 export const BINDING_TEX_ASPECT_ALL = 0;
 export const BINDING_TEX_ASPECT_DEPTH_ONLY = 1;
 export const BINDING_TEX_ASPECT_STENCIL_ONLY = 2;
+export const BINDING_TEX_ASPECT_2D_ARRAY = 3;
 export const BINDING_TEX_SUBRESOURCE_FLAG = 1 << 30;
+export const COPY_TEX_TO_BUFFER_FLAG = 0x8000_0000;
 export const BINDING_TEX_CUBE_VIEW_FLAG = 0x8000_0000;
 
 export interface KernelTextureViewSubresource {
@@ -104,7 +124,7 @@ export interface KernelTextureViewSubresource {
   readonly mipLevelCount?: number;
   readonly baseArrayLayer?: number;
   readonly aspect?: 'all' | 'depth-only' | 'stencil-only';
-  readonly dimension?: '2d' | 'cube';
+  readonly dimension?: '2d' | '2d-array' | 'cube' | 'cube-array';
 }
 
 export function packTextureBindingSubresource(view?: KernelTextureViewSubresource): number {
@@ -113,12 +133,15 @@ export function packTextureBindingSubresource(view?: KernelTextureViewSubresourc
   const mipCount = (view.mipLevelCount ?? 0) & 0xff;
   const baseLayer = (view.baseArrayLayer ?? 0) & 0xfff;
   const aspectCode =
-    view.aspect === 'depth-only'
-      ? BINDING_TEX_ASPECT_DEPTH_ONLY
-      : view.aspect === 'stencil-only'
-        ? BINDING_TEX_ASPECT_STENCIL_ONLY
-        : BINDING_TEX_ASPECT_ALL;
-  const cubeBit = view.dimension === 'cube' ? BINDING_TEX_CUBE_VIEW_FLAG : 0;
+    view.dimension === '2d-array' || view.dimension === 'cube-array'
+      ? BINDING_TEX_ASPECT_2D_ARRAY
+      : view.aspect === 'depth-only'
+        ? BINDING_TEX_ASPECT_DEPTH_ONLY
+        : view.aspect === 'stencil-only'
+          ? BINDING_TEX_ASPECT_STENCIL_ONLY
+          : BINDING_TEX_ASPECT_ALL;
+  const cubeBit =
+    view.dimension === 'cube' || view.dimension === 'cube-array' ? BINDING_TEX_CUBE_VIEW_FLAG : 0;
   if (baseMip === 0 && mipCount === 0 && baseLayer === 0 && aspectCode === 0 && cubeBit === 0) {
     return 0;
   }
@@ -273,6 +296,48 @@ export class BindingSetBuilder {
     return this.push(slot, BINDING_KIND_SCENE_RT_TRIANGLES, 0, 0);
   }
 
+  /**
+   * Binds the engine-owned world bounds of the scene's object rows: a header
+   * `vec4<u32>(candidate slot base, candidate slot count, row count, 0)` followed by
+   * `array<{ lo: vec4<f32>, hi: vec4<f32> }>`. Exists while `sceneCulling` bounds are enabled.
+   */
+  bindSceneBounds(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_BOUNDS, 0, 0);
+  }
+
+  /** Binds the engine-owned instance-row indirection buffer of this frame (`array<u32>`). */
+  bindSceneInstanceRows(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_INSTANCE_ROWS, 0, 0);
+  }
+
+  /**
+   * Binds the frame's occluded-draw arguments: per draw `{ index_count, instance_count,
+   * first_index, base_vertex, first_instance }`, instance counts 0 until a pass counts them.
+   */
+  bindSceneOcclusionArgs(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_OCCLUSION_ARGS, 0, 0);
+  }
+
+  /** Binds the frame's candidate-slot to occluded-draw table (`array<u32>`, 0xffffffff none). */
+  bindSceneSlotDraw(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_SLOT_DRAW, 0, 0);
+  }
+
+  /** Binds the row buffer occluded draws read, indexed like the instance rows (`array<u32>`). */
+  bindSceneVisibleRows(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_VISIBLE_ROWS, 0, 0);
+  }
+
+  /** Binds the retest's argument records, laid out like `bindSceneOcclusionArgs`. */
+  bindSceneRetestArgs(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_RETEST_ARGS, 0, 0);
+  }
+
+  /** Binds the row buffer the retest's occluded draws read (`array<u32>`). */
+  bindSceneRetestRows(slot: number): this {
+    return this.push(slot, BINDING_KIND_SCENE_RETEST_ROWS, 0, 0);
+  }
+
   finish(): BindingSetId {
     this.recorder._emitBindingSet(this.setId, this.words, this.entryCount);
     return this.setId as BindingSetId;
@@ -290,6 +355,7 @@ export class FrameRecorder {
   private uniformCursor = 0;
   private nextTempId = 1;
   private nextBindingSetId = 1;
+  private readonly tempTexLabels: (string | undefined)[] = [];
   private readonly bindingBuilder = new BindingSetBuilder();
   private externalCmdResize?: (minWords: number) => Uint32Array;
 
@@ -309,6 +375,11 @@ export class FrameRecorder {
     this.uniformCursor = 0;
     this.nextTempId = 1;
     this.nextBindingSetId = 1;
+    this.tempTexLabels.length = 0;
+  }
+
+  get tempTextureLabels(): readonly (string | undefined)[] {
+    return this.tempTexLabels;
   }
 
   get commandWordLength(): number {
@@ -379,8 +450,10 @@ export class FrameRecorder {
     usageFlags = 0x10,
     colorDomain = COLOR_DOMAIN_LINEAR_HDR,
     is3d = false,
+    label?: string,
   ): TempTextureId {
     const tempId = makeTempTextureHandle(this.nextTempId++);
+    this.tempTexLabels.push(label);
     this.ensureWords(7);
     const c = this.cmds;
     let p = this.wordCursor;
@@ -570,6 +643,16 @@ export class FrameRecorder {
     this.wordCursor = p;
   }
 
+  /**
+   * Draws the frame's occluded draws again from the retest arguments and rows. Belongs in a
+   * pass over the same attachments as the list flagged `DRAW_FLAG_OCCLUSION_INDIRECT`, after a
+   * pass has filled them; draws nothing when the frame has no such list.
+   */
+  drawOcclusionRetest(): void {
+    this.ensureWords(1);
+    this.cmds[this.wordCursor++] = cmdHeader(CMD_DRAW_OCCLUSION_RETEST, 1);
+  }
+
   setStencilReference(reference: number): void {
     this.ensureWords(2);
     const c = this.cmds;
@@ -640,11 +723,15 @@ export class FrameRecorder {
     srcLayer = 0,
     dstMip = 0,
     dstLayer = 0,
+    srcX = 0,
+    srcY = 0,
+    dstX = 0,
+    dstY = 0,
   ): void {
-    this.ensureWords(8);
+    this.ensureWords(10);
     const c = this.cmds;
     let p = this.wordCursor;
-    c[p++] = cmdHeader(CMD_COPY_TEXTURE, 8);
+    c[p++] = cmdHeader(CMD_COPY_TEXTURE, 10);
     c[p++] = src >>> 0;
     c[p++] = ((srcLayer << 16) | (srcMip & 0xffff)) >>> 0;
     c[p++] = dst >>> 0;
@@ -652,6 +739,32 @@ export class FrameRecorder {
     c[p++] = width >>> 0;
     c[p++] = height >>> 0;
     c[p++] = depth >>> 0;
+    // Texel origins of the copied region: x in the low half, y in the high half.
+    c[p++] = ((srcY << 16) | (srcX & 0xffff)) >>> 0;
+    c[p++] = ((dstY << 16) | (dstX & 0xffff)) >>> 0;
+    this.wordCursor = p;
+  }
+
+  copyTextureToBuffer(
+    src: TextureOrTempId,
+    dstBuffer: BufferId,
+    width: number,
+    height: number,
+    bytesPerRow: number,
+    srcMip = 0,
+    srcLayer = 0,
+  ): void {
+    this.ensureWords(8);
+    const c = this.cmds;
+    let p = this.wordCursor;
+    c[p++] = cmdHeader(CMD_COPY_TEXTURE, 8);
+    c[p++] = src >>> 0;
+    c[p++] = ((srcLayer << 16) | (srcMip & 0xffff)) >>> 0;
+    c[p++] = dstBuffer >>> 0;
+    c[p++] = (COPY_TEX_TO_BUFFER_FLAG | (bytesPerRow & 0x7fff_ffff)) >>> 0;
+    c[p++] = width >>> 0;
+    c[p++] = height >>> 0;
+    c[p++] = 1;
     this.wordCursor = p;
   }
 
@@ -750,13 +863,13 @@ export class FrameRecorder {
     this.wordCursor = p;
   }
 
-  rhiSetIndexBuffer(buffer: BufferId, isUint32 = false, offsetBytes = 0): void {
+  rhiSetIndexBuffer(buffer: BufferId, isUint32 = false, offsetBytes = 0, rawBuffer = false): void {
     this.ensureWords(4);
     const c = this.cmds;
     let p = this.wordCursor;
     c[p++] = cmdHeader(CMD_RHI_SET_IB, 4);
     c[p++] = buffer >>> 0;
-    c[p++] = isUint32 ? 1 : 0;
+    c[p++] = ((isUint32 ? 1 : 0) | (rawBuffer ? 0x8000_0000 : 0)) >>> 0;
     c[p++] = offsetBytes >>> 0;
     this.wordCursor = p;
   }
@@ -792,13 +905,13 @@ export class FrameRecorder {
     this.wordCursor = p;
   }
 
-  rhiDrawIndirect(indirectBuffer: BufferId, offsetBytes = 0): void {
+  rhiDrawIndirect(indirectBuffer: BufferId, offsetBytes = 0, indexed = false): void {
     this.ensureWords(3);
     const c = this.cmds;
     let p = this.wordCursor;
     c[p++] = cmdHeader(CMD_RHI_DRAW_INDIRECT, 3);
     c[p++] = indirectBuffer >>> 0;
-    c[p++] = offsetBytes >>> 0;
+    c[p++] = ((offsetBytes & 0x7fff_ffff) | (indexed ? 0x8000_0000 : 0)) >>> 0;
     this.wordCursor = p;
   }
 

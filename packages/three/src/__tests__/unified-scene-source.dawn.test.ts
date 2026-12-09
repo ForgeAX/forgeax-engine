@@ -19,16 +19,7 @@ import {
   TONEMAP_NONE,
 } from '@forgeax/engine-render';
 import { createEcsSceneSource } from '@forgeax/engine-render/kernel';
-import {
-  createRenderKernel,
-  KernelStandardSceneRenderer,
-  packKernelMeshVertices,
-} from '@forgeax/engine-render-kernel';
-import {
-  createShaderModule,
-  createShaderModuleImmediate,
-  rhi as webgpuRhi,
-} from '@forgeax/engine-rhi-webgpu';
+import { KernelStandardSceneRenderer, packKernelMeshVertices } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import {
   BoxGeometry,
@@ -48,6 +39,7 @@ import {
 import { describe, expect, it } from 'vitest';
 import { createThreeSceneSource, syncTransformBindings, type TransformBinding } from '../index';
 import { WebGPURenderer as ForgeaxWebGPURenderer } from '../renderer';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 
 function sampleRgba(
   bytes: Uint8Array,
@@ -73,18 +65,8 @@ async function createDawnKernelRenderer(): Promise<{
   readonly renderer: KernelStandardSceneRenderer;
   readonly dispose: () => void;
 }> {
-  const adapterRes = await webgpuRhi.requestAdapter();
-  if (!adapterRes.ok) throw new Error(`adapter failed: ${adapterRes.error.message}`);
-  const deviceRes = await adapterRes.value.requestDevice();
-  if (!deviceRes.ok) throw new Error(`device failed: ${deviceRes.error.message}`);
-  const device = deviceRes.value;
-  const kernelRes = await createRenderKernel({
-    device,
-    createShaderModuleImmediate,
-    backend: 'wasm',
-  });
-  if (!kernelRes.ok) throw new Error(`kernel failed: ${kernelRes.error.hint}`);
-  const rendererRes = KernelStandardSceneRenderer.create(kernelRes.value, {
+  const kernel = await createOwnedHeadlessKernel();
+  const rendererRes = KernelStandardSceneRenderer.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',
     shadowMapSize: 512,
@@ -94,7 +76,7 @@ async function createDawnKernelRenderer(): Promise<{
     renderer: rendererRes.value,
     dispose() {
       rendererRes.value.dispose();
-      kernelRes.value.dispose();
+      kernel.dispose();
     },
   };
 }
@@ -267,7 +249,6 @@ describe('Unified Inverted-Y Architecture (Native ECS + Three.js Direct on share
       forgeax: {
         mode: 'direct-kernel',
         headless: true,
-        backend: { rhi: webgpuRhi, createShaderModule, createShaderModuleImmediate },
       },
     });
     renderer.setPixelRatio(1);

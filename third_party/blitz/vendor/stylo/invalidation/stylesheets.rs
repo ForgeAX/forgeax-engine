@@ -714,6 +714,10 @@ where
         None => return false,
     };
 
+    if !data.has_styles() {
+        return false;
+    }
+
     let mut self_invalid = false;
     let style = data.styles.primary();
     if style.clone_position().is_absolutely_positioned() {

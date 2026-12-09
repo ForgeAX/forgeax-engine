@@ -93,7 +93,6 @@ const here = dirname(fileURLToPath(import.meta.url));
 const { World } = await import('@forgeax/engine-ecs');
 const { DEFAULT_STANDARD_PROFILE } = await import('@forgeax/engine-render');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
-const { rhi } = await import('@forgeax/engine-rhi-webgpu');
 const { buildSsaoWorld } = await import(resolve(here, '..', 'src', 'ssao.ts'));
 
 async function createStandardRenderer(ssao, label) {

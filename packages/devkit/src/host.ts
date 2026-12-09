@@ -944,7 +944,7 @@ export default async function executionBootstrap(data) {
       const inspection = { list: listGameProjection, read: readGameProjection };
       globalThis.__forgeaxGameInspection = inspection;
       ctx.effect(() => () => { if (globalThis.__forgeaxGameInspection === inspection) delete globalThis.__forgeaxGameInspection; gameProjectionDefinitions.clear(); }, 'devkit/source-inspection');
-      ctx.provide('gameHost', { ...(ctx.executionBootstrapHost.canvas === undefined ? {} : { canvas: ctx.executionBootstrapHost.canvas }), drawingBufferSize: () => ctx.executionBootstrapHost.drawingBufferSize(), assets: ctx.assets, ...(ctx.executionBootstrapHost.port === undefined ? {} : { port: ctx.executionBootstrapHost.port }), app: { world: ctx.world, assets: ctx.assets }, ${storage.gameHost} gameProjection, setPointerLockAllowed: (allowed) => ctx.executionBootstrapHost.setPointerLockAllowed(allowed) } satisfies GameHost);
+      ctx.provide('gameHost', { ...(ctx.executionBootstrapHost.canvas === undefined ? {} : { canvas: ctx.executionBootstrapHost.canvas }), drawingBufferSize: () => ctx.executionBootstrapHost.drawingBufferSize(), assets: ctx.assets, ...(ctx.executionBootstrapHost.port === undefined ? {} : { port: ctx.executionBootstrapHost.port }), app: { world: ctx.world, assets: ctx.assets, ...(ctx.executionBootstrapHost.configuration === undefined ? {} : { configuration: ctx.executionBootstrapHost.configuration }) }, ...(ctx.executionBootstrapHost.readGiDiagnostics === undefined ? {} : { readGiDiagnostics: () => ctx.executionBootstrapHost.readGiDiagnostics() }), ...(ctx.executionBootstrapHost.inspectRenderer === undefined ? {} : { inspectRenderer: (options) => ctx.executionBootstrapHost.inspectRenderer(options) }), ${storage.gameHost} gameProjection, setPointerLockAllowed: (allowed) => ctx.executionBootstrapHost.setPointerLockAllowed(allowed) } satisfies GameHost);
     },
   };
   const runtimePacks = ${storage.options(`await createRuntimePackOptions(runtimeBinding.scopeId${staticPrograms ? '' : ', () => prepareDelivery()'})`)};
@@ -955,14 +955,6 @@ export default async function executionBootstrap(data) {
   };
 }
 `;
-}
-
-function pipelineLibraryImports(options: DevKitAppOptions): string {
-  return `${options.pipelineLibrary === undefined ? '' : "import pipelineLibraryUrl from './pipeline-library.json?url';\n"}${options.backgroundPipelineLibrary === undefined ? '' : "import backgroundPipelineLibraryUrl from './background-pipeline-library.json?url';\n"}${options.pipelineLibrary === undefined && options.backgroundPipelineLibrary === undefined ? '' : "import { decodeDocumentText } from '@forgeax/engine/codec';\n"}`;
-}
-
-function pipelineLibraryOptions(options: DevKitAppOptions): string {
-  return `${options.pipelineLibrary === undefined ? '' : 'pipelineLibrary,'}${options.backgroundPipelineLibrary === undefined ? '' : '...(backgroundPipelineLibrary === undefined ? {} : { backgroundPipelineLibrary }),'}${options.backgroundPipelineLibraryConcurrency === undefined ? '' : `backgroundPipelineLibraryConcurrency: ${JSON.stringify(options.backgroundPipelineLibraryConcurrency)},`} `;
 }
 
 /** Generated startup-cover binding to the Engine load progress model (see App README). */
@@ -992,28 +984,6 @@ function gameVfxDependencies(options: DevKitAppOptions): readonly string[] {
   return options.vfxDependencies ?? [];
 }
 
-function pipelineLibraryLoadSource(options: DevKitAppOptions): {
-  readonly helper: string;
-  readonly background: string;
-  readonly foreground: string;
-} {
-  const hasAny =
-    options.pipelineLibrary !== undefined || options.backgroundPipelineLibrary !== undefined;
-  return {
-    helper: hasAny
-      ? `const decodePipelineLibraryDoc = async (res, label) => { if (!res.ok) throw new Error(label + ' load failed: ' + res.status); const text = await decodeDocumentText(new Uint8Array(await res.arrayBuffer())); if (!text.ok) throw new Error(label + ' decode failed: ' + text.error.code); return JSON.parse(text.value); };`
-      : '',
-    background:
-      options.backgroundPipelineLibrary === undefined
-        ? ''
-        : `const backgroundPipelineLibraryLoad = fetch(backgroundPipelineLibraryUrl).then((res) => decodePipelineLibraryDoc(res, 'Background pipeline library')).catch((cause) => { console.warn('[forgeax] background pipeline library unavailable', cause); return undefined; });`,
-    foreground:
-      options.pipelineLibrary === undefined
-        ? ''
-        : `const finishPipelineLibraryRead = beginLoadWork('downloads', 'pipeline-library.json'); const pipelineLibrary = await decodePipelineLibraryDoc(await fetch(pipelineLibraryUrl), 'Pipeline library'); finishPipelineLibraryRead();`,
-  };
-}
-
 function previewRhiWindowFragments(enabled: boolean): {
   readonly imports: string;
   readonly helper: string;
@@ -1023,16 +993,15 @@ function previewRhiWindowFragments(enabled: boolean): {
 } {
   if (!enabled) return { imports: '', helper: '', create: '', options: '', arm: '' };
   return {
-    imports: `import { attachRecorder } from '@forgeax/engine/rhi-debug';
+    imports: `import { attachGpuDeviceRecorder, createKernelJournalRecorder } from '@forgeax/engine/rhi-debug';
 import { uploadTape } from '@forgeax/engine/rhi-debug/browser';
-import { subscribeBrowserFrameSubmitted } from '@forgeax/engine/app';
-import { RhiError } from '@forgeax/engine/rhi';
-import { err } from '@forgeax/engine/types';`,
+import { subscribeBrowserFrameSubmitted } from '@forgeax/engine/app';`,
     helper: `async function previewRhiDiagnostic(context, canvas, targetId) {
-  const controller = new AbortController(), backend = typeof navigator !== 'undefined' && navigator.gpu !== undefined ? await import('@forgeax/engine/rhi-webgpu') : await import('@forgeax/engine/rhi-wgpu');
-  if ('ensureReady' in backend) await backend.ensureReady();
-  const attached = attachRecorder(backend); if (!attached.ok) throw attached.error;
-  const attachment = attached.value; let disposed = false, worldIdentity;
+  // The App's kernel reports the WebGPU device it draws with (its own, or its twin's on WebGL2)
+  // and the recorder attaches there. On a host without WebGPU the window is the kernel's call
+  // journal, which forgeax rhi re-executes into the tape of its last frame.
+  const controller = new AbortController();
+  let attachment, disposed = false, worldIdentity;
   const observation = { targetId, seed: 'omitted', evidence: 'commands-and-bindings', status: 'attached', mapping: 'partial', frames: [] };
   const publish = () => { if (!disposed) { try { canvas.dataset.forgeaxPreviewRhiWindow = JSON.stringify(observation); } catch {} } };
   const remove = subscribeBrowserFrameSubmitted(canvas, (submitted) => {
@@ -1043,10 +1012,22 @@ import { err } from '@forgeax/engine/types';`,
     observation.frames.push(row); observation.mapping = observation.frames.length === 4 && observation.frames.every((f) => f.identityValid) ? 'complete' : 'partial'; publish();
     if (receipt !== undefined) void receipt.completed.then((r) => { row.completion = r.ok ? 'fulfilled' : 'error'; publish(); }, () => { row.completion = 'rejected'; publish(); });
   });
-  context.effect(() => async () => { disposed = true; controller.abort(); remove(); const r = await attachment.dispose(); if (!r.ok) throw r.error; }, 'devkit/preview-rhi-window'); publish();
+  context.effect(() => async () => { disposed = true; controller.abort(); remove(); const r = await attachment?.dispose(); if (r !== undefined && !r.ok) throw r.error; }, 'devkit/preview-rhi-window'); publish();
   return {
-    options: { rhi: attachment.backend.rhi, rhiInstrumentation: { resolveSurfaceDevice(device) { const r = attachment.backend.unwrapDeviceForSurface(device); return r.ok ? r : err(new RhiError({ code: 'rhi-not-available', expected: 'The preview recorder resolves its surface device', hint: r.error.hint })); }, onFrameBoundary() { void attachment.frameBoundary(); }, onDeviceLost() { observation.mapping = 'partial'; attachment.deviceLost(); publish(); } } },
+    options: { gpuDeviceObserver: {
+      async deviceCreated(device) {
+        const previous = attachment;
+        if (previous !== undefined) { observation.mapping = 'partial'; previous.deviceLost(); void previous.dispose(); publish(); }
+        const surface = canvas.getContext('webgpu') ?? undefined, attached = await attachGpuDeviceRecorder(device, surface === undefined ? {} : { surface });
+        if (!attached.ok) throw attached.error;
+        attachment = attached.value;
+      },
+      frameSubmitted() { void attachment?.frameBoundary(); },
+      journalBudgetBytes: 64 * 1024 * 1024,
+      journalCreated(read) { attachment = createKernelJournalRecorder(read); },
+    } },
     async arm(world) {
+      if (attachment === undefined) throw new Error('The preview kernel reported neither a WebGPU device nor a call journal');
       worldIdentity = world; observation.worldIdentity = world; observation.status = 'seeding'; publish();
       void attachment.captureFrames(4, { seed: { maxResourceBytes: 0 }, signal: controller.signal }).then(async (result) => {
         if (!result.ok) { observation.status = 'capture-error'; observation.error = result.error; publish(); return; }
@@ -1089,7 +1070,6 @@ function hostSource(
   const vpDebug = viewportDebugViewSourceFragments(devMode, viewportDebugView);
   const storage = hostStorageSource(target, facts.id);
   const rhiWindow = previewRhiWindowFragments(previewRhiWindow && !rhiCaptureEnabled);
-  const pipelineLoads = pipelineLibraryLoadSource(appOptions);
   const runtimePackOptions = storage.options(
     `await createRuntimePackOptions(runtimeScopeBinding.scopeId${staticPrograms ? '' : ", undefined, ctx.get('frontendPlatform', false)?.createPackProgramHost"})`,
   );
@@ -1103,11 +1083,10 @@ function hostSource(
   const startupTimeout =
     facts.startupTimeoutMs === undefined ? 'null' : JSON.stringify(facts.startupTimeoutMs);
   const appOptionSource = `configuration,
-            uiRoot: document.querySelector('#game-ui') ?? document.body,
-            ${pipelineLibraryOptions(appOptions)}`;
+            uiRoot: document.querySelector('#game-ui') ?? document.body,`;
   const appDeviceSource = `...(pointerLockAllowed === undefined ? {} : { pointerLockAllowed }),
             ...(gpuStub === undefined ? {} : { gpuStub }),`;
-  return `${pipelineLibraryImports(appOptions)}import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
+  return `import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createProfiler } from '@forgeax/engine/profiler';
 import type { App } from '@forgeax/engine/app';
 import { addLoadWork, beginLoadSession, beginLoadWork, describeLoadProgress, endLoadSession, ENGINE_STARTUP_PHASES, resolveLoadProgressLabels, subscribeLoadProgress } from '@forgeax/engine/types';
@@ -1319,7 +1298,7 @@ const renderPipelineCapacity = ({ '2': 2, '3': 3, '4': 4 })[query.get('forgeax-r
 const dynamicGeometryMeshBudgetBytes = query.has('forgeax-dynamic-mesh-budget-bytes') ? Number(query.get('forgeax-dynamic-mesh-budget-bytes')) : ${JSON.stringify(appOptions.dynamicGeometryMeshBudgetBytes)};
 const textureMipSkip = query.has('forgeax-texture-mip-skip') ? Number(query.get('forgeax-texture-mip-skip')) : ${JSON.stringify(appOptions.textureMipSkip)};
 const cpuProfileRequested = query.get('forgeax-cpu-profile') === '1', rhiCaptureRequested = query.get('forgeax-rhi-capture') === '1' || ${JSON.stringify(rhiCaptureEnabled)};
-const gpuStub = query.get('forgeax-gpu-stub') === '1' ? (await import('@forgeax/engine/rhi-webgpu')).DEFAULT_WEBGPU_STUB_PROFILE : undefined;
+const gpuStub = query.get('forgeax-gpu-stub') === '1' ? (await import('@forgeax/engine/app')).DEFAULT_WEBGPU_STUB_PROFILE : undefined;
 const renderBackendValue = query.get('forgeax-render-backend');
 const renderBackend = renderBackendValue === 'auto' || renderBackendValue === 'webgpu' || renderBackendValue === 'webgl2' ? renderBackendValue : undefined;
 if (query.has('forgeax-render-backend') && renderBackend === undefined) throw new EngineConfigurationError('configuration-invalid', { path: 'rendering.renderBackend', reason: 'unknown backend selector' });
@@ -1371,8 +1350,6 @@ const appBootstrapPlugin = {
     ${storage.service}
     const gameChannel = workerExecution || (bootstrapRoot === 'project-bootstrap' && !workspaceMode) ? new MessageChannel() : undefined;
     if (gameChannel !== undefined) ctx.effect(() => () => { gameChannel.port1.close(); gameChannel.port2.close(); }, 'devkit/game-channel');
-    ${pipelineLoads.helper}
-    ${pipelineLoads.background}
     const runtimePacks = workerExecution ? undefined : ${runtimePackOptions};
     const pluginPrograms = workerExecution ? undefined : enginePrograms(crypto.randomUUID(), 'engine-main', initialAssembly.sessionGeneration, runtimePacks.programHost);
     const hasGameFeatures = !workerExecution && bootstrapRoot === 'project-bootstrap' && !workspaceMode && resource === undefined && recipeValue === null;
@@ -1380,8 +1357,6 @@ const appBootstrapPlugin = {
     const gameFeatures = localGameModules?.[0].createGameRenderFeatures() ?? { features: [], plugins: [], vfxProviders: [], vfxProvidersForWorld: undefined };
     const gameVfx = localGameModules?.[1].createGameVfx({ isolateViewGraph: isolateVfxViewGraph, instanceArenas: vfxInstanceArenas, nativePlanning: vfxNativePlanning, retainedResources: vfxRetainedResources, dependencies: ${JSON.stringify(gameVfxDependencies(appOptions))}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
     let hostAudio: ReturnType<typeof createHostAudioConsumer> | undefined;
-    ${pipelineLoads.foreground}
-    ${appOptions.backgroundPipelineLibrary === undefined ? '' : 'const backgroundPipelineLibrary = await backgroundPipelineLibraryLoad;'}
     ${vpDebug.setup}
     const result = await createApp(
       canvas,
@@ -1450,6 +1425,8 @@ const appBootstrapPlugin = {
         get canvas() { return ('canvas' in app ? app.canvas : undefined) ?? canvas; },
         drawingBufferSize: () => { const current = ('canvas' in app ? app.canvas : undefined) ?? canvas; return { width: current.width, height: current.height }; },
         uiRoot: uiRoot instanceof HTMLElement ? uiRoot : document.body, controlMode,
+        ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}),
+        ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: (options: Parameters<NonNullable<typeof app.execution.inspectRenderer>>[0]) => app.execution.inspectRenderer!(options) } : {}),
         setPointerLockAllowed: (allowed: boolean) => app.input?.setPointerLockAllowed?.(allowed),
         gameProjection,
       } satisfies import('@forgeax/engine/app').GameHost;
@@ -1494,7 +1471,7 @@ const appBootstrapPlugin = {
             return created.value;
           } } : {}),
           ...(workspaceGame ? { input: ctx.engineWorkspaceInput, gameReads: function* () { if (pageHidden || appState.current !== app) return; for (const entry of gameProjectionDefinitions.values()) if (entry.kind === 'read' && entry.definition.workspace) yield entry.definition; } } : {}),
-          project: { id: ${JSON.stringify(facts.id)}, root: ${JSON.stringify(facts.root)}, name: ${JSON.stringify(facts.name)}, assetRoots: ${JSON.stringify(facts.assetRoots)} },
+          project: { id: ${JSON.stringify(facts.id)}, root: ${JSON.stringify(facts.root)}, name: ${JSON.stringify(facts.name)}, assetRoots: ${JSON.stringify(facts.assetRoots)}, assetLibraries: ${JSON.stringify(facts.assetLibraries.map((library) => library.specifier))} },
           target: { sessionId: query.get('forgeaxWorkspaceSession'), targetId: query.get('forgeaxWorkspaceTarget'), worldId: app.world.identity, headed: query.get('forgeaxWorkspaceHeaded') !== '0', width: extent('forgeaxWorkspaceWidth', 1280), height: extent('forgeaxWorkspaceHeight', 720), url: (() => { const value = new URL(location.href); value.searchParams.delete(${JSON.stringify(LIVE_BRIDGE_OWNER_PARAM)}); return value.href; })() },
           openResourcePreview: async ({ app: previewApp, asset, canvas: previewCanvas }) => {
             const owner = await prepareResourcePreview(previewApp, { kind: asset.kind, guid: asset.guid }, previewCanvas);
@@ -1530,6 +1507,8 @@ const appBootstrapPlugin = {
           app, assets, canvas, renderer: app.renderer, ...(hostAudio === undefined ? {} : { audio: hostAudio.engine }), ${storage.gameHost}
           drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }),
           ...(gameChannel === undefined ? {} : { port: gameChannel.port2, presentationPort: gameChannel.port1 }),
+          ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}),
+          ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: (options) => app.execution.inspectRenderer!(options) } : {}),
           uiRoot: uiRoot instanceof HTMLElement ? uiRoot : document.body, controlMode,
           setPointerLockAllowed: (allowed) => app.input?.setPointerLockAllowed?.(allowed), startupTimeoutMs: ${startupTimeout}, gameProjection,
         }));
@@ -2242,26 +2221,6 @@ function writePreviewBatchEntry(generated: string): Promise<void>[] {
   ];
 }
 
-async function writePipelineLibrary(
-  generated: string,
-  appOptions: DevKitAppOptions,
-): Promise<void> {
-  await Promise.all([
-    appOptions.pipelineLibrary === undefined
-      ? undefined
-      : writeFile(
-          resolve(generated, 'pipeline-library.json'),
-          JSON.stringify(appOptions.pipelineLibrary),
-        ),
-    appOptions.backgroundPipelineLibrary === undefined
-      ? undefined
-      : writeFile(
-          resolve(generated, 'background-pipeline-library.json'),
-          JSON.stringify(appOptions.backgroundPipelineLibrary),
-        ),
-  ]);
-}
-
 function assertNoBuiltinImporterOverride(importers: readonly Importer[]): void {
   const builtinImporterKeys = new Set(DEFAULT_IMPORTERS.map((importer) => importer.key));
   for (const importer of importers)
@@ -2759,7 +2718,6 @@ export async function createViteConfig(
       );
       await Promise.all([
         ...(serving ? writePreviewBatchEntry(generated) : []),
-        writePipelineLibrary(generated, appOptions),
         ...writePage({ assembly, binding: options.host }),
         ...(gameBinding
           ? writePage({ assembly: gameAssembly, binding: gameBinding, namespace: 'game' })

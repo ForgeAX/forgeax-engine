@@ -13,7 +13,8 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import {
   type AtmosphereSkyKernelFeatureOptions,
-  type BoundedVolumetricMediumInput,
+  type FroxelVolumetricFogFeatureOptions,
+  type FroxelVolumetricMediumInput,
   type GtaoKernelFeatureOptions,
   kernelErr,
   type LumenHwrtKernelFeatureOptions,
@@ -22,7 +23,6 @@ import {
   type SmaaKernelFeatureOptions,
   type SsrKernelFeatureOptions,
   type TaaKernelFeatureOptions,
-  type VolumetricFogKernelFeatureOptions,
 } from '@forgeax/engine-render-kernel';
 import {
   createNativeRenderKernel,
@@ -61,8 +61,8 @@ interface MockHostState {
   taaBlends: number[];
   taaResets: number;
   smaaOpts: SmaaKernelFeatureOptions | undefined;
-  volFogOpts: VolumetricFogKernelFeatureOptions | undefined;
-  boundedMediaCalls: (readonly BoundedVolumetricMediumInput[] | undefined)[];
+  volFogOpts: FroxelVolumetricFogFeatureOptions | undefined;
+  boundedMediaCalls: (readonly FroxelVolumetricMediumInput[] | undefined)[];
   lumenOpts: Omit<LumenHwrtKernelFeatureOptions, 'historyPool'> | undefined;
   lumenParams: LumenHwrtRuntimeParams[];
   lumenFails: boolean;
@@ -134,15 +134,50 @@ function createMockHost(outputFormat: GPUTextureFormat = 'rgba8unorm'): {
     },
     enableVolumetricFog(options) {
       state.volFogOpts = options;
-      return ok({ feature: dummyFeature('kernel.volumetric-fog'), dispose() {} });
-    },
-    enableBoundedVolumetricMedia() {
       return ok({
-        feature: dummyFeature('kernel.volumetric-media'),
-        featureName: 'kernel.volumetric-media',
+        feature: dummyFeature('kernel.volumetric-fog'),
+        featureName: 'kernel.volumetric-fog',
         setMedia(media) {
           state.boundedMediaCalls.push(media ? [...media] : undefined);
           return (media?.length ?? 0) > 0;
+        },
+        setGlobalFog() {
+          return false;
+        },
+        setLightFunctionAtlas() {},
+        setQuality() {
+          return false;
+        },
+        configureExtent() {
+          return false;
+        },
+        resetHistory() {},
+        trimHistory() {},
+        inspect() {
+          return {
+            enabled: false,
+            ownerCount: 0,
+            passCount: 0,
+            froxelExtent: { width: 1, height: 1, depth: 64 },
+            resolvedExtent: { width: 1, height: 1, depth: 1 },
+            quality: 'high' as const,
+            compositeNeighbors: 8 as const,
+            frustumCulled: false,
+            scissorRect: undefined,
+            historyValid: false,
+            resourceFacts: {
+              generation: 0,
+              liveResourceCount: 0,
+              currentBytes: 0,
+              historyBytes: 0,
+              scratchBytes: 0,
+              bufferBytes: 0,
+              totalBytes: 0,
+              physicalResourceCount: 0,
+              sampleCount: 0,
+              resolvedPixelCount: 0,
+            },
+          };
         },
         dispose() {},
       });
@@ -281,7 +316,7 @@ describe('EcsAutowireSync (Wave M2B-1)', () => {
     expect(state.taaResets).toBe(1);
   });
 
-  it('routes bounded VolumetricFog to BoundedVolumetricMedia and unbounded VolumetricFog to froxel fog', () => {
+  it('routes both bounded and global VolumetricFog into the single canonical froxel fog feature', () => {
     const world = new World();
     const sync = new EcsAutowireSync();
     const { host, state } = createMockHost();
@@ -366,30 +401,28 @@ describe('EcsAutowireSync (Wave M2B-1)', () => {
     sync.sync(world, host);
     expect(state.boundedMediaCalls.length).toBe(1);
     const media = state.boundedMediaCalls[0];
-    expect(media?.length).toBe(2);
+    expect(media?.length).toBe(3);
     expect(media?.[0]?.lightKind).toBe('point');
     expect(media?.[0]?.lightPosition).toEqual([2, 4, -3]);
     expect(media?.[0]?.lightIntensity).toBe(12);
-    expect(media?.[1]?.lightKind).toBe('spot');
-    expect(media?.[1]?.lightPosition).toEqual([0, 6, 0]);
-
-    // Unbounded VolumetricFog uses exact VolumetricFogKernelFeatureOptions keys (`density`, `far`, `albedo`).
-    expect(state.volFogOpts?.density).toBeCloseTo(0.06, 4);
-    expect(state.volFogOpts?.far).toBeCloseTo(120, 4);
-    expect(state.volFogOpts?.anisotropy).toBeCloseTo(0.55, 4);
-    expect(state.volFogOpts?.albedo).toEqual([
+    expect(media?.[1]?.lightKind).toBe('point-spot');
+    expect(media?.[1]?.spotLight?.position).toEqual([0, 6, 0]);
+    expect(media?.[2]?.boundsMin).toBeUndefined();
+    expect(media?.[2]?.extinction[0]).toBeCloseTo(0.06, 4);
+    expect(media?.[2]?.maxDistance).toBeCloseTo(120, 4);
+    expect(media?.[2]?.anisotropy).toBeCloseTo(0.55, 4);
+    expect(media?.[2]?.albedo).toEqual([
       expect.closeTo(0.7, 4),
       expect.closeTo(0.8, 4),
       expect.closeTo(0.9, 4),
     ]);
 
-    // Despawning all bounded and global volumes disables both features cleanly.
+    // Despawning all bounded and global volumes disables the canonical volumetric fog feature cleanly.
     world.despawn(boundedEntity).unwrap();
     world.despawn(spotBoundedEntity).unwrap();
     world.despawn(globalEntity).unwrap();
     sync.sync(world, host);
     expect(state.boundedMediaCalls[1]).toEqual([]);
-    expect(state.toggles).toContainEqual({ name: 'kernel.volumetric-media', enabled: false });
     expect(state.toggles).toContainEqual({ name: 'kernel.volumetric-fog', enabled: false });
   });
 
@@ -545,7 +578,7 @@ describeNative('KernelRenderHost M2B-1 auto-wiring on NativeRenderKernel (Metal 
       expect(featureNames).toContain('kernel.gtao');
       expect(featureNames).toContain('kernel.ssr');
       expect(featureNames).toContain('kernel.taa');
-      expect(featureNames).toContain('kernel.volumetric-media');
+      expect(featureNames).toContain('kernel.volumetric-fog');
       const rb = (await host.readbackTicket(2101)).unwrap();
       let litPixels = 0;
       for (let i = 0; i < rb.pixels.length; i += 4) {

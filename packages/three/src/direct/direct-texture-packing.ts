@@ -1303,3 +1303,42 @@ export function bakeEquirectCubemapPayload(
   }
   return undefined;
 }
+
+export function buildDirectTextureUploadInput(
+  texture: Texture,
+  key: string,
+):
+  | Parameters<
+      import('@forgeax/engine-render-kernel').KernelStandardSceneRenderer['ensureTexture']
+    >[0]
+  | undefined {
+  const compressed = extractCompressedTexture(texture);
+  if (compressed !== undefined) {
+    return {
+      key,
+      width: compressed.width,
+      height: compressed.height,
+      data: compressed.bytes,
+      format: compressed.format,
+      mipLevelCount: compressed.mipLevelCount,
+      ...(compressed.arrayLayerCount === undefined
+        ? {}
+        : { arrayLayerCount: compressed.arrayLayerCount }),
+      generateMips: false,
+      label: texture.name || `three.ctex.${texture.id}`,
+    };
+  }
+  const extracted = extractTexturePayload(texture);
+  if (extracted === undefined) return undefined;
+  return {
+    key,
+    width: extracted.width,
+    height: extracted.height,
+    data: extracted.data,
+    format: extracted.format,
+    arrayLayerCount: extracted.arrayLayerCount,
+    ...(extracted.mipLevelCount === undefined ? {} : { mipLevelCount: extracted.mipLevelCount }),
+    generateMips: extracted.generateMips,
+    label: texture.name || `three.tex.${texture.id}`,
+  };
+}

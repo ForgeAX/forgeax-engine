@@ -370,8 +370,8 @@ const bannedCastRegex = /\bas\s+(?:Rhi|Command|GPU)[A-Z][A-Za-z0-9_]*\b/;
 // ─── (h) _internal_getRawDevice( call sites limited to D-S1 allow-list ─────
 {
   const ALLOWED_CALL_SITES = new Set([
-    'packages/rhi-webgpu/src/device.ts', // function definition
-    'packages/rhi-webgpu/src/index.ts', // in-package use (createShaderModule)
+    'packages/rhi-debug/src/webgpu-adapter/device.ts', // function definition
+    'packages/rhi-debug/src/webgpu-adapter/index.ts', // in-package use (createShaderModule)
     // feat-20260510-rhi-resource-creation M6 (w45) closure gate:
     // `apps/hello/triangle/scripts/m6-resource-creation-grep-gate.mjs`
     // contains the literal symbol inside the gate's regex / error

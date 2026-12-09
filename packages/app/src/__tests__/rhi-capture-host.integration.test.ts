@@ -1,6 +1,5 @@
 import { Time, World } from '@forgeax/engine-ecs';
 import type { FrameReceipt, Renderer, RenderFrameInput } from '@forgeax/engine-render';
-import type { RhiBackendInstrumentation } from '@forgeax/engine-render/internal/backend-contract';
 import {
   attachRecorder,
   createRhiDebugError,
@@ -9,15 +8,13 @@ import {
   type RhiDebugError,
   tapeArtifact,
 } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
+import { createShaderModule, rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { createAppFromAssemble as createApp } from '../app-assembly';
 import {
   bindRhiCaptureFrameDriver,
   createRhiCapture,
-  createRhiInstrumentation,
-  mergeRhiInstrumentation,
   type RhiCapture,
 } from '../internal/rhi-capture';
 import { testPlatform } from './platform-fixture';
@@ -281,21 +278,6 @@ describe('RHI capture host capability', () => {
     expect(draw).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the actual Null recorder device on the normal surface instrumentation seam', async () => {
-    const a = attachRecorder({ rhi, createShaderModule }).unwrap();
-    try {
-      const adapter = (await a.backend.rhi.requestAdapter()).unwrap();
-      const device = (await adapter.requestDevice()).unwrap();
-      const resolve = createRhiInstrumentation(a).resolveSurfaceDevice;
-      if (resolve === undefined) throw new Error('surface resolver unavailable');
-      expect(resolve(device).unwrap() === device).toBe(true);
-      const raw = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-      expect(resolve(raw).ok).toBe(false);
-    } finally {
-      (await a.dispose()).unwrap();
-    }
-  });
-
   it('does not step a new frame after the real recorder has already finalized its capture', async () => {
     const attached = attachRecorder({ rhi, createShaderModule });
     if (!attached.ok) throw attached.error;
@@ -336,43 +318,6 @@ describe('RHI capture host capability', () => {
       vi.restoreAllMocks();
       await a.dispose();
     }
-  });
-
-  it('preserves host fault hooks when the recorder wraps the backend', () => {
-    const recorderFrameBoundary = vi.fn();
-    const recorderDeviceLost = vi.fn();
-    const hostFrameBoundary = vi.fn();
-    const hostDeviceLost = vi.fn();
-    const hostBeforeSubmit = vi.fn(() => undefined);
-    const hostDeviceProjection = vi.fn(
-      (device: Parameters<NonNullable<RhiBackendInstrumentation['deviceLost']>>[0]) => device.lost,
-    );
-    const recorderResolver: NonNullable<RhiBackendInstrumentation['resolveSurfaceDevice']> = (
-      device,
-    ) => ok(device);
-    const recorder: RhiBackendInstrumentation = {
-      resolveSurfaceDevice: recorderResolver,
-      onFrameBoundary: recorderFrameBoundary,
-      onDeviceLost: recorderDeviceLost,
-    };
-    const host: RhiBackendInstrumentation = {
-      beforeSubmit: hostBeforeSubmit,
-      deviceLost: hostDeviceProjection,
-      onFrameBoundary: hostFrameBoundary,
-      onDeviceLost: hostDeviceLost,
-    };
-
-    const merged = mergeRhiInstrumentation(recorder, host);
-
-    expect(merged.beforeSubmit).toBe(hostBeforeSubmit);
-    expect(merged.deviceLost).toBe(hostDeviceProjection);
-    expect(merged.resolveSurfaceDevice).toBe(recorderResolver);
-    merged.onFrameBoundary?.();
-    merged.onDeviceLost?.();
-    expect(recorderFrameBoundary).toHaveBeenCalledTimes(1);
-    expect(hostFrameBoundary).toHaveBeenCalledTimes(1);
-    expect(recorderDeviceLost).toHaveBeenCalledTimes(1);
-    expect(hostDeviceLost).toHaveBeenCalledTimes(1);
   });
 
   it('uses one typed capability for main and worker host handoff', async () => {

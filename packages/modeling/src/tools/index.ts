@@ -188,6 +188,7 @@ export const MODELING_OPERATION_IDS = [
   'model.interference',
   'model.synthesize',
   'model.bake',
+  'model.reference',
   'model.compare',
   'model.microscope',
   'model.turntable',
@@ -443,6 +444,8 @@ export function captureRequest(
     Array.isArray(args.contacts) ||
     (args.surfaceQuality !== undefined && args.surfaceQuality !== false) ||
     (args.edgeFlow !== undefined && args.edgeFlow !== false) ||
+    (args.drawing !== undefined && args.drawing !== false) ||
+    (args.shells !== undefined && args.shells !== false) ||
     (args.bake !== undefined && args.bake !== false)
       ? {
           validate: {
@@ -462,6 +465,16 @@ export function captureRequest(
             ...(args.edgeFlow === true ||
             (args.edgeFlow !== null && typeof args.edgeFlow === 'object')
               ? { edgeFlow: args.edgeFlow as NonNullable<ValidateOptions['edgeFlow']> }
+              : {}),
+            ...(args.drawing === true || (args.drawing !== null && typeof args.drawing === 'object')
+              ? { drawing: args.drawing as NonNullable<ValidateOptions['drawing']> }
+              : {}),
+            ...(args.shells === true || (args.shells !== null && typeof args.shells === 'object')
+              ? {
+                  shells: (args.shells === true ? {} : args.shells) as NonNullable<
+                    ValidateOptions['shells']
+                  >,
+                }
               : {}),
             ...(Array.isArray(args.contacts)
               ? { contacts: args.contacts as NonNullable<ValidateOptions['contacts']> }
@@ -506,6 +519,7 @@ export function createModelingTools(options: ModelingToolOptions): readonly Tool
       | 'model.diff'
       | 'model.synthesize'
       | 'model.bake'
+      | 'model.reference'
       | 'model.compare'
       | 'model.microscope'
       | 'model.turntable'
@@ -603,6 +617,16 @@ export function createModelingTools(options: ModelingToolOptions): readonly Tool
           type: ['boolean', 'object'],
           description:
             'Check the edge flow against the session feature lines (edge-flow, detail.check: feature-loop, aspect, size-ratio warnings; triangles, poles infos with locations): true for the defaults, or {"tolerance":5e-4,"coverage":0.98,"maxAspect":4,"maxSizeRatio":2,"limit":16}',
+        },
+        drawing: {
+          type: ['boolean', 'object'],
+          description:
+            'Check the state against the session design drawings (drawing, detail.check: section, silhouette IoU under 0.93, feature, dimension, material): true for the defaults, or {"reach":0.05,"coverage":0.98}',
+        },
+        shells: {
+          type: ['boolean', 'object'],
+          description:
+            'Check crossings between edge-connected components (shell-overlap: parts appended through each other instead of unioned; detail.crossings counts them, the rest of self-intersection lies inside one component): true, or {"expected":3} to also check the component count',
         },
         surfaceQuality: {
           type: ['boolean', 'object'],

@@ -39,7 +39,6 @@ const NATIVE_INPUTS = [
   'packages/physics-rapier3d/pkg',
   'packages/ui-blitz/pkg',
   'packages/modeling-kernel-wasm/pkg',
-  'packages/render-kernel/wasm',
   'packages/wgpu-wasm/pkg',
   'packages/fbx/pkg',
   'packages/codec/pkg',
@@ -961,7 +960,6 @@ async function prepareNativeInputs(run) {
       { cwd: native, env, githubAuth: true },
     );
   }
-  await ensureRenderKernelWasm(run, native, env);
   const availableInputs = [];
   for (const path of NATIVE_INPUTS) {
     if (await exists(resolve(native, path))) availableInputs.push(path);
@@ -971,37 +969,6 @@ async function prepareNativeInputs(run) {
     `${JSON.stringify({ sourceCommit: run.sourceCommit, completedAt: new Date().toISOString(), inputs: availableInputs })}\n`,
   );
   return native;
-}
-
-async function ensureRenderKernelWasm(run, native, env) {
-  const wasmFile = 'packages/render-kernel/wasm/forgeax_render_kernel_wasm_bg.wasm';
-  const targetWasm = resolve(native, wasmFile);
-  if (await exists(targetWasm)) return;
-  const controllerWasm = resolve(root, wasmFile);
-  if (git(root, 'rev-parse', 'HEAD') === run.sourceCommit && (await exists(controllerWasm))) {
-    await cp(
-      resolve(root, 'packages/render-kernel/wasm'),
-      resolve(native, 'packages/render-kernel/wasm'),
-      {
-        recursive: true,
-        force: true,
-      },
-    );
-    return;
-  }
-  await runCommand(
-    run,
-    'render-kernel-wasm-build',
-    'bash',
-    ['packages/render-kernel/build-wasm.sh'],
-    {
-      cwd: native,
-      env,
-    },
-  );
-  if (!(await exists(targetWasm))) {
-    throw new Error(`engine-release-render-kernel-wasm-missing: ${wasmFile}`);
-  }
 }
 
 async function copyNativeInputs(run, native, laneName, lane) {

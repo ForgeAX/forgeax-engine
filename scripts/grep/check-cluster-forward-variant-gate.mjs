@@ -46,7 +46,20 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..', '..');
 const PBR_PATH = resolve(ROOT, 'packages/shader/src/default-standard-pbr.wgsl');
 const STANDARD_CLUSTER_PATH = resolve(ROOT, 'packages/shader/src/standard-cluster.wgsl');
-const STANDARD_PIPELINE_PATH = resolve(ROOT, 'packages/render/src/pipeline/standard-pipeline.ts');
+const KERNEL_SHARED_SHADERS_PATH = resolve(
+  ROOT,
+  'packages/render-kernel/src/pipeline/shared-shaders.ts',
+);
+const KERNEL_SHADERS_PATH = resolve(ROOT, 'packages/render-kernel/src/pipeline/shaders.ts');
+const KERNEL_SCENE_4BGL_PATH = resolve(ROOT, 'packages/render-kernel/src/rhi-scene-4bgl.ts');
+const KERNEL_RUST_SCENE_GPU_PATH = resolve(
+  ROOT,
+  'packages/render-kernel/rust/crates/kernel-wgpu/src/scene_gpu.rs',
+);
+const KERNEL_RUST_SPIRV_CACHE_PATH = resolve(
+  ROOT,
+  'packages/render-kernel/rust/crates/kernel-wgpu/src/spirv_cache.rs',
+);
 
 const hits = [];
 
@@ -80,8 +93,8 @@ checkFile(PBR_PATH, 'default-standard-pbr.wgsl', [
     desc: 'missing `#import forgeax_standard::cluster::{evaluateStandardClusterLights}` directive',
   },
   {
-    re: /^#endif\s*\/\/\s*CLUSTER_FORWARD_AVAILABLE/m,
-    desc: 'missing `#endif // CLUSTER_FORWARD_AVAILABLE` closing guard',
+    re: /#ifdef CLUSTER_FORWARD_AVAILABLE[\s\S]*?#import forgeax_standard::cluster::\{[^}]*evaluateStandardClusterLights[^}]*\}[\s\S]*?#endif/m,
+    desc: 'missing closing `#endif` for `CLUSTER_FORWARD_AVAILABLE` cluster import block',
   },
 ]);
 
@@ -128,57 +141,64 @@ checkAbsent(STANDARD_CLUSTER_PATH, 'standard-cluster.wgsl', [
   },
 ]);
 
-// M4 / w18 (AC-07): typed Standard clustered lane writes the HDR scene color.
-function checkClusteredLaneWritesHdrColor() {
-  let src;
-  try {
-    src = readFileSync(STANDARD_PIPELINE_PATH, 'utf8');
-  } catch {
-    console.error(`[check-cluster-forward-variant-gate] missing file: ${STANDARD_PIPELINE_PATH}`);
-    process.exit(1);
-  }
-  if (!/target\(graph,\s*'hdrp-scene-color'/.test(src)) {
-    hits.push('standard-pipeline.ts: clustered lane missing `hdrp-scene-color` target');
-  }
-  if (!/graph\.addRasterPass\('lighting'/.test(src)) {
-    hits.push('standard-pipeline.ts: clustered lane missing `lighting` raster pass');
-  }
-  if (!/view:\s*scene\.value\.view/.test(src)) {
-    hits.push('standard-pipeline.ts: clustered lighting pass does not write `scene.value.view`');
-  }
+// M4 / w18 (AC-07): kernel clustered forward/deferred/WebGL2 paths are wired end-to-end
+// across TS 4-BGL, WebGL2 texture fallback, and Rust kernel-wgpu (with dense Vulkan SPIR-V SSOT).
+function checkKernelClusteredWiring() {
+  checkFile(KERNEL_SHARED_SHADERS_PATH, 'render-kernel shared-shaders.ts', [
+    {
+      re: /fn kernel_cluster_cell_range\(/,
+      desc: 'missing `kernel_cluster_cell_range` froxel lookup helper',
+    },
+    {
+      re: /s_cluster_data\[0u\]\s*>\s*0u/,
+      desc: 'missing active cluster header gate (`s_cluster_data[0u] > 0u`) in direct lighting loop',
+    },
+  ]);
+  checkFile(KERNEL_SHADERS_PATH, 'render-kernel shaders.ts', [
+    {
+      re: /@group\(2\)\s+@binding\(8\)\s+var<storage,\s*read>\s+s_cluster_data:\s*array<u32>;/,
+      desc: 'missing dense `@group(2) @binding(8)` `s_cluster_data` storage declaration',
+    },
+    {
+      re: /@group\(0\)\s+@binding\(13\)\s+var\s+t_cluster_data:\s*texture_2d<u32>;/,
+      desc: 'missing WebGL2 fallback `t_cluster_data: texture_2d<u32>` declaration',
+    },
+    {
+      re: /fn fb_cluster_cell_range\(/,
+      desc: 'missing WebGL2 fallback `fb_cluster_cell_range` lookup helper',
+    },
+  ]);
+  checkFile(KERNEL_SCENE_4BGL_PATH, 'render-kernel rhi-scene-4bgl.ts', [
+    {
+      re: /binding:\s*8,\s*visibility:\s*STAGE_FRAGMENT,\s*buffer:\s*\{\s*type:\s*'read-only-storage'\s*\}/,
+      desc: 'missing dense Group 2 binding 8 read-only storage entry in `bglMeshScene`',
+    },
+    {
+      re: /uploadClusterData\(/,
+      desc: 'missing `uploadClusterData` storage upload path',
+    },
+  ]);
+  checkFile(KERNEL_RUST_SCENE_GPU_PATH, 'kernel-wgpu scene_gpu.rs', [
+    {
+      re: /pub const MESH_SCENE_CLUSTER_DATA_BINDING:\s*u32\s*=\s*8;/,
+      desc: 'missing `MESH_SCENE_CLUSTER_DATA_BINDING = 8` SSOT constant',
+    },
+    {
+      re: /pub const MESH_SCENE_BGL_BINDINGS:\s*&\[u32\]\s*=\s*&\[0,\s*1,\s*2,\s*3,\s*4,\s*5,\s*6,\s*7,\s*MESH_SCENE_CLUSTER_DATA_BINDING\];/,
+      desc: 'missing dense `MESH_SCENE_BGL_BINDINGS` SSOT table',
+    },
+  ]);
+  checkFile(KERNEL_RUST_SPIRV_CACHE_PATH, 'kernel-wgpu spirv_cache.rs', [
+    {
+      re: /MESH_SCENE_BGL_BINDINGS/,
+      desc: 'missing `MESH_SCENE_BGL_BINDINGS` binding map wiring in `spirv_cache.rs`',
+    },
+  ]);
 }
 
-checkClusteredLaneWritesHdrColor();
+checkKernelClusteredWiring();
 
-// ============================================================================
-// M4 / w34: variant resolution references exist in render assembly + record/ cluster
-// ============================================================================
-
-const CREATE_RENDERER_PATH = resolve(ROOT, 'packages/render/src/assembly/webgpu-renderer.ts');
-
-function checkVariantResolutionInCreateRenderer() {
-  let src;
-  try {
-    src = readFileSync(CREATE_RENDERER_PATH, 'utf8');
-  } catch {
-    console.error(`[check-cluster-forward-variant-gate] missing file: ${CREATE_RENDERER_PATH}`);
-    process.exit(1);
-  }
-  // findVariantByKey must be called within getMaterialShaderPipeline to resolve
-  // the variant WGSL from the manifest when variantSet is non-empty.
-  // We check that findVariantByKey appears in the file (it's only called in
-  // the variant resolution block inside getMaterialShaderPipeline).
-  if (!/\bfindVariantByKey\b/.test(src)) {
-    hits.push(
-      'render assembly: missing `findVariantByKey` reference (variant WGSL resolution from manifest not wired)',
-    );
-  }
-}
-
-// feat-20260704 M3/w24: the record-stage monolith split into the
-// packages/render/src/record/ cluster. Read every .ts under that dir and
-// concatenate so presence/count checks scan the real code, not the deleted
-// root file (plan-strategy D-2 no-root-shim + section 5.6 no empty-pass).
+// feat-20260704 M3/w24: read packages/render/src/record/*.ts for G-13 silent-early-return gate.
 function readRecordClusterSource() {
   const RECORD_DIR = resolve(ROOT, 'packages/render/src/record');
   let names;
@@ -197,122 +217,19 @@ function readRecordClusterSource() {
   return names.map((name) => readFileSync(resolve(RECORD_DIR, name), 'utf8')).join('\n');
 }
 
-function checkVariantSetInRenderSystemRecord() {
-  const src = readRecordClusterSource();
-  // The record stage must pass variantSet to getMaterialShaderPipeline.
-  // `standardTopologyVariantSet` is the single capability/topology projection and
-  // `hdrpClusterBindGroup !== null` is the concrete per-frame clustered fact.
-  if (!/\bvariantSet\b/.test(src)) {
-    hits.push(
-      'record/ cluster: missing `variantSet` reference (record stage not passing variantSet to getMaterialShaderPipeline)',
-    );
-  }
-  if (!/\bhdrpClusterBindGroup\s*!==\s*null\b/.test(src)) {
-    hits.push(
-      'record/ cluster: missing `hdrpClusterBindGroup !== null` source for the clustered variant decision',
-    );
-  }
-  if (!/\bstandardTopologyVariantSet\s*\(/.test(src)) {
-    hits.push(
-      'record/ cluster: missing `standardTopologyVariantSet` projection for the clustered variant',
-    );
-  }
-}
-
-checkVariantResolutionInCreateRenderer();
-checkVariantSetInRenderSystemRecord();
-
-// ============================================================================
-// M4.5 / w40 (G-13): block NEW silent early-returns in the render record cluster.
-//
-// `if (X === undefined) return;` is the silent-fail antipattern that the
-// Round 3 systematic-debug uncovered (record:1539 silent skip on missing
-// HDRP depth target -> structural smoke 'pass' while pixel readback still
-// shows black). Charter P3: explicit failure > silent behaviour.
-//
-// The legitimate inherited sites (graceful degradation on transient
-// pre-load / absent-optional state, run every frame, must not log/throw) are
-// the existing skybox, material, and main-pass guards in the typed record
-// cluster. Baseline occurrence count = 9; gate fails when the count grows.
-//
-// The current typed pipeline inherited five additional guarded sites from
-// the mainline record split. This is a recount to the actual owner layout,
-// not a relaxation: it still blocks a tenth silent return.
-//
-// Hint -> Round 3 implement-decisions Section 3 + architecture-principles.md
-// #5 Fail Fast + plan-strategy D-11.
-// ============================================================================
 function checkSilentEarlyReturnsInRecordStage() {
-  // Keep the baseline aligned with the current mainline record split. The
-  // feature gate is a no-growth check; origin/main currently contains these
-  // twelve explicit optional-resource guards.
   const G13_BASELINE = 12;
   const src = readRecordClusterSource();
-  // Match `if (X === undefined) return;` (single-line, void return only;
-  // value-returning early-returns like `return false;` / `return { ok: true };`
-  // are NOT silent because they propagate state to the caller).
   const re = /if\s*\([^)]*===\s*undefined[^)]*\)\s*return\s*;/g;
   const matches = src.match(re) ?? [];
   if (matches.length > G13_BASELINE) {
     hits.push(
-      `record/ cluster: G-13 violation -- silent early-returns count ${matches.length} > baseline ${G13_BASELINE}. ` +
-        `Pattern \`if (X === undefined) return;\` is the silent-fail antipattern (charter P3). ` +
-        `Replace with explicit fail-fast (errorRegistry.fire / throw) or value-return; ` +
-        `see Round 3 implement-decisions Section 3 + architecture-principles.md #5 Fail Fast.`,
-    );
-  }
-}
-
-// ============================================================================
-// M4.5 / w41 (G-14): block `variantSet ?` / `if (variantSet)` falsy patterns
-// in the render assembly.
-//
-// `variantSet === ''` is the canonical all-true HDRP variant key (D-11) and
-// MUST hit the manifest variant lookup -- treating it as falsy via
-// `variantSet ? X : Y` or `if (variantSet)` collapses HDRP onto the no-variant
-// path (precise bug Round 3 systematic-debug uncovered: HDRP rendered with
-// the registered default WGSL because findVariantByKey was never called).
-// Allowed alternatives: `!== undefined` / `=== undefined` / `!== ''` /
-// `typeof variantSet === 'string'` -- all explicit on the empty-vs-missing
-// distinction.
-//
-// Scope: render assembly only (other files name `variantSet` for unrelated
-// purposes; narrowing by file avoids false positives).
-// ============================================================================
-function checkVariantSetFalsyInCreateRenderer() {
-  let src;
-  try {
-    src = readFileSync(CREATE_RENDERER_PATH, 'utf8');
-  } catch {
-    console.error(`[check-cluster-forward-variant-gate] missing file: ${CREATE_RENDERER_PATH}`);
-    process.exit(1);
-  }
-  // (1) `variantSet ?` ternary -- treats '' as falsy.
-  // Exclude TypeScript optional-parameter syntax `variantSet?:` (the `?:` is
-  // a single token meaning "optional" in a parameter list, not a ternary).
-  const ternaryRe = /\bvariantSet\s*\?(?!:)/g;
-  const ternaryMatches = src.match(ternaryRe) ?? [];
-  if (ternaryMatches.length > 0) {
-    hits.push(
-      `render assembly: G-14 violation -- found ${ternaryMatches.length} \`variantSet ?\` ternary pattern(s). ` +
-        `'' is the canonical all-true HDRP variant key (D-11) and MUST NOT be treated as falsy. ` +
-        `Use \`variantSet !== undefined ? X : Y\` instead.`,
-    );
-  }
-  // (2) `if (variantSet)` truthy check -- same antipattern.
-  const ifRe = /\bif\s*\(\s*variantSet\s*\)/g;
-  const ifMatches = src.match(ifRe) ?? [];
-  if (ifMatches.length > 0) {
-    hits.push(
-      `render assembly: G-14 violation -- found ${ifMatches.length} \`if (variantSet)\` truthy pattern(s). ` +
-        `'' is the canonical all-true HDRP variant key (D-11) and MUST NOT be treated as falsy. ` +
-        `Use \`if (variantSet !== undefined)\` instead.`,
+      `record/ cluster: G-13 violation -- silent early-returns count ${matches.length} > baseline ${G13_BASELINE}.`,
     );
   }
 }
 
 checkSilentEarlyReturnsInRecordStage();
-checkVariantSetFalsyInCreateRenderer();
 
 if (hits.length > 0) {
   console.error('[check-cluster-forward-variant-gate] violated:');

@@ -5,7 +5,9 @@
     { "name": "Kernel", "tag": 1 },
     { "name": "UiDoc", "tag": 2 },
     { "name": "Canvas2D", "tag": 3 },
-    { "name": "Video", "tag": 4 }
+    { "name": "Video", "tag": 4 },
+    { "name": "XrSession", "tag": 5 },
+    { "name": "XrUiLayer", "tag": 6 }
   ],
   "batchProtocols": {
     "canvas2d": {
@@ -207,6 +209,21 @@
     { "name": "ui_dispose", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "void" },
     { "name": "ui_add_font", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "font_bytes", "type": "bytes" }, { "name": "family_name", "type": "str" }], "returns": "void" },
     { "name": "ui_resource_response", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "id", "type": "u32" }, { "name": "bytes", "type": "bytes" }], "returns": "void" },
+    { "name": "ui_batch_geometry", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "node_ids_bytes", "type": "bytes" }], "returns": "bytes" },
+    { "name": "ui_layout_version", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "f64" },
+    { "name": "ui_rect", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "id", "type": "u64" }], "returns": "bytes" },
+    { "name": "ui_scroll_metrics", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "id", "type": "u64" }], "returns": "bytes" },
+    { "name": "ui_hit", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "x", "type": "f64" }, { "name": "y", "type": "f64" }], "returns": "u64" },
+    { "name": "ui_focused", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "u64" },
+    { "name": "ui_active_modal", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "u64" },
+    { "name": "ui_can_focus", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "id", "type": "u64" }], "returns": "bool" },
+    { "name": "ui_touch_pan_axes", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "id", "type": "u64" }], "returns": "u32" },
+    { "name": "ui_has_detached_candidates", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "bool" },
+    { "name": "ui_collect_detached", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "retained_ids_bytes", "type": "bytes" }], "returns": "u32" },
+    { "name": "ui_query_selector_all", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "scope", "type": "u64" }, { "name": "selector", "type": "str" }], "returns": "bytes" },
+    { "name": "ui_matches_selector", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "id", "type": "u64" }, { "name": "selector", "type": "str" }], "returns": "bool" },
+    { "name": "ui_needs_clock_tick", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "bool" },
+    { "name": "ui_next_animation_wake_ms", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "f64" },
     { "name": "ui_apply_mutations", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "mutation_bytes", "type": "bytes" }], "returns": "u32" },
     { "name": "ui_query_json", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }, { "name": "op", "type": "str" }, { "name": "args_json", "type": "str" }], "returns": "str" },
     { "name": "ui_paint_rgba", "workerSafe": false, "params": [{ "name": "doc", "type": "u64" }], "returns": "bytes" },
@@ -240,6 +257,17 @@
     { "name": "ext_list_json", "workerSafe": true, "params": [], "returns": "str" },
     { "name": "ext_has", "workerSafe": true, "params": [{ "name": "name", "type": "str" }], "returns": "bool" },
     { "name": "ext_invoke", "workerSafe": true, "params": [{ "name": "name", "type": "str" }, { "name": "method", "type": "str" }, { "name": "payload", "type": "bytes" }], "returns": "owned_bytes" },
-    { "name": "ext_unregister", "workerSafe": false, "params": [{ "name": "name", "type": "str" }], "returns": "bool" }
+    { "name": "ext_unregister", "workerSafe": false, "params": [{ "name": "name", "type": "str" }], "returns": "bool" },
+
+    { "name": "xr_probe_capabilities_json", "workerSafe": false, "params": [], "returns": "str" },
+    { "name": "xr_session_create", "workerSafe": false, "params": [{ "name": "config_json", "type": "str" }], "returns": "u64" },
+    { "name": "xr_session_dispose", "workerSafe": false, "params": [{ "name": "session", "type": "u64" }], "returns": "void" },
+    { "name": "xr_wait_and_poll_frame_fxr1", "workerSafe": false, "params": [{ "name": "session", "type": "u64" }], "returns": "bytes" },
+    { "name": "xr_submit_frame_fxs1", "workerSafe": false, "params": [{ "name": "session", "type": "u64" }, { "name": "submit_bytes", "type": "bytes" }], "returns": "u32" },
+    { "name": "xr_set_reference_space", "workerSafe": false, "params": [{ "name": "session", "type": "u64" }, { "name": "space_kind", "type": "u32" }], "returns": "u32" },
+    { "name": "xr_set_passthrough", "workerSafe": false, "params": [{ "name": "session", "type": "u64" }, { "name": "enabled", "type": "bool" }], "returns": "u32" },
+    { "name": "xr_trigger_haptics", "workerSafe": false, "params": [{ "name": "session", "type": "u64" }, { "name": "hand", "type": "u32" }, { "name": "amplitude", "type": "f64" }, { "name": "duration_ns", "type": "u64" }, { "name": "frequency_hz", "type": "f64" }], "returns": "u32" },
+    { "name": "xr_ui_layer_create", "workerSafe": false, "params": [{ "name": "session", "type": "u64" }, { "name": "width", "type": "u32" }, { "name": "height", "type": "u32" }], "returns": "u64" },
+    { "name": "xr_ui_layer_destroy", "workerSafe": false, "params": [{ "name": "session", "type": "u64" }, { "name": "layer", "type": "u64" }], "returns": "void" }
   ]
 }

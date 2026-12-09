@@ -10,11 +10,9 @@ import {
   perspective,
   SpotLight,
 } from '@forgeax/engine-render';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
-import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { type LinearImage, readRgba, renderFogFrames } from './translucent-fog.fixture';
 
@@ -152,9 +150,9 @@ it.each([
     timeout: 180_000,
   },
   async (path, kind) => {
-    const target = offscreenCanvas(SIZE);
-    const built = await createKernelCompatRenderer(target.canvas, {
-      rhi: webgpu.rhi,
+    const built = await createKernelCompatRenderer(null, {
+      width: SIZE,
+      height: SIZE,
       outputFormat: 'rgba8unorm',
     });
     if (!built.ok) throw new Error(JSON.stringify(built.error));
@@ -184,7 +182,6 @@ it.each([
       expect(tube.bottom, summary).toBeGreaterThan(point.bottom);
     } finally {
       host.renderer.dispose();
-      target.destroy();
     }
   },
 );

@@ -46,17 +46,27 @@ function geometry(mesh: MaterialPreviewMesh) {
 export async function createWorkspaceMaterialPreview(
   app: Pick<App, 'world' | 'assets'>,
   entity: EntityHandle,
+  initialMesh: MaterialPreviewMesh = 'sphere',
+  companionEntities: readonly EntityHandle[] = [],
 ) {
   const { world, assets } = app;
   if (!assets) throw new TypeError('Material preview requires the runtime asset owner');
+  const companions = companionEntities.filter((other) => other !== entity);
   const originalFilter = { ...world.get(entity, MeshFilter).unwrap() };
+  const originalCompanionFilters = companions.map((other) => ({
+    entity: other,
+    filter: { ...world.get(other, MeshFilter).unwrap() },
+  }));
   const original = Array.from(world.get(entity, Transform).unwrap().quat);
   const center = Array.from(world.get(entity, Transform).unwrap().pos);
-  const handle = assets.create(geometry('sphere')).unwrap();
+  const handle = assets.create(geometry(initialMesh)).unwrap();
   assets.retain(originalFilter.assetHandle, 'mesh').unwrap();
+  for (const entry of originalCompanionFilters)
+    assets.retain(entry.filter.assetHandle, 'mesh').unwrap();
   let available = true;
-  let mesh: MaterialPreviewMesh = 'sphere';
+  let mesh: MaterialPreviewMesh = initialMesh;
   world.set(entity, MeshFilter, { assetHandle: handle }).unwrap();
+  for (const other of companions) world.set(other, MeshFilter, { assetHandle: handle }).unwrap();
   const get = (): MaterialPreviewState => {
     requireWorkspaceCapability(available, 'A live material preview');
     return {
@@ -65,6 +75,12 @@ export async function createWorkspaceMaterialPreview(
       center: [...center],
       radius: 1,
     };
+  };
+  const setRotation = (nextQuat: readonly number[]) => {
+    world.set(entity, Transform, { quat: nextQuat }).unwrap();
+    for (const other of companions) {
+      if (world.get(other, Transform).ok) world.set(other, Transform, { quat: nextQuat }).unwrap();
+    }
   };
   const material: MaterialPreviewControl = {
     get,
@@ -82,12 +98,12 @@ export async function createWorkspaceMaterialPreview(
         throw new TypeError('Material rotation requires finite yaw and pitch in radians');
       const rotation = quat.rotateAxis(quat.create(), current.rotation, [0, 1, 0], yaw);
       quat.rotateAxis(rotation, rotation, [1, 0, 0], pitch);
-      world.set(entity, Transform, { quat: Array.from(rotation) }).unwrap();
+      setRotation(Array.from(rotation));
       return get();
     },
     reset() {
       get();
-      world.set(entity, Transform, { quat: original }).unwrap();
+      setRotation(original);
       return get();
     },
   };
@@ -99,8 +115,16 @@ export async function createWorkspaceMaterialPreview(
       if (world.get(entity, MeshFilter).ok) world.set(entity, MeshFilter, originalFilter).unwrap();
       if (world.get(entity, Transform).ok)
         world.set(entity, Transform, { quat: original }).unwrap();
+      for (const entry of originalCompanionFilters) {
+        if (world.get(entry.entity, MeshFilter).ok)
+          world.set(entry.entity, MeshFilter, entry.filter).unwrap();
+        if (world.get(entry.entity, Transform).ok)
+          world.set(entry.entity, Transform, { quat: original }).unwrap();
+      }
       assets.release(handle).unwrap();
       assets.release(originalFilter.assetHandle).unwrap();
+      for (const entry of originalCompanionFilters)
+        assets.release(entry.filter.assetHandle).unwrap();
     },
   };
 }

@@ -273,10 +273,10 @@ describe('skin parented double transform (AC-01)', () => {
     const specCorrectWorldPos = /out\.clip\s*=\s*view\.worldViewProj\s*\*\s*skinnedLocal;/;
     expect(src).toMatch(specCorrectWorldPos);
 
-    // Post-M1 spec-correct normal: only skinNormal3x3 * in.normal (no instanceLocal /
-    // normalMatrix factor); the fourth component carries vertex height fog.
+    // Post-M1 spec-correct normal: only skinMatrix (via cofactor transformNormal, no
+    // instanceLocal / normalMatrix factor); the fourth component carries vertex height fog.
     const specCorrectNormal =
-      /out\.worldNormal\s*=\s*vec4<f32>\(normalize\(skinNormal3x3\s*\*\s*in\.normal\),\s*vertex_height_fog\(view,\s*skinnedLocal\.xyz\)\)/;
+      /out\.worldNormal\s*=\s*vec4<f32>\((?:normalize\(skinNormal3x3\s*\*\s*in\.normal\)|transformNormal\(skinMatrix,\s*in\.normal\)),\s*vertex_height_fog\(view,\s*skinnedLocal\.xyz\)\)/;
     expect(src).toMatch(specCorrectNormal);
   });
 });

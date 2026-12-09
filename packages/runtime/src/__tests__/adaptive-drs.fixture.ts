@@ -17,10 +17,9 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
   type V7RhiCallEvent,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
@@ -122,12 +121,24 @@ export async function verifyAdaptiveDrs(
     await save(`${name}.rgba`, rgba);
     const tape = value(decodeTape(recorded.bytes));
     const model = buildFrameModel(tape);
-    const taa = model.works.find((work) =>
+    const legacyTaa = model.works.find((work) =>
       work.pipeline.shaders.some(
         (shader) =>
           shader.stage === 'fragment' && shader.source?.includes('struct TaaResolveParams'),
       ),
     );
+    const kernelTaa =
+      legacyTaa ??
+      model.works.find((work) =>
+        work.pipeline.shaders.some(
+          (shader) =>
+            shader.stage === 'fragment' &&
+            (shader.source?.includes('struct TaaUniform') === true ||
+              shader.source?.includes('struct TsrUniform') === true),
+        ),
+      );
+    const taa = kernelTaa;
+    const isKernelTaa = legacyTaa === undefined && kernelTaa !== undefined;
     expect(taa, 'real TAAU resolve draw').toBeDefined();
     const creates: readonly V7RhiCallEvent[] = [
       ...tape.bootstrap.map((resource) => resource.create as unknown as V7RhiCallEvent),
@@ -147,12 +158,18 @@ export async function verifyAdaptiveDrs(
       const texture = textureForView(binding.resourceId);
       return texture === undefined ? [] : [{ binding: binding.binding, ...texture }];
     });
+    const srcBinding = isKernelTaa ? 1 : 0;
+    const histBinding = 2;
     // Inspect real RHI bindings, not only the Renderer's declared extent.
-    expect(taaTextures?.find((texture) => texture.binding === 0)?.desc.size).toMatchObject({
-      width: renderer.inspect().dynamicResolution?.extent?.internalWidth ?? 128,
-      height: renderer.inspect().dynamicResolution?.extent?.internalHeight ?? 128,
-    });
-    expect(taaTextures?.find((texture) => texture.binding === 2)?.desc.size).toMatchObject({
+    expect(taaTextures?.find((texture) => texture.binding === srcBinding)?.desc.size).toMatchObject(
+      {
+        width: renderer.inspect().dynamicResolution?.extent?.internalWidth ?? 128,
+        height: renderer.inspect().dynamicResolution?.extent?.internalHeight ?? 128,
+      },
+    );
+    expect(
+      taaTextures?.find((texture) => texture.binding === histBinding)?.desc.size,
+    ).toMatchObject({
       width: 128,
       height: 128,
     });
@@ -181,13 +198,8 @@ export async function verifyAdaptiveDrs(
       .filter((work) => (work.attachments?.colorViewHandleIds.length ?? 0) > 0)
       .at(-1);
     if (output === undefined) throw new Error('missing output work');
-    const adapter = value(await webgpu.rhi.requestAdapter());
-    const device = value(
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits)),
-    );
-    const replay = value(
-      await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule }),
-    );
+    const device = value(await requestReplayBackend(tape, navigator.gpu));
+    const replay = value(await openReplay(tape, device));
     let maxError = 0;
     try {
       const inspected = value(
@@ -218,18 +230,13 @@ export async function verifyAdaptiveDrs(
         { compression: 'gzip' },
       ),
     );
-    const falsifier = value(
-      await openReplay(value(decodeTape(missing)), {
-        device,
-        createShaderModule: webgpu.createShaderModule,
-      }),
-    );
+    const falsifier = value(await openReplay(value(decodeTape(missing)), device));
     try {
       const inspected = value(await falsifier.inspectWork(output.workIndex, ['pixels']));
       expect(equalBytes(inspected.attachment?.bytes, live)).toBe(false);
     } finally {
       value(await falsifier.dispose());
-      webgpu._internal_getRawDevice(device)?.destroy();
+      device.dispose();
     }
     reports.push({
       name,

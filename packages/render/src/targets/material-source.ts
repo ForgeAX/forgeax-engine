@@ -3,7 +3,6 @@ import type { RenderError } from '../errors/render';
 import type { RenderResult } from '../render-contract';
 import {
   invalidTargetDescriptor,
-  invalidTargetState,
   type RenderTarget,
   type RenderTargetDescriptor,
   type RenderTargetTextureSource,
@@ -29,15 +28,6 @@ export interface RenderTargetMaterialSourceBinding {
   readonly view: RenderTargetMaterialSourceView;
   /** Renderer-local physical view, present only for the active generation. */
   readonly textureView?: TextureView;
-}
-
-interface RenderTargetMaterialSourceExpectation {
-  readonly target: RenderTarget;
-  readonly generation: number;
-  readonly shape: RenderTargetDescriptor['shape'];
-  readonly format: RenderTargetDescriptor['format'];
-  readonly dimension: RenderTargetTextureSourceOptions['dimension'];
-  readonly mipLevel: number;
 }
 
 // Each Renderer owns exactly one table; disposal removes it in one operation.
@@ -183,28 +173,4 @@ export function createRenderTargetMaterialSource(
   }
   owned.set(options.source.id, value);
   return { ok: true, value };
-}
-
-export function validateRenderTargetMaterialSource(
-  binding: RenderTargetMaterialSourceBinding,
-  expected: RenderTargetMaterialSourceExpectation,
-): RenderResult<void, RenderError> {
-  const stateFail = (reason: 'foreign-renderer' | 'generation-mismatch') =>
-    invalidTargetState({
-      operation: 'source',
-      reason,
-      state: 'active',
-      generation: binding.generation,
-    });
-  if (binding.target !== expected.target) return stateFail('foreign-renderer');
-  if (binding.generation !== expected.generation) return stateFail('generation-mismatch');
-  if (binding.shape !== expected.shape || binding.format !== expected.format)
-    return invalidTargetDescriptor(
-      'descriptor',
-      { shape: binding.shape, format: binding.format },
-      'matching target descriptor',
-    );
-  if (binding.view.dimension !== expected.dimension || binding.view.mipLevel !== expected.mipLevel)
-    return invalidTargetDescriptor('view', binding.view, 'matching target view subresource');
-  return { ok: true, value: undefined };
 }

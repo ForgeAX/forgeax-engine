@@ -248,9 +248,22 @@ function resolveNativeHandle(source: unknown): NativeCanvas2DHandle | undefined 
   return undefined;
 }
 
+let canvasMeasureTextFontEpoch = 0;
+
+/** Invalidates all Canvas2D `measureText` caches after a custom font is registered. */
+export function bumpCanvasMeasureTextFontEpoch(): void {
+  canvasMeasureTextFontEpoch++;
+}
+
+const decodedImageCanvasCache = new WeakMap<
+  object,
+  { data: Uint8Array | Uint8ClampedArray; w: number; h: number; handle: NativeCanvas2DHandle }
+>();
+
 export class NativeCanvasRenderingContext2D {
   readonly canvas: unknown;
   readonly [NATIVE_CANVAS_HANDLE]: NativeCanvas2DHandle;
+  private readonly nativeCtor: NativeCanvas2DConstructor | undefined;
 
   private stateFillStyle: string | NativeCanvasGradient = '#000000';
   private stateStrokeStyle: string | NativeCanvasGradient = '#000000';
@@ -278,10 +291,17 @@ export class NativeCanvasRenderingContext2D {
   private matE = 0;
   private matF = 0;
   private readonly jsStack: SavedJsState[] = [];
+  private measureTextEpoch = -1;
+  private readonly measureTextCache = new Map<string, number>();
 
-  constructor(canvas: unknown, native: NativeCanvas2DHandle) {
+  constructor(
+    canvas: unknown,
+    native: NativeCanvas2DHandle,
+    nativeCtor?: NativeCanvas2DConstructor,
+  ) {
     this.canvas = canvas;
     this[NATIVE_CANVAS_HANDLE] = native;
+    this.nativeCtor = nativeCtor;
   }
 
   private get h(): NativeCanvas2DHandle {
@@ -754,6 +774,33 @@ export class NativeCanvasRenderingContext2D {
     this.h.drawImageRgba(bytes, rw, rh, sx - rx, sy - ry, sw, sh, dx, dy, dw, dh);
   }
 
+  private drawDecodedBufferImage(
+    image: object,
+    rawData: Uint8Array | Uint8ClampedArray,
+    isImmutableImage: boolean,
+    imgW: number,
+    imgH: number,
+    rects: readonly [number, number, number, number, number, number, number, number],
+  ): void {
+    const [sx, sy, sw, sh, dx, dy, dw, dh] = rects;
+    const bytes =
+      rawData instanceof Uint8Array
+        ? rawData
+        : new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength);
+    if (isImmutableImage && this.nativeCtor) {
+      let cached = decodedImageCanvasCache.get(image);
+      if (!cached || cached.data !== rawData || cached.w !== imgW || cached.h !== imgH) {
+        const backing = new this.nativeCtor(imgW, imgH);
+        backing.putImageData(bytes, imgW, imgH, 0, 0);
+        cached = { data: rawData, w: imgW, h: imgH, handle: backing };
+        decodedImageCanvasCache.set(image, cached);
+      }
+      this.h.drawImageCanvas(cached.handle, sx, sy, sw, sh, dx, dy, dw, dh);
+      return;
+    }
+    this.h.drawImageRgba(bytes, imgW, imgH, sx, sy, sw, sh, dx, dy, dw, dh);
+  }
+
   drawImage(image: unknown, ...args: number[]): void {
     if (!image || typeof image !== 'object') return;
     const srcHandle = resolveNativeHandle(image);
@@ -768,26 +815,36 @@ export class NativeCanvasRenderingContext2D {
     const imgH = srcHandle ? srcHandle.height : Math.floor(rec.naturalHeight ?? rec.height ?? 0);
     if (imgW <= 0 || imgH <= 0) return;
 
-    const [sx, sy, sw, sh, dx, dy, dw, dh] = this.resolveDrawImageRects(args, imgW, imgH);
+    const rects = this.resolveDrawImageRects(args, imgW, imgH);
     if (srcHandle) {
-      if (srcHandle === this.h) {
-        this.drawImageSelfBlit(sx, sy, sw, sh, dx, dy, dw, dh);
-      } else {
-        this.h.drawImageCanvas(srcHandle, sx, sy, sw, sh, dx, dy, dw, dh);
-      }
+      const [sx, sy, sw, sh, dx, dy, dw, dh] = rects;
+      if (srcHandle === this.h) this.drawImageSelfBlit(sx, sy, sw, sh, dx, dy, dw, dh);
+      else this.h.drawImageCanvas(srcHandle, sx, sy, sw, sh, dx, dy, dw, dh);
       return;
     }
     if (rec.data instanceof Uint8Array || rec.data instanceof Uint8ClampedArray) {
-      const bytes =
-        rec.data instanceof Uint8Array
-          ? rec.data
-          : new Uint8Array(rec.data.buffer, rec.data.byteOffset, rec.data.byteLength);
-      this.h.drawImageRgba(bytes, imgW, imgH, sx, sy, sw, sh, dx, dy, dw, dh);
+      const isImmutable = 'naturalWidth' in rec || 'complete' in rec || 'close' in rec;
+      this.drawDecodedBufferImage(image, rec.data, isImmutable, imgW, imgH, rects);
     }
   }
 
   measureText(text: string): { width: number } {
-    return { width: this.h.measureText(String(text)) };
+    const str = String(text);
+    if (this.measureTextEpoch !== canvasMeasureTextFontEpoch) {
+      this.measureTextCache.clear();
+      this.measureTextEpoch = canvasMeasureTextFontEpoch;
+    }
+    const key = `${this.stateFont}\0${str}`;
+    const cached = this.measureTextCache.get(key);
+    if (cached !== undefined) {
+      return { width: cached };
+    }
+    const width = this.h.measureText(str);
+    if (this.measureTextCache.size >= 512) {
+      this.measureTextCache.clear();
+    }
+    this.measureTextCache.set(key, width);
+    return { width };
   }
   fillText(text: string, x: number, y: number, maxWidth?: number): void {
     this.flushStyles();

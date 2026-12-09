@@ -57,7 +57,7 @@ function must<T>(
 }
 
 async function loadBackend(): Promise<RecordableBackend> {
-  const backend = await import('@forgeax/engine-rhi-webgpu');
+  const backend = await import('../webgpu-adapter/index');
   return backend as unknown as RecordableBackend;
 }
 

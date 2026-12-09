@@ -5,7 +5,6 @@ import {
   assertTextureMipSkip,
   installRenderAblationDevtools,
 } from '@forgeax/engine-render/internal/host-data';
-import { ownPipelineLibrary } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { applyRenderConfiguration, type ConfiguredExecutionControl } from './configuration-apply';
 import { createEngineConfigurationControl } from './configuration-control';
@@ -102,17 +101,20 @@ export async function createApp(
   if (startup === undefined || opts?.configuration === undefined)
     return createConfiguredBrowserApp(canvas, prepared.value, bundler);
   let app: App | ExecutionApp | undefined;
+  let localRenderer: import('@forgeax/engine-render').Renderer | undefined;
   const control = createEngineConfigurationControl(opts.configuration, startup, {
     ...(host.store === undefined ? {} : { store: host.store }),
     apply: async (plan) => {
       const current = app;
-      if (current === undefined)
+      if (current === undefined) {
+        if (localRenderer !== undefined) return applyRenderConfiguration(localRenderer, plan);
         return err(
           new EngineConfigurationError('configuration-stale', {
             path: 'configuration',
             reason: 'App construction is incomplete',
           }),
         );
+      }
       const execution = current.execution as Partial<ConfiguredExecutionControl>;
       if (execution.applyConfiguration !== undefined)
         return execution.applyConfiguration(plan, control.inspect().applied.revision);
@@ -121,7 +123,14 @@ export async function createApp(
   });
   const result = await createConfiguredBrowserApp(
     canvas,
-    { ...prepared.value, configurationObserver: control.observe },
+    {
+      ...prepared.value,
+      configurationControl: control,
+      bindLocalConfigurationRenderer: (renderer) => {
+        localRenderer = renderer;
+      },
+      configurationObserver: control.observe,
+    },
     bundler,
   );
   if (!result.ok) {
@@ -189,8 +198,6 @@ async function createConfiguredBrowserApp(
       }),
     );
 
-  opts = ownAppPipelineInputs(opts);
-
   // The DOM canvas starts with a 300x150 drawing buffer even when CSS lays it
   // out at a different size. Set the physical buffer before the renderer
   // configures its swap chain; the same helper runs before each frame so a CSS
@@ -243,8 +250,8 @@ function realmBoundExecutionOptionError(
     ['plugins', opts.plugins],
     ['pluginPrograms', opts.pluginPrograms],
     ['runtimePacks', opts.runtimePacks],
-    ['rhi', opts.rhi],
-    ['rhiInstrumentation', opts.rhiInstrumentation],
+    ['gpuDeviceObserver', opts.gpuDeviceObserver],
+    ['deviceFaults', opts.deviceFaults],
     ['gpuPassTiming', opts.gpuPassTiming],
     ['renderAblation', opts.renderAblation],
     ['shadowWorkload', opts.shadowWorkload],
@@ -396,19 +403,6 @@ async function selectBrowserExecution(
       }),
     );
   return ok({ bootstrapUrl, context: { capabilities, selection: selected.value } });
-}
-
-function ownAppPipelineInputs(opts: CreateAppOptions | undefined): CreateAppOptions | undefined {
-  if (opts === undefined) return undefined;
-  return {
-    ...opts,
-    ...(opts.pipelineLibrary === undefined
-      ? {}
-      : { pipelineLibrary: ownPipelineLibrary(opts.pipelineLibrary) }),
-    ...(opts.backgroundPipelineLibrary === undefined
-      ? {}
-      : { backgroundPipelineLibrary: ownPipelineLibrary(opts.backgroundPipelineLibrary) }),
-  };
 }
 
 // Browser host capabilities share the browser entry without loading local rendering.

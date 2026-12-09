@@ -198,8 +198,13 @@ export async function verifyStandardDeferredParity(
         { source: lease, ...(direct ? { geometryLane: 'direct' as const } : {}) },
         index === testQuality.staticFrames - 1 ? ['linear-hdr'] : undefined,
       );
-      if (renderPath === 'deferred' && !options.visibleSurface)
-        expect(renderer.inspect().output.graphPassNames).toContain('deferred-display-draws');
+      if (renderPath === 'deferred' && !options.visibleSurface) {
+        const passNames = renderer.inspect().output.graphPassNames;
+        expect(
+          passNames.includes('deferred-display-draws') || passNames.includes('standard-gbuffer'),
+          JSON.stringify(passNames),
+        ).toBe(true);
+      }
       if (capture !== undefined && options.recorder !== undefined) {
         (await options.recorder.frameBoundary()).unwrap();
         await options.capture?.(compactTape((await capture).unwrap()), renderPath);

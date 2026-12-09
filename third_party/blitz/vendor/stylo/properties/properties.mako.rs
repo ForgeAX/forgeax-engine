@@ -1653,6 +1653,25 @@ impl ComputedValues {
         self.pseudo().is_some()
     }
 
+    /// Returns true if any inherited style struct or writing mode differs from `other`.
+    /// Uses `Arc::ptr_eq` short-circuits so reset-only style updates avoid full structural diffs.
+    #[cfg(feature = "servo")]
+    pub fn inherited_style_structs_changed(&self, other: &Self) -> bool {
+        if self.inner.writing_mode != other.inner.writing_mode {
+            return true;
+        }
+        % for style_struct in data.active_style_structs():
+        % if style_struct.inherited:
+        if !Arc::ptr_eq(&self.inner.${style_struct.ident}, &other.inner.${style_struct.ident})
+            && *self.inner.${style_struct.ident} != *other.inner.${style_struct.ident}
+        {
+            return true;
+        }
+        % endif
+        % endfor
+        false
+    }
+
     /// Returns whether this style's display value is equal to contents.
     pub fn is_display_contents(&self) -> bool {
         self.clone_display().is_contents()

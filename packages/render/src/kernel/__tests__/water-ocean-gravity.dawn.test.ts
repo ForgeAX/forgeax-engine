@@ -7,8 +7,6 @@ import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
 import { Collider } from '@forgeax/engine-physics';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import {
   propagateTransforms,
   Transform,
@@ -31,6 +29,7 @@ import { MeshRenderer } from '../../components/mesh-renderer';
 import { renderFeatureTextureSource } from '../../features/texture-source';
 import { Materials } from '../../materials';
 import { KernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 
 const N = 32;
 const LENGTH = 32;
@@ -204,14 +203,7 @@ const ABSORBING: WaterAdvancedRecipe = {
 };
 
 async function createScene(recipe: WaterAdvancedRecipe = RECIPE) {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',
@@ -341,14 +333,7 @@ async function surfacePicture(
   /** Runs the version 2 recipe; 'named' also gives its detail field to the material. */
   detail: 'off' | 'runs' | 'named' = 'off',
 ): Promise<Uint8Array> {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',

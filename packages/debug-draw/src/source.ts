@@ -9,19 +9,6 @@ import {
   type Vec3Like,
   vec3,
 } from '@forgeax/engine-math';
-import type {
-  RhiCommandEncoder,
-  RhiDevice,
-  RhiError,
-  RhiQueue,
-  RhiRenderPassEncoder,
-  ShaderModule,
-  TextureFormat,
-  TextureView,
-} from '@forgeax/engine-rhi';
-import type { Result } from '@forgeax/engine-types';
-import type { DebugDrawError } from './errors';
-
 export const INITIAL_VERTEX_CAPACITY = 1024;
 export const MAX_VERTEX_CAPACITY = 1_000_000;
 export const VERTEX_STRIDE_BYTES = 16;
@@ -56,24 +43,6 @@ export const DEBUG_OVERLAY_SHADER = Object.freeze({
   ] as const),
 });
 
-export type CreateShaderModule = (
-  device: RhiDevice,
-  desc: { readonly label?: string | undefined; readonly code: string },
-) => Promise<Result<ShaderModule, RhiError>>;
-
-export type DepthMode = 'always' | 'less-equal';
-
-export interface DebugDrawOptions {
-  readonly device: RhiDevice;
-  readonly queue: RhiQueue;
-  readonly createShaderModule: CreateShaderModule;
-  readonly format?: TextureFormat | undefined;
-  readonly depthFormat?: TextureFormat | undefined;
-  readonly initialVertexCapacity?: number | undefined;
-  readonly maxVertexCapacity?: number | undefined;
-  readonly depthMode?: DepthMode | undefined;
-}
-
 export interface DebugDrawShapes {
   line(a: Vec3, b: Vec3, color: ColorLike): void;
   aabb(min: Vec3, max: Vec3, color: ColorLike): void;
@@ -81,21 +50,6 @@ export interface DebugDrawShapes {
   frustum(viewProj: Mat4, color: ColorLike): void;
   arrow(start: Vec3, end: Vec3, color: ColorLike, tipLength?: number): void;
   axes(worldMat: Mat4, length: number): void;
-}
-
-export interface DebugDraw extends DebugDrawShapes {
-  hasWork(): boolean;
-  flush(
-    encoder: RhiCommandEncoder,
-    view: TextureView,
-    viewProj: Mat4,
-  ): Result<void, DebugDrawError>;
-  encode(
-    pass: RhiRenderPassEncoder,
-    viewProj: Mat4,
-    colorFormat?: TextureFormat,
-  ): Result<void, DebugDrawError>;
-  destroy(): void;
 }
 
 type Point3 = [number, number, number];
@@ -264,12 +218,12 @@ export interface DebugDrawSourceOptions {
 
 export class DebugDrawSource implements DebugDrawShapes {
   readonly shader = DEBUG_OVERLAY_SHADER;
-  protected stagingArr: Float32Array;
-  protected stagingLen = 0;
-  protected capVal: number;
-  protected maxCapVal: number;
-  protected live = true;
-  protected truncationWarned = false;
+  private stagingArr: Float32Array;
+  private stagingLen = 0;
+  private capVal: number;
+  private maxCapVal: number;
+  private live = true;
+  private truncationWarned = false;
   private destroyedWarnedOnce = false;
 
   constructor(
@@ -307,6 +261,10 @@ export class DebugDrawSource implements DebugDrawShapes {
     );
   }
 
+  hasPending(): boolean {
+    return this.live && this.stagingLen > 0;
+  }
+
   take(): DebugOverlayBatch | null {
     if (!this.live || this.stagingLen === 0) return null;
     const vertexCount = Math.min(this.stagingLen, this.maxCapVal);
@@ -331,16 +289,12 @@ export class DebugDrawSource implements DebugDrawShapes {
     this.stagingLen = 0;
   }
 
-  protected growResources(_newCapacity: number): boolean {
-    return true;
-  }
-
   private canDraw(): boolean {
     if (this.live) return true;
     if (!this.destroyedWarnedOnce) {
       this.destroyedWarnedOnce = true;
       console.warn(
-        '[DebugDraw] Shape call after destroy() is a no-op. Create a new instance via createDebugDraw().',
+        '[DebugDraw] Shape call after destroy() is a no-op. Create a new source via createDebugDrawSource().',
       );
     }
     return false;
@@ -367,7 +321,7 @@ export class DebugDrawSource implements DebugDrawShapes {
     let newCap = this.capVal;
     while (newCap < needed && newCap < this.maxCapVal)
       newCap = Math.min(newCap * 2, this.maxCapVal);
-    if (newCap <= this.capVal || !this.growResources(newCap)) return;
+    if (newCap <= this.capVal) return;
     this.capVal = newCap;
     const next = new Float32Array(newCap * (VERTEX_STRIDE_BYTES / 4));
     next.set(this.stagingArr.subarray(0, this.stagingLen * 4));

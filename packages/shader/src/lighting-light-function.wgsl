@@ -5,7 +5,7 @@
 struct LightFunctionAtlasLightInfo {
   // x: fadeDist (metres; <= 0 disables radial distance fade)
   // y: bitcast<f32>(type | (uvMode << 8u) | (f16(disabledBrightness) << 16u))
-  // z: bitcast<f32>(u16_unorm(minU) | (u16_unorm(minV) << 16u))
+  // z: bitcast<f32>(u16(minU * 65536) | (u16(minV * 65536) << 16u))
   // w: tanOuter (Spot tan(outerAngle), Rect tan(coneAngle) or 0 for ortho)
   params       : vec4<f32>,
   // World-to-light local basis pre-multiplied on CPU by 1/scale, roll, and anchor.
@@ -55,6 +55,14 @@ fn decodeLightFunctionSample(raw : vec4<f32>, formatFlags : u32) -> vec3<f32> {
   return raw.rgb * raw.rgb;
 }
 
+fn decodeLightFunctionMinUv(info : LightFunctionAtlasLightInfo) -> vec2<f32> {
+  let packedMinUv = bitcast<u32>(info.params.z);
+  return vec2<f32>(
+    f32(packedMinUv & 0xffffu),
+    f32((packedMinUv >> 16u) & 0xffffu),
+  ) * (1.0 / 65536.0);
+}
+
 fn evaluateLightFunctionInfo(
   info         : LightFunctionAtlasLightInfo,
   worldPos     : vec3<f32>,
@@ -69,7 +77,7 @@ fn evaluateLightFunctionInfo(
   let lightType = packedMeta & 0xffu;
   let uvMode = (packedMeta >> 8u) & 0xffu;
   let disabledBrightness = unpack2x16float(packedMeta).y;
-  let minUv = unpack2x16unorm(bitcast<u32>(info.params.z));
+  let minUv = decodeLightFunctionMinUv(info);
   let tanOuter = info.params.w;
 
   let hom = info.worldToLight * vec4<f32>(worldPos, 1.0);
@@ -94,13 +102,11 @@ fn evaluateLightFunctionInfo(
       uv = vec2<f32>(lv.x, -lv.y) * invDenom + vec2<f32>(0.5);
     }
   } else if (lightType == LF_TYPE_RECT) {
-    if (tanOuter > 0.0) {
-      if (lv.z <= 1e-5) {
-        outOfBounds = true;
-      } else {
-        let invDenom = 0.5 / (lv.z * max(tanOuter, 1e-4));
-        uv = vec2<f32>(lv.x, -lv.y) * invDenom + vec2<f32>(0.5);
-      }
+    if (lv.z <= 1e-5) {
+      outOfBounds = true;
+    } else if (tanOuter > 0.0) {
+      let invDenom = 0.5 / (lv.z * max(tanOuter, 1e-4));
+      uv = vec2<f32>(lv.x, -lv.y) * invDenom + vec2<f32>(0.5);
     } else {
       uv = vec2<f32>(lv.x, -lv.y) + vec2<f32>(0.5);
     }
@@ -110,12 +116,12 @@ fn evaluateLightFunctionInfo(
   }
 
   if (outOfBounds) {
-    return applyLightFunctionFade(cameraPos, worldPos, vec3<f32>(0.0), fadeDist, disabledBrightness);
+    return vec3<f32>(0.0);
   }
 
   if (uvMode == LF_UV_MODE_CLAMP) {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-      return applyLightFunctionFade(cameraPos, worldPos, vec3<f32>(0.0), fadeDist, disabledBrightness);
+      return vec3<f32>(0.0);
     }
   } else {
     uv = fract(uv);

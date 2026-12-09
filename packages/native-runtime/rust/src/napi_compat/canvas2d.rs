@@ -423,7 +423,7 @@ impl NativeCanvas2D {
             |src_handle, f| {
                 let src_arc = crate::registry::registry().canvases.get(src_handle)?;
                 let mut src = src_arc.lock();
-                f(&mut src.inner);
+                f(src.ensure());
                 Ok(())
             },
         )

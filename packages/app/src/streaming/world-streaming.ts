@@ -36,7 +36,9 @@ export interface WorldLayer {
   /**
    * Most content, in bytes of `LevelStatus.contentBytes`, the layer's cells may hold. Cells that
    * are only kept prepared are unloaded farthest first to stay inside it; a cell that must be
-   * active is always kept. Omitted: no limit.
+   * active is always kept. A cell whose weight is not known yet is admitted as if it weighed
+   * as much as the heaviest cell the layer has loaded; before any weight is known, one such
+   * cell is prepared at a time. Omitted: no limit.
    */
   readonly contentByteBudget?: number;
 }
@@ -154,6 +156,8 @@ interface ResolvedLayer {
   readonly budget: number | undefined;
   /** Budgeted layers: content kept at the last update, and the wanted cells of this update. */
   used: number;
+  /** The heaviest content any cell of the layer has reported; 0 before the first report. */
+  heaviest: number;
   overBudget: boolean;
   readonly rows: CellState[];
 }
@@ -240,6 +244,7 @@ function resolveLayers(
       hysteresis,
       budget,
       used: 0,
+      heaviest: 0,
       overBudget: false,
       rows: [],
     });
@@ -440,7 +445,9 @@ class Scheduler implements WorldStreaming {
     }
     for (const state of this.touched) {
       const layer = state.layer;
-      if (layer.budget === undefined || state.goal === UNLOADED) continue;
+      if (layer.budget === undefined) continue;
+      if (state.contentBytes > layer.heaviest) layer.heaviest = state.contentBytes;
+      if (state.goal === UNLOADED) continue;
       if (state.goal === ACTIVE || state.required) {
         layer.used += state.contentBytes;
         state.evicted = false;
@@ -450,12 +457,22 @@ class Scheduler implements WorldStreaming {
       const budget = layer.budget as number;
       layer.overBudget = layer.used > budget;
       layer.rows.sort(byDistance);
+      // Room held for admitted cells that have not reported a weight yet.
+      let reserved = 0;
+      let probing = false;
       for (const state of layer.rows) {
-        // A cell whose weight is not known yet is tried while there is room at all.
-        const fits =
-          state.contentBytes === 0
-            ? layer.used < budget
-            : layer.used + state.contentBytes <= budget;
+        let fits: boolean;
+        if (state.contentBytes > 0) {
+          fits = layer.used + reserved + state.contentBytes <= budget;
+        } else if (layer.heaviest > 0) {
+          // Not weighed yet: assume the heaviest cell seen, so a first visit stays inside.
+          fits = layer.used + reserved + layer.heaviest <= budget;
+          if (fits) reserved += layer.heaviest;
+        } else {
+          // Nothing weighed yet: the nearest cell alone is prepared, to learn a weight.
+          fits = !probing && layer.used < budget;
+          probing = probing || fits;
+        }
         if (fits) {
           layer.used += state.contentBytes;
           state.evicted = false;

@@ -1,4 +1,3 @@
-import type { RhiCaps } from '@forgeax/engine-rhi';
 import type { CameraExposure } from '../../../components/camera';
 
 export type AutoExposureErrorCode = keyof AutoExposureErrorDetailByCode;
@@ -52,20 +51,6 @@ export class AutoExposureCapabilityUnavailableError extends Error {
     super(`auto-exposure-capability-unavailable: ${detail.capability}`);
     this.name = 'AutoExposureCapabilityUnavailableError';
   }
-}
-
-/** One admission rule for allocation, downlevel rendering and inspection. */
-export function autoExposureCapabilityFailure(
-  caps: Pick<RhiCaps, 'compute' | 'storageBuffer'> &
-    Partial<Pick<RhiCaps, 'rgba16floatRenderable'>>,
-  generation: number,
-): AutoExposureCapabilityUnavailableError | undefined {
-  if (caps.rgba16floatRenderable === true) return undefined;
-  if (!caps.compute)
-    return new AutoExposureCapabilityUnavailableError({ capability: 'compute', generation });
-  if (!caps.storageBuffer)
-    return new AutoExposureCapabilityUnavailableError({ capability: 'storage-buffer', generation });
-  return undefined;
 }
 
 export class AutoExposureStaleGenerationError extends Error {

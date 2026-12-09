@@ -6,13 +6,16 @@ use blitz_dom::node::{ImageData, RasterImageData, SpecialElementData};
 use blitz_dom::{DocumentConfig, Node, NodeData, NodeId, QualName, StyleThreading};
 use std::sync::Arc;
 pub mod canvas2d;
+pub mod oracle;
 #[cfg(test)]
 mod control_tests;
 #[cfg(test)]
 mod focus_tests;
 #[cfg(test)]
 mod form_tests;
-mod gpu;
+#[cfg(feature = "gpu-wgpu")]
+pub mod compositor;
+pub mod gpu;
 #[cfg(test)]
 mod image_tests;
 mod resources;
@@ -22,6 +25,8 @@ mod scroll_tests;
 mod text_tests;
 use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
+#[cfg(feature = "gpu-wgpu")]
+use blitz_paint::paint_scene_with_cache;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use cursor_icon::CursorIcon;
 use resources::Resources;
@@ -70,6 +75,9 @@ static STYLO_PARALLEL_RESOLVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new
 #[derive(Default, Clone, Copy, Debug)]
 pub struct UiPaintProfile {
     pub resolve_us: u64,
+    pub last_resolve_us: u64,
+    pub resolve_phases_us: [u32; 7],
+    pub stylo_phases_us: [u32; 6],
     pub paint_scene_us: u64,
     pub uploaded_image_bytes: u64,
     pub image_count: u32,
@@ -85,6 +93,10 @@ pub struct UiDocument {
     #[cfg(feature = "gpu-wgpu")]
     gpu_image_cache: gpu::DirectGpuImageCache,
     #[cfg(feature = "gpu-wgpu")]
+    subtree_cache: gpu::SubtreeDisplayCache,
+    #[cfg(feature = "gpu-wgpu")]
+    compositor_state: compositor::UiCompositorState,
+    #[cfg(feature = "gpu-wgpu")]
     paint_profile: UiPaintProfile,
     #[cfg(feature = "gpu-wgpu")]
     last_vello_fingerprint: Option<u64>,
@@ -94,6 +106,7 @@ pub struct UiDocument {
     layout_version: u64,
     has_detached_candidates: bool,
     styled_metadata_mask: u32,
+    oracle_config: oracle::UiOracleConfig,
 }
 
 const TRACKED_SELECTOR_ATTRS: &[&str] = &[
@@ -183,13 +196,95 @@ pub(crate) fn scan_css_metadata_attr_mask(bytes: &[u8]) -> u32 {
     mask
 }
 
-fn parse_css_px(value: &str) -> f64 {
-    value
-        .split_whitespace()
-        .next()
-        .and_then(|tok| tok.strip_suffix("px").unwrap_or(tok).parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0)
+/// CSS properties that cannot change any element's CSS box dimensions (`contentBoxSize`
+/// / `borderBoxSize`). Mutating these inline marks the document paint-dirty without
+/// incrementing `layout_version`, preventing spurious `ResizeObserver` re-measurement.
+fn is_non_layout_box_css_property(property: &str) -> bool {
+    let p = property.trim();
+    if p.starts_with("--") {
+        // Custom properties may feed `var()` inside layout rules; keep layout_version conservative.
+        return false;
+    }
+    matches!(
+        p.to_ascii_lowercase().as_str(),
+        "color"
+            | "background"
+            | "background-color"
+            | "background-image"
+            | "background-position"
+            | "background-position-x"
+            | "background-position-y"
+            | "background-size"
+            | "background-repeat"
+            | "background-clip"
+            | "background-origin"
+            | "opacity"
+            | "visibility"
+            | "box-shadow"
+            | "text-shadow"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-left-radius"
+            | "border-bottom-right-radius"
+            | "outline-color"
+            | "outline-style"
+            | "outline-offset"
+            | "fill"
+            | "stroke"
+            | "stroke-opacity"
+            | "fill-opacity"
+            | "caret-color"
+            | "accent-color"
+            | "filter"
+            | "backdrop-filter"
+            | "mix-blend-mode"
+            | "cursor"
+            | "pointer-events"
+            | "user-select"
+            | "clip-path"
+            | "will-change"
+            | "transform"
+            | "transform-origin"
+            | "translate"
+            | "rotate"
+            | "scale"
+            | "z-index"
+    )
+}
+
+#[cfg(feature = "gpu-wgpu")]
+struct PerfTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl PerfTimer {
+    #[inline]
+    fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_us(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_micros() as u64
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
 }
 
 impl UiDocument {
@@ -261,6 +356,25 @@ impl UiDocument {
         self.invalidate_layout();
     }
 
+    /// Marks the document dirty for visual/paint or transform-only updates whose CSS
+    /// properties cannot change CSS box dimensions (`contentBoxSize` / `borderBoxSize`),
+    /// avoiding spurious `ResizeObserver` re-measurement cascades while still re-resolving
+    /// styles before paint.
+    #[inline]
+    fn mark_visual_dirty(&mut self) {
+        self.dirty = true;
+        self.layout_resolved = false;
+    }
+
+    /// Marks style/layout unresolved and defers setting `self.dirty` and bumping
+    /// `self.layout_version` to `resolve()`, so mutations with zero visible Stylo damage
+    /// (e.g. unstyled `data-*` attributes or changes inside `display: none` subtrees)
+    /// skip `paint_scene()` completely without running display-list recording.
+    #[inline]
+    fn mark_style_dirty(&mut self) {
+        self.layout_resolved = false;
+    }
+
     #[inline]
     fn invalidate_layout(&mut self) {
         self.layout_resolved = false;
@@ -276,11 +390,17 @@ impl UiDocument {
 
     fn resolve(&mut self) {
         if self.document.prune_expired_scrollbars() {
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
             self.mark_dirty();
         }
-        if self.layout_resolved {
+        if self.layout_resolved && !self.oracle_config.force_full_restyle_and_layout {
             return;
         }
+        self.apply_oracle_pre_resolve();
+        #[cfg(feature = "gpu-wgpu")]
+        let resolve_t0 = PerfTimer::now();
+        let before_layout_gen = self.document.layout_generation();
         // Stylo takes seconds. The public host clock and binding take milliseconds.
         // Serialize parallel Stylo traversal across multiple documents to avoid Stylo's
         // global rayon pool RefCell contention (blitz#430) while keeping multi-core speedup.
@@ -294,6 +414,8 @@ impl UiDocument {
                 break;
             }
             self.document.handle_messages();
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
             self.dirty |= self.document.resolve_with_repaint(self.time_ms / 1000.0);
             self.dirty = true;
         }
@@ -311,6 +433,18 @@ impl UiDocument {
             self.dirty |= self.document.resolve_with_repaint(self.time_ms / 1000.0);
             self.dirty = true;
         }
+        if self.document.layout_generation() != before_layout_gen {
+            self.layout_version = self.layout_version.wrapping_add(1);
+        }
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            let elapsed = resolve_t0.elapsed_us();
+            if elapsed >= self.paint_profile.last_resolve_us {
+                self.paint_profile.last_resolve_us = elapsed;
+                self.paint_profile.resolve_phases_us = self.document.last_resolve_phases_us();
+                self.paint_profile.stylo_phases_us = self.document.last_stylo_phases_us();
+            }
+        }
         self.layout_resolved = true;
     }
 
@@ -320,10 +454,7 @@ impl UiDocument {
     pub fn clear_transient_caches(&mut self) -> usize {
         let freed = self.resources.clear_cache();
         #[cfg(feature = "gpu-wgpu")]
-        {
-            self.gpu_image_cache.clear();
-            self.last_vello_fingerprint = None;
-        }
+        self.reset_gpu_image_cache();
         self.dirty = true;
         freed
     }
@@ -360,7 +491,7 @@ impl UiDocument {
         let font_ctx = blitz_dom::build_font_ctx_with_family(
             &font,
             font_family.as_deref(),
-            cfg!(any(target_vendor = "apple", target_os = "android")),
+            cfg!(all(not(test), any(target_vendor = "apple", target_os = "android"))),
         )
         .map_err(|error| format!("ui-invalid-font: {error}"))?;
         let resources = Arc::new(Resources::default());
@@ -368,6 +499,13 @@ impl UiDocument {
         let style_threading = StyleThreading::Parallel;
         #[cfg(not(feature = "multithreading"))]
         let style_threading = StyleThreading::Sequential;
+        let oracle_config = oracle::UiOracleConfig::from_env();
+        #[cfg(feature = "gpu-wgpu")]
+        let mut compositor_state = compositor::UiCompositorState::new();
+        #[cfg(feature = "gpu-wgpu")]
+        {
+            compositor_state.config.enabled = !oracle_config.disable_l2b_l3_compositor;
+        }
         Ok(Self {
             document: HtmlDocument::from_html(
                 html,
@@ -387,6 +525,10 @@ impl UiDocument {
             #[cfg(feature = "gpu-wgpu")]
             gpu_image_cache: gpu::DirectGpuImageCache::new(),
             #[cfg(feature = "gpu-wgpu")]
+            subtree_cache: gpu::SubtreeDisplayCache::new(),
+            #[cfg(feature = "gpu-wgpu")]
+            compositor_state,
+            #[cfg(feature = "gpu-wgpu")]
             paint_profile: UiPaintProfile::default(),
             #[cfg(feature = "gpu-wgpu")]
             last_vello_fingerprint: None,
@@ -396,12 +538,15 @@ impl UiDocument {
             layout_version: 1,
             has_detached_candidates: false,
             styled_metadata_mask: scan_css_metadata_attr_mask(html.as_bytes()),
+            oracle_config,
         })
     }
 
     pub fn resource_requests(&mut self) -> Vec<u32> {
         if self.resources.take_cached_delivery() {
             self.document.handle_messages();
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
             self.mark_dirty();
         }
         if !self.layout_resolved {
@@ -417,6 +562,8 @@ impl UiDocument {
     pub fn resource_response(&mut self, id: u32, bytes: Vec<u8>) -> Result<(), String> {
         self.resources.complete(id, Ok(bytes))?;
         self.document.handle_messages();
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         self.mark_dirty();
         Ok(())
     }
@@ -424,6 +571,8 @@ impl UiDocument {
     pub fn resource_failed(&mut self, id: u32, message: String) -> Result<(), String> {
         self.resources.complete(id, Err(message))?;
         self.document.handle_messages();
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         self.mark_dirty();
         Ok(())
     }
@@ -582,6 +731,9 @@ impl UiDocument {
         } else {
             blitz_dom::LocalName::from(attr)
         };
+        if name == blitz_dom::local_name!("style") && element.style_attr_dirty {
+            return Ok(element.serialized_style_attr().map(|c| c.into_owned()));
+        }
         Ok(element.attr(name).map(str::to_string))
     }
     pub fn attribute_names(&self, id: u64) -> Result<Vec<String>, String> {
@@ -599,6 +751,21 @@ impl UiDocument {
         id: u64,
         attr: &str,
         value: Option<String>,
+    ) -> Result<(), String> {
+        let lower = attr.to_ascii_lowercase();
+        let bump_layout_version = !(lower == "class"
+            || lower == "style"
+            || lower.starts_with("data-")
+            || lower.starts_with("aria-"));
+        self.set_attribute_inner(id, attr, value, bump_layout_version)
+    }
+
+    fn set_attribute_inner(
+        &mut self,
+        id: u64,
+        attr: &str,
+        value: Option<String>,
+        bump_layout_version: bool,
     ) -> Result<(), String> {
         self.element(id)?;
         if attr.is_empty()
@@ -666,7 +833,11 @@ impl UiDocument {
         }
         drop(mutation);
         if in_doc {
-            self.mark_dirty();
+            if bump_layout_version {
+                self.mark_dirty();
+            } else {
+                self.mark_style_dirty();
+            }
         }
         Ok(())
     }
@@ -791,7 +962,13 @@ impl UiDocument {
             self.has_detached_candidates = true;
         }
         if in_doc {
-            self.mark_dirty();
+            if node_type == 3 || single_text_child.is_some() {
+                // In-place text updates resolve in `resolve()`, setting `dirty` only if
+                // visible damage occurred and bumping `layout_version` only if boxes changed.
+                self.mark_style_dirty();
+            } else {
+                self.mark_dirty();
+            }
         }
         Ok(())
     }
@@ -830,9 +1007,57 @@ impl UiDocument {
         Ok(())
     }
     pub fn style_value(&self, id: u64, property: &str) -> Result<String, String> {
+        self.element(id)?;
         Ok(self
             .document
-            .style_attr_get_property(&self.attribute(id, "style")?.unwrap_or_default(), property))
+            .get_style_property_value(NodeId::from_u64(id), property))
+    }
+    pub fn style_priority(&self, id: u64, property: &str) -> Result<String, String> {
+        self.element(id)?;
+        Ok(self
+            .document
+            .get_style_property_priority(NodeId::from_u64(id), property)
+            .to_owned())
+    }
+    /// In-place `PropertyDeclarationBlock` mutation with lazy `style` attribute serialization.
+    /// Returns `Ok(true)` if the declaration block actually changed.
+    pub fn set_style_prop(
+        &mut self,
+        id: u64,
+        property: &str,
+        value: &str,
+        priority: &str,
+    ) -> Result<bool, String> {
+        self.element(id)?;
+        if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") {
+            return Ok(false);
+        }
+        let _ = is_non_layout_box_css_property(property);
+        let result = self.document.set_style_property_in_place(
+            NodeId::from_u64(id),
+            property,
+            value,
+            !priority.is_empty(),
+        );
+        if result == blitz_dom::StyleMutationResult::Changed {
+            if self.is_connected_to_document(id) {
+                self.mark_style_dirty();
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    /// In-place removal of an inline CSS property (or shorthand's longhands), returning its
+    /// previous canonical CSSOM value.
+    pub fn remove_style_prop(&mut self, id: u64, property: &str) -> Result<String, String> {
+        self.element(id)?;
+        let (result, old_val) = self
+            .document
+            .remove_style_property_in_place(NodeId::from_u64(id), property);
+        if result == blitz_dom::StyleMutationResult::Changed && self.is_connected_to_document(id) {
+            self.mark_style_dirty();
+        }
+        Ok(old_val)
     }
     pub fn set_style(
         &mut self,
@@ -841,17 +1066,7 @@ impl UiDocument {
         value: &str,
         priority: &str,
     ) -> Result<(), String> {
-        let previous = self.attribute(id, "style")?.unwrap_or_default();
-        if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") {
-            return Ok(());
-        }
-        let next =
-            self.document
-                .style_attr_set_property(&previous, property, value, !priority.is_empty());
-        match next {
-            Some(next) => self.set_attribute(id, "style", Some(next)),
-            None => Ok(()),
-        }
+        self.set_style_prop(id, property, value, priority).map(|_| ())
     }
     pub fn computed_style(&mut self, id: u64, property: &str) -> Result<String, String> {
         self.element(id)?;
@@ -878,6 +1093,8 @@ impl UiDocument {
         viewport.prefers_reduced_motion = previous.prefers_reduced_motion;
         viewport.safe_area_insets = previous.safe_area_insets;
         self.document.set_viewport(viewport);
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         if let Some(Painter::Cpu(painter)) = self.painter.as_mut() {
             painter.resize(width, height);
         }
@@ -897,6 +1114,8 @@ impl UiDocument {
         if viewport.safe_area_insets != insets {
             viewport.safe_area_insets = insets;
             self.document.set_viewport(viewport);
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
             self.mark_dirty();
         }
         Ok(())
@@ -906,6 +1125,8 @@ impl UiDocument {
         if viewport.prefers_reduced_motion != reduce {
             viewport.prefers_reduced_motion = reduce;
             self.document.set_viewport(viewport);
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
             self.mark_dirty();
         }
     }
@@ -913,17 +1134,58 @@ impl UiDocument {
         if !time_ms.is_finite() || time_ms < self.time_ms {
             return Err("ui-invalid-clock: expected monotonic milliseconds".into());
         }
-        if time_ms != self.time_ms && self.document.is_animating() {
-            self.invalidate_layout();
+        if time_ms != self.time_ms {
+            let prev_secs = self.time_ms / 1000.0;
+            let next_secs = time_ms / 1000.0;
+            let should_wake = if self.oracle_config.disable_animation_plateau_skip {
+                !self.layout_resolved || self.document.is_animating()
+            } else if !self.layout_resolved {
+                true
+            } else if let Some(wake_secs) = self.document.next_animation_wake_secs(prev_secs) {
+                next_secs >= wake_secs || wake_secs <= prev_secs
+            } else {
+                false
+            };
+            if should_wake {
+                // Do not eagerly bump `layout_version`: `resolve()` bumps it via `layout_generation`
+                // only if an active CSS animation actually triggers layout-affecting damage.
+                self.layout_resolved = false;
+                if self.oracle_config.disable_animation_plateau_skip {
+                    self.dirty = true;
+                }
+            }
         }
         self.time_ms = time_ms;
         Ok(())
     }
+    /// Whether the document requires an immediate frame tick (dirty DOM/style or actively
+    /// interpolating non-plateau animation/transition/scroll).
+    pub fn needs_clock_tick(&self) -> bool {
+        if self.oracle_config.disable_animation_plateau_skip {
+            return self.is_dirty() || self.document.is_animating();
+        }
+        self.is_dirty() || self.document.needs_clock_tick_at(self.time_ms / 1000.0)
+    }
+    /// Earliest host timestamp in milliseconds at which an active animation/transition exits its
+    /// current constant plateau or delay window (`f64::INFINITY` when completely idle).
+    pub fn next_animation_wake_ms(&self) -> f64 {
+        if self.is_dirty()
+            || (self.oracle_config.disable_animation_plateau_skip && self.document.is_animating())
+        {
+            return self.time_ms;
+        }
+        match self.document.next_animation_wake_secs(self.time_ms / 1000.0) {
+            Some(wake_secs) if wake_secs.is_finite() => (wake_secs * 1000.0).max(self.time_ms),
+            Some(_) => f64::INFINITY,
+            None => f64::INFINITY,
+        }
+    }
     pub fn show_validation_message(&mut self, id: u64, message: &str) -> Result<(), String> {
         self.element(id)?;
         self.resolve();
-        self.document
-            .show_validation_message(NodeId::from_u64(id), message);
+        let node_id = NodeId::from_u64(id);
+        self.document.show_validation_message(node_id, message);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -939,6 +1201,7 @@ impl UiDocument {
             .map_or(0, |id| id.as_u64())
     }
     pub fn focus(&mut self, id: u64, by_pointer: bool) -> Result<(), String> {
+        let prev = self.document.get_focussed_node_id();
         if id == 0 {
             self.document.clear_focus();
         } else {
@@ -950,7 +1213,13 @@ impl UiDocument {
                 self.document.set_focus_to(NodeId::from_u64(id));
             }
         }
-        self.mark_dirty();
+        if let Some(prev_id) = prev {
+            self.document.bump_paint_version_ancestors(prev_id);
+        }
+        if id != 0 {
+            self.document.bump_paint_version_ancestors(NodeId::from_u64(id));
+        }
+        self.mark_visual_dirty();
         Ok(())
     }
     pub fn select_input_text(&mut self, id: u64) -> Result<bool, String> {
@@ -969,12 +1238,18 @@ impl UiDocument {
         }
         self.document
             .with_text_input(node_id, |mut driver| driver.select_all());
-        self.mark_dirty();
+        self.document.bump_paint_version_ancestors(node_id);
+        self.mark_visual_dirty();
         Ok(true)
     }
     pub fn keyboard_focus(&mut self) {
         let changed = self.document.use_keyboard_focus();
-        self.mark_dirty_if(changed);
+        if changed {
+            if let Some(focused_id) = self.document.get_focussed_node_id() {
+                self.document.bump_paint_version_ancestors(focused_id);
+            }
+            self.mark_visual_dirty();
+        }
     }
     pub fn set_hover(&mut self, id: u64) -> Result<(), String> {
         self.update_hover(id, None)
@@ -988,7 +1263,9 @@ impl UiDocument {
             self.element(id)?;
         }
         let hover_changed = self.document.set_hover_element(target);
-        self.mark_dirty_if(hover_changed);
+        if hover_changed {
+            self.mark_visual_dirty();
+        }
         let stepper = position
             .filter(|_| target.and_then(|id| self.document.get_node(id))
                 .is_some_and(|node| node.number_stepper_rect().is_some()))
@@ -996,7 +1273,12 @@ impl UiDocument {
             .filter(|hit| Some(hit.node_id) == target)
             .and_then(|hit| self.document.number_stepper_part(&hit));
         let stepper_changed = self.document.set_number_stepper_hover(stepper);
-        self.mark_dirty_if(stepper_changed);
+        if stepper_changed {
+            if let Some(tid) = target {
+                self.document.bump_paint_version_ancestors(tid);
+            }
+            self.mark_visual_dirty();
+        }
         Ok(())
     }
     pub fn set_active(&mut self, id: u64) -> Result<(), String> {
@@ -1006,15 +1288,21 @@ impl UiDocument {
         let active_changed = self
             .document
             .set_active_element((id != 0).then(|| NodeId::from_u64(id)));
-        self.mark_dirty_if(active_changed);
+        if active_changed {
+            self.mark_visual_dirty();
+        }
         Ok(())
     }
     /// Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
     /// in one native call after resolving layout at most once per dirty revision.
-    pub fn resize_box_metrics(&mut self, id: u64) -> Result<Vec<f64>, String> {
-        self.element(id)?;
-        self.resolve();
-        let node = self.node(id)?;
+    fn compute_resize_box_metrics_with_rect(
+        &self,
+        id: u64,
+        rect_opt: Option<blitz_dom::BoundingRect>,
+    ) -> [f64; 7] {
+        let Ok(node) = self.node(id) else {
+            return [0.0; 7];
+        };
         let node_id = NodeId::from_u64(id);
         let client_w = if node.has_boxes() {
             f64::from(node.client_width())
@@ -1026,20 +1314,18 @@ impl UiDocument {
         } else {
             0.0
         };
-        let has_box = self
-            .document
-            .get_client_bounding_rect(node_id)
-            .is_some_and(|r| r.width != 0.0 || r.height != 0.0);
-        let (pad_l, pad_t, pad_r, pad_b, brd_l, brd_r, brd_t, brd_b) = if has_box {
+        let has_box = rect_opt.is_some_and(|r| r.width != 0.0 || r.height != 0.0);
+        let (pad_l, pad_t, pad_r, pad_b, brd_l, brd_r, brd_t, brd_b) = if has_box && node.has_boxes() {
+            let fl = node.final_layout();
             (
-                parse_css_px(&self.document.resolved_style_value(node_id, "padding-left")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "padding-top")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "padding-right")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "padding-bottom")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "border-left-width")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "border-right-width")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "border-top-width")),
-                parse_css_px(&self.document.resolved_style_value(node_id, "border-bottom-width")),
+                f64::from(fl.padding.left),
+                f64::from(fl.padding.top),
+                f64::from(fl.padding.right),
+                f64::from(fl.padding.bottom),
+                f64::from(fl.border.left),
+                f64::from(fl.border.right),
+                f64::from(fl.border.top),
+                f64::from(fl.border.bottom),
             )
         } else {
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1048,18 +1334,60 @@ impl UiDocument {
         let content_h = (client_h - pad_t - pad_b).max(0.0);
         let border_w = client_w + brd_l + brd_r;
         let border_h = client_h + brd_t + brd_b;
-        let vertical = if self
-            .document
-            .resolved_style_value(node_id, "writing-mode")
-            .starts_with("vertical")
-        {
+        let vertical = if has_box && self.document.is_vertical_writing_mode(node_id) {
             1.0
         } else {
             0.0
         };
-        Ok(vec![
-            pad_l, pad_t, content_w, content_h, border_w, border_h, vertical,
-        ])
+        [pad_l, pad_t, content_w, content_h, border_w, border_h, vertical]
+    }
+
+    pub fn resize_box_metrics(&mut self, id: u64) -> Result<Vec<f64>, String> {
+        self.element(id)?;
+        self.resolve();
+        let rect_opt = self.document.get_client_bounding_rect(NodeId::from_u64(id));
+        Ok(self.compute_resize_box_metrics_with_rect(id, rect_opt).to_vec())
+    }
+
+    /// Resolves layout once and packs 14 `f64` values per requested element:
+    /// `[pad_l, pad_t, content_w, content_h, border_w, border_h, vertical,
+    ///   layer_x, layer_y, layer_w, layer_h, layer_border_radius, viewport_w, viewport_h]`.
+    pub fn batch_geometry(&mut self, ids: &[u64]) -> Vec<f64> {
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        self.resolve();
+        let viewport = self.document.get_viewport();
+        let scale = f64::from(viewport.scale());
+        let viewport_w = f64::from(viewport.window_size.0);
+        let viewport_h = f64::from(viewport.window_size.1);
+        let mut out = Vec::with_capacity(ids.len() * 14);
+        for &id in ids {
+            let node_id = NodeId::from_u64(id);
+            let rect_opt = self
+                .element(id)
+                .ok()
+                .and_then(|_| self.document.get_client_bounding_rect(node_id));
+            let resize = self.compute_resize_box_metrics_with_rect(id, rect_opt);
+            out.extend_from_slice(&resize);
+            if let Some(rect) = rect_opt.filter(|r| r.width > 0.0 && r.height > 0.0) {
+                let br_css = self
+                    .document
+                    .resolved_border_top_left_radius_px(node_id, rect.width as f32);
+                out.extend_from_slice(&[
+                    rect.x * scale,
+                    rect.y * scale,
+                    rect.width * scale,
+                    rect.height * scale,
+                    br_css * scale,
+                    viewport_w,
+                    viewport_h,
+                ]);
+            } else {
+                out.extend_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, viewport_w, viewport_h]);
+            }
+        }
+        out
     }
     pub fn scroll_metrics(&mut self, id: u64) -> Result<Vec<f64>, String> {
         self.element(id)?;
@@ -1090,12 +1418,14 @@ impl UiDocument {
             return Err("ui-invalid-coordinate: expected finite coordinates".into());
         }
         self.resolve();
+        let node_id = NodeId::from_u64(id);
         self.document.scroll_to(
-            NodeId::from_u64(id),
+            node_id,
             x,
             y,
             blitz_dom::ScrollBehavior::Instant,
         );
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -1126,6 +1456,9 @@ impl UiDocument {
             block,
             inline,
         );
+        for &cid in &changed {
+            self.document.bump_paint_version_ancestors(cid);
+        }
         self.mark_dirty_if(!changed.is_empty());
         Ok(changed.into_iter().map(NodeId::as_u64).collect())
     }
@@ -1143,6 +1476,12 @@ impl UiDocument {
             .scroll_node_by_has_changed(NodeId::from_u64(id), -x, -y, |event| {
                 changed.push(event.target.as_u64())
             });
+        for &cid in &changed {
+            self.document.bump_paint_version_ancestors(NodeId::from_u64(cid));
+        }
+        if scrolled && changed.is_empty() {
+            self.document.bump_paint_version_ancestors(NodeId::from_u64(id));
+        }
         self.mark_dirty_if(scrolled);
         Ok(changed)
     }
@@ -1165,6 +1504,10 @@ impl UiDocument {
         if phase == "cancel" {
             let a = self.document.end_scrollbar_drag();
             let b = self.document.update_scrollbar_hover_at(None);
+            if a || b {
+                #[cfg(feature = "gpu-wgpu")]
+                self.clear_retained_paint_caches();
+            }
             self.mark_dirty_if(a || b);
             return Ok(None);
         }
@@ -1174,36 +1517,45 @@ impl UiDocument {
         let point = (x + viewport_scroll.x as f32, y + viewport_scroll.y as f32);
         let hit = self.document.select_popup_hit(f64::from(x), f64::from(y)).is_none().then_some(point);
         let mut changed = Vec::new();
+        let dirty;
         let consumed = match phase {
             "down" => {
                 let hovered = self.document.update_scrollbar_hover_at(hit);
                 let captured = hit.is_some_and(|(x, y)| self.document.begin_scrollbar_drag(x, y));
-                self.mark_dirty_if(hovered || captured);
+                dirty = hovered || captured;
                 captured
             }
             "move" if self.document.scrollbar_drag_target().is_some() => {
                 let dragged = self.document.drag_scrollbar(point.0, point.1, &mut |event| {
                     changed.push(event.target.as_u64());
                 });
-                self.mark_dirty_if(dragged);
+                dirty = dragged;
                 true
             }
             "move" => {
                 let hovered = self.document.update_scrollbar_hover_at(hit);
-                self.mark_dirty_if(hovered);
+                dirty = hovered;
                 false
             }
             "up" => {
                 let captured = self.document.end_scrollbar_drag();
                 let hovered = self.document.update_scrollbar_hover_at(hit);
-                self.mark_dirty_if(captured || hovered);
+                dirty = captured || hovered;
                 captured
             }
             _ => return Err("ui-invalid-pointer-phase: expected down, move, up or cancel".into()),
         };
+        if dirty {
+            #[cfg(feature = "gpu-wgpu")]
+            self.clear_retained_paint_caches();
+            self.mark_dirty();
+        }
         Ok(consumed.then_some(changed))
     }
-    pub fn focused(&self) -> u64 {
+    pub fn focused(&mut self) -> u64 {
+        if self.document.get_focussed_node_id().is_some() {
+            self.resolve();
+        }
         self.document
             .get_focussed_node_id()
             .filter(|id| {
@@ -1249,7 +1601,9 @@ impl UiDocument {
         if self.select_index(id)? == index {
             return Ok(());
         }
-        self.document.set_select_index(NodeId::from_u64(id), index);
+        let node_id = NodeId::from_u64(id);
+        self.document.set_select_index(node_id, index);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -1263,15 +1617,18 @@ impl UiDocument {
         if self.option_selected(id)? == selected {
             return Ok(());
         }
-        self.document
-            .set_option_selected(NodeId::from_u64(id), selected);
+        let node_id = NodeId::from_u64(id);
+        self.document.set_option_selected(node_id, selected);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
     pub fn select_key(&mut self, id: u64, key: &str) -> Result<bool, String> {
         self.select_index(id)?;
         self.resolve();
-        let changed = self.document.select_key(NodeId::from_u64(id), key);
+        let node_id = NodeId::from_u64(id);
+        let changed = self.document.select_key(node_id, key);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(changed)
     }
@@ -1287,15 +1644,17 @@ impl UiDocument {
             return Err("ui-invalid-pointer: expected finite coordinates".into());
         }
         self.resolve();
-        let changed = self
-            .document
-            .select_pointer(NodeId::from_u64(id), x, y, commit);
+        let node_id = NodeId::from_u64(id);
+        let changed = self.document.select_pointer(node_id, x, y, commit);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(changed)
     }
     pub fn select_close(&mut self, id: u64) -> Result<(), String> {
         self.select_index(id)?;
-        self.document.select_close(NodeId::from_u64(id));
+        let node_id = NodeId::from_u64(id);
+        self.document.select_close(node_id);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -1309,8 +1668,9 @@ impl UiDocument {
         if self.input_checked(id)? == checked {
             return Ok(());
         }
-        self.document
-            .set_input_checked(NodeId::from_u64(id), checked);
+        let node_id = NodeId::from_u64(id);
+        self.document.set_input_checked(node_id, checked);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -1327,7 +1687,9 @@ impl UiDocument {
         if self.input_value(id)? == value {
             return Ok(());
         }
-        self.document.set_input_value(NodeId::from_u64(id), value);
+        let node_id = NodeId::from_u64(id);
+        self.document.set_input_value(node_id, value);
+        self.document.bump_paint_version_ancestors(node_id);
         self.mark_dirty();
         Ok(())
     }
@@ -1343,6 +1705,8 @@ impl UiDocument {
         if !self.document.reset_form(NodeId::from_u64(id)) {
             return Err("ui-invalid-node: expected a form".into());
         }
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         self.mark_dirty();
         Ok(())
     }
@@ -1465,6 +1829,9 @@ impl UiDocument {
             return Ok(false);
         }
         let accepted = self.document.set_input_text(node_id, value);
+        if accepted {
+            self.document.bump_paint_version_ancestors(node_id);
+        }
         self.mark_dirty_if(accepted);
         Ok(accepted)
     }
@@ -1487,8 +1854,9 @@ impl UiDocument {
     pub fn set_input_selection(&mut self, id: u64, anchor: u32, caret: u32) -> Result<(), String> {
         self.element(id)?;
         self.resolve();
+        let node_id = NodeId::from_u64(id);
         self.document
-            .with_text_input(NodeId::from_u64(id), |mut driver| {
+            .with_text_input(node_id, |mut driver| {
                 let raw = driver.editor.raw_text();
                 let byte_index = |units: u32| {
                     let mut position = 0;
@@ -1503,7 +1871,8 @@ impl UiDocument {
                 let (anchor, caret) = (byte_index(anchor), byte_index(caret));
                 driver.select_byte_range(anchor, caret);
             });
-        self.mark_dirty();
+        self.document.bump_paint_version_ancestors(node_id);
+        self.mark_visual_dirty();
         Ok(())
     }
     pub fn input_bad_input(&self, id: u64) -> Result<bool, String> {
@@ -1520,17 +1889,45 @@ impl UiDocument {
             return Ok(0);
         }
         let doc_root = self.document.root_node().id;
-        let mut template_roots = std::collections::HashSet::new();
+        #[derive(Default)]
+        struct IdHasher(u64);
+        impl std::hash::Hasher for IdHasher {
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                let mut h = self.0;
+                for &b in bytes {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                }
+                self.0 = h;
+            }
+            #[inline]
+            fn write_u64(&mut self, i: u64) {
+                self.0 = i.wrapping_mul(0x517cc1b727220a95);
+            }
+        }
+        type IdBuildHasher = std::hash::BuildHasherDefault<IdHasher>;
+        let mut template_roots: std::collections::HashSet<NodeId, IdBuildHasher> =
+            std::collections::HashSet::with_hasher(IdBuildHasher::default());
         template_roots.insert(doc_root);
+        let mut roots: std::collections::HashSet<NodeId, IdBuildHasher> =
+            std::collections::HashSet::with_capacity_and_hasher(
+                retained.len() + 8,
+                IdBuildHasher::default(),
+            );
+        roots.insert(doc_root);
         for (_, node) in self.document.tree().iter() {
             if let Some(contents) = node
                 .element_data()
                 .and_then(|element| element.template_contents)
             {
                 template_roots.insert(contents);
+                roots.insert(contents);
             }
         }
-        let mut roots = template_roots.clone();
         for &raw in retained {
             let Ok(mut node) = self.node(raw) else {
                 // JS WeakRefs to nodes replaced by innerHTML/textContent may stay alive until GC.
@@ -1675,6 +2072,8 @@ impl UiDocument {
         if let Some((_, msg)) = self.document.take_resource_errors().into_iter().next() {
             return Err(format!("ui-invalid-font: {msg}"));
         }
+        #[cfg(feature = "gpu-wgpu")]
+        self.clear_retained_paint_caches();
         self.mark_dirty();
         Ok(())
     }
@@ -1703,7 +2102,8 @@ impl UiDocument {
         self.dirty || !self.layout_resolved
     }
 
-    pub fn layout_version(&self) -> f64 {
+    pub fn layout_version(&mut self) -> f64 {
+        self.resolve();
         self.layout_version as f64
     }
 
@@ -1721,7 +2121,8 @@ impl UiDocument {
             .ok_or_else(|| "ui-invalid-node: expected an element".to_owned())?;
         if promoted && matches!(element.special_data, SpecialElementData::Image(_)) {
             element.special_data = SpecialElementData::None;
-            self.mark_dirty();
+            self.document.bump_paint_version_ancestors(node_id);
+            self.mark_visual_dirty();
         }
         Ok(())
     }
@@ -1748,16 +2149,9 @@ impl UiDocument {
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, viewport_width.into(), viewport_height.into()]);
         }
-        // Parse resolved border-top-left-radius if present (px).
-        let br_str = self
+        let br_css = self
             .document
-            .resolved_style_value(node_id, "border-top-left-radius");
-        let br_css: f64 = br_str
-            .split_whitespace()
-            .next()
-            .and_then(|tok| tok.strip_suffix("px").unwrap_or(tok).parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
+            .resolved_border_top_left_radius_px(node_id, rect.width as f32);
         Ok(vec![
             rect.x * scale,
             rect.y * scale,
@@ -1802,7 +2196,8 @@ impl UiDocument {
                 texture_size: Some([width, height]),
             })
         };
-        self.mark_dirty();
+        self.document.bump_paint_version_ancestors(node_id);
+        self.mark_visual_dirty();
         Ok(())
     }
 
@@ -1844,6 +2239,7 @@ impl UiDocument {
             SpecialElementData::Image(Box::new(ImageData::Raster(RasterImageData::new(
                 width, height, rgba,
             ))));
+        self.document.bump_paint_version_ancestors(node_id);
         if same_size && self.layout_resolved {
             // Fixed-size canvas pixel updates never change CSS layout; skip full Stylo/Taffy resolve.
             self.dirty = true;
@@ -1866,10 +2262,153 @@ impl UiDocument {
         self.paint_profile
     }
 
+    /// Returns the peak resolve profile since the last call and resets the peak window.
+    pub fn take_peak_paint_profile(&mut self) -> UiPaintProfile {
+        let p = self.paint_profile;
+        self.paint_profile.last_resolve_us = 0;
+        self.paint_profile.resolve_phases_us = [0; 7];
+        self.paint_profile.stylo_phases_us = [0; 6];
+        p
+    }
+
     #[cfg(feature = "gpu-wgpu")]
     pub fn reset_gpu_image_cache(&mut self) {
         self.gpu_image_cache.clear();
+        self.clear_retained_paint_caches();
+        self.compositor_state.reset();
         self.last_vello_fingerprint = None;
+    }
+
+    /// Enables or disables L2-B 512x512 Sparse Tile Picture Cache + L3 Property-Tree Compositor.
+    /// Setting `enabled = false` switches `UiDocument` into W8 Golden Oracle full-screen mode.
+    #[cfg(feature = "gpu-wgpu")]
+    #[inline]
+    pub(crate) fn clear_retained_paint_caches(&mut self) {
+        self.subtree_cache.clear();
+        #[cfg(feature = "gpu-wgpu")]
+        self.compositor_state.clear_subtree_caches();
+    }
+
+    pub fn set_l2b_compositor_enabled(&mut self, enabled: bool) {
+        if self.compositor_state.config.enabled != enabled {
+            self.compositor_state.config.enabled = enabled;
+            self.compositor_state.reset();
+            self.clear_retained_paint_caches();
+            self.last_vello_fingerprint = None;
+            self.mark_dirty();
+        }
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn is_l2b_compositor_enabled(&self) -> bool {
+        self.compositor_state.config.enabled
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn is_l2b_compositor_active(&self) -> bool {
+        self.compositor_state.config.enabled && self.compositor_state.last_frame_used_compositor
+    }
+
+    /// Configures L3 Layerization hard budgets (max promoted layer count and max layer VRAM bytes).
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn set_compositor_layer_budget(&mut self, max_layers: usize, max_vram_bytes: usize) {
+        self.compositor_state.config.max_promoted_layers = max_layers;
+        self.compositor_state.config.max_layer_vram_bytes = max_vram_bytes;
+        self.mark_dirty();
+    }
+
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn last_compositor_diagnostics(&self) -> compositor::UiCompositorDiagnostics {
+        self.compositor_state.diagnostics.clone()
+    }
+
+    /// Resolves layout and records an L2-B 512x512 Sparse Tile + L3 Property-Tree Compositor frame
+    /// (or falls back to full-screen `UiDisplayList` when `Oracle Mode` disables L2-B/L3 or when an
+    /// exotic rotated `backdrop-filter` requires Vello's internal backdrop pass).
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn record_compositor_frame(
+        &mut self,
+        backdrop: bool,
+    ) -> Result<compositor::CompositorFrameOutput, String> {
+        if !self.compositor_state.config.enabled || self.oracle_config.disable_l2b_l3_compositor {
+            self.compositor_state.last_frame_used_compositor = false;
+            return match self.record_vello_display_list(backdrop)? {
+                Some(dl) => Ok(compositor::CompositorFrameOutput::FallbackFullScene(dl)),
+                None => Ok(compositor::CompositorFrameOutput::Clean),
+            };
+        }
+        let t0 = PerfTimer::now();
+        self.resolve();
+        if !self.dirty {
+            return Ok(compositor::CompositorFrameOutput::Clean);
+        }
+        let resolve_us = t0.elapsed_us();
+        let t1 = PerfTimer::now();
+        let viewport = self.document.get_viewport();
+        let (width, height) = viewport.window_size;
+        let scale = f64::from(viewport.scale());
+        let enable_subtree_cache = !self.oracle_config.disable_subtree_display_cache;
+        let mut recorder = compositor::LayeredCompositorRecorder::new(
+            &mut self.compositor_state,
+            &mut self.gpu_image_cache,
+            width,
+            height,
+            scale,
+            backdrop,
+            enable_subtree_cache,
+        );
+        paint_scene_with_cache(&mut recorder, &mut self.document, scale, width, height, 0, 0);
+        if recorder.had_exotic_backdrop_fallback() {
+            drop(recorder);
+            self.compositor_state.reset();
+            self.compositor_state.last_frame_used_compositor = false;
+            return match self.record_vello_display_list(backdrop)? {
+                Some(dl) => Ok(compositor::CompositorFrameOutput::FallbackFullScene(dl)),
+                None => Ok(compositor::CompositorFrameOutput::Clean),
+            };
+        }
+        let out = recorder.finish();
+        self.compositor_state.last_frame_used_compositor = true;
+        let paint_scene_us = t1.elapsed_us();
+        let (uploaded_image_bytes, image_count, did_emit) = match &out {
+            compositor::CompositorFrameOutput::Clean => (0u64, 0u32, false),
+            compositor::CompositorFrameOutput::CompositorOnly(_) => (0u64, 0u32, true),
+            compositor::CompositorFrameOutput::RasterBatches(batches) => {
+                let bytes: u64 = batches
+                    .iter()
+                    .flat_map(|b| b.bitmaps.iter())
+                    .map(|im| im.rgba.len() as u64)
+                    .sum();
+                let count: u32 = batches
+                    .iter()
+                    .map(|b| (b.bitmaps.len() + b.inline_canvas_textures.len()) as u32)
+                    .sum();
+                (bytes, count, true)
+            }
+            compositor::CompositorFrameOutput::FallbackFullScene(dl) => {
+                let bytes: u64 = dl.images.bitmaps.iter().map(|im| im.rgba.len() as u64).sum();
+                let count = (dl.images.bitmaps.len() + dl.images.canvas_textures.len()) as u32;
+                (bytes, count, true)
+            }
+        };
+        self.paint_profile = UiPaintProfile {
+            resolve_us,
+            last_resolve_us: self.paint_profile.last_resolve_us,
+            resolve_phases_us: self.paint_profile.resolve_phases_us,
+            stylo_phases_us: self.paint_profile.stylo_phases_us,
+            paint_scene_us,
+            uploaded_image_bytes,
+            image_count,
+            paint_attempts: self.paint_profile.paint_attempts.saturating_add(1),
+            dirty_paints: if did_emit {
+                self.paint_profile.dirty_paints.saturating_add(1)
+            } else {
+                self.paint_profile.dirty_paints
+            },
+        };
+        self.dirty = false;
+        self.layout_resolved = true;
+        Ok(out)
     }
 
     /// Resolve layout and encode the UI scene directly into `vello_gpu::Scene` for hardware GPU
@@ -1881,13 +2420,13 @@ impl UiDocument {
         resources: &mut vello_gpu::Resources,
         backdrop: bool,
     ) -> Result<Option<gpu::DirectGpuImages>, String> {
-        let t0 = std::time::Instant::now();
+        let t0 = PerfTimer::now();
         self.resolve();
         if !self.dirty {
             return Ok(None);
         }
-        let resolve_us = t0.elapsed().as_micros() as u64;
-        let t1 = std::time::Instant::now();
+        let resolve_us = t0.elapsed_us();
+        let t1 = PerfTimer::now();
         let viewport = self.document.get_viewport();
         let (width, height) = viewport.window_size;
         let scale = f64::from(viewport.scale());
@@ -1895,7 +2434,7 @@ impl UiDocument {
             gpu::DirectGpuPainter::new(scene, resources, &mut self.gpu_image_cache, width, height, backdrop);
         paint_scene(&mut painter, &mut self.document, scale, width, height, 0, 0);
         let images = painter.finish();
-        let paint_scene_us = t1.elapsed().as_micros() as u64;
+        let paint_scene_us = t1.elapsed_us();
         let uploaded_image_bytes: u64 = images.bitmaps.iter().map(|im| im.rgba.len() as u64).sum();
         let can_skip_identical = self.last_vello_fingerprint == Some(images.fingerprint)
             && images.canvas_textures.is_empty()
@@ -1903,6 +2442,9 @@ impl UiDocument {
         self.last_vello_fingerprint = Some(images.fingerprint);
         self.paint_profile = UiPaintProfile {
             resolve_us,
+            last_resolve_us: self.paint_profile.last_resolve_us,
+            resolve_phases_us: self.paint_profile.resolve_phases_us,
+            stylo_phases_us: self.paint_profile.stylo_phases_us,
             paint_scene_us,
             uploaded_image_bytes,
             image_count: (images.bitmaps.len() + images.canvas_textures.len()) as u32,
@@ -1919,6 +2461,76 @@ impl UiDocument {
             return Ok(None);
         }
         Ok(Some(images))
+    }
+
+    /// Resolve layout and record a thread-safe (`Send`) `UiDisplayList` on the UI thread
+    /// without running Vello CPU strip generation or glyph-atlas preparation.
+    ///
+    /// Returns `Ok(None)` when the document is clean or produces an identical visual
+    /// fingerprint to the previous frame with no new bitmap uploads or canvas textures.
+    #[cfg(feature = "gpu-wgpu")]
+    pub fn record_vello_display_list(
+        &mut self,
+        backdrop: bool,
+    ) -> Result<Option<gpu::UiDisplayList>, String> {
+        let t0 = PerfTimer::now();
+        self.resolve();
+        if !self.dirty {
+            return Ok(None);
+        }
+        let resolve_us = t0.elapsed_us();
+        let t1 = PerfTimer::now();
+        let viewport = self.document.get_viewport();
+        let (width, height) = viewport.window_size;
+        let scale = f64::from(viewport.scale());
+        let subtree_cache = if self.oracle_config.disable_subtree_display_cache {
+            None
+        } else {
+            Some(&mut self.subtree_cache)
+        };
+        let mut recorder = gpu::DisplayListRecorder::new(
+            &mut self.gpu_image_cache,
+            subtree_cache,
+            width,
+            height,
+            backdrop,
+        );
+        paint_scene_with_cache(&mut recorder, &mut self.document, scale, width, height, 0, 0);
+        let display_list = recorder.finish();
+        let paint_scene_us = t1.elapsed_us();
+        let uploaded_image_bytes: u64 = display_list
+            .images
+            .bitmaps
+            .iter()
+            .map(|im| im.rgba.len() as u64)
+            .sum();
+        let can_skip_identical = !self.oracle_config.disable_subtree_display_cache
+            && self.last_vello_fingerprint == Some(display_list.images.fingerprint)
+            && display_list.images.canvas_textures.is_empty()
+            && uploaded_image_bytes == 0;
+        self.last_vello_fingerprint = Some(display_list.images.fingerprint);
+        self.paint_profile = UiPaintProfile {
+            resolve_us,
+            last_resolve_us: self.paint_profile.last_resolve_us,
+            resolve_phases_us: self.paint_profile.resolve_phases_us,
+            stylo_phases_us: self.paint_profile.stylo_phases_us,
+            paint_scene_us,
+            uploaded_image_bytes,
+            image_count: (display_list.images.bitmaps.len()
+                + display_list.images.canvas_textures.len()) as u32,
+            paint_attempts: self.paint_profile.paint_attempts.saturating_add(1),
+            dirty_paints: if can_skip_identical {
+                self.paint_profile.dirty_paints
+            } else {
+                self.paint_profile.dirty_paints.saturating_add(1)
+            },
+        };
+        self.dirty = false;
+        self.layout_resolved = true;
+        if can_skip_identical {
+            return Ok(None);
+        }
+        Ok(Some(display_list))
     }
 }
 
@@ -2510,6 +3122,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(doc.rect(extra).unwrap()[2], 55.0);
+
+        // Fast `#id` and `[id="..."]` root queries must never leak shadow-tree or detached IDs.
+        doc.set_inner_html(shadow, "<b id='only-shadow'>ok</b>").unwrap();
+        let shadow_b = doc.query(shadow, "#only-shadow").unwrap();
+        assert_eq!(shadow_b.len(), 1);
+        assert!(doc.query(doc.root(), "#only-shadow").unwrap().is_empty());
+        assert!(doc.query(doc.root(), r#"[id="only-shadow"]"#).unwrap().is_empty());
+        let detached = doc.create_element("div").unwrap();
+        doc.set_attribute(detached, "id", Some("only-detached".into())).unwrap();
+        assert!(doc.query(doc.root(), "#only-detached").unwrap().is_empty());
+        assert!(doc.query(doc.root(), r#"[id="only-detached"]"#).unwrap().is_empty());
     }
 
     #[test]
@@ -3321,7 +3944,12 @@ mod tests {
         assert_eq!(doc.focused(), 0);
         doc.focus(button, false).unwrap();
         assert_eq!(doc.focused(), 0);
-        doc.set_style(section, "display", "block", "").unwrap();
+        doc.set_style(section, "display", "", "").unwrap();
+        doc.focus(button, false).unwrap();
+        assert_eq!(doc.focused(), button);
+        doc.set_attribute(section, "hidden", Some(String::new())).unwrap();
+        assert_eq!(doc.focused(), 0);
+        doc.set_attribute(section, "hidden", None).unwrap();
         doc.focus(button, false).unwrap();
         assert_eq!(doc.focused(), button);
         doc.set_style(button, "outline", "none", "").unwrap();
@@ -3412,3 +4040,7 @@ mod tests {
 #[cfg(test)]
 #[path = "resource_tests.rs"]
 mod resource_tests;
+
+#[cfg(test)]
+#[path = "idle_stylo_tests.rs"]
+mod idle_stylo_tests;

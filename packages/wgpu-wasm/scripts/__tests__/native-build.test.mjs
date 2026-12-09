@@ -124,12 +124,12 @@ test('derived binding exposes checked native TypeScript exports without browser 
   const { dir } = await fixture(t);
   const consumer = join(dir, 'consumer.mts');
   await writeFile(consumer, `
-import { initializeNativeWgpu, parse, RhiWgpuInstance } from './output/wgpu-native.mjs';
+import { createWasmWgpuKernelForCanvas, initializeNativeWgpu, parse } from './output/wgpu-native.mjs';
 import type { NativeWgpuHost } from '@forgeax/engine/wgpu-wasm/native-host';
 declare const host: NativeWgpuHost;
 await initializeNativeWgpu(host);
 parse('shader').free();
-await RhiWgpuInstance.create();
+await createWasmWgpuKernelForCanvas(null, 'webgl2', () => {}, null);
 // @ts-expect-error Native binding has no browser/default initializer.
 import browserInit from './output/wgpu-native.mjs';
 // @ts-expect-error Canvas admission is a required host responsibility.

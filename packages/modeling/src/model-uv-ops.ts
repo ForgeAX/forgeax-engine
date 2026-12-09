@@ -23,7 +23,7 @@ import {
 } from './compute/uv-parts';
 import { flagSharpness } from './crease';
 import { cos } from './dmath';
-import { failedPrecondition, invalidArgument, type ModelingError, modelingFailure } from './errors';
+import { failedPrecondition, invalidArgument, ModelingError, modelingFailure } from './errors';
 import { isRespectSharp, type NormalMode } from './finish';
 import { dot, newell, normalize, type Tuple3, triangulateLoop } from './geom';
 import {
@@ -55,7 +55,7 @@ import {
   fingerprintRustStore,
   liveFaceIds,
   makeRustJobReport,
-  mapRustFullOpError,
+  readRustJob,
   resolveStoreSelector,
   storeFaceHalves,
   storeHasTag,
@@ -746,9 +746,8 @@ function unwrapOnRustStore(
       ...(isSubset ? { faces: targetFaces } : {}),
       budget,
     });
-    if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-    if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-    const res = raw.value.value;
+    const res = readRustJob(raw, budget);
+    if (res instanceof ModelingError) return err(res);
     const report = makeRustJobReport(
       'uv.unwrap',
       [fp],
@@ -1309,9 +1308,8 @@ function packOnceOnRustStore(
       meshList.length === 1
         ? rustUvPackMesh(store.rustMesh, rustParams)
         : rustUvPackMeshes(meshList, rustParams);
-    if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-    if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, rustParams.budget));
-    const res = raw.value.value;
+    const res = readRustJob(raw, rustParams.budget);
+    if (res instanceof ModelingError) return err(res);
     const {
       budget: _unusedBudget,
       channelId: _unusedCh,
@@ -1587,9 +1585,9 @@ function autoUvOnRustStore(
       ...(isSubset ? { faces: targetFaces } : {}),
       budget,
     });
-    if (!charted.ok) return err(kernelErrorToModelingError(charted.error));
-    if (!charted.value.ok) return err(mapRustFullOpError(charted.value.error, budget));
-    chartRes = charted.value.value;
+    const result = readRustJob(charted, budget);
+    if (result instanceof ModelingError) return err(result);
+    chartRes = result;
     const extraHard =
       hardMode === undefined
         ? []
@@ -1724,9 +1722,8 @@ function straightenOnRustStore(
       ...(isSubset ? { faces: targetFaces } : {}),
       budget,
     });
-    if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-    if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-    const res = raw.value.value;
+    const res = readRustJob(raw, budget);
+    if (res instanceof ModelingError) return err(res);
     const report = makeRustJobReport(
       'uv.straighten',
       [fp],

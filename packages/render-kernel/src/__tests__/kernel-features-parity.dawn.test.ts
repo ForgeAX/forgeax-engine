@@ -1,17 +1,15 @@
 // Dual-backend GPU parity suite for unified KernelRenderFeatures (SMAA, GTAO, Volumetric Fog,
-// GPU VFX, DebugDraw) executing on BOTH Dawn WebGPU (`rhi-replay.ts`) and Native Rust wgpu
+// GPU VFX, DebugDraw) executing on BOTH Dawn WebGPU (the WASM kernel on its own device) and Native Rust wgpu
 // (`kernel-wgpu` / Metal / DX12 / Vulkan).
 
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {
   createDebugDrawKernelFeature,
+  createFroxelVolumetricFogFeature,
   createGtaoKernelFeature,
-  createRenderKernel,
   createSmaaKernelFeature,
   createVfxKernelFeature,
-  createVolumetricFogKernelFeature,
   type KernelAssetApi,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
@@ -20,6 +18,7 @@ import {
   packKernelMeshVertices,
   type RenderKernelExecutionTarget,
 } from '../index.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 interface FeatureHarness {
   readonly kind: 'dawn' | 'native';
@@ -29,17 +28,7 @@ interface FeatureHarness {
 }
 
 async function createDawnHarness(): Promise<FeatureHarness> {
-  const adapterRes = await webgpuRhi.requestAdapter();
-  if (!adapterRes.ok) throw new Error(`adapter failed: ${adapterRes.error.message}`);
-  const deviceRes = await adapterRes.value.requestDevice();
-  if (!deviceRes.ok) throw new Error(`device failed: ${deviceRes.error.message}`);
-  const device = deviceRes.value;
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   return {
     kind: 'dawn',
     kernel,
@@ -80,7 +69,7 @@ const BACKENDS: readonly {
   readonly label: string;
   readonly create: () => Promise<FeatureHarness | undefined>;
 }[] = [
-  { label: 'dawn-rhi-replay', create: createDawnHarness },
+  { label: 'dawn-wgpu-wasm', create: createDawnHarness },
   { label: 'native-rust-wgpu', create: async () => createNativeHarness() },
 ];
 
@@ -280,7 +269,7 @@ for (const backend of BACKENDS) {
       }
     });
 
-    it('VolumetricFogKernelFeature computes 3D froxel scattering + transmittance with 3D TemporalHistoryPool', async () => {
+    it('FroxelVolumetricFogFeature computes 4-pass froxel scattering + transmittance with TemporalHistoryPool', async () => {
       const h = await backend.create();
       if (!h) return;
 
@@ -289,8 +278,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
-      const volFog = createVolumetricFogKernelFeature(h.assets, {
-        froxelDims: [16, 16, 16],
+      const volFog = createFroxelVolumetricFogFeature(h.assets, {
         near: 0.5,
         far: 32.0,
         density: 0.14,
@@ -301,7 +289,6 @@ for (const backend of BACKENDS) {
         sunColor: [0.3, 0.6, 1.0],
         sunIntensity: 1.5,
         anisotropy: 0.5,
-        temporalBlend: 0.5,
         historyPool: renderer.historyPool,
       }).unwrap();
 

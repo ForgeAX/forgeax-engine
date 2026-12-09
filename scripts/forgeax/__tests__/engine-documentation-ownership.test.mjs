@@ -28,6 +28,11 @@ test('shipped entrypoints route narrative reference guides to the canonical Harn
         /^(?:templates\/AGENTS|skills\/forgeax-engine-(?:authoring|cli)\/SKILL)/.test(entry)
       )
         continue;
+      if (
+        entry === 'skills/forgeax-engine-cloud-authoring/SKILL.md' &&
+        /^references\/[a-z0-9-]+\.md$/.test(target)
+      )
+        continue;
       assert.match(
         target,
         /^https:\/\/github\.com\/ForgeAX\/forgeax-engine-harness\/blob\/main\/docs\/engine\//,

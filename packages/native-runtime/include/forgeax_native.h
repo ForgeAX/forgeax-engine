@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x715a2ef0f2885d66
+// ABI_HASH: 0x525fe279cb5cf3b6
 
 #ifndef FORGEAX_NATIVE_H
 #define FORGEAX_NATIVE_H
@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define FORGEAX_NATIVE_ABI_VERSION 2u
-#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x715a2ef0f2885d66)
+#define FORGEAX_NATIVE_ABI_HASH UINT64_C(0x525fe279cb5cf3b6)
 
 typedef struct ForgeaxByteSlice {
   const uint8_t* ptr;
@@ -94,6 +94,21 @@ int32_t forgeax_ui_create(ForgeaxByteSlice html, uint32_t width, uint32_t height
 int32_t forgeax_ui_dispose(uint64_t doc);
 int32_t forgeax_ui_add_font(uint64_t doc, ForgeaxByteSlice font_bytes, ForgeaxByteSlice family_name);
 int32_t forgeax_ui_resource_response(uint64_t doc, uint32_t id, ForgeaxByteSlice bytes);
+int32_t forgeax_ui_batch_geometry(uint64_t doc, ForgeaxByteSlice node_ids_bytes, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_ui_layout_version(uint64_t doc, double* out_value);
+int32_t forgeax_ui_rect(uint64_t doc, uint64_t id, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_ui_scroll_metrics(uint64_t doc, uint64_t id, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_ui_hit(uint64_t doc, double x, double y, uint64_t* out_value);
+int32_t forgeax_ui_focused(uint64_t doc, uint64_t* out_value);
+int32_t forgeax_ui_active_modal(uint64_t doc, uint64_t* out_value);
+int32_t forgeax_ui_can_focus(uint64_t doc, uint64_t id, uint8_t* out_value);
+int32_t forgeax_ui_touch_pan_axes(uint64_t doc, uint64_t id, uint32_t* out_value);
+int32_t forgeax_ui_has_detached_candidates(uint64_t doc, uint8_t* out_value);
+int32_t forgeax_ui_collect_detached(uint64_t doc, ForgeaxByteSlice retained_ids_bytes, uint32_t* out_value);
+int32_t forgeax_ui_query_selector_all(uint64_t doc, uint64_t scope, ForgeaxByteSlice selector, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_ui_matches_selector(uint64_t doc, uint64_t id, ForgeaxByteSlice selector, uint8_t* out_value);
+int32_t forgeax_ui_needs_clock_tick(uint64_t doc, uint8_t* out_value);
+int32_t forgeax_ui_next_animation_wake_ms(uint64_t doc, double* out_value);
 int32_t forgeax_ui_apply_mutations(uint64_t doc, ForgeaxByteSlice mutation_bytes, uint32_t* out_value);
 int32_t forgeax_ui_query_json(uint64_t doc, ForgeaxByteSlice op, ForgeaxByteSlice args_json, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_ui_paint_rgba(uint64_t doc, ForgeaxOwnedBytes* out_value);
@@ -125,6 +140,16 @@ int32_t forgeax_ext_list_json(ForgeaxOwnedBytes* out_value);
 int32_t forgeax_ext_has(ForgeaxByteSlice name, uint8_t* out_value);
 int32_t forgeax_ext_invoke(ForgeaxByteSlice name, ForgeaxByteSlice method, ForgeaxByteSlice payload, ForgeaxOwnedBytes* out_value);
 int32_t forgeax_ext_unregister(ForgeaxByteSlice name, uint8_t* out_value);
+int32_t forgeax_xr_probe_capabilities_json(ForgeaxOwnedBytes* out_value);
+int32_t forgeax_xr_session_create(ForgeaxByteSlice config_json, uint64_t* out_value);
+int32_t forgeax_xr_session_dispose(uint64_t session);
+int32_t forgeax_xr_wait_and_poll_frame_fxr1(uint64_t session, ForgeaxOwnedBytes* out_value);
+int32_t forgeax_xr_submit_frame_fxs1(uint64_t session, ForgeaxByteSlice submit_bytes, uint32_t* out_value);
+int32_t forgeax_xr_set_reference_space(uint64_t session, uint32_t space_kind, uint32_t* out_value);
+int32_t forgeax_xr_set_passthrough(uint64_t session, uint8_t enabled, uint32_t* out_value);
+int32_t forgeax_xr_trigger_haptics(uint64_t session, uint32_t hand, double amplitude, uint64_t duration_ns, double frequency_hz, uint32_t* out_value);
+int32_t forgeax_xr_ui_layer_create(uint64_t session, uint32_t width, uint32_t height, uint64_t* out_value);
+int32_t forgeax_xr_ui_layer_destroy(uint64_t session, uint64_t layer);
 
 #ifdef __cplusplus
 }

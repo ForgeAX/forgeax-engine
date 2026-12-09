@@ -46,7 +46,7 @@ try{
   function composite(time){window.routeRefreshTimes.push(time);const id=canvas.forgeaxFrameProgress?.completed?.frameId;if(id!==undefined&&id!==previous){window.routeComposites.push([time,id]);previous=id;}requestAnimationFrame(composite);}
   requestAnimationFrame(composite);
   window.addEventListener('forgeax:frame-submitted',event=>{if(event.target!==canvas)return;const d=event.detail;
-   window.routeDraws.push([performance.now(),d.frameId,d.renderDrawIntervalMs,d.renderDrawCpuMs,d.engineUpdateMs,d.renderAwaitMs,d.renderQueuedMs,d.engineCreditWaitMs,d.renderStallReason,d.renderGraphCompiles,d.renderPipelineCreations,d.rhiCommands?.draws,d.rhiCommands?.renderPasses,d.rhiCommands?.computePasses,d.rhiCommands?.bindGroupCreates,d.rhiCommands?.bufferWriteBytes,d.rhiCommands?.bundlesExecuted]);
+   window.routeDraws.push([performance.now(),d.frameId,d.renderDrawIntervalMs,d.renderDrawCpuMs,d.engineUpdateMs,d.renderAwaitMs,d.renderQueuedMs,d.engineCreditWaitMs,d.renderStallReason,d.renderGraphCompiles]);
   },{capture:true});
   window.routeFrames=[];let last=-1;window.addEventListener('forgeax:frame-completed',e=>{if(e.target!==document.querySelector('#app')||e.detail?.presentation!=='ready'||e.detail.frameId<=last)return;last=e.detail.frameId;window.routeFrames.push([performance.now(),last,e.detail.renderSubmitToCompleteMs]);},{capture:true});});
  await p.keyboard.down('KeyJ');

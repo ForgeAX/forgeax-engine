@@ -5,16 +5,14 @@
 //   - AtmosphereSkyKernelFeature (physical Rayleigh + Mie sky)
 //   - SsrKernelFeature (screen-space reflections over G-Buffer normal + roughness)
 //   - TaaKernelFeature (Halton jitter + YCoCg variance-clipped temporal resolve)
-// Runs identically on BOTH Dawn WebGPU (`rhi-replay.ts`) and Native Rust wgpu (`kernel-wgpu`).
+// Runs identically on BOTH Dawn WebGPU (the WASM kernel on its own device) and Native Rust wgpu (`kernel-wgpu`).
 
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {
   createAtmosphereSkyKernelFeature,
-  createBoundedVolumetricMediaFeature,
   createDebugDrawKernelFeature,
-  createRenderKernel,
+  createFroxelVolumetricFogFeature,
   createSsrKernelFeature,
   createTaaKernelFeature,
   createVfxKernelFeature,
@@ -28,6 +26,7 @@ import {
   packKernelMeshVertices,
   type RenderKernelExecutionTarget,
 } from '../index.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 interface FeatureHarness {
   readonly kind: 'dawn' | 'native';
@@ -37,22 +36,13 @@ interface FeatureHarness {
 }
 
 async function createDawnHarness(): Promise<FeatureHarness> {
-  const adapterRes = await webgpuRhi.requestAdapter();
-  if (!adapterRes.ok) throw new Error(`adapter failed: ${adapterRes.error.message}`);
-  const deviceRes = await adapterRes.value.requestDevice();
-  if (!deviceRes.ok) throw new Error(`device failed: ${deviceRes.error.message}`);
-  const device = deviceRes.value;
-  const kernelRes = await createRenderKernel({
-    device,
-    createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-  });
-  if (!kernelRes.ok) throw new Error(`kernel failed: ${kernelRes.error.message}`);
+  const kernel = await createOwnedHeadlessKernel();
   return {
     kind: 'dawn',
-    kernel: kernelRes.value,
-    assets: kernelRes.value.assets as KernelAssetApi & KernelOwnedAssetApi,
+    kernel,
+    assets: kernel.assets as KernelAssetApi & KernelOwnedAssetApi,
     dispose() {
-      kernelRes.value.dispose();
+      kernel.dispose();
     },
   };
 }
@@ -135,13 +125,13 @@ const BACKENDS: readonly {
   readonly label: string;
   readonly create: () => Promise<FeatureHarness | undefined>;
 }[] = [
-  { label: 'dawn-rhi-replay', create: createDawnHarness },
+  { label: 'dawn-wgpu-wasm', create: createDawnHarness },
   { label: 'native-rust-wgpu', create: createNativeHarness },
 ];
 
 for (const backend of BACKENDS) {
   describe(`KernelPhase4FeaturesParity [${backend.label}]`, () => {
-    it('BoundedVolumetricMediaFeature scatters light inside AABB and clips at foreground geometry', async () => {
+    it('FroxelVolumetricFogFeature scatters light inside AABB and clips at foreground geometry', async () => {
       const h = await backend.create();
       if (!h) return;
       const size = 64;
@@ -149,7 +139,7 @@ for (const backend of BACKENDS) {
         headless: true,
         outputFormat: 'rgba8unorm',
       }).unwrap();
-      const vol = createBoundedVolumetricMediaFeature(h.assets, { enabled: true }).unwrap();
+      const vol = createFroxelVolumetricFogFeature(h.assets, { enabled: true }).unwrap();
       try {
         vol.setMedia([
           {

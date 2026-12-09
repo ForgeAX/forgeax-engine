@@ -49,7 +49,6 @@
     "@forgeax/engine-geometry": "workspace:*"
   },
   "devDependencies": {
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "vite": "8.3.5",

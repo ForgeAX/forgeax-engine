@@ -1,6 +1,5 @@
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createRenderer } from '@forgeax/engine';
-import * as webgpu from '@forgeax/engine/rhi-webgpu';
 import * as THREE from 'three/webgpu';
 import {
   RESPONSE_FOV,
@@ -73,10 +72,10 @@ async function renderReference(source, rotation) {
   return rgb;
 }
 const recorder = new URLSearchParams(location.search).has('capture')
-  ? (await import('@forgeax/engine/rhi-debug')).attachRecorder(webgpu).unwrap()
+  ? (await import('@forgeax/engine/rhi-debug')).kernelDeviceRecorder()
   : undefined;
 const forgeax = (
-  await createRenderer(document.querySelector('#forgeax'), { rhi: recorder?.backend.rhi ?? webgpu.rhi }, forgeaxBundlerAdapter())
+  await createRenderer(document.querySelector('#forgeax'), recorder ? { gpuDeviceObserver: recorder.observer } : {}, forgeaxBundlerAdapter())
 ).unwrap();
 const status = document.querySelector('#status');
 let running = false;
@@ -96,10 +95,10 @@ async function run(path = selectedPath, source = selectedSource, rotation = sele
     let tape;
     const actualRgb = await renderResponse(forgeax, source, path, rotation, capture ? async (draw) => {
       if (!recorder) throw new Error('Open this page with ?capture to record the native frame');
-      const pending = recorder.captureFrame({ seed: { maxResourceBytes: 2 * 1024 * 1024 } });
-      (await recorder.frameBoundary()).unwrap();
+      const pending = recorder.recorder.captureFrame({ seed: { maxResourceBytes: 2 * 1024 * 1024 } });
+      (await recorder.recorder.frameBoundary()).unwrap();
       await draw();
-      (await recorder.frameBoundary()).unwrap();
+      (await recorder.recorder.frameBoundary()).unwrap();
       const artifact = (await pending).unwrap();
       const url = URL.createObjectURL(new Blob([artifact.bytes], { type: 'application/octet-stream' }));
       const link = document.createElement('a');

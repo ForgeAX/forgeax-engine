@@ -44,16 +44,15 @@ import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 
 import {
-  attachRecorder,
   buildFrameModel,
   buildResourceLifecycle,
   decodeTape,
   decodeToRgba8,
+  kernelDeviceRecorder,
   openReplay,
-  replayDeviceRequest,
+  requestReplayBackend,
   tapeDigest,
 } from '../../packages/rhi-debug/dist/index.mjs';
-import * as webgpu from '../../packages/rhi-webgpu/dist/index.mjs';
 import { readShaderManifestText } from '../lib/shader-manifest.mjs';
 
 const output = resolve(process.env.FORGEAX_POST_EVIDENCE ?? 'artifacts/post-processing-maturity');
@@ -123,10 +122,10 @@ async function fixture(width, height, capture = false) {
     addEventListener() {},
     removeEventListener() {},
   };
-  const recorder = capture ? value(attachRecorder(webgpu)) : undefined;
+  const recorder = capture ? kernelDeviceRecorder() : undefined;
   const host = value(
     await createKernelCompatRenderer(canvas, {
-      ...(recorder ? { rhi: recorder.backend.rhi } : {}),
+      ...(recorder ? { gpuDeviceObserver: recorder.observer } : {}),
       ssrIdentity,
       gpuPassTiming: { maxPassesPerFrame: 128, maxFramesInFlight: 2, retentionFrames: 8 },
       bundler: { shaderManifestUrl: manifestUrl },
@@ -458,8 +457,8 @@ async function fixture(width, height, capture = false) {
   }
   async function captureFrame(name) {
     assert.ok(recorder);
-    const pending = recorder.captureFrame();
-    value(await recorder.frameBoundary());
+    const pending = recorder.recorder.captureFrame();
+    value(await recorder.recorder.frameBoundary());
     const live = await draw(true);
     const hdr = live.observations.find((row) => row.domain === 'linear-hdr');
     assert.ok(hdr);
@@ -481,7 +480,7 @@ async function fixture(width, height, capture = false) {
       'emissive HDR highlight must survive cloud/fog/blend before tone mapping',
     );
     writeFileSync(resolve(output, `${name}-linear-hdr.rgba16`), hdr.bytes);
-    value(await recorder.frameBoundary());
+    value(await recorder.recorder.frameBoundary());
     const captured = value(await pending);
     writeFileSync(resolve(output, `${name}.rhitape`), captured.bytes);
     const tape = value(decodeTape(captured.bytes));
@@ -524,16 +523,8 @@ async function fixture(width, height, capture = false) {
           shader.source?.includes('displayProbe'),
       ),
     );
-    const adapter = value(await webgpu.rhi.requestAdapter());
-    const replayDevice = value(
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits)),
-    );
-    const replay = value(
-      await openReplay(tape, {
-        device: replayDevice,
-        createShaderModule: webgpu.createShaderModule,
-      }),
-    );
+    const replayDevice = value(await requestReplayBackend(tape, navigator.gpu));
+    const replay = value(await openReplay(tape, replayDevice));
     const works = [];
     let finalReplay;
     try {
@@ -671,7 +662,7 @@ async function fixture(width, height, capture = false) {
     async dispose() {
       value(await renderer.dispose());
       surface?.destroy();
-      if (recorder) value(await recorder.dispose());
+      if (recorder) await recorder.dispose();
     },
   };
 }

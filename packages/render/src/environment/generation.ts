@@ -9,7 +9,3 @@ export interface EnvironmentGeneration {
   readonly resourceBytes: number;
   retired: boolean;
 }
-
-export interface EnvironmentGenerationFailure {
-  readonly failureAt?: 'prepare' | 'build' | 'execute' | 'finish' | 'submit';
-}

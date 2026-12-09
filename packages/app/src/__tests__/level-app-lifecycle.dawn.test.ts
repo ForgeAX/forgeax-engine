@@ -17,7 +17,6 @@ import {
   MeshRenderer,
   perspective,
 } from '@forgeax/engine-render';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, SceneAsset } from '@forgeax/engine-types';
@@ -118,7 +117,7 @@ async function appLifecycle(mode: 'cycle' | 'two' | 'cancel' | 'interleave' | 'c
   const compat = (
     await createKernelCompatRenderer(
       { width: 64, height: 64, getContext: () => context } as never,
-      { rhi: webgpu.rhi, width: 64, height: 64 },
+      { width: 64, height: 64 },
     )
   ).unwrap();
   const { renderer, assets } = compat;

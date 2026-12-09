@@ -21,31 +21,34 @@
       "types": "./dist/native-cabi.d.ts",
       "import": "./dist/native-cabi.mjs"
     },
+    "./kernel-module-runtime": {
+      "types": "./dist/kernel-module-packaged.d.ts",
+      "forgeax-native": "./dist/kernel-module-native.mjs",
+      "default": "./dist/kernel-module-packaged.mjs"
+    },
     "./package.json": "./package.json"
   },
   "files": [
     "dist",
     "src",
     "!src/**/__tests__/**",
-    "wasm",
     "README.md"
   ],
   "scripts": {
-    "build": "node scripts/ensure-wasm.mjs && tsup",
-    "build:wasm": "bash ./build-wasm.sh",
+    "build": "tsup",
     "test": "vitest run",
     "test:rust": "cargo test --manifest-path rust/Cargo.toml"
   },
   "dependencies": {
     "@forgeax/engine-native-runtime": "workspace:*",
     "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-types": "workspace:*"
+    "@forgeax/engine-shader": "workspace:*",
+    "@forgeax/engine-types": "workspace:*",
+    "@forgeax/engine-wgpu-wasm": "workspace:*"
   },
   "devDependencies": {
     "@forgeax/engine-dawn-node": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-null": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@webgpu/types": "^0.1.74"
   },
   "forgeax": {

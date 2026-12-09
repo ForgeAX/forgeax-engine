@@ -40,7 +40,7 @@ try {
         `/@fs/${root}scripts/raytracing/gltf/raster-tape.mjs`
       );
       const debug = await import(`/@fs/${root}packages/rhi-debug/dist/index.mjs`);
-      const gpu = await import(`/@fs/${root}packages/rhi-webgpu/dist/index.mjs`);
+      const gpu = await import(`/@fs/${root}packages/rhi-debug/dist/webgpu-adapter/index.mjs`);
       const bytes = new Uint8Array(
         await (await fetch(`/@fs/${directory}/${name}.rhitape`)).arrayBuffer(),
       );

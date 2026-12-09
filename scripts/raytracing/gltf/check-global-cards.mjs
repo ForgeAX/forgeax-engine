@@ -37,7 +37,7 @@ try {
   const result = await page.evaluate(
     async ({ root, input, cardInput, resolution }) => {
       try {
-        const gpu = await import(`/@fs/${root}packages/rhi-webgpu/dist/index.mjs`);
+        const gpu = await import(`/@fs/${root}packages/rhi-debug/dist/webgpu-adapter/index.mjs`);
         const debug = await import(`/@fs/${root}packages/rhi-debug/dist/index.mjs`);
         const render = await import(`/@fs/${root}packages/render/dist/internal.mjs`);
         const geometry = await import(`/@fs/${root}packages/geometry/dist/index.mjs`);

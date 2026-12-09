@@ -32,8 +32,9 @@
   },
   "devDependencies": {
     "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
+    "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-vfx-compiler": "workspace:*",
+    "@forgeax/engine-wgpu-wasm": "workspace:*",
     "@webgpu/types": "^0.1.74"
   },
   "forgeax": {

@@ -6,6 +6,7 @@
 import type { KernelSamplerDesc } from '../contract.js';
 import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
 import type {
+  BufferId,
   MaterialId,
   MeshId,
   RenderObjectId,
@@ -97,6 +98,8 @@ export interface KernelSceneSourceHost {
         readonly transparent: boolean;
         readonly masked: boolean;
         readonly queue: number;
+        readonly hasCustomShadow?: boolean | undefined;
+        readonly nonSurfaceTopology?: boolean | undefined;
         readonly boundsMin: readonly [number, number, number];
         readonly boundsMax: readonly [number, number, number];
         readonly skinSlotFromKey: number;
@@ -106,9 +109,30 @@ export interface KernelSceneSourceHost {
     obj: KernelStandardRenderObjectInput,
     meshKey: KernelResourceKey,
     materialKey: KernelResourceKey,
+    skinKey?: KernelResourceKey | undefined,
   ): KernelUniformFallbackDraw | undefined;
   ensureMesh(input: KernelStandardMeshInput): Result<MeshId, KernelError>;
+  setMeshExternalVertexBuffer?(
+    key: KernelResourceKey,
+    bufferId: BufferId | undefined,
+  ): Result<void, KernelError>;
+  setMeshBounds?(
+    key: KernelResourceKey,
+    boundsMin: readonly [number, number, number],
+    boundsMax: readonly [number, number, number],
+  ): void;
   ensureTexture(input: KernelStandardTextureInput): Result<TextureId, KernelError>;
+  ensureExternalImageTexture?(input: {
+    readonly key: KernelResourceKey;
+    readonly source: unknown;
+    readonly width: number;
+    readonly height: number;
+    readonly format?: GPUTextureFormat | undefined;
+    readonly mipLevels?: number | undefined;
+    readonly flipY?: boolean | undefined;
+    readonly premultipliedAlpha?: boolean | undefined;
+    readonly label?: string | undefined;
+  }): Result<{ readonly textureId: TextureId; readonly recreated: boolean }, KernelError>;
   ensureSampler(key: KernelResourceKey, desc: KernelSamplerDesc): Result<SamplerId, KernelError>;
   ensureMaterial(input: KernelStandardMaterialInput): Result<MaterialId, KernelError>;
   ensureMaterialWithParams(
@@ -120,6 +144,7 @@ export interface KernelSceneSourceHost {
     code: string,
     options?: KernelStandardCustomShaderOptions,
   ): Result<ShaderProgramId, KernelError>;
+  getCustomShaderCode?(key: KernelResourceKey): string | undefined;
   setSkinPalette(skinKey: KernelResourceKey, matrices: Float32Array, jointCount?: number): number;
   removeMesh(key: KernelResourceKey): void;
   /** Rewrite an existing mesh's vertex bytes in place; `ok(false)` when the mesh or backend path is absent. */
@@ -155,6 +180,7 @@ export class KernelSceneSource {
   private readonly fallbackDrawsByEntity = new Map<number, KernelUniformFallbackDraw>();
   private isDisposed = false;
   private hasTransparentObjects = false;
+  private lodFadeUsed = false;
   private skinnedObjectsCount = 0;
   private currentFallbackDraws: readonly KernelUniformFallbackDraw[] = [];
 
@@ -175,8 +201,20 @@ export class KernelSceneSource {
     return this.ownedObjectIds.size;
   }
 
+  getObjectId(entityId: number): number | undefined {
+    return this.objects.getObjectId(entityId);
+  }
+
+  getEntityIdForObjectId(objectId: number): number | undefined {
+    return this.objects.getEntityIdForObjectId(objectId);
+  }
+
   get hasTransparent(): boolean {
     return this.hasTransparentObjects;
+  }
+
+  get hasLodFade(): boolean {
+    return this.lodFadeUsed;
   }
 
   get skinnedObjectCount(): number {
@@ -211,6 +249,10 @@ export class KernelSceneSource {
     return `${this.namespace}:${String(localKey)}`;
   }
 
+  getObjectByObjectId(objectId: number) {
+    return this.objects.getByObjectId(objectId);
+  }
+
   allocateObjectId(): RenderObjectId {
     const id = this.host.allocateRenderObjectId();
     this.ownedObjectIds.add(id);
@@ -240,10 +282,57 @@ export class KernelSceneSource {
     return res;
   }
 
+  setMeshExternalVertexBuffer(
+    key: KernelResourceKey,
+    bufferId: BufferId | undefined,
+  ): Result<void, KernelError> {
+    if (this.isDisposed) return this.disposedError('setMeshExternalVertexBuffer');
+    const scoped = this.scopeKey(key);
+    const resolved = this.ownedMeshKeys.has(scoped) ? scoped : key;
+    return this.host.setMeshExternalVertexBuffer?.(resolved, bufferId) ?? ok(undefined);
+  }
+
+  setMeshBounds(
+    key: KernelResourceKey,
+    boundsMin: readonly [number, number, number],
+    boundsMax: readonly [number, number, number],
+  ): void {
+    if (this.isDisposed) return;
+    const scoped = this.scopeKey(key);
+    const resolved = this.ownedMeshKeys.has(scoped) ? scoped : key;
+    this.host.setMeshBounds?.(resolved, boundsMin, boundsMax);
+  }
+
   ensureTexture(input: KernelStandardTextureInput): Result<TextureId, KernelError> {
     if (this.isDisposed) return this.disposedError('ensureTexture');
     const scoped = this.scopeKey(input.key);
     const res = this.host.ensureTexture({ ...input, key: scoped });
+    if (res.ok) this.ownedTextureKeys.add(scoped);
+    return res;
+  }
+
+  ensureExternalImageTexture(input: {
+    readonly key: KernelResourceKey;
+    readonly source: unknown;
+    readonly width: number;
+    readonly height: number;
+    readonly format?: GPUTextureFormat | undefined;
+    readonly mipLevels?: number | undefined;
+    readonly flipY?: boolean | undefined;
+    readonly premultipliedAlpha?: boolean | undefined;
+    readonly label?: string | undefined;
+  }): Result<{ readonly textureId: TextureId; readonly recreated: boolean }, KernelError> {
+    if (this.isDisposed) return this.disposedError('ensureExternalImageTexture');
+    if (this.host.ensureExternalImageTexture === undefined) {
+      return kernelErr(
+        'kernel-capability-unsupported',
+        'KernelSceneSource.ensureExternalImageTexture',
+        'external image texture upload support',
+        'host does not implement ensureExternalImageTexture',
+      );
+    }
+    const scoped = this.scopeKey(input.key);
+    const res = this.host.ensureExternalImageTexture({ ...input, key: scoped });
     if (res.ok) this.ownedTextureKeys.add(scoped);
     return res;
   }
@@ -285,6 +374,11 @@ export class KernelSceneSource {
     const res = this.host.registerCustomShader(scoped, code, options);
     if (res.ok) this.ownedShaderKeys.add(scoped);
     return res;
+  }
+
+  getCustomShaderCode(key: KernelResourceKey): string | undefined {
+    if (this.isDisposed) return undefined;
+    return this.host.getCustomShaderCode?.(this.scopeKey(key));
   }
 
   setSkinPalette(skinKey: KernelResourceKey, matrices: Float32Array, jointCount?: number): number {
@@ -482,6 +576,18 @@ export class KernelSceneSource {
       ...(input.customShadowShaderKey === undefined
         ? {}
         : { customShadowShaderKey: resolveShader(input.customShadowShaderKey) }),
+      ...(input.customGBufferShaderKey === undefined
+        ? {}
+        : { customGBufferShaderKey: resolveShader(input.customGBufferShaderKey) }),
+      ...(input.customDepthPrepassShaderKey === undefined
+        ? {}
+        : { customDepthPrepassShaderKey: resolveShader(input.customDepthPrepassShaderKey) }),
+      ...(input.customScreenShadowShaderKey === undefined
+        ? {}
+        : { customScreenShadowShaderKey: resolveShader(input.customScreenShadowShaderKey) }),
+      ...(input.customDeferredGbufferShaderKey === undefined
+        ? {}
+        : { customDeferredGbufferShaderKey: resolveShader(input.customDeferredGbufferShaderKey) }),
       ...(input.samplerKey === undefined ? {} : { samplerKey: resolveSampler(input.samplerKey) }),
       baseColorTextureKey: resolveTex(input.baseColorTextureKey),
       normalTextureKey: resolveTex(input.normalTextureKey),
@@ -503,32 +609,48 @@ export class KernelSceneSource {
     const baseQueue = obj.queue ?? binding.queue;
     const transparent = binding.transparent || baseQueue > 2500;
     const queue =
-      binding.skinned && !transparent ? Math.max(2451, Math.min(2490, baseQueue)) : baseQueue;
+      binding.skinned && !transparent && binding.hasCustomShadow !== true
+        ? baseQueue === 2450
+          ? 2490
+          : baseQueue === 2347
+            ? 2489
+            : baseQueue === 2348
+              ? 2488
+              : Math.max(2451, Math.min(2487, baseQueue))
+        : baseQueue;
     const row = this.objects.update(
       obj,
       binding.meshId,
       binding.materialId,
       binding,
-      sceneObjectFlags(obj, transparent, binding.masked, obj.castShadow !== false && !transparent),
+      sceneObjectFlags(
+        obj,
+        transparent,
+        binding.masked,
+        obj.castShadow !== false && !transparent && binding.nonSurfaceTopology !== true,
+      ),
       queue,
       skinSlot,
-      binding.skinned && (skinSlot > 0 || queue === 2460),
+      binding.skinned,
     );
     const paramZ = encodeIncrementalParamZ(obj);
     const invChannels =
       obj.lightingChannels === undefined ? 0 : ~(obj.lightingChannels >>> 0) >>> 0;
     const paramX = obj.lodFade ?? 0;
+    const encodedSlot =
+      skinSlot !== 0 ? skinSlot : transparent && !binding.skinned ? row.objectId : 0;
+    if (paramX !== 0) this.lodFadeUsed = true;
     if (obj.drawParams !== undefined) {
       this.objects.updateParams(
         row,
         obj.drawParams,
         paramZ,
-        skinSlot || (obj.drawParams[7] ?? 0),
+        skinSlot || (obj.drawParams[7] ?? encodedSlot),
         invChannels,
         paramX,
       );
     } else {
-      this.objects.updateParams(row, obj.tint, paramZ, skinSlot, invChannels, paramX);
+      this.objects.updateParams(row, obj.tint, paramZ, encodedSlot, invChannels, paramX);
     }
   }
 
@@ -542,7 +664,8 @@ export class KernelSceneSource {
       for (const obj of input.upserts) {
         const meshKey = this.resolveResourceKey(obj.meshKey, this.ownedMeshKeys);
         const matKey = this.resolveResourceKey(obj.materialKey, this.ownedMaterialKeys);
-        const draw = this.host.collectFallbackDrawForObject(obj, meshKey, matKey);
+        const skinKey = obj.skinKey === undefined ? undefined : this.scopeKey(obj.skinKey);
+        const draw = this.host.collectFallbackDrawForObject(obj, meshKey, matKey, skinKey);
         if (draw !== undefined) this.fallbackDrawsByEntity.set(obj.entityId, draw);
         else this.fallbackDrawsByEntity.delete(obj.entityId);
       }
@@ -568,6 +691,12 @@ export class KernelSceneSource {
     };
     this.updateSyncMeta(meta);
     return meta;
+  }
+
+  syncVisibleSurfaceCandidates(candidateByEntityId: ReadonlyMap<number, number>): void {
+    if (this.disposed || !this.host.supportsScene4Bgl) return;
+    if (!this.objects.updateVisibleSurfaceCandidates(candidateByEntityId)) return;
+    this.commitSceneDelta((writer) => this.objects.write(writer));
   }
 
   private disposedError(method: string): Result<never, KernelError> {

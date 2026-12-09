@@ -1,6 +1,11 @@
 import { type AmbientOcclusionSettings, DEFAULT_AMBIENT_OCCLUSION_METHOD } from '../ssao-config';
 import type { StandardOutputContract } from './standard-output/types';
 
+export {
+  CLUSTER_GRID_STRIDE_U32,
+  DEFAULT_CLUSTER_GRID,
+  LIGHT_INDEX_LIST_CAPACITY,
+} from './standard-lighting/layout';
 export const STANDARD_PIPELINE_ID = 'forgeax::standard' as const;
 /**
  * Largest `StandardProfile.lightCount`: the Cluster's DirectLightSlot array
@@ -138,7 +143,11 @@ export interface StandardProfile {
   /** Sample directional environment reflections. Sky SH and diffuse GI are independent. */
   readonly ibl: boolean;
   readonly ambientOcclusion: AmbientOcclusionSettings;
-  /** Controls Standard Deferred GPU occlusion; omitted means on. */
+  /**
+   * GPU occlusion culling of the main opaque list: `true` tests each object against the
+   * depth pyramid and draws only what is not hidden. Omitted or `false` draws the list
+   * directly. Needs indirect draws with a first instance; without them the direct path stays.
+   */
   readonly gpuOcclusion?: boolean | undefined;
   /** Opt-in ordering experiment only; omitted preserves production GBuffer order. */
   readonly gbufferBatchOrderDiagnostic?:
@@ -167,19 +176,30 @@ export const DEFAULT_STANDARD_PROFILE: StandardProfile = Object.freeze({
   postStages: STANDARD_POST_STAGE_NAMES,
 });
 
+/**
+ * Tile-friendly mobile XR forward profile targeting 72–90 Hz standalone HMDs:
+ * avoids depth-prepass bandwidth, screen-space AO/contact shadows, and desktop
+ * post-process stalls while preserving direct Reverse-Z PBR forward output.
+ */
+export const XR_MOBILE_FORWARD_PROFILE: StandardProfile = Object.freeze({
+  forwardPrepass: false,
+  directOutput: true,
+  featureReadOnlyDepthBatching: false,
+  roughRefraction: false,
+  pipelineId: STANDARD_PIPELINE_ID,
+  lightCount: 64,
+  renderPath: 'forward',
+  outputContract: 'standard-output-v2',
+  pbr: true,
+  ibl: true,
+  contactShadows: false,
+  gpuOcclusion: false,
+  ambientOcclusion: Object.freeze({ enabled: false, method: DEFAULT_AMBIENT_OCCLUSION_METHOD }),
+  postStages: STANDARD_POST_STAGE_NAMES,
+});
+
 export function resolveVolumetricFogProfile(
   profile: Pick<StandardProfile, 'volumetricFog'>,
 ): StandardVolumetricFogProfile {
   return profile.volumetricFog ?? { quality: 'high', depth: 64, tileSize: 4 };
-}
-
-export function forwardDirectOutputActive(profile: StandardProfile | undefined): boolean {
-  return profile?.renderPath === 'forward' && profile.directOutput === true;
-}
-
-export function forwardPrepassDisabled(profile: StandardProfile | undefined): boolean {
-  return (
-    profile?.renderPath === 'forward' &&
-    (profile.forwardPrepass === false || profile.directOutput === true)
-  );
 }

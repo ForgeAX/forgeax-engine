@@ -81,8 +81,8 @@ export async function runFoliage({ appRoot, scene = 'foliage', mode, furnaceMode
   const { buildWhiteFurnaceWorld } = await import(pathToFileURL(resolve(appRoot, 'src', 'white-furnace.ts')).href);
   const captureDirectory = process.env.FORGEAX_FOLIAGE_CAPTURE_DIR;
   const recorder = captureDirectory === undefined ? undefined :
-    (await import('@forgeax/engine-rhi-debug')).attachRecorder(await import('@forgeax/engine-rhi-webgpu')).unwrap();
-  const created = await createApp(mockCanvas, { ...(recorder === undefined ? {} : { rhi: recorder.backend.rhi }), platform: createSmokePlatform(mockCanvas) }, { shaderManifestUrl: manifestUrl, importTransport: createDevImportTransport() });
+    (await import('@forgeax/engine-rhi-debug')).kernelDeviceRecorder();
+  const created = await createApp(mockCanvas, { ...(recorder === undefined ? {} : { gpuDeviceObserver: recorder.observer }), platform: createSmokePlatform(mockCanvas) }, { shaderManifestUrl: manifestUrl, importTransport: createDevImportTransport() });
   gpu.requestAdapter = originalRequestAdapter;
   if (!created.ok) throw new Error(`createApp failed: ${created.error.code}`);
   const app = created.value;
@@ -96,8 +96,8 @@ export async function runFoliage({ appRoot, scene = 'foliage', mode, furnaceMode
 
   const frameMs = [];
   const start = performance.now();
-  const firstFrameCapture = recorder?.captureFrame();
-  if (recorder !== undefined) (await recorder.frameBoundary()).unwrap();
+  const firstFrameCapture = recorder?.recorder.captureFrame();
+  if (recorder !== undefined) (await recorder.recorder.frameBoundary()).unwrap();
   let completed = 0;
   for (let i = 0; i < frames; i += 1) {
     const before = performance.now();
@@ -114,7 +114,7 @@ export async function runFoliage({ appRoot, scene = 'foliage', mode, furnaceMode
     completed += 1;
     if (i === 0 && recorder !== undefined && firstFrameCapture !== undefined) {
       await sharedDevice.queue.onSubmittedWorkDone();
-      (await recorder.frameBoundary()).unwrap();
+      (await recorder.recorder.frameBoundary()).unwrap();
       await mkdir(captureDirectory, { recursive: true });
       const captured = (await firstFrameCapture).unwrap();
       await writeFile(resolve(captureDirectory, `${scene}-first-frame.rhitape`), captured.bytes);

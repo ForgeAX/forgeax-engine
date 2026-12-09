@@ -1,8 +1,8 @@
 import type { RhiInstance, ShaderModule } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi as nullRhi } from '@forgeax/engine-rhi-null';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { buildFrameModel } from '../frame-model';
+import { createShaderModule, rhi as nullRhi } from '../null-adapter/index';
 import { decodeTape } from '../protocol/codec';
 import { attachRecorder, type RecordableBackend } from '../recorder/session';
 import { replayDeviceRequest } from '../replay/device-request';

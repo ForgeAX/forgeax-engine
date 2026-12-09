@@ -25,6 +25,9 @@ const config = {
   timeoutMs: integerEnv('PERF_TIMEOUT_MS', 180_000),
   cpuProfile: process.env.PERF_CPU_PROFILE === '1',
   movingLights: process.env.PERF_MOVING_LIGHTS === '1',
+  gpuOcclusion: process.env.PERF_GPU_OCCLUSION === '1',
+  // Serial control: no rAF, one submission outstanding at a time in both engines.
+  serial: process.env.PERF_SERIAL === '1',
 };
 const outputPath = resolve(
   process.env.PERF_COMPARE_OUTPUT ?? resolve(appRoot, 'artifacts', 'three-forgeax-comparison.json'),
@@ -79,6 +82,21 @@ function stats(values) {
   };
 }
 
+/** One run's medians for the console: rAF frame time, completion, serial. */
+function runMediansLine(samples) {
+  const median = (value) => value?.median?.toFixed?.(3) ?? 'n/a';
+  return (
+    `${median(samples?.frameTimeMs)} ms median frame, ` +
+    `${median(samples?.completionMs)} ms median completion, ` +
+    `${median(samples?.serialMs)} ms median serial`
+  );
+}
+
+function completionRatio(three, forgeax) {
+  if (three.completionMs === null || forgeax.completionMs === null) return null;
+  return ratio(three.completionMs.median, forgeax.completionMs.median);
+}
+
 function queryString() {
   const query = new URLSearchParams({
     cubes: String(config.cubes),
@@ -86,6 +104,8 @@ function queryString() {
     spotLights: String(config.spotLights),
     profile: process.env.PERF_PROFILE ?? '0',
     ...(config.movingLights ? { movingLights: '1' } : {}),
+    ...(config.gpuOcclusion ? { gpuOcclusion: '1' } : {}),
+    ...(config.serial ? { serial: '1' } : {}),
     // The producer must outlive warmup, measurement and the completion sentinel.
     frameLimit: String(config.warmupFrames + config.measureFrames + 2),
   });
@@ -283,7 +303,16 @@ async function runOne({ implementation, path, globalName }, baseUrl, runIndex) {
     const intervals = (evidence?.frameIntervalsMs ?? [])
       .filter((value) => Number.isFinite(value) && value > 0)
       .slice(-config.measureFrames);
-    const validationErrors = validateEvidence(implementation, evidence, intervals, pageErrors, consoleErrors);
+    const serialSamples = (evidence?.serialFrameSamplesMs ?? [])
+      .filter((value) => Number.isFinite(value) && value > 0)
+      .slice(-config.measureFrames);
+    const completionSamples = (evidence?.frameCompletionSamplesMs ?? [])
+      .filter((value) => Number.isFinite(value) && value > 0)
+      .slice(-config.measureFrames);
+    const validationErrors = [
+      ...validateEvidence(implementation, evidence, intervals, pageErrors, consoleErrors),
+      ...completionSampleErrors(serialSamples, completionSamples),
+    ];
     const frameFps = intervals.map((value) => 1000 / value);
     const updateSamples = (evidence?.cubeUpdateSamplesMs ?? []).slice(-config.measureFrames);
     const renderSamples = (evidence?.renderSamplesMs ?? []).slice(-config.measureFrames);
@@ -312,6 +341,12 @@ async function runOne({ implementation, path, globalName }, baseUrl, runIndex) {
         rafWork,
         cubeUpdateMs: stats(updateSamples),
         renderMs: renderSamples.length === 0 ? null : stats(renderSamples),
+        // Update start to device completion of the frame; independent of how rAF is paced.
+        completionMs: completionSamples.length === 0 ? null : stats(completionSamples),
+        completionUnqualified: evidence?.frameCompletionUnqualified ?? null,
+        // PERF_SERIAL=1: frame start to device completion with one frame outstanding.
+        serialMs: serialSamples.length === 0 ? null : stats(serialSamples),
+        serialUnqualified: evidence?.serialFrameUnqualified ?? null,
       },
     };
   } catch (error) {
@@ -392,6 +427,19 @@ function validateEvidence(implementation, evidence, intervals, pageErrors, conso
   return errors;
 }
 
+/**
+ * The selected mode must have produced a qualified completion sample for every measured frame:
+ * a page without a device fence, or one that dropped frames, reports fewer and is not valid.
+ */
+function completionSampleErrors(serialSamples, completionSamples) {
+  const [name, samples] = config.serial
+    ? ['serial', serialSamples]
+    : ['completion', completionSamples];
+  return samples.length === config.measureFrames
+    ? []
+    : [`captured ${samples.length}/${config.measureFrames} ${name} samples`];
+}
+
 function workloadParityErrors(reference, candidate) {
   const errors = [];
   if (candidate?.workloadFingerprint !== reference?.workloadFingerprint) {
@@ -423,6 +471,9 @@ function aggregate(runs) {
   const renderMedians = validRuns
     .map((run) => run.samples.renderMs?.median)
     .filter((value) => typeof value === 'number');
+  const completionMedians = validRuns
+    .map((run) => run.samples.completionMs?.median)
+    .filter((value) => typeof value === 'number');
   const initMedians = validRuns
     .map((run) => run.evidence?.bootstrapMs)
     .filter((value) => typeof value === 'number');
@@ -445,6 +496,11 @@ function aggregate(runs) {
     perRunP05Fps: validRuns.map((run) => run.samples.fpsP05),
     cubeUpdateMs: stats(updateMedians),
     renderMs: renderMedians.length === 0 ? null : stats(renderMedians),
+    completionMs: completionMedians.length === 0 ? null : stats(completionMedians),
+    perRunMedianCompletionMs: completionMedians,
+    perRunMedianSerialMs: validRuns
+      .map((run) => run.samples.serialMs?.median)
+      .filter((value) => typeof value === 'number'),
     bootstrapMs: stats(initMedians),
     rafWorkMs: stats(rafWorkMedians),
     imageMeanLuma: stats(imageMeanLuma),
@@ -488,7 +544,7 @@ async function main() {
         process.stdout.write(
           `[compare] ${entry.implementation} run ${runIndex + 1}: ` +
             `${result.valid ? 'PASS' : 'FAIL'} ` +
-            `${result.samples?.frameTimeMs?.median?.toFixed?.(3) ?? 'n/a'} ms median frame\n`,
+            `${runMediansLine(result.samples)}\n`,
         );
       }
     }
@@ -540,6 +596,7 @@ async function main() {
       three,
       ratios: {
         threeOverForgeaxFrameTimeMedian: ratio(three.frameTimeMs.median, forgeax.frameTimeMs.median),
+        threeOverForgeaxCompletionMedian: completionRatio(three, forgeax),
         forgeaxOverThreeFpsMedian: ratio(forgeax.fps.median, three.fps.median),
         threeOverForgeaxUpdateMedian: ratio(three.cubeUpdateMs.median, forgeax.cubeUpdateMs.median),
         threeOverForgeaxMeanLuma: ratio(three.imageMeanLuma.median, forgeax.imageMeanLuma.median),

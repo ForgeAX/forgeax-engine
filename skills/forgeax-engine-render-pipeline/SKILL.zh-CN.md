@@ -31,7 +31,7 @@ Standard HDR、单采样 Camera、Atmosphere、DirectionalLight、每 World 一�
 
 opt-in 色散 Water producer 的 surface transport 使用当前原生浸没 union 和迎流边界水平速度，flux divergence 驱动相同深度解析、零 DC 波模式。下落物入水体积独立；复合原生几何先 union 再求边界法线，保留 receiver-qualified buoyancy。捕获 flux/projected rate/wave state 证明船首起源、双向传播、停后衰减，非零泡沫不足证明航行。见 [Render](../../packages/render/README.md#advanced-water-producer-entry)。
 
-实时原生编译看 renderer.inspect().pipelineLibrary.pending，Worker host 用 execution.inspectRenderer({fields:['pipelineLibrary']})。行含完整 recipe、语义 SHA-256、shader digest、native request origin/stage/elapsed。preload 区分精确 startup/background 成员、缺失、未解析索引；runtime origin 不等于漏 recipe，unidentified 指覆盖缺口。frame reason 只给首个 producer blocker。准备屏障不能取得未写 Canvas texture；pending receipt 不证明游戏仍渲染。
+准备屏障不能取得未写 Canvas texture；pending receipt 不证明游戏仍渲染。
 
 多视图 preparation barrier 属完整物理帧：一个 view pending 就 hold capture/scene/compositor/Surface UI 编码，ready 同级不能发布局部图。先查 pending receipt/真实 tape，再改 shader/管线。见[准备语义](../../packages/render/README.md#preparing-hidden-loadout-pipelines)。
 

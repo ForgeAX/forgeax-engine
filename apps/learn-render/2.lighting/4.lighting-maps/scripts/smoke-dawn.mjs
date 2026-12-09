@@ -263,10 +263,9 @@ let assets;
 try {
   let rendererOptions = {};
   if (RHI_DEBUG_DAWN_CAPTURE || RHI_DEBUG_DAWN_IDLE) {
-    const backend = await import('@forgeax/engine-rhi-webgpu');
-    const { attachRecorder } = await import('@forgeax/engine-rhi-debug');
-    debugInst = attachRecorder(backend).unwrap();
-    rendererOptions = { rhi: debugInst.backend.rhi };
+    const { kernelDeviceRecorder } = await import('@forgeax/engine-rhi-debug');
+    debugInst = kernelDeviceRecorder();
+    rendererOptions = { gpuDeviceObserver: debugInst.observer };
   }
   const constructed = await createKernelCompatRenderer(mockCanvas, { ...(rendererOptions), bundler: { shaderManifestUrl: EMPTY_MANIFEST_URL } });
   if (!constructed.ok) throw constructed.error;
@@ -401,9 +400,9 @@ let telemetryReadback;
 if (debugInst !== undefined) {
   if (RHI_DEBUG_DAWN_CAPTURE) {
     const captureStart = performance.now();
-    const pendingCapture = debugInst.captureFrame();
+    const pendingCapture = debugInst.recorder.captureFrame();
     const snapshotStart = performance.now();
-    const snapshotResult = await debugInst.frameBoundary();
+    const snapshotResult = await debugInst.recorder.frameBoundary();
     const snapshotWallMs = Math.max(0, Math.round(performance.now() - snapshotStart));
     if (!snapshotResult.ok) {
       console.error(`[smoke] FAIL - Dawn RHI-debug snapshot failed: ${snapshotResult.error.code}`);
@@ -426,7 +425,7 @@ if (debugInst !== undefined) {
     }
     const captureWallMs = Math.max(0, Math.round(performance.now() - captureStart));
     const finalizeStart = performance.now();
-    (await debugInst.frameBoundary()).unwrap();
+    (await debugInst.recorder.frameBoundary()).unwrap();
     const captured = (await pendingCapture).unwrap();
     const bytes = captured.bytes;
     const digest = captured.digest;

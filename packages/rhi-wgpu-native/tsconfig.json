@@ -13,6 +13,6 @@
   "references": [
     { "path": "../types" },
     { "path": "../rhi" },
-    { "path": "../rhi-webgpu" }
+    { "path": "../rhi-debug" }
   ]
 }

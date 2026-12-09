@@ -317,20 +317,9 @@ export function createRecorderLifecycle(
     try {
       if (entry.kind === 'buffer') {
         const size = typeof entry.size === 'number' ? entry.size : 0;
-        if (s.indexBufferShadow.has(handleId)) {
-          const shadow = s.indexBufferShadow.get(handleId);
-          if (shadow === null || shadow === undefined)
-            return fail(
-              'copy',
-              'known INDEX buffer contents',
-              'WebGL2 INDEX buffer was modified outside queue.writeBuffer; its GPU copy readback is unreliable',
-            );
-          bytes = shadow.slice().buffer as ArrayBuffer;
-        } else {
-          const res = await readbackBufferBytes(realDevice, entry.resource, size);
-          if (!res.ok) return fail(snapshotStageOf(res.error), res.error.expected, res.error.hint);
-          bytes = res.value;
-        }
+        const res = await readbackBufferBytes(realDevice, entry.resource, size);
+        if (!res.ok) return fail(snapshotStageOf(res.error), res.error.expected, res.error.hint);
+        bytes = res.value;
         if (!snapshotIsActive()) return cancelled();
       } else {
         const extent = projectTextureExtent(entry.size);
@@ -692,55 +681,39 @@ export function createRecorderLifecycle(
         }));
 
         if (kind === 'buffer') {
-          const gpuEntries = batchEntries.filter(
-            ([handleId]) => !s.indexBufferShadow.has(handleId),
-          );
-          const batch =
-            gpuEntries.length === 0
-              ? makeOk(new Map<HandleId, ArrayBuffer>())
-              : await readbackBufferBytesBatch(
-                  realDevice,
-                  gpuEntries.map(([handleId, entry]) => ({
+          const batch = await readbackBufferBytesBatch(
+            realDevice,
+            batchEntries.map(([handleId, entry]) => ({
+              handleId,
+              buffer: entry.resource,
+              size: typeof entry.size === 'number' ? entry.size : 0,
+            })),
+            {
+              onResourceStart: (handleId) => {
+                const entry = s.descriptorTable.get(handleId);
+                if (entry !== undefined)
+                  startProgressResource(
                     handleId,
-                    buffer: entry.resource,
-                    size: typeof entry.size === 'number' ? entry.size : 0,
-                  })),
-                  {
-                    onResourceStart: (handleId) => {
-                      const entry = s.descriptorTable.get(handleId);
-                      if (entry !== undefined)
-                        startProgressResource(
-                          handleId,
-                          'buffer',
-                          typeof entry.size === 'number' ? entry.size : null,
-                        );
-                    },
-                    isCancelled: () => !snapshotIsActive(),
-                  },
-                );
+                    'buffer',
+                    typeof entry.size === 'number' ? entry.size : null,
+                  );
+              },
+              isCancelled: () => !snapshotIsActive(),
+            },
+          );
           if (!batch.ok) return batch;
           if (!snapshotIsActive()) return cancelledResult();
           for (const [handleId] of batchEntries) {
-            const shadow = s.indexBufferShadow.get(handleId);
-            if (s.indexBufferShadow.has(handleId) && (shadow === null || shadow === undefined)) {
-              return debugFailure('capture-snapshot-failed', {
-                stage: 'snapshot',
-                cause:
-                  'WebGL2 INDEX buffer was modified outside queue.writeBuffer; its GPU copy readback is unreliable',
-                handleId,
-                resourceKind: 'buffer',
-              });
-            }
             const committed = await commitBatchedSnapshot(
               handleId,
               'buffer',
-              shadow?.slice().buffer ?? batch.value.get(handleId),
+              batch.value.get(handleId),
             );
             if (!committed.ok) return committed;
           }
         } else {
-          // Depth copies are unavailable on WebGL2. Use the same exact float
-          // load as replay, one resource at a time, and keep color copies batched.
+          // Depth uses the same exact float load as replay, one resource at a time;
+          // color copies stay batched.
           for (const [handleId, entry] of batchEntries) {
             if (entry.format !== 'depth32float') continue;
             if (!s.descriptorTable.has(handleId)) {

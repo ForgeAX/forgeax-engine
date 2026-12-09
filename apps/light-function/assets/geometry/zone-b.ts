@@ -86,9 +86,10 @@ function buildPavilionStructure(): MeshAsset {
   g.addFlatQuad(r0, r3, t3, t0, slopeN(-0.55, 1.5, 0), [0, 0], [3, 0], [2.2, 1.5], [0.8, 1.5]);
   g.addFlatQuad(t0, t3, t2, t1, [0, 1, 0], [0, 0], [0, 1], [2, 1], [2, 0]);
 
-  // Central lantern suspension rod dropping cleanly from roof soffit (y = 3.24) down to lantern top (y = 2.86)
+  // Central lantern suspension rod dropping cleanly from roof soffit (y = 3.24) down to lantern top collar
+  const lanternCollarTopY = ZONE_B.lanternPos[1] + 0.46;
   g.addCylinderY(0, 0, beamY1 - 0.08, beamY1, 0.14, 0.18, 16, { capTop: false });
-  g.addCylinderY(0, 0, 2.86, beamY1 - 0.08, 0.022, 0.022, 12, { capTop: false });
+  g.addCylinderY(0, 0, lanternCollarTopY, beamY1 - 0.08, 0.022, 0.022, 12, { capTop: false });
 
   return unwrapMesh(
     g.build(MATERIAL_REFS.graniteStone, MESH_KEYS.pavilionStructure),
@@ -98,7 +99,7 @@ function buildPavilionStructure(): MeshAsset {
 
 function buildLanternFrame(): MeshAsset {
   const g = new GeometryBuilder();
-  // Local origin at lantern center [0, 0, 0] (matches L_B1 light center at Y=2.40m).
+  // Local origin at lantern center [0, 0, 0] (matches L_B1 light center at ZONE_B.lanternPos).
   const radius = 0.30;
   const halfH = 0.32;
   const sides = 8;

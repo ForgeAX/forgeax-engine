@@ -22,12 +22,12 @@ that it ran. Optional Renderer effects retain their own feature/limit admission.
 
 | Proposition | This package's contract |
 |:--|:--|
-| 1 Progressive disclosure | Single `import { rhi } from '@forgeax/engine-rhi-webgpu'` reaches opaque handles + 7 main interfaces + descriptor projections + 22 `RhiErrorCode` members in one read. Top-level table of contents below precedes detail. |
+| 1 Progressive disclosure | Single `import { rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter'` reaches opaque handles + 7 main interfaces + descriptor projections + 22 `RhiErrorCode` members in one read. Top-level table of contents below precedes detail. |
 | 2 Established practice | Descriptor projections use `Pick<GPUXxxDescriptor, ...>` byte-aligned with `@webgpu/types`; mirrors typescript-eslint / `@microsoft/api-extractor` selection patterns (S-2 ts-morph). |
 | 3 Machine-readable unions over prose | `RhiErrorCode` is a closed string-literal union (22 members); AI users `switch (err.code)` is TypeScript-exhaustive with no `default` fallback. Tables below are machine-readable, not paragraphs. |
 | 4 Explicit failures | Every method returns `Result<T, RhiError>`. Errors carry `.code` + `.expected` + `.hint` (and optional `.detail` for compile-failed). QuerySet creation, occlusion begin/end, resolve, and timestamp writes are implemented or capability-gated; render bundles expose typed creation, immutable finish and repeated execution. |
 | 5 Consistent abstractions | Opaque handles use brand-only `Id<T>`; the shim never renames fields; `caps.X = false` is the same signal shape as a value field. Single hatch: `_internal_getRawDevice` (D-S1; no other escape). |
-| 6 (candidate) mock vs real-GPU | dawn.node integration tests trigger the 4 D-S3 error codes against a real GPU adapter (`packages/rhi-webgpu/src/__tests__/dawn-real-gpu.dawn.test.ts`); mock-only coverage is monitored as a silent-pass blind spot (plan-strategy R-7). |
+| 6 (candidate) mock vs real-GPU | dawn.node integration tests trigger the 4 D-S3 error codes against a real GPU adapter (`packages/rhi-debug/src/webgpu-adapter/__tests__/dawn-real-gpu.dawn.test.ts`); mock-only coverage is monitored as a silent-pass blind spot (plan-strategy R-7). |
 
 > AI users: read [AGENTS.md](../../AGENTS.md) first. Its RHI invariants (spec alignment, capability gates, opaque handles and math-free APIs) are authoritative over any divergence in this README.
 
@@ -42,9 +42,7 @@ runtime fragmentation, string copying or eager source hashing. Equal complete st
 share an owner; source identity is computed once on actual demand. Serialization
 borrows WGSL without changing the wire schema. Metadata and sources form one sealed
 snapshot. Diagnostic `collect()` retains the current and subsequent graph until its
-returned scope is disposed; ordinary runtime use has no history retainer. See the
-[backend contract](../rhi-webgpu/README.md#device-pipeline-library) for the failure,
-readback and dependency-lifetime rules.
+returned scope is disposed; ordinary runtime use has no history retainer.
 
 The optional internal `pendingRuntimeCompilation()` signal borrows existing
 native compilation records. It snapshots outstanding runtime demands, including
@@ -62,7 +60,7 @@ explicit absence, or unresolved library indexing. A runtime-origin request can
 still belong to a background library. `unidentified` counts live requests that cannot be
 recorded. Absence means unsupported inspection, not zero outstanding work.
 This is neither driver-internal compiler timing nor a complete CPU preparation
-roster. See the [WebGPU implementation contract](../rhi-webgpu/README.md#device-pipeline-library).
+roster.
 `inspect({runtimeRequests:true})` requests optional bounded runtime
 demand history, including requests completed before the read. Ordinary inspection
 leaves that payload absent. History mode omits the hashing full `pending` list,
@@ -80,7 +78,7 @@ silently promoted from a Dawn or mock result.
 
 | Operation | Gate / constructibility | WebGPU shim and evidence | RhiNull boundary |
 |:--|:--|:--|:--|
-| `createQuerySet` / `destroyQuerySet` | `type: 'occlusion'` has no optional-cap gate; `count <= 4096`; `type: 'timestamp'` requires `caps.timestampQuery` | [`RhiDevice`](./src/index.ts#L1433), [`device.ts`](../rhi-webgpu/src/device.ts#L1837), [Dawn create tests](../rhi-webgpu/src/__tests__/dawn-real-gpu.dawn.test.ts#L381) | [`createQuerySet`](../rhi-null/src/device.ts#L211) rejects timestamp sets with `feature-not-enabled`; occlusion produces a structural handle |
+| `createQuerySet` / `destroyQuerySet` | `type: 'occlusion'` has no optional-cap gate; `count <= 4096`; `type: 'timestamp'` requires `caps.timestampQuery` | [`RhiDevice`](./src/index.ts#L1433), [`device.ts`](../rhi-webgpu/src/device.ts#L1837), [Dawn create tests](../rhi-webgpu/src/__tests__/dawn-real-gpu.dawn.test.ts#L381) | [`createQuerySet`](../rhi-debug/src/null-adapter/device.ts#L211) rejects timestamp sets with `feature-not-enabled`; occlusion produces a structural handle |
 | Pass `occlusionQuerySet` + `beginOcclusionQuery` / `endOcclusionQuery` | Query set supplied in [`RenderPassDescriptor`](./src/index.ts#L794); index/range and non-nesting state are validated | Stateful forwarding and validation in [`device.ts`](../rhi-webgpu/src/device.ts#L542); [Dawn state/round-trip tests](../rhi-webgpu/src/__tests__/dawn-real-gpu.dawn.test.ts#L619) | Pass methods return structural `ok`; this is not GPU visibility evidence |
 | `resolveQuerySet` | Destination offset is 256-byte aligned, destination has `QUERY_RESOLVE`, and query range fits the set | Validation/forwarding in [`device.ts`](../rhi-webgpu/src/device.ts#L966); [Dawn validation and round-trip tests](../rhi-webgpu/src/__tests__/dawn-real-gpu.dawn.test.ts#L820) | Returns structural `ok` and never creates timing evidence |
 | Timestamp QuerySet + pass `timestampWrites` | Required feature requested; `caps.timestampQuery === true` and period is positive | Mapping in [`device.ts`](../rhi-webgpu/src/device.ts#L745); [Dawn admission/readback test](../rhi-webgpu/src/__tests__/dawn-real-gpu.dawn.test.ts#L1233) | `timestampQuery=false`, timestamp creation is refused; no synthetic ticks |
@@ -179,7 +177,7 @@ such as `featureLevel` remains optional even when the bundled DOM library predat
 
 1. Mapped type definition — [`packages/rhi/src/index.ts:118-143`](./src/index.ts) (`type ExplicitUndefined<T> = { [K in keyof T]: T[K] | undefined }`).
 2. AGENTS.md RHI invariant #1 (spec alignment: optional fields uniformly use `?: T | undefined`, decision S-7 / research F-3).
-3. Shim runtime guard — `@forgeax/engine-rhi-webgpu` shim uses `'x' in src` to forward only fields the writer actually set (avoids leaking spurious `undefined` into native `GPUDevice.createXxx(...)` calls).
+3. Shim runtime guard — `@forgeax/engine-rhi-debug/webgpu-adapter` shim uses `'x' in src` to forward only fields the writer actually set (avoids leaking spurious `undefined` into native `GPUDevice.createXxx(...)` calls).
 
 **Upgrade path**: once upstream `@webgpu/types` v0.2.x ships `?: T | undefined` uniformly (L-P4 widening contract), `ExplicitUndefined<>` can be removed without changing forgeax's public descriptor types.
 
@@ -298,8 +296,7 @@ are the single structural contract every backend applies.
 | Backend | `caps.rayQuery` | Evidence |
 |:--|:--|:--|
 | `rhi-webgpu` (browser / Dawn) | `backend-has-no-ray-query` (W3C WebGPU has no ray tracing feature) | [`ray-query.unit.test.ts`](../rhi-webgpu/src/__tests__/ray-query.unit.test.ts) |
-| `rhi-wgpu` (WebGL2) | `backend-has-no-ray-query` | [`ray-query.unit.test.ts`](../rhi-wgpu/src/__tests__/ray-query.unit.test.ts) |
-| `rhi-null` | `backend-has-no-ray-query` by default; `new RhiNullAdapter({ rayQuery: limits })` simulates support structurally (no tracing) | [`ray-query.unit.test.ts`](../rhi-null/src/__tests__/ray-query.unit.test.ts) |
+| `rhi-null` | `backend-has-no-ray-query` by default; `new RhiNullAdapter({ rayQuery: limits })` simulates support structurally (no tracing) | [`ray-query.unit.test.ts`](../rhi-debug/src/null-adapter/__tests__/ray-query.unit.test.ts) |
 | `rhi-wgpu-native` (Rust, Vulkan/Metal) | Derived from device features + limits; Mesa lavapipe 25.2 exposes `VK_KHR_ray_query` | GPU vs CPU-oracle test in [`acceleration.rs`](../rhi-wgpu-native/src/acceleration.rs) |
 
 No TypeScript backend reaches native wgpu yet, so no TypeScript device reports
@@ -473,7 +470,7 @@ that writes the surface owns the gamut conversion.
 
 ```ts
 // Proposition 1 (progressive disclosure): one import reaches the entire surface.
-import { rhi } from '@forgeax/engine-rhi-webgpu';
+import { rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 // Proposition 2 (established practice): same shape as @webgpu/types descriptors.
 const dr = await rhi.requestDevice();
 if (!dr.ok) {
@@ -522,8 +519,8 @@ LSP hover on any `code` in this `switch` shows the JSDoc anchor + W3C / MDN spec
 ## Related packages
 
 - [`@forgeax/engine-types`](../types) — POD types / enum SSOT.
-- [`@forgeax/engine-rhi-webgpu`](../rhi-webgpu) — WebGPU thin shim impl (M2 introduced).
-- [`@forgeax/engine-runtime`](../engine) — async factory entry (M3 injects `@forgeax/engine-rhi-webgpu`).
+- [`@forgeax/engine-rhi-debug/webgpu-adapter`](../rhi-webgpu) — WebGPU thin shim impl (M2 introduced).
+- [`@forgeax/engine-runtime`](../engine) — async factory entry (M3 injects `@forgeax/engine-rhi-debug/webgpu-adapter`).
 
 ## Upgrade path
 

@@ -1,5 +1,5 @@
-import { createShaderModule, rhi as nullRhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it } from 'vitest';
+import { createShaderModule, rhi as nullRhi } from '../null-adapter/index';
 import {
   concatParts,
   decodeTape,

@@ -637,6 +637,18 @@ export class WaterFluidSimulationSystem {
     return ok(sequence);
   }
 
+  /**
+   * Removes and returns the impulses no frame has taken yet. For a World whose fluid is stepped
+   * elsewhere: the caller carries them to the World that steps it.
+   */
+  takePendingImpulses(instanceId: string): readonly WaterFluidImpulse[] {
+    const instance = this.instances.get(instanceId);
+    if (instance === undefined || instance.pendingImpulses.length === 0) return [];
+    const taken = instance.pendingImpulses;
+    instance.pendingImpulses = [];
+    return taken;
+  }
+
   prepare(
     timeSeconds: number,
     deviceGeneration: number,

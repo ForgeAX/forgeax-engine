@@ -151,6 +151,11 @@ const argsSchema = {
       description:
         'Orthographic drawing sheet (default true): grid, scale bar, extent dimensions, design drawing curves and dimensions, extruded contours and --measure spans',
     },
+    alpha: {
+      type: 'boolean',
+      description:
+        'Make the background of each view PNG transparent (default false): the alpha channel is the exact subject mask, so model.compare and model.turntable key a dark subject on the dark backdrop without a color key. The contact sheet stays opaque',
+    },
     measure: {
       type: 'array',
       maxItems: 16,

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { BLOOM_DOWNSAMPLE_4_WGSL } from '../embedded-wgsl';
 
 const shaderRoot = resolve(import.meta.dirname, '..');
 const tonemap = readFileSync(resolve(shaderRoot, 'tonemap.wgsl'), 'utf8');
@@ -127,6 +128,16 @@ describe('post shader color-domain contract', () => {
     expect(bloomHorizontal).toContain('bloomGaussian');
     expect(filter).toContain('f32(i) + b / weight');
     expect(filter).toContain('return color / total');
+  });
+
+  it('stores the quantized binary16 bloom downsample value to both workgroup tile and storage level', () => {
+    const body = functionBody(codeOnly(BLOOM_DOWNSAMPLE_4_WGSL), 'reduce_bloom');
+    expect(body.match(/let stored = bloomMipPrecision\(color\);/g)).toHaveLength(4);
+    expect(body).toContain('textureStore(level1, vec2<i32>(id.xy), stored);');
+    for (const level of [2, 3, 4]) {
+      expect(body).toContain(`textureStore(level${level}, vec2<i32>(pixel), stored);`);
+    }
+    expect(body).not.toMatch(/textureStore\(level\d+,\s*vec2<i32>\([^)]+\),\s*color\)/);
   });
 
   it('returns display-encoded RGB from both FXAA exits through the dither gate', () => {

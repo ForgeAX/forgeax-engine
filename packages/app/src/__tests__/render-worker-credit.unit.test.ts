@@ -23,6 +23,7 @@ import type {
 } from '../execution/protocol';
 import type { RenderWorkerInput, RenderWorkerOutput } from '../execution/render-worker-protocol';
 import { SourceRenderWorker } from '../execution/source-render-worker';
+import { serializeBridgeResult } from '../internal/browser-remote-bridge';
 import { workerSelection } from './execution-fixtures';
 
 class CreditWorker {
@@ -1447,61 +1448,6 @@ it('uses the App startup budget for child initialization and still bounds a stal
   }
 });
 
-it('forwards the startup pipeline libraries only with the start that supplies them', async () => {
-  vi.stubGlobal('Worker', CreditWorker);
-  const world = new World();
-  const assets = new AssetRegistry({
-    shaderRegistry: new ShaderRegistry({ manifestUrl: undefined }),
-  });
-  const canvas = {} as OffscreenCanvas;
-  const pipelineLibrary = {
-    version: 1 as const,
-    backend: 'webgpu' as const,
-    shaders: [],
-    bindGroupLayouts: [],
-    pipelineLayouts: [],
-    renderPipelines: [],
-    computePipelines: [],
-  };
-  const backgroundPipelineLibrary = { ...pipelineLibrary, shaders: [{ code: '// background' }] };
-  for (const resupplied of [undefined, pipelineLibrary]) {
-    const source = new SourceRenderWorker(
-      world,
-      assets,
-      {
-        kind: 'init',
-        canvas,
-        bootstrapUrl: '',
-        workers: workerSelection({ engine: true, render: true, kernels: false }),
-        startupTimeoutMs: 90_000,
-      },
-      () => {},
-    );
-    try {
-      await source.start(canvas, pipelineLibrary, backgroundPipelineLibrary);
-      expect(CreditWorker.current.init?.pipelineLibrary).toEqual(pipelineLibrary);
-      expect(CreditWorker.current.init?.backgroundPipelineLibrary).toEqual(
-        backgroundPipelineLibrary,
-      );
-      const lost = CreditWorker.current;
-      lost.emit({
-        kind: 'failed',
-        recoverable: true,
-        stage: 'draw',
-        error: { code: 'device-operation-failed', expected: 'live device', hint: 'replace' },
-      });
-      // Replacement carries only what the Host supplies with it; nothing was retained.
-      const background = resupplied === undefined ? undefined : backgroundPipelineLibrary;
-      await source.replace(2, canvas, resupplied, background);
-      expect(CreditWorker.current).not.toBe(lost);
-      expect(CreditWorker.current.init?.pipelineLibrary).toEqual(resupplied);
-      expect(CreditWorker.current.init?.backgroundPipelineLibrary).toEqual(background);
-    } finally {
-      await source.dispose();
-    }
-  }
-});
-
 it('reads remote bounds without advancing a frame and retires pending reads on disposal', async () => {
   vi.stubGlobal('Worker', CreditWorker);
   const world = new World();
@@ -1750,16 +1696,10 @@ it('carries selected inspection fields to the child without adding frame work', 
   await source.start(canvas);
   const worker = CreditWorker.current;
   try {
-    const pending = source.inspectRenderer({
-      fields: ['frame', 'pipelineLibrary'],
-      runtimeRequests: true,
-      pipelineLibraryRequestedOnly: true,
-    });
+    const pending = source.inspectRenderer({ fields: ['frame', 'profile'] });
     const request = inspectionRequest(worker);
-    expect(request.fields).toEqual(['frame', 'pipelineLibrary']);
-    expect(request.runtimeRequests).toBe(true);
-    expect(request.pipelineLibraryRequestedOnly).toBe(true);
-    const value = { frame: inspectedFacts.frame, pipelineLibrary: undefined };
+    expect(request.fields).toEqual(['frame', 'profile']);
+    const value = { frame: inspectedFacts.frame, profile: undefined };
     worker.emit({ ...inspectionReply(request), result: { ok: true, value } });
     expect(await pending).toEqual({ ok: true, value });
     expect(worker.packets).toEqual([]);
@@ -1773,13 +1713,13 @@ it('fences child inspection by request, source, epoch and World without touching
   const worker = CreditWorker.current;
   try {
     let settled = false;
-    const pending = source.inspectRenderer({ pipelineLibrary: true });
+    const pending = source.inspectRenderer({ fields: ['frame'] });
     void pending.then(() => {
       settled = true;
     });
     const request = inspectionRequest(worker);
     expect(request.worldIdentity).toBe(world.identity);
-    expect(request.pipelineLibrary).toBe(true);
+    expect(request.fields).toEqual(['frame']);
     expect(worker.init?.worldIdentity).toBe(world.identity);
     for (const changed of [
       { ...inspectionReply(request), requestId: request.requestId + 1 },
@@ -2030,7 +1970,8 @@ function stalledFrameFixture(frameTimeoutMs: number | null | undefined) {
     );
   };
   const lost = () => messages.filter((message) => message.kind === 'render-lost');
-  return { source, canvas, publish, lost };
+  const faults = () => messages.filter((message) => message.kind === 'fault');
+  return { source, canvas, publish, lost, faults };
 }
 
 it('bounds a GPU frame by the App frame timeout, never sooner than 30 s', async () => {
@@ -2074,4 +2015,116 @@ it('keeps the 30 s GPU completion floor under the default frame timeout and wait
     await unbounded.source.dispose();
     vi.useRealTimers();
   }
+});
+
+it('keeps a terminal Render Worker watchdog fault safe to relay over JSON', async () => {
+  vi.useFakeTimers();
+  const { source, canvas, publish, lost, faults } = stalledFrameFixture(undefined);
+  try {
+    await source.start(canvas);
+    publish();
+    await vi.advanceTimersByTimeAsync(30_001);
+    const loss = lost()[0];
+    if (loss === undefined) throw new Error('The first timeout must request replacement');
+    await source.replace(loss.epoch, canvas);
+    publish();
+    await vi.advanceTimersByTimeAsync(30_001);
+    expect(faults()).toHaveLength(1);
+    expect(serializeBridgeResult({ ok: false, error: faults()[0] })).toMatchObject({
+      ok: false,
+      error: {
+        code: 'render-worker-failed',
+        detail: { stage: 'transport', cause: 'Render Worker frame timed out' },
+      },
+    });
+  } finally {
+    await source.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it('projects frozen GiDiagnostics across inspect-result and configuration-result and clears on disposal', async () => {
+  const { source, canvas, world } = await inspectionOwner();
+  await source.start(canvas);
+  const worker = CreditWorker.current;
+  try {
+    const pendingInspect = source.inspectRenderer({ fields: ['gi'] });
+    const req = inspectionRequest(worker);
+    worker.emit({
+      kind: 'inspect-result',
+      requestId: req.requestId,
+      identity: req.identity,
+      worldIdentity: world.identity,
+      result: {
+        ok: true,
+        value: {
+          gi: {
+            requestedMode: 'lumen-hwrt',
+            effectiveMode: 'lumen-hwrt',
+            gather: 'screen-probe',
+            fallbackReason: null,
+            active: true,
+            activePasses: ['lumen-hwrt.probe-trace'],
+          },
+        },
+      },
+    });
+    expect((await pendingInspect).ok).toBe(true);
+    const activeGi = source.readGiDiagnostics();
+    expect(activeGi).toEqual({
+      requestedMode: 'lumen-hwrt',
+      effectiveMode: 'lumen-hwrt',
+      gather: 'screen-probe',
+      fallbackReason: null,
+      active: true,
+      activePasses: ['lumen-hwrt.probe-trace'],
+    });
+    expect(Object.isFrozen(activeGi)).toBe(true);
+    expect(Object.isFrozen(activeGi?.activePasses)).toBe(true);
+
+    const offPlan = resolveEngineStartup(
+      {
+        settings: { rendering: { gi: { mode: 'lumen-hwrt', gather: 'screen-probe' } } },
+        quality: {
+          base: { kind: 'preset', preset: 'high' },
+          groups: { globalIllumination: 'off' },
+        },
+      },
+      { platform: 'windows', runtime: 'browser' },
+      undefined,
+      2,
+    ).unwrap();
+    const pendingApply = source.applyConfiguration(offPlan, 1);
+    await Promise.resolve();
+    const applyMsg = worker.controls.find((row) => row.kind === 'configuration-apply');
+    if (applyMsg === undefined || applyMsg.kind !== 'configuration-apply')
+      throw new Error('Missing configuration-apply message');
+    worker.emit({
+      kind: 'configuration-result',
+      requestId: applyMsg.requestId,
+      worldIdentity: applyMsg.worldIdentity,
+      revision: applyMsg.plan.revision,
+      gi: {
+        requestedMode: 'off',
+        effectiveMode: 'off',
+        gather: null,
+        fallbackReason: 'disabled-by-config',
+        active: false,
+        activePasses: [],
+      },
+      result: { ok: true, value: undefined },
+    });
+    expect((await pendingApply).ok).toBe(true);
+    expect(source.readGiDiagnostics()).toEqual({
+      requestedMode: 'off',
+      effectiveMode: 'off',
+      gather: null,
+      fallbackReason: 'disabled-by-config',
+      active: false,
+      activePasses: [],
+    });
+  } finally {
+    await source.dispose();
+  }
+  expect(source.readGiDiagnostics()).toBeUndefined();
 });

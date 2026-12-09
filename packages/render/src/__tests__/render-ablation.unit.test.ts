@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import {
-  ablateLocalLights,
   installRenderAblationDevtools,
   parseRenderAblation,
   RenderAblationInvalidError,
@@ -8,17 +7,17 @@ import {
   setRenderAblation,
 } from '../diagnostics/render-ablation';
 
-const point = (id: number, shadowed = false) => ({
+const _point = (id: number, shadowed = false) => ({
   kind: 'point',
   shadowed,
   source: { kind: 'point', id, shadowAtlasLayer: shadowed ? id : -1 },
 });
-const spot = (id: number, shadowed = false) => ({
+const _spot = (id: number, shadowed = false) => ({
   kind: 'spot',
   shadowed,
   source: { kind: 'spot', id, shadowAtlasTile: shadowed ? id : -1 },
 });
-const rect = (id: number) => ({
+const _rect = (id: number) => ({
   kind: 'rect-area',
   shadowed: false,
   source: { kind: 'rect-area', id },
@@ -32,13 +31,6 @@ afterEach(() => {
 describe('render ablation defaults', () => {
   it('is off unless explicitly set', () => {
     expect(renderAblation()).toBeUndefined();
-  });
-
-  it('returns the identical light corpus when nothing is ablated', () => {
-    const local = [point(0, true), spot(1, true), rect(2)];
-    expect(ablateLocalLights(local)).toBe(local);
-    setRenderAblation({ bloom: false });
-    expect(ablateLocalLights(local)).toBe(local);
   });
 
   it('treats all-true settings and full scale as no ablation', () => {
@@ -106,30 +98,6 @@ describe('setRenderAblation', () => {
     expect(Object.isFrozen(renderAblation())).toBe(true);
     setRenderAblation(undefined);
     expect(renderAblation()).toBeUndefined();
-  });
-});
-
-describe('ablateLocalLights', () => {
-  it('keeps the rounded fraction of point and spot lights per kind in roster order', () => {
-    const local = [point(0), point(1), point(2), point(3), spot(4), spot(5), rect(6)];
-    const kept = ablateLocalLights(local, { punctualLights: 0.5 });
-    expect(kept.map((light) => (light.source as { id: number }).id)).toEqual([0, 1, 4, 6]);
-    expect(ablateLocalLights(local, { punctualLights: 0 }).map((l) => l.kind)).toEqual([
-      'rect-area',
-    ]);
-  });
-
-  it('drops shadow sampling with stable per-source copies and leaves the input intact', () => {
-    const local = [point(0, true), spot(1, true), point(2)];
-    const first = ablateLocalLights(local, { shadowSampling: false });
-    const second = ablateLocalLights(local, { shadowSampling: false });
-    expect(first.every((light) => !light.shadowed)).toBe(true);
-    expect(first[0]?.source).toMatchObject({ shadowAtlasLayer: -1, shadowAtlasTile: -1 });
-    expect(first[1]?.source).toMatchObject({ shadowAtlasLayer: -1, shadowAtlasTile: -1 });
-    expect(first[0]?.source).toBe(second[0]?.source);
-    expect(first[2]).toBe(local[2]);
-    expect(local[0]?.shadowed).toBe(true);
-    expect(local[0]?.source).toMatchObject({ shadowAtlasLayer: 0 });
   });
 });
 

@@ -7,16 +7,23 @@
 import type { World } from '@forgeax/engine-ecs';
 import type { KernelError, Result, TextureId } from '@forgeax/engine-render-kernel';
 import type { AssetHandle } from '@forgeax/engine-types';
-import { type ExtractedCloudLayer, extractStandardCloudLayer } from '../cloud/extract';
+import {
+  type CloudLayerExtractionCache,
+  type ExtractedCloudLayer,
+  extractStandardCloudLayer,
+} from '../cloud/extract';
 import {
   CLOUD_KERNEL_FEATURE,
   CLOUD_KERNEL_SHADOW_FEATURE,
   type CloudKernelFeatureHandle,
   type CloudKernelInspection,
   type CloudKernelLayer,
+  type CloudKernelProgramTexture,
   type CloudKernelShadowMap,
 } from '../cloud/kernel-feature';
+import { CloudAtmosphereLighting } from '../cloud/lighting/distant-sky';
 import { VolumetricCloudLayer } from '../components/volumetric-cloud-layer';
+import type { AtmosphereOptics } from '../environment/ground-solar';
 import type { CloudLayerError } from '../errors/cloud';
 
 export interface CloudSyncHostAdapter {
@@ -24,6 +31,8 @@ export interface CloudSyncHostAdapter {
   setFeatureEnabled(name: string, enabled: boolean): boolean;
   /** Uploads the texture asset when needed and returns its kernel texture. */
   resolveCloudTexture(world: World, handle: AssetHandle<'texture'>): TextureId | undefined;
+  /** Whether this device's surface shaders can bind the layer's Beer shadow map. */
+  readonly surfaceCloudShadow: boolean;
 }
 
 export interface CloudSyncSun {
@@ -37,7 +46,13 @@ export type CloudSyncIssue =
   | { readonly kind: 'invalid-layer'; readonly error: CloudLayerError }
   /** A reference texture has no kernel upload yet; the layer waits for it. */
   | { readonly kind: 'texture-pending'; readonly role: string }
-  | { readonly kind: 'feature-failed'; readonly error: KernelError };
+  | { readonly kind: 'feature-failed'; readonly error: KernelError }
+  /**
+   * The layer casts a shadow on surfaces, and this device has too few sampled textures per
+   * shader stage for the lighting layout that binds the map. The layer is drawn; surfaces
+   * stay unshadowed.
+   */
+  | { readonly kind: 'surface-shadow-unsupported' };
 
 export interface CloudSyncStatus {
   readonly active: boolean;
@@ -71,6 +86,7 @@ type SceneLighting = Pick<CloudKernelLayer, 'directionToLight' | 'sunIlluminance
 function programLayer(
   value: Extract<ExtractedCloudLayer, { status: 'program' }>,
   lit: SceneLighting,
+  textures?: readonly CloudKernelProgramTexture[],
 ): CloudKernelLayer {
   return {
     medium: 'program',
@@ -78,6 +94,8 @@ function programLayer(
       identity: value.programIdentity,
       wgsl: value.rendererSource,
       parameters: value.materialParameters,
+      ...(textures !== undefined && textures.length > 0 ? { textures } : {}),
+      ...(value.programSamplerName === undefined ? {} : { samplerName: value.programSamplerName }),
     },
     ...cookedFields(value),
     layoutScaleMeters: 1,
@@ -120,6 +138,7 @@ function cookedFields(extracted: ExtractedCloudLayer): LayerFields {
           biasMeters: settings.biasMeters,
           strength: settings.strength,
           surfaceStrength: settings.surfaceStrength,
+          atmosphereStrength: settings.atmosphereStrength,
         };
   return {
     bottomMeters: extracted.bottomMeters,
@@ -136,6 +155,8 @@ function cookedFields(extracted: ExtractedCloudLayer): LayerFields {
 }
 
 export class EcsCloudSync {
+  private readonly lighting = new CloudAtmosphereLighting();
+  private readonly extraction: CloudLayerExtractionCache = {};
   private handle: CloudKernelFeatureHandle | undefined;
   private enabled = false;
   private shadowEnabled = false;
@@ -146,8 +167,9 @@ export class EcsCloudSync {
     host: CloudSyncHostAdapter,
     sun: CloudSyncSun,
     skyRadiance: readonly [number, number, number] | undefined,
+    atmosphere?: AtmosphereOptics,
   ): void {
-    const layer = this.resolveLayer(world, host, sun, skyRadiance);
+    const layer = this.resolveLayer(world, host, sun, skyRadiance, atmosphere);
     if (layer !== undefined && this.handle === undefined) {
       const created = host.enableCloudLayer();
       if (created.ok) this.handle = created.value;
@@ -166,6 +188,8 @@ export class EcsCloudSync {
       this.enabled = active;
     }
     const map = active ? layer.shadowMap : undefined;
+    if (map?.cast === true && map.surfaceStrength > 0 && !host.surfaceCloudShadow)
+      this.issue ??= { kind: 'surface-shadow-unsupported' };
     const shadow = map !== undefined && (map.lighting || map.cast);
     if (this.shadowEnabled !== shadow) {
       host.setFeatureEnabled(CLOUD_KERNEL_SHADOW_FEATURE, shadow);
@@ -182,6 +206,7 @@ export class EcsCloudSync {
     host: CloudSyncHostAdapter,
     sun: CloudSyncSun,
     skyRadiance: readonly [number, number, number] | undefined,
+    atmosphere?: AtmosphereOptics,
   ): CloudKernelLayer | undefined {
     this.issue = undefined;
     const query = world.query({ read: [VolumetricCloudLayer] });
@@ -201,6 +226,11 @@ export class EcsCloudSync {
     query.value.forEach((row) => {
       layers++;
       const c = row.get(VolumetricCloudLayer);
+      if (layers === 1 && c.enabled && atmosphere !== undefined) {
+        const physical = this.lighting.sample(atmosphere, sun);
+        lit.sunIlluminance = physical.sunIlluminance;
+        lit.skyRadiance = physical.skyRadiance;
+      }
       if (Number(c.material) > 0) {
         cooked = true;
         return;
@@ -253,18 +283,25 @@ export class EcsCloudSync {
           biasMeters: c.shadowDepthBiasMeters,
           strength: c.shadowStrength,
           surfaceStrength: c.surfaceShadowStrength,
+          atmosphereStrength: c.atmosphereShadowStrength,
         },
         diagnosticMode: c.diagnosticMode,
         diagnosticPixel: [c.diagnosticPixelX, c.diagnosticPixelY],
         historyEpoch: c.initializationRevision,
       };
     });
-    if (layers === 0) return undefined;
+    if (layers === 0) {
+      this.extraction.entry = undefined;
+      return undefined;
+    }
     // One layer without a material is the procedural case. Everything else, including several
     // layers, is decided by the extraction contract so its errors are reported as written.
-    if (!cooked && layers === 1) return procedural;
+    if (!cooked && layers === 1) {
+      this.extraction.entry = undefined;
+      return procedural;
+    }
 
-    const extracted = extractStandardCloudLayer(world);
+    const extracted = extractStandardCloudLayer(world, this.extraction);
     if (!extracted.ok) {
       this.issue = { kind: 'invalid-layer', error: extracted.error };
       return undefined;
@@ -272,7 +309,25 @@ export class EcsCloudSync {
     const value = extracted.value;
     if (value === undefined) return undefined;
     const fields = cookedFields(value);
-    if (value.status === 'program') return programLayer(value, lit);
+    if (value.status === 'program') {
+      let programTextures: CloudKernelProgramTexture[] | undefined;
+      if (value.programTextures !== undefined && value.programTextures.length > 0) {
+        programTextures = [];
+        for (const fact of value.programTextures) {
+          const textureId = host.resolveCloudTexture(world, fact.handle);
+          if (textureId === undefined) {
+            this.issue = { kind: 'texture-pending', role: fact.name };
+            return undefined;
+          }
+          programTextures.push({
+            name: fact.name,
+            dimension: fact.dimension,
+            textureId,
+          });
+        }
+      }
+      return programLayer(value, lit, programTextures);
+    }
     if (value.status === 'analytic') {
       return {
         medium: 'analytic',

@@ -100,67 +100,9 @@ export function appliedOutputColorSpace(colorSpace: OutputColorSpace): OutputCol
   return { status: 'applied', requested: colorSpace, effective: colorSpace };
 }
 
-export function outputColorSpaceFallback(
-  observed: OutputColorSpaceFallbackObservation,
-  reported?: string,
-): OutputColorSpaceReport {
-  return {
-    status: 'fallback',
-    requested: 'display-p3',
-    effective: 'srgb',
-    fallback: {
-      code: 'canvas-color-space-unsupported',
-      expected:
-        "a canvas context whose getConfiguration().colorSpace is 'display-p3' after configure",
-      hint:
-        observed === 'configure-rejected'
-          ? 'the backend rejected colorSpace display-p3; output stays sRGB-encoded and sRGB-presented'
-          : 'this backend or host cannot present Display P3; output stays sRGB-encoded and sRGB-presented',
-      detail: {
-        requested: 'display-p3',
-        observed,
-        ...(reported === undefined ? {} : { reported }),
-      },
-    },
-  };
-}
-
-/** Classify the context's reported configuration after a Display-P3 configure. */
-export function observeDisplayP3Configuration(
-  configuration: { readonly colorSpace?: string | undefined } | undefined,
-): OutputColorSpaceReport {
-  if (configuration === undefined) return outputColorSpaceFallback('configuration-absent');
-  if (!('colorSpace' in configuration) || configuration.colorSpace === undefined) {
-    return outputColorSpaceFallback('color-space-absent');
-  }
-  if (configuration.colorSpace !== 'display-p3') {
-    return outputColorSpaceFallback('color-space-mismatch', String(configuration.colorSpace));
-  }
-  return appliedOutputColorSpace('display-p3');
-}
-
-/**
- * Renderer-owned mutable negotiation slot. `requested` is the public choice;
- * `report` is refreshed by every surface configure and read by the record
- * stage to select the Output Transform gamut.
- */
-export interface OutputColorSpaceState {
-  requested: OutputColorSpace;
-  report: OutputColorSpaceReport;
-  /** Canvas composition requested with the surface; fixed for the Renderer's lifetime. */
-  readonly alphaMode: SurfaceAlphaMode;
-}
-
 /**
  * How the page composites the canvas. `'opaque'` (default) ignores the alpha
  * the frame wrote so Standard HDR can use packed `rg11b10ufloat` when
  * supported; `'premultiplied'` blends the canvas over the content behind it.
  */
 export type SurfaceAlphaMode = 'premultiplied' | 'opaque';
-
-export function createOutputColorSpaceState(
-  requested: OutputColorSpace,
-  alphaMode: SurfaceAlphaMode = 'opaque',
-): OutputColorSpaceState {
-  return { requested, report: appliedOutputColorSpace(requested), alphaMode };
-}

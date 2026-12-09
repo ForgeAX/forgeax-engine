@@ -13,6 +13,8 @@ import type {
   KernelBackendKind,
   KernelCullParams,
   KernelCullSummary,
+  KernelMeshDesc,
+  KernelMeshVertexStreamDesc,
   KernelOwnedAssetApi,
 } from '../contract.js';
 import { isByteDynamicSource } from '../dynamic-texture.js';
@@ -261,6 +263,11 @@ export interface NativeAddonModule {
     readonly height: number;
     readonly data: Uint8Array;
   };
+  decodeImageRgbaAsync?: (bytes: Uint8Array) => Promise<{
+    readonly width: number;
+    readonly height: number;
+    readonly data: Uint8Array;
+  }>;
   transcodeKtx2NativeAsync?: (
     bytes: Uint8Array,
     targetFormat: string,
@@ -395,7 +402,7 @@ export function openNativeVideo(
       'kernel-capability-unsupported',
       'openNativeVideo',
       'native AVC decoder export',
-      'rebuild @forgeax/engine-render-kernel native addon',
+      'rebuild @forgeax/engine-native-runtime (`pnpm --filter @forgeax/engine-native-runtime build:native`)',
     );
   try {
     return ok(new Decoder(path, options.loop ?? false));
@@ -409,6 +416,13 @@ export function openNativeVideo(
   }
 }
 
+/**
+ * Returns `true` when Layer 2 C-ABI bindings (`globalThis.__forgeaxNative`) or a
+ * Node `forgeax-native.<platform>-<arch>.node` addon (via workspace build,
+ * `addonPath`, or `FORGEAX_NATIVE_ADDON_PATH`) can be loaded. Published
+ * `@forgeax/engine` npm tarballs ship only the portable WASM RenderKernel and
+ * return `false` unless an explicit or workspace `.node` binary is present.
+ */
 export function isNativeRenderKernelAvailable(addonPath?: string): boolean {
   return loadNativeAddon(addonPath).ok;
 }
@@ -423,7 +437,7 @@ export function loadNativeUiDocumentBinding(
       'kernel-capability-unsupported',
       'loadNativeUiDocumentBinding',
       'NativeUiDocument native export',
-      'rebuild @forgeax/engine-render-kernel native addon with ui-blitz',
+      'rebuild @forgeax/engine-native-runtime (`pnpm --filter @forgeax/engine-native-runtime build:native`) with ui-blitz',
     );
   }
   return ok(addonRes.value.NativeUiDocument);
@@ -439,7 +453,7 @@ export function loadNativeCanvas2DBinding(
       'kernel-capability-unsupported',
       'loadNativeCanvas2DBinding',
       'NativeCanvas2D native export',
-      'rebuild @forgeax/engine-render-kernel native addon with ui-blitz Canvas2D',
+      'rebuild @forgeax/engine-native-runtime (`pnpm --filter @forgeax/engine-native-runtime build:native`) with ui-blitz Canvas2D',
     );
   }
   return ok(addonRes.value.NativeCanvas2D);
@@ -682,7 +696,7 @@ export function decodeNativeImageRgba(
       'kernel-capability-unsupported',
       'decodeNativeImageRgba',
       'decodeImageRgba native export',
-      'rebuild @forgeax/engine-render-kernel native addon',
+      'rebuild @forgeax/engine-native-runtime (`pnpm --filter @forgeax/engine-native-runtime build:native`)',
     );
   }
   try {
@@ -700,6 +714,37 @@ export function decodeNativeImageRgba(
       String(error),
     );
   }
+}
+
+export async function decodeNativeImageRgbaAsync(
+  bytes: Uint8Array,
+  addonPath?: string,
+): Promise<
+  Result<
+    { readonly width: number; readonly height: number; readonly data: Uint8Array },
+    KernelError
+  >
+> {
+  const addonRes = loadNativeAddon(addonPath);
+  if (!addonRes.ok) return addonRes;
+  if (typeof addonRes.value.decodeImageRgbaAsync === 'function') {
+    try {
+      const img = await addonRes.value.decodeImageRgbaAsync(bytes);
+      return ok({
+        width: img.width,
+        height: img.height,
+        data: img.data instanceof Uint8Array ? img.data : new Uint8Array(img.data),
+      });
+    } catch (error) {
+      return kernelErr(
+        'kernel-backend-runtime-error',
+        'decodeNativeImageRgbaAsync',
+        'valid PNG or JPEG image bytes',
+        String(error),
+      );
+    }
+  }
+  return decodeNativeImageRgba(bytes, addonPath);
 }
 
 export interface CreateNativeRenderKernelOptions {
@@ -775,11 +820,19 @@ export class NativeRenderKernel {
     const updateMaterialParams = this.handle.updateMaterialParams?.bind(this.handle);
     const setSkinJoints = this.handle.setSkinJoints?.bind(this.handle);
     this.assets = {
-      createMesh: (desc, vertexBytes, indexBytes) =>
-        this.wrap(
+      supportsSplitVertexStreams: false,
+      createMesh: (desc, vertexBytes, indexBytes) => {
+        const { cleanDesc, interleavedBytes } = reinterleaveStandardMeshStreams(desc, vertexBytes);
+        return this.wrap(
           'createMesh',
-          () => this.handle.createMesh(JSON.stringify(desc), vertexBytes, indexBytes) as MeshId,
-        ),
+          () =>
+            this.handle.createMesh(
+              JSON.stringify(cleanDesc),
+              interleavedBytes,
+              indexBytes,
+            ) as MeshId,
+        );
+      },
       ...(updateMeshVertices === undefined
         ? {}
         : {
@@ -1325,3 +1378,103 @@ export {
   packKernelMeshChannels,
   packKernelSkinnedMeshChannels,
 };
+
+interface SoaAttrField {
+  readonly baseByte: number;
+  readonly strideByte: number;
+  readonly count: number;
+}
+
+function findSoaAttrField(
+  streams: readonly KernelMeshVertexStreamDesc[],
+  location: number,
+  maxComponents: number,
+): SoaAttrField | undefined {
+  for (const s of streams) {
+    for (const a of s.attributes) {
+      if (a.shaderLocation === location) {
+        const comp = a.format === 'float32x2' ? 2 : a.format === 'float32x3' ? 3 : 4;
+        return {
+          baseByte: s.offset + a.offset,
+          strideByte: s.arrayStride,
+          count: Math.min(comp, maxComponents),
+        };
+      }
+    }
+  }
+  return undefined;
+}
+
+function copySoaFieldFloats(
+  view: DataView,
+  byteLen: number,
+  field: SoaAttrField | undefined,
+  vCount: number,
+  out: Float32Array,
+  dstOffset: number,
+): void {
+  if (field === undefined) return;
+  const n = field.count;
+  for (let v = 0; v < vCount; v++) {
+    const srcByte = field.baseByte + v * field.strideByte;
+    if (srcByte + n * 4 > byteLen) break;
+    const dst = v * 12 + dstOffset;
+    for (let c = 0; c < n; c++) {
+      out[dst + c] = view.getFloat32(srcByte + c * 4, true);
+    }
+  }
+}
+
+function applySoaVertexColorFallback(
+  view: DataView,
+  byteLen: number,
+  colField: SoaAttrField | undefined,
+  vCount: number,
+  out: Float32Array,
+): void {
+  if (colField === undefined) return;
+  for (let v = 0; v < vCount; v++) {
+    const dst = v * 12 + 8;
+    if ((out[dst + 3] ?? 1) > 1.5) continue;
+    const srcByte = colField.baseByte + v * colField.strideByte;
+    if (srcByte + colField.count * 4 > byteLen) break;
+    const r = view.getFloat32(srcByte, true);
+    out[dst] = r;
+    out[dst + 1] = colField.count >= 2 ? view.getFloat32(srcByte + 4, true) : r;
+    out[dst + 2] = colField.count >= 3 ? view.getFloat32(srcByte + 8, true) : r;
+    const a = colField.count >= 4 ? view.getFloat32(srcByte + 12, true) : 1;
+    out[dst + 3] = 3.0 + Math.max(0, Math.min(1, a));
+  }
+}
+
+/**
+ * Re-interleaves split SOA static mesh streams back into standard 48B `[pos(3f), norm(3f), uv(2f), tan(4f)]`
+ * layout when a pre-split `MeshAsset` reaches `NativeRenderKernel.assets.createMesh` directly, ensuring both
+ * native rasterization and `SceneAccelerationState` HWRT BLAS builders read valid 48B vertices.
+ */
+export function reinterleaveStandardMeshStreams(
+  desc: KernelMeshDesc,
+  vertexBytes: Uint8Array,
+): { readonly cleanDesc: KernelMeshDesc; readonly interleavedBytes: Uint8Array } {
+  const streams = desc.vertexStreams;
+  if (desc.vertexLayoutId !== 1 || streams === undefined || streams.length === 0) {
+    return { cleanDesc: desc, interleavedBytes: vertexBytes };
+  }
+  const vCount = Math.max(0, desc.vertexCount | 0);
+  const out = new Float32Array(vCount * 12);
+  for (let v = 0; v < vCount; v++) {
+    const d = v * 12;
+    out[d + 4] = 1;
+    out[d + 8] = 1;
+    out[d + 11] = 1;
+  }
+  const view = new DataView(vertexBytes.buffer, vertexBytes.byteOffset, vertexBytes.byteLength);
+  const byteLen = vertexBytes.byteLength;
+  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 0, 3), vCount, out, 0);
+  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 1, 3), vCount, out, 3);
+  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 2, 2), vCount, out, 6);
+  copySoaFieldFloats(view, byteLen, findSoaAttrField(streams, 3, 4), vCount, out, 8);
+  applySoaVertexColorFallback(view, byteLen, findSoaAttrField(streams, 13, 4), vCount, out);
+  const { vertexStreams: _omitted, ...cleanDesc } = desc;
+  return { cleanDesc, interleavedBytes: new Uint8Array(out.buffer) };
+}

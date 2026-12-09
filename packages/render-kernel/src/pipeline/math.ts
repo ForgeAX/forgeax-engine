@@ -1,8 +1,27 @@
 // Allocation-explicit matrix and mesh packing for the unified RenderKernel pipeline.
 // Follows AGENTS.md required-output convention (never defaults `out = new Float32Array(...)`).
 
-/** Column-major WebGPU [0, 1] NDC perspective projection matrix. */
+/** Column-major WebGPU Reverse-Z [1, 0] NDC perspective projection matrix (near -> 1, far -> 0). */
 export function kernelMat4Perspective(
+  fovYRad: number,
+  aspect: number,
+  near: number,
+  far: number,
+  out: Float32Array,
+): Float32Array {
+  const f = 1.0 / Math.tan(fovYRad * 0.5);
+  const nf = 1.0 / (far - near);
+  out.fill(0, 0, 16);
+  out[0] = f / Math.max(aspect, 1e-5);
+  out[5] = f;
+  out[10] = near * nf;
+  out[11] = -1;
+  out[14] = far * near * nf;
+  return out;
+}
+
+/** Column-major WebGPU Standard-Z [0, 1] NDC perspective projection matrix (for shadow maps). */
+export function kernelMat4PerspectiveStandard(
   fovYRad: number,
   aspect: number,
   near: number,
@@ -20,7 +39,7 @@ export function kernelMat4Perspective(
   return out;
 }
 
-/** Column-major WebGPU [0, 1] NDC orthographic projection matrix. */
+/** Column-major WebGPU Standard-Z [0, 1] NDC orthographic projection matrix (for shadow maps). */
 export function kernelMat4Ortho(
   left: number,
   right: number,
@@ -40,6 +59,30 @@ export function kernelMat4Ortho(
   out[12] = -(right + left) * rl;
   out[13] = -(top + bottom) * tb;
   out[14] = near * nf;
+  out[15] = 1;
+  return out;
+}
+
+/** Column-major WebGPU Reverse-Z [1, 0] NDC orthographic projection matrix (near -> 1, far -> 0). */
+export function kernelMat4OrthoReverseZ(
+  left: number,
+  right: number,
+  bottom: number,
+  top: number,
+  near: number,
+  far: number,
+  out: Float32Array,
+): Float32Array {
+  const rl = 1 / (right - left);
+  const tb = 1 / (top - bottom);
+  const nf = 1 / (far - near);
+  out.fill(0, 0, 16);
+  out[0] = 2 * rl;
+  out[5] = 2 * tb;
+  out[10] = nf;
+  out[12] = -(right + left) * rl;
+  out[13] = -(top + bottom) * tb;
+  out[14] = far * nf;
   out[15] = 1;
   return out;
 }
@@ -278,6 +321,28 @@ export function kernelMat4Invert(m: ArrayLike<number>, out: Float32Array): Float
   out[14] = (m31 * b01 - m30 * b03 - m32 * b00) * det;
   out[15] = (m20 * b03 - m21 * b01 + m22 * b00) * det;
   return out;
+}
+
+/**
+ * Derives the aligned DRS internal resolution matching `packages/render/src/pipeline/render-extent.ts`
+ * (`AXIS_ALIGNMENT = 8`), so scene color, depth, velocity, DoF, jitter, and TSR share one exact lattice.
+ */
+export function resolveRenderScaledExtent(
+  surfaceWidth: number,
+  surfaceHeight: number,
+  renderScale: number | undefined,
+): { readonly width: number; readonly height: number } {
+  const w = Math.max(1, surfaceWidth | 0);
+  const h = Math.max(1, surfaceHeight | 0);
+  if (renderScale === undefined || renderScale >= 0.999) {
+    return { width: w, height: h };
+  }
+  const s = Math.max(0.5, Math.min(1, renderScale));
+  if (w < 8 || h < 8) return { width: w, height: h };
+  return {
+    width: Math.max(8, Math.floor((w * s) / 8) * 8),
+    height: Math.max(8, Math.floor((h * s) / 8) * 8),
+  };
 }
 
 /** Packs separate position/normal/uv/tangent streams into 12-float (48B) standard kernel vertices. */

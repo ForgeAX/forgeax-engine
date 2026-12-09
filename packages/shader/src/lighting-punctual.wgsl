@@ -8,6 +8,9 @@
 #ifdef SHEEN_AVAILABLE
 #import forgeax_pbr::sheen::{evaluateDirectSheen}
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+#import forgeax_pbr::clearcoat::{evaluateClearcoatDirect}
+#endif
 
 // @forgeax/engine-shader - lighting-punctual.wgsl
 // (feat-20260523-shader-template-instance-split M5 / T02).
@@ -179,6 +182,11 @@ fn punctualSurfaceHemisphereReaches(
   if (!all(source == vec4<f32>(0.0))) {
     return true;
   }
+#ifdef CLEARCOAT_AVAILABLE
+  if (surface.ms.clearcoat.factor > 0.0 && !(dot(surface.ms.clearcoat.normal, toLight) <= 0.0)) {
+    return true;
+  }
+#endif
   return !(dot(surface.normal, toLight) <= 0.0);
 #endif
 #endif
@@ -243,13 +251,25 @@ fn evalPunctualBodyLobes(
   if (subsurfaceMaterial.enabled) {
     scatter = subsurfaceTransmission(signedNDotL, viewDotLight, 1.0) * colorTimesIntensity * attenuation;
   }
-  let diffuseLit = diffuse * colorTimesIntensity * nDotL * attenuation;
-  let specularLit = specular * (source.energy * specularNDotL) * colorTimesIntensity * attenuation;
+  var diffuseLit = diffuse * colorTimesIntensity * nDotL * attenuation;
+  var specularLit = specular * (source.energy * specularNDotL) * colorTimesIntensity * attenuation;
 #ifdef DIFFUSE_TRANSMISSION_AVAILABLE
-  let transmitted = surface.transmission * thinSurfaceTransmission(signedNDotL, viewDotLight) * colorTimesIntensity * attenuation;
+  var transmitted = surface.transmission * thinSurfaceTransmission(signedNDotL, viewDotLight) * colorTimesIntensity * attenuation;
+#else
+  var transmitted = vec3<f32>(0.0);
+#endif
+#ifdef CLEARCOAT_AVAILABLE
+  if (surface.ms.clearcoat.factor > 0.0) {
+    let cc = evaluateClearcoatDirect(surface.ms.clearcoat, surface.viewDir, source.l, source.energy);
+    scatter = scatter * cc.baseScale;
+    diffuseLit = diffuseLit * cc.baseScale;
+    specularLit = specularLit * cc.baseScale + colorTimesIntensity * (attenuation * cc.coatSpecular);
+    transmitted = transmitted * cc.baseScale;
+  }
+#endif
+#ifdef DIFFUSE_TRANSMISSION_AVAILABLE
   return DirectLobes(scatter + diffuseLit + specularLit + transmitted, diffuseLit, specularLit + transmitted);
 #else
-  // Without the transmission contract every caller passes zero.
   return DirectLobes(scatter + diffuseLit + specularLit, diffuseLit, specularLit);
 #endif
 #endif

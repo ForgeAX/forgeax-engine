@@ -25,6 +25,7 @@ import {
   type Asset,
   type AssetHandle,
   type CatalogEntry,
+  type MaterialDomain,
   type MeshAsset,
   materialGuidText,
   type SceneAsset,
@@ -51,6 +52,7 @@ import {
 } from './workspace-asset-authoring';
 import {
   type EngineWorkspaceAssetFacts,
+  resolveMaterialDomainFromPayload,
   workspaceAssetFacts,
   workspaceAssetKind,
 } from './workspace-asset-facts';
@@ -124,6 +126,8 @@ export interface EngineWorkspaceProject {
   readonly root: string;
   /** Authored source directories, when this workspace has a filesystem project. */
   readonly assetRoots?: readonly string[];
+  /** Mounted read-only `forge.json#assetLibraries` package specifiers. */
+  readonly assetLibraries?: readonly string[];
   readonly name?: string;
   readonly revision?: string;
 }
@@ -2270,21 +2274,8 @@ export async function inspectEngineWorkspaceAsset(
   const entry = entries?.find((entry) => String(entry.guid) === guid);
   if (entries && !entry)
     throw new EngineWorkspaceError('asset-not-found', 'The GUID in the current project catalog');
-  const identity = entry
-    ? {
-        guid,
-        asset: projectEngineWorkspaceAssets([entry])[0],
-        source: {
-          path: entry.sourcePath,
-          ...(entry.publication === undefined
-            ? {}
-            : { publication: structuredClone(entry.publication) }),
-        },
-        ...(entry.publication === undefined
-          ? {}
-          : { publication: structuredClone(entry.publication) }),
-      }
-    : undefined;
+  const identity =
+    entry === undefined ? undefined : workspaceCatalogInspectionIdentity(guid, entry);
   // Neutral catalog kinds remain inspectable even without a runtime loader.
   const kind = entry?.kind ?? 'mesh';
   if (kind === 'cloud-material' || kind === 'cloud-material-instance')
@@ -2299,25 +2290,105 @@ export async function inspectEngineWorkspaceAsset(
   )
     return identity;
   const handle = (await assets.load(guid, kind, signal === undefined ? {} : { signal })).unwrap();
+  const loadedParents: AssetHandle<'material'>[] = [];
   try {
     signal?.throwIfAborted();
+    const materialDomain =
+      kind === 'material'
+        ? await inspectWorkspaceMaterialDomain(
+            assets,
+            handle as AssetHandle<'material'>,
+            loadedParents,
+            signal,
+          )
+        : undefined;
     return {
       ...(identity ?? { guid, asset: { guid, kind } }),
-      ...captureEngineWorkspaceAssetBinding(assets, handle),
+      ...captureEngineWorkspaceAssetBinding(
+        assets,
+        handle,
+        materialDomain === undefined ? undefined : { materialDomain },
+      ),
     };
   } finally {
+    for (let i = loadedParents.length - 1; i >= 0; i -= 1) {
+      const parentHandle = loadedParents[i];
+      if (parentHandle !== undefined) {
+        assets.release(parentHandle);
+      }
+    }
     assets.release(handle);
   }
+}
+
+function workspaceCatalogInspectionIdentity(guid: string, entry: CatalogEntry) {
+  const publication = entry.publication;
+  return {
+    guid,
+    asset: projectEngineWorkspaceAssets([entry])[0],
+    source: {
+      path: entry.sourcePath,
+      ...(publication === undefined ? {} : { publication: structuredClone(publication) }),
+    },
+    ...(publication === undefined ? {} : { publication: structuredClone(publication) }),
+  };
+}
+
+async function inspectWorkspaceMaterialDomain(
+  assets: AssetRegistry,
+  handle: AssetHandle<'material'>,
+  loadedParents: AssetHandle<'material'>[],
+  signal?: AbortSignal,
+): Promise<MaterialDomain | undefined> {
+  let current: unknown = assets.read(handle).unwrap();
+  for (let depth = 0; depth < 16 && current && typeof current === 'object'; depth += 1) {
+    const record = current as Record<string, unknown>;
+    if (typeof record.domain === 'string') return record.domain as MaterialDomain;
+    if (record.lightFunction !== undefined) return 'light-function';
+    const cooked = record.cooked as { resolved?: { domain?: unknown } } | undefined;
+    if (typeof cooked?.resolved?.domain === 'string')
+      return cooked.resolved.domain as MaterialDomain;
+    const parent = record.parent;
+    if (parent === undefined) return 'surface';
+    if (typeof parent === 'number') {
+      const next = assets.read(parent as AssetHandle<'material'>);
+      if (!next.ok) return undefined;
+      current = next.value;
+    } else if (typeof parent === 'string') {
+      const next = await assets.load(parent, 'material', signal === undefined ? {} : { signal });
+      if (!next.ok) return undefined;
+      loadedParents.push(next.value);
+      current = assets.read(next.value).unwrap();
+    } else {
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** Runtime content and its adopted provenance come from the same asset owner. */
 export function captureEngineWorkspaceAssetBinding(
   assets: AssetRegistry,
   handle: AssetHandle,
+  options?: { readonly materialDomain?: MaterialDomain },
 ): EngineWorkspaceAssetBinding {
   const payload = assets.read(handle as AssetHandle<Asset['kind']>).unwrap();
   const source = assets.source(handle).unwrap();
-  const meta = workspaceAssetFacts(payload);
+  const materialDomain =
+    options?.materialDomain ??
+    (payload.kind === 'material'
+      ? resolveMaterialDomainFromPayload(payload, (parent) => {
+          if (typeof parent === 'number') {
+            const read = assets.read(parent as AssetHandle<'material'>);
+            return read.ok ? read.value : undefined;
+          }
+          return undefined;
+        })
+      : undefined);
+  const meta = workspaceAssetFacts(
+    payload,
+    materialDomain === undefined ? undefined : { materialDomain },
+  );
   return {
     ...(source?.publication === undefined
       ? {}

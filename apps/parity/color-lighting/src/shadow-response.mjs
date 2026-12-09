@@ -5,15 +5,14 @@ import { World } from '@forgeax/engine/ecs';
 import { createBoxGeometry } from '@forgeax/engine/geometry';
 import { Camera, Materials, MeshFilter, MeshRenderer, PointLight, PointLightShadow, ShadowParticipation, SpotLight, TONEMAP_LINEAR } from '@forgeax/engine/render';
 import { Transform } from '@forgeax/engine/scene';
-import * as webgpu from '@forgeax/engine/rhi-webgpu';
 import * as THREE from 'three/webgpu';
 import { renderWorldResponse, responseRgb } from '../../../../packages/runtime/src/__tests__/skylight-response.fixture.ts';
 
 const size = 256;
 const recorder = new URLSearchParams(location.search).has('capture')
-  ? (await import('@forgeax/engine/rhi-debug')).attachRecorder(webgpu).unwrap() : undefined;
+  ? (await import('@forgeax/engine/rhi-debug')).kernelDeviceRecorder() : undefined;
 const forgeax = (await createRenderer(document.querySelector('#forgeax'),
-  { rhi: recorder?.backend.rhi ?? webgpu.rhi }, forgeaxBundlerAdapter())).unwrap();
+  recorder ? { gpuDeviceObserver: recorder.observer } : {}, forgeaxBundlerAdapter())).unwrap();
 const three = new THREE.WebGPURenderer({ canvas: document.querySelector('#three'), antialias: false });
 await three.init(); three.setSize(size, size, false);
 three.toneMapping = THREE.NoToneMapping; three.shadowMap.enabled = true;
@@ -103,8 +102,8 @@ function difference(a, b, cameraX) {
 }
 async function capture(draw) {
   if (!recorder) throw new Error('Open with ?capture');
-  const pending = recorder.captureFrame();
-  (await recorder.frameBoundary()).unwrap(); await draw(); (await recorder.frameBoundary()).unwrap();
+  const pending = recorder.recorder.captureFrame();
+  (await recorder.recorder.frameBoundary()).unwrap(); await draw(); (await recorder.recorder.frameBoundary()).unwrap();
   const artifact = (await pending).unwrap();
   const url = URL.createObjectURL(new Blob([artifact.bytes]));
   const link = document.createElement('a'); link.href = url; link.download = 'shadow.rhitape'; link.click();

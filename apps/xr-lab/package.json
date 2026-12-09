@@ -1,0 +1,50 @@
+{
+  "name": "@forgeax/app-xr-lab",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "ForgeaX XR Lab: vendor-neutral OpenXR 1.1 ECS verification suite (Optical Calibration Room, UNC Virtual Pit, ISO 9241-9 3D Fitts' Law & Quad UI, Bowman 3DUI Workbench).",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "forgeax": {
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "XR Lab is a headless/device OpenXR ECS verification suite; bundle sizes are tracked on owning runtime packages."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "Frame pacing is measured on real OpenXR HMD hardware via Tier 2/3 telemetry."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "Dedicated XR verification suite without standalone micro-benchmarks."
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm --filter @forgeax/app-xr-lab test"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "Production OpenXR ECS verification application."
+      }
+    }
+  },
+  "dependencies": {
+    "@forgeax/engine-audio": "workspace:*",
+    "@forgeax/engine-ecs": "workspace:*",
+    "@forgeax/engine-math": "workspace:*",
+    "@forgeax/engine-physics": "workspace:*",
+    "@forgeax/engine-physics-rapier3d": "workspace:*",
+    "@forgeax/engine-render": "workspace:*",
+    "@forgeax/engine-scene": "workspace:*",
+    "@forgeax/engine-xr": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "6.0.3",
+    "vitest": "4.1.12"
+  }
+}

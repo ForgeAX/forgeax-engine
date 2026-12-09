@@ -18,6 +18,7 @@ import {
   DISC_RADIUS,
   LOW_SUN,
   pixelDelta,
+  projectCameraBounds,
   type Roi,
   setAtmosphere,
 } from './solar-atmosphere-calibration.fixture';
@@ -54,7 +55,17 @@ it('keeps sun disc occlusion stable across ordinary Mesh pause and resume redraw
     .unwrap();
   const lease = attachRenderer(renderer, world);
   try {
-    const discRoi: Roi = { centerX: 0.5, centerY: 0.5, halfWidth: 0.1, halfHeight: 0.1 };
+    // Keep discRoi strictly inside the replacement wall's projected face (top edge
+    // ndcY ≈ +0.167) so sub-pixel TAA Halton jitter along the wall silhouette never
+    // enters the ROI while the full 0.03 rad sun disc stays enclosed inside it.
+    const discRoi: Roi = { centerX: 0.5, centerY: 0.5, halfWidth: 0.06, halfHeight: 0.06 };
+    const occluderProjection = projectCameraBounds([0, 0, 0], [1.4, 1.3, 0.275], discRoi, {
+      position: [0, 0.65, 7],
+      fov: Math.PI / 3,
+      near: 0.1,
+      far: 40,
+    });
+    expect(occluderProjection.containsRoi).toBe(true);
     // Keep the original wall out of the view, then use the recipe's default
     // replacement wall on the low-sun ray. Matched radius-zero/radius-nonzero
     // pairs isolate the authored disc contribution from unrelated geometry.

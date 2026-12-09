@@ -164,8 +164,12 @@ held for a group swap, always stay; `inspect().budgets` reports `overBudget`
 when they alone exceed it. Cells that are only kept prepared stay nearest first
 while they fit, and the rest are unloaded and marked `cell(id).evicted`; they
 return when they fit or must be shown. `inspect().evictions` counts loaded
-cells unloaded this way. A cell's size is known after its first load, so an
-unmeasured cell may be loaded once and then evicted.
+cells unloaded this way. A cell's size is known after its first load. Until
+then it is admitted as if it weighed as much as the heaviest cell the layer has
+loaded, and before any cell of the layer has been weighed only the nearest
+prepared-only cell is loaded at a time. A first visit therefore stays inside
+the budget unless a cell is heavier than every cell seen before it; that cell
+is loaded once and then evicted.
 
 Cells that name the same `replaces` cell form its replacement group. When any
 of them comes inside its active radius, all of them are prepared while the
@@ -761,7 +765,7 @@ the live App surface does not grow a second replay cache or inspection API.
 
 ## WebGPU stub
 
-`createApp(canvas, { gpuStub: profile })` installs the `rhi-webgpu` WebGPU stub
+`createApp(canvas, { gpuStub: profile })` installs App's WebGPU stub (`installWebGpuStub`)
 in the main realm before capability probing and forwards the same profile to the
 Engine and Render Worker realms, which install it before creating a Renderer.
 Execution selection treats Worker WebGPU as available. The App keeps the ordinary
@@ -1573,7 +1577,7 @@ most every 100 ms, so the stub and a real GPU report the same work.
 |:--|:--|:--|
 | `engine-code` | Generated host module start (the cover counts page script bytes before it) | 1 |
 | `workers` | Engine Worker spawn/start, Renderer creation, Render Worker start | workers and renderers started |
-| `downloads` | Every package read (catalog, Pack, artifact, Bundle range, loader binary) and the pipeline library document | files; bytes from `Content-Length` (transfer size) |
+| `downloads` | Every package read (catalog, Pack, artifact, Bundle range, loader binary) | files; bytes from `Content-Length` (transfer size) |
 | `assets` | Every new `AssetRegistry.load` (decode, programs and adoption included) | assets loaded |
 | `pipelines` | Pipeline-library preparation (whole batch upfront) and every async pipeline compilation | pipelines compiled |
 | `scene` | Plugin bootstrap, root activation and World commit | 1 per realm creation |
@@ -1939,35 +1943,8 @@ complete WeChat project/RHI/UI/Worker target is qualified. See
 
 ## Renderer inspection through public App eval
 
-`inspectRenderer({pipelineLibraryCollection:true})` starts an explicit route retention
-scope on the current Renderer generation; `false` releases it. Inspection reports
-`pipelineLibraryCollecting`. A device change or disposal ends the scope, so collectors
-must verify that it is still active before declaring a full current-device route.
-The option is diagnostic and is not enabled during ordinary play.
-
-Startup/background libraries retain immutable realm-local source owners; transport
-borrows the portable full-text representation. Receiving realms keep raw strings
-whole without runtime fragmentation or eager source hashing. No cross-Worker string
-sharing is assumed. A startup `pipelineLibrary`
-remains owned by the Host and the active Renderer.
-With a Render Worker, the Engine Worker forwards it during initialization and
-retains only the remaining startup facts. The Host resupplies the library for
-Renderer replacement and World rebuild, so releasing the Engine Worker's copy
-does not remove recovery input. A failed or disposed child startup releases its
-one-shot forwarding field as well.
-
 `app.remoteEval` executes in the selected Engine realm. Its `execution` root
-exposes `inspectRenderer({ signal?, fields?, pipelineLibrary?, pipelineLibraryLimits?, pipelineLibraryRequestedOnly?, runtimeRequests? })` (type `ExecutionRendererInspectionContext`):
-
-`pipelineLibraryLimits` travels through the existing inspection request to the
-single export action, including independent Render Workers. Its failure retains the
-structured cause and does not change ordinary drawing or device recovery. A complete
-export includes `pipelineLibraryPolicy` so a consumer can declare a matching finite
-input policy. `pipelineLibraryRequestedOnly` travels the same way and selects only
-recipes the renderer asked for in this session.
-
-`runtimeRequests:true` selects cached bounded demand history and omits the legacy
-full pending recipe list, avoiding uncached Shader hashing in this incident read.
+exposes `inspectRenderer({ signal?, fields? })` (type `ExecutionRendererInspectionContext`):
 
 ```js
 return await execution.inspectRenderer();
@@ -1979,10 +1956,10 @@ its existing child transport with request, World, source and epoch fences.
 Unavailable, cancelled, lost or disposed sessions fail explicitly. Reading does
 not draw, release credit, enable recording or change execution placement. Clone
 failure is returned, never filtered into a partial successful inspection.
-An explicit `fields: ['state', 'frame', 'pipelineLibrary']` selects those actual
+An explicit `fields: ['state', 'frame', 'profile']` selects those actual
 owner fields before structured cloning and child transport. The return type is
 the corresponding `Pick<RenderInspection, K>`; omission keeps the complete
-snapshot. Use this bounded counter read for whole-session pipeline diagnostics
+snapshot. Use this bounded read
 instead of repeatedly cloning unrelated scene and resource inventories.
 Failures use the closed AppError `app-renderer-inspection-unavailable` with
 canonical guidance and `detail.reason`/`cause`; they are returned to the observer,
@@ -2009,8 +1986,6 @@ already completed successfully; early observation/prefix failures still drain
 both promises before closing video frames or retiring the receipt.
 
 `rhiCapture.captureFrame()` artifacts include `submittedFrame`. The App awaits the issued receipt completion for the recorded generation before publishing a capture. Missing submissions or retired generations remain unavailable; a prior `lastReceipt` never certifies a new capture.
-
-`createApp(canvas, { backgroundPipelineLibrary, backgroundPipelineLibraryConcurrency })` sets how many native requests of the background library stay outstanding. The value is an integer from 1 to 4 and travels with the App options to the Renderer's background prepare; omission keeps the hardware-based default. It is not clamped: an out-of-range value is rejected by the RHI and reported through the background failure path, while the renderer stays alive.
 
 `createApp(canvas, { dynamicGeometryMeshBudgetBytes })` forwards the explicit retained dynamic mesh byte budget to Render. It remains POD through Engine and Render Worker startup; omission retains 64 MiB. Render validates positive safe integers up to 512 MiB and owns admission, fence retirement, and recovery.
 

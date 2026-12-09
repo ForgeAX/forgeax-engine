@@ -95,6 +95,7 @@ export {
 } from './web-host/text-decoder.js';
 export {
   createVfsOkResponse,
+  createVfsRangeResponse,
   decodeBase64ToBytes,
   guessMimeType,
   hasNativeCliFlag,

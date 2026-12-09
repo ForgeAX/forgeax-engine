@@ -84,7 +84,7 @@ const checkpoint = async (name) => {
   if (hold > 0) { const end = performance.now() + hold; while (performance.now() < end) { pump(); await delay(5); } }
 };
 try {
-  renderer = (await createRenderer(window.canvas, { rhi: window.rhi }, { shaderManifestUrl })).unwrap();
+  renderer = (await createRenderer(window.canvas, {}, { shaderManifestUrl })).unwrap();
   const lease = renderer.attach(world).unwrap();
   const context = window.canvas.getContext('webgpu');
   const errors = [];

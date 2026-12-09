@@ -1,4 +1,4 @@
-import { err, type MaterialSurfacePassKind, ok, type Result } from '@forgeax/engine-types';
+import type { MaterialSurfacePassKind } from '@forgeax/engine-types';
 import type { GpuDrivenLaneReason, PersistentRenderSceneInspection } from '../inspection-types';
 
 type SurfaceDirectCommandObservation = {
@@ -42,17 +42,6 @@ export interface SurfaceGpuIndirectParameters {
   readonly firstInstance: number;
 }
 
-export type SurfaceGpuIndirectReadbackErrorCode =
-  | 'indirect-readback-metadata-mismatch'
-  | 'indirect-readback-truncated';
-
-export interface SurfaceGpuIndirectReadbackError {
-  readonly code: SurfaceGpuIndirectReadbackErrorCode;
-  readonly expected: string;
-  readonly hint: string;
-  readonly actual: unknown;
-}
-
 export type SurfaceCommandObservation =
   | SurfaceDirectCommandObservation
   | SurfaceIndirectCommandObservation;
@@ -88,85 +77,6 @@ export interface SurfaceGpuMemberReadback {
   readonly recording: SurfaceGpuReadbackSnapshot;
   readonly memberIds: readonly string[];
   readonly indirectParameters?: readonly SurfaceGpuIndirectParameters[];
-}
-
-/** Decode only ranges recorded by the Surface submission owner. */
-export function decodeSurfaceIndirectParameters(input: {
-  readonly bytes: ArrayBuffer;
-  readonly byteOffset: number;
-  readonly byteLength: number;
-  readonly indirectBufferIdentity: number;
-  readonly recording: SurfaceGpuReadbackSnapshot;
-}): Result<readonly SurfaceGpuIndirectParameters[], SurfaceGpuIndirectReadbackError> {
-  const ranges = input.recording.passes.flatMap((pass) =>
-    pass.ranges.map((range) => ({ pass: pass.pass, ...range })),
-  );
-  if (
-    input.byteOffset < 0 ||
-    input.byteLength < 0 ||
-    input.byteOffset + input.byteLength > input.bytes.byteLength
-  ) {
-    return err({
-      code: 'indirect-readback-truncated',
-      expected: 'the indirect readback range is contained by the mapped buffer',
-      hint: 'retain the complete GPU indirect command copy before mapping it',
-      actual: {
-        byteOffset: input.byteOffset,
-        byteLength: input.byteLength,
-        bufferBytes: input.bytes.byteLength,
-      },
-    });
-  }
-  const values = new DataView(input.bytes, input.byteOffset, input.byteLength);
-  const decoded: SurfaceGpuIndirectParameters[] = [];
-  for (const range of ranges) {
-    if (range.indirectBufferIdentity !== input.indirectBufferIdentity) {
-      return err({
-        code: 'indirect-readback-metadata-mismatch',
-        expected: 'every Surface indirect range names the copied indirect buffer',
-        hint: 'discard the readback and wait for the matching resource generation',
-        actual: {
-          pass: range.pass,
-          expectedBufferIdentity: input.indirectBufferIdentity,
-          actualBufferIdentity: range.indirectBufferIdentity,
-        },
-      });
-    }
-    const offset = range.indirectOffset;
-    if (
-      !Number.isInteger(offset) ||
-      offset < 0 ||
-      offset % 4 !== 0 ||
-      offset + 20 > values.byteLength
-    ) {
-      return err({
-        code: 'indirect-readback-truncated',
-        expected: 'each indirect range is a 20-byte aligned command inside the copied buffer',
-        hint: 'discard truncated selector readback instead of publishing partial draw parameters',
-        actual: { pass: range.pass, indirectOffset: offset, readbackBytes: values.byteLength },
-      });
-    }
-    const indexed = range.kind === 'draw-indexed-indirect';
-    decoded.push(
-      Object.freeze({
-        sequence: input.recording.sequence,
-        frameId: input.recording.frameId,
-        deviceGeneration: input.recording.deviceGeneration,
-        resourceGeneration: input.recording.resourceGeneration,
-        viewIdentity: input.recording.viewIdentity as 'main:0',
-        pass: range.pass,
-        kind: range.kind,
-        indirectBufferIdentity: range.indirectBufferIdentity,
-        indirectOffset: offset,
-        count: values.getUint32(offset, true),
-        first: values.getUint32(offset + 8, true),
-        instanceCount: values.getUint32(offset + 4, true),
-        baseVertex: indexed ? values.getInt32(offset + 12, true) : 0,
-        firstInstance: values.getUint32(indexed ? offset + 16 : offset + 12, true),
-      }),
-    );
-  }
-  return ok(Object.freeze(decoded));
 }
 
 interface SurfacePassRecording {

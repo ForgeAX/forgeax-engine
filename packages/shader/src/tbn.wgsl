@@ -57,18 +57,87 @@ fn perturbBumpNormal(
   return normalize(perturbed);
 }
 
+fn safeNormalizeNormal(v : vec3<f32>) -> vec3<f32> {
+  let len2 = dot(v, v);
+  return select(vec3<f32>(0.0, 1.0, 0.0), v * inverseSqrt(len2), len2 > 1e-12);
+}
+
+// Mikkelsen / Schuler screen-space derivative cotangent frame fallback when
+// explicit vertex tangents are absent or degenerate.
+fn perturbNormalArb(
+  dposDx : vec3<f32>,
+  dposDy : vec3<f32>,
+  duvDx : vec2<f32>,
+  duvDy : vec2<f32>,
+  normalWS : vec3<f32>,
+  tn : vec3<f32>,
+) -> vec3<f32> {
+  let n0 = safeNormalizeNormal(normalWS);
+  let frameSign = select(-1.0, 1.0, dot(cross(dposDx, dposDy), n0) >= 0.0);
+  let q1perp = cross(dposDy, n0) * frameSign;
+  let q0perp = cross(n0, dposDx) * frameSign;
+  let t = q1perp * duvDx.x + q0perp * duvDy.x;
+  let b = q1perp * duvDx.y + q0perp * duvDy.y;
+  let det = max(dot(t, t), dot(b, b));
+  if (det <= 1e-12) {
+    return n0;
+  }
+  let scale = inverseSqrt(det);
+  let perturbed = t * (tn.x * scale) + b * (tn.y * scale) + n0 * tn.z;
+  let len2 = dot(perturbed, perturbed);
+  return select(n0, perturbed * inverseSqrt(len2), len2 > 1e-12);
+}
+
 // Build the TBN basis from interpolated world-space normal + per-vertex
 // tangent (xyz with handedness sign in .w), then transform a tangent-space
 // normal `tn` into world-space. Re-normalises the input world normal +
-// re-orthogonalises the tangent against the normal so that small interpolation
-// drift across triangle barycentrics does not skew the basis.
+// re-orthogonalises the tangent against the normal, keeping explicit decoding
+// active across mirrored UV seams (`abs(worldTangent.w) > 1e-4`) and guarding
+// degenerate tangents via `inverseSqrt`.
 fn applyTBN(
   worldNormal  : vec3<f32>,
   worldTangent : vec4<f32>,
   tn           : vec3<f32>,
 ) -> vec3<f32> {
-  let n0 = normalize(worldNormal);
-  let t0 = normalize(worldTangent.xyz - dot(worldTangent.xyz, n0) * n0);
-  let b0 = cross(n0, t0) * worldTangent.w;
-  return normalize(t0 * tn.x + b0 * tn.y + n0 * tn.z);
+  let n0 = safeNormalizeNormal(worldNormal);
+  if (abs(worldTangent.w) > 1e-4) {
+    let tProj = worldTangent.xyz - dot(worldTangent.xyz, n0) * n0;
+    let tLen2 = dot(tProj, tProj);
+    if (tLen2 > 1e-10) {
+      let t0 = tProj * inverseSqrt(tLen2);
+      let bSign = select(-1.0, 1.0, worldTangent.w >= 0.0);
+      let b0 = cross(n0, t0) * bSign;
+      let perturbed = t0 * tn.x + b0 * tn.y + n0 * tn.z;
+      let len2 = dot(perturbed, perturbed);
+      return select(n0, perturbed * inverseSqrt(len2), len2 > 1e-12);
+    }
+  }
+  return n0;
+}
+
+// Explicit vertex TBN with automatic Mikkelsen/Schuler derivative fallback when
+// vertex tangents are absent or degenerate across a triangle.
+fn applyTBNOrDerivatives(
+  worldNormal  : vec3<f32>,
+  worldTangent : vec4<f32>,
+  dposDx       : vec3<f32>,
+  dposDy       : vec3<f32>,
+  duvDx        : vec2<f32>,
+  duvDy        : vec2<f32>,
+  tn           : vec3<f32>,
+) -> vec3<f32> {
+  let n0 = safeNormalizeNormal(worldNormal);
+  if (abs(worldTangent.w) > 1e-4) {
+    let tProj = worldTangent.xyz - dot(worldTangent.xyz, n0) * n0;
+    let tLen2 = dot(tProj, tProj);
+    if (tLen2 > 1e-10) {
+      let t0 = tProj * inverseSqrt(tLen2);
+      let bSign = select(-1.0, 1.0, worldTangent.w >= 0.0);
+      let b0 = cross(n0, t0) * bSign;
+      let perturbed = t0 * tn.x + b0 * tn.y + n0 * tn.z;
+      let len2 = dot(perturbed, perturbed);
+      return select(n0, perturbed * inverseSqrt(len2), len2 > 1e-12);
+    }
+  }
+  return perturbNormalArb(dposDx, dposDy, duvDx, duvDy, n0, tn);
 }

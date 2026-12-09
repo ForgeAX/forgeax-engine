@@ -1,8 +1,15 @@
-// SMAA 1x Medium shaders and lookup bytes (Area 80x80 RG8, Search 66x33 R8),
+// SMAA 1x Medium lookup bytes (Area 80x80 RG8, Search 66x33 R8),
 // adapted from SMAA v2.8 / Three.js SMAAPass (MIT license).
-// Single authority consumed by both `SmaaKernelFeature` and Three.js Direct `SMAANode`.
+// Shader sources are re-exported from `@forgeax/engine-shader` (single WGSL authority).
 
 import { decodeBase64 } from '@forgeax/engine-types';
+
+export {
+  SMAA_BLEND_ENCODE_WGSL,
+  SMAA_BLEND_PASS_WGSL,
+  SMAA_EDGES_WGSL,
+  SMAA_WEIGHTS_WGSL,
+} from '@forgeax/engine-shader';
 
 const SMAA_AREA_ENCODED =
   '*44,Hw*82,Hw*127,D8ACg*79,D8ACg*124,BmAD8AAw*76,BmAD8AAw*122,cgBcAC0AAQ*74,cgBcAC0AAQ*119,HgAagB' +
@@ -102,148 +109,3 @@ export function buildSmaaLookupData(): { readonly area: Uint8Array; readonly sea
     search: expandEncodedLut(SMAA_SEARCH_ENCODED),
   };
 }
-
-const SMAA_FULLSCREEN_VS = /* wgsl */ `
-struct SmaaVsOut {
-  @builtin(position) position: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> SmaaVsOut {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return SmaaVsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
-}
-`;
-
-/** Pass 1: SMAA 1x Medium color edge detection with discard-driven stencil mask write. */
-export const SMAA_EDGES_WGSL = /* wgsl */ `
-${SMAA_FULLSCREEN_VS}
-@group(0) @binding(0) var smaa_source: texture_2d<f32>;
-
-fn smaa_color(uv: vec2<f32>, size: vec2<i32>) -> vec3<f32> {
-  let p = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - 1);
-  return textureLoad(smaa_source, p, 0).rgb;
-}
-
-fn smaa_delta(a: vec3<f32>, b: vec3<f32>) -> f32 {
-  let d = abs(a - b);
-  return max(max(d.r, d.g), d.b);
-}
-
-@fragment
-fn fs_main(in: SmaaVsOut) -> @location(0) vec4<f32> {
-  let size = vec2<i32>(textureDimensions(smaa_source));
-  let dx = vec2<f32>(dpdx(in.uv.x), 0.0);
-  let dy = vec2<f32>(0.0, dpdy(in.uv.y));
-  let uv = in.uv;
-  let c = smaa_color(uv, size);
-  let d = vec2<f32>(smaa_delta(c, smaa_color(uv - dx, size)), smaa_delta(c, smaa_color(uv - dy, size)));
-  var edge = step(vec2<f32>(0.1), d);
-  if (dot(edge, vec2<f32>(1.0)) == 0.0) { discard; }
-  let opposite = vec2<f32>(smaa_delta(c, smaa_color(uv + dx, size)), smaa_delta(c, smaa_color(uv + dy, size)));
-  let distant = vec2<f32>(smaa_delta(c, smaa_color(uv - 2.0 * dx, size)), smaa_delta(c, smaa_color(uv - 2.0 * dy, size)));
-  let contrast = max(max(d, opposite), distant);
-  edge *= step(vec2<f32>(0.5 * max(contrast.x, contrast.y)), d);
-  if (dot(edge, vec2<f32>(1.0)) == 0.0) { discard; }
-  return vec4<f32>(edge, 0.0, 0.0);
-}
-`;
-
-/** Pass 2: SMAA 1x Medium blending weight calculation (stencil-masked to detected edge pixels). */
-export const SMAA_WEIGHTS_WGSL = /* wgsl */ `
-${SMAA_FULLSCREEN_VS}
-@group(0) @binding(0) var smaa_edges: texture_2d<f32>;
-@group(0) @binding(1) var smaa_sampler: sampler;
-@group(0) @binding(2) var smaa_area_tex: texture_2d<f32>;
-@group(0) @binding(3) var smaa_search_tex: texture_2d<f32>;
-
-fn smaa_edge(uv: vec2<f32>) -> vec2<f32> {
-  return textureSampleLevel(smaa_edges, smaa_sampler, uv, 0.0).rg;
-}
-
-fn smaa_search_length(e: vec2<f32>, positive: bool) -> f32 {
-  let uv = vec2<f32>(select(0.0, 0.5, positive) + 0.5 * e.x, e.y);
-  let size = vec2<i32>(textureDimensions(smaa_search_tex));
-  let p = clamp(vec2<i32>(uv * vec2<f32>(size)), vec2<i32>(0), size - 1);
-  return 255.0 * textureLoad(smaa_search_tex, p, 0).r;
-}
-
-fn smaa_search(start: vec2<f32>, vertical: bool, positive: bool, pixel: vec2<f32>) -> f32 {
-  let axis = select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vertical);
-  let direction = select(-1.0, 1.0, positive);
-  var uv = start;
-  var e = vec2<f32>(0.0, 1.0);
-  for (var i = 0; i < 8; i++) {
-    let sampled = smaa_edge(uv);
-    e = select(sampled, sampled.gr, vertical);
-    uv += 2.0 * direction * axis * pixel;
-    if (e.y <= 0.8281 || e.x != 0.0) { break; }
-  }
-  let coordinate = select(uv.x, uv.y, vertical);
-  let step_size = select(pixel.x, pixel.y, vertical);
-  return coordinate + direction * step_size * (smaa_search_length(e, positive) - 3.25);
-}
-
-fn smaa_area_lookup(distance: vec2<f32>, crossing: vec2<f32>) -> vec2<f32> {
-  let p = 16.0 * floor(4.0 * crossing + 0.5) + sqrt(abs(distance));
-  return textureSampleLevel(smaa_area_tex, smaa_sampler, (p + 0.5) / 80.0, 0.0).rg;
-}
-
-@fragment
-fn fs_main(in: SmaaVsOut) -> @location(0) vec4<f32> {
-  let pixel = 1.0 / vec2<f32>(textureDimensions(smaa_edges));
-  let uv = in.uv;
-  let e = textureLoad(smaa_edges, vec2<i32>(in.position.xy), 0).rg;
-  var result = vec4<f32>(0.0);
-  if (e.g > 0.0) {
-    let left = smaa_search(uv + pixel * vec2<f32>(-0.25, -0.125), false, false, pixel);
-    let right = smaa_search(uv + pixel * vec2<f32>(1.25, -0.125), false, true, pixel);
-    let y = uv.y - 0.25 * pixel.y;
-    let crossing = vec2<f32>(smaa_edge(vec2<f32>(left, y)).r, smaa_edge(vec2<f32>(right + pixel.x, y)).r);
-    let a = smaa_area_lookup((vec2<f32>(left, right) - uv.x) / pixel.x, crossing);
-    result.r = a.x;
-    result.g = a.y;
-  }
-  if (e.r > 0.0) {
-    let top = smaa_search(uv + pixel * vec2<f32>(-0.125, -0.25), true, false, pixel);
-    let bottom = smaa_search(uv + pixel * vec2<f32>(-0.125, 1.25), true, true, pixel);
-    let x = uv.x - 0.25 * pixel.x;
-    let crossing = vec2<f32>(smaa_edge(vec2<f32>(x, top)).g, smaa_edge(vec2<f32>(x, bottom + pixel.y)).g);
-    let a = smaa_area_lookup((vec2<f32>(top, bottom) - uv.y) / pixel.y, crossing);
-    result.b = a.x;
-    result.a = a.y;
-  }
-  return result;
-}
-`;
-
-/** Pass 3: SMAA 1x Medium neighborhood blending. */
-export const SMAA_BLEND_PASS_WGSL = /* wgsl */ `
-${SMAA_FULLSCREEN_VS}
-@group(0) @binding(0) var smaa_source: texture_2d<f32>;
-@group(0) @binding(1) var smaa_weights: texture_2d<f32>;
-
-fn smaa_weight(p: vec2<i32>) -> vec4<f32> {
-  let dims = vec2<i32>(textureDimensions(smaa_weights)) - 1;
-  return textureLoad(smaa_weights, clamp(p, vec2<i32>(0), dims), 0);
-}
-
-@fragment
-fn fs_main(in: SmaaVsOut) -> @location(0) vec4<f32> {
-  let p = vec2<i32>(in.position.xy);
-  let current = smaa_weight(p);
-  let a = vec4<f32>(
-    current.r,
-    smaa_weight(p + vec2<i32>(0, 1)).g,
-    current.b,
-    smaa_weight(p + vec2<i32>(1, 0)).a,
-  );
-  let color = textureLoad(smaa_source, p, 0);
-  if (dot(a, vec4<f32>(1.0)) < 0.00001) { return color; }
-  var offset = vec2<f32>(select(-a.b, a.a, a.a > a.b), select(-a.r, a.g, a.g > a.r));
-  if (abs(offset.x) > abs(offset.y)) { offset.y = 0.0; } else { offset.x = 0.0; }
-  let dims = vec2<i32>(textureDimensions(smaa_source)) - 1;
-  let q = clamp(p + vec2<i32>(sign(offset)), vec2<i32>(0), dims);
-  return mix(color, textureLoad(smaa_source, q, 0), max(abs(offset.x), abs(offset.y)));
-}
-`;

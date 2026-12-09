@@ -413,7 +413,7 @@ describe('Batch 2 visual parity fixes (tangent+color, custom LightingModel)', ()
       'let _lm_fin_out = forgeax_tsl_lm_finish(sheen_direct, sheen_indirect, outgoing_lit);',
     );
     expect(wgsl).toContain(
-      'let sheen_irr = hemi * sky_i + select(vec3<f32>(0.0), env_irr_out, has_env);',
+      'let sheen_irr = select(base_hemi_irr, env_irr_out + select(vec3<f32>(0.0), hemi * sky_i * (1.0 - probe_blend),',
     );
     expect(wgsl).not.toMatch(/\bnull\b/);
 

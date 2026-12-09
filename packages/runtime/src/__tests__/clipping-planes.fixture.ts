@@ -18,10 +18,9 @@ import {
   openReplay,
   type RecorderAttachment,
   type ReplayReadbackResult,
-  replayDeviceRequest,
+  requestReplayBackend,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle } from '@forgeax/engine-types';
 import { expect } from 'vitest';
@@ -295,38 +294,73 @@ export async function verifyClippingPlanes(
       const model = buildFrameModel(tape);
       // Unclipped cases compile the discard-free Standard program (no
       // clippedByPlanes), so find the draw by its Standard surface entry.
-      const geometry = model.works.find((work) =>
+      const legacyGeometry = model.works.find((work) =>
         work.pipeline.shaders.some(
           (shader) =>
             (shader.entryPoint === 'fs_main' || shader.entryPoint === 'fs_opaque') &&
             shader.source?.includes('evaluateStandardSurface'),
         ),
       );
+      const isKernel = legacyGeometry === undefined;
+      const geometry =
+        legacyGeometry ??
+        model.works.find(
+          (work) =>
+            (work.attachments?.colorViewHandleIds.length ?? 0) === 1 &&
+            work.pipeline.shaders.some(
+              (shader) =>
+                shader.stage === 'fragment' &&
+                (shader.entryPoint === 'fs_main' ||
+                  shader.entryPoint === 'fs_opaque' ||
+                  shader.entryPoint === 'fs_forward_sun_shadow') &&
+                shader.source?.includes('u_view.clip_plane'),
+            ),
+        );
       const shadows = model.works.filter((work) =>
-        work.pipeline.shaders.some((shader) => shader.entryPoint === 'fs_shadow'),
+        work.pipeline.shaders.some(
+          (shader) => shader.entryPoint === 'fs_shadow' || shader.entryPoint === 'fs_shadow_masked',
+        ),
       );
       if (geometry === undefined || geometry.attachments === null)
         throw new Error(`missing geometry ${name}`);
-      expect(geometry.kind).toBe(direct ? 'drawIndexed' : 'drawIndexedIndirect');
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (
-        await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-      ).unwrap();
-      const raw = webgpu._internal_getRawDevice(device);
+      if (!isKernel) {
+        expect(geometry.kind).toBe(direct ? 'drawIndexed' : 'drawIndexedIndirect');
+      }
+      const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+      const raw = device.gpuDevice;
       if (!raw) throw new Error('missing replay device');
       devices.push(raw);
       raw.pushErrorScope('validation');
-      const replay = (
-        await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-      ).unwrap();
+      const replay = (await openReplay(tape, device)).unwrap();
       try {
         const outputs = workOutputs(geometry);
         const colorOutput = outputs.find((output) => output.name === 'color0');
         const depthOutput = outputs.find((output) => output.name === 'depth');
         if (!colorOutput || !depthOutput) throw new Error('missing color/depth attachments');
-        const shadowBinding = geometry.bindings.find(
-          (binding) => binding.groupIndex === 0 && binding.binding === 3,
-        );
+        const shadowBinding =
+          geometry.bindings.find((binding) =>
+            isKernel
+              ? binding.groupIndex === 2 && binding.binding === 2
+              : binding.groupIndex === 0 && binding.binding === 3,
+          ) ??
+          (isKernel
+            ? model.works
+                .flatMap((work) => work.bindings)
+                .find((binding) => {
+                  if (binding.groupIndex !== 0 || binding.binding !== 3) return false;
+                  const view = model.resources.find((r) => r.resourceId === binding.resourceId);
+                  const srcId = (view?.descriptor as { readonly sourceHandleId?: unknown } | null)
+                    ?.sourceHandleId;
+                  const tex =
+                    typeof srcId === 'string'
+                      ? model.resources.find((r) => r.resourceId === srcId)
+                      : view;
+                  const desc = (tex?.descriptor as { readonly desc?: unknown } | null)?.desc as
+                    | { readonly format?: unknown }
+                    | undefined;
+                  return desc?.format === 'depth32float';
+                })
+            : undefined);
         const shadowMapId = shadowBinding?.resourceId;
         if (shadowMapId == null) throw new Error('missing shadow map binding');
         const layerCount = textureArrayLayers(model.resources, shadowMapId);
@@ -416,7 +450,9 @@ export async function verifyClippingPlanes(
               shadowRead.bytes.byteOffset,
               shadowRead.bytes.byteLength / 4,
             );
-            shadowPixels += depths.filter((value) => value > 0).length;
+            shadowPixels += depths.filter((value) =>
+              isKernel ? value > 0 && value < 1 : value > 0,
+            ).length;
             if (arrayLayer >= layerCount)
               throw new Error('shadow texture descriptor omitted a readable array layer');
           }

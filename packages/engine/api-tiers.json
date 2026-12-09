@@ -32,7 +32,8 @@
     "terrain",
     "ui",
     "vfx",
-    "water"
+    "water",
+    "xr"
   ],
   "compat": ["three"],
   "tools": [
@@ -68,9 +69,6 @@
     "platform-browser",
     "render-kernel",
     "rhi",
-    "rhi-null",
-    "rhi-webgpu",
-    "rhi-wgpu",
     "rhi-wgpu-native",
     "shader",
     "shader-compiler",

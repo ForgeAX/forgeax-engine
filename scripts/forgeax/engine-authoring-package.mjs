@@ -106,7 +106,7 @@ export async function packEngineAuthoring({
     );
     await writeFile(
       resolve(authoring, 'AGENTS.md'),
-      '# ForgeAX Engine\n\nRun `forgeax project new <path> --template game-3d`. Each project pins its Engine version.\n',
+      '# ForgeAX Engine\n\nRun `forgeax project new <path> --template game-3d` (or `--template empty`). Each project pins its Engine version.\n',
     );
     await writePackageArchive(temporary, destination, { releaseVersion: version });
     const bytes = (await stat(destination)).size;

@@ -91,12 +91,66 @@ export function guessMimeType(url: string): string {
   return MIME_BY_EXT.get(clean.slice(dot)) ?? 'application/octet-stream';
 }
 
-export function createVfsOkResponse(url: string, bytes: Uint8Array): Response {
+function toOwnedResponsePayload(bytes: Uint8Array, owned: boolean): Uint8Array<ArrayBuffer> {
+  if (
+    owned &&
+    bytes.buffer instanceof ArrayBuffer &&
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength
+  ) {
+    return bytes as Uint8Array<ArrayBuffer>;
+  }
   const copy = new Uint8Array(bytes.byteLength);
   copy.set(bytes);
-  return new Response(copy, {
+  return copy;
+}
+
+export function createVfsStrongEtag(url: string, totalLength: number): string {
+  const clean = (url.split(/[?#]/)[0] ?? '').replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*/, '');
+  const normalized = clean.replace(/^\/+/, '');
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+  }
+  const hex = `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+  return `"vfs-${hex}-${totalLength}"`;
+}
+
+export function createVfsOkResponse(url: string, bytes: Uint8Array, owned = false): Response {
+  const payload = toOwnedResponsePayload(bytes, owned);
+  return new Response(payload, {
     status: 200,
     statusText: 'OK',
-    headers: { 'content-type': guessMimeType(url) },
+    headers: {
+      'content-type': guessMimeType(url),
+      'accept-ranges': 'bytes',
+      'content-length': String(payload.byteLength),
+      etag: createVfsStrongEtag(url, payload.byteLength),
+    },
+  });
+}
+
+export function createVfsRangeResponse(
+  url: string,
+  bytes: Uint8Array,
+  rangeStart: number,
+  rangeEnd: number,
+  totalLength: number,
+  owned = false,
+): Response {
+  const payload = toOwnedResponsePayload(bytes, owned);
+  return new Response(payload, {
+    status: 206,
+    statusText: 'Partial Content',
+    headers: {
+      'content-type': guessMimeType(url),
+      'accept-ranges': 'bytes',
+      'content-length': String(payload.byteLength),
+      'content-range': `bytes ${rangeStart}-${rangeEnd}/${totalLength}`,
+      etag: createVfsStrongEtag(url, totalLength),
+    },
   });
 }

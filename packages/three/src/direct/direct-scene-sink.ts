@@ -367,6 +367,10 @@ function readIndirectInstanceCount(geometry: BufferGeometry): number | undefined
   return Math.max(0, (arr[u32Idx] ?? 0) | 0);
 }
 
+function isDiscardMaskedMaterial(mat: DirectMaterialEntry): boolean {
+  return !mat.transparent && (mat.masked || mat.alphaHash || mat.canDiscard === true);
+}
+
 function computeMeshFlags(obj: Object3D, mat: DirectMaterialEntry): number {
   return (
     OBJ_FLAG_VISIBLE |
@@ -374,7 +378,7 @@ function computeMeshFlags(obj: Object3D, mat: DirectMaterialEntry): number {
     (obj.receiveShadow ? OBJ_FLAG_RECEIVE_SHADOW : 0) |
     (obj.frustumCulled ? OBJ_FLAG_FRUSTUM_CULLED : 0) |
     (mat.transparent ? OBJ_FLAG_TRANSPARENT : 0) |
-    (mat.masked ? OBJ_FLAG_MASKED : 0)
+    (isDiscardMaskedMaterial(mat) ? OBJ_FLAG_MASKED : 0)
   );
 }
 
@@ -1131,6 +1135,66 @@ export class ThreeDirectSceneSink {
     };
   }
 
+  private projectTransparentRowDepth(
+    state: TrackedMeshState,
+    row: TrackedRow,
+    viewProj: Float32Array,
+  ): number {
+    // Match Three.js RenderLists / StandardDrawingPipeline:
+    // - InstancedMesh sorts by its own matrixWorld origin.
+    // - Regular transparent meshes sort by geometry.boundingSphere.center transformed by
+    //   matrixWorld and projected to clip-space Z via viewProj (matching Vector4.applyMatrix4(viewProj).z,
+    //   which is strictly monotonic with depth in front of the camera so co-located meshes sharing
+    //   origin (0,0,0) sort accurately back-to-front while keeping RenderItem.z exact).
+    const isInst =
+      (state.sourceObject as { readonly isInstancedMesh?: boolean }).isInstancedMesh === true;
+    const m = isInst ? state.sourceObject.matrixWorld.elements : row.world;
+    const base = isInst ? 0 : row.offset;
+    let x = m[base + 12] as number;
+    let y = m[base + 13] as number;
+    let pz = m[base + 14] as number;
+    if (!isInst && state.lastGeometry !== undefined) {
+      if (state.lastGeometry.boundingSphere === null) {
+        state.lastGeometry.computeBoundingSphere();
+      }
+      const bs = state.lastGeometry.boundingSphere;
+      if (bs !== null) {
+        const cx = bs.center.x;
+        const cy = bs.center.y;
+        const cz = bs.center.z;
+        x =
+          (m[base] as number) * cx +
+          (m[base + 4] as number) * cy +
+          (m[base + 8] as number) * cz +
+          x;
+        y =
+          (m[base + 1] as number) * cx +
+          (m[base + 5] as number) * cy +
+          (m[base + 9] as number) * cz +
+          y;
+        pz =
+          (m[base + 2] as number) * cx +
+          (m[base + 6] as number) * cy +
+          (m[base + 10] as number) * cz +
+          pz;
+      }
+    }
+    const cz =
+      (viewProj[2] as number) * x +
+      (viewProj[6] as number) * y +
+      (viewProj[10] as number) * pz +
+      (viewProj[14] as number);
+    const cw =
+      (viewProj[3] as number) * x +
+      (viewProj[7] as number) * y +
+      (viewProj[11] as number) * pz +
+      (viewProj[15] as number);
+    // viewProj is Reverse-Z (cz = cw - z_fwd); recover forward-Z clip-space Z (matching
+    // Three.js Vector4.applyMatrix4(projScreenMatrix).z) so RenderItem.z is exact and b.z - a.z
+    // sorts back-to-front.
+    return cw - cz;
+  }
+
   private collectTransparentSortItems(viewProj: Float32Array | undefined): {
     readonly items: {
       row: TrackedRow;
@@ -1161,23 +1225,8 @@ export class ThreeDirectSceneSink {
         if ((row.objFlags & OBJ_FLAG_TRANSPARENT) === 0) continue;
         if ((row.layerMask & camMask) === 0) continue;
         if (row.isTransmission === true) hasTransmission = true;
-        let z = 0;
-        if (viewProj !== undefined) {
-          // Match Three.js RenderLists: transparent InstancedMesh sorts as a single object by
-          // its own matrixWorld origin rather than per-instance world positions.
-          const isInst =
-            (state.sourceObject as { readonly isInstancedMesh?: boolean }).isInstancedMesh === true;
-          const m = isInst ? state.sourceObject.matrixWorld.elements : row.world;
-          const base = isInst ? 0 : row.offset;
-          const x = m[base + 12] as number;
-          const y = m[base + 13] as number;
-          const pz = m[base + 14] as number;
-          z =
-            (viewProj[2] as number) * x +
-            (viewProj[6] as number) * y +
-            (viewProj[10] as number) * pz +
-            (viewProj[14] as number);
-        }
+        const z =
+          viewProj !== undefined ? this.projectTransparentRowDepth(state, row, viewProj) : 0;
         let rec = this.transparentSortPool[poolIdx];
         if (rec === undefined) {
           rec = {
@@ -2877,6 +2926,15 @@ export class ThreeDirectSceneSink {
     }
   }
 
+  private shouldUseInstancedMorphedPath(mesh: InstancedMesh, geometry: BufferGeometry): boolean {
+    return (
+      this.renderer.supportsScene4Bgl &&
+      mesh.morphTexture !== null &&
+      geometry.morphAttributes?.position !== undefined &&
+      geometry.morphAttributes.position.length > 0
+    );
+  }
+
   private syncInstancedMesh(mesh: InstancedMesh, assetEpoch: number): void {
     if (this.shouldSkipNonCameraLayer(mesh)) return;
     const geometry = mesh.geometry as BufferGeometry | undefined;
@@ -2885,13 +2943,16 @@ export class ThreeDirectSceneSink {
     const rawMat = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
     const threeMat = this.activeOverrideMaterial ?? rawMat;
     if (threeMat === undefined || threeMat.visible === false) return;
+    if (this.shouldUseInstancedMorphedPath(mesh, geometry)) {
+      this.syncInstancedMorphedMesh(mesh, geometry, threeMat, count);
+      return;
+    }
     if (
       this.renderer.supportsScene4Bgl &&
-      mesh.morphTexture !== null &&
-      geometry.morphAttributes?.position !== undefined &&
-      geometry.morphAttributes.position.length > 0
+      Array.isArray(mesh.material) &&
+      geometry.groups.length > 1
     ) {
-      this.syncInstancedMorphedMesh(mesh, geometry, threeMat, count);
+      this.syncMultiGroupInstancedMesh(mesh, geometry, mesh.material, count);
       return;
     }
 
@@ -2928,12 +2989,305 @@ export class ThreeDirectSceneSink {
 
   private clearInstancedBatchIfActive(state: TrackedMeshState): void {
     if (state.instancedBatchCount === undefined) return;
-    const first = state.rows[0];
-    if (first !== undefined) {
-      this.instancedBatches.push({ objectId: first.objectId, instanceCount: 0 });
+    for (let i = 0; i < state.rows.length; i++) {
+      const row = state.rows[i];
+      if (row !== undefined) {
+        this.instancedBatches.push({ objectId: row.objectId, instanceCount: 0 });
+      }
     }
     state.instancedBatchCount = undefined;
     state.instancedBatchFlags = undefined;
+  }
+
+  private collectMultiGroupInstancedSubs(
+    mesh: InstancedMesh,
+    geometry: BufferGeometry,
+    materials: readonly Material[],
+    meshEntry: DirectMeshEntry,
+  ): {
+    readonly submeshIndex: number;
+    readonly matEntry: DirectMaterialEntry;
+    readonly layerMask: number;
+    readonly flags: number;
+  }[] {
+    const subCount = Math.max(1, meshEntry.record.submeshes.length);
+    const activeSubs: {
+      readonly submeshIndex: number;
+      readonly matEntry: DirectMaterialEntry;
+      readonly layerMask: number;
+      readonly flags: number;
+    }[] = [];
+    for (let s = 0; s < subCount; s++) {
+      const matIdx = geometry.groups[s]?.materialIndex ?? 0;
+      const threeMat = this.activeOverrideMaterial ?? materials[matIdx] ?? materials[0];
+      if (threeMat === undefined || threeMat.visible === false) continue;
+      const matEntry = this.assets.ensureMaterial(threeMat, false, 'triangle-list', geometry);
+      if (matEntry === undefined) continue;
+      this.recordMaterialReflectors(threeMat, matEntry);
+      this.recordMaterialFlags(matEntry);
+      activeSubs.push({
+        submeshIndex: s,
+        matEntry,
+        layerMask: this.resolveRowLayerMask(mesh, matEntry),
+        flags: computeMeshFlags(mesh, matEntry),
+      });
+    }
+    return activeSubs;
+  }
+
+  private multiGroupBatchMetadataMatches(
+    state: TrackedMeshState,
+    meshEntry: DirectMeshEntry,
+    activeSubs: readonly {
+      readonly submeshIndex: number;
+      readonly matEntry: DirectMaterialEntry;
+      readonly layerMask: number;
+      readonly flags: number;
+    }[],
+    count: number,
+  ): boolean {
+    let allMatch = state.rows.length === activeSubs.length;
+    for (let g = 0; g < activeSubs.length; g++) {
+      const sub = activeSubs[g];
+      if (sub === undefined) continue;
+      this.addSubmeshTriangles(meshEntry, sub.submeshIndex, count);
+      const existing = state.rows[g];
+      const effectiveQueue = resolveEffectiveRowQueue(existing, sub.flags, sub.matEntry.queue);
+      if (
+        existing === undefined ||
+        !rowMetadataMatches(
+          existing,
+          meshEntry.record.meshId,
+          sub.submeshIndex,
+          sub.matEntry.materialId,
+          sub.layerMask,
+          sub.flags,
+          effectiveQueue,
+          0,
+        )
+      ) {
+        allMatch = false;
+      }
+    }
+    return allMatch;
+  }
+
+  private publishMultiGroupInstancedSubBatch(
+    mesh: InstancedMesh,
+    state: TrackedMeshState,
+    index: number,
+    meshEntry: DirectMeshEntry,
+    sub: {
+      readonly submeshIndex: number;
+      readonly matEntry: DirectMaterialEntry;
+      readonly layerMask: number;
+      readonly flags: number;
+    },
+    bounds: {
+      readonly min: readonly [number, number, number];
+      readonly max: readonly [number, number, number];
+    },
+    count: number,
+    hasColors: boolean,
+    recvShadow: boolean,
+    parentDirty: boolean,
+    boundsDirty: boolean,
+  ): void {
+    const existing = state.rows[index];
+    const hadRow = existing !== undefined;
+    const effectiveQueue = resolveEffectiveRowQueue(existing, sub.flags, sub.matEntry.queue);
+    this.syncTrackedRow(
+      state,
+      index,
+      meshEntry,
+      sub.matEntry,
+      sub.submeshIndex,
+      sub.layerMask,
+      sub.flags,
+      effectiveQueue,
+      0,
+      !hadRow || parentDirty ? mesh.matrixWorld.elements : undefined,
+    );
+    const row = state.rows[index] as TrackedRow;
+    if (!hadRow || boundsDirty) {
+      row.localBoundsMin = bounds.min;
+      row.localBoundsMax = bounds.max;
+      if (hadRow) this.upserts.push(row);
+      if ((sub.flags & OBJ_FLAG_CAST_SHADOW) !== 0) this.shadowCastersRevision += 1;
+    }
+    const batchFlags =
+      (hasColors ? INSTANCES_FLAG_HAS_COLORS : 0) |
+      (sub.matEntry.tslPlan !== undefined ? INSTANCES_FLAG_WRITE_INSTANCE_INDEX : 0);
+    const objRefVal = readObjectRefScalar(mesh, sub.matEntry.tslPlan?.objectRefProp);
+    this.instancedBatches.push({
+      objectId: row.objectId,
+      instanceCount: count,
+      paramY: objRefVal ?? 0,
+      paramZ: recvShadow ? 0 : -1,
+      flags: batchFlags,
+      matrices: mesh.instanceMatrix.array,
+      ...(hasColors ? { colors: mesh.instanceColor?.array } : {}),
+    });
+  }
+
+  private syncMultiGroupInstancedBatches(
+    mesh: InstancedMesh,
+    state: TrackedMeshState,
+    meshEntry: DirectMeshEntry,
+    activeSubs: readonly {
+      readonly submeshIndex: number;
+      readonly matEntry: DirectMaterialEntry;
+      readonly layerMask: number;
+      readonly flags: number;
+    }[],
+    count: number,
+  ): void {
+    const subLen = activeSubs.length;
+    if (state.rows.length > subLen) this.trimTrackedRows(state, subLen);
+    this.liveObjectCount += subLen;
+    this.live4BglCount += subLen;
+    const changes = syncInstanceAttributes(state, mesh);
+    const recvShadow = mesh.receiveShadow !== false;
+    const countChanged = state.instancedBatchCount !== count;
+    const recvChanged = state.lastReceiveShadow !== recvShadow;
+    const matricesDirty = (changes & INSTANCE_MATRICES) !== 0;
+    const parentDirty = (changes & INSTANCE_PARENT) !== 0;
+    const metaMatch = this.multiGroupBatchMetadataMatches(state, meshEntry, activeSubs, count);
+    if (!countChanged && changes === 0 && !recvChanged && metaMatch) return;
+
+    const bounds = computeInstancedLocalBounds(
+      mesh,
+      meshEntry.record.boundsMin,
+      meshEntry.record.boundsMax,
+      count,
+    );
+    const hasColors = mesh.instanceColor !== null;
+    const boundsDirty = matricesDirty || countChanged;
+    for (let g = 0; g < subLen; g++) {
+      const sub = activeSubs[g];
+      if (sub === undefined) continue;
+      this.publishMultiGroupInstancedSubBatch(
+        mesh,
+        state,
+        g,
+        meshEntry,
+        sub,
+        bounds,
+        count,
+        hasColors,
+        recvShadow,
+        parentDirty,
+        boundsDirty,
+      );
+    }
+    state.instancedBatchCount = count;
+    state.instancedBatchFlags = hasColors ? INSTANCES_FLAG_HAS_COLORS : 0;
+    state.lastReceiveShadow = recvShadow;
+  }
+
+  private syncMultiGroupInstancedRows(
+    mesh: InstancedMesh,
+    state: TrackedMeshState,
+    meshEntry: DirectMeshEntry,
+    activeSubs: readonly {
+      readonly submeshIndex: number;
+      readonly matEntry: DirectMaterialEntry;
+      readonly layerMask: number;
+      readonly flags: number;
+    }[],
+    count: number,
+  ): void {
+    this.clearInstancedBatchIfActive(state);
+    const totalRows = activeSubs.length * count;
+    this.trimTrackedRows(state, totalRows);
+    this.liveObjectCount += totalRows;
+    this.live4BglCount += totalRows;
+    const changes = syncInstanceAttributes(state, mesh);
+    const parentElems = mesh.matrixWorld.elements;
+    const instArr = mesh.instanceMatrix.array;
+    const direct = !matsDiffer16At(identityElements, 0, parentElems);
+    const matricesDirty = (changes & (INSTANCE_MATRICES | INSTANCE_PARENT)) !== 0;
+    const colorsDirty = (changes & INSTANCE_COLORS) !== 0;
+    const colArr = mesh.instanceColor?.array;
+    const prevRowCount = state.rows.length;
+    let rowCursor = 0;
+    for (let g = 0; g < activeSubs.length; g++) {
+      const sub = activeSubs[g];
+      if (sub === undefined) continue;
+      this.addSubmeshTriangles(meshEntry, sub.submeshIndex, count);
+      for (let i = 0; i < count; i++, rowCursor++) {
+        const prevRow = state.rows[rowCursor];
+        let worldArg: ArrayLike<number> | undefined;
+        let worldOffset = 0;
+        if (prevRow === undefined || matricesDirty) {
+          const offset = i * 16;
+          if (direct && finiteMatrix(instArr, offset)) {
+            worldArg = instArr;
+            worldOffset = offset;
+          } else {
+            mat4.multiply(this.instanceMatScratch, parentElems, instArr, offset, 0, 0);
+            worldArg = this.instanceMatScratch;
+          }
+        }
+        this.syncTrackedRow(
+          state,
+          rowCursor,
+          meshEntry,
+          sub.matEntry,
+          sub.submeshIndex,
+          sub.layerMask,
+          sub.flags,
+          sub.matEntry.queue,
+          0,
+          worldArg,
+          worldOffset,
+        );
+      }
+    }
+    if (colArr !== undefined && (prevRowCount < totalRows || colorsDirty)) {
+      const expanded = new Float32Array(totalRows * 3);
+      for (let g = 0; g < activeSubs.length; g++) {
+        const dstBase = g * count * 3;
+        for (let c = 0; c < count * 3; c++) {
+          expanded[dstBase + c] = colArr[c] ?? 1;
+        }
+      }
+      this.publishParams(state, expanded);
+    }
+  }
+
+  private syncMultiGroupInstancedMesh(
+    mesh: InstancedMesh,
+    geometry: BufferGeometry,
+    materials: readonly Material[],
+    count: number,
+  ): void {
+    const firstMat = this.activeOverrideMaterial ?? materials[0];
+    if (firstMat === undefined) return;
+    const meshEntry = this.assets.ensureMesh(
+      geometry,
+      false,
+      true,
+      'triangle-list',
+      false,
+      readMaterialUvChannel(firstMat),
+    );
+    if (meshEntry === undefined) return;
+
+    const activeSubs = this.collectMultiGroupInstancedSubs(mesh, geometry, materials, meshEntry);
+    const state = this.getOrCreateState(mesh);
+    if (activeSubs.length === 0) {
+      this.clearInstancedBatchIfActive(state);
+      this.trimTrackedRows(state, 0);
+      return;
+    }
+
+    const allOpaque = activeSubs.every((entry) => !entry.matEntry.transparent);
+    if (this.supportsNativeInstancedBatches && allOpaque && count >= 2) {
+      this.syncMultiGroupInstancedBatches(mesh, state, meshEntry, activeSubs, count);
+      return;
+    }
+    this.syncMultiGroupInstancedRows(mesh, state, meshEntry, activeSubs, count);
   }
 
   private syncInstancedBatch4BglMesh(

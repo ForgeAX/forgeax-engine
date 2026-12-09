@@ -35,6 +35,9 @@ void forgeax_mobile_set_surface(void* native_handle,
                                 uint32_t height,
                                 double scale_factor);
 void forgeax_mobile_set_safe_area(double top, double right, double bottom, double left);
+void forgeax_xr_set_android_context(void* java_vm, void* activity_global_ref);
+void forgeax_xr_clear_android_context();
+void forgeax_xr_set_lifecycle_resumed(uint8_t resumed);
 }
 
 namespace {
@@ -44,6 +47,7 @@ jclass g_bridge_class = nullptr;
 jmethodID g_bridge_has_plugin_mid = nullptr;
 jmethodID g_bridge_invoke_mid = nullptr;
 jobject g_asset_manager_global = nullptr;
+jobject g_xr_activity_global = nullptr;
 
 std::mutex g_state_mutex;
 ANativeWindow* g_native_window = nullptr;
@@ -515,6 +519,69 @@ Java_com_forgeax_nativehost_ForgeaxNativeBridge_nativeEmitEvent(
   std::lock_guard<std::mutex> lock(g_host_mutex);
   if (g_game_host) {
     g_game_host->EmitBridgeEvent(plugin, ev, payload);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Vendor-neutral OpenXR 1.1 Full-Space Activity JNI (`ForgeaxXrActivity.kt`)
+// ---------------------------------------------------------------------------
+
+JNIEXPORT void JNICALL
+Java_com_forgeax_nativehost_ForgeaxXrActivity_nativeRegisterAssetManager(
+    JNIEnv* env, jobject thiz, jobject asset_manager) {
+  Java_com_forgeax_nativehost_ForgeaxGameActivity_nativeRegisterAssetManager(
+      env, thiz, asset_manager);
+}
+
+JNIEXPORT void JNICALL
+Java_com_forgeax_nativehost_ForgeaxXrActivity_nativeSetDirectories(
+    JNIEnv* env, jobject thiz, jstring data_dir, jstring cache_dir) {
+  Java_com_forgeax_nativehost_ForgeaxGameActivity_nativeSetDirectories(
+      env, thiz, data_dir, cache_dir);
+}
+
+JNIEXPORT void JNICALL
+Java_com_forgeax_nativehost_ForgeaxXrActivity_nativeInitializeOpenXrLoader(
+    JNIEnv* env, jobject /*thiz*/, jobject activity) {
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  if (g_xr_activity_global) {
+    env->DeleteGlobalRef(g_xr_activity_global);
+    g_xr_activity_global = nullptr;
+  }
+  if (activity && g_jvm) {
+    g_xr_activity_global = env->NewGlobalRef(activity);
+    forgeax_xr_set_android_context(
+        static_cast<void*>(g_jvm), static_cast<void*>(g_xr_activity_global));
+    FORGEAX_LOGI("Registered Android JavaVM + Activity context for OpenXR 1.1 loader");
+  }
+}
+
+JNIEXPORT void JNICALL
+Java_com_forgeax_nativehost_ForgeaxXrActivity_nativeStartXrGameLoop(
+    JNIEnv* env, jobject thiz, jstring entry_asset_path) {
+  // Reuse the dedicated JS Game Thread V8Host bootstrap without SurfaceView / Choreographer;
+  // OpenXR frame pacing is owned by Layer 1 `xrWaitFrame` / `xrEndFrame`.
+  Java_com_forgeax_nativehost_ForgeaxGameActivity_nativeStartGameLoop(
+      env, thiz, entry_asset_path);
+}
+
+JNIEXPORT void JNICALL
+Java_com_forgeax_nativehost_ForgeaxXrActivity_nativeOnXrLifecycleState(
+    JNIEnv* env, jobject thiz, jboolean resumed) {
+  forgeax_xr_set_lifecycle_resumed(resumed == JNI_TRUE ? 1u : 0u);
+  Java_com_forgeax_nativehost_ForgeaxGameActivity_nativeOnVisibilityChanged(
+      env, thiz, resumed);
+}
+
+JNIEXPORT void JNICALL
+Java_com_forgeax_nativehost_ForgeaxXrActivity_nativeShutdownXr(
+    JNIEnv* env, jobject thiz) {
+  Java_com_forgeax_nativehost_ForgeaxGameActivity_nativeShutdown(env, thiz);
+  forgeax_xr_clear_android_context();
+  std::lock_guard<std::mutex> lock(g_state_mutex);
+  if (g_xr_activity_global) {
+    env->DeleteGlobalRef(g_xr_activity_global);
+    g_xr_activity_global = nullptr;
   }
 }
 

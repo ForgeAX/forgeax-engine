@@ -1,7 +1,7 @@
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
+import * as webgpu from '../webgpu-adapter/index';
 
 export async function verifyIntegerReadback(format: 'r32uint' | 'rg32uint' = 'r32uint') {
   const channels = format === 'rg32uint' ? 2 : 1;

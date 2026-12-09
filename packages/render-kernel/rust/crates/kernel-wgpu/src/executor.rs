@@ -1,31 +1,40 @@
 //! Native wgpu 30 physical GPU resource owner and `PHYS_*` command stream executor.
 //! Mirrors `RhiPhysicalExecutor` opcode-for-opcode with zero JS overhead.
 
+use crate::hzb_occlusion::{
+    supports_hzb_occlusion, HzbOcclusionController, HzbPyramidInfo, TwoPhaseHzbPending,
+    CULL_COUNTER_BYTES,
+};
 use crate::scene_accel::{estimate_texture_avg_linear_rgb, SceneAccelerationState};
 use crate::scene_gpu::{Scene4BglState, SceneSyncStats};
 use crate::types::{
     bytes_per_pixel, decode_format_code, format_to_webgpu_str, parse_address_mode,
     parse_compare_function, parse_filter_mode, parse_mipmap_filter_mode,
-    resolve_sampler_anisotropy_clamp, NativeBufferDesc, NativeKernelError, NativeMaterialDesc,
-    NativeSamplerDesc, NativeShaderProgramDesc, NativeTextureDesc,
+    resolve_sampler_anisotropy_clamp, NativeBufferDesc, NativeCustomMaterialBinding,
+    NativeCustomMaterialLayoutEntry, NativeKernelError, NativeMaterialDesc,
+    NativeMeshVertexStreamDesc, NativeSamplerDesc, NativeShaderProgramDesc, NativeTextureDesc,
 };
 use forgeax_render_kernel_core::planner::{
     PHYS_BEGIN_COMPUTE_PASS, PHYS_BEGIN_RENDER_PASS, PHYS_COPY_BUFFER, PHYS_COPY_TEXTURE,
     PHYS_DEF_BINDING_SET, PHYS_DISPATCH, PHYS_DISPATCH_INDIRECT, PHYS_DRAW, PHYS_DRAW_FULLSCREEN,
-    PHYS_DRAW_INDEXED, PHYS_DRAW_INDIRECT, PHYS_END_COMPUTE_PASS, PHYS_END_RENDER_PASS,
+    PHYS_DRAW_INDEXED, PHYS_DRAW_INDIRECT, PHYS_DRAW_OCCLUDED, PHYS_END_COMPUTE_PASS,
+    PHYS_END_RENDER_PASS, PHYS_SET_ROWS_SOURCE,
     PHYS_ENSURE_POOL_TEX, PHYS_GENERATE_MIPS, PHYS_REQUEST_READBACK, PHYS_RETIRE_POOL_TEX,
-    PHYS_SET_BIND_GROUP, PHYS_SET_IB, PHYS_SET_PSO, PHYS_SET_SCISSOR, PHYS_SET_VB,
-    PHYS_SET_VIEWPORT, TEMP_TEXTURE_TAG_BIT,
+    PHYS_SET_BIND_GROUP, PHYS_SET_IB, PHYS_SET_PSO, PHYS_SET_SCISSOR,
+    PHYS_SET_STENCIL_REF, PHYS_SET_VB, PHYS_SET_VIEWPORT, TEMP_TEXTURE_TAG_BIT,
 };
 #[cfg(feature = "vello-gpu")]
 use forgeax_render_kernel_core::planner::PHYS_RASTER_NATIVE_UI;
 use forgeax_render_kernel_core::pso::{
-    BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL, SURFACE_SWAPCHAIN_HANDLE,
+    BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL, PsoKey,
+    SURFACE_DEPTH_SWAPCHAIN_HANDLE, SURFACE_SWAPCHAIN_HANDLE,
 };
 use forgeax_render_kernel_core::scene::{RetainedRenderScene, BATCH_INSTANCE_BIT};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 
+#[path = "executor_dispatch.rs"]
+mod executor_dispatch;
 #[path = "executor_memory.rs"]
 mod executor_memory;
 #[path = "executor_pipelines.rs"]
@@ -34,9 +43,18 @@ mod executor_pipelines;
 mod executor_readback;
 #[path = "executor_rt.rs"]
 mod executor_rt;
+#[path = "executor_surface.rs"]
+mod executor_surface;
+#[path = "executor_textures.rs"]
+mod executor_textures;
+#[path = "executor_xr.rs"]
+mod executor_xr;
 #[cfg(feature = "vello-gpu")]
 #[path = "executor_vello_ui.rs"]
-mod executor_vello_ui;
+pub(crate) mod executor_vello_ui;
+#[cfg(feature = "vello-gpu")]
+#[path = "executor_ui_oracle.rs"]
+mod executor_ui_oracle;
 #[path = "executor_types.rs"]
 pub(crate) mod executor_types;
 use executor_types::*;
@@ -152,18 +170,30 @@ pub struct WgpuKernelExecutor {
     pub queue: wgpu::Queue,
     pub adapter_name: String,
     pub backend_name: String,
+    pass_timing: Option<crate::pass_timing::PassTiming>,
+    /// Pass names indexed by the label id a pass begins with; shown by GPU debuggers.
+    pass_labels: std::sync::Arc<Vec<String>>,
     scene_4bgl: Option<Scene4BglState>,
+    hzb_occlusion: Option<HzbOcclusionController>,
+    hzb_two_phase_pending: Option<TwoPhaseHzbPending>,
     scene_accel: SceneAccelerationState,
     scene_accel_requested_this_frame: bool,
     scene_accel_ever_used: bool,
     executed_frame_count: u64,
     surface: Option<NativeSurfaceState>,
+    xr_presentation: Option<crate::xr_presentation::OpenXrPresentationState>,
+    xr_color_format: Option<wgpu::TextureFormat>,
+    /// Format of the texture a host hands in as this frame's presentation target when the
+    /// executor owns no surface.
+    host_surface_format: Option<wgpu::TextureFormat>,
     surface_suspended: bool,
     surface_presents: u64,
     device_generation: u64,
     recovery_count: u64,
     meshes: SlotVec<NativeMesh>,
     textures: HashMap<u32, NativeTex>,
+    /// Ids in `textures` whose GPU texture a caller owns; they are never destroyed or counted here.
+    borrowed_textures: HashSet<u32>,
     dynamic_textures: HashMap<u32, NativeTex>,
     buffers: HashMap<u32, wgpu::Buffer>,
     samplers: HashMap<u32, wgpu::Sampler>,
@@ -172,7 +202,15 @@ pub struct WgpuKernelExecutor {
     pool_textures: HashMap<u32, NativeTex>,
     pso_by_key: HashMap<[u32; 4], PsoEntry>,
     pso_by_key_msaa: HashMap<[u32; 4], PsoEntry>,
-    pso_by_key_fmt: HashMap<([u32; 4], u32, Vec<wgpu::TextureFormat>), PsoEntry>,
+    pso_by_key_fmt: HashMap<
+        (
+            [u32; 4],
+            u32,
+            Vec<wgpu::TextureFormat>,
+            Option<wgpu::TextureFormat>,
+        ),
+        PsoEntry,
+    >,
     pso_by_slot: Vec<Option<PsoEntry>>,
     pso_by_slot_overflow: HashMap<u32, PsoEntry>,
     pso_by_slot_msaa: Vec<Option<PsoEntry>>,
@@ -182,14 +220,19 @@ pub struct WgpuKernelExecutor {
     frame_bg_index: HashMap<FrameBgKey, usize>,
     pass_fullscreen_bgs: Vec<(usize, usize)>,
     pass_shadow_bgs: Vec<(usize, usize)>,
+    pass_fss_view_bgs: Vec<(usize, usize)>,
     pass_custom_bgs: Vec<(usize, u32, usize)>,
     pass_compute_bgs: Vec<(usize, usize)>,
     frame_uniform_buffer: Option<wgpu::Buffer>,
     frame_uniform_capacity: u64,
-    mipgen_shader: Option<wgpu::ShaderModule>,
+    mipgen_shader: Option<MipgenShaders>,
     mipgen_sampler: Option<wgpu::Sampler>,
-    mipgen_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    mipgen_pipelines: HashMap<(MipgenKind, wgpu::TextureFormat), wgpu::RenderPipeline>,
     pending_readbacks: HashMap<u32, PendingReadback>,
+    /// Serial of the last `begin_submitted_work_done` request.
+    work_done_requested: u32,
+    /// Highest request serial whose submitted work the device has finished.
+    work_done_completed: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pending_staging_bytes: u64,
     pending_destroy_bytes: u64,
     pending_purge_bytes: u64,
@@ -204,6 +247,8 @@ pub struct WgpuKernelExecutor {
     #[cfg(feature = "vello-gpu")]
     ui_backdrop_blur: crate::ui_backdrop_blur::UiBackdropBlurPass,
     #[cfg(feature = "vello-gpu")]
+    pub(crate) ui_compositor: crate::ui_compositor::UiCompositorHost,
+    #[cfg(feature = "vello-gpu")]
     pending_vello_ui: Option<PendingVelloGpuUi>,
     #[cfg(feature = "vello-gpu")]
     retained_vello_ui: Option<PendingVelloGpuUi>,
@@ -213,17 +258,68 @@ pub struct WgpuKernelExecutor {
     retained_vello_ui_had_live_backdrop: bool,
     #[cfg(feature = "vello-gpu")]
     vello_ui_raster_count: u64,
+    #[cfg(feature = "vello-gpu")]
+    ui_oracle_config: crate::ui_oracle::KernelUiOracleConfig,
     last_exec_breakdown: FrameExecBreakdown,
     #[cfg(feature = "vello-gpu")]
     frame_vello_ui_ns: u64,
     pub(super) frame_uploads: crate::staging_ring::FrameUploadStaging,
-    pub(super) observed_opaque_pass: Option<(u16, u32, Vec<wgpu::TextureFormat>)>,
-    pub(super) observed_transparent_pass: Option<(u16, u32, Vec<wgpu::TextureFormat>)>,
+    pub(super) observed_opaque_pass:
+        Option<(u16, u32, Vec<wgpu::TextureFormat>, Option<wgpu::TextureFormat>)>,
+    pub(super) observed_transparent_pass:
+        Option<(u16, u32, Vec<wgpu::TextureFormat>, Option<wgpu::TextureFormat>)>,
     pub(super) pso_prewarm_resource_gen: u64,
     pub(super) last_prewarmed_resource_gen: u64,
     pub(super) last_prewarmed_object_count: usize,
     pub(super) compiled_psos_this_frame: u32,
     pub(super) mobile_post_trim_sync_frames: u8,
+    pub(super) frame_batch: FrameBatchState,
+}
+
+/// Accumulates sub-frame command buffers across nested `begin_frame_batch` / `end_frame_batch`
+/// scopes so multi-camera, CubeCamera, and stereo frames submit in one `queue.submit(...)`.
+#[derive(Default)]
+pub(super) struct FrameBatchState {
+    pub(super) depth: u32,
+    pub(super) command_buffers: Vec<wgpu::CommandBuffer>,
+    pub(super) deferred_destroy_textures: Vec<wgpu::Texture>,
+    pub(super) deferred_destroy_buffers: Vec<wgpu::Buffer>,
+    pub(super) upload_ring_slots: Vec<usize>,
+    pub(super) swapchain_frames: Vec<wgpu::SurfaceTexture>,
+    pub(super) timing_active: bool,
+    pub(super) has_hzb_commit: bool,
+    pub(super) compiled_psos: u32,
+    pub(super) surface_unavailable_seen: bool,
+}
+
+impl FrameBatchState {
+    #[inline]
+    pub(super) fn deferred_buffers_mut(&mut self) -> Option<&mut Vec<wgpu::Buffer>> {
+        (self.depth > 0).then_some(&mut self.deferred_destroy_buffers)
+    }
+
+    #[inline]
+    pub(super) fn deferred_textures_mut(&mut self) -> Option<&mut Vec<wgpu::Texture>> {
+        (self.depth > 0).then_some(&mut self.deferred_destroy_textures)
+    }
+
+    #[inline]
+    pub(super) fn defer_or_destroy_buffer(&mut self, buf: wgpu::Buffer) {
+        if self.depth > 0 {
+            self.deferred_destroy_buffers.push(buf);
+        } else {
+            buf.destroy();
+        }
+    }
+
+    #[inline]
+    pub(super) fn defer_or_destroy_texture(&mut self, tex: wgpu::Texture) {
+        if self.depth > 0 {
+            self.deferred_destroy_textures.push(tex);
+        } else {
+            tex.destroy();
+        }
+    }
 }
 
 /// Thread-safe WGSL/SPIR-V shader module compiler shared between `WgpuKernelExecutor` and
@@ -410,8 +506,32 @@ impl WgpuKernelExecutor {
                     .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
             })
             .unwrap_or(true);
-        if vertex_storage && device.limits().max_storage_buffers_per_shader_stage >= 4 {
-            Some(Scene4BglState::new(device, queue))
+        let limits = device.limits();
+        // Light functions and light modifiers add two storage buffers (beside object rows, light
+        // rows, the light tree, cluster data and instance rows in one stage) and three textures to
+        // the mesh-scene group, and the cloud shadow map adds a fourth; WebGL2 cannot bind them.
+        let extended_lighting = adapter
+            .map(|a| a.get_info().backend != wgpu::Backend::Gl)
+            .unwrap_or(true)
+            && limits.max_sampled_textures_per_shader_stage >= 28
+            && limits.max_storage_buffers_per_shader_stage >= 7
+            && limits.max_texture_array_layers >= 32;
+        let forward_extras = limits.max_sampled_textures_per_shader_stage >= 16;
+        let filterable_f16 = adapter
+            .map(|a| {
+                a.get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
+                    .flags
+                    .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+            })
+            .unwrap_or(true);
+        if vertex_storage && limits.max_storage_buffers_per_shader_stage >= 5 {
+            Some(Scene4BglState::new(
+                device,
+                queue,
+                extended_lighting,
+                forward_extras,
+                filterable_f16,
+            ))
         } else {
             None
         }
@@ -432,18 +552,26 @@ impl WgpuKernelExecutor {
             queue,
             adapter_name,
             backend_name,
+            pass_timing: None,
+            pass_labels: std::sync::Arc::default(),
             scene_4bgl,
+            hzb_occlusion: None,
+            hzb_two_phase_pending: None,
             scene_accel: SceneAccelerationState::new(),
             scene_accel_requested_this_frame: false,
             scene_accel_ever_used: false,
             executed_frame_count: 0,
             surface: None,
+            xr_presentation: None,
+            xr_color_format: None,
             surface_suspended: false,
+            host_surface_format: None,
             surface_presents: 0,
             device_generation: 1,
             recovery_count: 0,
             meshes: SlotVec::new(),
             textures: HashMap::new(),
+            borrowed_textures: HashSet::new(),
             dynamic_textures: HashMap::new(),
             buffers: HashMap::new(),
             samplers: HashMap::new(),
@@ -462,6 +590,7 @@ impl WgpuKernelExecutor {
             frame_bg_index: HashMap::new(),
             pass_fullscreen_bgs: Vec::new(),
             pass_shadow_bgs: Vec::new(),
+            pass_fss_view_bgs: Vec::new(),
             pass_custom_bgs: Vec::new(),
             pass_compute_bgs: Vec::new(),
             frame_uniform_buffer: None,
@@ -470,6 +599,8 @@ impl WgpuKernelExecutor {
             mipgen_sampler: None,
             mipgen_pipelines: HashMap::new(),
             pending_readbacks: HashMap::new(),
+            work_done_requested: 0,
+            work_done_completed: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             pending_staging_bytes: 0,
             pending_destroy_bytes: 0,
             pending_purge_bytes: 0,
@@ -484,6 +615,8 @@ impl WgpuKernelExecutor {
             #[cfg(feature = "vello-gpu")]
             ui_backdrop_blur: crate::ui_backdrop_blur::UiBackdropBlurPass::default(),
             #[cfg(feature = "vello-gpu")]
+            ui_compositor: crate::ui_compositor::UiCompositorHost::default(),
+            #[cfg(feature = "vello-gpu")]
             pending_vello_ui: None,
             #[cfg(feature = "vello-gpu")]
             retained_vello_ui: None,
@@ -493,6 +626,8 @@ impl WgpuKernelExecutor {
             retained_vello_ui_had_live_backdrop: false,
             #[cfg(feature = "vello-gpu")]
             vello_ui_raster_count: 0,
+            #[cfg(feature = "vello-gpu")]
+            ui_oracle_config: crate::ui_oracle::KernelUiOracleConfig::from_env(),
             last_exec_breakdown: FrameExecBreakdown::default(),
             #[cfg(feature = "vello-gpu")]
             frame_vello_ui_ns: 0,
@@ -504,6 +639,7 @@ impl WgpuKernelExecutor {
             last_prewarmed_object_count: 0,
             compiled_psos_this_frame: 0,
             mobile_post_trim_sync_frames: 0,
+            frame_batch: FrameBatchState::default(),
         }
     }
 
@@ -527,69 +663,6 @@ impl WgpuKernelExecutor {
         }))
         .map_err(|_| NativeKernelError::AdapterUnavailable)?;
         Self::from_adapter(adapter, None)
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn build_surface_configuration(
-        adapter: &wgpu::Adapter,
-        surface: &wgpu::Surface<'static>,
-        width: u32,
-        height: u32,
-    ) -> Result<wgpu::SurfaceConfiguration, NativeKernelError> {
-        let caps = surface.get_capabilities(adapter);
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .or_else(|| caps.formats.first().copied())
-            .ok_or_else(|| {
-                NativeKernelError::SurfaceError("surface reported no supported formats".to_owned())
-            })?;
-        let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
-            wgpu::CompositeAlphaMode::Opaque
-        } else {
-            caps.alpha_modes
-                .first()
-                .copied()
-                .unwrap_or(wgpu::CompositeAlphaMode::Opaque)
-        };
-        let preferred_present_mode = crate::present_mode::resolve_preferred_present_mode();
-        let present_mode = crate::present_mode::select_surface_present_mode(
-            &caps.present_modes,
-            preferred_present_mode,
-        );
-        if preferred_present_mode != wgpu::PresentMode::Fifo
-            || present_mode != wgpu::PresentMode::Fifo
-        {
-            eprintln!(
-                "[kernel-wgpu] surface present_mode={present_mode:?} (requested={preferred_present_mode:?}, supported={:?})",
-                caps.present_modes
-            );
-        }
-        let usage = (wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC)
-            & caps.usages;
-        let usage = if usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
-            usage
-        } else {
-            wgpu::TextureUsages::RENDER_ATTACHMENT
-        };
-        let mut config = surface
-            .get_default_config(adapter, width.max(1), height.max(1))
-            .ok_or_else(|| {
-                NativeKernelError::SurfaceError(
-                    "adapter cannot present to the native surface".to_owned(),
-                )
-            })?;
-        config.usage = usage;
-        config.format = format;
-        config.present_mode = present_mode;
-        config.desired_maximum_frame_latency = 2;
-        config.alpha_mode = alpha_mode;
-        config.view_formats = vec![];
-        Ok(config)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -667,18 +740,26 @@ impl WgpuKernelExecutor {
             queue,
             adapter_name: info.name,
             backend_name: format!("{:?}", info.backend),
+            pass_timing: None,
+            pass_labels: std::sync::Arc::default(),
             scene_4bgl,
+            hzb_occlusion: None,
+            hzb_two_phase_pending: None,
             scene_accel: SceneAccelerationState::new(),
             scene_accel_requested_this_frame: false,
             scene_accel_ever_used: false,
             executed_frame_count: 0,
             surface,
+            xr_presentation: None,
+            xr_color_format: None,
             surface_suspended: false,
+            host_surface_format: None,
             surface_presents: 0,
             device_generation: 1,
             recovery_count: 0,
             meshes: SlotVec::new(),
             textures: HashMap::new(),
+            borrowed_textures: HashSet::new(),
             dynamic_textures: HashMap::new(),
             buffers: HashMap::new(),
             samplers: HashMap::new(),
@@ -697,6 +778,7 @@ impl WgpuKernelExecutor {
             frame_bg_index: HashMap::new(),
             pass_fullscreen_bgs: Vec::new(),
             pass_shadow_bgs: Vec::new(),
+            pass_fss_view_bgs: Vec::new(),
             pass_custom_bgs: Vec::new(),
             pass_compute_bgs: Vec::new(),
             frame_uniform_buffer: None,
@@ -705,6 +787,8 @@ impl WgpuKernelExecutor {
             mipgen_sampler: None,
             mipgen_pipelines: HashMap::new(),
             pending_readbacks: HashMap::new(),
+            work_done_requested: 0,
+            work_done_completed: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             pending_staging_bytes: 0,
             pending_destroy_bytes: 0,
             pending_purge_bytes: 0,
@@ -719,6 +803,8 @@ impl WgpuKernelExecutor {
             #[cfg(feature = "vello-gpu")]
             ui_backdrop_blur: crate::ui_backdrop_blur::UiBackdropBlurPass::default(),
             #[cfg(feature = "vello-gpu")]
+            ui_compositor: crate::ui_compositor::UiCompositorHost::default(),
+            #[cfg(feature = "vello-gpu")]
             pending_vello_ui: None,
             #[cfg(feature = "vello-gpu")]
             retained_vello_ui: None,
@@ -728,6 +814,8 @@ impl WgpuKernelExecutor {
             retained_vello_ui_had_live_backdrop: false,
             #[cfg(feature = "vello-gpu")]
             vello_ui_raster_count: 0,
+            #[cfg(feature = "vello-gpu")]
+            ui_oracle_config: crate::ui_oracle::KernelUiOracleConfig::from_env(),
             last_exec_breakdown: FrameExecBreakdown::default(),
             #[cfg(feature = "vello-gpu")]
             frame_vello_ui_ns: 0,
@@ -739,115 +827,473 @@ impl WgpuKernelExecutor {
             last_prewarmed_object_count: 0,
             compiled_psos_this_frame: 0,
             mobile_post_trim_sync_frames: 0,
+            frame_batch: FrameBatchState::default(),
         })
     }
 
-    fn configure_surface_checked(
-        device: &wgpu::Device,
-        surface: &wgpu::Surface<'static>,
-        config: &wgpu::SurfaceConfiguration,
-    ) -> Result<(), NativeKernelError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-            let int_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
-            surface.configure(device, config);
-            let int_err = pollster::block_on(int_scope.pop());
-            let oom_err = pollster::block_on(oom_scope.pop());
-            let val_err = pollster::block_on(val_scope.pop());
-            if let Some(err) = val_err.or(oom_err).or(int_err) {
-                return Err(NativeKernelError::SurfaceError(format!(
-                    "surface.configure failed: {err}"
-                )));
-            }
-            Ok(())
+    /// The format swapchain passes draw in: OpenXR color format, else the owned surface's,
+    /// else the host's, else RGBA8.
+    pub(crate) fn swapchain_format(&self) -> wgpu::TextureFormat {
+        self.xr_color_format
+            .or_else(|| self.surface.as_ref().map(|s| s.format))
+            .or(self.host_surface_format)
+            .unwrap_or(wgpu::TextureFormat::Rgba8Unorm)
+    }
+
+    /// Names the passes of the current graph; index 0 is the unnamed pass.
+    pub fn set_pass_labels(&mut self, labels: Vec<String>) {
+        self.pass_labels = std::sync::Arc::new(labels);
+    }
+
+    /// Starts timing every executed pass with timestamp queries. Returns false, and times
+    /// nothing, when the device lacks the timestamp-query feature.
+    pub fn enable_pass_timing(&mut self, max_passes: u32, max_frames: u32) -> bool {
+        if !self.device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return false;
         }
-        #[cfg(target_arch = "wasm32")]
-        {
-            surface.configure(device, config);
-            Ok(())
+        self.pass_timing = Some(crate::pass_timing::PassTiming::new(
+            &self.device,
+            &self.queue,
+            max_passes,
+            max_frames,
+        ));
+        true
+    }
+
+    /// Nanoseconds per timestamp tick, or `None` when the device cannot time passes.
+    pub fn timestamp_period_ns(&self) -> Option<f32> {
+        self.device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| self.queue.get_timestamp_period())
+    }
+
+    /// The timing ticket of the frame submitted last, or 0 when it was not timed.
+    pub fn take_pass_timing_ticket(&mut self) -> u32 {
+        self.pass_timing
+            .as_mut()
+            .map_or(0, |timing| timing.take_last_ticket())
+    }
+
+    /// `[dropped, label, kind, begin tick, end tick, ...]` for a ticket, or `None` while the
+    /// result is still mapping.
+    pub fn poll_pass_timing(&mut self, ticket: u32) -> Result<Option<Vec<u64>>, NativeKernelError> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.pass_timing
+            .as_mut()
+            .ok_or_else(|| NativeKernelError::CoreError("pass timing is not enabled".to_owned()))?
+            .poll(ticket)
+            .map_err(NativeKernelError::CoreError)
+    }
+
+    pub fn release_pass_timing(&mut self, ticket: u32) {
+        if let Some(timing) = self.pass_timing.as_mut() {
+            timing.release(ticket);
         }
     }
 
-    pub fn resize_surface(&mut self, width: u32, height: u32) -> Result<(), NativeKernelError> {
-        let mut config_err = None;
-        if let Some(ref mut s) = self.surface {
-            if width == 0 || height == 0 {
-                // Minimized window (especially Windows DXGI): pause presentation without error.
-                s.config.width = 0;
-                s.config.height = 0;
-                return Ok(());
-            }
-            if s.config.width == width && s.config.height == height {
-                // Ignore redundant identical-size OS resize/DPI/focus notifications so we never
-                // stall the GPU or reconfigure/clear an already-sized swapchain.
-                return Ok(());
-            }
-            // Drain GPU work before reconfiguring swapchain (required on Windows DX12/DXGI).
-            Self::poll_device_on(&self.device);
-            s.config.width = width;
-            s.config.height = height;
-            #[cfg(not(target_arch = "wasm32"))]
-            let _scope_guard = self.shader_compiler.lock_error_scope();
-            if let Err(err) = Self::configure_surface_checked(&self.device, &s.surface, &s.config) {
-                config_err = Some(err);
-            }
+    /// Whether scene shaders can read a light-function atlas and IES/cookie arrays.
+    pub fn supports_extended_lighting(&self) -> bool {
+        self.scene_4bgl
+            .as_ref()
+            .is_some_and(|scene| scene.supports_extended_lighting())
+    }
+
+    /// Binds kernel texture `atlas` and buffer `info` as the scene's light-function atlas;
+    /// `None` restores the fallback that leaves every light unmodulated.
+    pub fn set_scene_light_function_atlas(&mut self, atlas: Option<u32>, info: Option<u32>) {
+        let atlas = atlas.and_then(|id| self.textures.get(&id)).map(|tex| tex.view.clone());
+        let info = info.and_then(|id| self.buffers.get(&id)).cloned();
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_light_function_atlas(&self.device, atlas, info);
         }
-        if let Some(err) = config_err {
-            self.surface = None;
-            self.surface_suspended = true;
-            return Err(err);
+        self.invalidate_frame_bg_cache();
+    }
+
+    /// Binds kernel texture `map` as the scene's cloud shadow map; `None` restores the
+    /// fallback.
+    /// Creates or frees the per-row world-bounds buffer that occlusion tests bind.
+    pub fn set_scene_bounds_enabled(&mut self, enabled: bool) {
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_bounds_enabled(
+                &self.device,
+                self.frame_batch.deferred_buffers_mut(),
+                enabled,
+            );
+        }
+    }
+
+    /// Bytes of the world-bounds buffer; 0 while it is not enabled.
+    pub fn scene_bounds_bytes(&self) -> u64 {
+        self.scene_4bgl.as_ref().map_or(0, |scene| scene.bounds_bytes())
+    }
+
+    /// Creates or frees the buffers behind occluded draws.
+    pub fn set_scene_occlusion_draws_enabled(&mut self, enabled: bool) {
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_occlusion_draws_enabled(
+                &self.device,
+                self.frame_batch.deferred_buffers_mut(),
+                enabled,
+            );
+        }
+    }
+
+    /// Bytes of the occluded draws' buffers; 0 while they are not enabled.
+    pub fn scene_occlusion_draws_bytes(&self) -> u64 {
+        self.scene_4bgl.as_ref().map_or(0, |scene| scene.occlusion_draws_bytes())
+    }
+
+    /// Whether the device can draw indirectly with a first instance, which occluded draws need.
+    pub fn supports_occlusion_draws(&self) -> bool {
+        self.scene_4bgl.is_some()
+            && self.device.features().contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+    }
+
+    /// The planned frame's occlusion candidates and occluded draws, for the next scene sync.
+    pub fn set_occlusion_plan(
+        &mut self,
+        slots: [u32; 2],
+        draws: &forgeax_render_kernel_core::draw_list::OcclusionDraws,
+    ) {
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_occlusion_slots(slots, draws.args.len() / 5);
+            scene.upload_occlusion_draws(
+                &self.device,
+                &mut self.frame_uploads,
+                self.frame_batch.deferred_buffers_mut(),
+                slots,
+                &draws.args,
+                &draws.slot_draw,
+            );
+        }
+    }
+
+    pub fn set_scene_cloud_shadow(&mut self, map: Option<u32>) {
+        let map = map.and_then(|id| self.textures.get(&id)).map(|tex| tex.view.clone());
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_cloud_shadow(&self.device, map);
+        }
+        self.invalidate_frame_bg_cache();
+    }
+
+    /// Binds the IES and cookie array textures, their sampler and the per-light modifier
+    /// buffer; `None` restores the matching fallback.
+    pub fn set_scene_light_modifiers(
+        &mut self,
+        ies: Option<u32>,
+        cookie: Option<u32>,
+        sampler: Option<u32>,
+        info: Option<u32>,
+    ) {
+        let array_view = |textures: &HashMap<u32, NativeTex>, id: Option<u32>| {
+            id.and_then(|id| textures.get(&id))
+                .and_then(|tex| tex.array_view.clone())
+        };
+        let ies = array_view(&self.textures, ies);
+        let cookie = array_view(&self.textures, cookie);
+        let sampler = sampler.and_then(|id| self.samplers.get(&id)).cloned();
+        let info = info.and_then(|id| self.buffers.get(&id)).cloned();
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_light_modifiers(&self.device, ies, cookie, sampler, info);
+        }
+        self.invalidate_frame_bg_cache();
+    }
+
+    /// Binds the scene's multi-probe CubeUV PMREM 2D-array texture and 800-byte probe table UBO;
+    /// `None` restores the fallbacks.
+    pub fn set_scene_reflection_probes(
+        &mut self,
+        pmrem_array: Option<u32>,
+        table: Option<u32>,
+    ) {
+        let pmrem = pmrem_array
+            .and_then(|id| self.textures.get(&id))
+            .and_then(|tex| tex.array_view.clone());
+        let table = table.and_then(|id| self.buffers.get(&id)).cloned();
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_reflection_probes(&self.device, pmrem, table);
+        }
+        self.invalidate_frame_bg_cache();
+    }
+
+    /// Uploads the 80-byte forward screen-shadow skylight uniform buffer.
+    pub fn set_forward_screen_skylight(&mut self, bytes: &[u8]) {
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.upload_forward_screen_skylight(&self.device, &self.queue, bytes);
+        }
+    }
+
+    /// Uploads deferred visible-surface indirection rows, previous-frame object transforms,
+    /// and the 144-byte temporal view uniform.
+    pub fn upload_visible_surface_data(
+        &mut self,
+        visible_surface_rows: &[u32],
+        prev_objects_bytes: &[u8],
+        temporal_view_bytes: &[u8],
+    ) {
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.upload_visible_surface_data(
+                &self.device,
+                &self.queue,
+                self.frame_batch.deferred_buffers_mut(),
+                visible_surface_rows,
+                prev_objects_bytes,
+                temporal_view_bytes,
+            );
+        }
+    }
+
+    /// Returns true when this device supports compute-driven Reverse-Z HZB occlusion culling.
+    pub fn supports_hzb_occlusion(&self) -> bool {
+        self.scene_4bgl.is_some() && supports_hzb_occlusion(&self.device, &self.backend_name)
+    }
+
+    /// Returns true when the device enabled WebGPU `indirect-first-instance`.
+    pub fn supports_indirect_first_instance(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE)
+    }
+
+    /// Arms or disarms visible-surface two-phase HZB culling (`bounds_mode = 0`).
+    pub fn set_visible_surface_two_phase(&mut self, pending: Option<TwoPhaseHzbPending>) {
+        if pending.is_some() && self.supports_hzb_occlusion() {
+            self.hzb_two_phase_pending = pending;
+        } else {
+            self.hzb_two_phase_pending = None;
+        }
+    }
+
+    /// Uploads compute-only per-object temporal bounds (`PrevObjectTemporalGpu`, 112 B/row)
+    /// and arms general two-phase HZB occlusion culling (`bounds_mode = 1`).
+    pub fn upload_occlusion_culling_data(
+        &mut self,
+        object_bounds_bytes: &[u8],
+        byte_len: usize,
+        pending: Option<TwoPhaseHzbPending>,
+    ) {
+        let Some(tp) = pending else {
+            self.hzb_two_phase_pending = None;
+            return;
+        };
+        if !self.supports_hzb_occlusion() {
+            self.hzb_two_phase_pending = None;
+            return;
+        }
+        let hzb = self
+            .hzb_occlusion
+            .get_or_insert_with(HzbOcclusionController::new);
+        hzb.upload_object_bounds_table(
+            &self.device,
+            &self.queue,
+            self.frame_batch.deferred_buffers_mut(),
+            object_bounds_bytes,
+            byte_len,
+        );
+        self.hzb_two_phase_pending = Some(tp);
+    }
+
+    /// Resets HZB temporal history so the next frame runs conservative early visibility.
+    pub fn reset_visible_surface_hzb(&mut self) {
+        if let Some(ref mut hzb) = self.hzb_occlusion {
+            hzb.reset_history();
+        }
+        self.hzb_two_phase_pending = None;
+    }
+
+    pub fn hzb_prev_info(&self) -> Option<HzbPyramidInfo> {
+        self.hzb_occlusion.as_ref().and_then(|h| h.prev_hzb_info())
+    }
+
+    pub fn hzb_pyramid_memory_bytes(&self) -> u64 {
+        self.hzb_occlusion
+            .as_ref()
+            .map_or(0, |h| h.pyramid_memory_bytes())
+    }
+
+    pub fn hzb_is_history_valid(&self) -> bool {
+        self.hzb_occlusion
+            .as_ref()
+            .is_some_and(|h| h.is_history_valid())
+    }
+
+    /// Starts an asynchronous readback of the 4 atomic GPU cull counters
+    /// (`[earlyVisible, earlyCulled, lateDisoccluded, lateOccluded]`), returning a ticket id
+    /// consumed by `poll_read_buffer`.
+    pub fn begin_hzb_read_cull_counters(&mut self) -> Result<u32, NativeKernelError> {
+        let src = self
+            .hzb_occlusion
+            .as_ref()
+            .and_then(|h| h.occluded_flags_buffer())
+            .ok_or_else(|| {
+                NativeKernelError::ResourceNotFound("hzb occluded_flags buffer".to_owned())
+            })?;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kernel.hzb.counters.readback"),
+            size: CULL_COUNTER_BYTES,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kernel.hzb.counters.copy"),
+            });
+        encoder.copy_buffer_to_buffer(src, 0, &staging, 0, CULL_COUNTER_BYTES);
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let status_cb = std::sync::Arc::clone(&status);
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            if let Ok(mut guard) = status_cb.lock() {
+                *guard = Some(res);
+            }
+        });
+        let mut ticket_id = 0x8000_0001u32;
+        while self.pending_readbacks.contains_key(&ticket_id) {
+            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
+        }
+        self.pending_readbacks.insert(
+            ticket_id,
+            PendingReadback::Buffer {
+                staging,
+                read_len: CULL_COUNTER_BYTES as usize,
+                map_status: status,
+            },
+        );
+        Ok(ticket_id)
+    }
+
+    /// Starts an asynchronous readback of a single `r32float` mip level of `prev_hzb`,
+    /// returning a ticket id consumed by `poll_readback_ticket`.
+    pub fn begin_hzb_read_prev_mip(&mut self, mip_level: u32) -> Result<u32, NativeKernelError> {
+        let (tex, info) = self
+            .hzb_occlusion
+            .as_ref()
+            .and_then(|h| h.prev_hzb_texture())
+            .ok_or_else(|| NativeKernelError::ResourceNotFound("prev_hzb pyramid".to_owned()))?;
+        if mip_level >= info.mip_count {
+            return Err(NativeKernelError::ResourceNotFound(format!(
+                "prev_hzb mip {mip_level} (mip_count={})",
+                info.mip_count
+            )));
+        }
+        let mip_w = (info.width >> mip_level).max(1);
+        let mip_h = (info.height >> mip_level).max(1);
+        let unpadded_row = mip_w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = ((unpadded_row + align - 1) / align) * align;
+        let total_bytes = u64::from(padded_row) * u64::from(mip_h);
+
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kernel.hzb.mip.readback"),
+            size: total_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kernel.hzb.mip.copy"),
+            });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(mip_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: mip_w,
+                height: mip_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let status_cb = std::sync::Arc::clone(&status);
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            if let Ok(mut guard) = status_cb.lock() {
+                *guard = Some(res);
+            }
+        });
+        let mut ticket_id = 0x8000_0001u32;
+        while self.pending_readbacks.contains_key(&ticket_id) {
+            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
+        }
+        self.pending_readbacks.insert(
+            ticket_id,
+            PendingReadback::Texture {
+                staging,
+                width: mip_w,
+                height: mip_h,
+                unpadded_row,
+                padded_row,
+                format: wgpu::TextureFormat::R32Float,
+                map_status: Some(status),
+            },
+        );
+        Ok(ticket_id)
+    }
+
+    /// Attaches split vertex stream descriptors to a live mesh.
+    pub fn set_mesh_vertex_streams(
+        &mut self,
+        mesh_id: u32,
+        streams: Vec<NativeMeshVertexStreamDesc>,
+    ) {
+        if streams.is_empty() {
+            self.meshes.vertex_streams.remove(&mesh_id);
+        } else if self.meshes.get(&mesh_id).is_some() {
+            self.meshes.vertex_streams.insert(mesh_id, streams);
+        }
+    }
+
+    /// Overrides or clears a mesh's slot-0 GPU vertex buffer (e.g. Cloth/Flesh/Morph output).
+    pub fn set_mesh_external_vertex_buffer(
+        &mut self,
+        mesh_id: u32,
+        buffer_id: Option<u32>,
+    ) -> Result<(), NativeKernelError> {
+        if self.meshes.get(&mesh_id).is_none() {
+            return Err(NativeKernelError::ResourceNotFound(format!("mesh {mesh_id}")));
+        }
+        match buffer_id {
+            Some(bid) => {
+                self.meshes.external_vb.insert(mesh_id, bid);
+            }
+            None => {
+                self.meshes.external_vb.remove(&mesh_id);
+            }
         }
         Ok(())
     }
 
-    pub fn detach_surface(&mut self) {
-        if self.surface.is_some() {
-            self.surface_suspended = true;
-        }
-        self.surface = None;
-    }
-
-    /// Hot-attaches a newly created OS surface (e.g. Android `surfaceCreated` after background
-    /// resume or iOS `CAMetalLayer` recreation) onto the existing `wgpu::Device`, preserving all
-    /// resident GPU meshes, textures, shaders, and pipelines without reloading the scene.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn attach_surface(
+    /// Sets the optional split vertex stream cap for a registered shader program.
+    pub fn set_shader_max_vertex_stream_count(
         &mut self,
-        surface: wgpu::Surface<'static>,
-        width: u32,
-        height: u32,
-    ) -> Result<String, NativeKernelError> {
-        Self::poll_device_on(&self.device);
-        self.surface = None;
-        self.surface_suspended = true;
-        let adapter = self.adapter.as_ref().ok_or_else(|| {
-            NativeKernelError::SurfaceError(
-                "cannot attach surface without a retained wgpu adapter".to_owned(),
-            )
-        })?;
-        let config = Self::build_surface_configuration(adapter, &surface, width, height)?;
-        let format = config.format;
-        {
-            let _scope_guard = self.shader_compiler.lock_error_scope();
-            Self::configure_surface_checked(&self.device, &surface, &config)?;
+        shader_id: u32,
+        max_streams: Option<u32>,
+    ) {
+        let key = Self::shader_map_key(shader_id);
+        if let Some(shader) = self.shaders.get_mut(&key) {
+            shader.max_vertex_stream_count = max_streams;
         }
-        self.surface = Some(NativeSurfaceState {
-            surface,
-            config,
-            format,
-        });
-        self.surface_suspended = false;
-        Ok(format_to_webgpu_name(format))
     }
 
-    pub fn surface_format_name(&self) -> Option<String> {
-        self.surface.as_ref().map(|s| format_to_webgpu_name(s.format))
-    }
-
-    pub fn surface_presents(&self) -> u64 {
-        self.surface_presents
+    /// The device this executor submits to.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
     }
 
     pub fn device_generation(&self) -> u64 {
@@ -861,6 +1307,23 @@ impl WgpuKernelExecutor {
     pub fn supports_scene_4bgl(&self) -> bool {
         self.scene_4bgl.is_some()
     }
+
+    pub fn supports_rg11b10ufloat_renderable(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE)
+    }
+
+    pub fn supports_depth32float_stencil8(&self) -> bool {
+        self.device
+            .features()
+            .contains(wgpu::Features::DEPTH32FLOAT_STENCIL8)
+    }
+
+
+
+
+
 
     /// Recreates `wgpu::Device`, `wgpu::Queue`, `Scene4BglState`, and reconfigures any attached
     /// swapchain surface from the retained adapter after a device loss. Clears all old GPU handles
@@ -898,6 +1361,7 @@ impl WgpuKernelExecutor {
         self.scene_accel_requested_this_frame = false;
         self.scene_accel_ever_used = false;
         self.textures.clear();
+        self.borrowed_textures.clear();
         self.dynamic_textures.clear();
         self.buffers.clear();
         self.samplers.clear();
@@ -934,6 +1398,7 @@ impl WgpuKernelExecutor {
         {
             self.vello_gpu_host = None;
             self.ui_backdrop_blur.clear_and_destroy();
+            self.ui_compositor.clear_and_destroy();
             if let Some(old) = self.pending_vello_ui.take() {
                 let _ = old.recycle_tx.send((old.scene, old.resources));
             }
@@ -972,6 +1437,68 @@ impl WgpuKernelExecutor {
         Ok(self.device_generation)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn merge_custom_material_bindings(
+        layout_entries: &[NativeCustomMaterialLayoutEntry],
+        custom_bindings: &[NativeCustomMaterialBinding],
+        base_color_texture_id: Option<u32>,
+        sampler_id: Option<u32>,
+        normal_texture_id: Option<u32>,
+        metallic_roughness_texture_id: Option<u32>,
+        emissive_texture_id: Option<u32>,
+        occlusion_texture_id: Option<u32>,
+    ) -> Vec<NativeCustomMaterialBinding> {
+        let mut merged = Vec::with_capacity(custom_bindings.len() + 6);
+        let mut seen = HashSet::with_capacity(custom_bindings.len());
+        for b in custom_bindings {
+            seen.insert(b.binding);
+            merged.push(b.clone());
+        }
+        for entry in layout_entries {
+            if seen.contains(&entry.binding) {
+                continue;
+            }
+            if entry.binding == 2 && entry.kind == "sampler-filtering" {
+                if let Some(sid) = sampler_id {
+                    merged.push(NativeCustomMaterialBinding {
+                        binding: 2,
+                        kind: "sampler".to_owned(),
+                        texture_id: None,
+                        cube_view: None,
+                        external_id: None,
+                        sampler_id: Some(sid),
+                        buffer_id: None,
+                        offset: None,
+                        size: None,
+                    });
+                }
+            } else if entry.kind == "texture-2d" {
+                let tex_id = match entry.binding {
+                    1 => base_color_texture_id,
+                    3 => normal_texture_id,
+                    4 => metallic_roughness_texture_id,
+                    5 => emissive_texture_id,
+                    6 => occlusion_texture_id,
+                    _ => None,
+                };
+                if let Some(tid) = tex_id {
+                    merged.push(NativeCustomMaterialBinding {
+                        binding: entry.binding,
+                        kind: "texture".to_owned(),
+                        texture_id: Some(tid),
+                        cube_view: None,
+                        external_id: None,
+                        sampler_id: None,
+                        buffer_id: None,
+                        offset: None,
+                        size: None,
+                    });
+                }
+            }
+        }
+        merged
+    }
+
     /// Incrementally synchronizes dirty scene object transforms, lights, instance-row
     /// indirections, and dirty material UBOs into native GPU buffers.
     pub fn sync_scene_gpu_buffers(
@@ -983,6 +1510,7 @@ impl WgpuKernelExecutor {
             Some(s4) => s4.sync_scene_and_instances(
                 &self.device,
                 &mut self.frame_uploads,
+                self.frame_batch.deferred_buffers_mut(),
                 scene,
                 instance_rows,
             ),
@@ -992,6 +1520,9 @@ impl WgpuKernelExecutor {
                 material_uploads: 0,
             },
         };
+        if self.scene_4bgl.as_mut().is_some_and(|scene| scene.take_scene_buffers_replaced()) {
+            self.invalidate_frame_bg_cache();
+        }
         let device = &self.device;
         let frame_uploads = &mut self.frame_uploads;
         let scene_4bgl = &mut self.scene_4bgl;
@@ -1002,6 +1533,7 @@ impl WgpuKernelExecutor {
         let samplers = &self.samplers;
         let shaders = &self.shaders;
         let materials = &mut self.materials;
+        let frame_batch = &mut self.frame_batch;
         scene.materials.for_each_live_mut(|mat_id, mat| {
             if !mat.param_dirty {
                 return;
@@ -1044,18 +1576,29 @@ impl WgpuKernelExecutor {
                     let custom_layout = shaders
                         .get(&Self::shader_map_key(native_mat.shader_program_id))
                         .and_then(|s| s.desc.custom_material_layout.as_deref());
+                    native_mat.override_custom_bind_groups.clear();
                     native_mat.custom_bind_group = match (scene_4bgl.as_mut(), custom_layout) {
                         (Some(s4), Some(layout_entries)) => {
                             let layout_idx = s4.get_or_create_custom_material_layout_index(
                                 device,
                                 layout_entries,
                             );
+                            let merged = Self::merge_custom_material_bindings(
+                                layout_entries,
+                                &native_mat.custom_bindings,
+                                native_mat.base_color_texture_id,
+                                native_mat.sampler_id,
+                                native_mat.normal_texture_id,
+                                native_mat.metallic_roughness_texture_id,
+                                native_mat.emissive_texture_id,
+                                native_mat.occlusion_texture_id,
+                            );
                             Some(s4.create_custom_material_bind_group_with_layout(
                                 device,
                                 layout_idx,
                                 layout_entries,
                                 &buf,
-                                &native_mat.custom_bindings,
+                                &merged,
                                 |tid| {
                                     if (tid & TEMP_TEXTURE_TAG_BIT) != 0 {
                                         pool_textures
@@ -1076,8 +1619,15 @@ impl WgpuKernelExecutor {
                         }
                         _ => None,
                     };
-                    native_mat.uniform_buffer.destroy();
-                    native_mat.uniform_buffer = buf;
+                    if let Some(s4) = scene_4bgl.as_mut() {
+                        s4.invalidate_depth_pos_only_mat_bg(mat_id);
+                    }
+                    let old_buf = std::mem::replace(&mut native_mat.uniform_buffer, buf);
+                    if frame_batch.depth > 0 {
+                        frame_batch.deferred_destroy_buffers.push(old_buf);
+                    } else {
+                        old_buf.destroy();
+                    }
                     native_mat.uniform_size = needed;
                 }
                 if !mat.param_bytes.is_empty() {
@@ -1131,410 +1681,6 @@ impl WgpuKernelExecutor {
         self.textures.insert(id, texture);
     }
 
-    pub fn create_texture(
-        &mut self,
-        tex_id: u32,
-        desc: &NativeTextureDesc,
-        initial_bytes: Option<&[u8]>,
-    ) {
-        let format = decode_format_code(desc.format_code);
-        let (bw, bh) = format.block_dimensions();
-        let block_bytes = format
-            .block_copy_size(None)
-            .unwrap_or_else(|| bytes_per_pixel(format));
-        let raw_w = desc.width.max(1);
-        let raw_h = desc.height.max(1);
-        // WebGPU/wgpu requires block-compressed textures to have physical dimensions divisible by block size.
-        let width = raw_w.div_ceil(bw) * bw;
-        let height = raw_h.div_ceil(bh) * bh;
-        let samples = desc.sample_count.max(1);
-        let layers = desc.array_layer_count.max(1);
-        let mips = desc.mip_level_count.max(1);
-        let is_3d = desc.dimension.as_deref() == Some("3d");
-        let sample_count = if is_3d { 1 } else { samples };
-        let usage = wgpu::TextureUsages::from_bits_truncate(desc.usage)
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC;
-        // Destroy any superseded texture sharing `tex_id` before allocating its replacement so
-        // unified-memory GPUs do not hold both old and new surfaces simultaneously.
-        if let Some(old) = self.textures.remove(&tex_id) {
-            let old_bytes = Self::tex_bytes(&old);
-            old.texture.destroy();
-            drop(old);
-            self.invalidate_frame_bg_cache();
-            if let Some(ref mut s4) = self.scene_4bgl {
-                s4.invalidate_shadow_bgs();
-            }
-            self.note_destroyed_gpu_bytes(old_bytes);
-        }
-        // On unified-memory mobile targets, render-target resizes (e.g. dynamic resolution changes)
-        // destroy old color/depth targets and immediately allocate new ones. Drain completed GPU
-        // work once before the first new RENDER_ATTACHMENT allocation so Metal/Vulkan reclaims the
-        // old backing store before allocating the replacement instead of spiking 2x peak memory.
-        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
-        if Self::should_sync_drain_before_rt_alloc(self.pending_destroy_bytes, usage, is_mobile) {
-            self.drain_pending_destroys_for_rt_alloc();
-        }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: desc.label.as_deref().or(Some("kernel.tex")),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: layers,
-            },
-            mip_level_count: mips,
-            sample_count,
-            dimension: if is_3d {
-                wgpu::TextureDimension::D3
-            } else {
-                wgpu::TextureDimension::D2
-            },
-            format,
-            usage,
-            view_formats: &[],
-        });
-        if let Some(bytes) = initial_bytes {
-            if !bytes.is_empty() {
-                let mut offset = 0usize;
-                for mip in 0..mips {
-                    let mw = (raw_w >> mip).max(1);
-                    let mh = (raw_h >> mip).max(1);
-                    let blocks_x = mw.div_ceil(bw);
-                    let blocks_y = mh.div_ceil(bh);
-                    let row_bytes = blocks_x * block_bytes;
-                    let slice_bytes = (row_bytes as usize) * (blocks_y as usize);
-                    if slice_bytes == 0 || offset + slice_bytes > bytes.len() {
-                        break;
-                    }
-                    let upload_layers = if layers > 1
-                        && offset + slice_bytes.saturating_mul(layers as usize) <= bytes.len()
-                    {
-                        layers
-                    } else {
-                        1
-                    };
-                    let total_mip_bytes = slice_bytes * (upload_layers as usize);
-                    let padded_row = ((row_bytes + 255) & !255) as u64;
-                    let stage_bytes = padded_row
-                        .saturating_mul(blocks_y as u64)
-                        .saturating_mul(upload_layers as u64);
-                    self.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: &texture,
-                            mip_level: mip,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &bytes[offset..offset + total_mip_bytes],
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(row_bytes),
-                            rows_per_image: Some(blocks_y),
-                        },
-                        wgpu::Extent3d {
-                            width: blocks_x * bw,
-                            height: blocks_y * bh,
-                            depth_or_array_layers: upload_layers,
-                        },
-                    );
-                    self.note_staging_write(stage_bytes);
-                    offset += total_mip_bytes;
-                }
-            }
-        }
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        if initial_bytes.is_none()
-            && !is_3d
-            && layers == 1
-            && mips == 1
-            && sample_count == 1
-            && format.has_depth_aspect()
-            && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
-        {
-            self.clear_depth_texture_to_one(&view, format);
-        }
-        let cube_view = if !is_3d && layers >= 6 && width == height {
-            Some(texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::Cube),
-                base_array_layer: 0,
-                array_layer_count: Some(6),
-                base_mip_level: 0,
-                mip_level_count: Some(mips),
-                ..Default::default()
-            }))
-        } else {
-            None
-        };
-        let array_view = if !is_3d && samples == 1 {
-            Some(texture.create_view(&wgpu::TextureViewDescriptor {
-                dimension: Some(wgpu::TextureViewDimension::D2Array),
-                base_array_layer: 0,
-                array_layer_count: Some(layers),
-                base_mip_level: 0,
-                mip_level_count: Some(mips),
-                ..Default::default()
-            }))
-        } else {
-            None
-        };
-        let avg_linear_rgb = initial_bytes
-            .map(|b| estimate_texture_avg_linear_rgb(format, raw_w, raw_h, b))
-            .unwrap_or([1.0, 1.0, 1.0]);
-        self.textures.insert(
-            tex_id,
-            NativeTex {
-                texture,
-                view,
-                cube_view,
-                array_view,
-                width,
-                height,
-                format,
-                samples: sample_count,
-                mip_level_count: mips,
-                array_layer_count: layers,
-                is_3d,
-                label: desc.label.as_deref().map(Box::from),
-                avg_linear_rgb,
-            },
-        );
-    }
-
-    pub fn destroy_texture(&mut self, tex_id: u32) {
-        if let Some(tex) = self.textures.remove(&tex_id) {
-            let bytes = Self::tex_bytes(&tex);
-            tex.texture.destroy();
-            drop(tex);
-            self.invalidate_frame_bg_cache();
-            if let Some(ref mut s4) = self.scene_4bgl {
-                s4.invalidate_shadow_bgs();
-            }
-            self.rebuild_materials_referencing_texture(tex_id);
-            self.note_destroyed_gpu_bytes(bytes);
-        }
-    }
-
-    pub fn create_dynamic_texture(
-        &mut self,
-        tex_id: u32,
-        width: u32,
-        height: u32,
-        format_code: u8,
-    ) {
-        self.allocate_dynamic_texture(
-            tex_id,
-            width.max(1),
-            height.max(1),
-            decode_format_code(format_code),
-            "kernel.dynamic-tex",
-        );
-    }
-
-    fn clear_depth_texture_to_one(&self, view: &wgpu::TextureView, format: wgpu::TextureFormat) {
-        let stencil_ops = if format.has_stencil_aspect() {
-            Some(wgpu::Operations {
-                load: wgpu::LoadOp::Clear(0),
-                store: wgpu::StoreOp::Store,
-            })
-        } else {
-            None
-        };
-        let mut enc = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kernel.init-depth-tex"),
-            });
-        {
-            let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("kernel.clear-depth-tex"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
-        self.queue.submit(std::iter::once(enc.finish()));
-    }
-
-    fn allocate_dynamic_texture(
-        &mut self,
-        tex_id: u32,
-        width: u32,
-        height: u32,
-        format: wgpu::TextureFormat,
-        label: &str,
-    ) {
-        let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_DST
-            | wgpu::TextureUsages::COPY_SRC;
-        if !matches!(
-            format,
-            wgpu::TextureFormat::Rgba32Float
-                | wgpu::TextureFormat::Rg32Float
-                | wgpu::TextureFormat::R32Float
-        ) {
-            usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
-        }
-        if let Some(old) = self.dynamic_textures.remove(&tex_id) {
-            let old_bytes = Self::tex_bytes(&old);
-            old.texture.destroy();
-            drop(old);
-            self.note_destroyed_gpu_bytes(old_bytes);
-        }
-        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
-        if Self::should_sync_drain_before_rt_alloc(self.pending_destroy_bytes, usage, is_mobile) {
-            self.drain_pending_destroys_for_rt_alloc();
-        }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        if format.has_depth_aspect() && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
-            self.clear_depth_texture_to_one(&view, format);
-        }
-        self.dynamic_textures.insert(
-            tex_id,
-            NativeTex {
-                texture,
-                view,
-                cube_view: None,
-                array_view: None,
-                width,
-                height,
-                format,
-                samples: 1,
-                mip_level_count: 1,
-                array_layer_count: 1,
-                is_3d: false,
-                label: Some(Box::from(label)),
-                avg_linear_rgb: [1.0, 1.0, 1.0],
-            },
-        );
-    }
-
-    pub fn upload_dynamic_texture(
-        &mut self,
-        tex_id: u32,
-        width: u32,
-        height: u32,
-        reallocated: bool,
-        bytes: &[u8],
-    ) -> Result<(), NativeKernelError> {
-        let width = width.max(1);
-        let height = height.max(1);
-        let current = self.dynamic_textures.get(&tex_id).ok_or_else(|| {
-            NativeKernelError::ResourceNotFound(format!("dynamic texture {tex_id}"))
-        })?;
-        if reallocated || current.width != width || current.height != height {
-            self.allocate_dynamic_texture(
-                tex_id,
-                width,
-                height,
-                current.format,
-                "kernel.dynamic-tex",
-            );
-            self.invalidate_frame_bg_cache();
-            if let Some(ref mut s4) = self.scene_4bgl {
-                s4.invalidate_shadow_bgs();
-            }
-            self.rebuild_materials_referencing_texture(tex_id);
-        }
-        if !bytes.is_empty() {
-            let mut stage_bytes = 0u64;
-            if let Some(tex) = self.dynamic_textures.get(&tex_id) {
-                let bpp = bytes_per_pixel(tex.format);
-                let row_bytes = width * bpp;
-                stage_bytes = (((row_bytes + 255) & !255) as u64).saturating_mul(height as u64);
-                self.queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tex.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    bytes,
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(row_bytes),
-                        rows_per_image: Some(height),
-                    },
-                    wgpu::Extent3d {
-                        width,
-                        height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-            if stage_bytes > 0 {
-                self.note_staging_write(stage_bytes);
-            }
-            #[cfg(feature = "vello-gpu")]
-            if self.retained_vello_ui.as_ref().is_some_and(|ui| {
-                ui.canvas_textures
-                    .contains(&(tex_id | executor_vello_ui::VELLO_DYNAMIC_TEXTURE_BIT))
-            }) {
-                self.retained_vello_ui_rasterized = false;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn destroy_dynamic_texture(&mut self, tex_id: u32) {
-        if let Some(tex) = self.dynamic_textures.remove(&tex_id) {
-            let bytes = Self::tex_bytes(&tex);
-            tex.texture.destroy();
-            drop(tex);
-            #[cfg(feature = "vello-gpu")]
-            {
-                let retire_backdrop = self.retained_vello_ui.as_ref().is_some_and(|ui| ui.tex_id == tex_id);
-                for slot in [&mut self.pending_vello_ui, &mut self.retained_vello_ui] {
-                    if slot.as_ref().is_some_and(|ui| ui.tex_id == tex_id) {
-                        if let Some(ui) = slot.take() {
-                            let _ = ui.recycle_tx.send((ui.scene, ui.resources));
-                        }
-                    }
-                }
-                if retire_backdrop {
-                    self.retained_vello_ui_rasterized = false;
-                    self.retained_vello_ui_had_live_backdrop = false;
-                    if let Some(host) = self.vello_gpu_host.as_mut() {
-                        if let Some(old) = host.backdrop.take() {
-                            old.destroy();
-                        }
-                        host.backdrop_view = None;
-                        host.backdrop_is_empty = false;
-                    }
-                }
-            }
-            self.invalidate_frame_bg_cache();
-            if let Some(ref mut s4) = self.scene_4bgl {
-                s4.invalidate_shadow_bgs();
-            }
-            self.rebuild_materials_referencing_texture(tex_id);
-            self.note_destroyed_gpu_bytes(bytes);
-        }
-    }
-
     pub fn create_buffer(
         &mut self,
         buf_id: u32,
@@ -1545,8 +1691,7 @@ impl WgpuKernelExecutor {
         let usage = wgpu::BufferUsages::from_bits_truncate(desc.usage) | wgpu::BufferUsages::COPY_DST;
         if let Some(old) = self.buffers.remove(&buf_id) {
             let old_bytes = old.size();
-            old.destroy();
-            drop(old);
+            self.defer_or_destroy_buffer(old);
             self.invalidate_frame_bg_cache();
             self.note_destroyed_gpu_bytes(old_bytes);
         }
@@ -1579,17 +1724,28 @@ impl WgpuKernelExecutor {
         if !bytes.is_empty() {
             let aligned = align4_bytes(bytes);
             let write_len = aligned.len() as u64;
-            self.queue.write_buffer(buf, offset, &aligned);
+            if self.frame_batch.depth > 0 && offset % 4 == 0 {
+                self.frame_uploads.push(buf, offset, &aligned);
+            } else {
+                self.queue.write_buffer(buf, offset, &aligned);
+            }
             self.note_staging_write(write_len);
         }
         Ok(())
     }
 
+    pub(super) fn defer_or_destroy_buffer(&mut self, buf: wgpu::Buffer) {
+        self.frame_batch.defer_or_destroy_buffer(buf);
+    }
+
+    pub(super) fn defer_or_destroy_texture(&mut self, tex: wgpu::Texture) {
+        self.frame_batch.defer_or_destroy_texture(tex);
+    }
+
     pub fn destroy_buffer(&mut self, buf_id: u32) {
         if let Some(buf) = self.buffers.remove(&buf_id) {
             let bytes = buf.size();
-            buf.destroy();
-            drop(buf);
+            self.defer_or_destroy_buffer(buf);
             self.invalidate_frame_bg_cache();
             self.note_destroyed_gpu_bytes(bytes);
         }
@@ -1752,6 +1908,22 @@ impl WgpuKernelExecutor {
         fragment_module: Option<wgpu::ShaderModule>,
     ) {
         let key = Self::shader_map_key(shader_id);
+        let mut dynamic_uniform_sizes = HashMap::new();
+        if let Some(ref groups) = desc.bind_group_layouts {
+            for (g_idx, entries) in groups.iter().enumerate() {
+                for entry in entries {
+                    if let Some(ref buf) = entry.buffer {
+                        if let Some(sz) = buf.size.filter(|&s| s > 0) {
+                            dynamic_uniform_sizes.insert((g_idx as u32, entry.binding), sz);
+                        } else if buf.has_dynamic_offset {
+                            if let Some(ms) = buf.min_binding_size.filter(|&s| s > 0) {
+                                dynamic_uniform_sizes.insert((g_idx as u32, entry.binding), ms);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         self.shaders.insert(
             key,
             NativeShader {
@@ -1760,8 +1932,12 @@ impl WgpuKernelExecutor {
                 last_module_use_frame: self.executed_frame_count,
                 has_compiled_pso: false,
                 desc,
+                max_vertex_stream_count: None,
+                dynamic_uniform_sizes,
                 fullscreen_pipeline: None,
                 fullscreen_pipeline_msaa: None,
+                fullscreen_pipelines_fmt: HashMap::new(),
+                split_pso_variants: HashMap::new(),
                 compute_pipeline: None,
             },
         );
@@ -1776,16 +1952,16 @@ impl WgpuKernelExecutor {
         }
     }
 
-    /// Matches `PsoKey::pack`'s 24-bit shader ID encoding (`slot:20 | low_gen:4`).
+
+
     pub fn destroy_shader_program(&mut self, shader_id: u32) {
+        // The PSO key holds the whole handle; the shader map is keyed by `shader_map_key`.
         let key = Self::shader_map_key(shader_id);
+        let same = |words: [u32; 4]| Self::shader_map_key(PsoKey::shader_program_id(words)) == key;
         self.shaders.remove(&key);
-        self.pso_by_key
-            .retain(|k, _| ((k[1] >> 8) & 0x00FF_FFFF) != key);
-        self.pso_by_key_msaa
-            .retain(|k, _| ((k[1] >> 8) & 0x00FF_FFFF) != key);
-        self.pso_by_key_fmt
-            .retain(|(k, _, _), _| ((k[1] >> 8) & 0x00FF_FFFF) != key);
+        self.pso_by_key.retain(|k, _| !same(*k));
+        self.pso_by_key_msaa.retain(|k, _| !same(*k));
+        self.pso_by_key_fmt.retain(|(k, _, _, _), _| !same(*k));
         self.pso_by_slot.clear();
         self.pso_by_slot_overflow.clear();
         self.pso_by_slot_msaa.clear();
@@ -1853,6 +2029,16 @@ impl WgpuKernelExecutor {
             (Some(s4), Some(layout_entries)) => {
                 let layout_idx =
                     s4.get_or_create_custom_material_layout_index(&self.device, layout_entries);
+                let merged = Self::merge_custom_material_bindings(
+                    layout_entries,
+                    &desc.custom_bindings,
+                    desc.base_color_texture_id,
+                    desc.sampler_id,
+                    desc.normal_texture_id,
+                    desc.metallic_roughness_texture_id,
+                    desc.emissive_texture_id,
+                    desc.occlusion_texture_id,
+                );
                 let textures = &self.textures;
                 let dynamic_textures = &self.dynamic_textures;
                 let pool_textures = &self.pool_textures;
@@ -1863,7 +2049,7 @@ impl WgpuKernelExecutor {
                     layout_idx,
                     layout_entries,
                     &uniform_buffer,
-                    &desc.custom_bindings,
+                    &merged,
                     |tid| {
                         if (tid & TEMP_TEXTURE_TAG_BIT) != 0 {
                             pool_textures
@@ -1900,6 +2086,7 @@ impl WgpuKernelExecutor {
                 custom_bindings: desc.custom_bindings.clone(),
                 bind_group,
                 custom_bind_group,
+                override_custom_bind_groups: HashMap::new(),
             },
         );
         self.pso_prewarm_resource_gen = self.pso_prewarm_resource_gen.wrapping_add(1);
@@ -1923,6 +2110,30 @@ impl WgpuKernelExecutor {
                 uses.then_some(mat_id)
             })
             .collect();
+        self.rebuild_material_bind_groups(affected);
+    }
+
+    /// Sets or clears the external texture bound under `id` and rebuilds the bind groups of the
+    /// materials that sample it.
+    pub fn set_external_texture(&mut self, id: u32, texture: Option<wgpu::ExternalTexture>) {
+        let Some(s4) = self.scene_4bgl.as_mut() else {
+            return;
+        };
+        s4.set_external_texture(id, texture);
+        let affected: Vec<u32> = self
+            .materials
+            .iter()
+            .filter_map(|(&mat_id, mat)| {
+                mat.custom_bindings
+                    .iter()
+                    .any(|b| b.kind == "external-texture" && b.external_id == Some(id))
+                    .then_some(mat_id)
+            })
+            .collect();
+        self.rebuild_material_bind_groups(affected);
+    }
+
+    fn rebuild_material_bind_groups(&mut self, affected: Vec<u32>) {
         if affected.is_empty() || self.scene_4bgl.is_none() {
             return;
         }
@@ -1980,12 +2191,22 @@ impl WgpuKernelExecutor {
                 custom_layout.as_deref(),
             ) {
                 (Some(s4), Some(layout_idx), Some(layout_entries)) => {
+                    let merged = Self::merge_custom_material_bindings(
+                        layout_entries,
+                        &mat.custom_bindings,
+                        mat.base_color_texture_id,
+                        mat.sampler_id,
+                        mat.normal_texture_id,
+                        mat.metallic_roughness_texture_id,
+                        mat.emissive_texture_id,
+                        mat.occlusion_texture_id,
+                    );
                     Some(s4.create_custom_material_bind_group_with_layout(
                         &self.device,
                         layout_idx,
                         layout_entries,
                         &mat.uniform_buffer,
-                        &mat.custom_bindings,
+                        &merged,
                         |tid| self.resolve_tex(tid).map(|t| (&t.view, t.format)),
                         |tid| self.textures.get(&tid).and_then(|t| t.cube_view.as_ref()),
                         |tid| self.textures.get(&tid).and_then(|t| t.array_view.as_ref()),
@@ -1998,6 +2219,7 @@ impl WgpuKernelExecutor {
             if let Some(mat_mut) = self.materials.get_mut(&mat_id) {
                 mat_mut.bind_group = new_bg;
                 mat_mut.custom_bind_group = new_custom_bg;
+                mat_mut.override_custom_bind_groups.clear();
             }
         }
     }
@@ -2028,16 +2250,24 @@ impl WgpuKernelExecutor {
         joint_matrices: &[f32],
     ) -> Result<(), NativeKernelError> {
         if let Some(ref mut s4) = self.scene_4bgl {
-            s4.upload_skin_joints(&self.device, &self.queue, slot_offset, joint_matrices);
+            s4.upload_skin_joints(
+                &self.device,
+                &self.queue,
+                self.frame_batch.deferred_buffers_mut(),
+                slot_offset,
+                joint_matrices,
+            );
         }
         Ok(())
     }
 
     pub fn destroy_material(&mut self, mat_id: u32) {
+        if let Some(ref mut s4) = self.scene_4bgl {
+            s4.invalidate_depth_pos_only_mat_bg(mat_id);
+        }
         if let Some(mat) = self.materials.remove(&mat_id) {
             let bytes = mat.uniform_size;
-            mat.uniform_buffer.destroy();
-            drop(mat);
+            self.defer_or_destroy_buffer(mat.uniform_buffer);
             self.note_destroyed_gpu_bytes(bytes);
         }
     }
@@ -2045,7 +2275,9 @@ impl WgpuKernelExecutor {
     fn create_frame_bind_group(
         &self,
         layout: &wgpu::BindGroupLayout,
+        group_slot: u32,
         set_id: u32,
+        buffer_size_caps: Option<&HashMap<(u32, u32), u64>>,
     ) -> Option<wgpu::BindGroup> {
         if set_id == 0 {
             return None;
@@ -2091,12 +2323,18 @@ impl WgpuKernelExecutor {
                 }
                 BINDING_KIND_BUFFER => {
                     if let Some(buf) = self.buffers.get(&e.handle) {
+                        let offset = e.offset as u64;
+                        let size = buffer_size_caps
+                            .and_then(|caps| caps.get(&(group_slot, e.slot)).copied())
+                            .and_then(|cap| {
+                                NonZeroU64::new(cap.min(buf.size().saturating_sub(offset)))
+                            });
                         entries.push(wgpu::BindGroupEntry {
                             binding: e.slot,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                 buffer: buf,
-                                offset: e.offset as u64,
-                                size: None,
+                                offset,
+                                size,
                             }),
                         });
                     }
@@ -2157,6 +2395,33 @@ impl WgpuKernelExecutor {
                         });
                     }
                 }
+                BINDING_KIND_SCENE_BOUNDS
+                | BINDING_KIND_SCENE_INSTANCE_ROWS
+                | BINDING_KIND_SCENE_OCCLUSION_ARGS
+                | BINDING_KIND_SCENE_SLOT_DRAW
+                | BINDING_KIND_SCENE_VISIBLE_ROWS
+                | BINDING_KIND_SCENE_RETEST_ARGS
+                | BINDING_KIND_SCENE_RETEST_ROWS => {
+                    let buffer = self.scene_4bgl.as_ref().and_then(|scene| match e.kind {
+                        BINDING_KIND_SCENE_BOUNDS => scene.bounds_buffer(),
+                        BINDING_KIND_SCENE_OCCLUSION_ARGS => scene.occlusion_args_buffer(),
+                        BINDING_KIND_SCENE_SLOT_DRAW => scene.occlusion_slot_draw_buffer(),
+                        BINDING_KIND_SCENE_VISIBLE_ROWS => scene.visible_rows_buffer(),
+                        BINDING_KIND_SCENE_RETEST_ARGS => scene.occlusion_phase_args_buffer(1),
+                        BINDING_KIND_SCENE_RETEST_ROWS => scene.retest_rows_buffer(),
+                        _ => Some(scene.instance_rows_buffer().0),
+                    });
+                    if let Some(buffer) = buffer {
+                        entries.push(wgpu::BindGroupEntry {
+                            binding: e.slot,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer,
+                                offset: 0,
+                                size: None,
+                            }),
+                        });
+                    }
+                }
                 _ => {}
             }
         }
@@ -2178,6 +2443,7 @@ impl WgpuKernelExecutor {
         group_slot: u32,
         layout: &wgpu::BindGroupLayout,
         set_id: u32,
+        buffer_size_caps: Option<&HashMap<(u32, u32), u64>>,
     ) -> Option<usize> {
         if set_id == 0 {
             return None;
@@ -2194,11 +2460,55 @@ impl WgpuKernelExecutor {
         if let Some(&idx) = self.frame_bg_index.get(&key) {
             return Some(idx);
         }
-        let bg = self.create_frame_bind_group(layout, set_id)?;
+        let bg = self.create_frame_bind_group(layout, group_slot, set_id, buffer_size_caps)?;
         let idx = self.frame_bg_cache.len();
         self.frame_bg_cache.push(bg);
         self.frame_bg_index.insert(key, idx);
         Some(idx)
+    }
+
+    fn ensure_fss_view_bg_for_set(&mut self, set_id: u32) -> Option<usize> {
+        let backdrop_spec = if set_id != 0 {
+            self.frame_binding_sets.get(&set_id).and_then(|entries| {
+                entries.iter().find_map(|e| {
+                    if e.slot == 2
+                        && matches!(
+                            e.kind,
+                            BINDING_KIND_TEXTURE
+                                | BINDING_KIND_DYNAMIC_TEXTURE
+                                | BINDING_KIND_TEMP_TEXTURE
+                        )
+                    {
+                        Some((e.handle, e.offset))
+                    } else {
+                        None
+                    }
+                })
+            })
+        } else {
+            None
+        };
+        let s4 = self.scene_4bgl.as_mut()?;
+        let mask_tex = backdrop_spec.and_then(|(bh, _)| {
+            if (bh & TEMP_TEXTURE_TAG_BIT) != 0 {
+                self.pool_textures.get(&(bh & !TEMP_TEXTURE_TAG_BIT))
+            } else {
+                self.textures
+                    .get(&bh)
+                    .or_else(|| self.dynamic_textures.get(&bh))
+            }
+        });
+        let owned_sub = backdrop_spec
+            .and_then(|(_, packed)| mask_tex.and_then(|t| decode_binding_subresource_view(t, packed)));
+        let mask_view = owned_sub.as_ref().or_else(|| mask_tex.map(|t| &t.view));
+        let mask_key = backdrop_spec
+            .map(|(h, packed)| h ^ packed.rotate_left(13))
+            .unwrap_or(0);
+        Some(s4.get_or_create_forward_screen_shadow_view_bg_idx(
+            &self.device,
+            mask_key,
+            mask_view,
+        ))
     }
 
     /// Ensures all cached BindGroups referenced inside a render pass exist in `self` before
@@ -2209,14 +2519,17 @@ impl WgpuKernelExecutor {
         pass_start: usize,
         pass_sample_count: u32,
         pass_color_formats: &[wgpu::TextureFormat],
+        pass_depth_format: Option<wgpu::TextureFormat>,
     ) {
         self.pass_fullscreen_bgs.clear();
         self.pass_shadow_bgs.clear();
+        self.pass_fss_view_bgs.clear();
         self.pass_custom_bgs.clear();
 
         let mut scan = pass_start;
         let mut scan_pso_cmd: Option<[u32; 5]> = None;
-        let mut scan_pso_is_4bgl = false;
+        let mut scan_layout_kind = PsoLayoutKind::Custom;
+        let mut scan_last_view_set_id = 0u32;
         while scan < phys_cmds.len() {
             let shdr = phys_cmds[scan];
             let sop = (shdr & 0xFFFF) as u16;
@@ -2231,7 +2544,7 @@ impl WgpuKernelExecutor {
                 let w3 = phys_cmds[scan + 4];
                 let slot_id = phys_cmds[scan + 5];
                 scan_pso_cmd = Some([w0, w1, w2, w3, slot_id]);
-                scan_pso_is_4bgl = self
+                scan_layout_kind = if self
                     .resolve_pso_for_pass(
                         w0,
                         w1,
@@ -2240,21 +2553,325 @@ impl WgpuKernelExecutor {
                         slot_id,
                         pass_sample_count,
                         pass_color_formats,
+                        pass_depth_format,
                     )
-                    .map(|entry| entry.is_4bgl)
-                    .unwrap_or(false);
+                    .is_some()
+                    || self
+                        .resolve_any_split_stream_pso_for_pass(
+                            w0,
+                            w1,
+                            w2,
+                            w3,
+                            pass_sample_count,
+                            pass_color_formats,
+                            pass_depth_format,
+                        )
+                        .is_some()
+                {
+                    self.resolve_pso_layout_kind(w0, w1, w2, w3)
+                } else {
+                    PsoLayoutKind::Custom
+                };
+                if let Some(ref mut s4) = self.scene_4bgl {
+                    match scan_layout_kind {
+                        PsoLayoutKind::DepthPositionOnly => {
+                            s4.ensure_depth_pos_only_scene_bg(&self.device);
+                        }
+                        PsoLayoutKind::ForwardScreenShadow => {
+                            s4.ensure_forward_screen_shadow_scene_bg(&self.device);
+                        }
+                        PsoLayoutKind::DeferredVisibleSurface => {
+                            s4.ensure_visible_surface_instances_bg(&self.device);
+                        }
+                        _ => {}
+                    }
+                }
+                if scan_layout_kind == PsoLayoutKind::ForwardScreenShadow {
+                    if let Some(idx) = self.ensure_fss_view_bg_for_set(scan_last_view_set_id) {
+                        self.pass_fss_view_bgs.push((scan, idx));
+                    }
+                }
             } else if sop == PHYS_SET_BIND_GROUP && slen >= 3 {
                 let slot = phys_cmds[scan + 1];
                 let set_id = phys_cmds[scan + 2];
-                if scan_pso_cmd.is_none() || scan_pso_is_4bgl {
-                    if slot == BGL_SLOT_VIEW && set_id != 0 {
-                        let (shadow_spec, env_handle, backdrop_handle) = self
+                // `emit_draw_renderers` leads its 4BGL draw list with a 6-word
+                // `PHYS_SET_BIND_GROUP(BGL_SLOT_VIEW, extra_bindings, 2, view_off, view_slot_mode)`
+                // before the first 4BGL `PHYS_SET_PSO`. When the planner batches a 4BGL scene pass
+                // onto a preceding custom raster pass (e.g. `points-lines` + `standard-transparent`),
+                // `scan_pso_cmd` / `scan_layout_kind` still reflect the custom pipeline; route this
+                // 4BGL view bind to the 4BGL view/scene path instead of binding it against the
+                // preceding custom pipeline's group-0 layout.
+                let is_4bgl_draw_list_view_bind =
+                    slot == BGL_SLOT_VIEW && slen == 6 && phys_cmds[scan + 3] == 2;
+                if !is_4bgl_draw_list_view_bind
+                    && scan_layout_kind == PsoLayoutKind::ForwardShadowProject
+                {
+                    if set_id != 0 {
+                        if slot == 0 {
+                            let (shadow_spec, proj_len) = self
+                                .frame_binding_sets
+                                .get(&set_id)
+                                .map(|entries| {
+                                    let mut sh = None;
+                                    let mut plen = 0u64;
+                                    for e in entries {
+                                        if e.slot == 0
+                                            && matches!(
+                                                e.kind,
+                                                BINDING_KIND_TEXTURE
+                                                    | BINDING_KIND_DYNAMIC_TEXTURE
+                                                    | BINDING_KIND_TEMP_TEXTURE
+                                            )
+                                        {
+                                            sh = Some((e.handle, e.offset));
+                                        } else if e.slot == 1
+                                            && e.kind == BINDING_KIND_UNIFORM_SLICE
+                                        {
+                                            plen = e.offset as u64;
+                                        }
+                                    }
+                                    (sh, plen)
+                                })
+                                .unwrap_or((None, 0));
+                            if proj_len > 0 {
+                                if let (Some(ref mut s4), Some(ref u_buf)) =
+                                    (self.scene_4bgl.as_mut(), self.frame_uniform_buffer.as_ref())
+                                {
+                                    let sh_tex = shadow_spec.and_then(|(sh, _)| {
+                                        if (sh & TEMP_TEXTURE_TAG_BIT) != 0 {
+                                            self.pool_textures.get(&(sh & !TEMP_TEXTURE_TAG_BIT))
+                                        } else {
+                                            self.textures
+                                                .get(&sh)
+                                                .or_else(|| self.dynamic_textures.get(&sh))
+                                        }
+                                    });
+                                    let owned_sh_sub = shadow_spec.and_then(|(_, packed)| {
+                                        sh_tex
+                                            .and_then(|t| decode_binding_subresource_view(t, packed))
+                                    });
+                                    let sh_view =
+                                        owned_sh_sub.as_ref().or_else(|| sh_tex.map(|t| &t.view));
+                                    let sh_key = shadow_spec
+                                        .map(|(h, packed)| h ^ packed.rotate_left(13))
+                                        .unwrap_or(0);
+                                    if let Some(idx) = s4
+                                        .get_or_create_forward_shadow_project_view_bg_idx(
+                                            &self.device,
+                                            sh_key,
+                                            sh_view,
+                                            u_buf,
+                                            proj_len,
+                                        )
+                                    {
+                                        self.pass_custom_bgs.push((scan, 0, idx));
+                                    }
+                                }
+                            }
+                        } else if slot == 1 {
+                            let depth_spec = self.frame_binding_sets.get(&set_id).and_then(|entries| {
+                                entries.iter().find_map(|e| {
+                                    if e.slot == 0
+                                        && matches!(
+                                            e.kind,
+                                            BINDING_KIND_TEXTURE
+                                                | BINDING_KIND_DYNAMIC_TEXTURE
+                                                | BINDING_KIND_TEMP_TEXTURE
+                                        )
+                                    {
+                                        Some((e.handle, e.offset))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
+                            if let (Some(ref mut s4), Some((dh, packed))) =
+                                (self.scene_4bgl.as_mut(), depth_spec)
+                            {
+                                let d_tex = if (dh & TEMP_TEXTURE_TAG_BIT) != 0 {
+                                    self.pool_textures.get(&(dh & !TEMP_TEXTURE_TAG_BIT))
+                                } else {
+                                    self.textures
+                                        .get(&dh)
+                                        .or_else(|| self.dynamic_textures.get(&dh))
+                                };
+                                let owned_sub =
+                                    d_tex.and_then(|t| decode_binding_subresource_view(t, packed));
+                                if let Some(d_view) =
+                                    owned_sub.as_ref().or_else(|| d_tex.map(|t| &t.view))
+                                {
+                                    let d_key = dh ^ packed.rotate_left(13);
+                                    if let Some(idx) = s4
+                                        .get_or_create_forward_shadow_project_depth_bg_idx(
+                                            &self.device,
+                                            d_key,
+                                            d_view,
+                                        )
+                                    {
+                                        self.pass_custom_bgs.push((scan, 1, idx));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if scan_pso_cmd.is_none()
+                    || scan_layout_kind.uses_4bgl_pass_groups()
+                    || is_4bgl_draw_list_view_bind
+                {
+                    if slot == BGL_SLOT_MATERIAL
+                        && scan_layout_kind == PsoLayoutKind::DepthPositionOnly
+                    {
+                        if set_id != 0 {
+                            if let (Some(ref mut s4), Some(mat)) =
+                                (self.scene_4bgl.as_mut(), self.materials.get(&set_id))
+                            {
+                                s4.ensure_depth_pos_only_mat_bg(
+                                    &self.device,
+                                    set_id,
+                                    &mat.uniform_buffer,
+                                );
+                            }
+                        }
+                    } else if slot == BGL_SLOT_MATERIAL
+                        && scan_layout_kind.uses_4bgl_material_slot()
+                        && set_id != 0
+                    {
+                        if let Some([_, w1, ..]) = scan_pso_cmd {
+                            let override_layout = self
+                                .shaders
+                                .get(&Self::shader_map_key(w1))
+                                .and_then(|s| s.desc.custom_material_layout.clone());
+                            if let (Some(layout_entries), Some(ref mut s4)) =
+                                (override_layout.as_deref(), self.scene_4bgl.as_mut())
+                            {
+                                let layout_idx = s4.get_or_create_custom_material_layout_index(
+                                    &self.device,
+                                    layout_entries,
+                                );
+                                let need_create = self
+                                    .materials
+                                    .get(&set_id)
+                                    .is_some_and(|m| {
+                                        !m.override_custom_bind_groups.contains_key(&layout_idx)
+                                    });
+                                if need_create {
+                                    if let Some(mat) = self.materials.get(&set_id) {
+                                        let merged = Self::merge_custom_material_bindings(
+                                            layout_entries,
+                                            &mat.custom_bindings,
+                                            mat.base_color_texture_id,
+                                            mat.sampler_id,
+                                            mat.normal_texture_id,
+                                            mat.metallic_roughness_texture_id,
+                                            mat.emissive_texture_id,
+                                            mat.occlusion_texture_id,
+                                        );
+                                        let textures = &self.textures;
+                                        let dynamic_textures = &self.dynamic_textures;
+                                        let pool_textures = &self.pool_textures;
+                                        let samplers = &self.samplers;
+                                        let buffers = &self.buffers;
+                                        let bg = s4.create_custom_material_bind_group_with_layout(
+                                            &self.device,
+                                            layout_idx,
+                                            layout_entries,
+                                            &mat.uniform_buffer,
+                                            &merged,
+                                            |tid| {
+                                                if (tid & TEMP_TEXTURE_TAG_BIT) != 0 {
+                                                    pool_textures
+                                                        .get(&(tid & !TEMP_TEXTURE_TAG_BIT))
+                                                        .map(|t| (&t.view, t.format))
+                                                } else {
+                                                    textures
+                                                        .get(&tid)
+                                                        .or_else(|| dynamic_textures.get(&tid))
+                                                        .map(|t| (&t.view, t.format))
+                                                }
+                                            },
+                                            |tid| {
+                                                textures
+                                                    .get(&tid)
+                                                    .and_then(|t| t.cube_view.as_ref())
+                                            },
+                                            |tid| {
+                                                textures
+                                                    .get(&tid)
+                                                    .and_then(|t| t.array_view.as_ref())
+                                            },
+                                            |sid| samplers.get(&sid),
+                                            |bid| buffers.get(&bid),
+                                        );
+                                        if let Some(mat_mut) = self.materials.get_mut(&set_id) {
+                                            mat_mut
+                                                .override_custom_bind_groups
+                                                .insert(layout_idx, bg);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if slot == BGL_SLOT_MATERIAL
+                        && scan_layout_kind == PsoLayoutKind::DeferredLighting
+                        && set_id != 0
+                    {
+                        if let Some([w0, w1, w2, w3, pso_slot]) = scan_pso_cmd {
+                            let shader_key = Self::shader_map_key(w1);
+                            let caps = self
+                                .shaders
+                                .get(&shader_key)
+                                .map(|s| s.dynamic_uniform_sizes.clone());
+                            if let Some(layout) = self
+                                .resolve_pso_for_pass(
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    pso_slot,
+                                    pass_sample_count,
+                                    pass_color_formats,
+                                    pass_depth_format,
+                                )
+                                .map(|entry| entry.pipeline.get_bind_group_layout(slot))
+                            {
+                                let msaa_bit = u64::from(pass_sample_count > 1) << 40;
+                                let owner_tag = (1u64 << 32) | msaa_bit | (pso_slot as u64);
+                                if let Some(idx) = self.get_or_create_frame_bg_slot(
+                                    owner_tag,
+                                    slot,
+                                    &layout,
+                                    set_id,
+                                    caps.as_ref(),
+                                ) {
+                                    self.pass_custom_bgs.push((scan, slot, idx));
+                                }
+                            }
+                        }
+                    } else if slot == BGL_SLOT_VIEW {
+                        scan_last_view_set_id = set_id;
+                        if scan_layout_kind == PsoLayoutKind::ForwardScreenShadow {
+                            if let Some(idx) = self.ensure_fss_view_bg_for_set(set_id) {
+                                self.pass_fss_view_bgs.push((scan, idx));
+                            }
+                        }
+                        if set_id != 0 {
+                        let (
+                            shadow_spec,
+                            env_handle,
+                            backdrop_spec,
+                            hzb_spec,
+                            ssr_spec,
+                            ssao_spec,
+                        ) = self
                             .frame_binding_sets
                             .get(&set_id)
                             .map(|entries| {
                                 let mut sh = None;
                                 let mut env = None;
                                 let mut backdrop = None;
+                                let mut hzb = None;
+                                let mut ssr = None;
+                                let mut ssao = None;
                                 for e in entries {
                                     if matches!(
                                         e.kind,
@@ -2262,66 +2879,98 @@ impl WgpuKernelExecutor {
                                             | BINDING_KIND_DYNAMIC_TEXTURE
                                             | BINDING_KIND_TEMP_TEXTURE
                                     ) {
-                                        if e.slot == 0 {
-                                            sh = Some((e.handle, e.offset));
-                                        } else if e.slot == 1 {
-                                            env = Some(e.handle);
-                                        } else if e.slot == 2 {
-                                            backdrop = Some(e.handle);
+                                        match e.slot {
+                                            0 => sh = Some((e.handle, e.offset)),
+                                            1 => env = Some(e.handle),
+                                            2 => backdrop = Some((e.handle, e.offset)),
+                                            3 => hzb = Some((e.handle, e.offset)),
+                                            4 => ssr = Some((e.handle, e.offset)),
+                                            5 => ssao = Some((e.handle, e.offset)),
+                                            _ => {}
                                         }
                                     }
                                 }
-                                (sh, env, backdrop)
+                                (sh, env, backdrop, hzb, ssr, ssao)
                             })
-                            .unwrap_or((None, None, None));
+                            .unwrap_or((None, None, None, None, None, None));
                         if shadow_spec.is_some()
                             || env_handle.is_some()
-                            || backdrop_handle.is_some()
+                            || backdrop_spec.is_some()
+                            || hzb_spec.is_some()
+                            || ssr_spec.is_some()
+                            || ssao_spec.is_some()
                         {
                             let bg_idx = if let Some(ref mut s4) = self.scene_4bgl {
-                                let sh_tex = shadow_spec.and_then(|(sh, _)| {
-                                    if (sh & TEMP_TEXTURE_TAG_BIT) != 0 {
-                                        self.pool_textures.get(&(sh & !TEMP_TEXTURE_TAG_BIT))
+                                let lookup_tex = |h: u32| {
+                                    if (h & TEMP_TEXTURE_TAG_BIT) != 0 {
+                                        self.pool_textures.get(&(h & !TEMP_TEXTURE_TAG_BIT))
                                     } else {
                                         self.textures
-                                            .get(&sh)
-                                            .or_else(|| self.dynamic_textures.get(&sh))
+                                            .get(&h)
+                                            .or_else(|| self.dynamic_textures.get(&h))
                                     }
+                                };
+                                let sh_tex = shadow_spec.and_then(|(h, _)| lookup_tex(h));
+                                let sh_sub = shadow_spec.and_then(|(_, p)| {
+                                    sh_tex.and_then(|t| decode_binding_subresource_view(t, p))
                                 });
-                                let owned_sh_sub = shadow_spec.and_then(|(_, packed)| {
-                                    sh_tex.and_then(|t| decode_binding_subresource_view(t, packed))
-                                });
-                                let sh_view = owned_sh_sub.as_ref().or_else(|| sh_tex.map(|t| &t.view));
+                                let sh_view = sh_sub.as_ref().or_else(|| sh_tex.map(|t| &t.view));
+
                                 let env_view = env_handle.and_then(|eh| {
                                     self.textures.get(&eh).and_then(|t| t.cube_view.as_ref())
                                 });
-                                let backdrop_view = backdrop_handle.and_then(|bh| {
-                                    if (bh & TEMP_TEXTURE_TAG_BIT) != 0 {
-                                        self.pool_textures
-                                            .get(&(bh & !TEMP_TEXTURE_TAG_BIT))
-                                            .map(|t| &t.view)
-                                    } else {
-                                        self.textures
-                                            .get(&bh)
-                                            .or_else(|| self.dynamic_textures.get(&bh))
-                                            .map(|t| &t.view)
-                                    }
+
+                                let bd_tex = backdrop_spec.and_then(|(h, _)| lookup_tex(h));
+                                let bd_sub = backdrop_spec.and_then(|(_, p)| {
+                                    bd_tex.and_then(|t| decode_binding_subresource_view(t, p))
                                 });
-                                let sh_key = shadow_spec
-                                    .map(|(h, packed)| h ^ packed.rotate_left(13))
-                                    .unwrap_or(0);
+                                let bd_view = bd_sub.as_ref().or_else(|| bd_tex.map(|t| &t.view));
+
+                                let hzb_tex = hzb_spec.and_then(|(h, _)| lookup_tex(h));
+                                let hzb_sub = hzb_spec.and_then(|(_, p)| {
+                                    hzb_tex.and_then(|t| decode_binding_subresource_view(t, p))
+                                });
+                                let hzb_view =
+                                    hzb_sub.as_ref().or_else(|| hzb_tex.map(|t| &t.view));
+
+                                let ssr_tex = ssr_spec.and_then(|(h, _)| lookup_tex(h));
+                                let ssr_sub = ssr_spec.and_then(|(_, p)| {
+                                    ssr_tex.and_then(|t| decode_binding_subresource_view(t, p))
+                                });
+                                let ssr_view =
+                                    ssr_sub.as_ref().or_else(|| ssr_tex.map(|t| &t.view));
+
+                                let ssao_tex = ssao_spec.and_then(|(h, _)| lookup_tex(h));
+                                let ssao_sub = ssao_spec.and_then(|(_, p)| {
+                                    ssao_tex.and_then(|t| decode_binding_subresource_view(t, p))
+                                });
+                                let ssao_view =
+                                    ssao_sub.as_ref().or_else(|| ssao_tex.map(|t| &t.view));
+
+                                let key_of = |spec: Option<(u32, u32)>| {
+                                    spec.map(|(h, p)| h ^ p.rotate_left(13)).unwrap_or(0)
+                                };
                                 if sh_view.is_some()
                                     || env_view.is_some()
-                                    || backdrop_view.is_some()
+                                    || bd_view.is_some()
+                                    || hzb_view.is_some()
+                                    || ssr_view.is_some()
+                                    || ssao_view.is_some()
                                 {
-                                    Some(s4.get_or_create_scene_bg_index(
+                                    Some(s4.get_or_create_scene_bg_index_full(
                                         &self.device,
-                                        sh_key,
+                                        key_of(shadow_spec),
                                         sh_view,
                                         env_handle.unwrap_or(0),
                                         env_view,
-                                        backdrop_handle.unwrap_or(0),
-                                        backdrop_view,
+                                        key_of(backdrop_spec),
+                                        bd_view,
+                                        key_of(hzb_spec),
+                                        hzb_view,
+                                        key_of(ssr_spec),
+                                        ssr_view,
+                                        key_of(ssao_spec),
+                                        ssao_view,
                                     ))
                                 } else {
                                     None
@@ -2333,9 +2982,15 @@ impl WgpuKernelExecutor {
                                 self.pass_shadow_bgs.push((scan, idx));
                             }
                         }
+                        }
                     }
                 } else if set_id != 0 {
                     if let Some([w0, w1, w2, w3, pso_slot]) = scan_pso_cmd {
+                        let shader_key = Self::shader_map_key(w1);
+                        let caps = self
+                            .shaders
+                            .get(&shader_key)
+                            .map(|s| s.dynamic_uniform_sizes.clone());
                         if let Some(layout) = self
                             .resolve_pso_for_pass(
                                 w0,
@@ -2345,14 +3000,19 @@ impl WgpuKernelExecutor {
                                 pso_slot,
                                 pass_sample_count,
                                 pass_color_formats,
+                                pass_depth_format,
                             )
                             .map(|entry| entry.pipeline.get_bind_group_layout(slot))
                         {
                             let msaa_bit = u64::from(pass_sample_count > 1) << 40;
                             let owner_tag = (1u64 << 32) | msaa_bit | (pso_slot as u64);
-                            if let Some(idx) =
-                                self.get_or_create_frame_bg_slot(owner_tag, slot, &layout, set_id)
-                            {
+                            if let Some(idx) = self.get_or_create_frame_bg_slot(
+                                owner_tag,
+                                slot,
+                                &layout,
+                                set_id,
+                                caps.as_ref(),
+                            ) {
                                 self.pass_custom_bgs.push((scan, slot, idx));
                             }
                         }
@@ -2360,20 +3020,22 @@ impl WgpuKernelExecutor {
                 }
             } else if sop == PHYS_DRAW_FULLSCREEN && slen >= 3 {
                 scan_pso_cmd = None;
-                scan_pso_is_4bgl = false;
+                scan_layout_kind = PsoLayoutKind::Custom;
                 let shader_id = phys_cmds[scan + 1];
                 let binding_set_id = phys_cmds[scan + 2];
                 if binding_set_id != 0 {
-                    if let Some(layout) = self
+                    let shader_key = Self::shader_map_key(shader_id);
+                    let caps = self
                         .shaders
-                        .get(&Self::shader_map_key(shader_id))
-                        .and_then(|s| {
-                            if pass_sample_count > 1 {
-                                s.fullscreen_pipeline_msaa.as_ref()
-                            } else {
-                                s.fullscreen_pipeline.as_ref()
-                            }
-                        })
+                        .get(&shader_key)
+                        .map(|s| s.dynamic_uniform_sizes.clone());
+                    if let Some(layout) = self
+                        .resolve_fullscreen_pipeline(
+                            shader_id,
+                            pass_sample_count,
+                            pass_color_formats,
+                            pass_depth_format,
+                        )
                         .map(|pso| pso.get_bind_group_layout(0))
                     {
                         let msaa_bit = u64::from(pass_sample_count > 1) << 40;
@@ -2383,6 +3045,7 @@ impl WgpuKernelExecutor {
                             0,
                             &layout,
                             binding_set_id,
+                            caps.as_ref(),
                         ) {
                             self.pass_fullscreen_bgs.push((scan, idx));
                         }
@@ -2407,9 +3070,14 @@ impl WgpuKernelExecutor {
                 let shader_id = phys_cmds[scan + 1];
                 let binding_set_id = phys_cmds[scan + 2];
                 if binding_set_id != 0 {
+                    let shader_key = Self::shader_map_key(shader_id);
+                    let caps = self
+                        .shaders
+                        .get(&shader_key)
+                        .map(|s| s.dynamic_uniform_sizes.clone());
                     if let Some(layout) = self
                         .shaders
-                        .get(&Self::shader_map_key(shader_id))
+                        .get(&shader_key)
                         .and_then(|s| s.compute_pipeline.as_ref())
                         .map(|pso| pso.get_bind_group_layout(0))
                     {
@@ -2419,6 +3087,7 @@ impl WgpuKernelExecutor {
                             0,
                             &layout,
                             binding_set_id,
+                            caps.as_ref(),
                         ) {
                             self.pass_compute_bgs.push((scan, idx));
                         }
@@ -2429,1458 +3098,284 @@ impl WgpuKernelExecutor {
         }
     }
 
-    /// Executes one resolved physical command stream and submits a single `wgpu::CommandBuffer`.
-    /// When the stream targets `SURFACE_SWAPCHAIN_HANDLE`, acquires and presents the attached
-    /// native `wgpu::Surface` directly on this render thread.
-    pub fn execute_physical_stream(
-        &mut self,
-        phys_cmds: &[u32],
-        uniform_data: &[u8],
-    ) -> Result<u32, NativeKernelError> {
-        self.execute_physical_stream_with_target(phys_cmds, uniform_data, None)
-    }
-
-    pub fn execute_physical_stream_with_target(
-        &mut self,
-        phys_cmds: &[u32],
-        uniform_data: &[u8],
-        external_swapchain_view: Option<&wgpu::TextureView>,
-    ) -> Result<u32, NativeKernelError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        let t_frame_start = std::time::Instant::now();
-        #[cfg(feature = "vello-gpu")]
-        {
-            self.frame_vello_ui_ns = 0;
-        }
-        let mut draw_count = 0u32;
-        self.upload_frame_uniforms_ring(uniform_data);
-        if let Some(ref mut s4) = self.scene_4bgl {
-            s4.upload_frame_uniforms(&self.device, &mut self.frame_uploads, uniform_data);
-        }
-
-        self.frame_binding_sets.clear();
-        if self.frame_bg_cache.len() >= 4096 {
-            self.invalidate_frame_bg_cache();
-        }
-        self.compiled_psos_this_frame = 0;
-        self.prewarm_stream_pipelines(phys_cmds)?;
-
-        let mut swapchain_unavailable = false;
-        let swapchain_frame: Option<(wgpu::SurfaceTexture, wgpu::TextureView)> =
-            if stream_uses_swapchain(phys_cmds) && external_swapchain_view.is_none() {
-                let s = match self.surface.as_ref() {
-                    Some(s) => Some(s),
-                    None if self.surface_suspended => {
-                        // Surface is detached during OS background/suspend; skip presentation
-                        // cleanly while still running any persistent offscreen/shadow/mipgen work.
-                        swapchain_unavailable = true;
-                        None
-                    }
-                    None => {
-                        return Err(NativeKernelError::SurfaceError(
-                            "command stream targets SURFACE_SWAPCHAIN_HANDLE but no surface is attached"
-                                .to_owned(),
-                        ));
-                    }
-                };
-                if let Some(s) = s {
-                    if s.config.width == 0 || s.config.height == 0 {
-                        // Window is minimized; skip presentation while preserving persistent work.
-                        swapchain_unavailable = true;
-                        None
-                    } else {
-                        let acquired = match s.surface.get_current_texture() {
-                            wgpu::CurrentSurfaceTexture::Success(f) => Some(f),
-                            wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
-                            wgpu::CurrentSurfaceTexture::Timeout
-                            | wgpu::CurrentSurfaceTexture::Occluded => {
-                                swapchain_unavailable = true;
-                                None
-                            }
-                            wgpu::CurrentSurfaceTexture::Lost
-                            | wgpu::CurrentSurfaceTexture::Outdated => {
-                                self.poll_device_sync();
-                                let reconfig_res = {
-                                    #[cfg(not(target_arch = "wasm32"))]
-                                    let _scope_guard = self.shader_compiler.lock_error_scope();
-                                    Self::configure_surface_checked(
-                                        &self.device,
-                                        &s.surface,
-                                        &s.config,
-                                    )
-                                };
-                                if reconfig_res.is_err() {
-                                    // Mobile OS destroyed the surface in flight before detach completed;
-                                    // suspend presentation cleanly until the host re-attaches on resume.
-                                    self.surface_suspended = true;
-                                    swapchain_unavailable = true;
-                                    None
-                                } else {
-                                    match s.surface.get_current_texture() {
-                                        wgpu::CurrentSurfaceTexture::Success(f)
-                                        | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
-                                        wgpu::CurrentSurfaceTexture::Timeout
-                                        | wgpu::CurrentSurfaceTexture::Occluded => {
-                                            swapchain_unavailable = true;
-                                            None
-                                        }
-                                        wgpu::CurrentSurfaceTexture::Lost
-                                        | wgpu::CurrentSurfaceTexture::Outdated => {
-                                            // Mobile OS destroyed the surface in flight before detach completed;
-                                            // suspend presentation cleanly until the host re-attaches on resume.
-                                            self.surface_suspended = true;
-                                            swapchain_unavailable = true;
-                                            None
-                                        }
-                                        other => {
-                                            return Err(NativeKernelError::SurfaceError(format!(
-                                                "swapchain re-acquire failed: {other:?}"
-                                            )));
-                                        }
-                                    }
-                                }
-                            }
-                            other => {
-                                return Err(NativeKernelError::SurfaceError(format!(
-                                    "swapchain acquire failed: {other:?}"
-                                )));
-                            }
-                        };
-                        acquired.map(|frame| {
-                            let view = frame
-                                .texture
-                                .create_view(&wgpu::TextureViewDescriptor::default());
-                            (frame, view)
-                        })
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-        if swapchain_unavailable && !stream_has_persistent_side_effects(phys_cmds) {
-            self.frame_uploads.flush_via_queue(&self.queue);
-            return Ok(0);
-        }
-        let swapchain_view = external_swapchain_view
-            .or_else(|| swapchain_frame.as_ref().map(|(_, v)| v));
-
-        let _ = self.pre_reclaim_resizing_pool_textures(phys_cmds);
-
-        // Metal's MTLCommandQueue caps uncommitted command buffers (4096 in wgpu-hal),
-        // and wgpu-core allocates 1-2 Metal command buffers per render/compute/copy pass
-        // inside CommandEncoder::finish(). Chunking heavy load-burst frames (e.g. hundreds of
-        // frame-0 mipgen passes) and draining the GPU between burst chunks keeps steady-state
-        // frames at a single unblocked queue.submit() while preventing Metal IOAccelerator
-        // transient memory spikes on unified-memory devices.
-        const MAX_OPS_PER_ENCODER: u32 = 128;
-        const MAX_MIPGEN_PASSES_PER_SUBMIT: u32 = 32;
-        let flush_encoder = |device: &wgpu::Device,
-                             queue: &wgpu::Queue,
-                             enc: &mut wgpu::CommandEncoder,
-                             ops: &mut u32| {
-            apple_autoreleasepool(|| {
-                let finished = std::mem::replace(
-                    enc,
-                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("forgeax-kernel-frame"),
-                    }),
-                );
-                queue.submit(std::iter::once(finished.finish()));
-                Self::poll_device_on(device);
-            });
-            *ops = 0;
-        };
-        let mut mipgen_passes_in_encoder = 0u32;
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forgeax-kernel-frame"),
-            });
-        let mut ops_in_encoder = 0u32;
-        if self.scene_accel_requested_this_frame || stream_requests_scene_accel(phys_cmds) {
-            if !self.ray_query_supported() {
-                self.scene_accel_requested_this_frame = false;
-                self.frame_uploads.flush_via_queue(&self.queue);
-                return Err(NativeKernelError::CoreError(
-                    "scene acceleration structure binding requires EXPERIMENTAL_RAY_QUERY on the active GPU device"
-                        .to_owned(),
-                ));
-            }
-        }
-        let upload_ring_slot =
-            self.frame_uploads
-                .encode_into(&self.device, &self.queue, &mut encoder);
-        if self.scene_accel_requested_this_frame || stream_requests_scene_accel(phys_cmds) {
-            #[cfg(not(target_arch = "wasm32"))]
-            if self.scene_accel.has_pending_gpu_build() {
-                self.scene_accel
-                    .encode_pending_builds(&mut encoder, &self.meshes);
-                ops_in_encoder = ops_in_encoder.saturating_add(4);
-            }
-        }
-        #[cfg(feature = "vello-gpu")]
-        {
-            self.encode_pending_vello_ui(&mut encoder)?;
-            ops_in_encoder = ops_in_encoder.saturating_add(32);
-        }
-        let mut cursor = 0usize;
-        let mut executed_passes = 0u32;
-
-        while cursor < phys_cmds.len() {
-            let hdr = phys_cmds[cursor];
-            let opcode = (hdr & 0xFFFF) as u16;
-            let word_len = (hdr >> 16) as usize;
-            if word_len == 0 || cursor + word_len > phys_cmds.len() {
-                return Err(NativeKernelError::MalformedPhysicalStream(
-                    "command word length out of bounds".to_owned(),
-                ));
-            }
-
-            match opcode {
-                PHYS_ENSURE_POOL_TEX => {
-                    let slot_id = phys_cmds[cursor + 1];
-                    let fsd = phys_cmds[cursor + 2];
-                    let format = decode_format_code((fsd & 0xFF) as u8);
-                    let is_3d = ((fsd >> 24) & 1) != 0;
-                    let samples = if is_3d { 1 } else { ((fsd >> 8) & 0xFF).max(1) };
-                    let width = phys_cmds[cursor + 3].max(1);
-                    let height = phys_cmds[cursor + 4].max(1);
-                    let layers = (phys_cmds[cursor + 5] & 0xFFFF).max(1);
-                    let mips = ((phys_cmds[cursor + 5] >> 16) & 0xFFFF).max(1);
-                    let usage = if is_3d {
-                        wgpu::TextureUsages::from_bits_truncate(phys_cmds[cursor + 6])
-                            | wgpu::TextureUsages::COPY_SRC
-                            | wgpu::TextureUsages::TEXTURE_BINDING
-                    } else {
-                        wgpu::TextureUsages::from_bits_truncate(phys_cmds[cursor + 6])
-                            | wgpu::TextureUsages::COPY_SRC
-                            | wgpu::TextureUsages::RENDER_ATTACHMENT
-                    };
-
-                    let needs_alloc = match self.pool_textures.get(&slot_id) {
-                        Some(existing) => {
-                            existing.width != width
-                                || existing.height != height
-                                || existing.format != format
-                                || existing.samples != samples
-                                || existing.mip_level_count != mips
-                                || existing.array_layer_count != layers
-                                || existing.is_3d != is_3d
-                        }
-                        None => true,
-                    };
-                    if needs_alloc {
-                        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                            label: Some("kernel-pool-tex"),
-                            size: wgpu::Extent3d {
-                                width,
-                                height,
-                                depth_or_array_layers: layers,
-                            },
-                            mip_level_count: mips,
-                            sample_count: samples,
-                            dimension: if is_3d {
-                                wgpu::TextureDimension::D3
-                            } else {
-                                wgpu::TextureDimension::D2
-                            },
-                            format,
-                            usage,
-                            view_formats: &[],
-                        });
-                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-                        if let Some(old) = self.pool_textures.insert(
-                            slot_id,
-                            NativeTex {
-                                texture,
-                                view,
-                                cube_view: None,
-                                array_view: None,
-                                width,
-                                height,
-                                format,
-                                samples,
-                                mip_level_count: mips,
-                                array_layer_count: layers,
-                                is_3d,
-                                label: None,
-                                avg_linear_rgb: [1.0, 1.0, 1.0],
-                            },
-                        ) {
-                            let bytes = Self::tex_bytes(&old);
-                            old.texture.destroy();
-                            drop(old);
-                            self.note_destroyed_gpu_bytes(bytes);
-                        }
-                        self.invalidate_frame_bg_cache();
-                        if let Some(ref mut s4) = self.scene_4bgl {
-                            s4.invalidate_shadow_bgs();
-                        }
-                    }
-                }
-                PHYS_RETIRE_POOL_TEX => {
-                    let slot_id = phys_cmds[cursor + 1];
-                    if let Some(old) = self.pool_textures.remove(&slot_id) {
-                        let bytes = Self::tex_bytes(&old);
-                        old.texture.destroy();
-                        drop(old);
-                        self.note_destroyed_gpu_bytes(bytes);
-                        self.invalidate_frame_bg_cache();
-                        if let Some(ref mut s4) = self.scene_4bgl {
-                            s4.invalidate_shadow_bgs();
-                        }
-                    }
-                }
-                PHYS_DEF_BINDING_SET => {
-                    if word_len < 3 {
-                        return Err(NativeKernelError::MalformedPhysicalStream(
-                            "PHYS_DEF_BINDING_SET truncated header".to_owned(),
-                        ));
-                    }
-                    let set_id = phys_cmds[cursor + 1];
-                    let count = phys_cmds[cursor + 2] as usize;
-                    if 3usize.saturating_add(count.saturating_mul(3)) > word_len {
-                        return Err(NativeKernelError::MalformedPhysicalStream(
-                            "PHYS_DEF_BINDING_SET count exceeds command length".to_owned(),
-                        ));
-                    }
-                    let entries = self.frame_binding_sets.entry(set_id).or_default();
-                    entries.clear();
-                    entries.reserve(count);
-                    for i in 0..count {
-                        let b = cursor + 3 + i * 3;
-                        let sk = phys_cmds[b];
-                        entries.push(FrameBindingEntry {
-                            slot: sk & 0xFFFF,
-                            kind: sk >> 16,
-                            handle: phys_cmds[b + 1],
-                            offset: phys_cmds[b + 2],
-                        });
-                    }
-                }
-                PHYS_BEGIN_RENDER_PASS => {
-                    let meta = phys_cmds[cursor + 2];
-                    let color_count = (meta & 0xFF) as usize;
-                    let has_depth = ((meta >> 8) & 1) != 0;
-
-                    let mut color_specs: Vec<(u32, u32, u32, u32, u32, u32, [f64; 4])> =
-                        Vec::with_capacity(color_count);
-                    let mut owned_att_views: Vec<wgpu::TextureView> = Vec::new();
-                    let mut color_view_indices: Vec<(Option<usize>, Option<usize>)> =
-                        Vec::with_capacity(color_count);
-                    let mut pass_targets_swapchain = false;
-                    for c in 0..color_count {
-                        let base = cursor + 3 + c * 8;
-                        let tex_handle = phys_cmds[base];
-                        let resolve_handle = phys_cmds[base + 1];
-                        if tex_handle == SURFACE_SWAPCHAIN_HANDLE
-                            || resolve_handle == SURFACE_SWAPCHAIN_HANDLE
-                        {
-                            pass_targets_swapchain = true;
-                        }
-                        let mip_layer = phys_cmds[base + 2];
-                        let mip = mip_layer & 0xFFFF;
-                        let layer = (mip_layer >> 16) & 0xFFFF;
-                        let ls = phys_cmds[base + 3];
-                        let load_op = ls & 0xFF;
-                        let store_op = (ls >> 8) & 0xFF;
-                        let clear = [
-                            f32::from_bits(phys_cmds[base + 4]) as f64,
-                            f32::from_bits(phys_cmds[base + 5]) as f64,
-                            f32::from_bits(phys_cmds[base + 6]) as f64,
-                            f32::from_bits(phys_cmds[base + 7]) as f64,
-                        ];
-                        let sub_idx = if tex_handle != SURFACE_SWAPCHAIN_HANDLE {
-                            self.resolve_tex(tex_handle)
-                                .and_then(|t| create_attachment_subresource_view(t, mip, layer))
-                                .map(|v| {
-                                    let idx = owned_att_views.len();
-                                    owned_att_views.push(v);
-                                    idx
-                                })
-                        } else {
-                            None
-                        };
-                        let res_idx = if resolve_handle != 0
-                            && resolve_handle != SURFACE_SWAPCHAIN_HANDLE
-                        {
-                            self.resolve_tex(resolve_handle)
-                                .and_then(|t| create_attachment_subresource_view(t, mip, layer))
-                                .map(|v| {
-                                    let idx = owned_att_views.len();
-                                    owned_att_views.push(v);
-                                    idx
-                                })
-                        } else {
-                            None
-                        };
-                        color_view_indices.push((sub_idx, res_idx));
-                        color_specs.push((
-                            tex_handle,
-                            resolve_handle,
-                            mip,
-                            layer,
-                            load_op,
-                            store_op,
-                            clear,
-                        ));
-                    }
-
-                    let mut depth_view_idx: Option<usize> = None;
-                    let depth_spec = if has_depth {
-                        let base = cursor + 3 + color_count * 8;
-                        let tex_handle = phys_cmds[base];
-                        let mip_layer = phys_cmds[base + 1];
-                        let mip = mip_layer & 0xFFFF;
-                        let layer = (mip_layer >> 16) & 0xFFFF;
-                        let lsr = phys_cmds[base + 2];
-                        let load_op = lsr & 0xFF;
-                        let store_op = (lsr >> 8) & 0xFF;
-                        let read_only = ((lsr >> 16) & 1) != 0;
-                        let clear_val = f32::from_bits(phys_cmds[base + 3]);
-                        depth_view_idx = self
-                            .resolve_tex(tex_handle)
-                            .and_then(|t| create_attachment_subresource_view(t, mip, layer))
-                            .map(|v| {
-                                let idx = owned_att_views.len();
-                                owned_att_views.push(v);
-                                idx
-                            });
-                        Some((tex_handle, load_op, store_op, read_only, clear_val))
-                    } else {
-                        None
-                    };
-
-                    cursor += word_len;
-
-                    if pass_targets_swapchain && swapchain_view.is_none() {
-                        // Swapchain drawable was unavailable (Occluded/Timeout/minimized/suspended):
-                        // skip only the swapchain-targeting pass while preserving persistent passes.
-                        while cursor < phys_cmds.len() {
-                            let chdr = phys_cmds[cursor];
-                            let cop = (chdr & 0xFFFF) as u16;
-                            let clen = (chdr >> 16) as usize;
-                            if clen == 0 || cursor + clen > phys_cmds.len() {
-                                return Err(NativeKernelError::MalformedPhysicalStream(
-                                    "render pass inner command out of bounds".to_owned(),
-                                ));
-                            }
-                            cursor += clen;
-                            if cop == PHYS_END_RENDER_PASS {
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    executed_passes += 1;
-
-                    let pass_sample_count: u32 = {
-                        let first_h = color_specs
-                            .first()
-                            .map(|c| c.0)
-                            .or_else(|| depth_spec.map(|d| d.0));
-                        let s = first_h
-                            .and_then(|h| {
-                                if h == SURFACE_SWAPCHAIN_HANDLE {
-                                    Some(1)
-                                } else {
-                                    self.resolve_tex(h).map(|t| t.samples)
-                                }
-                            })
-                            .unwrap_or(1);
-                        if s > 1 { 4 } else { 1 }
-                    };
-
-                    let pass_color_formats: Vec<wgpu::TextureFormat> = {
-                        let mut fmts = Vec::with_capacity(color_specs.len());
-                        let mut all_resolved = !color_specs.is_empty();
-                        for (tex_h, ..) in &color_specs {
-                            let fmt = if *tex_h == SURFACE_SWAPCHAIN_HANDLE {
-                                Some(
-                                    self.surface
-                                        .as_ref()
-                                        .map(|s| s.format)
-                                        .unwrap_or(wgpu::TextureFormat::Rgba8Unorm),
-                                )
-                            } else {
-                                self.resolve_tex(*tex_h).map(|t| t.format)
-                            };
-                            if let Some(f) = fmt {
-                                fmts.push(f);
-                            } else {
-                                all_resolved = false;
-                            }
-                        }
-                        if all_resolved {
-                            fmts
-                        } else {
-                            Vec::new()
-                        }
-                    };
-
-                    // Populate persistent BindGroup caches before borrowing `self` immutably for the pass.
-                    self.prepare_render_pass_bind_groups(
-                        phys_cmds,
-                        cursor,
-                        pass_sample_count,
-                        &pass_color_formats,
-                    );
-
-                    let color_attachments: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> =
-                        color_specs
-                            .iter()
-                            .enumerate()
-                            .map(|(i, (tex_h, res_h, _mip, _layer, load_op, store_op, clear))| {
-                                let (sub_idx, res_idx) = color_view_indices[i];
-                                let target_view: Option<&wgpu::TextureView> =
-                                    if *tex_h == SURFACE_SWAPCHAIN_HANDLE {
-                                        swapchain_view
-                                    } else if let Some(idx) = sub_idx {
-                                        Some(&owned_att_views[idx])
-                                    } else {
-                                        self.resolve_tex(*tex_h).map(|pt| &pt.view)
-                                    };
-                                target_view.map(|view| {
-                                    let resolve_target = if *res_h == SURFACE_SWAPCHAIN_HANDLE {
-                                        swapchain_view
-                                    } else if let Some(idx) = res_idx {
-                                        Some(&owned_att_views[idx])
-                                    } else {
-                                        self.resolve_tex(*res_h).map(|rt| &rt.view)
-                                    };
-                                    wgpu::RenderPassColorAttachment {
-                                        view,
-                                        depth_slice: None,
-                                        resolve_target,
-                                        ops: wgpu::Operations {
-                                            load: if *load_op == LOAD_OP_LOAD {
-                                                wgpu::LoadOp::Load
-                                            } else {
-                                                wgpu::LoadOp::Clear(wgpu::Color {
-                                                    r: clear[0],
-                                                    g: clear[1],
-                                                    b: clear[2],
-                                                    a: clear[3],
-                                                })
-                                            },
-                                            store: if *store_op == STORE_OP_DISCARD {
-                                                wgpu::StoreOp::Discard
-                                            } else {
-                                                wgpu::StoreOp::Store
-                                            },
-                                        },
-                                    }
-                                })
-                            })
-                            .collect();
-
-                    let depth_attachment = depth_spec.and_then(
-                        |(tex_h, load_op, store_op, read_only, clear_val)| {
-                            let dview = if let Some(idx) = depth_view_idx {
-                                Some(&owned_att_views[idx])
-                            } else {
-                                self.resolve_tex(tex_h).map(|dt| &dt.view)
-                            };
-                            dview.map(|view| wgpu::RenderPassDepthStencilAttachment {
-                                view,
-                                depth_ops: if read_only {
-                                    None
-                                } else {
-                                    Some(wgpu::Operations {
-                                        load: if load_op == LOAD_OP_LOAD {
-                                            wgpu::LoadOp::Load
-                                        } else {
-                                            wgpu::LoadOp::Clear(clear_val)
-                                        },
-                                        store: if store_op == STORE_OP_DISCARD {
-                                            wgpu::StoreOp::Discard
-                                        } else {
-                                            wgpu::StoreOp::Store
-                                        },
-                                    })
-                                },
-                                stencil_ops: None,
-                            })
-                        },
-                    );
-
-                    {
-                        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("kernel-raster-pass"),
-                            color_attachments: &color_attachments,
-                            depth_stencil_attachment: depth_attachment,
-                            timestamp_writes: None,
-                            occlusion_query_set: None,
-                            multiview_mask: None,
-                        });
-
-                        let mut bg_cursor = 0usize;
-                        let mut shadow_bg_cursor = 0usize;
-                        let mut custom_bg_cursor = 0usize;
-                        let mut active_shadow_bg_idx: Option<usize> = None;
-                        let mut active_pso_is_4bgl = false;
-                        let mut active_pso_has_custom_mat_layout = false;
-                        let mut has_active_pipeline = false;
-                        let mut bound_scene_groups = false;
-                        let mut bound_view_offset: Option<u32> = None;
-                        let mut bound_material: Option<(u32, bool)> = None;
-                        let mut current_view_offset = 0u32;
-                        let mut current_material_id = 0u32;
-                        while cursor < phys_cmds.len() {
-                            let chdr = phys_cmds[cursor];
-                            let cop = (chdr & 0xFFFF) as u16;
-                            let clen = (chdr >> 16) as usize;
-                            if clen == 0 || cursor + clen > phys_cmds.len() {
-                                return Err(NativeKernelError::MalformedPhysicalStream(
-                                    "render pass inner command out of bounds".to_owned(),
-                                ));
-                            }
-                            match cop {
-                                PHYS_END_RENDER_PASS => {
-                                    cursor += clen;
-                                    break;
-                                }
-                                PHYS_SET_PSO => {
-                                    let w0 = phys_cmds[cursor + 1];
-                                    let w1 = phys_cmds[cursor + 2];
-                                    let w2 = phys_cmds[cursor + 3];
-                                    let w3 = phys_cmds[cursor + 4];
-                                    let slot_id = phys_cmds[cursor + 5];
-                                    if let Some(entry) = self.resolve_pso_for_pass(
-                                        w0,
-                                        w1,
-                                        w2,
-                                        w3,
-                                        slot_id,
-                                        pass_sample_count,
-                                        &pass_color_formats,
-                                    ) {
-                                        rpass.set_pipeline(&entry.pipeline);
-                                        has_active_pipeline = true;
-                                        active_pso_is_4bgl = entry.is_4bgl;
-                                        active_pso_has_custom_mat_layout =
-                                            entry.has_custom_mat_layout;
-                                        if active_pso_is_4bgl {
-                                            if let Some(ref s4) = self.scene_4bgl {
-                                                if bound_view_offset != Some(current_view_offset) {
-                                                    rpass.set_bind_group(
-                                                        0,
-                                                        &s4.view_bind_group,
-                                                        &[current_view_offset],
-                                                    );
-                                                    bound_view_offset = Some(current_view_offset);
-                                                }
-                                                let wanted_mat = (
-                                                    current_material_id,
-                                                    active_pso_has_custom_mat_layout,
-                                                );
-                                                if current_material_id != 0
-                                                    && bound_material != Some(wanted_mat)
-                                                {
-                                                    if let Some(mat) =
-                                                        self.materials.get(&current_material_id)
-                                                    {
-                                                        let bg = if active_pso_has_custom_mat_layout
-                                                        {
-                                                            mat.custom_bind_group
-                                                                .as_ref()
-                                                                .or(mat.bind_group.as_ref())
-                                                        } else {
-                                                            mat.bind_group.as_ref()
-                                                        };
-                                                        if let Some(bg) = bg {
-                                                            rpass.set_bind_group(1, bg, &[]);
-                                                            bound_material = Some(wanted_mat);
-                                                        }
-                                                    }
-                                                }
-                                                if !bound_scene_groups {
-                                                    let g2 = match active_shadow_bg_idx {
-                                                        Some(idx) => s4.shadow_bg(idx),
-                                                        None => &s4.mesh_scene_bind_group,
-                                                    };
-                                                    rpass.set_bind_group(2, g2, &[]);
-                                                    rpass.set_bind_group(
-                                                        3,
-                                                        &s4.instances_bind_group,
-                                                        &[],
-                                                    );
-                                                    bound_scene_groups = true;
-                                                }
-                                            }
-                                        } else {
-                                            bound_scene_groups = false;
-                                            bound_view_offset = None;
-                                            bound_material = None;
-                                        }
-                                    } else {
-                                        has_active_pipeline = false;
-                                        active_pso_is_4bgl = false;
-                                        active_pso_has_custom_mat_layout = false;
-                                        bound_view_offset = None;
-                                        bound_material = None;
-                                    }
-                                }
-                                PHYS_SET_BIND_GROUP => {
-                                    let slot = phys_cmds[cursor + 1];
-                                    let mut handled_custom = false;
-                                    if !active_pso_is_4bgl {
-                                        if let Some(&(pos, bg_slot, bg_idx)) =
-                                            self.pass_custom_bgs.get(custom_bg_cursor)
-                                        {
-                                            if pos == cursor {
-                                                let dyn_len = if clen >= 4 {
-                                                    phys_cmds[cursor + 3] as usize
-                                                } else {
-                                                    0
-                                                };
-                                                let dyn_slice = if dyn_len > 0
-                                                    && cursor + 4 + dyn_len <= phys_cmds.len()
-                                                {
-                                                    &phys_cmds[cursor + 4..cursor + 4 + dyn_len]
-                                                } else {
-                                                    &[]
-                                                };
-                                                rpass.set_bind_group(
-                                                    bg_slot,
-                                                    &self.frame_bg_cache[bg_idx],
-                                                    dyn_slice,
-                                                );
-                                                custom_bg_cursor += 1;
-                                                handled_custom = true;
-                                            }
-                                        }
-                                    }
-                                    if !handled_custom {
-                                        if slot == BGL_SLOT_VIEW && clen >= 5 {
-                                            current_view_offset = phys_cmds[cursor + 4];
-                                            if let Some(&(pos, bg_idx)) =
-                                                self.pass_shadow_bgs.get(shadow_bg_cursor)
-                                            {
-                                                if pos == cursor {
-                                                    active_shadow_bg_idx = Some(bg_idx);
-                                                    shadow_bg_cursor += 1;
-                                                    bound_scene_groups = false;
-                                                }
-                                            } else if phys_cmds[cursor + 2] == 0
-                                                && active_shadow_bg_idx.is_some()
-                                            {
-                                                active_shadow_bg_idx = None;
-                                                bound_scene_groups = false;
-                                            }
-                                            if active_pso_is_4bgl {
-                                                if let Some(ref s4) = self.scene_4bgl {
-                                                    if bound_view_offset
-                                                        != Some(current_view_offset)
-                                                    {
-                                                        rpass.set_bind_group(
-                                                            0,
-                                                            &s4.view_bind_group,
-                                                            &[current_view_offset],
-                                                        );
-                                                        bound_view_offset =
-                                                            Some(current_view_offset);
-                                                    }
-                                                    if !bound_scene_groups {
-                                                        let g2 = match active_shadow_bg_idx {
-                                                            Some(idx) => s4.shadow_bg(idx),
-                                                            None => &s4.mesh_scene_bind_group,
-                                                        };
-                                                        rpass.set_bind_group(2, g2, &[]);
-                                                        rpass.set_bind_group(
-                                                            3,
-                                                            &s4.instances_bind_group,
-                                                            &[],
-                                                        );
-                                                        bound_scene_groups = true;
-                                                    }
-                                                }
-                                            }
-                                        } else if slot == BGL_SLOT_MATERIAL && clen >= 3 {
-                                            current_material_id = phys_cmds[cursor + 2];
-                                            let wanted_mat = (
-                                                current_material_id,
-                                                active_pso_has_custom_mat_layout,
-                                            );
-                                            if active_pso_is_4bgl
-                                                && bound_material != Some(wanted_mat)
-                                            {
-                                                if let Some(mat) =
-                                                    self.materials.get(&current_material_id)
-                                                {
-                                                    let bg = if active_pso_has_custom_mat_layout {
-                                                        mat.custom_bind_group
-                                                            .as_ref()
-                                                            .or(mat.bind_group.as_ref())
-                                                    } else {
-                                                        mat.bind_group.as_ref()
-                                                    };
-                                                    if let Some(bg) = bg {
-                                                        rpass.set_bind_group(1, bg, &[]);
-                                                        bound_material = Some(wanted_mat);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                PHYS_SET_VB => {
-                                    let raw_slot = phys_cmds[cursor + 1];
-                                    let is_buf = (raw_slot & 0x8000_0000) != 0;
-                                    let slot = raw_slot & 0x7fff_ffff;
-                                    let mesh_or_buf = phys_cmds[cursor + 2];
-                                    let off = phys_cmds[cursor + 3] as u64;
-                                    if is_buf {
-                                        if let Some(buf) = self.buffers.get(&mesh_or_buf) {
-                                            rpass.set_vertex_buffer(slot, buf.slice(off..));
-                                        }
-                                    } else if let Some(mesh) = self.meshes.get(&mesh_or_buf) {
-                                        rpass.set_vertex_buffer(slot, mesh.vb.slice(off..));
-                                    } else if let Some(buf) = self.buffers.get(&mesh_or_buf) {
-                                        rpass.set_vertex_buffer(slot, buf.slice(off..));
-                                    }
-                                }
-                                PHYS_SET_IB => {
-                                    let mesh_or_buf = phys_cmds[cursor + 1];
-                                    let is_u32 = phys_cmds[cursor + 2] != 0;
-                                    let off = phys_cmds[cursor + 3] as u64;
-                                    let fmt = if is_u32 {
-                                        wgpu::IndexFormat::Uint32
-                                    } else {
-                                        wgpu::IndexFormat::Uint16
-                                    };
-                                    if let Some(Some(ib)) =
-                                        self.meshes.get(&mesh_or_buf).map(|m| m.ib.as_ref())
-                                    {
-                                        rpass.set_index_buffer(ib.slice(off..), fmt);
-                                    } else if let Some(buf) = self.buffers.get(&mesh_or_buf) {
-                                        rpass.set_index_buffer(buf.slice(off..), fmt);
-                                    }
-                                }
-                                PHYS_DRAW => {
-                                    if has_active_pipeline {
-                                        let vc = phys_cmds[cursor + 1];
-                                        let ic = phys_cmds[cursor + 2];
-                                        let fv = phys_cmds[cursor + 3];
-                                        let raw_fi = phys_cmds[cursor + 4];
-                                        let fi = if (raw_fi & BATCH_INSTANCE_BIT) != 0 {
-                                            let base = self
-                                                .scene_4bgl
-                                                .as_ref()
-                                                .map_or(0, |s4| s4.batch_instance_rows_base());
-                                            base + (raw_fi & !BATCH_INSTANCE_BIT)
-                                        } else {
-                                            raw_fi
-                                        };
-                                        rpass.draw(fv..fv + vc, fi..fi + ic);
-                                        draw_count = draw_count.saturating_add(1);
-                                    }
-                                }
-                                PHYS_DRAW_INDEXED => {
-                                    if has_active_pipeline {
-                                        let icount = phys_cmds[cursor + 1];
-                                        let inst = phys_cmds[cursor + 2];
-                                        let fi = phys_cmds[cursor + 3];
-                                        let bv = phys_cmds[cursor + 4] as i32;
-                                        let raw_finst = phys_cmds[cursor + 5];
-                                        let finst = if (raw_finst & BATCH_INSTANCE_BIT) != 0 {
-                                            let base = self
-                                                .scene_4bgl
-                                                .as_ref()
-                                                .map_or(0, |s4| s4.batch_instance_rows_base());
-                                            base + (raw_finst & !BATCH_INSTANCE_BIT)
-                                        } else {
-                                            raw_finst
-                                        };
-                                        rpass.draw_indexed(
-                                            fi..fi + icount,
-                                            bv,
-                                            finst..finst + inst,
-                                        );
-                                        draw_count = draw_count.saturating_add(1);
-                                    }
-                                }
-                                PHYS_DRAW_INDIRECT => {
-                                    if has_active_pipeline {
-                                        let buf_id = phys_cmds[cursor + 1];
-                                        let off = phys_cmds[cursor + 2] as u64;
-                                        if let Some(buf) = self.buffers.get(&buf_id) {
-                                            rpass.draw_indirect(buf, off);
-                                            draw_count = draw_count.saturating_add(1);
-                                        }
-                                    }
-                                }
-                                PHYS_SET_VIEWPORT => {
-                                    let x = f32::from_bits(phys_cmds[cursor + 1]);
-                                    let y = f32::from_bits(phys_cmds[cursor + 2]);
-                                    let w = f32::from_bits(phys_cmds[cursor + 3]);
-                                    let h = f32::from_bits(phys_cmds[cursor + 4]);
-                                    let min_d = f32::from_bits(phys_cmds[cursor + 5]);
-                                    let max_d = f32::from_bits(phys_cmds[cursor + 6]);
-                                    rpass.set_viewport(x, y, w, h, min_d, max_d);
-                                }
-                                PHYS_SET_SCISSOR => {
-                                    let x = phys_cmds[cursor + 1];
-                                    let y = phys_cmds[cursor + 2];
-                                    let w = phys_cmds[cursor + 3];
-                                    let h = phys_cmds[cursor + 4];
-                                    rpass.set_scissor_rect(x, y, w, h);
-                                }
-                                PHYS_DRAW_FULLSCREEN => {
-                                    let shader_id = phys_cmds[cursor + 1];
-                                    if let Some(pso) = self.shaders.get(&Self::shader_map_key(shader_id)).and_then(|s| {
-                                        if pass_sample_count > 1 {
-                                            s.fullscreen_pipeline_msaa.as_ref()
-                                        } else {
-                                            s.fullscreen_pipeline.as_ref()
-                                        }
-                                    }) {
-                                        active_pso_is_4bgl = false;
-                                        active_pso_has_custom_mat_layout = false;
-                                        bound_scene_groups = false;
-                                        rpass.set_pipeline(pso);
-                                        if let Some(&(pos, bg_idx)) =
-                                            self.pass_fullscreen_bgs.get(bg_cursor)
-                                        {
-                                            if pos == cursor {
-                                                rpass.set_bind_group(
-                                                    0,
-                                                    &self.frame_bg_cache[bg_idx],
-                                                    &[],
-                                                );
-                                                bg_cursor += 1;
-                                            }
-                                        }
-                                        rpass.draw(0..3, 0..1);
-                                        draw_count = draw_count.saturating_add(1);
-                                    }
-                                }
-                                _ => {}
-                            }
-                            cursor += clen;
-                        }
-                    }
-                    ops_in_encoder += 1;
-                    if ops_in_encoder >= MAX_OPS_PER_ENCODER {
-                        flush_encoder(&self.device, &self.queue, &mut encoder, &mut ops_in_encoder);
-                    }
-                    continue;
-                }
-                PHYS_BEGIN_COMPUTE_PASS => {
-                    executed_passes += 1;
-                    cursor += word_len;
-                    self.prepare_compute_pass_bind_groups(phys_cmds, cursor);
-
-                    {
-                        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                            label: Some("kernel-compute-pass"),
-                            timestamp_writes: None,
-                        });
-                        let mut bg_cursor = 0usize;
-                        while cursor < phys_cmds.len() {
-                            let chdr = phys_cmds[cursor];
-                            let cop = (chdr & 0xFFFF) as u16;
-                            let clen = (chdr >> 16) as usize;
-                            if clen == 0 || cursor + clen > phys_cmds.len() {
-                                return Err(NativeKernelError::MalformedPhysicalStream(
-                                    "compute pass inner command out of bounds".to_owned(),
-                                ));
-                            }
-                            match cop {
-                                PHYS_END_COMPUTE_PASS => {
-                                    cursor += clen;
-                                    break;
-                                }
-                                PHYS_DISPATCH => {
-                                    let shader_id = phys_cmds[cursor + 1];
-                                    if let Some(pso) = self
-                                        .shaders
-                                        .get(&Self::shader_map_key(shader_id))
-                                        .and_then(|s| s.compute_pipeline.as_ref())
-                                    {
-                                        cpass.set_pipeline(pso);
-                                        if let Some(&(pos, bg_idx)) =
-                                            self.pass_compute_bgs.get(bg_cursor)
-                                        {
-                                            if pos == cursor {
-                                                cpass.set_bind_group(
-                                                    0,
-                                                    &self.frame_bg_cache[bg_idx],
-                                                    &[],
-                                                );
-                                                bg_cursor += 1;
-                                            }
-                                        }
-                                        cpass.dispatch_workgroups(
-                                            phys_cmds[cursor + 5],
-                                            phys_cmds[cursor + 6],
-                                            phys_cmds[cursor + 7],
-                                        );
-                                    }
-                                }
-                                PHYS_DISPATCH_INDIRECT => {
-                                    let shader_id = phys_cmds[cursor + 1];
-                                    let buf_id = phys_cmds[cursor + 3];
-                                    let off = phys_cmds[cursor + 4] as u64;
-                                    if let (Some(pso), Some(buf)) = (
-                                        self.shaders
-                                            .get(&Self::shader_map_key(shader_id))
-                                            .and_then(|s| s.compute_pipeline.as_ref()),
-                                        self.buffers.get(&buf_id),
-                                    ) {
-                                        cpass.set_pipeline(pso);
-                                        if let Some(&(pos, bg_idx)) =
-                                            self.pass_compute_bgs.get(bg_cursor)
-                                        {
-                                            if pos == cursor {
-                                                cpass.set_bind_group(
-                                                    0,
-                                                    &self.frame_bg_cache[bg_idx],
-                                                    &[],
-                                                );
-                                                bg_cursor += 1;
-                                            }
-                                        }
-                                        cpass.dispatch_workgroups_indirect(buf, off);
-                                    }
-                                }
-                                _ => {}
-                            }
-                            cursor += clen;
-                        }
-                    }
-                    ops_in_encoder += 1;
-                    if ops_in_encoder >= MAX_OPS_PER_ENCODER {
-                        flush_encoder(&self.device, &self.queue, &mut encoder, &mut ops_in_encoder);
-                    }
-                    continue;
-                }
-                #[cfg(feature = "vello-gpu")]
-                PHYS_RASTER_NATIVE_UI => {
-                    if word_len != 3 {
-                        return Err(NativeKernelError::MalformedPhysicalStream("native UI pass".into()));
-                    }
-                    let handle = phys_cmds[cursor + 1];
-                    if handle == SURFACE_SWAPCHAIN_HANDLE && swapchain_view.is_none() {
-                        cursor += word_len;
-                        continue;
-                    }
-                    let source = if handle == SURFACE_SWAPCHAIN_HANDLE {
-                        swapchain_view.map(|view| view.texture().clone())
-                    } else {
-                        self.resolve_tex(handle).map(|tex| tex.texture.clone())
-                    };
-                    if self.encode_native_ui_pass(&mut encoder, phys_cmds[cursor + 2], source)? {
-                        ops_in_encoder = ops_in_encoder.saturating_add(32);
-                    }
-                }
-                PHYS_COPY_TEXTURE => {
-                    let src_h = phys_cmds[cursor + 1];
-                    let src_mip = phys_cmds[cursor + 2] & 0xFFFF;
-                    let src_layer = (phys_cmds[cursor + 2] >> 16) & 0xFFFF;
-                    let dst_h = phys_cmds[cursor + 3];
-                    let dst_mip = phys_cmds[cursor + 4] & 0xFFFF;
-                    let dst_layer = (phys_cmds[cursor + 4] >> 16) & 0xFFFF;
-                    let w = phys_cmds[cursor + 5].max(1);
-                    let h = phys_cmds[cursor + 6].max(1);
-                    let d = phys_cmds[cursor + 7].max(1);
-                    let dst_tex: Option<&wgpu::Texture> = if dst_h == SURFACE_SWAPCHAIN_HANDLE {
-                        swapchain_frame.as_ref().map(|(f, _)| &f.texture)
-                    } else {
-                        self.resolve_tex(dst_h).map(|t| &t.texture)
-                    };
-                    if let (Some(src), Some(dst)) = (self.resolve_tex(src_h), dst_tex) {
-                        encoder.copy_texture_to_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &src.texture,
-                                mip_level: src_mip,
-                                origin: wgpu::Origin3d {
-                                    x: 0,
-                                    y: 0,
-                                    z: src_layer,
-                                },
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyTextureInfo {
-                                texture: dst,
-                                mip_level: dst_mip,
-                                origin: wgpu::Origin3d {
-                                    x: 0,
-                                    y: 0,
-                                    z: dst_layer,
-                                },
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::Extent3d {
-                                width: w,
-                                height: h,
-                                depth_or_array_layers: d,
-                            },
-                        );
-                        ops_in_encoder += 1;
-                        if ops_in_encoder >= MAX_OPS_PER_ENCODER {
-                            flush_encoder(
-                                &self.device,
-                                &self.queue,
-                                &mut encoder,
-                                &mut ops_in_encoder,
-                            );
-                        }
-                    }
-                }
-                PHYS_COPY_BUFFER => {
-                    let src_h = phys_cmds[cursor + 1];
-                    let src_off = phys_cmds[cursor + 2] as u64;
-                    let dst_h = phys_cmds[cursor + 3];
-                    let dst_off = phys_cmds[cursor + 4] as u64;
-                    let size = phys_cmds[cursor + 5] as u64;
-                    if let (Some(src), Some(dst)) = (self.buffers.get(&src_h), self.buffers.get(&dst_h)) {
-                        encoder.copy_buffer_to_buffer(src, src_off, dst, dst_off, size);
-                        ops_in_encoder += 1;
-                        if ops_in_encoder >= MAX_OPS_PER_ENCODER {
-                            flush_encoder(
-                                &self.device,
-                                &self.queue,
-                                &mut encoder,
-                                &mut ops_in_encoder,
-                            );
-                        }
-                    }
-                }
-                PHYS_GENERATE_MIPS => {
-                    let tex_h = phys_cmds[cursor + 1];
-                    if let Some((fmt, mip_count, layer_count)) = self
-                        .resolve_tex(tex_h)
-                        .map(|t| (t.format, t.mip_level_count, t.array_layer_count))
-                    {
-                        if mip_count > 1 {
-                            self.ensure_mipgen_pipeline(fmt);
-                            if let (Some(tex), Some(pso), Some(smp)) = (
-                                self.resolve_tex(tex_h),
-                                self.mipgen_pipelines.get(&fmt),
-                                self.mipgen_sampler.as_ref(),
-                            ) {
-                                let layout = pso.get_bind_group_layout(0);
-                                for layer in 0..layer_count {
-                                    for mip in 1..mip_count {
-                                        let src_view = tex.texture.create_view(
-                                            &wgpu::TextureViewDescriptor {
-                                                label: Some("kernel.mipgen.src"),
-                                                format: None,
-                                                dimension: Some(wgpu::TextureViewDimension::D2),
-                                                usage: None,
-                                                aspect: wgpu::TextureAspect::All,
-                                                base_mip_level: mip - 1,
-                                                mip_level_count: Some(1),
-                                                base_array_layer: layer,
-                                                array_layer_count: Some(1),
-                                            },
-                                        );
-                                        let dst_view = tex.texture.create_view(
-                                            &wgpu::TextureViewDescriptor {
-                                                label: Some("kernel.mipgen.dst"),
-                                                format: None,
-                                                dimension: Some(wgpu::TextureViewDimension::D2),
-                                                usage: None,
-                                                aspect: wgpu::TextureAspect::All,
-                                                base_mip_level: mip,
-                                                mip_level_count: Some(1),
-                                                base_array_layer: layer,
-                                                array_layer_count: Some(1),
-                                            },
-                                        );
-                                        let bg = self.device.create_bind_group(
-                                            &wgpu::BindGroupDescriptor {
-                                                label: Some("kernel.mipgen.bg"),
-                                                layout: &layout,
-                                                entries: &[
-                                                    wgpu::BindGroupEntry {
-                                                        binding: 0,
-                                                        resource:
-                                                            wgpu::BindingResource::TextureView(
-                                                                &src_view,
-                                                            ),
-                                                    },
-                                                    wgpu::BindGroupEntry {
-                                                        binding: 1,
-                                                        resource: wgpu::BindingResource::Sampler(
-                                                            smp,
-                                                        ),
-                                                    },
-                                                ],
-                                            },
-                                        );
-                                        {
-                                            let mut pass = encoder.begin_render_pass(
-                                                &wgpu::RenderPassDescriptor {
-                                                    label: Some("kernel.mipgen.pass"),
-                                                    color_attachments: &[Some(
-                                                        wgpu::RenderPassColorAttachment {
-                                                            view: &dst_view,
-                                                            depth_slice: None,
-                                                            resolve_target: None,
-                                                            ops: wgpu::Operations {
-                                                                load: wgpu::LoadOp::Clear(
-                                                                    wgpu::Color::TRANSPARENT,
-                                                                ),
-                                                                store: wgpu::StoreOp::Store,
-                                                            },
-                                                        },
-                                                    )],
-                                                    depth_stencil_attachment: None,
-                                                    timestamp_writes: None,
-                                                    occlusion_query_set: None,
-                                                    multiview_mask: None,
-                                                },
-                                            );
-                                            pass.set_pipeline(pso);
-                                            pass.set_bind_group(0, &bg, &[]);
-                                            pass.draw(0..3, 0..1);
-                                        }
-                                        executed_passes += 1;
-                                        ops_in_encoder += 1;
-                                        mipgen_passes_in_encoder += 1;
-                                        if mipgen_passes_in_encoder >= MAX_MIPGEN_PASSES_PER_SUBMIT
-                                            || ops_in_encoder >= MAX_OPS_PER_ENCODER
-                                        {
-                                            flush_encoder(
-                                                &self.device,
-                                                &self.queue,
-                                                &mut encoder,
-                                                &mut ops_in_encoder,
-                                            );
-                                            mipgen_passes_in_encoder = 0;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                PHYS_REQUEST_READBACK => {
-                    let tex_h = phys_cmds[cursor + 1];
-                    let ticket_id = phys_cmds[cursor + 2];
-                    let layer_mip = phys_cmds[cursor + 3];
-                    let mip = layer_mip & 0xFFFF;
-                    let layer = (layer_mip >> 16) & 0xFFFF;
-                    if let Some(tex) = self.resolve_tex(tex_h) {
-                        let w = (tex.width >> mip).max(1);
-                        let h = (tex.height >> mip).max(1);
-                        let bpp = bytes_per_pixel(tex.format);
-                        let unpadded_row = w * bpp;
-                        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-                        let padded_row = ((unpadded_row + align - 1) / align) * align;
-                        let buffer_size = (padded_row as u64) * (h as u64);
-                        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                            label: Some("kernel.ticket-readback"),
-                            size: buffer_size.max(4),
-                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                            mapped_at_creation: false,
-                        });
-                        encoder.copy_texture_to_buffer(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &tex.texture,
-                                mip_level: mip,
-                                origin: wgpu::Origin3d {
-                                    x: 0,
-                                    y: 0,
-                                    z: layer,
-                                },
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            wgpu::TexelCopyBufferInfo {
-                                buffer: &staging,
-                                layout: wgpu::TexelCopyBufferLayout {
-                                    offset: 0,
-                                    bytes_per_row: Some(padded_row),
-                                    rows_per_image: Some(h),
-                                },
-                            },
-                            wgpu::Extent3d {
-                                width: w,
-                                height: h,
-                                depth_or_array_layers: 1,
-                            },
-                        );
-                        self.pending_readbacks.insert(
-                            ticket_id,
-                            PendingReadback {
-                                staging,
-                                width: w,
-                                height: h,
-                                unpadded_row,
-                                padded_row,
-                                format: tex.format,
-                            },
-                        );
-                        ops_in_encoder += 1;
-                        if ops_in_encoder >= MAX_OPS_PER_ENCODER {
-                            flush_encoder(
-                                &self.device,
-                                &self.queue,
-                                &mut encoder,
-                                &mut ops_in_encoder,
-                            );
-                        }
-                    }
-                }
-                _ => {}
-            }
-
-            cursor += word_len;
-        }
-
-        self.pending_staging_bytes = 0;
-        #[cfg(not(target_arch = "wasm32"))]
-        let t_submit_start = std::time::Instant::now();
-        #[cfg(not(target_arch = "wasm32"))]
-        let pre_submit_ns = t_submit_start.duration_since(t_frame_start).as_nanos() as u64;
-        let submission_index = apple_autoreleasepool(|| {
-            self.queue.submit(std::iter::once(encoder.finish()))
-        });
-        self.frame_uploads.finish_submit(upload_ring_slot);
-        #[cfg(not(target_arch = "wasm32"))]
-        let submit_ns = t_submit_start.elapsed().as_nanos() as u64;
-        self.scene_accel.mark_frame_submitted();
-        self.scene_accel_requested_this_frame = false;
-        self.executed_frame_count = self.executed_frame_count.wrapping_add(1);
-        let is_mobile = cfg!(any(target_os = "ios", target_os = "android"));
-        let mobile_pso_burst = is_mobile && self.compiled_psos_this_frame >= 4;
-        if !mobile_pso_burst {
-            let reclaim_cadence = if is_mobile { 4 } else { 30 };
-            if self.executed_frame_count % reclaim_cadence == 0 && !self.shaders.is_empty() {
-                self.reclaim_idle_shader_modules();
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.executed_frame_count % 30 == 0 {
-            if let Some(ref mut pc) = self.pipeline_cache {
-                pc.maybe_flush_async();
-            }
-        }
-        let did_present = if let Some((frame, _view)) = swapchain_frame {
-            self.queue.present(frame);
-            self.surface_presents += 1;
-            true
-        } else {
-            false
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let mut gpu_wait_ns = 0u64;
-        #[cfg(not(target_arch = "wasm32"))]
-        let post_trim_sync = self.should_sync_drain_post_trim_frame(cfg!(any(
-            target_os = "ios",
-            target_os = "android"
-        )));
-        #[cfg(not(target_arch = "wasm32"))]
-        if mobile_pso_burst || post_trim_sync {
-            // Heavy mobile PSO-compilation burst (e.g. scene first-frame GPU) OR the first 2
-            // mobile frames immediately after `trim_pool_textures()` (e.g. settle frames right
-            // before scene reveal): drain synchronously so unified-memory GPUs do not overlap
-            // 2 full TBDR frames while transient pool/Vello/shadow targets are freshly reallocated.
-            let t_wait = std::time::Instant::now();
-            apple_autoreleasepool(|| {
-                self.poll_device_sync();
-            });
-            self.in_flight_submissions.clear();
-            gpu_wait_ns = t_wait.elapsed().as_nanos() as u64;
-            if mobile_pso_burst {
-                let _ = self.reclaim_compiled_shader_modules_now();
-                self.pending_destroy_bytes = 0;
-                self.pending_purge_bytes = 0;
-                purge_native_allocator();
-            }
-        } else if did_present || self.surface.is_none() || swapchain_unavailable {
-            self.in_flight_submissions.push_back(submission_index);
-            while self.in_flight_submissions.len() > MAX_GPU_SUBMISSIONS_IN_FLIGHT {
-                if let Some(oldest) = self.in_flight_submissions.pop_front() {
-                    let t_wait = std::time::Instant::now();
-                    apple_autoreleasepool(|| {
-                        let _ = self.device.poll(wgpu::PollType::Wait {
-                            submission_index: Some(oldest),
-                            timeout: None,
-                        });
-                    });
-                    gpu_wait_ns = gpu_wait_ns.saturating_add(t_wait.elapsed().as_nanos() as u64);
-                }
-            }
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            #[cfg(feature = "vello-gpu")]
-            let vello_ui_ns = self.frame_vello_ui_ns;
-            #[cfg(not(feature = "vello-gpu"))]
-            let vello_ui_ns = 0u64;
-            self.last_exec_breakdown = FrameExecBreakdown {
-                encode_ns: pre_submit_ns.saturating_sub(vello_ui_ns),
-                vello_ui_ns,
-                submit_ns,
-                gpu_wait_ns,
-                pass_count: executed_passes,
-                draw_count,
-            };
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = submission_index;
-            self.last_exec_breakdown = FrameExecBreakdown {
-                encode_ns: 0,
-                vello_ui_ns: 0,
-                submit_ns: 0,
-                gpu_wait_ns: 0,
-                pass_count: executed_passes,
-                draw_count,
-            };
-        }
-        Ok(executed_passes)
-    }
-
-    /// Reads back pixels queued by `PHYS_REQUEST_READBACK` for `ticket_id`.
-    /// Works on both native Metal/DX12/Vulkan and wasm32 WebGL2.
+    /// Reads back pixels queued by `PHYS_REQUEST_READBACK` for `ticket_id`, blocking until the
+    /// map completes. Browser WebGPU completes maps only between tasks; use
+    /// `begin_readback_ticket` and `poll_readback_ticket` there.
     pub fn readback_ticket(
         &mut self,
         ticket_id: u32,
     ) -> Result<(u32, u32, String, Vec<u8>), NativeKernelError> {
-        let pending = self.pending_readbacks.remove(&ticket_id).ok_or_else(|| {
+        self.begin_readback_ticket(ticket_id)?;
+        self.poll_device_sync();
+        self.poll_readback_ticket(ticket_id)?.ok_or_else(|| {
+            self.pending_readbacks.remove(&ticket_id);
+            NativeKernelError::ReadbackFailed("ticket map did not complete".to_owned())
+        })
+    }
+
+    /// Requests the map of a queued readback without waiting for it. Repeated calls are no-ops.
+    /// Asks the device to report when it has finished everything submitted so far, and returns
+    /// the serial `completed_work_serial` reaches then. Serials complete in order.
+    pub fn begin_submitted_work_done(&mut self) -> u32 {
+        self.work_done_requested = self.work_done_requested.wrapping_add(1);
+        let serial = self.work_done_requested;
+        let completed = std::sync::Arc::clone(&self.work_done_completed);
+        self.queue.on_submitted_work_done(move || {
+            completed.store(serial, std::sync::atomic::Ordering::Release);
+        });
+        serial
+    }
+
+    /// The highest serial of `begin_submitted_work_done` whose work the device has finished.
+    /// Browser WebGPU advances it between tasks; other devices advance it in this poll.
+    pub fn completed_work_serial(&mut self) -> u32 {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        self.work_done_completed.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn begin_readback_ticket(&mut self, ticket_id: u32) -> Result<(), NativeKernelError> {
+        let pending = self.pending_readbacks.get_mut(&ticket_id).ok_or_else(|| {
             NativeKernelError::ResourceNotFound(format!("readback ticket {ticket_id}"))
         })?;
-        let slice = pending.staging.slice(..);
-        let status = std::sync::Arc::new(std::sync::Mutex::new(None::<Result<(), wgpu::BufferAsyncError>>));
+        let PendingReadback::Texture {
+            staging,
+            map_status,
+            ..
+        } = pending
+        else {
+            return Err(NativeKernelError::ReadbackFailed(format!(
+                "ticket {ticket_id} is not a texture readback"
+            )));
+        };
+        if map_status.is_some() {
+            return Ok(());
+        }
+        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
         let status_cb = std::sync::Arc::clone(&status);
-        slice.map_async(wgpu::MapMode::Read, move |res| {
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
             if let Ok(mut guard) = status_cb.lock() {
                 *guard = Some(res);
             }
         });
-        self.poll_device_sync();
-        let map_res = status
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-            .ok_or_else(|| NativeKernelError::ReadbackFailed("ticket map did not complete".to_owned()))?;
+        *map_status = Some(status);
+        Ok(())
+    }
+
+    /// Returns the pixels of a readback begun with `begin_readback_ticket`, or `None` while its
+    /// map is outstanding. The ticket is consumed once it yields pixels or an error.
+    pub fn poll_readback_ticket(
+        &mut self,
+        ticket_id: u32,
+    ) -> Result<Option<(u32, u32, String, Vec<u8>)>, NativeKernelError> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let map_res = {
+            let pending = self.pending_readbacks.get(&ticket_id).ok_or_else(|| {
+                NativeKernelError::ResourceNotFound(format!("readback ticket {ticket_id}"))
+            })?;
+            let PendingReadback::Texture { map_status, .. } = pending else {
+                return Err(NativeKernelError::ReadbackFailed(format!(
+                    "ticket {ticket_id} is not a texture readback"
+                )));
+            };
+            let status = map_status.as_ref().ok_or_else(|| {
+                NativeKernelError::ReadbackFailed("ticket map was not begun".to_owned())
+            })?;
+            match status.lock().ok().and_then(|mut guard| guard.take()) {
+                Some(res) => res,
+                None => return Ok(None),
+            }
+        };
+        let pending = self.pending_readbacks.remove(&ticket_id).ok_or_else(|| {
+            NativeKernelError::ResourceNotFound(format!("readback ticket {ticket_id}"))
+        })?;
+        let PendingReadback::Texture {
+            staging,
+            width,
+            height,
+            unpadded_row,
+            padded_row,
+            format,
+            ..
+        } = pending
+        else {
+            return Err(NativeKernelError::ReadbackFailed(format!(
+                "ticket {ticket_id} is not a texture readback"
+            )));
+        };
         map_res.map_err(|e| NativeKernelError::ReadbackFailed(format!("ticket map failed: {e}")))?;
+        let slice = staging.slice(..);
 
         let mapped = slice.get_mapped_range().map_err(|e| {
             NativeKernelError::ReadbackFailed(format!("ticket get_mapped_range failed: {e}"))
         })?;
-        let mut out = vec![0u8; (pending.unpadded_row * pending.height) as usize];
-        for row in 0..pending.height as usize {
-            let src_off = row * pending.padded_row as usize;
-            let dst_off = row * pending.unpadded_row as usize;
-            out[dst_off..dst_off + pending.unpadded_row as usize]
-                .copy_from_slice(&mapped[src_off..src_off + pending.unpadded_row as usize]);
+        let mut out = vec![0u8; (unpadded_row * height) as usize];
+        for row in 0..height as usize {
+            let src_off = row * padded_row as usize;
+            let dst_off = row * unpadded_row as usize;
+            out[dst_off..dst_off + unpadded_row as usize]
+                .copy_from_slice(&mapped[src_off..src_off + unpadded_row as usize]);
         }
         drop(mapped);
-        pending.staging.unmap();
-        Ok((
-            pending.width,
-            pending.height,
-            format_to_webgpu_str(pending.format).to_owned(),
+        staging.unmap();
+        Ok(Some((
+            width,
+            height,
+            format_to_webgpu_str(format).to_owned(),
             out,
-        ))
+        )))
+    }
+
+    /// Destroys all pending/in-flight readback staging buffers and clears queued tickets.
+    pub fn abort_in_flight_readbacks(&mut self) {
+        for (_, rb) in self.pending_readbacks.drain() {
+            rb.destroy_staging();
+        }
+    }
+
+    /// Discards a single queued readback ticket and destroys its staging buffer.
+    pub fn discard_readback_ticket(&mut self, ticket_id: u32) {
+        if let Some(rb) = self.pending_readbacks.remove(&ticket_id) {
+            rb.destroy_staging();
+        }
+    }
+
+    /// Starts an asynchronous readback of `size` bytes from `buf_id` into a staging buffer,
+    /// returning a synthetic ticket id for `poll_read_buffer`.
+    pub fn begin_read_buffer(&mut self, buf_id: u32, size: u64) -> Result<u32, NativeKernelError> {
+        let src = self
+            .buffers
+            .get(&buf_id)
+            .ok_or_else(|| NativeKernelError::ResourceNotFound(format!("buffer {buf_id}")))?;
+        let read_len = size.min(src.size()) as usize;
+        if read_len == 0 {
+            return Err(NativeKernelError::ReadbackFailed(
+                "read_buffer requested 0 bytes".to_owned(),
+            ));
+        }
+        let aligned_len = ((read_len + 3) & !3).max(4) as u64;
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kernel.buf-readback-async"),
+            size: aligned_len,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kernel.buf-readback-async-enc"),
+            });
+        encoder.copy_buffer_to_buffer(src, 0, &staging, 0, aligned_len);
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let status: ReadbackMapStatus = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let status_cb = std::sync::Arc::clone(&status);
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+            if let Ok(mut guard) = status_cb.lock() {
+                *guard = Some(res);
+            }
+        });
+        let mut ticket_id = 0x8000_0001u32;
+        while self.pending_readbacks.contains_key(&ticket_id) {
+            ticket_id = ticket_id.wrapping_add(1).max(0x8000_0001);
+        }
+        self.pending_readbacks.insert(
+            ticket_id,
+            PendingReadback::Buffer {
+                staging,
+                read_len,
+                map_status: status,
+            },
+        );
+        Ok(ticket_id)
+    }
+
+    /// Polls an asynchronous buffer readback begun with `begin_read_buffer`.
+    pub fn poll_read_buffer(&mut self, ticket_id: u32) -> Result<Option<Vec<u8>>, NativeKernelError> {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let map_res = {
+            let pending = self.pending_readbacks.get(&ticket_id).ok_or_else(|| {
+                NativeKernelError::ResourceNotFound(format!("buffer readback ticket {ticket_id}"))
+            })?;
+            let PendingReadback::Buffer { map_status, .. } = pending else {
+                return Err(NativeKernelError::ReadbackFailed(format!(
+                    "ticket {ticket_id} is not a buffer readback"
+                )));
+            };
+            match map_status.lock().ok().and_then(|mut guard| guard.take()) {
+                Some(res) => res,
+                None => return Ok(None),
+            }
+        };
+        let pending = self.pending_readbacks.remove(&ticket_id).ok_or_else(|| {
+            NativeKernelError::ResourceNotFound(format!("buffer readback ticket {ticket_id}"))
+        })?;
+        let PendingReadback::Buffer {
+            staging, read_len, ..
+        } = pending
+        else {
+            return Err(NativeKernelError::ReadbackFailed(format!(
+                "ticket {ticket_id} is not a buffer readback"
+            )));
+        };
+        map_res.map_err(|e| {
+            NativeKernelError::ReadbackFailed(format!("buffer readback map failed: {e}"))
+        })?;
+        let slice = staging.slice(..);
+        let mapped = slice.get_mapped_range().map_err(|e| {
+            NativeKernelError::ReadbackFailed(format!(
+                "buffer readback get_mapped_range failed: {e}"
+            ))
+        })?;
+        let out = mapped[..read_len.min(mapped.len())].to_vec();
+        drop(mapped);
+        staging.unmap();
+        staging.destroy();
+        Ok(Some(out))
+    }
+}
+
+/// Derives concrete `wgpu::TextureUsages` for a `PHYS_ENSURE_POOL_TEX` pool slot.
+///
+/// On WebGL2 (`is_gl_backend`), `PHYS_GENERATE_MIPS` renders each mip level into a disjoint
+/// scratch texture and copies it back via `copy_texture_to_texture` (WebGL2 forbids sampling
+/// mip `M - 1` while attaching mip `M` of the same texture), so multi-mip 2D pool textures
+/// require `COPY_DST`.
+fn pool_texture_usages(
+    raw_usage: u32,
+    is_3d: bool,
+    samples: u32,
+    mips: u32,
+    is_gl_backend: bool,
+) -> wgpu::TextureUsages {
+    let base = wgpu::TextureUsages::from_bits_truncate(raw_usage);
+    if is_3d {
+        base | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING
+    } else if samples > 1 {
+        base | wgpu::TextureUsages::RENDER_ATTACHMENT
+    } else {
+        let mut usage =
+            base | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT;
+        if is_gl_backend && mips > 1 {
+            usage |= wgpu::TextureUsages::COPY_DST;
+        }
+        usage
+    }
+}
+
+#[cfg(test)]
+mod pool_texture_usage_tests {
+    use super::pool_texture_usages;
+
+    #[test]
+    fn gl_multi_mip_2d_pool_texture_includes_copy_dst() {
+        let raw = (wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT)
+            .bits();
+        let gl_mips = pool_texture_usages(raw, false, 1, 3, true);
+        assert!(gl_mips.contains(wgpu::TextureUsages::COPY_DST));
+        let gl_single_mip = pool_texture_usages(raw, false, 1, 1, true);
+        assert!(!gl_single_mip.contains(wgpu::TextureUsages::COPY_DST));
+        let webgpu_mips = pool_texture_usages(raw, false, 1, 3, false);
+        assert!(!webgpu_mips.contains(wgpu::TextureUsages::COPY_DST));
     }
 }
 

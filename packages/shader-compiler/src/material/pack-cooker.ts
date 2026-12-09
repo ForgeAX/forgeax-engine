@@ -40,7 +40,7 @@ import {
   lightFunctionBakePassName,
 } from './light-function-contract.js';
 import { withNodeMaterialWorkers } from './node-material-cooker.js';
-import { createNodeMaterialProgramCompiler, mapMaterialVariants } from './node-program-compiler.js';
+import { createNodeMaterialProgramCompiler } from './node-program-compiler.js';
 import {
   normalizeMaterialAsset,
   supportsMaterialInlineReflection,
@@ -496,6 +496,191 @@ function createMaterialSourcePreparation(snapshot: MaterialSourceSnapshot | unde
 
 type MaterialRasterRequest = MaterialCookRequest & { readonly context: MaterialVariantContext };
 
+type MaterialWaveItem = {
+  readonly request: MaterialCookRequest;
+  readonly selectedPasses?: readonly string[];
+};
+
+function matchesBaseVariantContext(
+  pass: MaterialCookedPass,
+  target: MaterialVariantContext,
+): boolean {
+  return (
+    pass.context.backend === target.backend &&
+    pass.context.capability === target.capability &&
+    pass.context.geometry === target.geometry
+  );
+}
+
+function planClippingRows(
+  passes: readonly MaterialCookedPass[],
+  context: MaterialVariantContext,
+): MaterialVariantContext[] {
+  const clippingContexts = new Map(
+    passes
+      .filter((pass) => supportsMaterialViewClipping(pass.module))
+      .map((pass) => [
+        JSON.stringify([
+          pass.context.backend,
+          pass.context.geometry,
+          pass.context.capability,
+          pass.context.visibleSurface === true,
+        ]),
+        {
+          ...pass.context,
+          pipeline: context.pipeline,
+          pass: context.pass,
+          viewClipping: true as const,
+        },
+      ]),
+  );
+  return [...clippingContexts.values()].flatMap((clipped) => {
+    const { viewClipping: _clipping, ...plain } = clipped;
+    const candidates = passes.filter(
+      (pass) =>
+        matchesBaseVariantContext(pass, plain) &&
+        (pass.context.visibleSurface === true) === (plain.visibleSurface === true),
+    );
+    return candidates.some((pass) => supportsMaterialLodCoverage(pass))
+      ? [
+          clipped,
+          { ...plain, lodCoverage: true as const },
+          { ...clipped, lodCoverage: true as const },
+        ]
+      : [clipped];
+  });
+}
+
+function planMaterialDerivativeWaves(
+  basePasses: readonly MaterialCookedPass[],
+  context: MaterialVariantContext,
+  baseRequest: Omit<MaterialCookRequest, 'context'>,
+): {
+  readonly clippingRows: readonly MaterialVariantContext[];
+  readonly clippingItems: readonly MaterialWaveItem[];
+  readonly reflectionItems: readonly MaterialWaveItem[];
+  readonly colorItems: readonly MaterialWaveItem[];
+} {
+  const clippingRows = planClippingRows(basePasses, context);
+  const plannedPasses: MaterialCookedPass[] = [...basePasses];
+  const clippingItems: MaterialWaveItem[] = clippingRows.map((clippingContext) => {
+    const selectedPasses = [
+      ...new Set(
+        basePasses
+          .filter(
+            (pass) =>
+              matchesBaseVariantContext(pass, clippingContext) &&
+              (clippingContext.visibleSurface !== true || pass.context.visibleSurface === true) &&
+              supportsMaterialViewClipping(pass.module) &&
+              (clippingContext.lodCoverage !== true || supportsMaterialLodCoverage(pass)),
+          )
+          .map((pass) => pass.pass),
+      ),
+    ];
+    for (const pass of basePasses) {
+      if (
+        !matchesBaseVariantContext(pass, clippingContext) ||
+        (pass.context.visibleSurface === true) !== (clippingContext.visibleSurface === true) ||
+        !supportsMaterialViewClipping(pass.module) ||
+        (clippingContext.lodCoverage === true && !supportsMaterialLodCoverage(pass))
+      )
+        continue;
+      plannedPasses.push({
+        ...pass,
+        context: {
+          ...pass.context,
+          ...(clippingContext.viewClipping === true ? { viewClipping: true as const } : {}),
+          ...(clippingContext.lodCoverage === true ? { lodCoverage: true as const } : {}),
+        },
+      });
+    }
+    return { request: { ...baseRequest, context: clippingContext }, selectedPasses };
+  });
+  const reflectionContexts = new Map(
+    plannedPasses.filter(supportsMaterialInlineReflection).map((pass) => [
+      JSON.stringify([
+        pass.context.backend,
+        pass.context.geometry,
+        pass.context.capability,
+        pass.context.viewClipping === true,
+        pass.context.lodCoverage === true,
+      ]),
+      {
+        ...pass.context,
+        pipeline: context.pipeline,
+        pass: context.pass,
+        inlineReflection: true as const,
+      },
+    ]),
+  );
+  const reflectionRows = [...reflectionContexts.values()];
+  const reflectionItems: MaterialWaveItem[] = reflectionRows.map((reflectionContext) => {
+    const matching = plannedPasses.filter(
+      (pass) =>
+        supportsMaterialInlineReflection(pass) &&
+        matchesBaseVariantContext(pass, reflectionContext) &&
+        (pass.context.viewClipping === true) === (reflectionContext.viewClipping === true) &&
+        (pass.context.lodCoverage === true) === (reflectionContext.lodCoverage === true),
+    );
+    for (const pass of matching) {
+      plannedPasses.push({
+        ...pass,
+        context: { ...pass.context, inlineReflection: true as const },
+      });
+    }
+    return {
+      request: { ...baseRequest, context: reflectionContext },
+      selectedPasses: [...new Set(matching.map((pass) => pass.pass))],
+    };
+  });
+  const colorContexts = new Map(
+    plannedPasses
+      .filter(
+        (pass) =>
+          pass.abi !== undefined &&
+          (isStandardRootModule(pass.module) ||
+            UNLIT_ROOT_MODULES.has(pass.module) ||
+            pass.module === 'forgeax::single-layer-water') &&
+          pass.readsVertexColor !== false,
+      )
+      .map((pass) => [
+        JSON.stringify([
+          pass.context.backend,
+          pass.context.geometry,
+          pass.context.capability,
+          pass.context.visibleSurface === true,
+          pass.context.viewClipping === true,
+          pass.context.lodCoverage === true,
+          // Without this a reflecting sibling replaces its plain context here.
+          pass.context.inlineReflection === true,
+        ]),
+        pass.context,
+      ]),
+  );
+  const colorItems: MaterialWaveItem[] = [...colorContexts.values()].map((colorContext) => ({
+    request: {
+      ...baseRequest,
+      context: { ...colorContext, pipeline: context.pipeline, pass: context.pass },
+      vertexColorAvailable: true,
+    },
+    selectedPasses: [
+      ...new Set(
+        plannedPasses
+          .filter(
+            (pass) =>
+              matchesBaseVariantContext(pass, colorContext) &&
+              (pass.context.visibleSurface === true) === (colorContext.visibleSurface === true) &&
+              (pass.context.viewClipping === true) === (colorContext.viewClipping === true) &&
+              (pass.context.lodCoverage === true) === (colorContext.lodCoverage === true) &&
+              (pass.context.inlineReflection === true) === (colorContext.inlineReflection === true),
+          )
+          .map((pass) => pass.pass),
+      ),
+    ],
+  }));
+  return { clippingRows, clippingItems, reflectionItems, colorItems };
+}
+
 function materialRasterRequests(
   request: MaterialRasterRequest,
   resolvedAsset: MaterialAsset,
@@ -920,15 +1105,22 @@ export function createMaterialPackCooker(
         sources: catalog.value,
         entries: new Map(),
       };
-      const cookRaster = (request: MaterialCookRequest, selectedPasses?: readonly string[]) =>
-        compilePackVariant.raster(request, sourceIdentity, selectedPasses, preparedSurfaces);
-      const cookVariant = async (
-        request: MaterialCookRequest,
-        selectedPasses?: readonly string[],
+      const cookVariantWave = async (
+        items: readonly {
+          readonly request: MaterialCookRequest;
+          readonly selectedPasses?: readonly string[];
+        }[],
       ) => {
-        const cooked = await cookRaster(request, selectedPasses);
-        if (!cooked.ok) throw cooked.error;
-        return cooked.value;
+        const cookedBatch = await compilePackVariant.rasterBatch(
+          items,
+          sourceIdentity,
+          compiler.concurrency,
+          preparedSurfaces,
+        );
+        return cookedBatch.map((cooked) => {
+          if (!cooked.ok) throw cooked.error;
+          return cooked.value;
+        });
       };
       // The root selects skinning for every raster pass, including its shadow
       // wrapper. A Ready publication must match the geometry the Renderer asks for.
@@ -964,10 +1156,8 @@ export function createMaterialPackCooker(
         resolvedAsset,
         storageOnly,
       );
-      const rasterVariants = await mapMaterialVariants(
-        rasterRequests,
-        compiler.concurrency,
-        (candidate) => cookVariant(candidate),
+      const rasterVariants = await cookVariantWave(
+        rasterRequests.map((candidate) => ({ request: candidate })),
       );
       const primary = rasterVariants[0];
       if (primary === undefined) throw new Error('material primary raster context was not cooked');
@@ -978,71 +1168,64 @@ export function createMaterialPackCooker(
           ? variant.passes.filter((pass) => pass.context.visibleSurface === true)
           : variant.passes;
       });
-      // Publish independent receiving-view and scene-index coverage beside the
-      // ordinary program, using the existing compiler cache and runtime selector.
-      const clippingContexts = new Map(
-        passes
-          .filter((pass) => supportsMaterialViewClipping(pass.module))
-          .map((pass) => [
-            JSON.stringify([
-              pass.context.backend,
-              pass.context.geometry,
-              pass.context.capability,
-              pass.context.visibleSurface === true,
-            ]),
-            {
-              ...pass.context,
-              pipeline: context.pipeline,
-              pass: context.pass,
-              viewClipping: true as const,
-            },
-          ]),
-      );
-      const clippingRows = [...clippingContexts.values()].flatMap((clipped) => {
-        const { viewClipping: _clipping, ...plain } = clipped;
-        const candidates = passes.filter(
-          (pass) =>
-            pass.context.backend === plain.backend &&
-            pass.context.capability === plain.capability &&
-            pass.context.geometry === plain.geometry &&
-            (pass.context.visibleSurface === true) === (plain.visibleSurface === true),
-        );
-        return candidates.some((pass) => supportsMaterialLodCoverage(pass))
-          ? [
-              clipped,
-              { ...plain, lodCoverage: true as const },
-              { ...clipped, lodCoverage: true as const },
-            ]
-          : [clipped];
-      });
-      const clippedVariants = await mapMaterialVariants(
-        clippingRows,
-        compiler.concurrency,
-        (clippingContext) =>
-          cookVariant(
-            {
-              material: normalizedInput.guid,
-              table,
-              sources: catalog.value,
-              context: clippingContext,
-            },
-            [
-              ...new Set(
-                passes
-                  .filter(
-                    (pass) =>
-                      pass.context.backend === clippingContext.backend &&
-                      pass.context.capability === clippingContext.capability &&
-                      pass.context.geometry === clippingContext.geometry &&
-                      (clippingContext.visibleSurface !== true ||
-                        pass.context.visibleSurface === true) &&
-                      supportsMaterialViewClipping(pass.module) &&
-                      (clippingContext.lodCoverage !== true || supportsMaterialLodCoverage(pass)),
-                  )
-                  .map((pass) => pass.pass),
-              ),
-            ],
+      // Publish receiving-view clipping, LOD coverage, inline-reflection siblings,
+      // and vertex-color ABIs in one combined affinity-scheduled wave while
+      // running optional ray/Card qualification concurrently.
+      const { clippingRows, clippingItems, reflectionItems, colorItems } =
+        planMaterialDerivativeWaves(passes, context, {
+          material: normalizedInput.guid,
+          table,
+          sources: catalog.value,
+        });
+      const cookRayDerivatives = async () => {
+        const rayContexts =
+          options.profile === 'webgpu-storage' || context.geometry === 'terrain'
+            ? []
+            : (['ray-hit', 'card-capture'] as const).filter(
+                (rayContext) =>
+                  admitRayMaterial(resolvedAsset, normalizedInput.guid, rayContext).ok,
+              );
+        const rayResults = await Promise.all(
+          rayContexts.map((rayContext) =>
+            compilePackVariant.ray(
+              {
+                material: normalizedInput.guid,
+                table: { [normalizedInput.guid]: resolvedAsset },
+                sources: catalog.value,
+                context: rayContext,
+              },
+              sourceIdentity,
+            ),
           ),
+        );
+        const rayPrograms: ReturnType<typeof rayMaterialProgram>[] = [];
+        const derivatives: CookedRayMaterial[] = [];
+        for (const cooked of rayResults) {
+          // Optional ray qualification must not reject an already cooked raster Surface.
+          if (!cooked.ok && cooked.error.code === 'ray-material-unsupported') continue;
+          if (!cooked.ok) throw cooked.error;
+          const pass = resolvedAsset.passes?.find((pass) => pass.name.toLowerCase() === 'forward');
+          if (pass === undefined)
+            throw new Error('admitted Surface lost its authored forward pass');
+          derivatives.push(cooked.value);
+          rayPrograms.push(rayMaterialProgram(cooked.value.program, pass.name, normalizedInput));
+        }
+        return { rayPrograms, derivatives };
+      };
+      const [derivativeSettled, raySettled] = await Promise.allSettled([
+        cookVariantWave([...clippingItems, ...reflectionItems, ...colorItems]),
+        cookRayDerivatives(),
+      ]);
+      if (derivativeSettled.status === 'rejected') throw derivativeSettled.reason;
+      if (raySettled.status === 'rejected') throw raySettled.reason;
+      const derivativeVariants = derivativeSettled.value;
+      const clippedVariants = derivativeVariants.slice(0, clippingItems.length);
+      const reflectingVariants = derivativeVariants.slice(
+        clippingItems.length,
+        clippingItems.length + reflectionItems.length,
+      );
+      const coloredVariants = derivativeVariants.slice(
+        clippingItems.length + reflectionItems.length,
       );
       for (const [index, clipped] of clippedVariants.entries())
         passes.push(
@@ -1054,57 +1237,6 @@ export function createMaterialPackCooker(
                 pass.context.visibleSurface === true),
           ),
         );
-      // Publish the reflecting sibling of every forward colour program, including its
-      // clipping and LOD coverage forms, so a frame that admits screen-space reflections
-      // finds a program for whichever coverage the draw already selected.
-      const reflectionContexts = new Map(
-        passes.filter(supportsMaterialInlineReflection).map((pass) => [
-          JSON.stringify([
-            pass.context.backend,
-            pass.context.geometry,
-            pass.context.capability,
-            pass.context.viewClipping === true,
-            pass.context.lodCoverage === true,
-          ]),
-          {
-            ...pass.context,
-            pipeline: context.pipeline,
-            pass: context.pass,
-            inlineReflection: true as const,
-          },
-        ]),
-      );
-      const reflectionRows = [...reflectionContexts.values()];
-      const reflectingVariants = await mapMaterialVariants(
-        reflectionRows,
-        compiler.concurrency,
-        (reflectionContext) =>
-          cookVariant(
-            {
-              material: normalizedInput.guid,
-              table,
-              sources: catalog.value,
-              context: reflectionContext,
-            },
-            [
-              ...new Set(
-                passes
-                  .filter(
-                    (pass) =>
-                      supportsMaterialInlineReflection(pass) &&
-                      pass.context.backend === reflectionContext.backend &&
-                      pass.context.capability === reflectionContext.capability &&
-                      pass.context.geometry === reflectionContext.geometry &&
-                      (pass.context.viewClipping === true) ===
-                        (reflectionContext.viewClipping === true) &&
-                      (pass.context.lodCoverage === true) ===
-                        (reflectionContext.lodCoverage === true),
-                  )
-                  .map((pass) => pass.pass),
-              ),
-            ],
-          ),
-      );
       for (const reflecting of reflectingVariants)
         passes.push(
           ...reflecting.passes.filter(
@@ -1112,95 +1244,22 @@ export function createMaterialPackCooker(
               pass.context.inlineReflection === true && supportsMaterialInlineReflection(pass),
           ),
         );
-      // A raster context publishes the vertex-colour ABI beside the colorless
-      // one only when its Surface reads SurfaceInput.vertexColor. Mesh COLOR_0
-      // alone never selects that program: a Surface that does not read it
-      // would pay the extra fetch and interpolants for a constant 1. Unlit roots
-      // have no Surface slot and keep their colour ABI.
-      const collectMaterialColorVariantContexts = () => {
-        const colorContexts = new Map(
-          passes
-            .filter(
-              (pass) =>
-                pass.abi !== undefined &&
-                (isStandardRootModule(pass.module) ||
-                  UNLIT_ROOT_MODULES.has(pass.module) ||
-                  pass.module === 'forgeax::single-layer-water') &&
-                pass.readsVertexColor !== false,
-            )
-            .map((pass) => [
-              JSON.stringify([
-                pass.context.backend,
-                pass.context.geometry,
-                pass.context.capability,
-                pass.context.visibleSurface === true,
-                pass.context.viewClipping === true,
-                pass.context.lodCoverage === true,
-                // Without this a reflecting sibling replaces its plain context here.
-                pass.context.inlineReflection === true,
-              ]),
-              pass.context,
-            ]),
+      for (const colored of coloredVariants) {
+        passes.push(
+          ...colored.passes.filter(
+            (pass) =>
+              pass.abi?.vertexInputs.some((input) => input.semantic === 'color') &&
+              !passes.some(
+                (existing) =>
+                  existing.pass === pass.pass &&
+                  materialProgramContextKey(existing.context) ===
+                    materialProgramContextKey(pass.context) &&
+                  existing.abi?.vertexInputs.some((input) => input.semantic === 'color'),
+              ),
+          ),
         );
-        return colorContexts;
-      };
-      const colorContexts = collectMaterialColorVariantContexts();
-      const coloredVariants = await mapMaterialVariants(
-        [...colorContexts.values()],
-        compiler.concurrency,
-        (colorContext) =>
-          cookVariant({
-            material: normalizedInput.guid,
-            table,
-            sources: catalog.value,
-            context: { ...colorContext, pipeline: context.pipeline, pass: context.pass },
-            vertexColorAvailable: true,
-          }),
-      );
-      const appendMaterialColoredVariantPasses = () => {
-        for (const colored of coloredVariants) {
-          passes.push(
-            ...colored.passes.filter(
-              (pass) =>
-                pass.abi?.vertexInputs.some((input) => input.semantic === 'color') &&
-                !passes.some(
-                  (existing) =>
-                    existing.pass === pass.pass &&
-                    materialProgramContextKey(existing.context) ===
-                      materialProgramContextKey(pass.context) &&
-                    existing.abi?.vertexInputs.some((input) => input.semantic === 'color'),
-                ),
-            ),
-          );
-        }
-      };
-      appendMaterialColoredVariantPasses();
-      const rayPrograms: ReturnType<typeof rayMaterialProgram>[] = [];
-      const derivatives: CookedRayMaterial[] = [];
-      for (const rayContext of options.profile === 'webgpu-storage' ||
-      context.geometry === 'terrain'
-        ? []
-        : (['ray-hit', 'card-capture'] as const)) {
-        // Base admission checks the material profile; the cooked Surface closure
-        // independently qualifies static-cache inputs before publishing Cards.
-        if (!admitRayMaterial(resolvedAsset, normalizedInput.guid, rayContext).ok) continue;
-        const cooked = await compilePackVariant.ray(
-          {
-            material: normalizedInput.guid,
-            table: { [normalizedInput.guid]: resolvedAsset },
-            sources: catalog.value,
-            context: rayContext,
-          },
-          sourceIdentity,
-        );
-        // Optional ray qualification must not reject an already cooked raster Surface.
-        if (!cooked.ok && cooked.error.code === 'ray-material-unsupported') continue;
-        if (!cooked.ok) throw cooked.error;
-        const pass = resolvedAsset.passes?.find((pass) => pass.name.toLowerCase() === 'forward');
-        if (pass === undefined) throw new Error('admitted Surface lost its authored forward pass');
-        derivatives.push(cooked.value);
-        rayPrograms.push(rayMaterialProgram(cooked.value.program, pass.name, normalizedInput));
       }
+      const { rayPrograms, derivatives } = raySettled.value;
       const completeMaterialCookPublication = () => {
         const sourceVertexColorOverrides =
           rasterLibrary === undefined ? undefined : new Map<string, boolean>();

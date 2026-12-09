@@ -1,16 +1,18 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x715a2ef0f2885d66
+// ABI_HASH: 0x525fe279cb5cf3b6
 
 export const FORGEAX_NATIVE_ABI_VERSION = 2 as const;
-export const FORGEAX_NATIVE_ABI_HASH = 8167892486585867622n as const;
-export const FORGEAX_NATIVE_ABI_HASH_HEX = '0x715a2ef0f2885d66' as const;
+export const FORGEAX_NATIVE_ABI_HASH = 5935711846628389814n as const;
+export const FORGEAX_NATIVE_ABI_HASH_HEX = '0x525fe279cb5cf3b6' as const;
 
 export const HANDLE_TAG = {
   Kernel: 1,
   UiDoc: 2,
   Canvas2D: 3,
   Video: 4,
+  XrSession: 5,
+  XrUiLayer: 6,
 } as const;
 
 export const CANVAS2D_BATCH_MAGIC = 'FXC2' as const;

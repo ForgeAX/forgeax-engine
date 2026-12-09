@@ -37,7 +37,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { chromium } from 'playwright';
-import { buildFrameModel, decodeTape, replayDeviceRequest } from '@forgeax/engine-rhi-debug';
+import { buildFrameModel, decodeTape, requestReplayBackend } from '@forgeax/engine-rhi-debug';
 
 
 import { createOwnedProcessGroupStopper } from './rhi-debug-process.mjs';
@@ -1230,7 +1230,7 @@ function assertTapeContract(label, assertTape, tape) {
 
 async function replaySelectedWork(label, tape, selectedWorkIndex) {
   const dawnSelection = process.platform === 'darwin' ? { backend: 'metal' } : {};
-  const { freshDevice, rhiWebgpu, backend: dawnBackend, dispose } = await bootstrapDawn(
+  const { replayBackend, backend: dawnBackend, dispose } = await bootstrapDawn(
     label,
     tape,
     dawnSelection,
@@ -1241,10 +1241,7 @@ async function replaySelectedWork(label, tape, selectedWorkIndex) {
   let work;
   try {
     const { openReplay } = await import('@forgeax/engine-rhi-debug');
-    const replayRes = await openReplay(tape, {
-      device: freshDevice,
-      createShaderModule: rhiWebgpu.createShaderModule,
-    });
+    const replayRes = await openReplay(tape, replayBackend);
     if (!replayRes.ok) {
       fail(1, `[${label}] RED -- openReplay failed: ${replayRes.error.code} hint=${JSON.stringify(replayRes.error.hint)}`);
     }
@@ -1595,42 +1592,40 @@ export async function bootstrapDawn(label, tape, options = {}) {
   Object.defineProperty(globalThis.navigator, 'gpu', { value: gpu, configurable: true, writable: true });
   gpu.getPreferredCanvasFormat = () => 'rgba8unorm';
 
-  const rhiWebgpu = await import('@forgeax/engine-rhi-webgpu');
-  const adapterRes = await rhiWebgpu.rhi.requestAdapter();
-  if (!adapterRes.ok) fail(2, `[${label}] requestAdapter failed: ${adapterRes.error.code}`);
-  const devRes = await requestReplayDeviceForTape(adapterRes.value, tape);
-  if (!devRes.ok) fail(2, `[${label}] requestDevice failed: ${devRes.error.code}`);
+  // The adapter is asked for separately only to report what the host offered.
+  const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
+  if (adapter === null) fail(2, `[${label}] requestAdapter failed: no adapter`);
+  const devRes = await requestReplayBackend(tape, gpu);
+  if (!devRes.ok) {
+    fail(2, `[${label}] requestDevice failed: ${devRes.error.code} ${JSON.stringify(devRes.error.detail)}`);
+  }
   const backend = {
     requestedBackend: dawnSelection.requestedBackend,
     selectedBackend: dawnSelection.selectedBackend,
     dawnArgs,
-    adapterFeatures: [...adapterRes.value.features].sort(),
+    adapterFeatures: [...adapter.features].sort(),
     adapterLimits: {
-      maxTextureDimension2D: adapterRes.value.limits.maxTextureDimension2D,
-      maxBindGroups: adapterRes.value.limits.maxBindGroups,
-      maxUniformBufferBindingSize: adapterRes.value.limits.maxUniformBufferBindingSize,
+      maxTextureDimension2D: adapter.limits.maxTextureDimension2D,
+      maxBindGroups: adapter.limits.maxBindGroups,
+      maxUniformBufferBindingSize: adapter.limits.maxUniformBufferBindingSize,
     },
     deviceCaps: {
-      backendKind: devRes.value.caps.backendKind,
-      timestampQuery: devRes.value.caps.timestampQuery,
-      timestampPeriodNanoseconds: devRes.value.caps.timestampPeriodNanoseconds,
+      backendKind: devRes.value.device.caps.backendKind,
+      timestampQuery: devRes.value.device.caps.timestampQuery,
+      timestampPeriodNanoseconds: devRes.value.device.caps.timestampPeriodNanoseconds,
     },
   };
   console.log(`[${label}] Node Dawn backend: ${JSON.stringify(backend)}`);
-  const freshDevice = devRes.value;
+  const replayBackend = devRes.value;
   const dispose = () => teardownDawnInstance([
-    { destroy: () => rhiWebgpu.disposeDevice(freshDevice), queue: freshDevice.queue },
+    { destroy: () => replayBackend.dispose(), queue: replayBackend.gpuDevice.queue },
   ], () => {
     if (globalThis.navigator.gpu === gpu) delete globalThis.navigator.gpu;
     gpu = undefined;
   });
-  return { freshDevice, rhiWebgpu, backend, dispose };
+  return { replayBackend, backend, dispose };
 }
 
-/** @param {{ features: ReadonlySet<string>, limits: Readonly<Record<string, number>>, requestDevice: (descriptor: object) => Promise<unknown> }} adapter @param {object} tape */
-export function requestReplayDeviceForTape(adapter, tape) {
-  return adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits));
-}
 
 async function assertStructural({ label, tape, work }) {
   if (work.workIndex < 0 || tape.events[work.eventIndex] === undefined) {

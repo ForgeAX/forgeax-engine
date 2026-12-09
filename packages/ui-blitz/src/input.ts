@@ -372,6 +372,7 @@ export class BlitzInput implements BlitzDesktopInput {
         binding.set_hover_at(id, position.x, position.y);
       else core.set_hover(id);
     });
+    this.dom.bumpVisualStyleEpoch();
   }
   private updateMouseHover(
     target: UiElement | null,
@@ -435,11 +436,18 @@ export class BlitzInput implements BlitzDesktopInput {
   }
   private resolvePointerHit(event: UiPointerInput, contact: Contact | undefined): UiElement | null {
     const skipHit =
-      event.phase === 'move' &&
       event.pointerType !== 'mouse' &&
-      contact !== undefined &&
-      !contact.drag &&
-      (contact.scrolling || contact.capturedBy !== null);
+      (event.phase === 'cancel' ||
+        (event.phase === 'move' &&
+          (contact === undefined || (!contact.drag && !contact.draggable))) ||
+        (event.phase === 'up' &&
+          (contact === undefined ||
+            (!contact.drag &&
+              (!contact.isPrimary ||
+                contact.cancelled ||
+                contact.scrolling ||
+                Math.hypot(event.x - contact.startX, event.y - contact.startY) >
+                  TOUCH_TAP_SLOP)))));
     return skipHit ? null : this.hit(event.x, event.y);
   }
   pointer(event: UiPointerInput): boolean {
@@ -518,7 +526,10 @@ export class BlitzInput implements BlitzDesktopInput {
     };
     this.contacts.set(event.pointerId, contact);
     if (event.pointerType !== 'mouse' && isPrimary) this.setHover(hit, event);
-    if (isPrimary) this.dom.read('input.active', (core) => core.set_active(hit.coreId));
+    if (isPrimary) {
+      this.dom.read('input.active', (core) => core.set_active(hit.coreId));
+      this.dom.bumpVisualStyleEpoch();
+    }
     const properties = this.pointerProperties(event, contact);
     const pointerAccepted = dispatch(hit, 'pointerdown', { ...properties, detail: 0 });
     if (pointerAccepted && !isInert(hit)) {
@@ -578,6 +589,7 @@ export class BlitzInput implements BlitzDesktopInput {
       dispatch(activeTarget, 'pointercancel', properties, false);
       if (this.disposed || this.dom.isDisposed) return true;
       this.dom.read('input.active', (core) => core.set_active(0n));
+      this.dom.bumpVisualStyleEpoch();
       drag.move(hit, event);
     }
     return true;
@@ -602,6 +614,7 @@ export class BlitzInput implements BlitzDesktopInput {
       dispatch(activeTarget, 'pointercancel', properties, false);
       if (this.disposed) return;
       this.dom.read('input.active', (core) => core.set_active(0n));
+      this.dom.bumpVisualStyleEpoch();
     }
   }
   private pointerMove(
@@ -651,6 +664,7 @@ export class BlitzInput implements BlitzDesktopInput {
         core.set_hover(remainingNonMouse?.target.coreId ?? 0n),
       );
     }
+    this.dom.bumpVisualStyleEpoch();
   }
   private pointerEnd(
     event: UiPointerInput,
@@ -843,6 +857,7 @@ export class BlitzInput implements BlitzDesktopInput {
     const changed = this.dom.read('input.scroll', (core) =>
       core.scroll_by_user(target.coreId, deltaX, deltaY),
     );
+    if (changed.length > 0) this.dom.bumpLayoutMutationEpoch();
     this.dispatchScroll(changed);
     return changed.length > 0;
   }

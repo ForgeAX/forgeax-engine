@@ -206,7 +206,9 @@ export function createManagedVideoElement(
   loop?: boolean,
 ): HTMLVideoElement {
   const video = doc.createElement('video');
-  video.muted = options.muted ?? true;
+  const muted = options.muted ?? true;
+  video.muted = muted;
+  video.defaultMuted = muted;
   video.playsInline = true;
   video.preload = 'auto';
   if (loop !== undefined) video.loop = loop;
@@ -285,7 +287,13 @@ export function installDomVideoSourceProvider(
       let video = rows?.get(clip);
       if (video === undefined) {
         const asset = world.assets?.read<'video', VideoAsset>(clip);
-        if (asset === undefined || !asset.ok) return undefined;
+        if (
+          asset === undefined ||
+          !asset.ok ||
+          asset.value.kind !== 'video' ||
+          typeof asset.value.url !== 'string'
+        )
+          return undefined;
         video = createManagedVideoElement(doc, asset.value.url, options);
         video.load();
         if (!rows) {
@@ -312,7 +320,10 @@ export function installDomVideoSourceProvider(
       for (const rows of elements.values())
         for (const video of rows.values()) stopManagedVideoElement(video);
       elements.clear();
-      if (world.hasResource(VIDEO_SOURCE_PROVIDER_KEY))
+      if (
+        world.hasResource(VIDEO_SOURCE_PROVIDER_KEY) &&
+        world.getResource(VIDEO_SOURCE_PROVIDER_KEY) === provider
+      )
         world.removeResource(VIDEO_SOURCE_PROVIDER_KEY);
     },
   };

@@ -26,7 +26,7 @@ import {
   StagedMeshSourceError,
   sourceMaterialProgramDemand,
 } from '@forgeax/engine-render/internal';
-import { ownPipelineLibrary, textureReadbackLayout } from '@forgeax/engine-rhi';
+import { textureReadbackLayout } from '@forgeax/engine-rhi';
 import {
   type CaptureFrameOptions,
   createRhiDebugError,
@@ -48,7 +48,6 @@ import {
   dispatchWorkerRpc,
   type EngineToHostMessage,
   type ExecutionFrameMessage,
-  type ExecutionInitMessage,
   type RetainedExecutionInit,
   rendererStartupFields,
   renderPipelineCapacityOf,
@@ -74,6 +73,7 @@ import type {
   ExecutionRendererInspectionOptions,
   ExecutionRendererInspectionResult,
 } from './types';
+import { freezeGiDiagnostics } from './worker-configuration-bridge';
 import { serializableDetail, workerError } from './worker-error';
 import { WorkerLevelRenderSource } from './worker-level-render-source';
 import { shutdownWorker } from './worker-shutdown';
@@ -490,11 +490,7 @@ export class SourceRenderWorker {
     this.preloaded = early ?? preloadRenderWorker(this.init.shaderManifestUrl, openRenderWorker);
     this.worker = this.preloaded.worker;
   }
-  async start(
-    canvas: OffscreenCanvas,
-    pipelineLibrary?: ExecutionInitMessage['pipelineLibrary'],
-    backgroundPipelineLibrary?: ExecutionInitMessage['backgroundPipelineLibrary'],
-  ): Promise<void> {
+  async start(canvas: OffscreenCanvas): Promise<void> {
     if (this.disposed) return;
     const epoch = this.epoch;
     const preloadFailure = this.preloaded?.failure;
@@ -502,13 +498,6 @@ export class SourceRenderWorker {
     if (preloadFailure?.kind === 'constructor') throw preloadFailure.cause;
     const worker = this.worker ?? openRenderWorker();
     this.worker = worker;
-    // Session closures outlive startup and must not capture the library.
-    this.startupPipelineLibrary =
-      pipelineLibrary === undefined ? undefined : ownPipelineLibrary(pipelineLibrary);
-    this.startupBackgroundPipelineLibrary =
-      backgroundPipelineLibrary === undefined
-        ? undefined
-        : ownPipelineLibrary(backgroundPipelineLibrary);
     await new Promise<void>((resolve, reject) => {
       let ready = false;
       let failurePending = false;
@@ -558,7 +547,7 @@ export class SourceRenderWorker {
               detail: {
                 cause: error.detail,
                 stage: detail.stage,
-                publication: detail.publication,
+                ...(detail.publication === undefined ? {} : { publication: detail.publication }),
                 ...(unconfirmed ? { meshReleaseUnconfirmed: true } : {}),
                 ...(retirementError === undefined ? {} : { retirement: retirementError }),
                 ...(failure?.renderer === undefined ? {} : { renderer: failure.renderer }),
@@ -730,8 +719,11 @@ export class SourceRenderWorker {
             return true;
           }
           if (message.kind === 'inspect-result') {
-            if (this.matchesSourceWorld(message, epoch))
+            if (this.matchesSourceWorld(message, epoch)) {
+              if (message.result.ok && message.result.value.gi !== undefined)
+                this.latestGiDiagnostics = freezeGiDiagnostics(message.result.value.gi);
               this.inspectionRequests.resolve(message.requestId, message.result);
+            }
             return true;
           }
           if (message.kind === 'terrain-height-result') {
@@ -838,6 +830,8 @@ export class SourceRenderWorker {
               (entity) => this.closedLevelEntities.has(entity),
               sourceMaterialProgramDemand(this.init.startup?.rendering.profile),
             );
+            if (message.gi !== undefined)
+              this.latestGiDiagnostics = freezeGiDiagnostics(message.gi);
             ready = true;
             this.inspectionReady = true;
             this.preparingMeshBaseline = false;
@@ -851,6 +845,7 @@ export class SourceRenderWorker {
                 storageBuffer: message.capabilities.storageBuffer,
               },
               ...renderReadyLimits(message.limits),
+              ...(this.latestGiDiagnostics === undefined ? {} : { gi: this.latestGiDiagnostics }),
             });
             resolve();
           };
@@ -961,6 +956,8 @@ export class SourceRenderWorker {
               );
               return;
             }
+            if (message.gi !== undefined)
+              this.latestGiDiagnostics = freezeGiDiagnostics(message.gi);
             const retireCompletedPublication = () => {
               try {
                 const completed = this.publisher?.completeFeatures(
@@ -1061,7 +1058,6 @@ export class SourceRenderWorker {
           'renderTaskYield',
         ]),
         renderPipelineCapacity: this.publicationCapacity,
-        ...this.takeStartupPipelineLibrary(),
         ...rendererStartupFields(this.init, [
           ...SPLIT_SOURCE_RENDER_FIELDS,
           'loadProgressScope',
@@ -1091,21 +1087,6 @@ export class SourceRenderWorker {
     const channel = new MessageChannel();
     this.releaseTaskPort = serveTaskClient(channel.port2, this.tasks);
     return { fields: { taskPort: channel.port1 }, transfer: [channel.port1] };
-  }
-  private startupPipelineLibrary: ExecutionInitMessage['pipelineLibrary'];
-  private startupBackgroundPipelineLibrary: ExecutionInitMessage['backgroundPipelineLibrary'];
-  private takeStartupPipelineLibrary(): Pick<
-    ExecutionInitMessage,
-    'pipelineLibrary' | 'backgroundPipelineLibrary'
-  > {
-    const pipelineLibrary = this.startupPipelineLibrary;
-    const backgroundPipelineLibrary = this.startupBackgroundPipelineLibrary;
-    this.startupPipelineLibrary = undefined;
-    this.startupBackgroundPipelineLibrary = undefined;
-    return {
-      ...(pipelineLibrary === undefined ? {} : { pipelineLibrary }),
-      ...(backgroundPipelineLibrary === undefined ? {} : { backgroundPipelineLibrary }),
-    };
   }
   private releasePublicationTransfer(revision: number): void {
     const flight = this.publishedFrames.get(revision);
@@ -1347,7 +1328,10 @@ export class SourceRenderWorker {
         this.meshResidency.receive(message);
         return true;
       case 'configuration-result':
-        this.configurationRequests.receive(message);
+        this.configurationRequests.receive(message, (accepted) => {
+          if (accepted.gi !== undefined)
+            this.latestGiDiagnostics = freezeGiDiagnostics(accepted.gi);
+        });
         return true;
       default:
         return false;
@@ -1545,14 +1529,7 @@ export class SourceRenderWorker {
       send: () =>
         worker.postMessage({
           kind: 'inspect',
-          ...rendererStartupFields(options, [
-            'fields',
-            'pipelineLibrary',
-            'pipelineLibraryCollection',
-            'pipelineLibraryLimits',
-            'pipelineLibraryRequestedOnly',
-            'runtimeRequests',
-          ]),
+          ...rendererStartupFields(options, ['fields']),
           requestId,
           identity: { source: this.source, epoch },
           worldIdentity,
@@ -1631,6 +1608,13 @@ export class SourceRenderWorker {
       skippedFrames: message.skippedFrames,
     };
   }
+  private latestGiDiagnostics: import('@forgeax/engine-render').GiDiagnostics | undefined;
+  readGiDiagnostics(): import('@forgeax/engine-render').GiDiagnostics | undefined {
+    return this.disposed ? undefined : this.latestGiDiagnostics;
+  }
+  setBootstrapStartup(plan: EngineStartupPlan): void {
+    if (!this.disposed) this.init = { ...this.init, startup: plan };
+  }
   inspectGpuPassTiming():
     | {
         readonly frameId: number;
@@ -1641,20 +1625,14 @@ export class SourceRenderWorker {
     | undefined {
     return this.latestGpuPassTiming;
   }
-  async replace(
-    epoch: number,
-    canvas: OffscreenCanvas,
-    pipelineLibrary?: ExecutionInitMessage['pipelineLibrary'],
-    backgroundPipelineLibrary?: ExecutionInitMessage['backgroundPipelineLibrary'],
-  ): Promise<void> {
+  async replace(epoch: number, canvas: OffscreenCanvas): Promise<void> {
     if (epoch !== this.epoch || this.worker !== undefined || this.disposed) return;
-    await this.start(canvas, pipelineLibrary, backgroundPipelineLibrary);
+    await this.start(canvas);
   }
   private clear(): void {
+    this.latestGiDiagnostics = undefined;
     this.configurationRequests.invalidate('the Render Worker session ended');
     this.retirement = undefined;
-    this.startupPipelineLibrary = undefined;
-    this.startupBackgroundPipelineLibrary = undefined;
     this.finishOneShotRequests();
     this.inspectionReady = false;
     this.preparingMeshBaseline = false;

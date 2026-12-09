@@ -80,7 +80,7 @@ export const productionCspCommands = {
           postMessage({ ok: true,
             fingerprint: await getCompilerFingerprint(),
             singleton: ready === ensureReady(),
-            hasRhi: typeof wasm.RhiWgpuInstance.create === 'function' });
+            hasKernel: typeof wasm.createWasmWgpuKernelForCanvas === 'function' });
         } catch (error) { postMessage({ ok: false, error: String(error) }); }`,
       );
       fixture.server = await preview({

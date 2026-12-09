@@ -86,65 +86,7 @@ export class LifecycleConstructionError extends defineDetailError(
   'inspect detail and cleanupFailures, then recover or rebuild the DeviceScope',
 ) {}
 
-const SURFACE_FAILURE_POLICY: Readonly<
-  Record<SurfaceFailureCode, { readonly expected: string; readonly hint: string }>
-> = {
-  'surface-allocation-failed': {
-    expected: 'the required surface resource can be allocated with its declared format and usage',
-    hint: 'inspect the capability detail, release transient resources, and retry the candidate graph',
-  },
-  'surface-attachment-failed': {
-    expected: 'the float target is renderable as the declared attachment',
-    hint: 'verify float color attachment support and retry without hiding the failure',
-  },
-  'surface-sampled-read-failed': {
-    expected: 'the float target can be sampled by the next post-processing stage',
-    hint: 'verify sampled-read support for the declared format before rebuilding the graph',
-  },
-  'surface-view-domain-failed': {
-    expected: 'surface storage and display views preserve their declared color domains',
-    hint: 'repair the explicit format/domain pair and retry the candidate graph',
-  },
-  'surface-raw-endpoint-failed': {
-    expected: 'the surface presentation endpoint has descriptor, acquisition, and validation proof',
-    hint: 'run the concrete presentation probe; keep the last-known-good surface when proof is absent',
-  },
-};
-
-/** Render-surface failure with an exhaustive code and actionable detail. */
-export class RenderSurfaceError<
-  Code extends SurfaceFailureCode = SurfaceFailureCode,
-> extends Error {
-  readonly code: Code;
-  readonly expected: string;
-  readonly hint: string;
-  readonly detail: RenderSurfaceFailureDetail;
-
-  constructor(code: Code, detail: RenderSurfaceFailureDetail) {
-    const policy = SURFACE_FAILURE_POLICY[code];
-    if (policy === undefined) throw new Error(`unknown render surface failure code: ${code}`);
-    super(`[RenderSurfaceError ${code}] expected: ${policy.expected}; hint: ${policy.hint}`);
-    this.name = 'RenderSurfaceError';
-    this.code = code;
-    this.expected = policy.expected;
-    this.hint = policy.hint;
-    this.detail = detail;
-  }
-}
-
 export type { RenderSurfaceFailureDetail, SurfaceFailureCode, SurfaceFailureKind };
-
-export type RenderSurfaceExpectedError = {
-  readonly [Code in SurfaceFailureCode]: RenderSurfaceError<Code>;
-}[SurfaceFailureCode];
-
-/** Construct the closed surface error from its failure-stage discriminant. */
-export function createRenderSurfaceError(
-  kind: SurfaceFailureKind,
-  detail: RenderSurfaceFailureDetail,
-): RenderSurfaceExpectedError {
-  return new RenderSurfaceError(`surface-${kind}-failed` as SurfaceFailureCode, detail);
-}
 
 export type LightResourceFailureReason = 'asset' | 'format' | 'capability' | 'capacity';
 
@@ -189,20 +131,6 @@ export function createLightResourceUnavailable(input: {
     input.hint,
   );
 }
-
-export interface TemporalFrameSubmitDetail {
-  readonly reason: 'queue-submit-failed';
-}
-
-export class TemporalFrameSubmitError extends defineRenderError(
-  'temporal-frame-submit-rejected',
-  'the staged frame is accepted by queue.submit before temporal facts advance',
-  'inspect the queue submission and retry the frame after the device is available',
-  (reason: 'queue-submit-failed'): readonly [string, TemporalFrameSubmitDetail] => [
-    `temporal-frame-submit-rejected: ${reason}`,
-    { reason },
-  ],
-) {}
 
 export type ShadowInvalidConfigBound =
   | { readonly kind: 'range'; readonly min: number; readonly max: number }

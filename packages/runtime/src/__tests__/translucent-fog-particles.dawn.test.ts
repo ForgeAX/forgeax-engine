@@ -7,10 +7,9 @@ import {
   decodeTape,
   type EncodedTape,
   type FrameModel,
-  openReplay,
+  openReplayOnGpu,
   type RecorderAttachment,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { createBuiltinMaterialAsset } from '@forgeax/engine-shader';
 import { ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
 import { cookParticleCodeEffect } from '@forgeax/engine-vfx-compiler';
@@ -18,7 +17,6 @@ import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
-import { deviceOptionsForAdapter } from '../../../render/src/assembly/device-feature-admission';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
@@ -170,7 +168,6 @@ async function withBillboard(
 ): Promise<void> {
   const target = offscreenCanvas(TRANSLUCENT_FOG_SIZE);
   const backend = createVfxEvidenceBackend(vfxNativeLoaderEvidence());
-  const recorder = backend.recorder;
   const vfx = createVfxRuntimeHost({
     camera: {
       read: () => ({
@@ -182,12 +179,13 @@ async function withBillboard(
     },
   });
   const host = await createKernelCompatRenderer(target.canvas, {
-    rhi: recorder.backend.rhi,
+    gpuDeviceObserver: backend.observer,
     features: [vfx.feature],
     bundler: { shaderManifestUrl: manifestUrl },
   });
   if (!host.ok) throw new Error(JSON.stringify(host.error));
   const { renderer, assets } = host.value;
+  const recorder = backend.recorder;
   try {
     const material = AssetGuid.random();
     publishRuntimeAssets(assets, [
@@ -213,7 +211,7 @@ async function withBillboard(
   } finally {
     renderer.dispose();
     target.destroy();
-    (await recorder.dispose()).unwrap();
+    await backend.dispose();
   }
 }
 
@@ -299,14 +297,10 @@ it.each([
       if (fogWork === undefined || drawWork === undefined) throw new Error('missing fog works');
       expect(fogWork.workIndex).toBeLessThan(drawWork.workIndex);
       expect(boundViewOffset(drawWork)).toBeGreaterThanOrEqual(0);
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (await adapter.requestDevice(deviceOptionsForAdapter(adapter))).unwrap();
-      const replay = (
-        await openReplay(decodeTape(tape.bytes).unwrap(), {
-          device,
-          createShaderModule: webgpu.createShaderModule,
-        })
+      const opened = (
+        await openReplayOnGpu(decodeTape(tape.bytes).unwrap(), navigator.gpu)
       ).unwrap();
+      const replay = opened.replay;
       let replayed: Rgb;
       try {
         const attachment = (await replay.inspectWork(drawWork.workIndex, ['pixels'])).unwrap()
@@ -322,7 +316,7 @@ it.each([
           PANE_PIXEL[1],
         );
       } finally {
-        (await replay.dispose()).unwrap();
+        (await opened.dispose()).unwrap();
       }
       expectPixel(replayed, expected, `${blend} particle replay`);
       writeFileSync(

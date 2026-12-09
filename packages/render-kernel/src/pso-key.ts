@@ -8,6 +8,21 @@ export const BGL_SLOT_INSTANCES = 3;
 /** Explicit fixed 4-BGL scene layout family (`[view, material, scene-objects+lights, instance-rows]`). */
 export const LAYOUT_FAMILY_SCENE_4BGL = 2;
 
+/** Explicit 4-BGL deferred lighting layout family (`[view, deferred-gbuffer, scene-objects+lights, instance-rows]`). */
+export const LAYOUT_FAMILY_DEFERRED_LIGHTING = 3;
+
+/** Explicit 4-BGL forward screen-shadow receiver layout (`[view+screenShadow+skylight+cookie, material, scene+prefilter, instances]`). */
+export const LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW = 10;
+
+/** Explicit 4-BGL position-only depth prepass layout (`[view, material-ubo, objects-only, instances]` — zero texture views). */
+export const LAYOUT_FAMILY_DEPTH_POSITION_ONLY = 11;
+
+/** Explicit 2-BGL forward shadow projection layout (`[view+lights+shadowAtlas+projUniform, sceneDepth]`). */
+export const LAYOUT_FAMILY_FORWARD_SHADOW_PROJECT = 12;
+
+/** Explicit 4-BGL deferred visible-surface layout (`[view, material, scene, instances+prevObjects+temporalView+visibleSurfaceRows]`). */
+export const LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE = 13;
+
 /** Reserved TextureId targeting the attached native swapchain surface directly. */
 export const SURFACE_SWAPCHAIN_HANDLE = 0x7fff_ffff;
 
@@ -23,8 +38,8 @@ export const RENDER_STATE_CULL_FRONT = 2 << 3;
 export const RENDER_STATE_ALPHA_BLEND = 1 << 5;
 export const RENDER_STATE_ADDITIVE_BLEND = 1 << 6;
 
-export const VIEW_UNIFORM_BYTES = 1392;
-export const VIEW_UNIFORM_SLOT_STRIDE = 1536;
+export const VIEW_UNIFORM_BYTES = 1920;
+export const VIEW_UNIFORM_SLOT_STRIDE = 2048;
 
 export const PASS_TAG_FORWARD_OPAQUE = 0;
 export const PASS_TAG_FORWARD_TRANSPARENT = 1;
@@ -43,7 +58,7 @@ export interface PsoKeyWords {
 
 /**
  * Packs the 128-bit integer PSO key identically to Rust `PsoKey::pack`:
- *   lo = (shaderProgramId:24 << 40) | (vertexLayoutId:16 << 24) | (passAttachmentId:16 << 8) | passTag:8
+ *   lo = (shaderProgramId:32 << 32) | (vertexLayoutId:8 << 24) | (passAttachmentId:16 << 8) | passTag:8
  *   hi = (layoutFamilyId:16 << 48) | (renderStateBits:32 << 16) | variantFlags:16
  */
 export function packPsoKeyInto(
@@ -57,18 +72,17 @@ export function packPsoKeyInto(
   renderStateBits: number,
   variantFlags: number,
 ): void {
-  const s = shaderProgramId & 0x00ff_ffff;
-  const v = vertexLayoutId & 0xffff;
+  const v = vertexLayoutId & 0xff;
   const a = passAttachmentId & 0xffff;
   const p = passTag & 0xff;
   const l = layoutFamilyId & 0xffff;
   const r = renderStateBits >>> 0;
   const vf = variantFlags & 0xffff;
 
-  // lo low 32 bits: [31:24] v low 8b | [23:8] a 16b | [7:0] p 8b
-  out[offset] = (((v & 0xff) << 24) | (a << 8) | p) >>> 0;
-  // lo high 32 bits: [31:8] s 24b | [7:0] v high 8b
-  out[offset + 1] = ((s << 8) | (v >>> 8)) >>> 0;
+  // lo low 32 bits: [31:24] v 8b | [23:8] a 16b | [7:0] p 8b
+  out[offset] = ((v << 24) | (a << 8) | p) >>> 0;
+  // lo high 32 bits: the whole shader program handle, generation included
+  out[offset + 1] = shaderProgramId >>> 0;
   // hi low 32 bits: [31:16] r low 16b | [15:0] vf 16b
   out[offset + 2] = (((r & 0xffff) << 16) | vf) >>> 0;
   // hi high 32 bits: [31:16] l 16b | [15:0] r high 16b

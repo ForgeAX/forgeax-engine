@@ -560,11 +560,13 @@ export type Ktx2PrecompressedFormat =
   | 'etc2-rgba8unorm'
   | 'etc2-rgba8unorm-srgb'
   | 'astc-4x4-unorm'
-  | 'astc-4x4-unorm-srgb';
+  | 'astc-4x4-unorm-srgb'
+  | 'astc-6x6-unorm'
+  | 'astc-6x6-unorm-srgb';
 
 interface PrecompressedFormatSpec {
   readonly format: Ktx2PrecompressedFormat;
-  readonly blockSize: 1 | 4;
+  readonly blockSize: 1 | 4 | 6;
   readonly bytesPerUnit: 2 | 4 | 8 | 16;
 }
 
@@ -590,6 +592,8 @@ const PRECOMPRESSED_FORMATS: Readonly<Record<number, PrecompressedFormatSpec>> =
   152: { format: 'etc2-rgba8unorm-srgb', blockSize: 4, bytesPerUnit: 16 },
   157: { format: 'astc-4x4-unorm', blockSize: 4, bytesPerUnit: 16 },
   158: { format: 'astc-4x4-unorm-srgb', blockSize: 4, bytesPerUnit: 16 },
+  165: { format: 'astc-6x6-unorm', blockSize: 6, bytesPerUnit: 16 },
+  166: { format: 'astc-6x6-unorm-srgb', blockSize: 6, bytesPerUnit: 16 },
 };
 
 export function ktx2PrecompressedFormat(parsed: Ktx2Parsed): Ktx2PrecompressedFormat | undefined {
@@ -602,12 +606,12 @@ function precompressedLevelBytes(
   height: number,
 ): number {
   if (spec.blockSize === 1) return width * height * spec.bytesPerUnit;
-  return Math.ceil(width / 4) * Math.ceil(height / 4) * spec.bytesPerUnit;
+  return Math.ceil(width / spec.blockSize) * Math.ceil(height / spec.blockSize) * spec.bytesPerUnit;
 }
 
 /**
  * Unpack any non-Basis pre-compressed or uncompressed KTX2 container
- * (`BC1/BC2/BC3/BC4/BC5/BC7`, `ETC2`, `ASTC 4x4`, `RGBA8`, `RG8`, scheme 0 or Zstd scheme 2).
+ * (`BC1/BC2/BC3/BC4/BC5/BC7`, `ETC2`, `ASTC 4x4/6x6`, `RGBA8`, `RG8`, scheme 0 or Zstd scheme 2).
  * Uses `NativeCodecHost.unpackNativeKtx2Async` (native C Zstd on OS threadpool) when available,
  * and falls back transparently to `decompressZstd` on Web.
  */

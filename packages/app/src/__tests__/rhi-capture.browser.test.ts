@@ -19,7 +19,9 @@ function must<T>(
 
 describe.skipIf(!GPU_AVAILABLE)('App RHI capture capability in a real browser', () => {
   it('returns one digest-bearing artifact through the typed App capability', async () => {
-    const backend = (await import('@forgeax/engine-rhi-webgpu')) as unknown as RecordableBackend;
+    const backend = (await import(
+      '@forgeax/engine-rhi-debug/webgpu-adapter'
+    )) as unknown as RecordableBackend;
     const attached = must(attachRecorder(backend), 'attachRecorder');
     const adapter = must(await attached.backend.rhi.requestAdapter(), 'requestAdapter');
     const device = must(await adapter.requestDevice(), 'requestDevice');

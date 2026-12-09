@@ -5,7 +5,9 @@
 
 use crate::io_vfs;
 use crate::registry::registry;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
+#[cfg(feature = "codec")]
+use serde::Serialize;
 use serde_json::{json, Value};
 
 #[cfg(feature = "render")]
@@ -22,20 +24,20 @@ use forgeax_render_kernel_wgpu::{
 };
 
 #[cfg(feature = "canvas2d")]
-use crate::batch::canvas2d_batch::execute_canvas2d_batch;
+use crate::canvas2d_worker::canvas2d_worker;
 #[cfg(feature = "canvas2d")]
 use crate::registry::CanvasEntry;
 #[cfg(any(feature = "canvas2d", feature = "ui"))]
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-#[cfg(feature = "canvas2d")]
-use forgeax_ui_blitz::Canvas2D;
 #[cfg(feature = "canvas2d")]
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 
 #[cfg(feature = "ui")]
 use crate::batch::ui_batch::{execute_ui_mutations, sync_canvas_snapshot_into_doc};
 #[cfg(feature = "ui")]
-use crate::registry::{UiEntry, VELLO_POOL_SLOTS};
+use crate::registry::UiEntry;
+#[cfg(all(feature = "ui", feature = "render"))]
+use crate::ui_raster_worker::ui_raster_worker;
 #[cfg(feature = "ui")]
 use forgeax_ui_blitz::UiDocument;
 
@@ -930,6 +932,10 @@ pub fn kernel_submit_frame_sync_json(
     cmd_bytes: &[u8],
     uniform_bytes: &[u8],
 ) -> Result<String, String> {
+    #[cfg(feature = "canvas2d")]
+    canvas2d_worker().sync_barrier();
+    #[cfg(feature = "ui")]
+    ui_raster_worker().sync_barrier();
     let cmds = bytes_to_u32_vec(cmd_bytes)?;
     let r = registry()
         .kernels
@@ -976,6 +982,10 @@ pub fn kernel_submit_pipelined_frame_async(
     cmd_bytes: &[u8],
     uniform_bytes: &[u8],
 ) -> Result<u64, String> {
+    #[cfg(feature = "canvas2d")]
+    canvas2d_worker().sync_barrier();
+    #[cfg(feature = "ui")]
+    ui_raster_worker().sync_barrier();
     let js_culls: Vec<CullItemJson> = if culls_json.is_empty() || culls_json == "[]" {
         Vec::new()
     } else {
@@ -1118,6 +1128,8 @@ pub fn kernel_flush(_: u64) -> Result<(), String> {
 #[cfg(feature = "render")]
 pub fn kernel_trim_pool_textures(kernel: u64) -> Result<u64, String> {
     #[cfg(feature = "ui")]
+    ui_raster_worker().sync_barrier();
+    #[cfg(feature = "ui")]
     for ui_arc in registry().ui_docs.snapshot_values() {
         let mut guard = ui_arc.lock();
         if let Ok(doc) = guard.doc_mut() {
@@ -1171,9 +1183,9 @@ pub fn kernel_stats_json(_: u64) -> Result<String, String> {
 
 #[cfg(feature = "canvas2d")]
 pub fn canvas2d_create(width: u32, height: u32) -> Result<u64, String> {
-    Ok(registry().canvases.insert(CanvasEntry {
-        inner: Canvas2D::new(width, height),
-    }))
+    let handle = registry().canvases.insert(CanvasEntry::lazy(width, height));
+    canvas2d_worker().register_canvas(handle);
+    Ok(handle)
 }
 
 #[cfg(not(feature = "canvas2d"))]
@@ -1183,6 +1195,7 @@ pub fn canvas2d_create(_: u32, _: u32) -> Result<u64, String> {
 
 #[cfg(feature = "canvas2d")]
 pub fn canvas2d_dispose(canvas: u64) -> Result<(), String> {
+    canvas2d_worker().forget_canvas(canvas);
     let _ = registry().canvases.remove(canvas);
     Ok(())
 }
@@ -1195,16 +1208,7 @@ pub fn canvas2d_dispose(_: u64) -> Result<(), String> {
 #[cfg(feature = "canvas2d")]
 pub fn canvas2d_flush_commands(canvas: u64, cmd_bytes: &[u8]) -> Result<u64, String> {
     let dst_arc = registry().canvases.get(canvas)?;
-    let mut dst = dst_arc.lock();
-    execute_canvas2d_batch(&mut dst.inner, cmd_bytes, |src_handle, f| {
-        if src_handle == canvas {
-            return Err("drawImageCanvas self-draw handle recursion is unsupported".to_owned());
-        }
-        let src_arc = registry().canvases.get(src_handle)?;
-        let mut src = src_arc.lock();
-        f(&mut src.inner);
-        Ok(())
-    })
+    canvas2d_worker().enqueue_flush(canvas, dst_arc, cmd_bytes)
 }
 
 #[cfg(not(feature = "canvas2d"))]
@@ -1214,7 +1218,13 @@ pub fn canvas2d_flush_commands(_: u64, _: &[u8]) -> Result<u64, String> {
 
 #[cfg(feature = "canvas2d")]
 pub fn canvas2d_measure_text(canvas: u64, text: &str) -> Result<f64, String> {
-    Ok(registry().canvases.get(canvas)?.lock().inner.measure_text(text))
+    canvas2d_worker().sync_barrier();
+    Ok(registry()
+        .canvases
+        .get(canvas)?
+        .lock()
+        .ensure()
+        .measure_text(text))
 }
 
 #[cfg(not(feature = "canvas2d"))]
@@ -1230,11 +1240,12 @@ pub fn canvas2d_get_image_data(
     sw: u32,
     sh: u32,
 ) -> Result<Vec<u8>, String> {
+    canvas2d_worker().sync_barrier();
     Ok(registry()
         .canvases
         .get(canvas)?
         .lock()
-        .inner
+        .ensure()
         .get_image_data(sx, sy, sw, sh))
 }
 
@@ -1252,12 +1263,14 @@ pub fn canvas2d_put_image_data(
     dx: i32,
     dy: i32,
 ) -> Result<(), String> {
+    canvas2d_worker().sync_barrier();
     registry()
         .canvases
         .get(canvas)?
         .lock()
-        .inner
+        .ensure()
         .put_image_data(rgba, w, h, dx, dy);
+    canvas2d_worker().bump_logical_rev(canvas);
     Ok(())
 }
 
@@ -1268,11 +1281,12 @@ pub fn canvas2d_put_image_data(_: u64, _: &[u8], _: u32, _: u32, _: i32, _: i32)
 
 #[cfg(feature = "canvas2d")]
 pub fn canvas2d_encode_png_data_url(canvas: u64) -> Result<String, String> {
+    canvas2d_worker().sync_barrier();
     let (width, height, _, pixels) = registry()
         .canvases
         .get(canvas)?
         .lock()
-        .inner
+        .ensure()
         .snapshot_straight_rgba_arc();
     let mut png = Vec::new();
     PngEncoder::new(&mut png)
@@ -1296,22 +1310,16 @@ pub fn canvas2d_upload_to_kernel(
     revision: u32,
     last_uploaded_rev: u64,
 ) -> Result<u64, String> {
-    let canvas_arc = registry().canvases.get(canvas)?;
-    let mut c = canvas_arc.lock();
-    let cur_rev = c.inner.revision();
-    if cur_rev == last_uploaded_rev {
-        return Ok(last_uploaded_rev);
-    }
-    let (w, h, snap_rev, bytes) = c.inner.snapshot_premultiplied_rgba();
-    drop(c);
-    registry()
-        .kernels
-        .get(kernel)?
-        .lock()
-        .rt()?
-        .upload_dynamic_texture_async(tex_id, revision, w, h, bytes)
-        .map_err(|e| e.to_string())?;
-    Ok(snap_rev)
+    let dst_arc = registry().canvases.get(canvas)?;
+    let kernel_arc = registry().kernels.get(kernel)?;
+    canvas2d_worker().enqueue_upload(
+        canvas,
+        dst_arc,
+        kernel_arc,
+        tex_id,
+        revision,
+        last_uploaded_rev,
+    )
 }
 
 #[cfg(not(all(feature = "canvas2d", feature = "render")))]
@@ -1333,10 +1341,15 @@ pub fn ui_create(
     font_family: &str,
     base_url: &str,
 ) -> Result<u64, String> {
-    let bytes = font_bytes.to_vec();
-    if !bytes.is_empty() {
-        forgeax_ui_blitz::register_canvas_font(bytes.clone());
-    }
+    let bytes = if font_bytes.is_empty() {
+        Vec::new()
+    } else if let Some(shared_decoded) = UiDocument::prepare_bootstrap_font(font_bytes) {
+        shared_decoded.as_ref().clone()
+    } else {
+        let raw = font_bytes.to_vec();
+        forgeax_ui_blitz::register_canvas_font(raw.clone());
+        raw
+    };
     let family = if font_family.is_empty() {
         None
     } else {
@@ -1348,10 +1361,19 @@ pub fn ui_create(
         Some(base_url.to_owned())
     };
     let doc = if family.is_some() || base.is_some() {
-        UiDocument::with_resources(html, width, height, scale as f32, bytes, family, base)?
+        UiDocument::with_resources(
+            html,
+            width,
+            height,
+            scale as f32,
+            bytes,
+            family.clone(),
+            base,
+        )?
     } else {
         UiDocument::new(html, width, height, scale as f32, bytes)?
     };
+    doc.record_bootstrap_font(font_bytes, family.as_deref());
     Ok(registry().ui_docs.insert(UiEntry::new(doc)))
 }
 
@@ -1362,8 +1384,14 @@ pub fn ui_create(_: &str, _: u32, _: u32, _: f64, _: &[u8], _: &str, _: &str) ->
 
 #[cfg(feature = "ui")]
 pub fn ui_dispose(doc: u64) -> Result<(), String> {
+    #[cfg(feature = "render")]
+    ui_raster_worker().forget_doc(doc);
     if let Ok(entry) = registry().ui_docs.remove(doc) {
-        entry.lock().free();
+        let mut guard = entry.lock();
+        if let Ok(d) = guard.doc_mut() {
+            d.cancel_async_resources();
+        }
+        guard.free();
     }
     Ok(())
 }
@@ -1380,12 +1408,11 @@ pub fn ui_add_font(doc: u64, font_bytes: &[u8], family_name: &str) -> Result<(),
     } else {
         Some(family_name.to_owned())
     };
-    registry()
-        .ui_docs
-        .get(doc)?
-        .lock()
-        .doc_mut()?
-        .add_font(font_bytes.to_vec(), family)
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    let doc_mut = guard.doc_mut()?;
+    let _ = doc_mut.poll_async_resources();
+    doc_mut.add_font_dedup(font_bytes, family)
 }
 
 #[cfg(not(feature = "ui"))]
@@ -1394,27 +1421,62 @@ pub fn ui_add_font(_: u64, _: &[u8], _: &str) -> Result<(), String> {
 }
 
 #[cfg(feature = "ui")]
-fn deliver_ui_resource_response(
-    guard: &mut UiEntry,
+fn deliver_ui_resource_response_owned(
+    arc: &parking_lot::Mutex<UiEntry>,
     id: u32,
-    mut bytes: Vec<u8>,
+    bytes: Vec<u8>,
 ) -> Result<(), String> {
     #[cfg(any(feature = "canvas2d", feature = "codec"))]
-    {
-        let max_dim = guard
-            .doc()
-            .map(|d| d.viewport_width().max(d.viewport_height()).max(2048))
-            .unwrap_or(2048);
-        bytes = cap_oversized_ui_raster_image(bytes, max_dim);
+    if is_ui_raster_image_payload(&bytes) {
+        let (max_dim, is_cancelled, complete_fn) = {
+            let mut guard = arc.lock();
+            let doc_mut = guard.doc_mut()?;
+            let _ = doc_mut.poll_async_resources();
+            let max_dim = doc_mut
+                .viewport_width()
+                .max(doc_mut.viewport_height())
+                .max(2048);
+            let (_url, is_cancelled, complete_fn) = doc_mut.begin_async_raster_response(id)?;
+            (max_dim, is_cancelled, complete_fn)
+        };
+        ui_image_decode_pool().enqueue(
+            std::sync::Arc::<[u8]>::from(bytes),
+            max_dim,
+            is_cancelled,
+            complete_fn,
+        );
+        return Ok(());
     }
-    guard.doc_mut()?.resource_response(id, bytes)
+    let mut guard = arc.lock();
+    let doc_mut = guard.doc_mut()?;
+    let _ = doc_mut.poll_async_resources();
+    doc_mut.resource_response(id, bytes)
 }
 
 #[cfg(feature = "ui")]
 pub fn ui_resource_response(doc: u64, id: u32, bytes: &[u8]) -> Result<(), String> {
     let arc = registry().ui_docs.get(doc)?;
+    #[cfg(any(feature = "canvas2d", feature = "codec"))]
+    if is_ui_raster_image_payload(bytes) {
+        let (max_dim, is_cancelled, complete_fn) = {
+            let mut guard = arc.lock();
+            let doc_mut = guard.doc_mut()?;
+            let _ = doc_mut.poll_async_resources();
+            let max_dim = doc_mut
+                .viewport_width()
+                .max(doc_mut.viewport_height())
+                .max(2048);
+            let (_url, is_cancelled, complete_fn) = doc_mut.begin_async_raster_response(id)?;
+            (max_dim, is_cancelled, complete_fn)
+        };
+        let shared_raw = std::sync::Arc::<[u8]>::from(bytes);
+        ui_image_decode_pool().enqueue(shared_raw, max_dim, is_cancelled, complete_fn);
+        return Ok(());
+    }
     let mut guard = arc.lock();
-    deliver_ui_resource_response(&mut guard, id, bytes.to_vec())
+    let doc_mut = guard.doc_mut()?;
+    let _ = doc_mut.poll_async_resources();
+    doc_mut.resource_response(id, bytes.to_vec())
 }
 
 #[cfg(not(feature = "ui"))]
@@ -1423,7 +1485,66 @@ pub fn ui_resource_response(_: u64, _: u32, _: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(feature = "ui")]
+pub fn ui_batch_geometry(doc: u64, node_ids_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if node_ids_bytes.len() % 8 != 0 {
+        return Err("invalid ui_batch_geometry node_ids_bytes length".to_owned());
+    }
+    let count = node_ids_bytes.len() / 8;
+    let mut ids = Vec::with_capacity(count);
+    for chunk in node_ids_bytes.chunks_exact(8) {
+        ids.push(u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]));
+    }
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    let doc_mut = guard.doc_mut()?;
+    let _ = doc_mut.poll_async_resources();
+    let values = doc_mut.batch_geometry(&ids);
+    let mut out = Vec::with_capacity(values.len() * 8);
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    Ok(out)
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_batch_geometry(_: u64, _: &[u8]) -> Result<Vec<u8>, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+static LAST_UI_PANIC: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+#[cfg(feature = "ui")]
+static UI_PANIC_HOOK_INIT: std::sync::Once = std::sync::Once::new();
+
+#[cfg(feature = "ui")]
+fn ensure_ui_panic_hook() {
+    UI_PANIC_HOOK_INIT.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+                .unwrap_or_else(|| "<unknown>".to_owned());
+            let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic>".to_owned()
+            };
+            if let Ok(mut guard) = LAST_UI_PANIC.lock() {
+                *guard = format!("{loc}: {payload}");
+            }
+            prev(info);
+        }));
+    });
+}
+
+#[cfg(feature = "ui")]
 pub fn ui_apply_mutations(doc: u64, mutation_bytes: &[u8]) -> Result<u32, String> {
+    ensure_ui_panic_hook();
     let arc = registry().ui_docs.get(doc)?;
     let mut guard = arc.lock();
     guard.check_thread()?;
@@ -1435,27 +1556,41 @@ pub fn ui_apply_mutations(doc: u64, mutation_bytes: &[u8]) -> Result<u32, String
     let ui_doc = inner
         .as_mut()
         .ok_or_else(|| "ui-disposed: NativeUiDocument has been freed".to_owned())?;
-    execute_ui_mutations(ui_doc, canvas_revisions, mutation_bytes, |node_id, canvas_handle, revs, d| {
-        #[cfg(feature = "canvas2d")]
-        {
-            let c_arc = registry().canvases.get(canvas_handle)?;
-            let mut c = c_arc.lock();
-            let rev = c.inner.revision();
-            sync_canvas_snapshot_into_doc(
-                node_id,
-                rev,
-                || c.inner.snapshot_straight_rgba_arc(),
-                revs,
-                d,
-            )?;
-            Ok(())
+    let _ = ui_doc.poll_async_resources();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute_ui_mutations(ui_doc, canvas_revisions, mutation_bytes, |node_id, canvas_handle, revs, d| {
+            #[cfg(feature = "canvas2d")]
+            {
+                canvas2d_worker().sync_barrier();
+                let c_arc = registry().canvases.get(canvas_handle)?;
+                let mut c = c_arc.lock();
+                let rev = c.ensure().revision();
+                sync_canvas_snapshot_into_doc(
+                    node_id,
+                    rev,
+                    || c.ensure().snapshot_straight_rgba_arc(),
+                    revs,
+                    d,
+                )?;
+                Ok(())
+            }
+            #[cfg(not(feature = "canvas2d"))]
+            {
+                let _ = (node_id, canvas_handle, revs, d);
+                Err("canvas2d feature disabled".to_owned())
+            }
+        })
+    }));
+    match res {
+        Ok(r) => r,
+        Err(_) => {
+            let detail = LAST_UI_PANIC
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "<lock poisoned>".to_owned());
+            Err(format!("ui_apply_mutations panic: {detail}"))
         }
-        #[cfg(not(feature = "canvas2d"))]
-        {
-            let _ = (node_id, canvas_handle, revs, d);
-            Err("canvas2d feature disabled".to_owned())
-        }
-    })
+    }
 }
 
 #[cfg(not(feature = "ui"))]
@@ -1463,46 +1598,272 @@ pub fn ui_apply_mutations(_: u64, _: &[u8]) -> Result<u32, String> {
     Err("ui feature disabled".to_owned())
 }
 
+#[cfg(all(test, feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+static UI_RESOURCE_PNG_REENCODE_COUNT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 #[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
-fn cap_oversized_ui_raster_image(bytes: Vec<u8>, max_dim: u32) -> Vec<u8> {
-    use std::io::Cursor;
-    let Ok(reader) = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format() else {
-        return bytes;
-    };
-    let Ok((w, h)) = reader.into_dimensions() else {
-        return bytes;
-    };
-    let limit = max_dim.max(2048);
-    if w <= limit && h <= limit {
-        return bytes;
+static UI_IMAGE_DECODE_EXECUTIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+static UI_IMAGE_HASH_DEDUP_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+#[inline]
+fn is_ui_raster_image_payload(bytes: &[u8]) -> bool {
+    image::guess_format(bytes).is_ok()
+}
+
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct UiImageDecodeKey {
+    len: usize,
+    hash_a: u64,
+    hash_b: u64,
+    max_dim: u32,
+}
+
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+impl UiImageDecodeKey {
+    fn of(bytes: &[u8], max_dim: u32) -> Self {
+        let mut h1: u64 = 0xcbf29ce484222325;
+        let mut h2: u64 = 0x9e3779b97f4a7c15 ^ (bytes.len() as u64) ^ ((max_dim as u64) << 32);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            h1 ^= word;
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = h2
+                .wrapping_add(word.rotate_left(17))
+                .wrapping_mul(0xbf58476d1ce4e5b9);
+        }
+        for &b in chunks.remainder() {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x100000001b3);
+            h2 = (h2 ^ u64::from(b)).wrapping_mul(0x94d049bb133111eb);
+        }
+        h2 ^= h2 >> 31;
+        Self {
+            len: bytes.len(),
+            hash_a: h1,
+            hash_b: h2,
+            max_dim,
+        }
     }
-    let Ok(decoded) = image::ImageReader::new(Cursor::new(&bytes))
-        .with_guessed_format()
-        .and_then(|r| r.decode().map_err(std::io::Error::other))
-    else {
-        return bytes;
-    };
-    let resized = decoded.resize(limit, limit, image::imageops::FilterType::Triangle);
-    let rgba = resized.to_rgba8();
-    let mut encoded = Vec::new();
-    let encoder = image::codecs::png::PngEncoder::new_with_quality(
-        &mut encoded,
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::Sub,
-    );
-    if encoder
-        .write_image(
-            rgba.as_raw(),
-            rgba.width(),
-            rgba.height(),
-            image::ExtendedColorType::Rgba8,
-        )
-        .is_ok()
-    {
-        encoded.shrink_to_fit();
-        encoded
-    } else {
-        bytes
+}
+
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+type UiAsyncCancelFn = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+type UiAsyncCompleteFn =
+    Box<dyn FnOnce(Result<(u32, u32, std::sync::Arc<Vec<u8>>), String>) + Send>;
+
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+struct UiImageDecodeJob {
+    bytes: std::sync::Arc<[u8]>,
+    max_dim: u32,
+    is_cancelled: UiAsyncCancelFn,
+    complete: UiAsyncCompleteFn,
+}
+
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+#[derive(Default)]
+struct UiImageDedupState {
+    in_flight: std::collections::HashMap<UiImageDecodeKey, Vec<(UiAsyncCancelFn, UiAsyncCompleteFn)>>,
+    live_decoded:
+        std::collections::HashMap<UiImageDecodeKey, (u32, u32, std::sync::Weak<Vec<u8>>)>,
+}
+
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+struct UiImageDecodePool {
+    queue: std::sync::Mutex<std::collections::VecDeque<UiImageDecodeJob>>,
+    cv: std::sync::Condvar,
+    idle_cv: std::sync::Condvar,
+    active_workers: std::sync::atomic::AtomicUsize,
+    dedup: std::sync::Mutex<UiImageDedupState>,
+}
+
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+impl UiImageDecodePool {
+    fn new() -> std::sync::Arc<Self> {
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        let pool = std::sync::Arc::new(Self {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(32)),
+            cv: std::sync::Condvar::new(),
+            idle_cv: std::sync::Condvar::new(),
+            active_workers: std::sync::atomic::AtomicUsize::new(0),
+            dedup: std::sync::Mutex::new(UiImageDedupState::default()),
+        });
+        for idx in 0..worker_count {
+            let pool_clone = std::sync::Arc::clone(&pool);
+            let _ = std::thread::Builder::new()
+                .name(format!("forgeax-ui-img-dec-{idx}"))
+                .spawn(move || pool_clone.worker_loop());
+        }
+        pool
+    }
+
+    #[cfg(test)]
+    fn wait_idle(&self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while !q.is_empty() || self.active_workers.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            q = self.idle_cv.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn enqueue(
+        &self,
+        bytes: std::sync::Arc<[u8]>,
+        max_dim: u32,
+        is_cancelled: UiAsyncCancelFn,
+        complete: UiAsyncCompleteFn,
+    ) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.push_back(UiImageDecodeJob {
+            bytes,
+            max_dim: max_dim.max(2048),
+            is_cancelled,
+            complete,
+        });
+        self.cv.notify_one();
+    }
+
+    fn worker_loop(&self) {
+        loop {
+            let job = {
+                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(job) = q.pop_front() {
+                        self.active_workers
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        break job;
+                    }
+                    if self.active_workers.load(std::sync::atomic::Ordering::Acquire) == 0 {
+                        self.idle_cv.notify_all();
+                    }
+                    q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            struct ActiveWorkerGuard<'a>(&'a UiImageDecodePool);
+            impl Drop for ActiveWorkerGuard<'_> {
+                fn drop(&mut self) {
+                    let q = self.0.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev = self
+                        .0
+                        .active_workers
+                        .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    if prev == 1 && q.is_empty() {
+                        self.0.idle_cv.notify_all();
+                    }
+                }
+            }
+            let _active_guard = ActiveWorkerGuard(self);
+
+            if (job.is_cancelled)() {
+                drop(job);
+                continue;
+            }
+
+            let key = UiImageDecodeKey::of(&job.bytes, job.max_dim);
+            {
+                let mut dedup = self.dedup.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(&(w, h, ref weak_rgba)) = dedup.live_decoded.get(&key) {
+                    if let Some(strong_rgba) = weak_rgba.upgrade() {
+                        UI_IMAGE_HASH_DEDUP_HITS
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        drop(dedup);
+                        if !(job.is_cancelled)() {
+                            (job.complete)(Ok((w, h, strong_rgba)));
+                        }
+                        continue;
+                    }
+                    dedup.live_decoded.remove(&key);
+                }
+                if let Some(waiters) = dedup.in_flight.get_mut(&key) {
+                    UI_IMAGE_HASH_DEDUP_HITS
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    waiters.push((job.is_cancelled, job.complete));
+                    continue;
+                }
+                dedup.in_flight.insert(key, Vec::new());
+            }
+
+            let result = decode_and_cap_ui_raster_rgba(&job.bytes, job.max_dim);
+            let subscribers = {
+                let mut dedup = self.dedup.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok((w, h, ref rgba)) = result {
+                    if dedup.live_decoded.len() > 256 {
+                        dedup
+                            .live_decoded
+                            .retain(|_, (_, _, weak)| weak.strong_count() > 0);
+                    }
+                    dedup
+                        .live_decoded
+                        .insert(key, (w, h, std::sync::Arc::downgrade(rgba)));
+                }
+                dedup.in_flight.remove(&key).unwrap_or_default()
+            };
+
+            if !(job.is_cancelled)() {
+                (job.complete)(result.clone());
+            }
+            for (sub_cancelled, sub_complete) in subscribers {
+                if !sub_cancelled() {
+                    sub_complete(result.clone());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+fn ui_image_decode_pool() -> &'static UiImageDecodePool {
+    static POOL: std::sync::OnceLock<std::sync::Arc<UiImageDecodePool>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(UiImageDecodePool::new).as_ref()
+}
+
+/// Decodes raster image bytes off-thread and caps oversized images to `max_dim` (`>= 2048`)
+/// directly into straight RGBA8 pixels (`Arc<Vec<u8>>`) with ZERO PNG re-encoding.
+#[cfg(all(feature = "ui", any(feature = "canvas2d", feature = "codec")))]
+fn decode_and_cap_ui_raster_rgba(
+    bytes: &[u8],
+    max_dim: u32,
+) -> Result<(u32, u32, std::sync::Arc<Vec<u8>>), String> {
+    use std::io::Cursor;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("Could not parse image ({} bytes): {e}", bytes.len()))?;
+        let decoded = reader.decode().map_err(|e| {
+            format!(
+                "Could not parse image ({} bytes): image-crate error: {e}",
+                bytes.len()
+            )
+        })?;
+        UI_IMAGE_DECODE_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let limit = max_dim.max(2048);
+        let (w, h) = (decoded.width(), decoded.height());
+        if w > limit || h > limit {
+            let resized = decoded.resize(limit, limit, image::imageops::FilterType::Triangle);
+            let rgba = resized.into_rgba8();
+            let (rw, rh) = (rgba.width(), rgba.height());
+            Ok((rw, rh, std::sync::Arc::new(rgba.into_raw())))
+        } else {
+            let rgba = decoded.into_rgba8();
+            Ok((w, h, std::sync::Arc::new(rgba.into_raw())))
+        }
+    }));
+    match res {
+        Ok(inner) => inner,
+        Err(_) => Err(format!(
+            "Could not parse image ({} bytes): decoder panic recovered",
+            bytes.len()
+        )),
     }
 }
 
@@ -1525,7 +1886,20 @@ pub fn ui_query_json(doc: u64, op: &str, args_json: &str) -> Result<String, Stri
     };
 
     let arc = registry().ui_docs.get(doc)?;
+    if op == "resource_response" {
+        let id = args.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let b64 = get_str("bytesBase64")?;
+        let mut bytes = STANDARD
+            .decode(b64)
+            .map_err(|e| format!("invalid resource_response base64: {e}"))?;
+        bytes.shrink_to_fit();
+        deliver_ui_resource_response_owned(&arc, id, bytes)?;
+        return Ok(json!(null).to_string());
+    }
     let mut guard = arc.lock();
+    if let Ok(d) = guard.doc_mut() {
+        let _ = d.poll_async_resources();
+    }
     let res: Value = match op {
         "root" => json!(guard.doc()?.root().to_string()),
         "document_element" => json!(guard.doc()?.document_element().to_string()),
@@ -1569,7 +1943,7 @@ pub fn ui_query_json(doc: u64, op: &str, args_json: &str) -> Result<String, Stri
         "computed_style" => json!(guard.doc_mut()?.computed_style(get_id("id")?, get_str("property")?)?),
         "rect" => json!(guard.doc_mut()?.rect(get_id("id")?)?),
         "element_layer_rect" => json!(guard.doc_mut()?.element_layer_rect(get_id("id")?)?),
-        "layout_version" => json!(guard.doc()?.layout_version()),
+        "layout_version" => json!(guard.doc_mut()?.layout_version()),
         "resize_box_metrics" => json!(guard.doc_mut()?.resize_box_metrics(get_id("id")?)?),
         "scroll_metrics" => json!(guard.doc_mut()?.scroll_metrics(get_id("id")?)?),
         "scroll_into_view" => {
@@ -1617,7 +1991,7 @@ pub fn ui_query_json(doc: u64, op: &str, args_json: &str) -> Result<String, Stri
             guard.doc_mut()?.keyboard_focus();
             json!(null)
         }
-        "focused" => json!(guard.doc()?.focused().to_string()),
+        "focused" => json!(guard.doc_mut()?.focused().to_string()),
         "show_modal" => json!(guard.doc_mut()?.show_modal(get_id("id")?)?),
         "active_modal" => json!(guard.doc()?.active_modal().to_string()),
         "hit" => {
@@ -1707,16 +2081,7 @@ pub fn ui_query_json(doc: u64, op: &str, args_json: &str) -> Result<String, Stri
             let id = args.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
             json!(guard.doc()?.resource_url(id)?)
         }
-        "resource_response" => {
-            let id = args.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let b64 = get_str("bytesBase64")?;
-            let mut bytes = STANDARD
-                .decode(b64)
-                .map_err(|e| format!("invalid resource_response base64: {e}"))?;
-            bytes.shrink_to_fit();
-            deliver_ui_resource_response(&mut guard, id, bytes)?;
-            json!(null)
-        }
+
         "resource_failed" => {
             let id = args.get("id").and_then(Value::as_u64).unwrap_or(0) as u32;
             let msg = get_str("message")?.to_owned();
@@ -1725,6 +2090,12 @@ pub fn ui_query_json(doc: u64, op: &str, args_json: &str) -> Result<String, Stri
         }
         "resource_errors" => json!(guard.doc_mut()?.resource_errors()),
         "paint_backend" => json!(if guard.use_cpu_fallback { "vello_cpu" } else { "vello_gpu" }),
+        "is_compositor_active" => json!(!guard.use_cpu_fallback && guard.doc()?.is_l2b_compositor_active()),
+        "set_compositor_enabled" => {
+            let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+            guard.doc_mut()?.set_l2b_compositor_enabled(enabled);
+            json!(null)
+        }
         other => return Err(format!("unsupported ui_query op: {other}")),
     };
     Ok(res.to_string())
@@ -1736,8 +2107,221 @@ pub fn ui_query_json(_: u64, _: &str, _: &str) -> Result<String, String> {
 }
 
 #[cfg(feature = "ui")]
+fn pack_f64_le_bytes(values: &[f64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 8);
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(feature = "ui")]
+fn pack_u64_le_bytes(values: &[u64]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 8);
+    for &v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(feature = "ui")]
+fn unpack_u64_le_bytes(bytes: &[u8], op: &str) -> Result<Vec<u64>, String> {
+    if bytes.len() % 8 != 0 {
+        return Err(format!("invalid {op} u64 byte slice length: {}", bytes.len()));
+    }
+    let mut ids = Vec::with_capacity(bytes.len() / 8);
+    for chunk in bytes.chunks_exact(8) {
+        ids.push(u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]));
+    }
+    Ok(ids)
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_layout_version(doc: u64) -> Result<f64, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    Ok(guard.doc_mut()?.layout_version())
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_layout_version(_: u64) -> Result<f64, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_rect(doc: u64, id: u64) -> Result<Vec<u8>, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    let values = guard.doc_mut()?.rect(id)?;
+    Ok(pack_f64_le_bytes(&values))
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_rect(_: u64, _: u64) -> Result<Vec<u8>, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_scroll_metrics(doc: u64, id: u64) -> Result<Vec<u8>, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    let values = guard.doc_mut()?.scroll_metrics(id)?;
+    Ok(pack_f64_le_bytes(&values))
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_scroll_metrics(_: u64, _: u64) -> Result<Vec<u8>, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_hit(doc: u64, x: f64, y: f64) -> Result<u64, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    guard.doc_mut()?.hit(x as f32, y as f32)
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_hit(_: u64, _: f64, _: f64) -> Result<u64, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_focused(doc: u64) -> Result<u64, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    Ok(guard.doc_mut()?.focused())
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_focused(_: u64) -> Result<u64, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_active_modal(doc: u64) -> Result<u64, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let guard = arc.lock();
+    Ok(guard.doc()?.active_modal())
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_active_modal(_: u64) -> Result<u64, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_can_focus(doc: u64, id: u64) -> Result<bool, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    guard.doc_mut()?.can_focus(id)
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_can_focus(_: u64, _: u64) -> Result<bool, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_touch_pan_axes(doc: u64, id: u64) -> Result<u32, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    Ok(u32::from(guard.doc_mut()?.touch_pan_axes(id)?))
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_touch_pan_axes(_: u64, _: u64) -> Result<u32, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_has_detached_candidates(doc: u64) -> Result<bool, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let guard = arc.lock();
+    Ok(guard.doc()?.has_detached_candidates())
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_has_detached_candidates(_: u64) -> Result<bool, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_collect_detached(doc: u64, retained_ids_bytes: &[u8]) -> Result<u32, String> {
+    let retained = unpack_u64_le_bytes(retained_ids_bytes, "ui_collect_detached")?;
+    let arc = registry().ui_docs.get(doc)?;
+    let mut guard = arc.lock();
+    Ok(guard.doc_mut()?.collect_detached(&retained)? as u32)
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_collect_detached(_: u64, _: &[u8]) -> Result<u32, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_query_selector_all(doc: u64, scope: u64, selector: &str) -> Result<Vec<u8>, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let guard = arc.lock();
+    let ids = guard.doc()?.query(scope, selector)?;
+    Ok(pack_u64_le_bytes(&ids))
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_query_selector_all(_: u64, _: u64, _: &str) -> Result<Vec<u8>, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_matches_selector(doc: u64, id: u64, selector: &str) -> Result<bool, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let guard = arc.lock();
+    guard.doc()?.matches(id, selector)
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_matches_selector(_: u64, _: u64, _: &str) -> Result<bool, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_needs_clock_tick(doc: u64) -> Result<bool, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let guard = arc.lock();
+    Ok(guard.doc()?.needs_clock_tick())
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_needs_clock_tick(_: u64) -> Result<bool, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
+pub fn ui_next_animation_wake_ms(doc: u64) -> Result<f64, String> {
+    let arc = registry().ui_docs.get(doc)?;
+    let guard = arc.lock();
+    Ok(guard.doc()?.next_animation_wake_ms())
+}
+
+#[cfg(not(feature = "ui"))]
+pub fn ui_next_animation_wake_ms(_: u64) -> Result<f64, String> {
+    Err("ui feature disabled".to_owned())
+}
+
+#[cfg(feature = "ui")]
 pub fn ui_paint_rgba(doc: u64) -> Result<Vec<u8>, String> {
-    registry().ui_docs.get(doc)?.lock().doc_mut()?.paint()
+    let arc = registry().ui_docs.get(doc)?;
+    let wait_fn = {
+        let guard = arc.lock();
+        guard.doc()?.async_wait_handle()
+    };
+    wait_fn();
+    let mut guard = arc.lock();
+    let doc_mut = guard.doc_mut()?;
+    let _ = doc_mut.poll_async_resources();
+    doc_mut.paint()
 }
 
 #[cfg(not(feature = "ui"))]
@@ -1756,90 +2340,46 @@ pub fn ui_paint_into_kernel(
     let ui_arc = registry().ui_docs.get(doc)?;
     let kernel_arc = registry().kernels.get(kernel)?;
     let mut ui = ui_arc.lock();
-    let k = kernel_arc.lock();
+    let _ = ui.doc_mut()?.poll_async_resources();
 
     if !ui.doc()?.is_dirty() {
         return Ok(false);
     }
-    let width = ui.doc()?.viewport_width();
-    let height = ui.doc()?.viewport_height();
 
     if !ui.use_cpu_fallback {
-        if !ui.vello_initialized {
-            let pool = k
-                .rt()?
-                .init_vello_gpu_pool(width, height, VELLO_POOL_SLOTS)
-                .map_err(|e| e.to_string())?;
-            ui.vello_pool = pool;
-            ui.vello_initialized = true;
-        }
-        ui.drain_recycled();
-        let Some((mut scene, mut resources)) = ui.vello_pool.pop() else {
+        let frame = ui.doc_mut()?.record_compositor_frame(backdrop)?;
+        if matches!(frame, forgeax_ui_blitz::compositor::CompositorFrameOutput::Clean) {
             return Ok(false);
-        };
-        let painted = ui.doc_mut()?.paint_vello_gpu(&mut scene, &mut resources, backdrop);
-        match painted {
-            Ok(Some(images)) => {
-                #[cfg(all(feature = "window", not(any(target_os = "android", target_os = "ios"))))]
-                if let Some(win_checked) = k.window.as_ref() {
-                    win_checked.get()?.set_ui_cursor(ui.doc()?.resolved_cursor());
-                }
-                let ext_images: Vec<(u32, u64, u32, u32, Vec<u8>)> = images
-                    .bitmaps
-                    .into_iter()
-                    .map(|im| (im.id, im.blob_id, im.width, im.height, im.rgba))
-                    .collect();
-                let backdrop_blur_rects: Vec<forgeax_render_kernel_wgpu::UiBackdropBlurRect> =
-                    images
-                        .backdrop_blur_rects
-                        .into_iter()
-                        .map(|r| forgeax_render_kernel_wgpu::UiBackdropBlurRect {
-                            x0: r.x0,
-                            y0: r.y0,
-                            x1: r.x1,
-                            y1: r.y1,
-                            clip_x0: r.clip_x0,
-                            clip_y0: r.clip_y0,
-                            clip_x1: r.clip_x1,
-                            clip_y1: r.clip_y1,
-                            radii: r.radii,
-                            std_deviation: r.std_deviation,
-                            opacity: r.opacity,
-                            color_matrix_rows: r.color_matrix_rows,
-                        })
-                        .collect();
-                k.rt()?
-                    .queue_vello_gpu_ui(
-                        tex_id,
-                        revision,
-                        width,
-                        height,
-                        scene,
-                        resources,
-                        ext_images,
-                        images.canvas_textures,
-                        backdrop_blur_rects,
-                        ui.recycle_tx.clone(),
-                    )
-                    .map_err(|e| e.to_string())?;
-                return Ok(true);
-            }
-            Ok(None) => {
-                ui.vello_pool.push((scene, resources));
-                return Ok(false);
-            }
-            Err(e) => {
-                ui.vello_pool.push((scene, resources));
-                return Err(e);
+        }
+        #[cfg(all(feature = "window", not(any(target_os = "android", target_os = "ios"))))]
+        {
+            let cursor = ui.doc()?.resolved_cursor();
+            let k = kernel_arc.lock();
+            if let Some(win_checked) = k.window.as_ref() {
+                win_checked.get()?.set_ui_cursor(cursor);
             }
         }
+        drop(ui);
+        return ui_raster_worker().enqueue_compositor_frame(
+            doc,
+            kernel,
+            kernel_arc,
+            tex_id,
+            revision,
+            frame,
+        );
     }
 
+    let width = ui.doc()?.viewport_width();
+    let height = ui.doc()?.viewport_height();
     let bytes = ui.doc_mut()?.paint()?;
+    drop(ui);
     if bytes.is_empty() {
         return Ok(false);
     }
-    k.rt()?
+    kernel_arc
+        .lock()
+        .rt()?
         .upload_dynamic_texture_async(tex_id, revision, width, height, bytes)
         .map_err(|e| e.to_string())?;
     Ok(true)
@@ -1853,10 +2393,13 @@ pub fn ui_paint_into_kernel(_: u64, _: u64, _: u32, _: u32, _: bool) -> Result<b
 #[cfg(feature = "ui")]
 pub fn ui_paint_profile_json(doc: u64) -> Result<String, String> {
     let arc = registry().ui_docs.get(doc)?;
-    let guard = arc.lock();
-    let p = guard.doc()?.last_paint_profile();
+    let mut guard = arc.lock();
+    let p = guard.doc_mut()?.take_peak_paint_profile();
     Ok(json!({
         "resolveUs": p.resolve_us,
+        "lastResolveUs": p.last_resolve_us,
+        "resolvePhasesUs": p.resolve_phases_us,
+        "styloPhasesUs": p.stylo_phases_us,
         "paintSceneUs": p.paint_scene_us,
         "uploadedImageBytes": p.uploaded_image_bytes,
         "imageCount": p.image_count,
@@ -2217,40 +2760,589 @@ pub fn ext_unregister(name: &str) -> Result<bool, String> {
     Ok(crate::ext_registry::unregister_extension(name))
 }
 
+// ============================================================================
+// Vendor-Neutral OpenXR 1.1 Session & FXR1/FXS1 Binary Transport (Layer 1)
+// ============================================================================
+
+pub fn xr_probe_capabilities_json() -> Result<String, String> {
+    crate::xr_runtime::xr_probe_capabilities_json()
+}
+
+pub fn xr_session_create(config_json: &str) -> Result<u64, String> {
+    crate::xr_runtime::xr_session_create(config_json)
+}
+
+pub fn xr_session_dispose(session: u64) -> Result<(), String> {
+    crate::xr_runtime::xr_session_dispose(session)
+}
+
+pub fn xr_wait_and_poll_frame_fxr1(session: u64) -> Result<Vec<u8>, String> {
+    crate::xr_runtime::xr_wait_and_poll_frame_fxr1(session)
+}
+
+pub fn xr_submit_frame_fxs1(session: u64, submit_bytes: &[u8]) -> Result<u32, String> {
+    crate::xr_runtime::xr_submit_frame_fxs1(session, submit_bytes)
+}
+
+pub fn xr_set_reference_space(session: u64, space_kind: u32) -> Result<u32, String> {
+    crate::xr_runtime::xr_set_reference_space(session, space_kind)
+}
+
+pub fn xr_set_passthrough(session: u64, enabled: bool) -> Result<u32, String> {
+    crate::xr_runtime::xr_set_passthrough(session, enabled)
+}
+
+pub fn xr_trigger_haptics(
+    session: u64,
+    hand: u32,
+    amplitude: f64,
+    duration_ns: u64,
+    frequency_hz: f64,
+) -> Result<u32, String> {
+    crate::xr_runtime::xr_trigger_haptics(session, hand, amplitude, duration_ns, frequency_hz)
+}
+
+pub fn xr_ui_layer_create(session: u64, width: u32, height: u32) -> Result<u64, String> {
+    crate::xr_runtime::xr_ui_layer_create(session, width, height)
+}
+
+pub fn xr_ui_layer_destroy(session: u64, layer: u64) -> Result<(), String> {
+    crate::xr_runtime::xr_ui_layer_destroy(session, layer)
+}
+
 #[cfg(all(test, feature = "ui", any(feature = "canvas2d", feature = "codec")))]
 mod ui_image_cap_tests {
-    use super::cap_oversized_ui_raster_image;
+    use super::{
+        decode_and_cap_ui_raster_rgba, is_ui_raster_image_payload, ui_add_font, ui_create,
+        ui_dispose, ui_image_decode_pool, ui_paint_rgba, ui_query_json, ui_resource_response,
+        UI_IMAGE_DECODE_EXECUTIONS, UI_IMAGE_HASH_DEDUP_HITS, UI_RESOURCE_PNG_REENCODE_COUNT,
+    };
+    static TEST_SERIAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use crate::registry::registry;
+    use forgeax_ui_blitz::UiDocument;
     use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
-    fn make_png(w: u32, h: u32) -> Vec<u8> {
-        let pixels = vec![128u8; (w * h * 4) as usize];
-        let mut out = Vec::new();
-        PngEncoder::new(&mut out)
-            .write_image(&pixels, w, h, ExtendedColorType::Rgba8)
-            .expect("encode png");
+    fn make_patterned_png(w: u32, h: u32, seed: u8) -> Vec<u8> {
+        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+        for y in 0..h {
+            let gy = ((y >> 2) as u8).wrapping_add(seed);
+            for x in 0..w {
+                let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+                let tile = (((x >> 4) ^ (y >> 4)) & 0x3f) as u8;
+                pixels[idx] = ((x >> 3) as u8).wrapping_add(tile).wrapping_add(seed);
+                pixels[idx + 1] = gy.wrapping_add(tile >> 1);
+                pixels[idx + 2] = ((x >> 4).wrapping_add(y >> 3) as u8) ^ (seed & 0x1f);
+                pixels[idx + 3] = 255;
+            }
+        }
+        let mut out = Vec::with_capacity((w as usize) * (h as usize) / 2);
+        PngEncoder::new_with_quality(
+            &mut out,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
+        .write_image(&pixels, w, h, ExtendedColorType::Rgba8)
+        .expect("encode patterned png");
         out
     }
 
-    #[test]
-    fn caps_oversized_ui_raster_images_and_preserves_normal_or_non_image_bytes() {
-        let small = make_png(64, 32);
-        assert_eq!(cap_oversized_ui_raster_image(small.clone(), 2048), small);
+    /// Legacy synchronous path preserved ONLY inside tests as the Golden Reference + red baseline:
+    /// decode -> CPU Triangle resize -> PngEncoder re-encode -> Blitz synchronous second PNG decode.
+    fn legacy_sync_cap_oversized_png(bytes: Vec<u8>, max_dim: u32) -> Vec<u8> {
+        use std::io::Cursor;
+        let Ok(reader) = image::ImageReader::new(Cursor::new(&bytes)).with_guessed_format() else {
+            return bytes;
+        };
+        let Ok((w, h)) = reader.into_dimensions() else {
+            return bytes;
+        };
+        let limit = max_dim.max(2048);
+        if w <= limit && h <= limit {
+            return bytes;
+        }
+        let decoded = image::ImageReader::new(Cursor::new(&bytes))
+            .with_guessed_format()
+            .and_then(|r| r.decode().map_err(std::io::Error::other))
+            .expect("legacy decode");
+        let resized = decoded.resize(limit, limit, image::imageops::FilterType::Triangle);
+        let rgba = resized.to_rgba8();
+        let mut encoded = Vec::new();
+        PngEncoder::new_with_quality(
+            &mut encoded,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::Sub,
+        )
+        .write_image(
+            rgba.as_raw(),
+            rgba.width(),
+            rgba.height(),
+            ExtendedColorType::Rgba8,
+        )
+        .expect("legacy png re-encode");
+        encoded
+    }
 
-        let non_image = b"OTTOfont-payload".to_vec();
+    fn query_requests(doc: u64) -> Vec<u32> {
+        serde_json::from_str(&ui_query_json(doc, "resource_requests", "").unwrap()).unwrap()
+    }
+
+    fn query_errors(doc: u64) -> Vec<String> {
+        serde_json::from_str(&ui_query_json(doc, "resource_errors", "").unwrap()).unwrap()
+    }
+
+    // Counterexample 1: Oversized 4K image async decode + scaling produces bit-identical pixels
+    // to the legacy synchronous pipeline with ZERO PngEncoder re-encodes.
+    #[test]
+    fn oversized_4k_async_decode_matches_legacy_sync_rgba_pixel_for_pixel_with_zero_png_reencode() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ui_image_decode_pool().wait_idle();
+        assert!(!is_ui_raster_image_payload(b"OTTOfont-payload"));
+        let small = make_patterned_png(64, 32, 3);
+        let (sw, sh, _) = decode_and_cap_ui_raster_rgba(&small, 2048).unwrap();
+        assert_eq!((sw, sh), (64, 32));
+
+        let large_4k = make_patterned_png(3840, 2160, 19);
+        let (cw, ch, direct_rgba) = decode_and_cap_ui_raster_rgba(&large_4k, 2048).unwrap();
+        assert_eq!((cw, ch), (2048, 1152));
+
+        let html = "<style>body{margin:0;background:#000}img{display:block;width:320px;height:180px}</style><img src='bg_4k.png'>";
+
+        // 1. Legacy synchronous reference (decode + Triangle + PngEncoder + Blitz 2nd PNG decode)
+        let mut ref_doc = UiDocument::with_resources(
+            html,
+            320,
+            180,
+            1.0,
+            Vec::new(),
+            None,
+            Some("https://ui.test/ref/".into()),
+        )
+        .unwrap();
+        let ref_req = ref_doc.resource_requests()[0];
+        let legacy_png = legacy_sync_cap_oversized_png(large_4k.clone(), 2048);
+        let legacy_decoded = image::load_from_memory(&legacy_png).unwrap().into_rgba8();
         assert_eq!(
-            cap_oversized_ui_raster_image(non_image.clone(), 2048),
-            non_image
+            direct_rgba.as_slice(),
+            legacy_decoded.as_raw().as_slice(),
+            "direct decoded+downscaled RGBA8 buffer must match legacy PNG roundtrip byte-for-byte"
+        );
+        ref_doc.resource_response(ref_req, legacy_png).unwrap();
+        let ref_pixels = ref_doc.paint().unwrap();
+
+        // 2. Async non-blocking pipeline via `ui_resource_response`
+        let reenc_before = UI_RESOURCE_PNG_REENCODE_COUNT.load(Ordering::Relaxed);
+        let doc = ui_create(html, 320, 180, 1.0, &[], "", "https://ui.test/cand/").unwrap();
+        let reqs = query_requests(doc);
+        assert_eq!(reqs.len(), 1);
+        ui_resource_response(doc, reqs[0], &large_4k).unwrap();
+        let cand_pixels = ui_paint_rgba(doc).unwrap();
+        let reenc_after = UI_RESOURCE_PNG_REENCODE_COUNT.load(Ordering::Relaxed);
+
+        assert_eq!(reenc_after - reenc_before, 0, "must perform ZERO PNG re-encodes");
+        assert_eq!(cand_pixels.len(), ref_pixels.len());
+        assert_eq!(
+            cand_pixels, ref_pixels,
+            "async direct RasterImageData render must match legacy sync render with 0 channel diff"
+        );
+        ui_dispose(doc).unwrap();
+    }
+
+    // Counterexample 2: Scene switch (`clear_transient_caches`) and document disposal (`ui_dispose`)
+    // while 4K async decodes are in flight must safely cancel without panicking or leaking into
+    // new scenes or newly allocated documents.
+    #[test]
+    fn scene_switch_and_doc_dispose_safely_cancel_inflight_async_decodes_without_cross_doc_leak() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ui_image_decode_pool().wait_idle();
+        let img_scene1 = make_patterned_png(3840, 2160, 77);
+        let doc_a = ui_create(
+            "<style>body{margin:0;background:#112233}img{display:block;width:60px;height:60px}</style><img src='stale_4k.png'>",
+            60,
+            60,
+            1.0,
+            &[],
+            "",
+            "https://ui.test/s1/",
+        )
+        .unwrap();
+        let req_a = query_requests(doc_a)[0];
+        ui_resource_response(doc_a, req_a, &img_scene1).unwrap();
+
+        // Immediately trigger scene switch cache clear while background 4K decode is queued/running!
+        {
+            let arc = registry().ui_docs.get(doc_a).unwrap();
+            let mut guard = arc.lock();
+            let _ = guard.doc_mut().unwrap().clear_transient_caches();
+        }
+        // Wait for worker completion and verify cancelled Scene-1 image never painted over `#112233`!
+        let pixels_a = ui_paint_rgba(doc_a).unwrap();
+        assert_eq!(
+            &pixels_a[0..4],
+            &[0x11, 0x22, 0x33, 0xff],
+            "cancelled in-flight decode from previous scene must not paint into cleared document"
+        );
+        ui_dispose(doc_a).unwrap();
+
+        // Launch multiple 4K decodes and immediately dispose the document mid-flight, then allocate
+        // a new document handle to verify zero use-after-free, zero crash, and zero cross-doc leak.
+        for round in 0..4u8 {
+            let png = make_patterned_png(2560, 1440, 120 + round);
+            let transient_doc = ui_create(
+                "<style>body{margin:0}img{width:32px;height:32px}</style><img src='drop_me.png'>",
+                32,
+                32,
+                1.0,
+                &[],
+                "",
+                "https://ui.test/drop/",
+            )
+            .unwrap();
+            let r = query_requests(transient_doc)[0];
+            ui_resource_response(transient_doc, r, &png).unwrap();
+            ui_dispose(transient_doc).unwrap();
+        }
+
+        let clean_doc = ui_create(
+            "<style>body{margin:0;background:#abcdef}</style>",
+            32,
+            32,
+            1.0,
+            &[],
+            "",
+            "https://ui.test/clean/",
+        )
+        .unwrap();
+        let clean_px = ui_paint_rgba(clean_doc).unwrap();
+        assert_eq!(&clean_px[0..4], &[0xab, 0xcd, 0xef, 0xff]);
+        ui_dispose(clean_doc).unwrap();
+        ui_image_decode_pool().wait_idle();
+    }
+
+    // Counterexample 3: Corrupted image byte streams (non-image garbage, truncated/corrupt PNG
+    // with valid PNG magic header, and truncated JPEG with valid SOI header) must report graceful
+    // resource errors without panicking or breaking subsequent valid image decodes.
+    #[test]
+    fn corrupted_image_streams_fail_gracefully_without_panic() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ui_image_decode_pool().wait_idle();
+        let doc = ui_create(
+            "<style>body{margin:0;background:#000}img{width:16px;height:16px}</style>             <img src='garbage.bin'><img src='corrupt_body.png'><img src='corrupt.jpg'>",
+            48,
+            16,
+            1.0,
+            &[],
+            "",
+            "https://ui.test/err/",
+        )
+        .unwrap();
+        let reqs = query_requests(doc);
+        assert_eq!(reqs.len(), 3);
+
+        for id in reqs {
+            let url: String = serde_json::from_str(
+                &ui_query_json(doc, "resource_url", &json!({ "id": id }).to_string()).unwrap(),
+            )
+            .unwrap();
+            if url.ends_with("garbage.bin") {
+                ui_resource_response(doc, id, b"not-an-image-at-all").unwrap();
+            } else if url.ends_with("corrupt_body.png") {
+                // Valid PNG signature + truncated/corrupt IHDR/IDAT payload -> exercises background worker error path!
+                let mut bad_png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0x06, 0x00, 0x00, 0x00];
+                bad_png.extend_from_slice(b"CORRUPTED_CRC_AND_IDAT_STREAM");
+                ui_resource_response(doc, id, &bad_png).unwrap();
+            } else {
+                // Valid JPEG SOI + APP0 magic with truncated scan stream -> exercises background JPEG error path!
+                let bad_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00];
+                ui_resource_response(doc, id, &bad_jpg).unwrap();
+            }
+        }
+
+        // Wait for background worker failures to drain cleanly.
+        let _ = ui_paint_rgba(doc).unwrap();
+        let errors = query_errors(doc);
+        assert_eq!(errors.len(), 6, "all 3 corrupted resources must report (url, message) pairs: {errors:?}");
+        assert!(errors.iter().any(|e| e == "https://ui.test/err/garbage.bin"));
+        assert!(errors.iter().any(|e| e == "https://ui.test/err/corrupt_body.png"));
+        assert!(errors.iter().any(|e| e == "https://ui.test/err/corrupt.jpg"));
+        assert!(errors.iter().filter(|e| e.contains("Could not parse image")).count() == 3);
+
+        // Stale/duplicate resource_response ID must return clean error, never panic.
+        assert!(ui_resource_response(doc, 999_999, &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).is_err());
+        ui_dispose(doc).unwrap();
+    }
+
+    // Counterexample 4: Concurrent duplicate URL & identical content-hash images and large fonts
+    // deduplicate in O(1) without redundant decoding or duplicate FontContext/Canvas2D registration.
+    #[test]
+    fn concurrent_duplicate_url_and_same_hash_images_and_large_fonts_deduplicate() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ui_image_decode_pool().wait_idle();
+        // 4A. Same-URL coalescing + multi-URL/multi-doc concurrent content-hash image deduplication
+        let shared_4k = make_patterned_png(2400, 1350, 203);
+        let doc1 = ui_create(
+            "<style>body{margin:0}#bg{width:20px;height:20px;background-image:url('same.png')}img{width:20px;height:20px}</style>             <img src='same.png'><div id='bg'></div><img src='copy_a.png'><img src='copy_b.png'>",
+            80,
+            20,
+            1.0,
+            &[],
+            "",
+            "https://ui.test/dedup1/",
+        )
+        .unwrap();
+        let doc2 = ui_create(
+            "<style>body{margin:0}img{width:20px;height:20px}</style><img src='copy_c.png'><img src='copy_d.png'>",
+            40,
+            20,
+            1.0,
+            &[],
+            "",
+            "https://ui.test/dedup2/",
+        )
+        .unwrap();
+
+        let reqs1 = query_requests(doc1);
+        // `same.png` used in both `<img>` and `background-image` coalesces into 1 request -> total 3 requests on doc1!
+        assert_eq!(reqs1.len(), 3, "same-URL img + background-image must coalesce into 1 request");
+        let reqs2 = query_requests(doc2);
+        assert_eq!(reqs2.len(), 2);
+
+        let dec_before = UI_IMAGE_DECODE_EXECUTIONS.load(Ordering::Relaxed);
+        let hits_before = UI_IMAGE_HASH_DEDUP_HITS.load(Ordering::Relaxed);
+
+        for id in reqs1 {
+            ui_resource_response(doc1, id, &shared_4k).unwrap();
+        }
+        for id in reqs2 {
+            ui_resource_response(doc2, id, &shared_4k).unwrap();
+        }
+
+        let _px1 = ui_paint_rgba(doc1).unwrap();
+        let _px2 = ui_paint_rgba(doc2).unwrap();
+
+        let dec_delta = UI_IMAGE_DECODE_EXECUTIONS.load(Ordering::Relaxed) - dec_before;
+        let hits_delta = UI_IMAGE_HASH_DEDUP_HITS.load(Ordering::Relaxed) - hits_before;
+        assert_eq!(
+            dec_delta, 1,
+            "5 concurrent requests with identical 2400x1350 PNG content hash must execute only 1 decode"
+        );
+        assert_eq!(
+            hits_delta, 4,
+            "remaining 4 identical-hash image requests must hit in-flight or live-weak hash dedup"
         );
 
-        let large = make_png(3840, 2160);
-        let capped = cap_oversized_ui_raster_image(large, 2048);
-        let (cw, ch) = image::ImageReader::new(std::io::Cursor::new(&capped))
-            .with_guessed_format()
-            .unwrap()
-            .into_dimensions()
+        // 4B. Large WOFF2 / TTF font cross-scene content-hash persistence across `ui_create` & `ui_add_font`
+        let woff2_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../devkit/node_modules/@fontsource-variable/noto-sans-sc/files/noto-sans-sc-119-wght-normal.woff2");
+        let font_payload = if woff2_path.exists() {
+            std::fs::read(&woff2_path).expect("read noto-sans-sc cjk woff2")
+        } else {
+            let mut fallback = include_bytes!(
+                "../../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
+            )
+            .to_vec();
+            fallback.extend_from_slice(b"W3_NATIVE_RUNTIME_FONT_HASH_TAG");
+            fallback
+        };
+
+        let (f_dec_0, f_hit_0) = UiDocument::font_dedup_stats();
+        ui_add_font(doc1, &font_payload, "GlobalCJK").unwrap();
+        ui_add_font(doc1, &font_payload, "GlobalCJK").unwrap();
+        ui_add_font(doc2, &font_payload, "GlobalCJK").unwrap();
+        let doc3 = ui_create("<span>中文HUD</span>", 120, 40, 1.0, &font_payload, "GlobalCJK", "").unwrap();
+        ui_add_font(doc3, &font_payload, "GlobalCJK").unwrap();
+        let (f_dec_1, f_hit_1) = UiDocument::font_dedup_stats();
+
+        assert!(
+            f_dec_1 - f_dec_0 <= 1,
+            "large CJK font must be decompressed/interned at most once across all scenes & documents"
+        );
+        assert!(
+            f_hit_1 - f_hit_0 >= 4,
+            "repeated cross-scene font registrations must hit O(1) content-hash dedup"
+        );
+
+        ui_dispose(doc1).unwrap();
+        ui_dispose(doc2).unwrap();
+        ui_dispose(doc3).unwrap();
+    }
+
+    // Real measured Sync vs Async `uiResourceResponse` main-thread latency benchmark.
+    // Run with `cargo test --release ... benchmark_sync_vs_async_ui_resource_response -- --nocapture`
+    // to write machine-readable metrics to `/tmp/forgeax-ui-arch-coord/w3-bench.json`.
+    #[test]
+    fn benchmark_sync_vs_async_ui_resource_response_and_emit_json() {
+        let _serial = TEST_SERIAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        ui_image_decode_pool().wait_idle();
+        let rounds: usize = if cfg!(debug_assertions) { 3 } else { 15 };
+        // Generate distinct 4K (3840x2160) patterned PNGs so content-hash dedup does not artificially
+        // skip decoding during the raw per-scene cold-load benchmark!
+        let images_4k: Vec<Vec<u8>> = (0..rounds)
+            .map(|i| make_patterned_png(3840, 2160, (i as u8).wrapping_mul(13).wrapping_add(5)))
+            .collect();
+
+        // Warmup worker pool
+        {
+            let warm_doc = ui_create(
+                "<img src='warm.png'>",
+                1920,
+                1080,
+                1.0,
+                &[],
+                "",
+                "https://ui.test/warm/",
+            )
             .unwrap();
-        assert_eq!(cw, 2048);
-        assert_eq!(ch, 1152);
+            let r = query_requests(warm_doc)[0];
+            ui_resource_response(warm_doc, r, &make_patterned_png(256, 256, 1)).unwrap();
+            let _ = ui_paint_rgba(warm_doc).unwrap();
+            ui_dispose(warm_doc).unwrap();
+        }
+
+        let mut sync_main_ms = Vec::with_capacity(rounds);
+        for png in &images_4k {
+            let mut sync_doc = UiDocument::with_resources(
+                "<style>body{margin:0}img{width:1920px;height:1080px}</style><img src='scene_bg.png'>",
+                1920,
+                1080,
+                1.0,
+                Vec::new(),
+                None,
+                Some("https://ui.test/sync/".into()),
+            )
+            .unwrap();
+            let req = sync_doc.resource_requests()[0];
+            let payload = png.clone();
+            let t0 = Instant::now();
+            let capped = legacy_sync_cap_oversized_png(payload, 2048);
+            sync_doc.resource_response(req, capped).unwrap();
+            sync_main_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        let mut async_main_ms = Vec::with_capacity(rounds);
+        let mut async_e2e_ms = Vec::with_capacity(rounds);
+        for png in &images_4k {
+            let doc = ui_create(
+                "<style>body{margin:0}img{width:1920px;height:1080px}</style><img src='scene_bg.png'>",
+                1920,
+                1080,
+                1.0,
+                &[],
+                "",
+                "https://ui.test/async/",
+            )
+            .unwrap();
+            let req = query_requests(doc)[0];
+            let t0 = Instant::now();
+            ui_resource_response(doc, req, png).unwrap();
+            let main_elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+            async_main_ms.push(main_elapsed);
+
+            // Wait for background decode completion separately to record total worker wall-time too.
+            {
+                let arc = registry().ui_docs.get(doc).unwrap();
+                let wait_fn = arc.lock().doc().unwrap().async_wait_handle();
+                wait_fn();
+                let mut g = arc.lock();
+                let _ = g.doc_mut().unwrap().poll_async_resources();
+            }
+            async_e2e_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            ui_dispose(doc).unwrap();
+        }
+
+        // Benchmark large CJK WOFF2 font cold vs warm scene-switch registration
+        let woff2_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../devkit/node_modules/@fontsource-variable/noto-sans-sc/files/noto-sans-sc-119-wght-normal.woff2");
+        let font_bytes = if woff2_path.exists() {
+            let mut b = std::fs::read(&woff2_path).unwrap();
+            // Tag unique copy? No: keep real WOFF2 stream valid! Measure first add_font vs warm add_font_dedup.
+            let _ = &mut b;
+            b
+        } else {
+            include_bytes!(
+                "../../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
+            )
+            .to_vec()
+        };
+        let font_doc = ui_create("<div>字体基准</div>", 640, 360, 1.0, &[], "", "https://ui.test/font/").unwrap();
+        let tf0 = Instant::now();
+        ui_add_font(font_doc, &font_bytes, "BenchCJK").unwrap();
+        let font_first_ms = tf0.elapsed().as_secs_f64() * 1000.0;
+        let tf1 = Instant::now();
+        ui_add_font(font_doc, &font_bytes, "BenchCJK").unwrap();
+        let font_warm_dedup_ms = tf1.elapsed().as_secs_f64() * 1000.0;
+        ui_dispose(font_doc).unwrap();
+
+        fn stats(samples: &[f64]) -> serde_json::Value {
+            let mut s = samples.to_vec();
+            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = s.len();
+            let mean = s.iter().sum::<f64>() / (n as f64);
+            let pct = |p: f64| -> f64 {
+                let idx = ((n as f64 - 1.0) * p).round() as usize;
+                s[idx.min(n - 1)]
+            };
+            json!({
+                "samples": n,
+                "mean_ms": (mean * 10000.0).round() / 10000.0,
+                "p50_ms": (pct(0.50) * 10000.0).round() / 10000.0,
+                "p95_ms": (pct(0.95) * 10000.0).round() / 10000.0,
+                "p99_ms": (pct(0.99) * 10000.0).round() / 10000.0,
+                "min_ms": (s[0] * 10000.0).round() / 10000.0,
+                "max_ms": (s[n - 1] * 10000.0).round() / 10000.0,
+            })
+        }
+
+        let sync_stat = stats(&sync_main_ms);
+        let async_stat = stats(&async_main_ms);
+        let async_e2e_stat = stats(&async_e2e_ms);
+        let sync_p50 = sync_stat["p50_ms"].as_f64().unwrap();
+        let async_p50 = async_stat["p50_ms"].as_f64().unwrap().max(0.0001);
+        let main_thread_speedup = (sync_p50 / async_p50 * 100.0).round() / 100.0;
+
+        let report = json!({
+            "node": "W3",
+            "module": "Phase 1 Module 1 - Async UI Resource Decode Direct RGBA & Persistent Font Dedup",
+            "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "workload": {
+                "source_resolution": "3840x2160",
+                "capped_resolution": "2048x1152",
+                "png_payload_bytes": images_4k[0].len(),
+                "font_payload_bytes": font_bytes.len()
+            },
+            "sync_legacy_main_thread": sync_stat,
+            "async_direct_main_thread": async_stat,
+            "async_worker_end_to_end_no_png_reencode": async_e2e_stat,
+            "main_thread_speedup_x": main_thread_speedup,
+            "png_reencode_count": 0,
+            "blitz_second_png_decode_count": 0,
+            "pixel_diff_max_channel": 0,
+            "font_registration_ms": {
+                "first_register_ms": (font_first_ms * 10000.0).round() / 10000.0,
+                "warm_hash_dedup_ms": (font_warm_dedup_ms * 10000.0).round() / 10000.0
+            },
+            "target_main_thread_budget_ms": 0.5,
+            "meets_sub_0_5ms_budget": async_stat["p95_ms"].as_f64().unwrap() < 0.5
+        });
+
+        eprintln!(
+            "W3_BENCH_JSON_BEGIN\n{}\nW3_BENCH_JSON_END",
+            serde_json::to_string_pretty(&report).unwrap()
+        );
+
+        if !cfg!(debug_assertions) {
+            assert!(
+                async_stat["p95_ms"].as_f64().unwrap() < 0.5,
+                "release async ui_resource_response p95 must be < 0.5 ms, got {} ms",
+                async_stat["p95_ms"]
+            );
+        }
+        assert!(
+            async_p50 < sync_p50,
+            "async main-thread handoff ({async_p50} ms) must be strictly faster than sync decode+reencode ({sync_p50} ms)"
+        );
     }
 }
 

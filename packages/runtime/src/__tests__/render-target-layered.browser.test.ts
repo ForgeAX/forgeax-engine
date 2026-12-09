@@ -1,8 +1,7 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import {
   assertLayeredEvidence,
   assertReplayEvidence,
@@ -41,15 +40,15 @@ it('renders 3D slices and array layers, samples them in a material, reads back a
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = LAYERED_CANVAS_SIZE;
   document.body.append(canvas);
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = recordKernelDevice(canvas);
   const host = await createKernelCompatRenderer(canvas, {
-    rhi: recorder.backend.rhi,
+    ...recording.options,
     surfaceAlphaMode: 'premultiplied',
     bundler: { shaderManifestUrl: '/shaders/manifest.json' },
   });
   if (!host.ok) throw host.error;
   try {
-    const evidence = await verifyLayeredTargets(host.value.renderer, recorder);
+    const evidence = await verifyLayeredTargets(host.value.renderer, recording.recorder);
     await save('canvas.png', await png(toSrgbBytes(evidence.canvas), LAYERED_CANVAS_SIZE, 2));
     await save(
       'target-layers.png',
@@ -60,7 +59,7 @@ it('renders 3D slices and array layers, samples them in a material, reads back a
       ),
     );
     assertLayeredEvidence(evidence);
-    const replay = await replayLayeredTapes(webgpu, evidence);
+    const replay = await replayLayeredTapes(evidence);
     const json = {
       backend: 'browser-webgpu',
       frames: evidence.frames,
@@ -81,7 +80,7 @@ it('renders 3D slices and array layers, samples them in a material, reads back a
     assertReplayEvidence(replay);
   } finally {
     await host.value.renderer.dispose();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     canvas.remove();
   }
 });

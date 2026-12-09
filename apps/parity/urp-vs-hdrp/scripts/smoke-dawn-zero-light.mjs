@@ -148,7 +148,6 @@ return hostResult.value;
 const { World } = await import('@forgeax/engine-ecs');
 const { Camera, DEFAULT_STANDARD_PROFILE, DirectionalLight, MeshFilter, MeshRenderer, perspective, Skylight } = await import('@forgeax/engine-render');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
-const { rhi } = await import('@forgeax/engine-rhi-webgpu');
 const { Transform } = await import('@forgeax/engine-scene');
 const { createPrimitiveMesh } = await import('@forgeax/engine-geometry');
 

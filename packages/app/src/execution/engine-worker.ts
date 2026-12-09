@@ -334,6 +334,7 @@ export async function startEngineWorker(
     ...forwardGpuStub(options),
     ...rendererStartupFields(options, RENDER_HOST_FIELDS),
     ...(options.startup === undefined ? {} : { startup: options.startup }),
+    ...(options.configuration === undefined ? {} : { configuration: options.configuration }),
     ...(options.featureTextureReadbackBudgetBytes === undefined
       ? {}
       : { featureTextureReadbackBudgetBytes: options.featureTextureReadbackBudgetBytes }),

@@ -115,8 +115,8 @@ describe('AC-08 partial: explicit browser host capability', () => {
     const browserEntry = readFileSync(path.join(appSource, 'browser.ts'), 'utf-8');
     const localApp = readFileSync(path.join(appSource, 'browser-local.ts'), 'utf-8');
     expect(browserEntry).toContain("await import('./browser-local')");
-    expect(localApp).toContain('if (bundler?.attachRhiRecorder !== undefined)');
-    expect(localApp).toContain('await bundler.attachRhiRecorder(rendererOpts)');
+    expect(localApp).toContain('bundler?.attachGpuDeviceRecorder !== undefined');
+    expect(localApp).toContain('bundler.attachGpuDeviceRecorder,');
     for (const source of [browserEntry, localApp]) {
       expect(source).not.toContain('attachRecorder(');
       expect(source).not.toMatch(/\bimport\.meta\.(?:env|hot)\b/);
@@ -135,9 +135,7 @@ describe('AC-08 partial: explicit browser host capability', () => {
       'host-adapter.ts',
     );
     const hostAdapterContent = readFileSync(hostAdapterPath, 'utf-8');
-    expect(hostAdapterContent).toContain(
-      'attachRecorder(await recordableBackend(rendererOptions))',
-    );
+    expect(hostAdapterContent).toContain('await attachGpuDeviceRecorder(device,');
     expect(hostAdapterContent).not.toMatch(/\bimport\.meta\.(?:env|hot)\b/);
     expect(hostAdapterContent).not.toMatch(/\bprocess\.env\b/);
   });

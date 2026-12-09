@@ -8,12 +8,6 @@ export const NO_HIDDEN_ENTITY_REPORTS: readonly RenderFeatureHiddenEntityReport[
 );
 owned.add(NO_HIDDEN_ENTITY_REPORTS);
 
-export function isOwnedHiddenEntityReports(
-  reports: readonly RenderFeatureHiddenEntityReport[],
-): boolean {
-  return owned.has(reports);
-}
-
 /** Capture once when an extraction producer publishes changed visibility facts. */
 export function captureHiddenEntityReports(
   reports: readonly RenderFeatureHiddenEntityReport[],

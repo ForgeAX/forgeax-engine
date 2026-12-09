@@ -722,7 +722,7 @@ test('the complete environment presentation owner keeps its original deadline in
   const target = 'packages/runtime/src/__tests__/image-environment-presentation.browser.test.ts';
   const expected = [
     ...browserTestFiles(),
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
+    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts',
   ].sort();
   for (const groupSize of [4, 8, 16]) {
     const groups = dryRunGroups(groupSize);
@@ -837,7 +837,7 @@ test('hello triangle retains its bootstrap deadline in a fresh process', () => {
     'apps/learn-render/1.getting-started/2.hello-triangle/src/__tests__/onerror-gate.browser.test.ts';
   const expected = [
     ...browserTestFiles(),
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
+    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts',
   ].sort();
   for (const groupSize of [4, 8, 16]) {
     const groups = dryRunGroups(groupSize);
@@ -882,7 +882,7 @@ test('all five complete solar scenes conserve the roster and bounded fresh proce
   const target = targets[0];
   const replay = 'packages/runtime/src/__tests__/volumetric-fog-world-time.browser.test.ts';
   const r32float =
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
+    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
   const groups = dryRunGroups();
   const files = groups.flat();
   const expectedFiles = [...browserTestFiles(), r32float].sort();
@@ -928,7 +928,7 @@ for (const target of [
   test(`${target} keeps its complete journey in a bounded singleton`, () => {
     const expectedFiles = [
       ...browserTestFiles(),
-      'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
+      'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts',
     ].sort();
     for (const groupSize of [8, 16]) {
       const groups = dryRunGroups(groupSize);
@@ -957,7 +957,7 @@ test('real multi-camera Worker capture and replacement owns a bounded browser pr
 test('runtime and ray rendering groups retain their roster within four-file process budgets', () => {
   const expected = [
     ...browserTestFiles(),
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
+    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts',
   ].sort();
   for (const groupSize of [8, 16]) {
     const groups = dryRunGroups(groupSize);
@@ -1305,7 +1305,7 @@ test('two host-loss recovery cycles own a fresh process with no concurrent brows
 
 test('r32float generation integration is projected into exactly one browser group', () => {
   const target =
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
+    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
   const groups = dryRunGroups();
   const matchingGroups = groups.filter((group) => group.includes(target));
   assert.equal(matchingGroups.length, 1);

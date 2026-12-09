@@ -2012,9 +2012,9 @@ export function forgeaxBundlerAdapter(options) {
     build: ${JSON.stringify(build)},
     remoteServe: import.meta.env.DEV === true,
     ...(import.meta.env.FORGEAX_ENGINE_RHI_DEBUG === '1' ? {
-      attachRhiRecorder: async (rendererOptions) => {
+      attachGpuDeviceRecorder: async (device, surface) => {
         const adapter = await import('@forgeax/engine/app/host-adapter');
-        return adapter.attachBrowserRhiRecorder(rendererOptions);
+        return adapter.attachBrowserGpuDeviceRecorder(device, surface);
       },
     } : {}),
     ...(import.meta.env.DEV === true && import.meta.env.VITE_FORGEAX_ENGINE_BRIDGE === '1' ? {

@@ -3,6 +3,10 @@ import {
   parseHtmlAuthoring,
   UI_AUTHORING_PROFILE,
 } from '@forgeax/engine-ui/authoring';
+import { UiClassList, UiStyleDeclaration } from './dom-style-classlist.js';
+
+export { UiClassList, UiStyleDeclaration };
+
 import type { UiDocument } from '../pkg/ui-native.mjs';
 import {
   NATIVE_CANVAS_HANDLE,
@@ -258,10 +262,62 @@ class UiCustomElementRegistry {
   }
 }
 
+const DYNAMIC_PSEUDO_SELECTOR_RE =
+  /:(hover|focus|active|checked|valid|invalid|enabled|disabled|required|optional|read-|in-range|out-of-range|indeterminate|placeholder-shown|default|target|modal|open|empty|autofill|user-|any-link|link|visited|fullscreen|playing|paused|seeking|buffering|stalled|muted|volume-locked|defined|host|slotted|part)/i;
+
+function isDynamicSelectorUncacheable(selector: string): boolean {
+  if (selector.includes('[style') || selector.includes('\\')) return true;
+  return selector.includes(':') && DYNAMIC_PSEUDO_SELECTOR_RE.test(selector);
+}
+
+function areEpochPairsValid(
+  pairs: readonly (readonly [string, number])[],
+  epochs: ReadonlyMap<string, number>,
+): boolean {
+  for (let i = 0; i < pairs.length; i++) {
+    const entry = pairs[i];
+    if (entry && (epochs.get(entry[0]) ?? 0) !== entry[1]) return false;
+  }
+  return true;
+}
+
+function isSimpleSubtreeScopedSelector(
+  curSubtreeEpoch: number,
+  checkAttrFallback: boolean,
+  stripped: string,
+): boolean {
+  if (curSubtreeEpoch < 0 || checkAttrFallback) return false;
+  const trimmed = stripped.trim();
+  if (trimmed.length === 0 || /[:>+~]/.test(trimmed)) return false;
+  return trimmed.split(',').every((part) => {
+    const t = part.trim();
+    return t.length > 0 && !/\s/.test(t);
+  });
+}
+
+interface SelectorCacheEntry {
+  scopeSubtreeOnly: boolean;
+  bulkEpoch: number;
+  scopeSubtreeEpoch: number;
+  structEpoch: number;
+  idEpoch: number;
+  classFallbackEpoch: number;
+  attrFallbackEpoch: number;
+  classes: readonly (readonly [string, number])[];
+  attrs: readonly (readonly [string, number])[];
+  checkId: boolean;
+  checkAttrFallback: boolean;
+  result: readonly bigint[];
+}
+
 /** The cache retains facade identity, never parent/child/value/layout state. */
 export class BlitzDocument {
   readonly nodes = new Map<bigint, WeakRef<UiNode>>();
   private detachedDirty = true;
+  private detachedMutationCount = 0;
+  private autoCollectCooldown = 0;
+  private gcDetachedDirty = false;
+  private gcCollectCooldown = 0;
   private retainedScratch = new BigUint64Array(256);
   private readonly nodeFinalizer: FinalizationRegistry<bigint> | null =
     typeof FinalizationRegistry === 'function'
@@ -271,7 +327,7 @@ export class BlitzDocument {
           if (ref !== undefined && ref.deref() === undefined) {
             this.nodes.delete(id);
           }
-          this.detachedDirty = true;
+          this.gcDetachedDirty = true;
         })
       : null;
   readonly listenerNodes = new Set<UiNode>();
@@ -294,20 +350,363 @@ export class BlitzDocument {
   readonly formResetListeners = new Set<(form: UiElement) => void>();
   private textEpoch = 0;
   private layoutEpoch = 0;
+  private rectEpoch = 0;
+  private visualEpoch = 0;
+  private connectEpoch = 0;
+  private bulkTopologyEpoch = 0;
+  private structSelectorEpoch = 0;
+  private idSelectorEpoch = 0;
+  private classFallbackEpoch = 0;
+  private attrFallbackEpoch = 0;
+  private readonly classTokenEpochs = new Map<string, number>();
+  private readonly attrNameEpochs = new Map<string, number>();
+  private readonly selectorCache = new Map<string, SelectorCacheEntry>();
+  private cachedCoreLayoutVersion = -1;
+  private cachedCoreLayoutVersionMutationEpoch = -1;
+  private layoutVersionMutationEpoch = 0;
+  private geometryCacheVersion = -1;
+  private geometryCachePixelRatio = -1;
+  private readonly geometryCache = new Map<bigint, Float64Array>();
   private focusRevision = 0;
+  private cachedDocumentElementId: bigint | undefined;
+  private cachedBodyId: bigint | null | undefined;
+  private cachedHeadId: bigint | null | undefined;
+  private cachedFocusedId: bigint | undefined;
+  private cachedActiveModalId: bigint | undefined;
+  private cachedActiveModalLayoutEpoch = -1;
   time = 0;
+  private textCacheUsed = false;
+  markTextCacheUsed(): void {
+    this.textCacheUsed = true;
+  }
+  get hasTextCacheUsed(): boolean {
+    return this.textCacheUsed;
+  }
   get textMutationEpoch(): number {
     return this.textEpoch;
   }
   get layoutMutationEpoch(): number {
     return this.layoutEpoch;
   }
+  get rectMutationEpoch(): number {
+    return this.rectEpoch;
+  }
+  get visualStyleEpoch(): number {
+    return this.visualEpoch;
+  }
+  get topologyEpoch(): number {
+    return this.bulkTopologyEpoch;
+  }
+  get connectMutationEpoch(): number {
+    return this.connectEpoch;
+  }
+  get structureEpoch(): number {
+    return this.structSelectorEpoch;
+  }
+  bumpConnectEpoch(): void {
+    this.connectEpoch++;
+  }
   bumpTextMutationEpoch(): void {
     this.textEpoch++;
     this.layoutEpoch++;
+    this.rectEpoch++;
+    this.visualEpoch++;
+    this.layoutVersionMutationEpoch++;
   }
   bumpLayoutMutationEpoch(): void {
     this.layoutEpoch++;
+    this.rectEpoch++;
+    this.visualEpoch++;
+    this.layoutVersionMutationEpoch++;
+  }
+  bumpVisualStyleEpoch(): void {
+    this.rectEpoch++;
+    this.visualEpoch++;
+    this.layoutVersionMutationEpoch++;
+    this.syncCoreFocusAfterResolve();
+  }
+  /** Invalidates computed styles for paint-only inline properties without busting rect or layoutVersion caches. */
+  bumpPaintOnlyStyleEpoch(): void {
+    this.visualEpoch++;
+  }
+  /** Invalidates computed styles, post-transform client rects, and scrollable overflow metrics without busting layoutMutationEpoch or layoutVersion caches. */
+  bumpTransformStyleEpoch(): void {
+    this.visualEpoch++;
+    this.rectEpoch++;
+  }
+  /** Invalidates computed-style/rect caches after a paint pass without busting `cachedCoreLayoutVersion`. */
+  markPainted(): void {
+    this.visualEpoch++;
+    this.rectEpoch++;
+    this.syncCoreFocusAfterResolve();
+  }
+  bumpBulkTopologyEpoch(): void {
+    this.connectEpoch++;
+    this.bulkTopologyEpoch++;
+    this.structSelectorEpoch++;
+    this.idSelectorEpoch++;
+    this.classFallbackEpoch++;
+    this.attrFallbackEpoch++;
+    this.rectEpoch++;
+    this.visualEpoch++;
+    this.layoutVersionMutationEpoch++;
+    this.cachedDocumentElementId = undefined;
+    this.cachedBodyId = undefined;
+    this.cachedHeadId = undefined;
+    this.cachedActiveModalId = undefined;
+  }
+  bumpClassTokensChanged(oldTokens: readonly string[], newTokens: readonly string[]): void {
+    this.bumpAttrNameEpoch('class');
+    for (let i = 0; i < oldTokens.length; i++) {
+      const t = oldTokens[i];
+      if (t === undefined) continue;
+      if (newTokens.indexOf(t) === -1) this.bumpClassTokenEpoch(t);
+    }
+    for (let i = 0; i < newTokens.length; i++) {
+      const t = newTokens[i];
+      if (t === undefined) continue;
+      if (oldTokens.indexOf(t) === -1) this.bumpClassTokenEpoch(t);
+    }
+  }
+  bumpSelectorEpoch(
+    kind: 'struct' | 'id' | 'class' | 'attr' = 'struct',
+    detail?: string,
+    prevClass?: string | null,
+  ): void {
+    if (kind === 'struct') {
+      this.structSelectorEpoch++;
+      this.idSelectorEpoch++;
+      this.classFallbackEpoch++;
+      this.attrFallbackEpoch++;
+    } else if (kind === 'id') {
+      this.idSelectorEpoch++;
+      this.bumpAttrNameEpoch('id');
+    } else if (kind === 'class') {
+      this.bumpAttrNameEpoch('class');
+      if (prevClass === undefined) {
+        this.classFallbackEpoch++;
+      } else {
+        const oldTokens = prevClass ? tokenizeClassAttr(prevClass) : EMPTY_CLASS_TOKENS;
+        const newTokens = detail ? tokenizeClassAttr(detail) : EMPTY_CLASS_TOKENS;
+        for (let i = 0; i < oldTokens.length; i++) {
+          const t = oldTokens[i];
+          if (t === undefined) continue;
+          if (newTokens.indexOf(t) === -1) this.bumpClassTokenEpoch(t);
+        }
+        for (let i = 0; i < newTokens.length; i++) {
+          const t = newTokens[i];
+          if (t === undefined) continue;
+          if (oldTokens.indexOf(t) === -1) this.bumpClassTokenEpoch(t);
+        }
+      }
+    } else if (detail) {
+      this.bumpAttrNameEpoch(detail);
+    } else {
+      this.attrFallbackEpoch++;
+    }
+  }
+  private bumpClassTokenEpoch(token: string): void {
+    if (this.classTokenEpochs.size >= 512 && !this.classTokenEpochs.has(token)) {
+      this.classTokenEpochs.clear();
+      this.classFallbackEpoch++;
+      return;
+    }
+    this.classTokenEpochs.set(token, (this.classTokenEpochs.get(token) ?? 0) + 1);
+  }
+  private bumpAttrNameEpoch(attr: string): void {
+    if (this.attrNameEpochs.size >= 256 && !this.attrNameEpochs.has(attr)) {
+      this.attrNameEpochs.clear();
+      this.attrFallbackEpoch++;
+      return;
+    }
+    this.attrNameEpochs.set(attr, (this.attrNameEpochs.get(attr) ?? 0) + 1);
+  }
+  getCoreLayoutVersion(): number {
+    if (
+      this.cachedCoreLayoutVersion >= 0 &&
+      this.cachedCoreLayoutVersionMutationEpoch === this.layoutVersionMutationEpoch
+    ) {
+      return this.cachedCoreLayoutVersion;
+    }
+    const v = this.read('layoutVersion', (core) => {
+      const fastCore = core as unknown as { layout_version?: () => number };
+      return typeof fastCore.layout_version === 'function' ? fastCore.layout_version() : -1;
+    });
+    this.cachedCoreLayoutVersion = v;
+    this.cachedCoreLayoutVersionMutationEpoch = this.layoutVersionMutationEpoch;
+    return v;
+  }
+  getBatchedGeometry(
+    ids: readonly bigint[],
+    pixelRatio: number,
+  ): Map<bigint, Float64Array> | undefined {
+    const coreAny = this.core as unknown as {
+      batch_geometry?: (nodeIds: BigUint64Array) => Float64Array;
+    };
+    const batchFn = coreAny.batch_geometry;
+    if (typeof batchFn !== 'function') return undefined;
+    const version = this.rectEpoch;
+    if (this.geometryCacheVersion !== version || this.geometryCachePixelRatio !== pixelRatio) {
+      this.geometryCache.clear();
+      this.geometryCacheVersion = version;
+      this.geometryCachePixelRatio = pixelRatio;
+    }
+    const missing: bigint[] = [];
+    for (const id of ids) {
+      if (!this.geometryCache.has(id)) missing.push(id);
+    }
+    if (missing.length > 0) {
+      const packed = this.read('batchGeometry', () =>
+        batchFn.call(this.core, BigUint64Array.from(missing)),
+      );
+      if (packed.length >= missing.length * 14) {
+        for (let i = 0; i < missing.length; i++) {
+          const mid = missing[i];
+          if (mid !== undefined) {
+            this.geometryCache.set(mid, packed.slice(i * 14, i * 14 + 14));
+          }
+        }
+      } else {
+        return undefined;
+      }
+    }
+    return this.geometryCache;
+  }
+  private isSelectorCacheHit(
+    cached: SelectorCacheEntry | undefined,
+    curSubtreeEpoch: number,
+  ): boolean {
+    if (cached === undefined || cached.bulkEpoch !== this.bulkTopologyEpoch) return false;
+    const scopeValid = cached.scopeSubtreeOnly
+      ? curSubtreeEpoch >= 0 && cached.scopeSubtreeEpoch === curSubtreeEpoch
+      : cached.structEpoch === this.structSelectorEpoch;
+    if (!scopeValid || cached.classFallbackEpoch !== this.classFallbackEpoch) return false;
+    if (cached.checkId && cached.idEpoch !== this.idSelectorEpoch) return false;
+    if (cached.checkAttrFallback && cached.attrFallbackEpoch !== this.attrFallbackEpoch) {
+      return false;
+    }
+    return (
+      areEpochPairsValid(cached.classes, this.classTokenEpochs) &&
+      areEpochPairsValid(cached.attrs, this.attrNameEpochs)
+    );
+  }
+  private buildSelectorCacheEntry(
+    selector: string,
+    curSubtreeEpoch: number,
+    result: readonly bigint[],
+  ): SelectorCacheEntry {
+    const classSet = new Set<string>();
+    const attrSet = new Set<string>();
+    let checkId = selector.includes('#');
+    let checkAttrFallback = false;
+    // Strip attribute brackets first so dots inside quoted attribute values aren't misparsed as classes.
+    const stripped = selector.replace(/\[([^\]]*)\]/g, (_, inner: string) => {
+      const m = /^\s*([A-Za-z0-9_-]+)/.exec(inner);
+      if (m?.[1]) {
+        const attrName = m[1].toLowerCase();
+        attrSet.add(attrName);
+        if (attrName === 'id') checkId = true;
+      } else {
+        checkAttrFallback = true;
+      }
+      return '';
+    });
+    if (stripped.includes('[') || stripped.includes(']')) checkAttrFallback = true;
+    for (const m of stripped.matchAll(/\.([A-Za-z0-9_-]+)/g)) {
+      if (m[1]) classSet.add(m[1]);
+    }
+    const classes = Array.from(
+      classSet,
+      (tok) => [tok, this.classTokenEpochs.get(tok) ?? 0] as const,
+    );
+    const attrs = Array.from(
+      attrSet,
+      (attr) => [attr, this.attrNameEpochs.get(attr) ?? 0] as const,
+    );
+    return {
+      scopeSubtreeOnly: isSimpleSubtreeScopedSelector(curSubtreeEpoch, checkAttrFallback, stripped),
+      bulkEpoch: this.bulkTopologyEpoch,
+      scopeSubtreeEpoch: curSubtreeEpoch,
+      structEpoch: this.structSelectorEpoch,
+      idEpoch: this.idSelectorEpoch,
+      classFallbackEpoch: this.classFallbackEpoch,
+      attrFallbackEpoch: this.attrFallbackEpoch,
+      classes,
+      attrs,
+      checkId,
+      checkAttrFallback,
+      result,
+    };
+  }
+  queryCached(scopeId: bigint, selector: string): readonly bigint[] | BigUint64Array {
+    if (isDynamicSelectorUncacheable(selector)) {
+      return this.read('querySelectorAll', (core) => core.query(scopeId, selector));
+    }
+    const scopeNode = this.nodes.get(scopeId)?.deref();
+    const curSubtreeEpoch = scopeNode ? scopeNode.subtreeStructEpoch : -1;
+    const key = `${scopeId}\0${selector}`;
+    const cached = this.selectorCache.get(key);
+    if (cached !== undefined && this.isSelectorCacheHit(cached, curSubtreeEpoch)) {
+      return cached.result;
+    }
+    const result = Array.from(
+      this.read('querySelectorAll', (core) => core.query(scopeId, selector)),
+    );
+    if (this.selectorCache.size >= 256) this.selectorCache.clear();
+    this.selectorCache.set(key, this.buildSelectorCacheEntry(selector, curSubtreeEpoch, result));
+    return result;
+  }
+  invalidateDocumentLandmarks(): void {
+    this.cachedDocumentElementId = undefined;
+    this.cachedBodyId = undefined;
+    this.cachedHeadId = undefined;
+  }
+  invalidateFocusedCache(): void {
+    this.cachedFocusedId = undefined;
+    this.visualEpoch++;
+  }
+  invalidateActiveModalCache(): void {
+    this.cachedActiveModalId = undefined;
+  }
+  getDocumentElementId(): bigint {
+    if (this.cachedDocumentElementId !== undefined) return this.cachedDocumentElementId;
+    const id = this.read('documentElement', (core) => core.document_element());
+    this.cachedDocumentElementId = id;
+    return id;
+  }
+  getBodyId(): bigint | null {
+    if (this.cachedBodyId !== undefined) return this.cachedBodyId;
+    const docEl = this.wrap(this.getDocumentElementId());
+    const found = docEl.querySelector('body');
+    this.cachedBodyId = found ? found.coreId : null;
+    return this.cachedBodyId;
+  }
+  getHeadId(): bigint | null {
+    if (this.cachedHeadId !== undefined) return this.cachedHeadId;
+    const docEl = this.wrap(this.getDocumentElementId());
+    const found = docEl.querySelector('head');
+    this.cachedHeadId = found ? found.coreId : null;
+    return this.cachedHeadId;
+  }
+  hasActiveFocus(): boolean {
+    return this.cachedFocusedId !== 0n;
+  }
+  getFocusedId(): bigint {
+    if (this.cachedFocusedId !== undefined) {
+      return this.cachedFocusedId;
+    }
+    const id = this.read('focused', (core) => core.focused());
+    this.cachedFocusedId = id;
+    return id;
+  }
+  private syncCoreFocusAfterResolve(): void {
+    if (this.disposed || this.cachedFocusedId === undefined || this.cachedFocusedId === 0n) return;
+    const coreFocused = this.read('focused', (core) => core.focused());
+    if (coreFocused === 0n) {
+      this.focus(null);
+    } else if (coreFocused !== this.cachedFocusedId) {
+      this.cachedFocusedId = coreFocused;
+    }
   }
   constructor(
     readonly core: UiDocument,
@@ -404,10 +803,10 @@ export class BlitzDocument {
       throw new UiDomError(operation, cause);
     }
   }
-  wrap(id: bigint): UiNode {
+  wrap(id: bigint, knownType?: number, knownTag?: string, knownShadowHost?: boolean): UiNode {
     const existing = this.nodes.get(id)?.deref();
     if (existing) return existing;
-    const type = this.read('nodeType', (core) => core.node_type(id));
+    const type = knownType ?? this.read('nodeType', (core) => core.node_type(id));
     const node =
       type === 9
         ? new UiDocumentNode(this, id)
@@ -415,25 +814,36 @@ export class BlitzDocument {
           ? this.customElements.create(
               this,
               id,
-              this.read('localName', (core) => core.tag_name(id)),
+              knownTag ?? this.read('localName', (core) => core.tag_name(id)),
             )
           : type === 11
-            ? this.core.shadow_host(id) === 0n
+            ? (knownShadowHost !== undefined ? !knownShadowHost : this.core.shadow_host(id) === 0n)
               ? new UiFragment(this, id)
               : new UiShadowRoot(this, id)
             : new UiNode(this, id);
+    node.primeNodeType(type);
     this.nodes.set(id, new WeakRef(node));
     this.nodeFinalizer?.register(node, id);
     return node;
   }
   focused(): UiElement | null {
-    const id = this.read('focused', (core) => core.focused());
+    const id = this.getFocusedId();
     if (id === 0n) return null;
     const element = this.wrap(id) as UiElement;
     return ['html', 'body'].includes(element.localName) && element.tabIndex < 0 ? null : element;
   }
   activeModal(): UiElement | null {
+    if (
+      this.cachedActiveModalId !== undefined &&
+      this.cachedActiveModalLayoutEpoch === this.layoutEpoch
+    ) {
+      return this.cachedActiveModalId === 0n
+        ? null
+        : (this.wrap(this.cachedActiveModalId) as UiElement);
+    }
     const id = this.read('activeModal', (core) => core.active_modal());
+    this.cachedActiveModalId = id;
+    this.cachedActiveModalLayoutEpoch = this.layoutEpoch;
     return id === 0n ? null : (this.wrap(id) as UiElement);
   }
   focus(element: UiElement | null, source: FocusSource = 'script'): boolean {
@@ -445,12 +855,14 @@ export class BlitzDocument {
     if (element && !this.read('focus', (core) => core.can_focus(element.coreId))) return false;
     if (previous === element) {
       this.read('focus', (core) => core.focus(element?.coreId ?? 0n, source === 'pointer'));
+      this.invalidateFocusedCache();
       return this.focused() === element;
     }
     this.bumpLayoutMutationEpoch();
     const revision = ++this.focusRevision;
     if (previous) {
       this.read('focus', (core) => core.focus(0n, source === 'pointer'));
+      this.cachedFocusedId = 0n;
       this.notifyFocus();
       if (this.disposed) return true;
       previous.dispatchEvent(new UiEvent('blur', { composed: true, relatedTarget: element }));
@@ -467,8 +879,13 @@ export class BlitzDocument {
     // A callback-directed focus is accepted: interactive validation must not
     // overwrite it by moving on to another invalid field.
     if (revision !== this.focusRevision) return true;
-    if (element && isInert(element)) return false;
-    this.read('focus', (core) => core.focus(element?.coreId ?? 0n, source === 'pointer'));
+    if (!element) {
+      this.visualEpoch++;
+      return true;
+    }
+    if (isInert(element)) return false;
+    this.read('focus', (core) => core.focus(element.coreId, source === 'pointer'));
+    this.invalidateFocusedCache();
     const current = this.focused();
     const accepted = current === element;
     if (current) {
@@ -490,26 +907,66 @@ export class BlitzDocument {
       if (this.focusListeners.has(listener)) listener();
     }
   }
-  /** Mutations can detach or disable an editor without dispatching a blur event. */
-  reconcileFocus(): void {
-    this.markCanvasesDirty();
-    this.customElements.reconcile();
+  /** Mutations can detach, hide, or disable a focused control without dispatching a blur event. */
+  reconcileFocus(scope?: UiNode, checkCoreEligibility = false): void {
+    if (scope === undefined) {
+      this.markCanvasesDirty();
+      this.customElements.reconcile();
+    }
+    if (this.cachedFocusedId === 0n) return;
     const current = this.focused();
-    if (current && (!current.isConnected || current.disabled || isInert(current))) this.focus(null);
-    else this.notifyFocus();
+    if (!current) return;
+    if (
+      scope !== undefined &&
+      !isComposedInclusiveAncestor(scope, current) &&
+      !(scope instanceof UiElement && (scope.localName === 'style' || scope.localName === 'link'))
+    ) {
+      return;
+    }
+    if (
+      !current.isConnected ||
+      current.disabled ||
+      isInert(current) ||
+      (checkCoreEligibility &&
+        !this.read('reconcileFocus', (core) => core.can_focus(current.coreId)))
+    ) {
+      this.focus(null);
+    } else if (scope === undefined) {
+      this.notifyFocus();
+    }
   }
   markDetachedDirty(): void {
     this.detachedDirty = true;
+    this.detachedMutationCount++;
+  }
+  markGcDetachedDirty(): void {
+    this.gcDetachedDirty = true;
   }
   isDetachedDirty(): boolean {
     return this.detachedDirty;
   }
+  /** Throttled automatic per-frame sweep used by `paintIntoKernel` to avoid serializing
+   *  the full live-node set every few frames during active gameplay. */
+  collectAuto(): number {
+    if (!this.detachedDirty && !this.gcDetachedDirty) {
+      return 0;
+    }
+    if (this.detachedMutationCount < 128 && ++this.autoCollectCooldown < 256) {
+      return 0;
+    }
+    return this.collect(false);
+  }
   /** Called at the App frame boundary, after all script mutations have returned. */
   collect(force = false): number {
     if (!force && this.nodeFinalizer !== null && !this.detachedDirty) {
-      return 0;
+      if (!this.gcDetachedDirty) return 0;
+      if (++this.gcCollectCooldown < 32) return 0;
     }
     this.detachedDirty = false;
+    this.detachedMutationCount = 0;
+    this.autoCollectCooldown = 0;
+    this.gcDetachedDirty = false;
+    this.gcCollectCooldown = 0;
     const coreAny = this.core as unknown as { has_detached_candidates?: () => boolean };
     const hasDetached = coreAny.has_detached_candidates;
     if (
@@ -573,6 +1030,46 @@ export class UiNode {
   private cachedNodeType: number | undefined;
   private textCache: string | undefined;
   private textCacheEpoch = -1;
+  protected knownLeafText = false;
+  private cachedParentId: bigint | undefined;
+  private cachedParentEpoch = -1;
+  private cachedIsConnected = false;
+  private cachedIsConnectedEpoch = -1;
+  /** Package-internal: Monotonic structural mutation counter for this node's subtree. */
+  subtreeStructEpoch = 0;
+  /** Package-internal: Increments `subtreeStructEpoch` for this node and all connected ancestors. */
+  bumpSubtreeStructEpoch(): void {
+    for (let anc: UiNode | null = this; anc !== null; anc = anc.parentNode) {
+      anc.subtreeStructEpoch++;
+    }
+  }
+  /** Package-internal: Clears cached `textContent` on this node and its ancestors without global epoch wipe. */
+  clearAncestorTextCaches(): void {
+    if (!this.realm.hasTextCacheUsed) return;
+    for (let anc: UiNode | null = this; anc !== null; anc = anc.parentNode) {
+      anc.clearLocalTextCache();
+    }
+  }
+  /** Package-internal: Updates the JS topology mirror when this node's parent changes. */
+  setCachedParentId(parentId: bigint, knownConnected?: boolean): void {
+    this.cachedParentId = parentId;
+    this.cachedParentEpoch = this.realm.topologyEpoch;
+    if (knownConnected !== undefined) {
+      this.cachedIsConnected = knownConnected;
+      this.cachedIsConnectedEpoch = this.realm.connectMutationEpoch;
+    } else {
+      this.cachedIsConnectedEpoch = -1;
+    }
+  }
+  /** Package-internal: Marks that this node's children changed structurally so leaf-text fast path resets. */
+  invalidateLeafTextState(): void {
+    this.knownLeafText = false;
+  }
+  /** Package-internal: Clears only this node's cached textContent without wiping unrelated siblings. */
+  clearLocalTextCache(): void {
+    this.textCache = undefined;
+    this.textCacheEpoch = -1;
+  }
   constructor(
     readonly realm: BlitzDocument,
     readonly coreId: bigint,
@@ -582,6 +1079,10 @@ export class UiNode {
   }
   get ownerDocument(): UiDocumentNode | null {
     return this.nodeType === 9 ? null : this.realm.root;
+  }
+  /** Package-internal: Seeds the immutable DOM nodeType to avoid an initial core.node_type roundtrip. */
+  primeNodeType(type: number): void {
+    this.cachedNodeType = type;
   }
   get nodeType(): number {
     if (this.cachedNodeType !== undefined) return this.cachedNodeType;
@@ -599,7 +1100,15 @@ export class UiNode {
           : '#text';
   }
   get parentNode(): UiNode | null {
-    const id = this.read('parentNode', (core) => core.parent(this.coreId));
+    const epoch = this.realm.topologyEpoch;
+    let id: bigint;
+    if (this.cachedParentEpoch === epoch && this.cachedParentId !== undefined) {
+      id = this.cachedParentId;
+    } else {
+      id = this.read('parentNode', (core) => core.parent(this.coreId));
+      this.cachedParentId = id;
+      this.cachedParentEpoch = epoch;
+    }
     return id === 0n ? null : this.realm.wrap(id);
   }
   get parentElement(): UiElement | null {
@@ -649,7 +1158,20 @@ export class UiNode {
     return children[children.indexOf(this) - 1] ?? null;
   }
   get isConnected(): boolean {
-    return this.getRootNode({ composed: true }) === this.realm.root;
+    const epoch = this.realm.connectMutationEpoch;
+    if (this.cachedIsConnectedEpoch === epoch) return this.cachedIsConnected;
+    let cur: UiNode | null = this;
+    let connected = false;
+    while (cur !== null) {
+      if (cur === this.realm.root) {
+        connected = true;
+        break;
+      }
+      cur = cur instanceof UiShadowRoot ? cur.host : cur.parentNode;
+    }
+    this.cachedIsConnected = connected;
+    this.cachedIsConnectedEpoch = epoch;
+    return connected;
   }
   get textContent(): string {
     if (this.textCacheEpoch === this.realm.textMutationEpoch && this.textCache !== undefined) {
@@ -658,52 +1180,88 @@ export class UiNode {
     const text = this.read('textContent', (core) => core.text_content(this.coreId));
     this.textCache = text;
     this.textCacheEpoch = this.realm.textMutationEpoch;
+    this.realm.markTextCacheUsed();
     return text;
+  }
+  private checkPortableTextContent(nextText: string): void {
+    if (!this.realm.portableCheck) return;
+    if (this instanceof UiElement && this.localName === 'style') {
+      checkCss(nextText, 'textContent');
+    } else if (this.parentElement?.localName === 'style') {
+      checkCss(
+        this.parentElement.childNodes
+          .map((node) => (node === this ? nextText : node.textContent))
+          .join(''),
+        'textContent',
+      );
+    }
+  }
+  private finishLeafTextContentUpdate(nextText: string): void {
+    if (this.cachedParentId !== 0n) this.realm.bumpLayoutMutationEpoch();
+    this.textCache = nextText;
+    this.textCacheEpoch = this.realm.textMutationEpoch;
+    if (this.realm.hasTextCacheUsed) this.parentNode?.clearAncestorTextCaches();
+  }
+  private finishStructuralTextContentUpdate(nextText: string): void {
+    const connected = this.isConnected;
+    if (connected) this.realm.bumpLayoutMutationEpoch();
+    this.bumpSubtreeStructEpoch();
+    this.realm.bumpBulkTopologyEpoch();
+    this.textCache = nextText;
+    this.textCacheEpoch = this.realm.textMutationEpoch;
+    this.parentNode?.clearAncestorTextCaches();
+    if (connected) {
+      this.realm.bumpSelectorEpoch('struct');
+      this.realm.reconcileFocus();
+    }
   }
   set textContent(value: string | null) {
     const nextText = value ?? '';
     if (this.textCacheEpoch === this.realm.textMutationEpoch && this.textCache === nextText) {
       return;
     }
-    if (this.realm.portableCheck) {
-      if (this instanceof UiElement && this.localName === 'style')
-        checkCss(nextText, 'textContent');
-      else if (this.parentElement?.localName === 'style') {
-        checkCss(
-          this.parentElement.childNodes
-            .map((node) => (node === this ? nextText : node.textContent))
-            .join(''),
-          'textContent',
-        );
-      }
-    }
-    this.setTextContentAndTrackDetached(nextText);
-    this.realm.bumpTextMutationEpoch();
-    this.textCache = nextText;
-    this.textCacheEpoch = this.realm.textMutationEpoch;
-    this.realm.reconcileFocus();
-  }
-  private setTextContentAndTrackDetached(nextText: string): void {
-    const isContainer = this instanceof UiElement || this instanceof UiFragment;
-    if (!isContainer || this.realm.isDetachedDirty()) {
+    this.checkPortableTextContent(nextText);
+    const nodeType = this.nodeType;
+    const isContainer = nodeType === 1 || nodeType === 11;
+    if (nodeType === 3 || (isContainer && this.knownLeafText && nextText !== '')) {
       this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
+      this.finishLeafTextContentUpdate(nextText);
       return;
+    }
+    const inPlaceLeaf = this.setTextContentAndTrackDetached(nextText);
+    if (isContainer) this.knownLeafText = nextText !== '';
+    if (inPlaceLeaf) {
+      this.finishLeafTextContentUpdate(nextText);
+      return;
+    }
+    this.finishStructuralTextContentUpdate(nextText);
+  }
+  private setTextContentAndTrackDetached(nextText: string): boolean {
+    const isContainer = this instanceof UiElement || this instanceof UiFragment;
+    if (!isContainer) {
+      this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
+      return false;
     }
     if (nextText === '') {
       this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
       this.realm.markDetachedDirty();
-      return;
+      return false;
     }
     const prevChildren = this.realm.read('textContent', (core) => core.children(this.coreId));
     this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
+    if (prevChildren.length === 0) {
+      return true;
+    }
     if (prevChildren.length !== 1) {
       this.realm.markDetachedDirty();
-      return;
+      return false;
     }
     const afterChildren = this.realm.read('textContent', (core) => core.children(this.coreId));
     if (afterChildren.length !== 1 || afterChildren[0] !== prevChildren[0]) {
       this.realm.markDetachedDirty();
+      return false;
     }
+    return true;
   }
   getRootNode(options: GetRootNodeOptions = {}): UiNode {
     let root: UiNode = this;
@@ -719,7 +1277,7 @@ export class UiNode {
   }
   querySelectorAll(selector: string): UiElement[] {
     return Array.from(
-      this.read('querySelectorAll', (core) => core.query(this.coreId, selector)),
+      this.realm.queryCached(this.coreId, selector),
       (id) => this.realm.wrap(id) as UiElement,
     );
   }
@@ -731,6 +1289,49 @@ export class UiNode {
   appendChild<T extends UiNode>(node: T): T {
     return this.insertBefore(node, null);
   }
+  private validatePortableStyleInsert(node: UiNode, before: UiNode | null): void {
+    if (!this.realm.portableCheck || !(this instanceof UiElement) || this.localName !== 'style') {
+      return;
+    }
+    const children = this.childNodes.filter((child) => child !== node);
+    const position = before === null ? children.length : children.indexOf(before);
+    children.splice(Math.max(position, 0), 0, node);
+    checkCss(children.map((child) => child.textContent).join(''), 'insertBefore:style');
+  }
+
+  private applyPostInsertInvalidations(
+    node: UiNode,
+    oldParent: UiNode | null,
+    wasConnected: boolean,
+    parentConnected: boolean,
+  ): void {
+    const isElement = node.nodeType === UiNode.ELEMENT_NODE;
+    oldParent?.invalidateLeafTextState();
+    this.invalidateLeafTextState();
+    if (
+      this.coreId === this.realm.root.coreId ||
+      this.coreId === this.realm.getDocumentElementId()
+    ) {
+      this.realm.invalidateDocumentLandmarks();
+    }
+    if (oldParent !== null) {
+      oldParent.clearAncestorTextCaches();
+      if (isElement) oldParent.bumpSubtreeStructEpoch();
+    }
+    this.clearAncestorTextCaches();
+    if (isElement) this.bumpSubtreeStructEpoch();
+    const touchedDocument = parentConnected || wasConnected;
+    if (touchedDocument) {
+      if (isElement) {
+        this.realm.bumpSelectorEpoch('struct');
+        this.realm.markCanvasesDirty();
+      }
+      this.realm.bumpLayoutMutationEpoch();
+    }
+    this.realm.markDetachedDirty();
+    if (touchedDocument) this.realm.customElements.reconcile();
+  }
+
   insertBefore<T extends UiNode>(node: T, before: UiNode | null): T {
     if (node.realm !== this.realm || (before && before.realm !== this.realm)) {
       throw new UiDomError(
@@ -738,22 +1339,20 @@ export class UiNode {
         'Cross-document adoption is outside the portable UI subset',
       );
     }
-    if (this.realm.portableCheck && this instanceof UiElement && this.localName === 'style') {
-      const children = this.childNodes.filter((child) => child !== node);
-      const position = before === null ? children.length : children.indexOf(before);
-      children.splice(Math.max(position, 0), 0, node);
-      checkCss(children.map((child) => child.textContent).join(''), 'insertBefore:style');
-    }
+    this.validatePortableStyleInsert(node, before);
     if (node instanceof UiFragment && !(node instanceof UiShadowRoot)) {
       for (const child of node.childNodes) this.insertBefore(child, before);
-    } else
-      this.read('insertBefore', (core) =>
-        core.insert(this.coreId, node.coreId, before?.coreId ?? 0n),
-      );
-    this.realm.bumpTextMutationEpoch();
-    this.realm.markDetachedDirty();
-    this.realm.markCanvasesDirty();
-    this.realm.customElements.reconcile();
+      return node;
+    }
+    const oldParent = node.parentNode;
+    const wasConnected = Boolean(oldParent?.isConnected);
+    const parentConnected = this.isConnected;
+    this.read('insertBefore', (core) =>
+      core.insert(this.coreId, node.coreId, before?.coreId ?? 0n),
+    );
+    this.realm.bumpConnectEpoch();
+    node.setCachedParentId(this.coreId, parentConnected);
+    this.applyPostInsertInvalidations(node, oldParent, wasConnected, parentConnected);
     return node;
   }
   append(...nodes: (UiNode | string)[]): void {
@@ -783,10 +1382,29 @@ export class UiNode {
     this.append(...nodes);
   }
   remove(): void {
+    const prevParent = this.parentNode;
+    const wasConnected = Boolean(prevParent?.isConnected);
+    const isElement = this.nodeType === UiNode.ELEMENT_NODE;
     this.read('remove', (core) => core.remove(this.coreId));
-    this.realm.bumpTextMutationEpoch();
+    this.realm.bumpConnectEpoch();
+    this.setCachedParentId(0n, false);
+    prevParent?.invalidateLeafTextState();
+    if (
+      prevParent === this.realm.root ||
+      (prevParent !== null && prevParent.coreId === this.realm.getDocumentElementId())
+    ) {
+      this.realm.invalidateDocumentLandmarks();
+    }
+    if (prevParent !== null) {
+      prevParent.clearAncestorTextCaches();
+      if (isElement) prevParent.bumpSubtreeStructEpoch();
+    }
+    if (wasConnected) {
+      if (isElement) this.realm.bumpSelectorEpoch('struct');
+      this.realm.bumpLayoutMutationEpoch();
+      this.realm.reconcileFocus();
+    }
     this.realm.markDetachedDirty();
-    this.realm.reconcileFocus();
   }
   before(...nodes: (UiNode | string)[]): void {
     const parent = this.parentNode;
@@ -1089,23 +1707,28 @@ class UiDocumentNode extends UiNode {
   }
 
   get documentElement(): UiElement {
-    return this.realm.wrap(
-      this.read('documentElement', (core) => core.document_element()),
-    ) as UiElement;
+    return this.realm.wrap(this.realm.getDocumentElementId()) as UiElement;
   }
   get body(): UiElement | null {
-    return this.querySelector('body');
+    const id = this.realm.getBodyId();
+    return id === null ? null : (this.realm.wrap(id) as UiElement);
   }
   get head(): UiElement | null {
-    return this.querySelector('head');
+    const id = this.realm.getHeadId();
+    return id === null ? null : (this.realm.wrap(id) as UiElement);
   }
   get activeElement(): UiElement | null {
-    const id = this.read('activeElement', (core) => core.focused());
+    const id = this.realm.getFocusedId();
     if (id === 0n) return this.body;
     let active = this.realm.wrap(id) as UiElement;
     for (let root = active.getRootNode(); root instanceof UiShadowRoot; root = active.getRootNode())
       active = root.host;
     return active;
+  }
+  override querySelector(selector: string): UiElement | null {
+    if (selector === 'body') return this.body;
+    if (selector === 'head') return this.head;
+    return super.querySelector(selector);
   }
   createElement(tag: string): UiElement {
     const name = String(tag).toLowerCase();
@@ -1128,25 +1751,36 @@ class UiDocumentNode extends UiNode {
       ]);
     }
     const id = this.read('createElement', (core) => core.create_element(String(tag)));
-    this.realm.markDetachedDirty();
-    return this.realm.wrap(id) as UiElement;
+    this.realm.markGcDetachedDirty();
+    const el = this.realm.wrap(id, 1, name) as UiElement;
+    el.setCachedParentId(0n, false);
+    el.primeTagIdentity(name, HTML_NAMESPACE);
+    return el;
   }
   createElementNS(namespace: string | null, tag: string): UiElement {
     const id = this.read('createElementNS', (core) =>
       core.create_element_ns(namespace, String(tag)),
     );
-    this.realm.markDetachedDirty();
-    return this.realm.wrap(id) as UiElement;
+    this.realm.markGcDetachedDirty();
+    const localTag = namespace === HTML_NAMESPACE ? String(tag).toLowerCase() : String(tag);
+    const el = this.realm.wrap(id, 1, localTag) as UiElement;
+    el.setCachedParentId(0n, false);
+    el.primeTagIdentity(localTag, namespace ?? null);
+    return el;
   }
   createTextNode(text: string): UiNode {
     const id = this.read('createTextNode', (core) => core.create_text(String(text)));
-    this.realm.markDetachedDirty();
-    return this.realm.wrap(id);
+    this.realm.markGcDetachedDirty();
+    const node = this.realm.wrap(id, 3);
+    node.setCachedParentId(0n, false);
+    return node;
   }
   createDocumentFragment(): UiFragment {
     const id = this.read('createDocumentFragment', (core) => core.create_fragment());
-    this.realm.markDetachedDirty();
-    return this.realm.wrap(id) as UiFragment;
+    this.realm.markGcDetachedDirty();
+    const frag = this.realm.wrap(id, 11, undefined, false) as UiFragment;
+    frag.setCachedParentId(0n, false);
+    return frag;
   }
   importNode(node: UiNode, deep = false): UiNode {
     if (node.realm !== this.realm)
@@ -1154,8 +1788,19 @@ class UiDocumentNode extends UiNode {
     return node.cloneNode(deep);
   }
   getElementById(id: string): UiElement | null {
-    return this.querySelectorAll('[id]').find((node) => node.id === id) ?? null;
+    return lookupById(this, id);
   }
+}
+
+function lookupById(scope: UiNode, id: string): UiElement | null {
+  if (!id) return null;
+  const nodes = scope.querySelectorAll('[id]');
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (!node) continue;
+    if (node.id === id) return node;
+  }
+  return null;
 }
 
 class UiFragment extends UiNode {
@@ -1165,18 +1810,26 @@ class UiFragment extends UiNode {
   set innerHTML(html: string) {
     if (this.realm.portableCheck) checkHtml(String(html), 'innerHTML');
     this.read('innerHTML', (core) => core.set_inner_html(this.coreId, String(html)));
+    this.invalidateLeafTextState();
+    this.bumpSubtreeStructEpoch();
+    this.realm.bumpBulkTopologyEpoch();
     this.realm.bumpTextMutationEpoch();
     this.realm.markDetachedDirty();
     this.realm.reconcileFocus();
   }
   getElementById(id: string): UiElement | null {
-    return this.querySelectorAll('[id]').find((node) => node.id === id) ?? null;
+    return lookupById(this, id);
   }
 }
 
 export class UiShadowRoot extends UiFragment {
   readonly mode = 'open';
   private readonly adoptedStyles = new AdoptedStyleSheets();
+  private cachedHostId: bigint | undefined;
+  /** Package-internal: Records the immutable shadow host identity. */
+  setCachedHostId(hostId: bigint): void {
+    this.cachedHostId = hostId;
+  }
   get adoptedStyleSheets(): UiStyleSheet[] {
     return this.adoptedStyles.sheets;
   }
@@ -1185,10 +1838,13 @@ export class UiShadowRoot extends UiFragment {
   }
 
   get host(): UiElement {
-    return this.realm.wrap(this.read('host', (core) => core.shadow_host(this.coreId))) as UiElement;
+    if (this.cachedHostId === undefined) {
+      this.cachedHostId = this.read('host', (core) => core.shadow_host(this.coreId));
+    }
+    return this.realm.wrap(this.cachedHostId) as UiElement;
   }
   get activeElement(): UiElement | null {
-    const id = this.read('activeElement', (core) => core.focused());
+    const id = this.realm.getFocusedId();
     if (id === 0n) return null;
     let active = this.realm.wrap(id) as UiElement;
     for (;;) {
@@ -1202,10 +1858,19 @@ export class UiShadowRoot extends UiFragment {
 
 const attributeName = (name: string): string =>
   `data-${name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
-const cssName = (name: string): string =>
-  name.startsWith('--') ? name : name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
 const validNumber = (value: string): boolean =>
   /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(value) && Number.isFinite(Number(value));
+
+function isComposedInclusiveAncestor(ancestor: UiNode, descendant: UiNode): boolean {
+  for (
+    let cur: UiNode | null = descendant;
+    cur !== null;
+    cur = cur instanceof UiShadowRoot ? cur.host : cur.parentNode
+  ) {
+    if (cur === ancestor) return true;
+  }
+  return false;
+}
 
 /** Inertness follows the composed ancestry while the attribute remains native DOM state. */
 export function isInert(node: UiNode | null): boolean {
@@ -1338,6 +2003,289 @@ function isNonVisualMetadataAttr(attribute: string): boolean {
   return NON_VISUAL_METADATA_ATTRS.has(attribute);
 }
 
+interface SimpleCompoundSelector {
+  readonly tagLower: string | null;
+  readonly id: string | null;
+  readonly classes: readonly string[];
+  readonly attrs: readonly (readonly [string, string | null])[];
+}
+
+const FAST_MATCHES_CACHE = new Map<string, readonly SimpleCompoundSelector[] | null>();
+
+function parseSimpleSelectorList(selector: string): readonly SimpleCompoundSelector[] | null {
+  const cached = FAST_MATCHES_CACHE.get(selector);
+  if (cached !== undefined) return cached;
+  const parsed = parseSimpleSelectorListUncached(selector);
+  if (FAST_MATCHES_CACHE.size >= 256) FAST_MATCHES_CACHE.clear();
+  FAST_MATCHES_CACHE.set(selector, parsed);
+  return parsed;
+}
+
+const DISALLOWED_SIMPLE_SELECTOR_OUTSIDE_BRACKET_RE = /[:\\|>+~*()\]"']/;
+
+function splitSimpleSelectorParts(trimmed: string): string[] | null {
+  const parts: string[] = [];
+  let start = 0;
+  let inBracket = false;
+  let quote = '';
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed.charAt(i);
+    if (ch === '\\') return null;
+    if (quote) {
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (inBracket) {
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === ']') inBracket = false;
+      continue;
+    }
+    if (ch === '[') inBracket = true;
+    else if (ch === ',') {
+      parts.push(trimmed.slice(start, i));
+      start = i + 1;
+    } else if (DISALLOWED_SIMPLE_SELECTOR_OUTSIDE_BRACKET_RE.test(ch)) {
+      return null;
+    }
+  }
+  if (inBracket || quote) return null;
+  parts.push(trimmed.slice(start));
+  return parts;
+}
+
+function parseSimpleAttrToken(inner: string): readonly [string, string | null] | null {
+  const presence = /^([A-Za-z_-][A-Za-z0-9_-]*)$/.exec(inner);
+  if (presence?.[1]) return [presence[1].toLowerCase(), null];
+  const eq =
+    /^([A-Za-z_-][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z_][A-Za-z0-9_-]*))$/.exec(
+      inner,
+    );
+  if (!eq?.[1]) return null;
+  return [eq[1].toLowerCase(), eq[2] ?? eq[3] ?? eq[4] ?? ''];
+}
+
+function parseSimpleCompoundSelector(raw: string): SimpleCompoundSelector | null {
+  if (!raw) return null;
+  let pos = 0;
+  let tagLower: string | null = null;
+  let id: string | null = null;
+  const classes: string[] = [];
+  const attrs: (readonly [string, string | null])[] = [];
+  const tagMatch = /^[A-Za-z][A-Za-z0-9_-]*/.exec(raw);
+  if (tagMatch) {
+    tagLower = tagMatch[0].toLowerCase();
+    pos = tagMatch[0].length;
+  }
+  while (pos < raw.length) {
+    const ch = raw.charAt(pos);
+    if (ch === '#') {
+      const m = /^#((?:--|-?[A-Za-z_])[A-Za-z0-9_-]*)/.exec(raw.slice(pos));
+      if (!m?.[1] || (id !== null && id !== m[1])) return null;
+      id = m[1];
+      pos += m[0].length;
+    } else if (ch === '.') {
+      const m = /^\.((?:--|-?[A-Za-z_])[A-Za-z0-9_-]*)/.exec(raw.slice(pos));
+      if (!m?.[1]) return null;
+      classes.push(m[1]);
+      pos += m[0].length;
+    } else if (ch === '[') {
+      const closeIdx = raw.indexOf(']', pos + 1);
+      if (closeIdx < 0) return null;
+      const parsedAttr = parseSimpleAttrToken(raw.slice(pos + 1, closeIdx).trim());
+      if (!parsedAttr) return null;
+      attrs.push(parsedAttr);
+      pos = closeIdx + 1;
+    } else {
+      return null;
+    }
+  }
+  const hasAnyToken = Boolean(tagLower || id || classes.length > 0 || attrs.length > 0);
+  return hasAnyToken ? { tagLower, id, classes, attrs } : null;
+}
+
+function parseSimpleSelectorListUncached(
+  selector: string,
+): readonly SimpleCompoundSelector[] | null {
+  const trimmed = selector.trim();
+  if (!trimmed) return null;
+  const parts = splitSimpleSelectorParts(trimmed);
+  if (!parts) return null;
+  const compounds: SimpleCompoundSelector[] = [];
+  for (let p = 0; p < parts.length; p++) {
+    const compound = parseSimpleCompoundSelector((parts[p] ?? '').trim());
+    if (!compound) return null;
+    compounds.push(compound);
+  }
+  return compounds;
+}
+
+function isAsciiWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 12 || code === 13;
+}
+
+const EMPTY_CLASS_TOKENS: readonly string[] = Object.freeze([]);
+
+function tokenizeClassAttr(raw: string | null): string[] {
+  if (!raw) return [];
+  const len = raw.length;
+  const out: string[] = [];
+  let i = 0;
+  while (i < len) {
+    while (i < len && isAsciiWhitespace(raw.charCodeAt(i))) i++;
+    if (i >= len) break;
+    const start = i;
+    while (i < len && !isAsciiWhitespace(raw.charCodeAt(i))) i++;
+    const tok = raw.slice(start, i);
+    if (out.indexOf(tok) === -1) out.push(tok);
+  }
+  return out;
+}
+
+export function validateClassToken(token: string): void {
+  const len = token.length;
+  if (len === 0) throw new UiDomError('classList', 'InvalidCharacterError');
+  for (let i = 0; i < len; i++) {
+    if (isAsciiWhitespace(token.charCodeAt(i))) {
+      throw new UiDomError('classList', 'InvalidCharacterError');
+    }
+  }
+}
+
+export function parseStyleDeclarations(
+  cssText: string,
+): Array<{ readonly name: string; readonly important: boolean }> {
+  if (!cssText) return [];
+  const out: Array<{ readonly name: string; readonly important: boolean }> = [];
+  const len = cssText.length;
+  let i = 0;
+  let quote = 0;
+  let parenDepth = 0;
+  let declStart = 0;
+
+  const pushDecl = (end: number) => {
+    let s = declStart;
+    while (s < end && cssText.charCodeAt(s) <= 32) s++;
+    let e = end;
+    while (e > s && cssText.charCodeAt(e - 1) <= 32) e--;
+    if (s >= e) return;
+    const colon = cssText.indexOf(':', s);
+    if (colon === -1 || colon >= e) return;
+    let nameEnd = colon;
+    while (nameEnd > s && cssText.charCodeAt(nameEnd - 1) <= 32) nameEnd--;
+    const rawName = cssText.slice(s, nameEnd);
+    if (!rawName) return;
+    const name = rawName.startsWith('--') ? rawName : rawName.toLowerCase();
+    const valPart = cssText.slice(colon + 1, e);
+    const important = /!\s*important$/i.test(valPart);
+    out.push({ name, important });
+  };
+
+  while (i < len) {
+    const c = cssText.charCodeAt(i);
+    if (quote !== 0) {
+      if (c === 92 /* \ */) {
+        i += 2;
+        continue;
+      }
+      if (c === quote) quote = 0;
+      i++;
+      continue;
+    }
+    if (c === 47 /* / */ && i + 1 < len && cssText.charCodeAt(i + 1) === 42 /* * */) {
+      const close = cssText.indexOf('*/', i + 2);
+      i = close === -1 ? len : close + 2;
+      continue;
+    }
+    if (c === 34 /* " */ || c === 39 /* ' */) {
+      quote = c;
+    } else if (c === 40 /* ( */) {
+      parenDepth++;
+    } else if (c === 41 /* ) */ && parenDepth > 0) {
+      parenDepth--;
+    } else if (c === 59 /* ; */ && parenDepth === 0) {
+      pushDecl(i);
+      declStart = i + 1;
+    }
+    i++;
+  }
+  pushDecl(len);
+  return out;
+}
+
+function classListContains(classAttr: string, token: string): boolean {
+  let idx = classAttr.indexOf(token);
+  while (idx >= 0) {
+    const beforeOk = idx === 0 || isAsciiWhitespace(classAttr.charCodeAt(idx - 1));
+    const end = idx + token.length;
+    const afterOk = end === classAttr.length || isAsciiWhitespace(classAttr.charCodeAt(end));
+    if (beforeOk && afterOk) return true;
+    idx = classAttr.indexOf(token, idx + 1);
+  }
+  return false;
+}
+
+function matchesCompoundClasses(classAttr: string | null, classes: readonly string[]): boolean {
+  if (!classAttr) return false;
+  for (let j = 0; j < classes.length; j++) {
+    const cls = classes[j];
+    if (cls !== undefined && !classListContains(classAttr, cls)) return false;
+  }
+  return true;
+}
+
+function matchesCompoundAttrs(
+  el: UiElement,
+  attrs: readonly (readonly [string, string | null])[],
+): boolean {
+  for (let j = 0; j < attrs.length; j++) {
+    const attrEntry = attrs[j];
+    if (!attrEntry) continue;
+    const [attrName, expected] = attrEntry;
+    const actual = el.getAttribute(attrName);
+    if (actual === null || (expected !== null && actual !== expected)) return false;
+  }
+  return true;
+}
+
+function tryFastMatchesElement(el: UiElement, selector: string): boolean | undefined {
+  const list = parseSimpleSelectorList(selector);
+  if (list === null) return undefined;
+  let localName: string | undefined;
+  let classAttr: string | null | undefined;
+  let idAttr: string | null | undefined;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (!c) continue;
+    if (c.tagLower !== null) {
+      if (el.namespaceURI !== HTML_NAMESPACE) return undefined;
+      localName ??= el.localName;
+      if (localName !== c.tagLower) continue;
+    }
+    if (c.id !== null) {
+      if (idAttr === undefined) idAttr = el.getAttribute('id');
+      if (idAttr !== c.id) continue;
+    }
+    if (c.classes.length > 0) {
+      if (classAttr === undefined) classAttr = el.getAttribute('class');
+      if (!matchesCompoundClasses(classAttr, c.classes)) continue;
+    }
+    if (matchesCompoundAttrs(el, c.attrs)) return true;
+  }
+  return false;
+}
+
+const FOCUS_SENSITIVE_ATTRS = new Set([
+  'disabled',
+  'hidden',
+  'inert',
+  'style',
+  'class',
+  'open',
+  'id',
+  'tabindex',
+]);
+const FOCUS_SUBTREE_SET_ATTRS = new Set(['hidden', 'style', 'class', 'open', 'id', 'tabindex']);
+
 export class UiElement extends UiNode {
   private resetting = false;
   private dialogReturnValue = '';
@@ -1345,17 +2293,42 @@ export class UiElement extends UiNode {
   private canvasBacking: NativeCanvas2DHandle | undefined;
   private canvasCtx2d: NativeCanvasRenderingContext2D | undefined;
   private attrCache: Map<string, string | null> | undefined;
-  private styleCache: Map<string, string> | undefined;
-  readonly dataset: DOMStringMap;
-  readonly style: CSSStyleDeclaration;
-  readonly classList: DOMTokenList;
+  /* package-internal */
+  styleCache: Map<string, string> | undefined;
+  /* package-internal */
+  styleCacheGroups: Map<string, Set<string>> | undefined;
+  /* package-internal */
+  styleReadCache: Map<string, string> | undefined;
+  /* package-internal */
+  mayHaveImportantStyle = true;
+  private styleDecl: UiStyleDeclaration | undefined;
+  private datasetProxy: DOMStringMap | undefined;
+  private classListObj: UiClassList | undefined;
+  private classTokensAttr: string | null | undefined;
+  private classTokens: string[] | undefined;
+  private cachedLocalName: string | undefined;
+  private cachedNamespaceURI: string | null | undefined;
+  private cachedTagName: string | undefined;
+  private cachedRectEpoch = -1;
+  private cachedRect: [number, number, number, number] | undefined;
+  private cachedComputedStyleEpoch = -1;
+  private cachedComputedStyles: Map<string, string> | undefined;
+  private cachedScrollMetricsEpoch = -1;
+  private cachedScrollMetrics: Float64Array | undefined;
+  private cachedSelectOptionsEpoch = -1;
+  private cachedSelectOptionsTopologyEpoch = -1;
+  private cachedSelectOptions: readonly bigint[] | undefined;
   constructor(document?: BlitzDocument, id?: bigint) {
     const creation = constructingElement;
     const owner = document ?? creation?.[0];
     const node = id ?? creation?.[1];
     if (!owner || node === undefined) throw new TypeError('Illegal HTMLElement constructor');
     super(owner, node);
-    this.dataset = new Proxy({} as DOMStringMap, {
+  }
+  get dataset(): DOMStringMap {
+    let ds = this.datasetProxy;
+    if (ds !== undefined) return ds;
+    ds = new Proxy({} as DOMStringMap, {
       get: (_, name) =>
         typeof name === 'string'
           ? (this.getAttribute(attributeName(name)) ?? undefined)
@@ -1379,132 +2352,229 @@ export class UiElement extends UiNode {
           ),
       getOwnPropertyDescriptor: () => ({ enumerable: true, configurable: true }),
     });
-    const style = {
-      get cssText() {
-        return '';
-      },
-      setProperty: (name: string, value: string | null, priority = '') => {
-        const nextVal = value ?? '';
-        const cacheKey = `${name}\0${priority}`;
-        if (this.styleCache?.get(cacheKey) === nextVal) return;
-        if (this.realm.portableCheck && value)
-          checkCss(
-            `${name}:${value}${priority ? ` !${priority}` : ''}`,
-            'style.setProperty',
-            'declaration',
-          );
-        this.read('style.setProperty', (core) =>
-          core.set_style(this.coreId, name, nextVal, priority),
-        );
-        this.realm.bumpLayoutMutationEpoch();
-        this.styleCache ??= new Map();
-        this.styleCache.set(cacheKey, nextVal);
-        this.attrCache?.delete('style');
-      },
-      getPropertyValue: (name: string) =>
-        this.read('style.getPropertyValue', (core) => core.style_value(this.coreId, name)),
-      removeProperty: (name: string) => {
-        const plainKey = `${name}\0`;
-        const importantKey = `${name}\0important`;
-        if (this.styleCache?.get(plainKey) === '' && !this.styleCache.has(importantKey)) {
-          return '';
+    this.datasetProxy = ds;
+    return ds;
+  }
+  get style(): CSSStyleDeclaration {
+    let s = this.styleDecl;
+    if (s === undefined) {
+      s = new UiStyleDeclaration(this);
+      this.styleDecl = s;
+    }
+    return s as unknown as CSSStyleDeclaration;
+  }
+  get classList(): DOMTokenList {
+    let cl = this.classListObj;
+    if (cl === undefined) {
+      cl = new UiClassList(this);
+      this.classListObj = cl;
+    }
+    return cl as unknown as DOMTokenList;
+  }
+  /* package-internal */
+  getClassTokens(): readonly string[] {
+    const raw = this.getAttribute('class');
+    if (raw === this.classTokensAttr && this.classTokens !== undefined) {
+      return this.classTokens;
+    }
+    const parsed = tokenizeClassAttr(raw);
+    this.classTokensAttr = raw;
+    this.classTokens = parsed;
+    return parsed;
+  }
+  /* package-internal */
+  commitClassTokens(oldTokens: readonly string[], nextTokens: string[]): void {
+    const nextAttr = nextTokens.join(' ');
+    if (this.realm.portableCheck) {
+      const tag = ['input', 'select', 'option'].includes(this.localName) ? this.localName : 'div';
+      checkHtml(
+        `<${tag} class="${escapeAttribute(nextAttr)}">${tag === 'input' ? '' : `</${tag}>`}`,
+        'setAttribute',
+      );
+    }
+    this.read('setAttribute', (core) => core.set_attribute(this.coreId, 'class', nextAttr));
+    this.classTokensAttr = nextAttr;
+    this.classTokens = nextTokens;
+    this.attrCache ??= new Map();
+    this.attrCache.set('class', nextAttr);
+    this.realm.bumpClassTokensChanged(oldTokens, nextTokens);
+    if (this.isConnected) {
+      this.realm.bumpLayoutMutationEpoch();
+      this.realm.reconcileFocus(this, true);
+    } else {
+      this.cachedComputedStyles?.clear();
+    }
+  }
+  private clearReplacedImportantStyle(
+    propKey: string,
+    normPriority: string,
+    nextVal: string,
+  ): string | null {
+    if (normPriority !== '' || nextVal === '' || !this.mayHaveImportantStyle) return null;
+    if (this.getStylePriority(propKey) !== 'important') return null;
+    const prevStyleAttr = this.getAttribute('style') ?? '';
+    this.read('style.setProperty', (core) => core.set_style(this.coreId, propKey, '', ''));
+    return prevStyleAttr;
+  }
+  private restoreIfImportantReplacementRejected(propKey: string, prevStyleAttr: string): boolean {
+    const checkBack = this.read('style.getPropertyValue', (core) =>
+      core.style_value(this.coreId, propKey),
+    );
+    if (checkBack !== '') return false;
+    this.read('setAttribute', (core) => core.set_attribute(this.coreId, 'style', prevStyleAttr));
+    return true;
+  }
+  private bumpStyleMutationEpoch(epochKind: 0 | 1 | 2): void {
+    if (!this.isConnected) {
+      this.cachedComputedStyles?.clear();
+      return;
+    }
+    if (epochKind === 0) this.realm.bumpLayoutMutationEpoch();
+    else if (epochKind === 2) this.realm.bumpTransformStyleEpoch();
+    else this.realm.bumpPaintOnlyStyleEpoch();
+  }
+  private recordStyleCacheWrite(
+    propKey: string,
+    cacheVal: string,
+    conflictGroup: string | null,
+  ): void {
+    let cache = this.styleCache;
+    if (cache === undefined) {
+      cache = new Map();
+      this.styleCache = cache;
+    } else if (conflictGroup === '*') {
+      cache.clear();
+      this.styleCacheGroups?.clear();
+    } else if (conflictGroup !== null) {
+      const groupSet = this.styleCacheGroups?.get(conflictGroup);
+      if (groupSet !== undefined) {
+        for (const other of groupSet) {
+          if (other !== propKey) cache.delete(other);
         }
-        const old = style.getPropertyValue(name);
-        if (old === '') {
-          this.styleCache ??= new Map();
-          this.styleCache.set(plainKey, '');
-          return '';
-        }
-        style.setProperty(name, '');
-        this.styleCache?.delete(importantKey);
-        return old;
-      },
-    };
-    this.style = new Proxy(style, {
-      get: (target, name) =>
-        name === 'cssText'
-          ? (this.getAttribute('style') ?? '')
-          : Reflect.has(target, name)
-            ? Reflect.get(target, name)
-            : typeof name === 'string'
-              ? style.getPropertyValue(cssName(name))
-              : undefined,
-      set: (_, name, value) => {
-        if (typeof name !== 'string') return false;
-        if (name === 'cssText') this.setAttribute('style', String(value));
-        else style.setProperty(cssName(name), String(value));
-        return true;
-      },
-    }) as unknown as CSSStyleDeclaration;
-    const tokens = () => [
-      ...new Set((this.getAttribute('class') ?? '').split(/[\t\n\f\r ]+/).filter(Boolean)),
-    ];
-    const validate = (values: string[]) => {
-      if (values.some((value) => !value || /[\t\n\f\r ]/.test(value)))
-        throw new UiDomError('classList', 'InvalidCharacterError');
-    };
-    const element = this;
-    this.classList = {
-      get length() {
-        return tokens().length;
-      },
-      get value() {
-        return element.className;
-      },
-      set value(value: string) {
-        element.className = String(value);
-      },
-      toString: () => this.className,
-      replace: (oldToken: string, newToken: string) => {
-        validate([oldToken, newToken]);
-        if (!tokens().includes(oldToken)) return false;
-        this.className = [
-          ...new Set(tokens().map((token) => (token === oldToken ? newToken : token))),
-        ].join(' ');
-        return true;
-      },
-      forEach: (
-        callback: (value: string, index: number, list: DOMTokenList) => void,
-        thisArg?: unknown,
-      ) =>
-        tokens().forEach((token, index) => {
-          callback.call(thisArg, token, index, this.classList);
-        }),
-      contains: (token: string) => tokens().includes(token),
-      add: (...values: string[]) => {
-        validate(values);
-        const cur = tokens();
-        if (values.every((v) => cur.includes(v))) return;
-        this.className = [...new Set([...cur, ...values])].join(' ');
-      },
-      remove: (...values: string[]) => {
-        validate(values);
-        const cur = tokens();
-        if (values.every((v) => !cur.includes(v))) return;
-        this.className = cur.filter((token) => !values.includes(token)).join(' ');
-      },
-      toggle: (token: string, force?: boolean) => {
-        validate([token]);
-        const cur = tokens();
-        const has = cur.includes(token);
-        const next = force ?? !has;
-        if (next === has) return next;
-        if (next) this.className = [...cur, token].join(' ');
-        else this.className = cur.filter((t) => t !== token).join(' ');
-        return next;
-      },
-      item: (index: number) => tokens()[index] ?? null,
-      [Symbol.iterator]: () => tokens()[Symbol.iterator](),
-    } as unknown as DOMTokenList;
+        groupSet.clear();
+      }
+    }
+    if (conflictGroup !== null && conflictGroup !== '*') {
+      let groups = this.styleCacheGroups;
+      if (groups === undefined) {
+        groups = new Map();
+        this.styleCacheGroups = groups;
+      }
+      let groupSet = groups.get(conflictGroup);
+      if (groupSet === undefined) {
+        groupSet = new Set();
+        groups.set(conflictGroup, groupSet);
+      }
+      groupSet.add(propKey);
+    }
+    cache.set(propKey, cacheVal);
+    this.styleReadCache?.clear();
+    this.attrCache?.delete('style');
+  }
+  /* package-internal */
+  setStyleFast(
+    propKey: string,
+    rawValue: string | null | undefined,
+    normPriority: string,
+    epochKind: 0 | 1 | 2,
+    focusCheck: boolean,
+    conflictGroup: string | null,
+  ): void {
+    const nextVal =
+      rawValue == null ? '' : typeof rawValue === 'string' ? rawValue : String(rawValue);
+    const cacheVal = normPriority === '' ? nextVal : `\0${nextVal}`;
+    if (this.styleCache?.get(propKey) === cacheVal) return;
+    const realm = this.realm;
+    if (realm.portableCheck && nextVal !== '') {
+      const suffix = normPriority ? ` !${normPriority}` : '';
+      checkCss(`${propKey}:${nextVal}${suffix}`, 'style.setProperty', 'declaration');
+    }
+    if (normPriority === 'important' && nextVal !== '') this.mayHaveImportantStyle = true;
+    const prevStyleAttr = this.clearReplacedImportantStyle(propKey, normPriority, nextVal);
+    if (realm.isDisposed) throw new UiDomError('style.setProperty', 'UI document disposed');
+    try {
+      realm.core.set_style(this.coreId, propKey, nextVal, normPriority);
+    } catch (cause) {
+      throw new UiDomError('style.setProperty', cause);
+    }
+    if (
+      prevStyleAttr !== null &&
+      this.restoreIfImportantReplacementRejected(propKey, prevStyleAttr)
+    ) {
+      return;
+    }
+    this.bumpStyleMutationEpoch(epochKind);
+    this.recordStyleCacheWrite(propKey, cacheVal, conflictGroup);
+    if (focusCheck && this.isConnected) this.realm.reconcileFocus(this, true);
+  }
+  /* package-internal */
+  getStyleFast(propKey: string): string {
+    const cached = this.styleReadCache?.get(propKey);
+    if (cached !== undefined) return cached;
+    const realm = this.realm;
+    if (realm.isDisposed) throw new UiDomError('style.getPropertyValue', 'UI document disposed');
+    let val: string;
+    try {
+      val = realm.core.style_value(this.coreId, propKey);
+    } catch (cause) {
+      throw new UiDomError('style.getPropertyValue', cause);
+    }
+    this.styleReadCache ??= new Map();
+    this.styleReadCache.set(propKey, val);
+    return val;
+  }
+  /* package-internal */
+  getStylePriority(propKey: string): string {
+    const raw = this.getAttribute('style');
+    if (!raw?.includes('!')) return '';
+    const decls = parseStyleDeclarations(raw);
+    let priority = '';
+    for (let i = 0; i < decls.length; i++) {
+      const d = decls[i];
+      if (!d) continue;
+      if (d.name === propKey) {
+        priority = d.important ? 'important' : '';
+      }
+    }
+    return priority;
+  }
+  primeTagIdentity(localName: string, namespaceURI: string | null): void {
+    this.cachedLocalName = localName;
+    this.cachedNamespaceURI = namespaceURI;
+    this.cachedTagName = namespaceURI === HTML_NAMESPACE ? localName.toUpperCase() : localName;
+    this.mayHaveImportantStyle = false;
+  }
+  getComputedStyleValue(property: string): string {
+    const epoch = this.realm.visualStyleEpoch;
+    if (this.cachedComputedStyleEpoch !== epoch) {
+      this.cachedComputedStyles?.clear();
+      this.cachedComputedStyleEpoch = epoch;
+    } else if (this.cachedComputedStyles?.has(property)) {
+      return this.cachedComputedStyles.get(property) ?? '';
+    }
+    const val = this.read('getComputedStyle', (core) => core.computed_style(this.coreId, property));
+    this.cachedComputedStyles ??= new Map();
+    this.cachedComputedStyles.set(property, val);
+    return val;
   }
   get localName(): string {
-    return this.read('localName', (core) => core.tag_name(this.coreId));
+    if (this.cachedLocalName !== undefined) return this.cachedLocalName;
+    const local = this.read('localName', (core) => core.tag_name(this.coreId));
+    this.cachedLocalName = local;
+    return local;
   }
   get namespaceURI(): string | null {
-    return this.read('namespaceURI', (core) => core.namespace_uri(this.coreId)) ?? null;
+    if (this.cachedNamespaceURI !== undefined) return this.cachedNamespaceURI;
+    const ns = this.read('namespaceURI', (core) => core.namespace_uri(this.coreId)) ?? null;
+    this.cachedNamespaceURI = ns;
+    return ns;
   }
   get tagName(): string {
-    return this.namespaceURI === HTML_NAMESPACE ? this.localName.toUpperCase() : this.localName;
+    if (this.cachedTagName !== undefined) return this.cachedTagName;
+    const tag =
+      this.namespaceURI === HTML_NAMESPACE ? this.localName.toUpperCase() : this.localName;
+    this.cachedTagName = tag;
+    return tag;
   }
   getAttribute(name: string): string | null {
     if (isCacheableAttr(name) && this.attrCache?.has(name)) {
@@ -1520,62 +2590,93 @@ export class UiElement extends UiNode {
   getAttributeNames(): string[] {
     return this.read('getAttributeNames', (core) => core.attribute_names(this.coreId));
   }
+  private checkPortableSetAttribute(attribute: string, name: string, strVal: string): void {
+    if (!this.realm.portableCheck) return;
+    if (attribute === 'style') {
+      checkCss(strVal, 'setAttribute:style', 'declarationList');
+      return;
+    }
+    const tag = ['input', 'select', 'option'].includes(this.localName) ? this.localName : 'div';
+    const closeTag = tag === 'input' ? '' : `</${tag}>`;
+    checkHtml(`<${tag} ${name}="${escapeAttribute(strVal)}">${closeTag}`, 'setAttribute');
+  }
+  private readPrevCachedClass(attribute: string): string | null | undefined {
+    if (attribute !== 'class' || !this.attrCache?.has('class')) return undefined;
+    return this.attrCache.get('class') ?? null;
+  }
+  private notifyAttributeEpochs(
+    attribute: string,
+    classVal: string,
+    prevCachedClass: string | null | undefined,
+  ): void {
+    if (attribute === 'id') this.realm.bumpSelectorEpoch('id');
+    else if (attribute === 'class')
+      this.realm.bumpSelectorEpoch('class', classVal, prevCachedClass);
+    else if (attribute !== 'style') this.realm.bumpSelectorEpoch('attr', attribute);
+    if (!isNonVisualMetadataAttr(attribute)) {
+      if (this.isConnected) this.realm.bumpLayoutMutationEpoch();
+      else this.cachedComputedStyles?.clear();
+    }
+  }
+  private syncAttributeCaches(
+    attribute: string,
+    name: string,
+    cacheable: boolean,
+    cachedVal: string | null,
+  ): void {
+    if (cacheable) {
+      this.attrCache ??= new Map();
+      this.attrCache.set(name, cachedVal);
+    } else {
+      this.attrCache?.delete(attribute);
+    }
+    if (attribute === 'style') {
+      this.styleCache?.clear();
+      this.styleCacheGroups?.clear();
+      this.styleReadCache?.clear();
+      this.mayHaveImportantStyle = Boolean(cachedVal?.includes('!'));
+    } else if (attribute === 'class') {
+      this.classTokensAttr = cachedVal === null ? null : undefined;
+      this.classTokens = cachedVal === null ? [] : undefined;
+    } else if (attribute === 'open') {
+      this.realm.invalidateActiveModalCache();
+    }
+  }
+  private reconcileFocusForAttribute(attribute: string, removed: boolean): void {
+    if (!FOCUS_SENSITIVE_ATTRS.has(attribute)) return;
+    if (removed) {
+      this.realm.reconcileFocus(this, true);
+      return;
+    }
+    const needsSubtreeCheck =
+      FOCUS_SUBTREE_SET_ATTRS.has(attribute) ||
+      (attribute === 'disabled' && this.localName === 'fieldset');
+    this.realm.reconcileFocus(this, needsSubtreeCheck);
+  }
   setAttribute(name: string, value: string): void {
     const attribute = name.toLowerCase();
     const strVal = String(value);
     const cacheable = isCacheableAttr(name);
-    if (cacheable && this.attrCache?.get(name) === strVal) {
-      return;
-    }
-    if (this.realm.portableCheck) {
-      if (attribute === 'style') checkCss(strVal, 'setAttribute:style', 'declarationList');
-      else {
-        const tag = ['input', 'select', 'option'].includes(this.localName) ? this.localName : 'div';
-        checkHtml(
-          `<${tag} ${name}="${escapeAttribute(strVal)}">${tag === 'input' ? '' : `</${tag}>`}`,
-          'setAttribute',
-        );
-      }
-    }
+    if (cacheable && this.attrCache?.get(name) === strVal) return;
+    this.checkPortableSetAttribute(attribute, name, strVal);
+    const prevCachedClass = this.readPrevCachedClass(attribute);
     this.read('setAttribute', (core) => core.set_attribute(this.coreId, name, strVal));
-    if (!isNonVisualMetadataAttr(attribute)) {
-      this.realm.bumpLayoutMutationEpoch();
-    }
-    if (cacheable) {
-      this.attrCache ??= new Map();
-      this.attrCache.set(name, strVal);
-    } else {
-      this.attrCache?.delete(attribute);
-    }
-    if (attribute === 'style') this.styleCache?.clear();
+    this.notifyAttributeEpochs(attribute, strVal, prevCachedClass);
+    this.syncAttributeCaches(attribute, name, cacheable, strVal);
     this.resizeCanvasForAttribute(attribute);
-    if (
-      attribute === 'disabled' ||
-      attribute === 'hidden' ||
-      attribute === 'inert' ||
-      attribute === 'style'
-    )
-      this.realm.reconcileFocus();
+    this.reconcileFocusForAttribute(attribute, false);
   }
   removeAttribute(name: string): void {
     const attribute = name.toLowerCase();
     const cacheable = isCacheableAttr(name);
-    if (cacheable && this.attrCache?.has(name) && this.attrCache.get(name) === null) {
-      return;
-    }
-    const hadAttribute = this.canvasBacking && this.hasAttribute(name);
+    if (cacheable && this.attrCache?.has(name) && this.attrCache.get(name) === null) return;
+    const hadAttribute = Boolean(this.canvasBacking) && this.hasAttribute(name);
+    const prevCachedClass = this.readPrevCachedClass(attribute);
     this.read('removeAttribute', (core) => core.set_attribute(this.coreId, name, undefined));
-    if (!isNonVisualMetadataAttr(attribute)) {
-      this.realm.bumpLayoutMutationEpoch();
-    }
-    if (cacheable) {
-      this.attrCache ??= new Map();
-      this.attrCache.set(name, null);
-    } else {
-      this.attrCache?.delete(attribute);
-    }
-    if (attribute === 'style') this.styleCache?.clear();
+    this.notifyAttributeEpochs(attribute, '', prevCachedClass);
+    this.syncAttributeCaches(attribute, name, cacheable, null);
     if (hadAttribute) this.resizeCanvasForAttribute(attribute);
+    this.reconcileFocusForAttribute(attribute, true);
   }
   hasAttribute(name: string): boolean {
     return this.getAttribute(name) !== null;
@@ -1589,6 +2690,8 @@ export class UiElement extends UiNode {
     return next;
   }
   matches(selector: string): boolean {
+    const fast = tryFastMatchesElement(this, selector);
+    if (fast !== undefined) return fast;
     return this.read('matches', (core) => core.matches(this.coreId, selector));
   }
   closest(selector: string): UiElement | null {
@@ -1605,6 +2708,9 @@ export class UiElement extends UiNode {
       else checkHtml(String(html), 'innerHTML', this.localName);
     }
     this.read('innerHTML', (core) => core.set_inner_html(this.coreId, String(html)));
+    this.invalidateLeafTextState();
+    this.bumpSubtreeStructEpoch();
+    this.realm.bumpBulkTopologyEpoch();
     this.realm.bumpTextMutationEpoch();
     this.realm.markDetachedDirty();
     this.realm.reconcileFocus();
@@ -1689,7 +2795,7 @@ export class UiElement extends UiNode {
     const Ctor = this.realm.nativeCanvas;
     if (!Ctor) return null;
     this.canvasBacking = new Ctor(this.width, this.height);
-    this.canvasCtx2d = new NativeCanvasRenderingContext2D(this, this.canvasBacking);
+    this.canvasCtx2d = new NativeCanvasRenderingContext2D(this, this.canvasBacking, Ctor);
     this.realm.registerCanvas(this);
     return this.canvasCtx2d;
   }
@@ -1752,6 +2858,10 @@ export class UiElement extends UiNode {
     }
     const previous = this.realm.focused();
     if (!this.read('showModal', (core) => core.show_modal(this.coreId))) return;
+    this.realm.invalidateActiveModalCache();
+    this.attrCache?.delete('open');
+    this.realm.bumpSelectorEpoch('attr');
+    this.realm.bumpLayoutMutationEpoch();
     if (previous) this.dialogPreviousFocus = new WeakRef(previous);
     this.realm.reconcileFocus();
     if (this.realm.activeModal() !== this || this.realm.focused()) return;
@@ -1901,10 +3011,22 @@ export class UiElement extends UiNode {
     this.toggleAttribute('checked', Boolean(value));
   }
   get options(): UiElement[] {
-    return Array.from(
-      this.read('options', (core) => core.select_options(this.coreId)),
-      (id) => this.realm.wrap(id) as UiElement,
-    );
+    const epoch = this.subtreeStructEpoch;
+    const topologyEpoch = this.realm.topologyEpoch;
+    let ids: readonly bigint[];
+    if (
+      this.cachedSelectOptionsEpoch === epoch &&
+      this.cachedSelectOptionsTopologyEpoch === topologyEpoch &&
+      this.cachedSelectOptions !== undefined
+    ) {
+      ids = this.cachedSelectOptions;
+    } else {
+      ids = Array.from(this.read('options', (core) => core.select_options(this.coreId)));
+      this.cachedSelectOptions = ids;
+      this.cachedSelectOptionsEpoch = epoch;
+      this.cachedSelectOptionsTopologyEpoch = topologyEpoch;
+    }
+    return ids.map((id) => this.realm.wrap(id) as UiElement);
   }
   get tBodies(): UiElement[] {
     return this.localName === 'table'
@@ -2221,7 +3343,14 @@ export class UiElement extends UiNode {
     return this.realm.pointerCapture?.has(this, pointerId) ?? false;
   }
   private scrollMetrics(): Float64Array {
-    return this.read('scroll', (core) => core.scroll_metrics(this.coreId));
+    const epoch = this.realm.rectMutationEpoch;
+    if (this.cachedScrollMetricsEpoch === epoch && this.cachedScrollMetrics !== undefined) {
+      return this.cachedScrollMetrics;
+    }
+    const metrics = this.read('scroll', (core) => core.scroll_metrics(this.coreId));
+    this.cachedScrollMetrics = metrics;
+    this.cachedScrollMetricsEpoch = epoch;
+    return metrics;
   }
   get scrollLeft(): number {
     return this.scrollMetrics()[0] ?? 0;
@@ -2263,20 +3392,14 @@ export class UiElement extends UiNode {
   }
   get offsetParent(): UiElement | null {
     if (!this.isConnected || this.localName === 'body' || this.localName === 'html') return null;
-    const display = this.read('offsetParent.display', (core) =>
-      core.computed_style(this.coreId, 'display'),
-    );
+    const display = this.getComputedStyleValue('display');
     if (display === 'none') return null;
-    const pos = this.read('offsetParent.position', (core) =>
-      core.computed_style(this.coreId, 'position'),
-    );
+    const pos = this.getComputedStyleValue('position');
     if (pos === 'fixed') return null;
     let current = this.parentElement;
     while (current && current.localName !== 'body' && current.localName !== 'html') {
       const node = current;
-      const currentPos = node.read('offsetParent.ancestor', (core) =>
-        core.computed_style(node.coreId, 'position'),
-      );
+      const currentPos = node.getComputedStyleValue('position');
       if (
         (currentPos !== '' && currentPos !== 'static') ||
         node.localName === 'td' ||
@@ -2324,6 +3447,7 @@ export class UiElement extends UiNode {
     this.read('scrollTo', (core) =>
       core.scroll_to(this.coreId, Number.isFinite(left) ? left : 0, Number.isFinite(top) ? top : 0),
     );
+    this.cachedScrollMetricsEpoch = -1;
     if (before[0] !== this.scrollLeft || before[1] !== this.scrollTop) {
       this.realm.bumpLayoutMutationEpoch();
       this.dispatchEvent(new UiEvent('scroll'));
@@ -2355,9 +3479,19 @@ export class UiElement extends UiNode {
     }
   }
   getBoundingClientRect(): DOMRect {
-    const [x = 0, y = 0, width = 0, height = 0] = this.read('getBoundingClientRect', (core) =>
-      core.rect(this.coreId),
-    );
+    const epoch = this.realm.rectMutationEpoch;
+    let coords: [number, number, number, number];
+    if (this.cachedRectEpoch === epoch && this.cachedRect !== undefined) {
+      coords = this.cachedRect;
+    } else {
+      const [rx = 0, ry = 0, rw = 0, rh = 0] = this.read('getBoundingClientRect', (core) =>
+        core.rect(this.coreId),
+      );
+      coords = [rx, ry, rw, rh];
+      this.cachedRect = coords;
+      this.cachedRectEpoch = epoch;
+    }
+    const [x, y, width, height] = coords;
     return {
       x,
       y,
@@ -2453,9 +3587,15 @@ export class UiElement extends UiNode {
       details.dispatchEvent(new UiEvent('toggle'));
     } else if (this.localName === 'input') this.focus(undefined, byPointer ? 'pointer' : 'script');
   }
+  private cachedShadowRootId: bigint | null | undefined;
   get shadowRoot(): UiShadowRoot | null {
-    const id = this.read('shadowRoot', (core) => core.shadow_root(this.coreId));
-    return id === 0n ? null : (this.realm.wrap(id) as UiShadowRoot);
+    if (this.cachedShadowRootId === undefined) {
+      const id = this.read('shadowRoot', (core) => core.shadow_root(this.coreId));
+      this.cachedShadowRootId = id === 0n ? null : id;
+    }
+    return this.cachedShadowRootId === null
+      ? null
+      : (this.realm.wrap(this.cachedShadowRootId) as UiShadowRoot);
   }
   attachShadow(init: ShadowRootInit): UiShadowRoot {
     if (init.mode !== 'open' || init.delegatesFocus || init.slotAssignment === 'manual') {
@@ -2465,8 +3605,12 @@ export class UiElement extends UiNode {
       );
     }
     const id = this.read('attachShadow', (core) => core.attach_shadow(this.coreId));
+    this.cachedShadowRootId = id;
     this.realm.markDetachedDirty();
-    return this.realm.wrap(id) as UiShadowRoot;
+    const shadow = this.realm.wrap(id) as UiShadowRoot;
+    shadow.setCachedParentId(0n, this.isConnected);
+    shadow.setCachedHostId(this.coreId);
+    return shadow;
   }
 }
 

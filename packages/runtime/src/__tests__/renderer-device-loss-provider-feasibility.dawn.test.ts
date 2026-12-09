@@ -94,7 +94,8 @@ describe('real Dawn device-loss provider feasibility', () => {
       rawDeviceObservation.status === 'lost' && rawDeviceObservation.reason !== 'destroyed'
         ? {
             status: 'available',
-            owner: 'raw Dawn GPUDevice provider before packages/rhi-webgpu/src/device.ts',
+            owner:
+              'raw Dawn GPUDevice provider before packages/rhi-debug/src/webgpu-adapter/device.ts',
             command,
             exitStatus: 0,
             submittedWork,
@@ -103,7 +104,8 @@ describe('real Dawn device-loss provider feasibility', () => {
           }
         : {
             status: 'insufficient-evidence',
-            owner: 'raw Dawn GPUDevice provider before packages/rhi-webgpu/src/device.ts',
+            owner:
+              'raw Dawn GPUDevice provider before packages/rhi-debug/src/webgpu-adapter/device.ts',
             command,
             exitStatus: 0,
             submittedWork,

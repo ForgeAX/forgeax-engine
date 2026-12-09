@@ -69,10 +69,6 @@ vi.mock('@forgeax/engine-runtime', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@forgeax/engine-runtime')>()),
   createKernelCompatRenderer: (...args: unknown[]) => {
     mocks.construct(...args);
-    const opts = args[1] as
-      | { readonly rhiInstrumentation?: { readonly onFrameBoundary?: () => void } }
-      | undefined;
-    mocks.onFrameBoundary = opts?.rhiInstrumentation?.onFrameBoundary;
     if (mocks.admittedBackend !== undefined) {
       mocks.inspect.mockReturnValue({
         state: 'alive',
@@ -84,8 +80,13 @@ vi.mock('@forgeax/engine-runtime', async (importOriginal) => ({
     return Promise.resolve(mockConstructedRenderHost());
   },
 }));
-vi.mock('../internal/recordable-rhi', () => ({
-  attachWorkerRhiRecorder: () => mocks.attachment,
+vi.mock('../internal/worker-renderer-recorder', () => ({
+  // The recorder of the kernel's device: its frame boundary arrives from the device observer.
+  // The Worker hands the recorder its submitted-frame callback; the tests fire it by hand.
+  attachWorkerRendererRecorder: (_canvas: unknown, frameSubmitted?: () => void) => {
+    mocks.onFrameBoundary = frameSubmitted;
+    return { attachment: mocks.attachment, observer: { deviceCreated: async () => {} } };
+  },
 }));
 vi.mock('../execution/bootstrap-entry', () => ({
   prepareBootstrapEntry: async () => ({ ok: true, value: { configureRenderer: mocks.configure } }),
@@ -138,7 +139,6 @@ async function start(
     readonly geometryLane?: RenderFrameInput['geometryLane'];
     readonly dynamicGeometryMeshBudgetBytes?: number;
     readonly textureMipSkip?: number;
-    readonly backgroundPipelineLibraryConcurrency?: number;
     readonly renderTaskYield?: 'none' | 'completion' | 'features';
     readonly renderPipelineCapacity?: 2 | 3 | 4;
     readonly renderBackend?: 'auto' | 'webgpu' | 'webgl2';
@@ -1012,7 +1012,6 @@ it('forwards the pending cause captured on the completed receipt, without inspec
         'renderAwaitMs',
         'renderQueuedMs',
         'renderGraphCompiles',
-        'renderPipelineCreations',
       ] as const)
         expect(message.frame[field]).toBeGreaterThanOrEqual(0);
     }
@@ -1021,10 +1020,7 @@ it('forwards the pending cause captured on the completed receipt, without inspec
     expect(['render-cpu', 'credit', 'simulation', 'publication', 'queue']).toContain(
       submitted[1]?.[0].frame.renderStallReason,
     );
-    // Always-on per-frame work counts: RHI commands since the previous submitted
-    // frame (from the second draw on) and the drawn publication's bytes.
-    expect(submitted[0]?.[0].frame).not.toHaveProperty('rhiCommands');
-    expect(submitted[1]?.[0].frame.rhiCommands).toMatchObject({ submits: 0, draws: 0 });
+    // Always-on per-frame work count: the drawn publication's bytes.
     for (const [message] of submitted)
       expect(message.frame.publicationBytes).toEqual({ columns: 128, assets: 0 });
     for (const [message] of completed)
@@ -1747,12 +1743,10 @@ it('constructs the Renderer with the backend preference and texture mip skip tog
   await start({
     renderBackend: 'webgl2',
     textureMipSkip: 1,
-    backgroundPipelineLibraryConcurrency: 4,
   });
   expect(mocks.construct.mock.calls[0]?.[1]).toMatchObject({
     renderBackend: 'webgl2',
     textureMipSkip: 1,
-    backgroundPipelineLibraryConcurrency: 4,
   });
 });
 

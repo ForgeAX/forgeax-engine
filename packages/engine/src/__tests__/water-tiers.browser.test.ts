@@ -8,7 +8,12 @@ interface FluidDiagnostic {
   readonly identity: string;
   readonly status: string;
   readonly inspection?: {
-    readonly feature?: { instances: number; stepsExecuted: number; restarts: number };
+    readonly feature?: {
+      instances: number;
+      stepsExecuted: number;
+      restarts: number;
+      impulsesQueued: number;
+    };
     readonly captures?: readonly { readonly waterTriangles: number }[];
   };
 }
@@ -98,6 +103,14 @@ async function stepsRipplingWater(tier: Tier): Promise<void> {
     await expect
       .poll(restartsNow, { timeout: 30_000, interval: 500 })
       .toBeGreaterThan(restarts + 1);
+    const queuedNow = async () =>
+      (await read())?.find((entry) => entry.identity === 'water-fluid-simulation')?.inspection
+        ?.feature?.impulsesQueued ?? -1;
+    // Gameplay enqueues impulses on its own World; the World that steps the fluid takes them.
+    const queued = await queuedNow();
+    await expect
+      .poll(queuedNow, { timeout: 30_000, interval: 500 })
+      .toBeGreaterThan(Math.max(queued, 0) + 2);
     expect(errors).toEqual([]);
   } finally {
     removeErrors();

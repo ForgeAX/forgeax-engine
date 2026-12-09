@@ -1,19 +1,10 @@
-// @forgeax/engine-rhi-wgpu-native - the RHI over native wgpu in Node.
+// @forgeax/engine-rhi-wgpu-native - a native wgpu `GPU` and native windows for Node.
 //
 // `createGpu()` returns a W3C-shaped `GPU` over the opt-in native addon (DX12 on
-// Windows, Vulkan on Linux, Metal on macOS) with wgpu's Ray Query extension, and `rhi` is the
-// `@forgeax/engine-rhi-webgpu` shim over it, so `caps.rayQuery` is derived from the real
-// adapter. A missing addon is `adapter-unavailable`, never a crash.
+// Windows, Vulkan on Linux, Metal on macOS) with wgpu's Ray Query extension. A renderer owns its
+// device on it through `installNavigatorGpu`. A missing addon is `adapter-unavailable`, never a crash.
 
-import {
-  RAY_QUERY_FEATURE,
-  type RequestAdapterOptions,
-  type RhiAdapter,
-  type RhiError,
-  RhiError as RhiErrorClass,
-  type RhiInstance,
-} from '@forgeax/engine-rhi';
-import { type GpuLike, requestAdapterFrom, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+import { RAY_QUERY_FEATURE, type RhiError, RhiError as RhiErrorClass } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { loadNativeBinding, type NativeWindowBinding } from './binding';
 import { NativeWindow, type NativeWindowOptions } from './window';
@@ -129,14 +120,3 @@ export const globals = {
   GPUPipelineError,
   GPUUncapturedErrorEvent,
 } as const;
-
-async function requestAdapter(
-  options?: RequestAdapterOptions,
-): Promise<Result<RhiAdapter, RhiError>> {
-  const native = createGpu();
-  if (!native.ok) return native;
-  return requestAdapterFrom(native.value as unknown as GpuLike, options);
-}
-
-/** The RHI instance: the WebGPU shim with adapters from the native `GPU`. */
-export const rhi: typeof webgpuRhi & RhiInstance = { ...webgpuRhi, requestAdapter };

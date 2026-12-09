@@ -22,6 +22,9 @@ pub const CMD_END_RENDER_PASS: u16 = 0x14;
 pub const CMD_SET_VIEWPORT: u16 = 0x15;
 pub const CMD_SET_SCISSOR: u16 = 0x16;
 pub const CMD_SET_STENCIL_REF: u16 = 0x17;
+/// Draws the frame's occluded draws again from the retest arguments and rows: what a second
+/// occlusion test found visible after the first pass was drawn. No operands.
+pub const CMD_DRAW_OCCLUSION_RETEST: u16 = 0x18;
 pub const CMD_BEGIN_COMPUTE_PASS: u16 = 0x20;
 pub const CMD_DISPATCH: u16 = 0x21;
 pub const CMD_DISPATCH_INDIRECT: u16 = 0x22;
@@ -67,9 +70,15 @@ pub const PHYS_SET_VIEWPORT: u16 = 0x97;
 pub const PHYS_SET_SCISSOR: u16 = 0x98;
 pub const PHYS_SET_STENCIL_REF: u16 = 0x99;
 pub const PHYS_RASTER_NATIVE_UI: u16 = 0x9a;
+/// `[draw, phase]`: indexed indirect draw from record `draw` of the frame's occlusion arguments
+/// (phase 0) or of its retest arguments (phase 1).
+pub const PHYS_DRAW_OCCLUDED: u16 = 0x9b;
+/// `[source]`: binds scene group 3 to the frame's instance rows (0), the visible rows (1) or
+/// the retest rows (2).
+pub const PHYS_SET_ROWS_SOURCE: u16 = 0x9c;
 
 /// Handle bit flag distinguishing transient pool textures from persistent TextureIds in resolved stream.
-pub const TEMP_TEXTURE_TAG_BIT: u32 = 0x8000_0000;
+pub use crate::handles::TEMP_TEXTURE_TAG_BIT;
 
 #[inline]
 pub const fn cmd_header(opcode: u16, word_len: u16) -> u32 {
@@ -106,6 +115,7 @@ struct PoolSlot {
     desc: PoolTextureDesc,
     last_used_frame: u64,
     in_use_until_pass: i32,
+    for_swapchain: bool,
     alive: bool,
 }
 
@@ -136,6 +146,41 @@ impl TransientTexturePool {
         }
     }
 
+    /// Acquires an existing slot with an exact descriptor match not overlapping `[first_pass, last_pass]`.
+    /// Prefers slots in the same presentation domain (`for_swapchain`), and falls back to an exact
+    /// cross-domain match (without mutating `slot.for_swapchain`) so occasional full-resolution
+    /// offscreen/readback passes reuse existing swapchain pool textures instead of allocating a
+    /// duplicate transient RT set, while Pass 2 resize-recycling stays strictly domain-isolated.
+    pub fn acquire_exact(
+        &mut self,
+        desc: PoolTextureDesc,
+        first_pass: u32,
+        last_pass: u32,
+        frame_id: u64,
+        for_swapchain: bool,
+    ) -> Option<u32> {
+        let mut cross_domain_idx: Option<usize> = None;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.alive && slot.desc == desc && slot.in_use_until_pass < first_pass as i32 {
+                if slot.for_swapchain == for_swapchain {
+                    slot.in_use_until_pass = last_pass as i32;
+                    slot.last_used_frame = frame_id;
+                    return Some(slot.slot_id);
+                }
+                if cross_domain_idx.is_none() {
+                    cross_domain_idx = Some(idx);
+                }
+            }
+        }
+        if let Some(idx) = cross_domain_idx {
+            let slot = &mut self.slots[idx];
+            slot.in_use_until_pass = last_pass as i32;
+            slot.last_used_frame = frame_id;
+            return Some(slot.slot_id);
+        }
+        None
+    }
+
     /// Acquires a compatible pool slot not overlapping `[first_pass, last_pass]`.
     pub fn acquire(
         &mut self,
@@ -144,15 +189,8 @@ impl TransientTexturePool {
         last_pass: u32,
         frame_id: u64,
     ) -> (u32, bool) {
-        for slot in &mut self.slots {
-            if slot.alive
-                && slot.desc == desc
-                && slot.in_use_until_pass < first_pass as i32
-            {
-                slot.in_use_until_pass = last_pass as i32;
-                slot.last_used_frame = frame_id;
-                return (slot.slot_id, false);
-            }
+        if let Some(slot_id) = self.acquire_exact(desc, first_pass, last_pass, frame_id, false) {
+            return (slot_id, false);
         }
         let slot_id = self.next_slot_id;
         self.next_slot_id += 1;
@@ -161,15 +199,106 @@ impl TransientTexturePool {
             desc,
             last_used_frame: frame_id,
             in_use_until_pass: last_pass as i32,
+            for_swapchain: false,
             alive: true,
         });
         (slot_id, true)
     }
 
+    /// Acquires an exact match (including a slot just resized earlier in this same frame for
+    /// intra-frame lifetime aliasing), or recycles an unused slot from the same presentation
+    /// domain (`for_swapchain`) in place so `PHYS_ENSURE_POOL_TEX` reuses the existing `slot_id`.
+    /// Reusing the `slot_id` lets the executor's `pre_reclaim_resizing_pool_textures()` destroy
+    /// all stale-resolution GPU textures and drain the GPU BEFORE allocating the new-resolution
+    /// batch (eliminating the 2x transient VRAM spike during dynamic resolution / window resizes).
+    /// Returns `(slot_id, newly_allocated, recycled_resized)`.
+    pub fn acquire_or_recycle(
+        &mut self,
+        desc: PoolTextureDesc,
+        first_pass: u32,
+        last_pass: u32,
+        frame_id: u64,
+        for_swapchain: bool,
+    ) -> (u32, bool, bool) {
+        if let Some(slot_id) =
+            self.acquire_exact(desc, first_pass, last_pass, frame_id, for_swapchain)
+        {
+            return (slot_id, false, false);
+        }
+
+        // Only perform cross-resolution in-place slot recycling for swapchain-domain passes
+        // (`for_swapchain == true`), where dynamic renderScale / window resizes replace the
+        // entire display resolution batch at once. Offscreen RenderTarget passes (`for_swapchain
+        // == false`) routinely coexist at heterogeneous resolutions (e.g. 1024x1024 planar
+        // reflectors, 128x128/64x64 multi-pass RSM/blur targets, or headless main passes), so
+        // recycling an unused offscreen slot across different dimensions causes perpetual
+        // destroy -> poll_device_sync() -> reallocate thrashing; unused offscreen slots expire
+        // naturally via `idle_ttl_frames`.
+        if for_swapchain {
+            let mut best_idx: Option<usize> = None;
+            let mut best_key: (u8, u64) = (0, 0);
+            for (idx, slot) in self.slots.iter().enumerate() {
+                if !slot.alive || slot.in_use_until_pass >= 0 || !slot.for_swapchain {
+                    continue;
+                }
+                let same_fmt_usage = u8::from(
+                    slot.desc.format_samples_domain == desc.format_samples_domain
+                        && slot.desc.layers_mips == desc.layers_mips
+                        && slot.desc.usage_flags == desc.usage_flags,
+                );
+                let old_area = (slot.desc.width as u64).saturating_mul(slot.desc.height as u64);
+                let key = (same_fmt_usage, old_area);
+                if best_idx.is_none() || key > best_key {
+                    best_idx = Some(idx);
+                    best_key = key;
+                }
+            }
+            if let Some(idx) = best_idx {
+                let slot = &mut self.slots[idx];
+                slot.desc = desc;
+                slot.last_used_frame = frame_id;
+                slot.in_use_until_pass = last_pass as i32;
+                slot.for_swapchain = true;
+                return (slot.slot_id, true, true);
+            }
+        }
+
+        let slot_id = self.next_slot_id;
+        self.next_slot_id += 1;
+        self.slots.push(PoolSlot {
+            slot_id,
+            desc,
+            last_used_frame: frame_id,
+            in_use_until_pass: last_pass as i32,
+            for_swapchain,
+            alive: true,
+        });
+        (slot_id, true, false)
+    }
+
     pub fn retire_idle(&mut self, frame_id: u64, out_retired: &mut Vec<u32>) {
+        self.retire_idle_with_resize(frame_id, false, out_retired);
+    }
+
+    /// Retires slots idle beyond `idle_ttl_frames`, and when `retire_unused_swapchain` is true
+    /// (a swapchain resolution resize occurred on this frame) also immediately retires any
+    /// remaining unused swapchain-domain slots so stale-resolution RTs do not linger for TTL
+    /// frames alongside the new resolution.
+    pub fn retire_idle_with_resize(
+        &mut self,
+        frame_id: u64,
+        retire_unused_swapchain: bool,
+        out_retired: &mut Vec<u32>,
+    ) {
         out_retired.clear();
         for slot in &mut self.slots {
-            if slot.alive && frame_id.saturating_sub(slot.last_used_frame) > self.idle_ttl_frames {
+            if !slot.alive {
+                continue;
+            }
+            let expired = frame_id.saturating_sub(slot.last_used_frame) > self.idle_ttl_frames;
+            let stale_swapchain =
+                retire_unused_swapchain && slot.for_swapchain && slot.in_use_until_pass < 0;
+            if expired || stale_swapchain {
                 slot.alive = false;
                 out_retired.push(slot.slot_id);
             }
@@ -199,6 +328,9 @@ pub struct PlanResultStats {
     pub pool_texture_count: u32,
     pub pool_allocations: u32,
     pub pool_reuses: u32,
+    /// Base and count of the instance-row slots of the frame's first draw list flagged
+    /// `DRAW_FLAG_OCCLUSION_CANDIDATES`; count 0 when there is none.
+    pub occlusion_slots: [u32; 2],
 }
 
 impl PlanResultStats {
@@ -250,9 +382,11 @@ pub(crate) fn plan_and_lower_frame(
     out_phys_cmds: &mut Vec<u32>,
     out_submitted_bitmap: &mut Vec<u32>,
     out_instance_rows: &mut Vec<u32>,
+    out_occlusion: &mut crate::draw_list::OcclusionDraws,
 ) -> Result<PlanResultStats, PlanError> {
     out_phys_cmds.clear();
     out_instance_rows.clear();
+    out_occlusion.clear();
     let bitmap_words = (scene.object_count() + 31) / 32;
     out_submitted_bitmap.clear();
     out_submitted_bitmap.resize(bitmap_words, 0);
@@ -264,6 +398,7 @@ pub(crate) fn plan_and_lower_frame(
     let mut cursor = 0usize;
     let mut pass_index = 0u32;
     let mut in_render_pass = false;
+    let mut is_swapchain_frame = false;
     let mut pass_written_temps: Vec<u32> = Vec::with_capacity(8);
 
     while cursor < input_cmds.len() {
@@ -316,6 +451,11 @@ pub(crate) fn plan_and_lower_frame(
                     let base = cursor + 3 + c * 8;
                     let tex = input_cmds[base];
                     let resolve = input_cmds[base + 1];
+                    if tex == crate::pso::SURFACE_SWAPCHAIN_HANDLE
+                        || resolve == crate::pso::SURFACE_SWAPCHAIN_HANDLE
+                    {
+                        is_swapchain_frame = true;
+                    }
                     if let Some(idx) = find_temp_idx(&temps, tex) {
                         temps[idx].first_pass = temps[idx].first_pass.min(pass_index);
                         temps[idx].last_pass = temps[idx].last_pass.max(pass_index);
@@ -387,6 +527,9 @@ pub(crate) fn plan_and_lower_frame(
                 }
                 let src = input_cmds[cursor + 1];
                 let dst = input_cmds[cursor + 3];
+                if dst == crate::pso::SURFACE_SWAPCHAIN_HANDLE {
+                    is_swapchain_frame = true;
+                }
                 if src == dst && (src & TEMP_TEXTURE_TAG_BIT) != 0 {
                     return Err(PlanError::PassResourceConflict);
                 }
@@ -418,6 +561,10 @@ pub(crate) fn plan_and_lower_frame(
     }
 
     // --- PASS 2: Bind transient textures from pool with lifetime aliasing ---
+    // Pass 2a claims exact-descriptor matches first so steady-state frames (and fixed-size RTs
+    // on resize frames) keep their existing slots with zero reallocation. Pass 2b then resolves
+    // unmatched temps by either aliasing a slot already resized earlier in this frame or recycling
+    // an unused slot from the same presentation domain in place (triggering destroy-before-alloc).
     pool.begin_frame();
     for t in &mut temps {
         if t.first_pass == u32::MAX {
@@ -425,15 +572,35 @@ pub(crate) fn plan_and_lower_frame(
             t.first_pass = 0;
             t.last_pass = 0;
         }
-        let (slot_id, newly_allocated) = pool.acquire(t.desc, t.first_pass, t.last_pass, frame_id);
-        t.pool_slot = slot_id;
-        if newly_allocated {
-            stats.pool_allocations += 1;
-        } else {
+        if let Some(slot_id) =
+            pool.acquire_exact(t.desc, t.first_pass, t.last_pass, frame_id, is_swapchain_frame)
+        {
+            t.pool_slot = slot_id;
             stats.pool_reuses += 1;
         }
+    }
+    let mut did_resize_recycle = false;
+    for t in &mut temps {
+        if t.pool_slot == 0 {
+            let (slot_id, newly_allocated, recycled) = pool.acquire_or_recycle(
+                t.desc,
+                t.first_pass,
+                t.last_pass,
+                frame_id,
+                is_swapchain_frame,
+            );
+            t.pool_slot = slot_id;
+            if newly_allocated {
+                stats.pool_allocations += 1;
+            } else {
+                stats.pool_reuses += 1;
+            }
+            if recycled {
+                did_resize_recycle = true;
+            }
+        }
         out_phys_cmds.push(cmd_header(PHYS_ENSURE_POOL_TEX, 7));
-        out_phys_cmds.push(slot_id);
+        out_phys_cmds.push(t.pool_slot);
         out_phys_cmds.push(t.desc.format_samples_domain);
         out_phys_cmds.push(t.desc.width);
         out_phys_cmds.push(t.desc.height);
@@ -445,6 +612,8 @@ pub(crate) fn plan_and_lower_frame(
     cursor = 0;
     let mut last_pass_sig: Option<(usize, Vec<u32>)> = None; // (end_cmd_pos, attachment_sig)
     let mut draw_stats = DrawListStats::default();
+    // Physical commands of the list emitted as occluded draws, for its retest replay.
+    let mut occlusion_cmd_range: Option<(usize, usize)> = None;
 
     while cursor < input_cmds.len() {
         let hdr = input_cmds[cursor];
@@ -584,6 +753,14 @@ pub(crate) fn plan_and_lower_frame(
                     view_slot_mode: input_cmds[cursor + 9],
                     pass_attachment_id: (input_cmds[cursor + 10] & 0xFFFF) as u16,
                 };
+                let slot_base = out_instance_rows.len();
+                let cmd_base = out_phys_cmds.len();
+                let candidates = (args.draw_flags
+                    & crate::draw_list::DRAW_FLAG_OCCLUSION_CANDIDATES)
+                    != 0
+                    && stats.occlusion_slots[1] == 0;
+                let indirect = candidates
+                    && (args.draw_flags & crate::draw_list::DRAW_FLAG_OCCLUSION_INDIRECT) != 0;
                 emit_draw_renderers(
                     scene,
                     cull,
@@ -594,8 +771,47 @@ pub(crate) fn plan_and_lower_frame(
                     out_phys_cmds,
                     out_submitted_bitmap,
                     out_instance_rows,
+                    if indirect { Some(&mut *out_occlusion) } else { None },
                     &mut draw_stats,
                 );
+                if indirect {
+                    occlusion_cmd_range = Some((cmd_base, out_phys_cmds.len()));
+                }
+                if candidates {
+                    stats.occlusion_slots =
+                        [slot_base as u32, (out_instance_rows.len() - slot_base) as u32];
+                }
+            }
+            CMD_DRAW_OCCLUSION_RETEST => {
+                // The same state changes and occluded draws, reading the retest arguments and
+                // rows; the list's direct draws were complete in the first pass.
+                if let Some((start, end)) = occlusion_cmd_range {
+                    let mut c = start;
+                    while c < end {
+                        let hdr = out_phys_cmds[c];
+                        let len = (hdr >> 16) as usize;
+                        if len == 0 {
+                            break;
+                        }
+                        match (hdr & 0xFFFF) as u16 {
+                            PHYS_DRAW_INDEXED | PHYS_DRAW => {}
+                            PHYS_DRAW_OCCLUDED => {
+                                let draw = out_phys_cmds[c + 1];
+                                out_phys_cmds.push(hdr);
+                                out_phys_cmds.push(draw);
+                                out_phys_cmds.push(1);
+                                draw_stats.submitted_draws += 1;
+                            }
+                            PHYS_SET_ROWS_SOURCE => {
+                                let source = out_phys_cmds[c + 1];
+                                out_phys_cmds.push(hdr);
+                                out_phys_cmds.push(if source == 1 { 2 } else { source });
+                            }
+                            _ => out_phys_cmds.extend_from_within(c..c + len),
+                        }
+                        c += len;
+                    }
+                }
             }
             CMD_DRAW_FULLSCREEN => {
                 if word_len < 5 {
@@ -710,11 +926,17 @@ pub(crate) fn plan_and_lower_frame(
             }
             CMD_COPY_TEXTURE => {
                 last_pass_sig = None;
-                out_phys_cmds.push(cmd_header(PHYS_COPY_TEXTURE, 8));
+                out_phys_cmds.push(cmd_header(PHYS_COPY_TEXTURE, 10));
                 out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 1])?);
                 out_phys_cmds.push(input_cmds[cursor + 2]);
                 out_phys_cmds.push(resolve_tex_handle(&temps, input_cmds[cursor + 3])?);
                 out_phys_cmds.extend_from_slice(&input_cmds[cursor + 4..cursor + 8]);
+                // Source and destination texel origins; absent in an 8-word command.
+                if word_len >= 10 {
+                    out_phys_cmds.extend_from_slice(&input_cmds[cursor + 8..cursor + 10]);
+                } else {
+                    out_phys_cmds.extend_from_slice(&[0, 0]);
+                }
             }
             CMD_COPY_BUFFER => {
                 last_pass_sig = None;
@@ -800,9 +1022,10 @@ pub(crate) fn plan_and_lower_frame(
         cursor += word_len;
     }
 
-    // Retire idle transient pool textures after TTL frames
+    // Retire idle transient pool textures after TTL frames (and immediately retire any leftover
+    // unused swapchain slots when a swapchain resolution resize occurred on this frame).
     let mut retired = Vec::new();
-    pool.retire_idle(frame_id, &mut retired);
+    pool.retire_idle_with_resize(frame_id, is_swapchain_frame && did_resize_recycle, &mut retired);
     for slot_id in retired {
         out_phys_cmds.push(cmd_header(PHYS_RETIRE_POOL_TEX, 2));
         out_phys_cmds.push(slot_id);

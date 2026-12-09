@@ -26,7 +26,6 @@
   "devDependencies": {
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "playwright": "^1.50.0",

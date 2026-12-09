@@ -9,7 +9,7 @@ import {
   replayDeviceRequest,
   type V7Tape,
 } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, disposeDevice, rhi } from '@forgeax/engine-rhi-webgpu';
+import { createShaderModule, disposeDevice, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { createContext, useContext } from 'react';
 import type { InspectWork, ViewerArtifactRef, ViewerModel } from './viewer-model';

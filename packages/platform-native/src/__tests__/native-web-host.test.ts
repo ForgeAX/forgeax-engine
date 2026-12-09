@@ -1767,4 +1767,96 @@ describe('@forgeax/engine-platform-native/vite plugins', () => {
     blitzDoc.dispatchEvent(new Event('dblclick'));
     expect(dblReceived).toBe(true);
   });
+  it('routes vello_gpu L2-B/L3 compositor with 1x1 sentinel texture, skips bottom canvas & fullscreen composite, and honors Oracle fallback', () => {
+    const createdDims: Array<[number, number]> = [];
+    let nextTexId = 50;
+    let compositorActive = true;
+    const kernel = {
+      rawNativeHandle: 99n,
+      assets: {
+        createDynamicTexture: (desc: { width: number; height: number }) => {
+          createdDims.push([desc.width, desc.height]);
+          return ok(nextTexId++);
+        },
+        destroyDynamicTexture: vi.fn(),
+        createSampler: () => ok(1),
+        createShaderProgram: () => ok(200),
+      },
+      beginFrame: () =>
+        ok({
+          writeUniform: () => ({ offset: 0, length: 32 }),
+          beginBindingSet: () => {
+            const b = {
+              bindDynamicTexture: () => b,
+              bindSampler: () => b,
+              bindUniformSlice: () => b,
+              finish: () => 1,
+            };
+            return b;
+          },
+          beginRenderPass: vi.fn(),
+          drawFullscreen: vi.fn(),
+          endRenderPass: vi.fn(),
+          rasterNativeUi: vi.fn(),
+        }),
+      submitFrame: () => ok(undefined),
+    };
+    const syncPromotedCanvases = vi.fn(() => [
+      {
+        texId: 61,
+        x: 10,
+        y: 20,
+        width: 128,
+        height: 128,
+        borderRadius: 0,
+        viewportRect: [0, 0, 0.1, 0.1] as const,
+        compositedInNativeUi: true,
+      },
+    ]);
+    const paintIntoKernel = vi.fn(() => true);
+    const overlay = createBlitzUiOverlayController({
+      kernel: kernel as never,
+      blitzUi: {
+        paintBackend: () => 'vello_gpu',
+        isCompositorActive: () => compositorActive,
+        syncPromotedCanvases,
+        paintIntoKernel,
+      } as never,
+      width: 2560,
+      height: 1440,
+      backdropSupported: false,
+    });
+
+    // 1x1 sentinel UI dynamic texture allocated instead of 2560x1440 (saves 14.75 MiB VRAM!).
+    expect(createdDims[0]).toEqual([1, 1]);
+
+    const passWhens = new Map<string, () => boolean>();
+    let nativeUiPassRegistered = false;
+    const builderStub = {
+      addRasterPass: (name: string, desc: { when?: () => boolean }) => {
+        if (desc.when) passWhens.set(name, desc.when);
+        return ok(undefined);
+      },
+      importTexture: () => ok(1),
+      addNativeUiPass: () => {
+        nativeUiPassRegistered = true;
+        return ok(undefined);
+      },
+    };
+    overlay.feature.install(builderStub as never, { outputTarget: 0 } as never);
+    // Even with backdropSupported=false, vello_gpu registers addNativeUiPass directly onto target.
+    expect(nativeUiPassRegistered).toBe(true);
+
+    overlay.beginTick(16.67);
+    // Bottom promoted-canvases pass is skipped because compositedInNativeUi === true!
+    expect(passWhens.get('forgeax-blitz-promoted-canvases')?.()).toBe(false);
+    // Trailing fullscreen ui-composite pass is skipped while still counting presentedFrames!
+    expect(passWhens.get('forgeax-blitz-ui-composite')?.()).toBe(false);
+    expect(overlay.presentedFrames).toBe(1);
+
+    // When Golden Oracle disables L2-B/L3 compositor, trailing fullscreen composite re-enables automatically.
+    compositorActive = false;
+    expect(passWhens.get('forgeax-blitz-ui-composite')?.()).toBe(true);
+    overlay.dispose();
+  });
 });

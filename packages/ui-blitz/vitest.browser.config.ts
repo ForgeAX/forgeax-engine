@@ -3,6 +3,7 @@ import { playwright } from '@vitest/browser-playwright';
 import { defineConfig } from 'vitest/config';
 import { selectBrowserExecutable } from '../../scripts/ci/browser-executable.mjs';
 import browserLaunch from '../../scripts/ci/browser-launch.json' with { type: 'json' };
+import { originalStartupDocument } from './src/__tests__/startup-document.commands.js';
 
 // This document-local DOM gate needs a real browser, but no renderer shaders or asset cook.
 export default defineConfig({
@@ -16,6 +17,7 @@ export default defineConfig({
     fileParallelism: false,
     browser: {
       enabled: true,
+      commands: { originalStartupDocument },
       ui: false,
       headless: true,
       provider: playwright({

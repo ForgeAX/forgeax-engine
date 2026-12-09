@@ -6,7 +6,7 @@ export async function readbackTexture(
   device: RhiDevice,
   texture: TextureAsset,
   gpuTexture: { readonly handle: Texture },
-  createShaderModule: typeof import('@forgeax/engine-rhi-webgpu').createShaderModule,
+  createShaderModule: typeof import('@forgeax/engine-rhi-debug/webgpu-adapter').createShaderModule,
   mipLevel = 0,
 ): Promise<Uint8Array> {
   const width = Math.max(1, texture.shape.extent.width >> mipLevel);

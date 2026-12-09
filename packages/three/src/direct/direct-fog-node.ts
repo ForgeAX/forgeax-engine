@@ -11,7 +11,9 @@ import {
   type KernelStandardPipelineFrame,
   kernelMat4Invert,
   ok,
+  type SamplerId,
   type ShaderProgramId,
+  type TextureId,
 } from '@forgeax/engine-render-kernel';
 import {
   type Camera,
@@ -44,18 +46,33 @@ interface CompiledFogProgram {
   readonly invViewProjUniform: { value: Matrix4 };
 }
 
-function patchWorldAndViewVaryings(wgsl: string): string {
-  // Replace fullscreen-quad varyings for `positionWorld` / `positionView` if referenced by a
-  // custom fogNode expression, reconstructing them from the already-computed depth coordinates
-  // when present, or preserving standard `getViewZ` evaluation.
-  let out = wgsl;
-  if (out.includes('v_positionWorld') && out.includes('_fx_recon_world')) {
-    out = out.replace(/\b\w+\.v_positionWorld\b/g, '_fx_recon_world');
+export type DirectFogResolveTextureFn = (
+  texture: Texture,
+) => { readonly textureId: TextureId; readonly isDepthTexture: boolean } | undefined;
+
+export function patchFogNodeWorldAndViewVaryings(wgsl: string): string {
+  // Replace fullscreen-quad varyings for `positionWorld`, `positionView`,
+  // `positionViewDirection`, and `positionWorldDirection` inside `fs_main` body with
+  // per-pixel depth-reconstructed coordinates while preserving the fragment input signature.
+  const fsIdx = wgsl.indexOf('fn fs_main(');
+  if (fsIdx < 0) return wgsl;
+  const braceIdx = wgsl.indexOf('{', fsIdx);
+  if (braceIdx < 0) return wgsl;
+  const vsMarkerIdx = wgsl.indexOf('@vertex', braceIdx);
+  const bodyEnd = vsMarkerIdx >= 0 ? vsMarkerIdx : wgsl.length;
+  const head = wgsl.slice(0, braceIdx + 1);
+  let body = wgsl.slice(braceIdx + 1, bodyEnd);
+  const tail = wgsl.slice(bodyEnd);
+
+  if (body.includes('_fx_recon_world')) {
+    body = body.replace(/(?:\b\w+\.)?\bv_positionWorldDirection\b/g, 'normalize(_fx_recon_world)');
+    body = body.replace(/(?:\b\w+\.)?\bv_positionWorld\b/g, '_fx_recon_world');
   }
-  if (out.includes('v_positionView') && out.includes('_fx_recon_view')) {
-    out = out.replace(/\b\w+\.v_positionView\b/g, '_fx_recon_view');
+  if (body.includes('_fx_recon_view')) {
+    body = body.replace(/(?:\b\w+\.)?\bv_positionViewDirection\b/g, '(-_fx_recon_view)');
+    body = body.replace(/(?:\b\w+\.)?\bv_positionView\b/g, '_fx_recon_view');
   }
-  return out;
+  return head + body + tail;
 }
 
 function buildFogNodeRoot(
@@ -67,9 +84,11 @@ function buildFogNodeRoot(
 ): unknown {
   return Fn(() => {
     const d = (texture(sceneDepthTex, screenUV) as { x: unknown }).x as {
-      greaterThanEqual(v: number): { select(a: unknown, b: unknown): unknown };
+      lessThanEqual(v: number): { select(a: unknown, b: unknown): unknown };
     };
-    const sc = texture(sceneColorTex, screenUV);
+    const sc = texture(sceneColorTex, screenUV) as {
+      add(v: unknown): unknown;
+    };
     const uvX = (screenUV as { x: { mul(n: number): { sub(n: number): unknown } } }).x
       .mul(2.0)
       .sub(1.0);
@@ -87,21 +106,28 @@ function buildFogNodeRoot(
         mul(n: unknown): { xyz: { div(w: unknown): { toVar(name: string): unknown } }; w: unknown };
       }
     ).mul(ndc);
-    const reconView = vpH.xyz.div(vpH.w).toVar('_fx_recon_view') as { z: unknown };
+    const reconView = vpH.xyz.div(vpH.w).toVar('_fx_recon_view') as {
+      z: { add(v: unknown): { mul(n: number): unknown } };
+    };
     const wpH = (
       invViewProjU as {
         mul(n: unknown): { xyz: { div(w: unknown): { toVar(name: string): unknown } }; w: unknown };
       }
     ).mul(ndc);
-    const reconWorld = wpH.xyz.div(wpH.w).toVar('_fx_recon_world');
-    // Keep reconWorld referenced in-scope for height fog expressions
-    const _worldRef = (reconWorld as { y: { mul(n: number): unknown } }).y.mul(0.0);
-    (output as unknown as { assign(v: unknown): void }).assign(sc);
+    const reconWorld = wpH.xyz.div(wpH.w).toVar('_fx_recon_world') as { y: unknown };
+    // Unconditionally anchor both `_fx_recon_view` and `_fx_recon_world` before `fogNode`
+    // evaluates so `WGSLNodeBuilder` never dead-code-eliminates depth unprojection when a
+    // custom `fogNode` references `positionWorld` / `positionView` directly without `getViewZ`.
+    const keepRecon = reconView.z.add(reconWorld.y).mul(0.0);
+    (output as unknown as { assign(v: unknown): void }).assign(
+      sc.add(vec4(keepRecon as never, 0.0, 0.0, 0.0)),
+    );
     const fogged = context(fogNode as never, {
-      getViewZ: () => (reconView.z as { add(v: unknown): unknown }).add(_worldRef),
+      getViewZ: () => reconView.z,
     });
     const foggedVec4 = vec4(fogged as never);
-    return d.greaterThanEqual(0.9999).select(sc, foggedVec4);
+    // Reverse-Z scene depth clears sky to 0.0; bypass fog on cleared sky pixels.
+    return d.lessThanEqual(0.000001).select(sc, foggedVec4);
   })();
 }
 
@@ -110,6 +136,7 @@ export class DirectFogNodeController {
   readonly featureName = DIRECT_FOG_NODE_FEATURE_NAME;
   private readonly assets: KernelAssetApi;
   private readonly hdrFormat: GPUTextureFormat;
+  private readonly resolveExternalTexture: DirectFogResolveTextureFn | undefined;
   private readonly cache = new WeakMap<object, CompiledFogProgram>();
   private readonly liveShaders = new Map<
     number,
@@ -117,15 +144,22 @@ export class DirectFogNodeController {
   >();
   private readonly gcRegistry: FinalizationRegistry<number> | undefined;
   private nextProgramId = 1;
+  private comparisonSamplerId: SamplerId | undefined;
   private disposed = false;
   private active: CompiledFogProgram | undefined;
   private liveCamera: Camera | undefined;
   private readonly invProjScratch = new Float32Array(16);
   private readonly invVpScratch = new Float32Array(16);
+  private readonly syncCamMatrixWorld = new Matrix4();
 
-  constructor(assets: KernelAssetApi, hdrFormat: GPUTextureFormat) {
+  constructor(
+    assets: KernelAssetApi,
+    hdrFormat: GPUTextureFormat,
+    resolveExternalTexture?: DirectFogResolveTextureFn,
+  ) {
     this.assets = assets;
     this.hdrFormat = hdrFormat;
+    this.resolveExternalTexture = resolveExternalTexture;
     this.gcRegistry =
       typeof FinalizationRegistry === 'function'
         ? new FinalizationRegistry<number>((programId) => {
@@ -175,7 +209,7 @@ export class DirectFogNodeController {
     });
 
     const reg = this.assets.registerShaderProgram({
-      code: patchWorldAndViewVaryings(compiled.wgsl),
+      code: patchFogNodeWorldAndViewVaryings(compiled.wgsl),
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
@@ -185,7 +219,7 @@ export class DirectFogNodeController {
     if (!reg.ok) return undefined;
 
     const regMsaa = this.assets.registerShaderProgram({
-      code: patchWorldAndViewVaryings(compiledMsaa.wgsl),
+      code: patchFogNodeWorldAndViewVaryings(compiledMsaa.wgsl),
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
@@ -213,6 +247,30 @@ export class DirectFogNodeController {
     this.gcRegistry?.register(fogNode, programId);
     this.cache.set(fogNode, prog);
     return prog;
+  }
+
+  private ensureComparisonSampler(fallback: SamplerId): SamplerId {
+    if (this.comparisonSamplerId !== undefined) return this.comparisonSamplerId;
+    const created = this.assets.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      compare: 'less-equal',
+      label: 'three.direct.fog-node.cmp-sampler',
+    });
+    if (!created.ok) return fallback;
+    this.comparisonSamplerId = created.value;
+    return created.value;
+  }
+
+  private resolveUpdateCamera(): Camera | undefined {
+    const cam = this.liveCamera;
+    if (cam === undefined || cam.matrixWorldAutoUpdate !== false) return cam;
+    this.syncCamMatrixWorld.copy(cam.matrixWorldInverse).invert();
+    return Object.assign(Object.create(cam) as Camera, {
+      matrixWorld: this.syncCamMatrixWorld,
+    });
   }
 
   private destroyShaderPair(programId: number): void {
@@ -288,7 +346,7 @@ export class DirectFogNodeController {
           bgId = 0;
           return;
         }
-        const isMsaa = frame.sampleCount === 4 && frame.outputTextureIds === undefined;
+        const isMsaa = frame.sampleCount === 4;
         const compiled = isMsaa ? prog.compiledMsaa : prog.compiled;
 
         if (frame.camera.proj !== undefined) {
@@ -300,19 +358,38 @@ export class DirectFogNodeController {
 
         compiled.host.setViewport(frame.width, frame.height);
         compiled.host.setToneMapping(NoToneMapping, 1.0);
-        updateWgslFrame(compiled, this.liveCamera);
+        updateWgslFrame(compiled, this.resolveUpdateCamera());
 
         const b = res.beginBindingSet();
         for (let i = 0; i < compiled.bindings.length; i++) {
           const bind = compiled.bindings[i] as WgslFlatBinding;
-          if (bind.kind === 'sampler' || bind.kind === 'comparison-sampler') {
+          if (bind.kind === 'sampler') {
             b.bindSampler(bind.flatBinding, frame.postSampler);
+          } else if (bind.kind === 'comparison-sampler') {
+            b.bindSampler(bind.flatBinding, this.ensureComparisonSampler(frame.postSampler));
           } else if (bind.kind === 'uniforms-group' || bind.kind === 'uniform-buffer') {
             bindWgslUniform(bind, b, res);
-          } else if (bind.raw.texture === prog.sceneDepthTex || bind.isDepthTexture === true) {
+          } else if (bind.raw.texture === prog.sceneDepthTex) {
             res.bindTexture(b, bind.flatBinding, depthView);
-          } else {
+          } else if (bind.raw.texture === prog.sceneColorTex) {
             res.bindTexture(b, bind.flatBinding, hdrIn);
+          } else {
+            const rawTex =
+              (bind.raw.textureNode as { readonly value?: Texture } | undefined)?.value ??
+              (bind.raw.texture as Texture | undefined) ??
+              undefined;
+            const ext = rawTex !== undefined ? this.resolveExternalTexture?.(rawTex) : undefined;
+            if (ext !== undefined) {
+              if (bind.isDepthTexture === true) {
+                b.bindTextureView(bind.flatBinding, ext.textureId, { aspect: 'depth-only' });
+              } else {
+                b.bindTexture(bind.flatBinding, ext.textureId);
+              }
+            } else if (bind.isDepthTexture === true) {
+              res.bindTexture(b, bind.flatBinding, depthView);
+            } else {
+              res.bindTexture(b, bind.flatBinding, hdrIn);
+            }
           }
         }
         bgId = b.finish();
@@ -320,7 +397,7 @@ export class DirectFogNodeController {
       encode: (pass, frame) => {
         const prog = this.active;
         if (prog === undefined || bgId === 0) return;
-        const isMsaa = frame.sampleCount === 4 && frame.outputTextureIds === undefined;
+        const isMsaa = frame.sampleCount === 4;
         pass.drawFullscreen(isMsaa ? prog.shaderMsaaId : prog.shaderId, bgId as BindingSetId);
       },
     });
@@ -343,6 +420,10 @@ export class DirectFogNodeController {
       this.destroyShaderPair(id);
     }
     this.liveShaders.clear();
+    if (this.comparisonSamplerId !== undefined) {
+      this.assets.destroySampler(this.comparisonSamplerId);
+      this.comparisonSamplerId = undefined;
+    }
     this.active = undefined;
     this.liveCamera = undefined;
   }

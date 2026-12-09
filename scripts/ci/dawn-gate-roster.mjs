@@ -146,6 +146,7 @@ export const DAWN_ORDINARY_EXCLUSIVE_FILES = new Set([
   'packages/modeling/examples/mech-gt/__tests__/s6a.case.dawn.test.ts',
   'packages/render/src/__tests__/advanced-shallow-history.dawn.test.ts',
   'packages/runtime/src/__tests__/shadow-receiver-plane.dawn.test.ts',
+  'packages/runtime/src/__tests__/ssr-held-edge.dawn.test.ts',
   'packages/three/src/__tests__/webgl-pipeline.dawn.test.ts',
 ]);
 

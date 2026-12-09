@@ -81,7 +81,6 @@
     "@forgeax/engine-devkit": "workspace:*",
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",

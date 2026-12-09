@@ -1,8 +1,7 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { CHANNEL_SIZE } from './lighting-channels.fixture';
 import { channelHostLoss, verifyChannelLifecycle } from './lighting-channels-lifecycle.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -13,12 +12,12 @@ it('retains browser channel facts across mutations, World replacement and host r
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = CHANNEL_SIZE;
   document.body.append(canvas);
-  const recorder = attachRecorder(webgpu).unwrap();
-  const loss = channelHostLoss(recorder);
+  const recording = recordKernelDevice(canvas);
+  const loss = channelHostLoss();
   const host = renderValue(
     await createKernelCompatRenderer(canvas, {
-      rhi: recorder.backend.rhi,
-      rhiInstrumentation: loss.instrumentation,
+      ...recording.options,
+      deviceFaults: loss.deviceFaults,
       outputFormat: 'rgba8unorm',
     }),
   );
@@ -41,10 +40,10 @@ it('retains browser channel facts across mutations, World replacement and host r
     }
   };
   try {
-    await verifyChannelLifecycle(host.renderer, recorder, loss, save);
+    await verifyChannelLifecycle(host.renderer, () => recording.recorder, loss, save);
   } finally {
     renderValue(await host.renderer.dispose());
     canvas.remove();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
   }
 });

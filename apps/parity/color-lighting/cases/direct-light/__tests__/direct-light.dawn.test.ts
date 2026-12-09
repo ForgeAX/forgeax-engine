@@ -21,7 +21,6 @@ import { createKernelCompatRenderer, type KernelCompatDebugDrawHost } from '@for
 import { Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, describe, expect, it } from 'vitest';
-import { readbackTexturePixels } from '../../../../../../packages/rhi-debug/src/readback';
 import { rewriteShaderTemplateSources } from '../../../../../../packages/runtime/src/__tests__/shader-manifest-url.fixture';
 import { drawReadyFrame } from '../../../../../../scripts/test/ready-render-frame.mjs';
 import sceneCaseSchema from '../../../schemas/scene-case.schema.json' with { type: 'json' };
@@ -39,7 +38,6 @@ import { runParityMatrix } from '../../../src/cli/run-parity';
 import { loadSceneCase } from '../../../src/contracts/load-scene-case';
 import type { SceneCase } from '../../../src/contracts/types';
 import { createPipelineEvidenceArtifact, writePipelineEvidence } from '../../../src/report/write-pipeline-evidence';
-import { readbackRgba16float } from '../../../src/capture/rhi-readback';
 import {
   asSceneCase,
   compareSpotShadowRoi,
@@ -359,29 +357,17 @@ function spawnHdrpScene(
 
 async function readHdrpEvidence(
   legacyHost: KernelCompatDebugDrawHost,
-  device: import('@forgeax/engine-rhi').RhiDevice,
-  surface: DawnSurface,
   sceneCase: SceneCase,
   expectedPipelineId: 'forgeax::standard',
 ): Promise<CapturedProducerEvidence> {
-  const linearResult = await legacyHost.observeCurrentFrame({
-    semantic: 'linear-hdr',
-    readback: async (lease) => {
-      const readback = await readbackRgba16float(device, lease);
-      return readback;
-    },
-  });
+  const linearResult = await legacyHost.observeCurrentFrame({ semantic: 'linear-hdr' });
   if (!linearResult.ok) throw new Error(`HDRP linear readback failed: ${linearResult.error.code}`);
   if (linearResult.value.metadata.pipelineId !== 'forgeax::standard') {
     throw new Error(`HDRP producer identity mismatch: ${linearResult.value.metadata.pipelineId}`);
   }
-  const finalBytes = await readbackTexturePixels(
-    device,
-    surface.getTexture(),
-    sceneCase.scene.width,
-    sceneCase.scene.height,
-    { bytesPerTexel: 4 },
-  );
+  const finalResult = await legacyHost.observeCurrentFrame({ semantic: 'final-display' });
+  if (!finalResult.ok) throw new Error(`HDRP display readback failed: ${finalResult.error.code}`);
+  const finalBytes = finalResult.value.bytes;
   const evidence = {
     linearHdr: projectObservation('linearHdr', {
       status: 'ready',
@@ -396,8 +382,8 @@ async function readHdrpEvidence(
     finalDisplay: projectObservation('finalDisplay', {
       status: 'ready',
       bytes: finalBytes,
-      format: surface.getFormat(),
-      size: { width: sceneCase.scene.width, height: sceneCase.scene.height },
+      format: finalResult.value.metadata.format,
+      size: finalResult.value.metadata.size,
       rawHash: hashBytes(finalBytes),
       frameId: linearResult.value.metadata.frameId,
       pipelineId: expectedPipelineId,
@@ -457,9 +443,8 @@ async function capturePipelineEvidence(
       await drawReadyFrame(renderer, { source: lease });
       if (frame + 1 < captureFrames) world.update().unwrap();
     }
-    if (debugDrawHost.device === undefined) throw new Error('direct-light missing RhiDevice');
     return {
-      ...(await readHdrpEvidence(legacyHost, debugDrawHost.device, surface, sceneCase, pipelineId)),
+      ...(await readHdrpEvidence(legacyHost, sceneCase, pipelineId)),
       errorCodes,
     };
   } finally {

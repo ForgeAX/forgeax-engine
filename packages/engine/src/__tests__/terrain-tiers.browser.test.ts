@@ -63,6 +63,16 @@ async function rendersTerrain(tier: Tier): Promise<void> {
     }
     expect(color[0], JSON.stringify(color)).toBeGreaterThan(128);
     expect(color[2], JSON.stringify(color)).toBeLessThan(64);
+    if (tier === 'split Worker') {
+      // The render Worker reports every published asset its registry refused.
+      const identity = app.execution.report().world.identity;
+      if (!identity || app.remoteEval === undefined) throw Error('Missing eval owner');
+      const inspected = (await app.remoteEval(
+        'return await execution.inspectRenderer({ fields: ["receivedAssets"] });',
+        identity,
+      )) as { value?: { receivedAssets?: { refused: readonly unknown[] } } };
+      expect(inspected.value?.receivedAssets?.refused, JSON.stringify(inspected)).toEqual([]);
+    }
     expect(errors).toEqual([]);
   } finally {
     removeErrors();

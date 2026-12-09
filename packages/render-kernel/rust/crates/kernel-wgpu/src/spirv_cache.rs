@@ -44,6 +44,9 @@ pub const SPV_OPT_ZERO_INIT_WORKGROUP_POLYFILL: u32 = 1 << 3;
 pub const SPV_OPT_FORCE_LOOP_BOUNDING: u32 = 1 << 4;
 pub const SPV_OPT_INT_DIV_CHECKS: u32 = 1 << 5;
 pub const SPV_OPT_SCENE_4BGL: u32 = 1 << 6;
+/// Remaps sparse 4-BGL Group 2 WGSL bindings (e.g. `@group(2) @binding(14)` `s_light_tree`) to the
+/// dense sequential Vulkan descriptor bindings produced by `wgpu-hal`'s Vulkan BGL compaction.
+pub const SPV_OPT_COMPACT_4BGL_BINDINGS: u32 = 1 << 7;
 
 /// Device capability bits required by an AOT `.spvpack` archive.
 pub const SPV_CAP_NONE: u64 = 0;
@@ -120,9 +123,20 @@ impl SpirvTargetProfile {
                 | SPV_OPT_ZERO_INIT_WORKGROUP_POLYFILL
                 | SPV_OPT_FORCE_LOOP_BOUNDING
                 | SPV_OPT_INT_DIV_CHECKS
-                | SPV_OPT_SCENE_4BGL,
+                | SPV_OPT_SCENE_4BGL
+                | SPV_OPT_COMPACT_4BGL_BINDINGS,
             required_capabilities: SPV_CAP_NONE,
         }
+    }
+
+    pub const fn vulkan_portable_v1_3_for_extended_lighting(extended_lighting: bool) -> Self {
+        let mut profile = Self::vulkan_portable_v1_3();
+        if extended_lighting {
+            // Extended lighting adds bindings 8..=13 and 15 to Group 2, making 0..=15 dense
+            // so WGSL @binding(14) maps directly to Vulkan binding 14 without compaction.
+            profile.options_flags &= !SPV_OPT_COMPACT_4BGL_BINDINGS;
+        }
+        profile
     }
 
     /// Full profile header fingerprint (includes `required_capabilities` for archive integrity).
@@ -767,7 +781,12 @@ impl PersistentSpirvCache {
         {
             return None;
         }
-        let profile = SpirvTargetProfile::vulkan_portable_v1_3();
+        let limits = device.limits();
+        let extended_lighting = limits.max_sampled_textures_per_shader_stage >= 28
+            && limits.max_storage_buffers_per_shader_stage >= 6
+            && limits.max_texture_array_layers >= 32;
+        let profile =
+            SpirvTargetProfile::vulkan_portable_v1_3_for_extended_lighting(extended_lighting);
         let supported_caps = SpirvTargetProfile::supported_capabilities_for_device(device);
         let dir = crate::pipeline_cache::resolve_pipeline_cache_dir().map(|d| d.join("spv_v1"));
         let aot_packs = load_default_aot_packs(dir.as_deref(), profile, supported_caps);
@@ -969,9 +988,34 @@ pub fn compile_wgsl_to_separate_spirv(
     } else {
         BoundsCheckPolicy::Unchecked
     };
+    // Drive Naga `spv::BindingMap` from the single-source-of-truth Group 2 binding table so
+    // Vulkan `PASSTHROUGH_SHADERS` always match `wgpu-hal/vulkan`'s compressed slot indices `0..len`.
+    let mut binding_map = spv::BindingMap::new();
+    let group2_bindings: &[u32] = if (profile.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS) != 0 {
+        crate::scene_gpu::MESH_SCENE_GROUP2_WGSL_BINDINGS
+    } else {
+        crate::scene_gpu::MESH_SCENE_BGL_BINDINGS
+    };
+    for (dense_idx, &wgsl_binding) in group2_bindings.iter().enumerate() {
+        let dense_binding = dense_idx as u32;
+        if wgsl_binding != dense_binding {
+            binding_map.insert(
+                wgpu::naga::ResourceBinding {
+                    group: crate::scene_gpu::MESH_SCENE_GROUP_INDEX,
+                    binding: wgsl_binding,
+                },
+                spv::BindingInfo {
+                    descriptor_set: crate::scene_gpu::MESH_SCENE_GROUP_INDEX,
+                    binding: dense_binding,
+                    binding_array_size: None,
+                },
+            );
+        }
+    }
     let options = spv::Options {
         lang_version: (profile.spv_major, profile.spv_minor),
         flags,
+        binding_map,
         bounds_check_policies: BoundsCheckPolicies {
             index: bounds_policy,
             buffer: bounds_policy,
@@ -1215,5 +1259,188 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert_eq!(archive.header().entry_count, 1);
         let key = SpirvCacheKey::compute_for_profile(profile, wgsl, "vs_main", Some("fs_main"));
         assert_eq!(archive.lookup(key), Some(compiled));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux", feature = "aot-spv-bake"))]
+    #[test]
+    fn spirv_group2_bindings_match_wgpu_hal_vulkan_compressed_slots() {
+        use std::collections::HashMap;
+        // SPIR-V OpDecorate (opcode 71), Decoration::DescriptorSet (34), Decoration::Binding (33).
+        const OP_DECORATE: u16 = 71;
+        const DEC_BINDING: u32 = 33;
+        const DEC_DESCRIPTOR_SET: u32 = 34;
+
+        let wgsl = r#"
+struct Dummy { v: vec4<f32> };
+struct ProbeTable { data: array<vec4<f32>, 50> };
+@group(2) @binding(0) var<storage, read> s_objects: array<Dummy>;
+@group(2) @binding(1) var<storage, read> s_lights: array<Dummy>;
+@group(2) @binding(2) var t_shadow: texture_depth_2d;
+@group(2) @binding(3) var s_shadow: sampler_comparison;
+@group(2) @binding(4) var<storage, read> s_joints: array<Dummy>;
+@group(2) @binding(5) var t_env: texture_cube<f32>;
+@group(2) @binding(6) var s_env: sampler;
+@group(2) @binding(7) var t_backdrop: texture_2d<f32>;
+@group(2) @binding(14) var<storage, read> s_light_tree: array<Dummy>;
+@group(2) @binding(16) var<storage, read> s_cluster_data: array<u32>;
+@group(2) @binding(17) var t_hzb: texture_2d<f32>;
+@group(2) @binding(18) var t_ssr_history: texture_2d<f32>;
+@group(2) @binding(19) var t_ssao_mask: texture_2d<f32>;
+@group(2) @binding(20) var t_probe_pmrem_array: texture_2d_array<f32>;
+@group(2) @binding(21) var<uniform> u_probe_table: ProbeTable;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let a = s_objects[0].v + s_lights[0].v + s_joints[0].v;
+    return vec4<f32>(f32(vid) + a.x, a.y, a.z, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    let sh = textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(0.5, 0.5), 0.5);
+    let env = textureSampleLevel(t_env, s_env, vec3<f32>(0.0, 1.0, 0.0), 0.0);
+    let bd = textureSampleLevel(t_backdrop, s_env, vec2<f32>(0.5, 0.5), 0.0);
+    let lt = s_light_tree[0].v.x;
+    let cl = f32(s_cluster_data[0]);
+    let hzb = textureLoad(t_hzb, vec2<i32>(0, 0), 0).r;
+    let ssr = textureSampleLevel(t_ssr_history, s_env, vec2<f32>(0.5, 0.5), 0.0).r;
+    let ao = textureSampleLevel(t_ssao_mask, s_env, vec2<f32>(0.5, 0.5), 0.0).r;
+    let pr = textureSampleLevel(t_probe_pmrem_array, s_env, vec2<f32>(0.5, 0.5), 0, 0.0).r;
+    let pt = u_probe_table.data[0].x;
+    let obj = s_objects[0].v.x + s_lights[0].v.x;
+    return vec4<f32>(sh + lt + cl + obj, env.g + hzb + ssr, bd.b + ao + pr + pt, 1.0);
+}
+"#;
+        let profile = SpirvTargetProfile::vulkan_portable_v1_3_for_extended_lighting(true);
+        let compiled = compile_wgsl_to_separate_spirv(wgsl, "vs_main", Some("fs_main"), profile)
+            .expect("naga WGSL->SPIR-V compile")
+            .expect("expected valid separate SPIR-V pair");
+
+        let collect_group2_bindings = |words: &[u32]| -> Vec<u32> {
+            assert_eq!(words.first().copied(), Some(SPIRV_MAGIC));
+            let mut desc_sets: HashMap<u32, u32> = HashMap::new();
+            let mut bindings: HashMap<u32, u32> = HashMap::new();
+            let mut pc = 5usize; // skip 5-word SPIR-V header
+            while pc < words.len() {
+                let head = words[pc];
+                let word_count = (head >> 16) as usize;
+                let opcode = (head & 0xFFFF) as u16;
+                assert!(word_count >= 1 && pc + word_count <= words.len());
+                if opcode == OP_DECORATE && word_count >= 4 {
+                    let target_id = words[pc + 1];
+                    let decoration = words[pc + 2];
+                    let value = words[pc + 3];
+                    if decoration == DEC_DESCRIPTOR_SET {
+                        desc_sets.insert(target_id, value);
+                    } else if decoration == DEC_BINDING {
+                        bindings.insert(target_id, value);
+                    }
+                }
+                pc += word_count;
+            }
+            let mut g2: Vec<u32> = desc_sets
+                .into_iter()
+                .filter_map(|(id, set)| {
+                    if set == crate::scene_gpu::MESH_SCENE_GROUP_INDEX {
+                        bindings.get(&id).copied()
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            g2.sort_unstable();
+            g2
+        };
+
+        // Verify SSOT Group 2 layout is dense (0..len) so compressed slots equal WGSL bindings.
+        for (slot, &wgsl_binding) in crate::scene_gpu::MESH_SCENE_BGL_BINDINGS.iter().enumerate() {
+            assert_eq!(
+                wgsl_binding, slot as u32,
+                "Group 2 binding table must stay dense for Vulkan PASSTHROUGH_SHADERS"
+            );
+        }
+
+        let vs_g2 = collect_group2_bindings(&compiled.vs_words);
+        assert_eq!(vs_g2, vec![0, 1, 4]);
+
+        let fs_words = compiled.fs_words.as_ref().expect("fragment SPIR-V");
+        let fs_g2 = collect_group2_bindings(fs_words);
+        assert_eq!(fs_g2, vec![0, 1, 2, 3, 5, 6, 7, 14, 16, 17, 18, 19, 20, 21]);
+        assert!(
+            fs_g2.contains(&crate::scene_gpu::MESH_SCENE_CLUSTER_DATA_BINDING),
+            "fragment SPIR-V must decorate s_cluster_data at compressed slot {}",
+            crate::scene_gpu::MESH_SCENE_CLUSTER_DATA_BINDING
+        );
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_LIGHT_TREE_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_HZB_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_SSR_HISTORY_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_SSAO_MASK_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_PROBE_PMREM_ARRAY_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_PROBE_TABLE_BINDING));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux", feature = "aot-spv-bake"))]
+    #[test]
+    fn naga_aot_compacts_sparse_scene_4bgl_group2_bindings_for_vulkan_passthrough() {
+        let wgsl = r#"
+struct LightRow { data: vec4<f32> };
+struct LightTreeNode { box_min: vec3<f32>, skip: u32, box_max: vec3<f32>, light: u32 };
+@group(2) @binding(1) var<storage, read> s_lights: array<LightRow>;
+@group(2) @binding(14) var<storage, read> s_light_tree: array<LightTreeNode>;
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    let idx = s_light_tree[0u].light;
+    return s_lights[idx].data;
+}
+"#;
+        let profile = SpirvTargetProfile::vulkan_portable_v1_3();
+        assert_ne!(profile.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS, 0);
+
+        let mut legacy = profile;
+        legacy.options_flags &= !SPV_OPT_COMPACT_4BGL_BINDINGS;
+        assert_ne!(
+            profile.codegen_fingerprint(),
+            legacy.codegen_fingerprint(),
+            "enabling dense 4-BGL binding compaction must invalidate stale SPIR-V caches"
+        );
+
+        let compiled = compile_wgsl_to_separate_spirv(wgsl, "vs_main", Some("fs_main"), profile)
+            .expect("naga WGSL->SPIR-V compile")
+            .expect("expected valid separate SPIR-V pair");
+        let fs_words = compiled.fs_words.as_ref().expect("fragment SPIR-V");
+
+        // Parse OpDecorate (opcode 71): Decoration::Binding = 33, Decoration::DescriptorSet = 34.
+        let mut sets: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut bindings: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut i = 5usize; // skip 5-word SPIR-V header
+        while i < fs_words.len() {
+            let word0 = fs_words[i];
+            let word_count = (word0 >> 16) as usize;
+            let opcode = word0 & 0xffff;
+            assert!(word_count >= 1 && i + word_count <= fs_words.len());
+            if opcode == 71 && word_count >= 4 {
+                let target_id = fs_words[i + 1];
+                let decoration = fs_words[i + 2];
+                let literal = fs_words[i + 3];
+                if decoration == 34 {
+                    sets.insert(target_id, literal);
+                } else if decoration == 33 {
+                    bindings.insert(target_id, literal);
+                }
+            }
+            i += word_count;
+        }
+
+        let mut group2_bindings: Vec<u32> = sets
+            .iter()
+            .filter_map(|(&id, &set)| (set == 2).then(|| bindings.get(&id).copied()).flatten())
+            .collect();
+        group2_bindings.sort_unstable();
+        // s_lights stays at Binding 1; sparse @group(2) @binding(14) s_light_tree compacts to 8.
+        assert_eq!(group2_bindings, vec![1, 8]);
     }
 }

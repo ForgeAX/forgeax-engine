@@ -11,10 +11,8 @@
   },
   "include": ["src/**/*"],
   "references": [
+    { "path": "../platform" },
     { "path": "../rhi" },
-    { "path": "../rhi-null" },
-    { "path": "../rhi-webgpu" },
-    { "path": "../rhi-wgpu" },
     { "path": "../types" }
   ]
 }

@@ -101,11 +101,14 @@ fn projectLine(input : PointsLinesVertex) -> ProjectedLine {
   line.start = transform * vec4<f32>(input.position, 1.0);
   line.end = transform * vec4<f32>(input.otherPosition, 1.0);
   line.fractions = vec2<f32>(0.0, 1.0);
-  // Clip before the perspective divide; retain the original local arc length.
-  if (line.start.z < 0.0) != (line.end.z < 0.0) {
-    let t = -line.start.z / (line.end.z - line.start.z);
+  // Clip before the perspective divide (Reverse-Z: near plane is z == w, behind is w - z < 0);
+  // retain the original local arc length.
+  let dStart = line.start.w - line.start.z;
+  let dEnd = line.end.w - line.end.z;
+  if (dStart < 0.0) != (dEnd < 0.0) {
+    let t = -dStart / (dEnd - dStart);
     let intersection = mix(line.start, line.end, t);
-    if line.start.z < 0.0 { line.start = intersection; line.fractions.x = t; }
+    if dStart < 0.0 { line.start = intersection; line.fractions.x = t; }
     else { line.end = intersection; line.fractions.y = t; }
   }
   return line;
@@ -126,8 +129,10 @@ fn expandLine(input : PointsLinesVertex, line : ProjectedLine) -> vec4<f32> {
   let axis = safeDirection(endPixel - startPixel, vec2<f32>(1.0, 0.0));
   let endpoint = select(startClip, endClip, atEnd);
   var neighborClip = transform * vec4<f32>(input.neighborDistance.xyz, 1.0);
-  if neighborClip.z < 0.0 && endpoint.z > 0.0 {
-    neighborClip = mix(endpoint, neighborClip, endpoint.z / (endpoint.z - neighborClip.z));
+  let dNeighbor = neighborClip.w - neighborClip.z;
+  let dEndpoint = endpoint.w - endpoint.z;
+  if dNeighbor < 0.0 && dEndpoint > 0.0 {
+    neighborClip = mix(endpoint, neighborClip, dEndpoint / (dEndpoint - dNeighbor));
   }
   let neighborPixel = projectedPixel(neighborClip);
   let adjacentDelta = select(startPixel - neighborPixel, neighborPixel - endPixel, atEnd);

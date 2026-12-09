@@ -6,7 +6,7 @@
 //       [0..3]  params       : vec4<f32>
 //                 .x = fadeDistance (m; <= 0 disables fade)
 //                 .y = bitcast<f32>(lightType | (uvMode << 8) | (f16(disabledBrightness) << 16))
-//                 .z = bitcast<f32>(u16_unorm(minU) | (u16_unorm(minV) << 16))
+//                 .z = bitcast<f32>(u16(minU * 65536) | (u16(minV * 65536) << 16))
 //                 .w = tanOuter (Spot tan(outer) or Rect tan(cone); 0 for ortho/point/directional)
 //       [4..19] worldToLight : mat4x4<f32> (column-major, +Z outgoing, +X right, +Y up)
 //   - `LightFunctionBakeUniform` dynamic UBO (@group(0) @binding(0)): 256-byte stride / slot
@@ -108,12 +108,21 @@ export function f16BitsToF32(halfBits: number): number {
   return F32_SCRATCH[0] as number;
 }
 
-/** Pack two normalized `[0, 1]` scalars into one u32 matching WGSL `unpack2x16unorm`. */
-export function packUnorm16Pair(u: number, v: number): number {
+/**
+ * Pack two normalized `[0, 1)` atlas min-UV scalars as u16/65536 fixed-point
+ * values (matching UE5 LightFunctionAtlas).
+ *
+ * For every power-of-two atlas resolution up to 32768,
+ * `(origin + 0.5) / atlasResolution * 65536` is an exact integer in `[1, 65535]`,
+ * so `Math.ceil` matches `Math.round` with strictly zero quantization error.
+ * Rounding up also ensures non-power-of-two atlas shapes never undershoot the
+ * slot's left/top texel center into a neighboring slot.
+ */
+export function packAtlasMinUvPair(u: number, v: number): number {
   const cu = Number.isFinite(u) ? Math.min(1, Math.max(0, u)) : 0;
   const cv = Number.isFinite(v) ? Math.min(1, Math.max(0, v)) : 0;
-  const iu = Math.round(cu * 65535) & 0xffff;
-  const iv = Math.round(cv * 65535) & 0xffff;
+  const iu = Math.min(0xffff, Math.ceil(cu * 65536)) & 0xffff;
+  const iv = Math.min(0xffff, Math.ceil(cv * 65536)) & 0xffff;
   return (iu | (iv << 16)) >>> 0;
 }
 
@@ -406,7 +415,7 @@ export function packLightFunctionInfoBuffer(
       rec.uvMode,
       rec.disabledBrightness,
     );
-    words[base + 2] = packUnorm16Pair(rec.minU, rec.minV);
+    words[base + 2] = packAtlasMinUvPair(rec.minU, rec.minV);
     floats[base + 3] = rec.tanOuter;
     floats.set(rec.worldToLight, base + 4);
   }

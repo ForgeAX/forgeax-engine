@@ -16,6 +16,7 @@ import {
   WaterBodyInstance,
   WaterContactProbeSet,
   WaterExclusionVolume,
+  WaterFluidImpulseStream,
   WaterFluidSimulation,
   WaterPontoonSet,
   WaterShallowCollider,
@@ -87,6 +88,7 @@ const SCENE_COMPONENTS: readonly Component[] = [
   WaterExclusionVolume,
   WaterPontoonSet,
   WaterFluidSimulation,
+  WaterFluidImpulseStream,
   WaterContactProbeSet,
   WaterShallowCollider,
 ];

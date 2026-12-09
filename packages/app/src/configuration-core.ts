@@ -54,6 +54,8 @@ export class EngineConfigurationError extends Error {
 
 export const QUALITY_LEVELS = ['low', 'medium', 'high'] as const;
 export type QualityLevel = (typeof QUALITY_LEVELS)[number];
+export const GLOBAL_ILLUMINATION_QUALITY_LEVELS = ['off', ...QUALITY_LEVELS] as const;
+export type GlobalIlluminationQualityLevel = (typeof GLOBAL_ILLUMINATION_QUALITY_LEVELS)[number];
 export const QUALITY_GROUPS = [
   'resolution',
   'shadows',
@@ -65,7 +67,11 @@ export const QUALITY_GROUPS = [
   'shading',
 ] as const;
 export type QualityGroup = (typeof QUALITY_GROUPS)[number];
-export type QualityGroups = Readonly<Record<QualityGroup, QualityLevel>>;
+export type QualityGroupLevel<G extends QualityGroup = QualityGroup> =
+  G extends 'globalIllumination' ? GlobalIlluminationQualityLevel : QualityLevel;
+export type QualityGroups = {
+  readonly [G in QualityGroup]: QualityGroupLevel<G>;
+};
 export type QualitySelection = {
   readonly base:
     | { readonly kind: 'device-default' }
@@ -142,10 +148,10 @@ export interface EngineConfigurationDefinition {
   readonly deviceProfile?: string;
 }
 
-export interface QualityConstraint {
-  readonly group: QualityGroup;
-  readonly requested: QualityLevel;
-  readonly effective: QualityLevel;
+export interface QualityConstraint<G extends QualityGroup = QualityGroup> {
+  readonly group: G;
+  readonly requested: QualityGroupLevel<G>;
+  readonly effective: QualityGroupLevel<G>;
   readonly profile: string;
 }
 
@@ -180,6 +186,12 @@ export interface EngineConfigurationHost {
 export interface ConfiguredAppOptions extends CreateAppOptions {
   readonly sceneMaxRenderShortSide?: number;
   readonly startup?: EngineStartupPlan;
+  readonly configurationControl?: import('./configuration-control').EngineConfigurationControl & {
+    adoptStartupPlan?(plan: EngineStartupPlan): void;
+  };
+  readonly bindLocalConfigurationRenderer?: (
+    renderer: import('@forgeax/engine-render').Renderer | undefined,
+  ) => void;
   readonly configurationObserver?: (
     kind: 'submitted' | 'completed',
     frame: import('./configuration-control').EngineConfigurationFrame,
@@ -286,7 +298,11 @@ type Rule =
   | 'profiles'
   | readonly (string | number | boolean)[]
   | { readonly [key: string]: Rule };
-const groupsRule = Object.fromEntries(QUALITY_GROUPS.map((key) => [key, QUALITY_LEVELS]));
+const qualityLevelsForGroup = (group: QualityGroup): readonly string[] =>
+  group === 'globalIllumination' ? GLOBAL_ILLUMINATION_QUALITY_LEVELS : QUALITY_LEVELS;
+const groupsRule = Object.fromEntries(
+  QUALITY_GROUPS.map((key) => [key, qualityLevelsForGroup(key)]),
+);
 const settingsRule: Rule = {
   presentation: { canvasPixelRatio: 'positive', outputColorSpace: ['srgb', 'display-p3'] },
   execution: {
@@ -604,13 +620,14 @@ function resolveQuality(
   const constraints: EngineStartupPlan['constraints'][number][] = [];
   for (const group of QUALITY_GROUPS) {
     let limiting: string | undefined;
+    const levels = qualityLevelsForGroup(group);
     for (const profile of chain) {
       const maximum = profile.constraints?.maximumQuality?.[group];
       if (
         maximum !== undefined &&
-        QUALITY_LEVELS.indexOf(effectiveGroups[group]) > QUALITY_LEVELS.indexOf(maximum)
+        levels.indexOf(effectiveGroups[group]) > levels.indexOf(maximum)
       ) {
-        effectiveGroups[group] = maximum;
+        (effectiveGroups as Record<QualityGroup, string>)[group] = maximum;
         limiting = profile.id;
       }
     }

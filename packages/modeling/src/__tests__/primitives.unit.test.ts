@@ -232,6 +232,28 @@ describe('primitives', () => {
     expect(report.volume).toBeGreaterThan(0);
   });
 
+  it('revolve leaves an off-axis ring section open unless closed is set', () => {
+    const ring = [
+      [1, 0],
+      [2, 0],
+      [2, 1],
+      [1, 1],
+    ] as const;
+    const open = model();
+    open.revolve({ points: ring, segments: 8 });
+    expect(open.validate().closed).toBe(false);
+    const shut = model();
+    shut.revolve({ points: ring, segments: 8, closed: true });
+    const report = shut.validate();
+    expect(report.closed).toBe(true);
+    expect(report.faces).toBe(32);
+    expect(report.volume).toBeGreaterThan(0);
+    // Already closed by a repeated first point: the option adds nothing.
+    const twice = model();
+    twice.revolve({ points: [...ring, ring[0]], segments: 8, closed: true });
+    expect(twice.validate().faces).toBe(32);
+  });
+
   it('extrudePolygon normalizes winding and keeps concave n-gon caps', () => {
     const m = model();
     const op = m.extrudePolygon({

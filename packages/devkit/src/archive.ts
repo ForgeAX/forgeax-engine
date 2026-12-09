@@ -98,10 +98,8 @@ export async function publishChecksummedFile(file: string, bytes: Uint8Array) {
   }
 }
 
-export const GAME_PACKAGE_DOCUMENT_PATHS = Object.freeze([
-  'README.md',
-  'docs/feedback.md',
-] as const);
+export const GAME_PACKAGE_DOCUMENT_PATHS = Object.freeze(['README.md'] as const);
+export const OPTIONAL_GAME_PACKAGE_DOCUMENT_PATHS = Object.freeze(['docs/feedback.md'] as const);
 
 export async function readGamePackageDocuments(
   root: string,
@@ -113,14 +111,21 @@ export async function readGamePackageDocuments(
     } catch (cause) {
       return failCommand(
         'game-package-document-missing',
-        'the game to contain README.md and docs/feedback.md',
-        'Restore README.md and docs/feedback.md before creating a Web ZIP.',
+        'the game to contain README.md',
+        'Restore README.md before creating a Web ZIP.',
         {
           root,
           path,
           reason: cause instanceof Error ? cause.message : String(cause),
         },
       );
+    }
+  }
+  for (const path of OPTIONAL_GAME_PACKAGE_DOCUMENT_PATHS) {
+    try {
+      entries.push({ path, bytes: await readFile(resolve(root, path)) });
+    } catch {
+      // Optional project document: omit when absent.
     }
   }
   return { ok: true, value: entries };

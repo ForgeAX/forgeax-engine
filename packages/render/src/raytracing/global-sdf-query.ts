@@ -73,10 +73,6 @@ fn sampleGlobal(p: vec3f) -> Sample {
  * 48-byte ray ABI), `grid`, and `voxels`; it owns its bindings and entry points. */
 export const GLOBAL_SDF_TRACE_WGSL = globalSdfTraceWgsl(false);
 
-/** Shares a work bank with Mesh DF. Each trilinear sample reserves its eight
- * possible taps, including the six samples used to estimate a hit normal. */
-export const GLOBAL_SDF_SHARED_BANK_TRACE_WGSL = globalSdfTraceWgsl(true);
-
 function globalSdfTraceWgsl(sharedBank: boolean): string {
   return `
 // state: status, unavailable voxel status, steps, reserved.

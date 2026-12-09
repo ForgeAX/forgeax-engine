@@ -4,6 +4,7 @@
 import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import {
   type BindingSetId,
+  type BufferId,
   gpuTextureFormatToCode,
   type KernelAssetApi,
   type KernelError,
@@ -21,7 +22,10 @@ import {
   type ShaderProgramId,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
-import { TEXTURE_GENERATOR_VERTEX_ENTRY } from '@forgeax/engine-shader';
+import {
+  TEXTURE_GENERATOR_VERTEX_ENTRY,
+  TEXTURE_GENERATOR_VOLUME_GROUP,
+} from '@forgeax/engine-shader';
 import type {
   AssetHandle,
   AssetReferenceOwner,
@@ -29,12 +33,16 @@ import type {
   GpuTextureAsset,
   ShaderReflectionBoundGlobal,
   ShaderReflectionMember,
+  TextureGenerationPass,
   TextureGenerationRasterPass,
+  TextureGenerationVolumePass,
   TextureGeneratorAsset,
 } from '@forgeax/engine-types';
 import {
   deriveTextureLayout,
   mipDimension,
+  numMipLevels,
+  TEXTURE_GENERATOR_VOLUME_ENTRY,
   textureGeneratorParameterLayout,
 } from '@forgeax/engine-types';
 import type { ShaderSourceProviderLike } from './ecs-custom-surface-sync';
@@ -43,6 +51,11 @@ export const FEATURE_GPU_TEXTURE_BAKE = 'kernel.gpu-texture-bake';
 
 // RENDER_ATTACHMENT (0x10) | TEXTURE_BINDING (0x04) | COPY_DST (0x02) | COPY_SRC (0x01)
 const GPU_TEX_USAGE_BAKE = 0x10 | 0x04 | 0x02 | 0x01;
+// STORAGE_BINDING (0x08) for textures written by compute passes
+const GPU_TEX_USAGE_STORAGE = 0x08;
+// STORAGE (0x80) | COPY_SRC (0x04)
+const GPU_BUF_USAGE_STORAGE = 0x80 | 0x04;
+const VOLUME_BYTES_PER_ROW_ALIGNMENT = 256;
 
 const FULLSCREEN_VERTEX_WGSL = /* wgsl */ `
 @vertex
@@ -51,6 +64,51 @@ fn vs_generator(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
   return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 `;
+
+const VOLUME_UNPACK_WGSL = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> generatorVolume: array<u32>;
+@group(0) @binding(1) var<uniform> sliceInfo: vec4<u32>;
+
+@vertex
+fn vs_unpack(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_unpack(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let x = u32(pos.x);
+  let y = u32(pos.y);
+  let width = sliceInfo.x;
+  let height = sliceInfo.y;
+  let z = sliceInfo.z;
+  let wordsPerRow = sliceInfo.w;
+  if (x >= width || y >= height) {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+  }
+  let word = generatorVolume[(z * height + y) * wordsPerRow + (x >> 2u)];
+  let byteVal = (word >> ((x & 3u) * 8u)) & 0xffu;
+  let v = f32(byteVal) / 255.0;
+  return vec4<f32>(v, 0.0, 0.0, 1.0);
+}
+`;
+
+/** Optional generic compute pass accepted alongside schema `TextureGenerationPass` variants. */
+interface TextureGenerationComputePassLike {
+  readonly kind: 'compute';
+  readonly mipLevel?: number;
+  readonly program: { readonly module: string; readonly computeEntry?: string };
+  readonly reads: Readonly<
+    Record<
+      string,
+      { readonly kind: 'input' | 'local'; readonly name: string; readonly mipLevel?: number }
+    >
+  >;
+  readonly writes: readonly string[];
+  readonly workgroupSize?: readonly [number, number, number];
+}
+
+type AnyTextureGenerationPass = TextureGenerationPass | TextureGenerationComputePassLike;
 
 export interface GpuTextureBakeRegistryLike extends AssetReferenceOwner {
   readonly shaderRegistry?: ShaderSourceProviderLike | undefined;
@@ -73,6 +131,7 @@ export interface GpuTextureBakeRegistryLike extends AssetReferenceOwner {
 
 export interface GpuTextureBakeHostAdapter {
   readonly assets: KernelAssetApi & KernelOwnedAssetApi;
+  readonly supportsCompute?: boolean | undefined;
   registerExternalTexture(key: KernelResourceKey, textureId: TextureId): void;
   unregisterExternalTexture(key: KernelResourceKey): boolean;
   installKernelFeature(
@@ -91,46 +150,90 @@ interface BakeTarget {
   readonly format: GPUTextureFormat;
   readonly mipLevelCount: number;
   readonly generateMips: boolean;
+  readonly storageWrite?: boolean;
 }
 
 interface BakeOutput extends BakeTarget {
   readonly textureId: TextureId;
 }
 
+interface BakeInput {
+  readonly name: string;
+  readonly textureId: TextureId;
+  readonly format: GPUTextureFormat;
+  readonly width: number;
+  readonly height: number;
+  readonly dimension: '2d' | '3d';
+  readonly arrayLayerCount: number;
+  readonly mipLevelCount: number;
+}
+
 interface BakeRead {
+  readonly name: string;
+  readonly mipLevel: number;
+  readonly slot: number;
+  readonly isInput?: boolean;
+}
+
+interface BakeStorageWrite {
   readonly name: string;
   readonly mipLevel: number;
   readonly slot: number;
 }
 
-interface BakePass {
-  readonly programId: ShaderProgramId;
-  readonly layerUniforms: readonly (Uint8Array | undefined)[];
-  readonly reads: readonly BakeRead[];
-  readonly writes: readonly string[];
-  readonly mipLevel: number;
-}
+type BakePass =
+  | {
+      readonly kind: 'raster';
+      readonly programId: ShaderProgramId;
+      readonly layerUniforms: readonly (Uint8Array | undefined)[];
+      readonly reads: readonly BakeRead[];
+      readonly writes: readonly string[];
+      readonly mipLevel: number;
+    }
+  | {
+      readonly kind: 'compute-volume';
+      readonly computeProgramId: ShaderProgramId;
+      readonly unpackProgramId: ShaderProgramId;
+      readonly packedBufferId: BufferId;
+      readonly targetName: string;
+      readonly width: number;
+      readonly height: number;
+      readonly depth: number;
+      readonly wordsPerRow: number;
+      readonly dispatch: readonly [number, number, number];
+    }
+  | {
+      readonly kind: 'compute';
+      readonly programId: ShaderProgramId;
+      readonly uniformBytes: Uint8Array | undefined;
+      readonly reads: readonly BakeRead[];
+      readonly writes: readonly BakeStorageWrite[];
+      readonly dispatch: readonly [number, number, number];
+    };
 
 interface BakeGroup {
   readonly key: number;
   readonly revision: number;
+  readonly inputs: readonly BakeInput[];
   readonly outputs: ReadonlyMap<string, BakeOutput>;
   readonly transient: readonly BakeTarget[];
   readonly passes: readonly BakePass[];
+  readonly buffers: readonly BufferId[];
   readonly bindings: Map<number, string>;
 }
 
 function bakeTarget(
   name: string,
   source: GeneratedTextureDescriptor | TextureGeneratorAsset['transient'][string],
+  storageWrite = false,
 ): BakeTarget | undefined {
   const { shape, format } = source;
-  if ('mipFilter' in source && source.mipFilter !== undefined && source.mipFilter !== 'box') {
-    return undefined;
-  }
   const mips = source.mips ?? { kind: 'none' };
-  if (shape.viewDimension === '3d' && mips.kind === 'generate') return undefined;
-  const layout = deriveTextureLayout({ format, shape, mips });
+  const is3dGenerate = shape.viewDimension === '3d' && mips.kind === 'generate';
+  const effectiveMips = is3dGenerate
+    ? { kind: 'packed' as const, levelCount: numMipLevels(shape.extent) }
+    : mips;
+  const layout = deriveTextureLayout({ format, shape, mips: effectiveMips });
   if (!layout.ok) return undefined;
   const level = layout.value.levels[0];
   if (level === undefined) return undefined;
@@ -144,6 +247,7 @@ function bakeTarget(
     format,
     mipLevelCount: layout.value.levels.length,
     generateMips: mips.kind === 'generate' && layout.value.levels.length > 1,
+    storageWrite,
   };
 }
 
@@ -336,24 +440,26 @@ function packFromWgslStruct(
   return bytes;
 }
 
-function resolveGeneratorPassShader(
+function resolveGeneratorModuleShader(
   generator: TextureGeneratorAsset,
-  pass: TextureGenerationRasterPass,
+  moduleName: string,
   shaderRegistry: ShaderSourceProviderLike | undefined,
+  prependFullscreenVertex: boolean,
 ):
   | {
       readonly code: string;
-      readonly fragmentEntry: string;
       readonly globals?: readonly ShaderReflectionBoundGlobal[] | undefined;
     }
   | undefined {
-  const fragmentEntry = pass.program.fragmentEntry;
-  const cookedEntry = generator.programs?.entries.find((e) => e.identifier === pass.program.module);
-  if (cookedEntry !== undefined) {
-    return { code: cookedEntry.wgsl, fragmentEntry, globals: cookedEntry.reflection?.boundGlobals };
+  const cookedEntry = generator.programs?.entries.find((e) => e.identifier === moduleName);
+  if (
+    cookedEntry !== undefined &&
+    typeof cookedEntry.wgsl === 'string' &&
+    cookedEntry.wgsl.length > 0
+  ) {
+    return { code: cookedEntry.wgsl, globals: cookedEntry.reflection?.boundGlobals };
   }
-  const modName = pass.program.module;
-  const raw = shaderRegistry?.shaderTemplateSources?.()?.[modName];
+  const raw = shaderRegistry?.shaderTemplateSources?.()?.[moduleName];
   if (typeof raw !== 'string' || raw.length === 0) return undefined;
   const stripped = raw
     .split('\n')
@@ -363,9 +469,48 @@ function resolveGeneratorPassShader(
     )
     .join('\n');
   return {
-    code: `${FULLSCREEN_VERTEX_WGSL}\n${stripped}`,
-    fragmentEntry,
+    code: prependFullscreenVertex ? `${FULLSCREEN_VERTEX_WGSL}\n${stripped}` : stripped,
   };
+}
+
+function buildVolumeRasterFallbackWgsl(computeWgsl: string): string | undefined {
+  if (!computeWgsl.includes('volumeValue')) return undefined;
+  // Strip the compute buffer/uniform declarations and compute entry point, retaining helper fns + `volumeValue`.
+  const computeIdx = computeWgsl.indexOf('@compute');
+  const trimmed = (computeIdx >= 0 ? computeWgsl.slice(0, computeIdx) : computeWgsl)
+    .replace(/@group\(0\)\s*@binding\(0\)\s*var<storage[^>]*>[^;]*;/g, '')
+    .replace(/@group\(0\)\s*@binding\(1\)\s*var<uniform>\s*generatorExtent[^;]*;/g, '');
+  return /* wgsl */ `
+${trimmed}
+struct VolumeSliceParams {
+  extent: vec3<u32>,
+  slice: u32,
+};
+@group(0) @binding(0) var<uniform> u_slice: VolumeSliceParams;
+
+${FULLSCREEN_VERTEX_WGSL}
+
+@fragment
+fn fs_volume_slice(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let x = min(u32(pos.x), u_slice.extent.x - 1u);
+  let y = min(u32(pos.y), u_slice.extent.y - 1u);
+  let v = clamp(volumeValue(vec3<u32>(x, y, u_slice.slice), u_slice.extent), 0.0, 1.0);
+  return vec4<f32>(v, 0.0, 0.0, 1.0);
+}
+`;
+}
+
+function parseWorkgroupSize(wgsl: string, entryName: string): readonly [number, number, number] {
+  const re = new RegExp(
+    `@workgroup_size\\s*\\(\\s*(\\d+)(?:\\s*,\\s*(\\d+))?(?:\\s*,\\s*(\\d+))?\\s*\\)[\\s\\S]{0,120}?fn\\s+${entryName}\\b`,
+  );
+  const m = re.exec(wgsl);
+  if (m === null) return [8, 8, 1];
+  return [
+    Math.max(1, Number(m[1] ?? 8)),
+    Math.max(1, Number(m[2] ?? 1)),
+    Math.max(1, Number(m[3] ?? 1)),
+  ];
 }
 
 function readGeneratorAsset(
@@ -383,6 +528,21 @@ function readGeneratorAsset(
   }
 }
 
+function readGpuTextureAsset(
+  registry: GpuTextureBakeRegistryLike,
+  handle: AssetHandle,
+): GpuTextureAsset | undefined {
+  const snap = registry.snapshot(handle);
+  if (!snap.ok) return undefined;
+  try {
+    const readRes = snap.value.read<GpuTextureAsset>(Number(handle));
+    if (!readRes.ok || readRes.value.kind !== 'gpu-texture') return undefined;
+    return readRes.value;
+  } finally {
+    snap.value.dispose();
+  }
+}
+
 type BakeBuilder = KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>;
 
 function missingBakeTarget(name: string): Result<never, KernelError> {
@@ -394,11 +554,12 @@ function missingBakeTarget(name: string): Result<never, KernelError> {
   );
 }
 
-function addBakePass(
+function addRasterBakePass(
   builder: BakeBuilder,
   name: string,
   textures: ReadonlyMap<string, KernelGraphTextureHandle>,
-  job: BakePass,
+  inputs: ReadonlyMap<string, KernelGraphTextureHandle>,
+  job: Extract<BakePass, { readonly kind: 'raster' }>,
   layer: number,
   uniformBytes: Uint8Array | undefined,
 ): Result<void, KernelError> {
@@ -414,11 +575,14 @@ function addBakePass(
       storeOp: 'store',
     });
   }
-  const reads: { slot: number; view: KernelGraphTextureViewHandle }[] = [];
+  const reads: { slot: number; view: KernelGraphTextureViewHandle | KernelGraphTextureHandle }[] =
+    [];
   for (const read of job.reads) {
-    const target = textures.get(read.name);
+    const target = read.isInput ? inputs.get(read.name) : textures.get(read.name);
     if (target === undefined) return missingBakeTarget(read.name);
-    const view = builder.view(target, { baseMipLevel: read.mipLevel, mipLevelCount: 1 });
+    const view = read.isInput
+      ? target
+      : builder.view(target, { baseMipLevel: read.mipLevel, mipLevelCount: 1 });
     reads.push({ slot: read.slot, view });
   }
   let bindingSet: BindingSetId | 0 = 0;
@@ -439,27 +603,206 @@ function addBakePass(
   });
 }
 
+function addComputeVolumeBakePass(
+  builder: BakeBuilder,
+  name: string,
+  textures: ReadonlyMap<string, KernelGraphTextureHandle>,
+  job: Extract<BakePass, { readonly kind: 'compute-volume' }>,
+): Result<void, KernelError> {
+  const target = textures.get(job.targetName);
+  if (target === undefined) return missingBakeTarget(job.targetName);
+  const packedBufRes = builder.importBuffer(`${name}/packed`, () => job.packedBufferId);
+  if (!packedBufRes.ok) return packedBufRes;
+  const packedBuf = packedBufRes.value;
+  const extentBytes = new Uint8Array(
+    new Uint32Array([job.width, job.height, job.depth, job.wordsPerRow]).buffer,
+  );
+  let computeBindings: BindingSetId | 0 = 0;
+  const computeAdded = builder.addComputePass(`${name}/compute`, {
+    bufferWrites: [packedBuf],
+    prepare: (_frame, resources) => {
+      const slice = resources.writeUniform(extentBytes);
+      const b = resources.beginBindingSet();
+      b.bindBuffer(0, resources.buffer(packedBuf));
+      b.bindUniformSlice(1, slice.offset, slice.length);
+      computeBindings = b.finish();
+    },
+    encode: (pass) =>
+      pass.dispatch(
+        job.computeProgramId,
+        computeBindings,
+        0,
+        0,
+        job.dispatch[0],
+        job.dispatch[1],
+        job.dispatch[2],
+      ),
+  });
+  if (!computeAdded.ok) return computeAdded;
+
+  for (let slice = 0; slice < job.depth; slice++) {
+    const sliceBytes = new Uint8Array(
+      new Uint32Array([job.width, job.height, slice, job.wordsPerRow]).buffer,
+    );
+    let unpackBindings: BindingSetId | 0 = 0;
+    const unpackAdded = builder.addRasterPass(`${name}/unpack-${slice}`, {
+      bufferReads: [packedBuf],
+      colorAttachments: [
+        {
+          target,
+          mipLevel: 0,
+          arrayLayer: slice,
+          loadOp: 'clear',
+          storeOp: 'store',
+        },
+      ],
+      prepare: (_frame, resources) => {
+        const u = resources.writeUniform(sliceBytes);
+        const b = resources.beginBindingSet();
+        b.bindBuffer(0, resources.buffer(packedBuf));
+        b.bindUniformSlice(1, u.offset, u.length);
+        unpackBindings = b.finish();
+      },
+      encode: (pass) => pass.drawFullscreen(job.unpackProgramId, unpackBindings),
+    });
+    if (!unpackAdded.ok) return unpackAdded;
+  }
+  return ok(undefined);
+}
+
+function addGenericComputeBakePass(
+  builder: BakeBuilder,
+  name: string,
+  textures: ReadonlyMap<string, KernelGraphTextureHandle>,
+  inputs: ReadonlyMap<string, KernelGraphTextureHandle>,
+  job: Extract<BakePass, { readonly kind: 'compute' }>,
+): Result<void, KernelError> {
+  const reads: { slot: number; view: KernelGraphTextureViewHandle | KernelGraphTextureHandle }[] =
+    [];
+  for (const read of job.reads) {
+    const target = read.isInput ? inputs.get(read.name) : textures.get(read.name);
+    if (target === undefined) return missingBakeTarget(read.name);
+    const view = read.isInput
+      ? target
+      : builder.view(target, { baseMipLevel: read.mipLevel, mipLevelCount: 1 });
+    reads.push({ slot: read.slot, view });
+  }
+  const writes: { slot: number; view: KernelGraphTextureViewHandle }[] = [];
+  for (const write of job.writes) {
+    const target = textures.get(write.name);
+    if (target === undefined) return missingBakeTarget(write.name);
+    const view = builder.view(target, { baseMipLevel: write.mipLevel, mipLevelCount: 1 });
+    writes.push({ slot: write.slot, view });
+  }
+  let bindingSet: BindingSetId | 0 = 0;
+  return builder.addComputePass(name, {
+    textureReads: reads.map((r) => r.view),
+    textureWrites: writes.map((w) => w.view),
+    prepare: (_frame, resources) => {
+      const bindings = resources.beginBindingSet();
+      if (job.uniformBytes !== undefined) {
+        const slice = resources.writeUniform(job.uniformBytes);
+        bindings.bindUniformSlice(0, slice.offset, slice.length);
+      }
+      for (const read of reads) resources.bindTexture(bindings, read.slot, read.view);
+      for (const write of writes) resources.bindTexture(bindings, write.slot, write.view);
+      bindingSet = bindings.finish();
+    },
+    encode: (pass) =>
+      pass.dispatch(
+        job.programId,
+        bindingSet,
+        0,
+        0,
+        job.dispatch[0],
+        job.dispatch[1],
+        job.dispatch[2],
+      ),
+  });
+}
+
 function installBakeGroup(builder: BakeBuilder, group: BakeGroup): Result<void, KernelError> {
   const prefix = `gpu-texture-bake-${group.key}`;
   const textures = new Map<string, KernelGraphTextureHandle>();
+  const inputs = new Map<string, KernelGraphTextureHandle>();
+  for (const input of group.inputs) {
+    const imported = builder.importTexture(
+      `${prefix}/in/${input.name}`,
+      {
+        format: input.format,
+        width: input.width,
+        height: input.height,
+        dimension: input.dimension,
+        ...(input.dimension === '3d'
+          ? { depth: input.arrayLayerCount }
+          : { arrayLayerCount: input.arrayLayerCount }),
+        mipLevelCount: input.mipLevelCount,
+      },
+      () => input.textureId,
+    );
+    if (!imported.ok) return imported;
+    inputs.set(input.name, imported.value);
+  }
   for (const texture of group.outputs.values()) {
     const imported = builder.importTexture(
       `${prefix}/${texture.name}`,
-      texture,
+      {
+        format: texture.format,
+        width: texture.width,
+        height: texture.height,
+        dimension: texture.dimension,
+        ...(texture.dimension === '3d'
+          ? { depth: texture.arrayLayerCount }
+          : { arrayLayerCount: texture.arrayLayerCount }),
+        mipLevelCount: texture.mipLevelCount,
+      },
       () => texture.textureId,
     );
     if (!imported.ok) return imported;
     textures.set(texture.name, imported.value);
   }
   for (const texture of group.transient) {
-    const created = builder.createTexture(`${prefix}/${texture.name}`, texture);
+    const created = builder.createTexture(`${prefix}/${texture.name}`, {
+      format: texture.format,
+      width: texture.width,
+      height: texture.height,
+      dimension: texture.dimension,
+      ...(texture.dimension === '3d'
+        ? { depth: texture.arrayLayerCount }
+        : { arrayLayerCount: texture.arrayLayerCount }),
+      mipLevelCount: texture.mipLevelCount,
+    });
     if (!created.ok) return created;
     textures.set(texture.name, created.value);
   }
   for (const [index, job] of group.passes.entries()) {
+    if (job.kind === 'compute-volume') {
+      const added = addComputeVolumeBakePass(builder, `${prefix}/vol-${index}`, textures, job);
+      if (!added.ok) return added;
+      continue;
+    }
+    if (job.kind === 'compute') {
+      const added = addGenericComputeBakePass(
+        builder,
+        `${prefix}/compute-${index}`,
+        textures,
+        inputs,
+        job,
+      );
+      if (!added.ok) return added;
+      continue;
+    }
     for (const [layer, uniformBytes] of job.layerUniforms.entries()) {
       const passName = `${prefix}/raster-${index}/layer-${layer}`;
-      const added = addBakePass(builder, passName, textures, job, layer, uniformBytes);
+      const added = addRasterBakePass(
+        builder,
+        passName,
+        textures,
+        inputs,
+        job,
+        layer,
+        uniformBytes,
+      );
       if (!added.ok) return added;
     }
   }
@@ -484,14 +827,25 @@ function compatibleOutput(
     previous.viewDimension === target.viewDimension &&
     previous.arrayLayerCount === target.arrayLayerCount &&
     previous.format === target.format &&
-    previous.mipLevelCount === target.mipLevelCount
+    previous.mipLevelCount === target.mipLevelCount &&
+    Boolean(previous.storageWrite) === Boolean(target.storageWrite)
   );
+}
+
+function destroyBakePassPrograms(assets: KernelOwnedAssetApi, pass: BakePass): void {
+  if (pass.kind === 'compute-volume') {
+    assets.destroyShaderProgram(pass.computeProgramId);
+    assets.destroyShaderProgram(pass.unpackProgramId);
+  } else {
+    assets.destroyShaderProgram(pass.programId);
+  }
 }
 
 /** Records each referenced generator once, keeping related outputs on the same GPU timeline. */
 export class EcsGpuTextureSync {
   private readonly groups = new Map<number, BakeGroup>();
   private readonly pending = new Map<number, BakeGroup>();
+  private readonly activeKeys = new Set<number>();
   private featureInstalled = false;
   private pendingChanged = false;
 
@@ -514,10 +868,16 @@ export class EcsGpuTextureSync {
     const previous = this.groups.get(key);
     let group = previous;
     if (previous?.revision !== revision.value) {
-      const recipe = readGeneratorAsset(registry, generatorHandle);
-      if (recipe !== undefined) {
-        group = this.createGroup(registry, recipe, key, revision.value, previous) ?? previous;
-        if (group !== undefined && group !== previous) this.replaceGroup(group, previous);
+      if (this.activeKeys.has(key)) return undefined;
+      this.activeKeys.add(key);
+      try {
+        const recipe = readGeneratorAsset(registry, generatorHandle);
+        if (recipe !== undefined) {
+          group = this.createGroup(registry, recipe, key, revision.value, previous) ?? previous;
+          if (group !== undefined && group !== previous) this.replaceGroup(group, previous);
+        }
+      } finally {
+        this.activeKeys.delete(key);
       }
     }
     const texture = group?.outputs.get(output);
@@ -531,15 +891,64 @@ export class EcsGpuTextureSync {
     return textureKey;
   }
 
-  private createPass(
+  /** Returns the physical `TextureId` for an already-ensured or newly ensured `GpuTextureAsset`. */
+  resolveGeneratedTextureId(
+    registry: GpuTextureBakeRegistryLike,
+    handle: AssetHandle,
+    gpuAsset: GpuTextureAsset,
+  ): TextureId | undefined {
+    if (this.ensureGeneratedTexture(registry, handle, gpuAsset) === undefined) return undefined;
+    const generatorHandle =
+      runtimeAssetReference(registry, gpuAsset.source.generator) ??
+      registry.findByGuid?.(gpuAsset.source.generator);
+    if (generatorHandle === undefined) return undefined;
+    return this.groups.get(Number(generatorHandle))?.outputs.get(gpuAsset.source.output)?.textureId;
+  }
+
+  private resolveInputs(
+    registry: GpuTextureBakeRegistryLike,
+    recipe: TextureGeneratorAsset,
+  ): Map<string, BakeInput> | undefined {
+    const resolved = new Map<string, BakeInput>();
+    for (const [name, guid] of Object.entries(recipe.inputs)) {
+      const inputHandle = runtimeAssetReference(registry, guid) ?? registry.findByGuid?.(guid);
+      if (inputHandle === undefined) return undefined;
+      const inputAsset = readGpuTextureAsset(registry, inputHandle);
+      if (inputAsset === undefined) return undefined;
+      const textureId = this.resolveGeneratedTextureId(registry, inputHandle, inputAsset);
+      if (textureId === undefined) return undefined;
+      const target = bakeTarget(name, inputAsset);
+      if (target === undefined) return undefined;
+      resolved.set(name, {
+        name,
+        textureId,
+        format: target.format,
+        width: target.width,
+        height: target.height,
+        dimension: target.dimension,
+        arrayLayerCount: target.arrayLayerCount,
+        mipLevelCount: target.mipLevelCount,
+      });
+    }
+    return resolved;
+  }
+
+  private createRasterPass(
     registry: GpuTextureBakeRegistryLike,
     recipe: TextureGeneratorAsset,
     pass: TextureGenerationRasterPass,
     targets: ReadonlyMap<string, BakeTarget>,
+    inputs: ReadonlyMap<string, BakeInput>,
     label: string,
   ): BakePass | undefined {
-    const shaderInfo = resolveGeneratorPassShader(recipe, pass, registry.shaderRegistry);
+    const shaderInfo = resolveGeneratorModuleShader(
+      recipe,
+      pass.program.module,
+      registry.shaderRegistry,
+      true,
+    );
     if (shaderInfo === undefined) return undefined;
+    const fragmentEntry = pass.program.fragmentEntry;
     const formats: GPUTextureFormat[] = [];
     for (const target of pass.writes) {
       const format = targets.get(target)?.format;
@@ -548,12 +957,18 @@ export class EcsGpuTextureSync {
     }
     const reads: BakeRead[] = [];
     for (const [name, read] of Object.entries(pass.reads)) {
-      if (read.kind !== 'local' || !targets.has(read.name)) return undefined;
+      const isInput = read.kind === 'input';
+      if (isInput ? !inputs.has(read.name) : !targets.has(read.name)) return undefined;
       const binding = shaderInfo.globals?.find(
         (global) => global.group === 0 && global.name === name,
       );
       if (binding === undefined) return undefined;
-      reads.push({ name: read.name, mipLevel: read.mipLevel ?? 0, slot: binding.binding });
+      reads.push({
+        name: read.name,
+        mipLevel: isInput ? 0 : (read.mipLevel ?? 0),
+        slot: binding.binding,
+        isInput,
+      });
     }
 
     const destination = targets.get(pass.writes[0] ?? '');
@@ -564,11 +979,7 @@ export class EcsGpuTextureSync {
     const uniform = shaderInfo.globals?.find(
       (global) => global.group === 0 && global.binding === 0,
     );
-    const usesUniform0 = entryReferencesUniform0(
-      shaderInfo.code,
-      shaderInfo.fragmentEntry,
-      uniform?.name,
-    );
+    const usesUniform0 = entryReferencesUniform0(shaderInfo.code, fragmentEntry, uniform?.name);
     const struct = usesUniform0 ? uniform?.typeDescriptor : undefined;
     const layerCount =
       destination.dimension === '3d'
@@ -593,15 +1004,213 @@ export class EcsGpuTextureSync {
     const program = this.host.assets.registerShaderProgram({
       code: shaderInfo.code,
       vertexEntryPoint: TEXTURE_GENERATOR_VERTEX_ENTRY,
-      fragmentEntryPoint: shaderInfo.fragmentEntry,
+      fragmentEntryPoint: fragmentEntry,
       layoutFamilyId: 0,
       colorFormats: formats,
-      // A generator's declared attachments include every output of its WGSL return struct.
       colorTargets: formats.map((format) => ({ format })),
       label,
     });
     if (!program.ok) return undefined;
-    return { programId: program.value, layerUniforms, reads, writes: pass.writes, mipLevel };
+    return {
+      kind: 'raster',
+      programId: program.value,
+      layerUniforms,
+      reads,
+      writes: pass.writes,
+      mipLevel,
+    };
+  }
+
+  private createVolumePass(
+    registry: GpuTextureBakeRegistryLike,
+    recipe: TextureGeneratorAsset,
+    pass: TextureGenerationVolumePass,
+    targets: ReadonlyMap<string, BakeTarget>,
+    newBuffers: BufferId[],
+    label: string,
+  ): BakePass | undefined {
+    const targetName = pass.writes[0];
+    const target = targets.get(targetName);
+    if (target === undefined || target.dimension !== '3d') return undefined;
+    const shaderInfo = resolveGeneratorModuleShader(
+      recipe,
+      pass.program.module,
+      registry.shaderRegistry,
+      false,
+    );
+    if (shaderInfo === undefined) return undefined;
+
+    const width = target.width;
+    const height = target.height;
+    const depth = target.arrayLayerCount;
+
+    // WebGPU / Dawn compute path: dispatch `cs_generator_volume` into a packed u32 storage buffer,
+    // then unpack each slice into the 3D R8 target on GPU without CPU uploads.
+    if (this.host.supportsCompute !== false) {
+      const computeProg = this.host.assets.registerShaderProgram({
+        code: shaderInfo.code,
+        computeEntryPoint: TEXTURE_GENERATOR_VOLUME_ENTRY,
+        layoutFamilyId: 0,
+        label: `${label}.compute`,
+      });
+      if (computeProg.ok) {
+        const unpackProg = this.host.assets.registerShaderProgram({
+          code: VOLUME_UNPACK_WGSL,
+          vertexEntryPoint: 'vs_unpack',
+          fragmentEntryPoint: 'fs_unpack',
+          layoutFamilyId: 0,
+          colorFormats: [target.format],
+          colorTargets: [{ format: target.format }],
+          label: `${label}.unpack`,
+        });
+        if (unpackProg.ok) {
+          const bytesPerRow =
+            Math.ceil(width / VOLUME_BYTES_PER_ROW_ALIGNMENT) * VOLUME_BYTES_PER_ROW_ALIGNMENT;
+          const packedSize = bytesPerRow * height * depth;
+          const bufRes = this.host.assets.createBuffer({
+            size: packedSize,
+            usage: GPU_BUF_USAGE_STORAGE,
+            label: `${label}.packed`,
+          });
+          if (bufRes.ok) {
+            newBuffers.push(bufRes.value);
+            const group = TEXTURE_GENERATOR_VOLUME_GROUP;
+            return {
+              kind: 'compute-volume',
+              computeProgramId: computeProg.value,
+              unpackProgramId: unpackProg.value,
+              packedBufferId: bufRes.value,
+              targetName,
+              width,
+              height,
+              depth,
+              wordsPerRow: bytesPerRow / 4,
+              dispatch: [
+                Math.ceil(width / (4 * group)),
+                Math.ceil(height / group),
+                Math.ceil(depth / group),
+              ],
+            };
+          }
+          this.host.assets.destroyShaderProgram(unpackProg.value);
+        }
+        this.host.assets.destroyShaderProgram(computeProg.value);
+      }
+    }
+
+    // Portable WebGL2 fallback: evaluate `volumeValue(p, extent)` directly in a per-slice raster pass.
+    const fallbackWgsl = buildVolumeRasterFallbackWgsl(shaderInfo.code);
+    if (fallbackWgsl === undefined) return undefined;
+    const fallbackProg = this.host.assets.registerShaderProgram({
+      code: fallbackWgsl,
+      vertexEntryPoint: TEXTURE_GENERATOR_VERTEX_ENTRY,
+      fragmentEntryPoint: 'fs_volume_slice',
+      layoutFamilyId: 0,
+      colorFormats: [target.format],
+      colorTargets: [{ format: target.format }],
+      label: `${label}.raster-fallback`,
+    });
+    if (!fallbackProg.ok) return undefined;
+    const layerUniforms = Array.from({ length: depth }, (_, slice) => {
+      return new Uint8Array(new Uint32Array([width, height, depth, slice]).buffer);
+    });
+    return {
+      kind: 'raster',
+      programId: fallbackProg.value,
+      layerUniforms,
+      reads: [],
+      writes: [targetName],
+      mipLevel: 0,
+    };
+  }
+
+  private createGenericComputePass(
+    registry: GpuTextureBakeRegistryLike,
+    recipe: TextureGeneratorAsset,
+    pass: TextureGenerationComputePassLike,
+    targets: ReadonlyMap<string, BakeTarget>,
+    inputs: ReadonlyMap<string, BakeInput>,
+    label: string,
+  ): BakePass | undefined {
+    if (this.host.supportsCompute === false) return undefined;
+    const shaderInfo = resolveGeneratorModuleShader(
+      recipe,
+      pass.program.module,
+      registry.shaderRegistry,
+      false,
+    );
+    if (shaderInfo === undefined) return undefined;
+    const computeEntry = pass.program.computeEntry ?? 'cs_main';
+    const mipLevel = pass.mipLevel ?? 0;
+
+    const reads: BakeRead[] = [];
+    for (const [name, read] of Object.entries(pass.reads)) {
+      const isInput = read.kind === 'input';
+      if (isInput ? !inputs.has(read.name) : !targets.has(read.name)) return undefined;
+      const binding = shaderInfo.globals?.find(
+        (global) => global.group === 0 && global.name === name,
+      );
+      if (binding === undefined) return undefined;
+      reads.push({
+        name: read.name,
+        mipLevel: isInput ? 0 : (read.mipLevel ?? 0),
+        slot: binding.binding,
+        isInput,
+      });
+    }
+
+    const writes: BakeStorageWrite[] = [];
+    let primaryTarget: BakeTarget | undefined;
+    for (const targetName of pass.writes) {
+      const t = targets.get(targetName);
+      if (t === undefined) return undefined;
+      primaryTarget ??= t;
+      const binding = shaderInfo.globals?.find(
+        (global) =>
+          global.group === 0 && (global.name === targetName || global.textureClass === 'storage'),
+      );
+      const slot = binding?.binding ?? writes.length + reads.length + 1;
+      writes.push({ name: targetName, mipLevel, slot });
+    }
+    if (primaryTarget === undefined) return undefined;
+
+    const width = mipDimension(primaryTarget.width, mipLevel);
+    const height = mipDimension(primaryTarget.height, mipLevel);
+    const depth =
+      primaryTarget.dimension === '3d'
+        ? mipDimension(primaryTarget.arrayLayerCount, mipLevel)
+        : primaryTarget.arrayLayerCount;
+
+    const uniform = shaderInfo.globals?.find(
+      (global) => global.group === 0 && global.binding === 0 && global.resourceKind === 'buffer',
+    );
+    const usesUniform0 = entryReferencesUniform0(shaderInfo.code, computeEntry, uniform?.name);
+    const struct = usesUniform0 ? uniform?.typeDescriptor : undefined;
+    const uniformBytes = !usesUniform0
+      ? undefined
+      : struct?.kind === 'struct'
+        ? packFromReflection(struct.members, struct.byteSize, recipe.values, width, height, 0)
+        : shaderInfo.globals === undefined
+          ? packFromWgslStruct(shaderInfo.code, recipe.values, width, height, 0)
+          : undefined;
+
+    const program = this.host.assets.registerShaderProgram({
+      code: shaderInfo.code,
+      computeEntryPoint: computeEntry,
+      layoutFamilyId: 0,
+      label,
+    });
+    if (!program.ok) return undefined;
+
+    const wg = pass.workgroupSize ?? parseWorkgroupSize(shaderInfo.code, computeEntry);
+    return {
+      kind: 'compute',
+      programId: program.value,
+      uniformBytes,
+      reads,
+      writes,
+      dispatch: [Math.ceil(width / wg[0]), Math.ceil(height / wg[1]), Math.ceil(depth / wg[2])],
+    };
   }
 
   private createGroup(
@@ -611,24 +1220,43 @@ export class EcsGpuTextureSync {
     revision: number,
     previous: BakeGroup | undefined,
   ): BakeGroup | undefined {
+    const inputs = this.resolveInputs(registry, recipe);
+    if (inputs === undefined) return undefined;
+
+    const anyPasses = recipe.passes as readonly AnyTextureGenerationPass[];
+    const storageWrittenNames = new Set<string>();
+    for (const p of anyPasses) {
+      if (p.kind === 'compute') {
+        for (const w of p.writes) storageWrittenNames.add(w);
+      }
+    }
+
     const targets = new Map<string, BakeTarget>();
     for (const [name, desc] of [
       ...Object.entries(recipe.outputs),
       ...Object.entries(recipe.transient),
     ]) {
-      const target = bakeTarget(name, desc);
+      const target = bakeTarget(name, desc, storageWrittenNames.has(name));
       if (target === undefined) return undefined;
       targets.set(name, target);
     }
     const transient: BakeTarget[] = [];
     const outputs = new Map<string, BakeOutput>();
     const newTextures: TextureId[] = [];
+    const newBuffers: BufferId[] = [];
     const passes: BakePass[] = [];
     let prepared = false;
     try {
-      for (const [index, pass] of recipe.passes.entries()) {
-        if (pass.kind !== 'raster') return undefined;
-        const job = this.createPass(registry, recipe, pass, targets, `ecs.gpu-tex.${key}.${index}`);
+      for (const [index, pass] of anyPasses.entries()) {
+        const label = `ecs.gpu-tex.${key}.${index}`;
+        let job: BakePass | undefined;
+        if (pass.kind === 'raster') {
+          job = this.createRasterPass(registry, recipe, pass, targets, inputs, label);
+        } else if (pass.kind === 'compute-volume') {
+          job = this.createVolumePass(registry, recipe, pass, targets, newBuffers, label);
+        } else if (pass.kind === 'compute') {
+          job = this.createGenericComputePass(registry, recipe, pass, targets, inputs, label);
+        }
         if (job === undefined) return undefined;
         passes.push(job);
       }
@@ -642,11 +1270,12 @@ export class EcsGpuTextureSync {
           outputs.set(name, { ...target, textureId: old.textureId });
           continue;
         }
+        const usage = GPU_TEX_USAGE_BAKE | (target.storageWrite ? GPU_TEX_USAGE_STORAGE : 0);
         const texture = this.host.assets.createTexture({
           width: target.width,
           height: target.height,
           format: gpuTextureFormatToCode(target.format),
-          usage: GPU_TEX_USAGE_BAKE,
+          usage,
           mipLevelCount: target.mipLevelCount,
           dimension: target.dimension,
           arrayLayerCount: target.arrayLayerCount,
@@ -661,14 +1290,17 @@ export class EcsGpuTextureSync {
       return {
         key,
         revision,
+        inputs: Array.from(inputs.values()),
         outputs,
         transient,
         passes,
+        buffers: newBuffers,
         bindings: previous?.bindings ?? new Map(),
       };
     } finally {
       if (!prepared) {
-        for (const pass of passes) this.host.assets.destroyShaderProgram(pass.programId);
+        for (const pass of passes) destroyBakePassPrograms(this.host.assets, pass);
+        for (const buf of newBuffers) this.host.assets.destroyBuffer(buf);
         for (const texture of newTextures) this.host.assets.destroyTexture(texture);
       }
     }
@@ -693,7 +1325,8 @@ export class EcsGpuTextureSync {
         this.host.assets.destroyTexture(texture.textureId);
       }
     }
-    for (const pass of previous.passes) this.host.assets.destroyShaderProgram(pass.programId);
+    for (const buf of previous.buffers) this.host.assets.destroyBuffer(buf);
+    for (const pass of previous.passes) destroyBakePassPrograms(this.host.assets, pass);
   }
 
   syncRevisions(registry: GpuTextureBakeRegistryLike): boolean {
@@ -750,7 +1383,8 @@ export class EcsGpuTextureSync {
       for (const key of group.bindings.keys()) this.host.unregisterExternalTexture(key);
       for (const texture of group.outputs.values())
         this.host.assets.destroyTexture(texture.textureId);
-      for (const pass of group.passes) this.host.assets.destroyShaderProgram(pass.programId);
+      for (const buf of group.buffers) this.host.assets.destroyBuffer(buf);
+      for (const pass of group.passes) destroyBakePassPrograms(this.host.assets, pass);
     }
     this.groups.clear();
     this.pending.clear();

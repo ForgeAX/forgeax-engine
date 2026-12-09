@@ -48,10 +48,6 @@ export interface GraphTextureDescriptor {
   readonly domain?: ColorValueDomain | undefined;
 }
 
-export interface ImportedTextureDescriptor extends GraphTextureDescriptor {
-  readonly usage: number;
-}
-
 export interface GraphTextureViewDescriptor {
   readonly label?: string | undefined;
   readonly format?: TextureFormat | undefined;

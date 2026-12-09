@@ -11,6 +11,7 @@ import {
   WaterFluidSimulation,
   WaterZoneInstance,
 } from '@forgeax/engine-scene';
+import { WATER_SYSTEM_RESOURCE, type WaterSystem } from '@forgeax/engine-water';
 import { waterTiersGuid } from './water-tiers.identity';
 
 export const waterTiersPlugin: Plugin = {
@@ -86,6 +87,24 @@ export const waterTiersPlugin: Plugin = {
         }
         if (!written) clearInterval(timer);
       }, 2000);
+      // Gameplay drops something into the water twice a second, on its own World.
+      const drops = setInterval(() => {
+        try {
+          if (!world.hasResource(WATER_SYSTEM_RESOURCE)) return;
+          world
+            .getResource<WaterSystem>(WATER_SYSTEM_RESOURCE)
+            .fluid.enqueueImpulse(`scene-entity:${simulation}`, {
+              kind: 'direct',
+              positionM: [0, 0, 0],
+              radiusM: 0.5,
+              heightDeltaM: 0.05,
+              lifetimeSeconds: 0,
+              foamStrength: 0,
+            });
+        } catch {
+          clearInterval(drops);
+        }
+      }, 500);
     });
   },
 };

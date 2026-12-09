@@ -2,7 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
 import { createMaterialArtifactDigest, createMaterialProgramSetDigest } from '@forgeax/engine-pack';
-import { RhiNullAdapter } from '@forgeax/engine-rhi-null';
+import { RhiNullAdapter } from '@forgeax/engine-rhi-debug/null-adapter';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { type MaterialAsset, type MaterialProgramAbi, ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';

@@ -4,6 +4,7 @@
 // tainted per-material closure factories.
 
 import {
+  buildKernel4BglCustomGBufferWgsl,
   buildKernel4BglCustomShadowWgsl,
   buildKernel4BglCustomSurfaceWgsl,
   type KernelCustomMaterialLayoutEntry,
@@ -15,7 +16,7 @@ import type {
   FlatUniformValueKind,
 } from './direct-node-surface';
 
-export const TSL_TEMPLATE_DISK_CACHE_VERSION = 16;
+export const TSL_TEMPLATE_DISK_CACHE_VERSION = 17;
 const MAX_PERSISTED_TSL_TEMPLATES = 512;
 const MAX_PERSISTED_PAYLOAD_CHARS = 16 * 1024 * 1024;
 const FLUSH_DEBOUNCE_MS = 2000;
@@ -108,6 +109,8 @@ export interface PersistedTslPlanTemplate {
   readonly shadowShaderKey?: string | undefined;
   readonly shadowWgsl?: string | undefined;
   readonly shadowHasFragment?: boolean | undefined;
+  readonly gbufferShaderKey?: string | undefined;
+  readonly gbufferWgsl?: string | undefined;
   readonly extraVec4Count: number;
   readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
   readonly maxTextureSlot: number;
@@ -187,8 +190,13 @@ export function getKernelCustomSurfaceShaderFingerprint(): string {
       fsSurfaceWgsl: '',
       fsShadowWgsl: '',
     });
+    const gbufferProbe = buildKernel4BglCustomGBufferWgsl({
+      skinned: false,
+      extraVec4Count: 0,
+      fsSurfaceWgsl: '',
+    });
     cachedKernelShaderFingerprint = hashTslString64(
-      `${surfaceProbe}\n---\n${skinnedUnlitProbe}\n---\n${shadowProbe}`,
+      `${surfaceProbe}\n---\n${skinnedUnlitProbe}\n---\n${shadowProbe}\n---\n${gbufferProbe}`,
     );
   }
   return cachedKernelShaderFingerprint;
@@ -445,6 +453,8 @@ export function serializePersistableTslTemplate(
     readonly shadowShaderKey?: string | undefined;
     readonly shadowWgsl?: string | undefined;
     readonly shadowHasFragment?: boolean | undefined;
+    readonly gbufferShaderKey?: string | undefined;
+    readonly gbufferWgsl?: string | undefined;
     readonly extraVec4Count: number;
     readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
     readonly maxTextureSlot: number;
@@ -535,6 +545,8 @@ export function serializePersistableTslTemplate(
     'shadowShaderKey',
     'shadowWgsl',
     'shadowHasFragment',
+    'gbufferShaderKey',
+    'gbufferWgsl',
     'customMaterialLayout',
     'primarySamplerSlot',
     'extraSamplerBindings',

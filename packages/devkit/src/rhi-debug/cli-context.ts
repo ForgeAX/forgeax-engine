@@ -5,16 +5,16 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   createRhiDebugError,
-  replayDeviceRequest,
+  requestReplayBackend,
   tapeDigest,
   usesAccelerationStructures,
   type V7Tape,
 } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, requestAdapterFrom } from '@forgeax/engine-rhi-webgpu';
 import { err } from '@forgeax/engine-types';
 import { nodeGpu } from '../node-gpu.js';
 import type { CommandResult } from '../types.js';
 import { failCommand } from '../types.js';
+import { tapeFromKernelJournal } from './kernel-journal.js';
 import {
   type ArtifactRef,
   type RhiDebugOperationContext,
@@ -142,6 +142,7 @@ export function createCliRhiDebugOperationContext(): RhiDebugOperationContext {
             'the standalone CLI has no live App capture provider; start a recorder-enabled live host and invoke its rhiCapture root',
         }),
       ),
+    tapeFromKernelJournal,
     async readArtifact(artifact: ArtifactRef) {
       if (artifact.path === undefined)
         return failCommand(
@@ -180,22 +181,17 @@ export function createCliRhiDebugOperationContext(): RhiDebugOperationContext {
       const provider = await replayGpu(tape);
       if (!provider.ok) return provider;
       let info: GPUAdapterInfo | undefined;
-      const adapter = await requestAdapterFrom(
-        {
-          async requestAdapter(options) {
-            const selected = await provider.value.requestAdapter(options);
-            info = selected?.info;
-            return selected;
-          },
+      const backend = await requestReplayBackend(tape, {
+        async requestAdapter(options) {
+          const selected = await provider.value.requestAdapter(options);
+          info = selected?.info;
+          return selected;
         },
-        { powerPreference: 'high-performance' },
-      );
-      if (!adapter.ok) return replayBackendFailure('adapter', adapter.error.hint);
-      const device = await adapter.value.requestDevice(
-        replayDeviceRequest(tape, adapter.value.features, adapter.value.limits),
-      );
-      if (!device.ok) return replayBackendFailure('device', device.error.hint);
-      const replayDevice = device.value;
+      });
+      // The provider reports an adapter before a device is requested from it.
+      if (!backend.ok) {
+        return replayBackendFailure(info === undefined ? 'adapter' : 'device', backend.error.hint);
+      }
       const adapterInfo = adapterInfoOf(info);
       // nodeGpu() creates Dawn without timestamp quantization; wgpu-native does not declare it.
       const timestampQuantization: TimestampQuantization =
@@ -203,14 +199,11 @@ export function createCliRhiDebugOperationContext(): RhiDebugOperationContext {
       return {
         ok: true as const,
         value: {
-          device: replayDevice,
-          createShaderModule,
+          device: backend.value.device,
+          createShaderModule: backend.value.createShaderModule,
           timestampQuantization,
           ...(adapterInfo === undefined ? {} : { adapterInfo }),
-          release: () => {
-            const native = replayDevice.nativeDevice();
-            if (native.ok) native.value.destroy();
-          },
+          release: backend.value.dispose,
         },
       };
     },

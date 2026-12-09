@@ -1,6 +1,5 @@
 import { World } from '@forgeax/engine-ecs';
 import { Camera, CameraView, type Renderer } from '@forgeax/engine-render';
-import type { RhiInstance } from '@forgeax/engine-rhi';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -66,7 +65,7 @@ export async function verifyCpuUiComposition(
   canvas: unknown,
   manifestUrl: string,
   save: (name: string, pixels: Uint8Array) => void | Promise<void>,
-  rhi?: RhiInstance,
+  renderBackend?: 'webgl2',
   cameraViews = false,
 ) {
   let releaseManifest!: () => void;
@@ -79,7 +78,7 @@ export async function verifyCpuUiComposition(
   const errors: unknown[] = [];
   const host = value(
     await createKernelCompatRenderer(canvas as never, {
-      ...(rhi === undefined ? {} : { rhi }),
+      ...(renderBackend === undefined ? {} : { renderBackend }),
       ui: {
         kind: 'rgba',
         paint(_time, width, height) {
@@ -90,7 +89,7 @@ export async function verifyCpuUiComposition(
           return pixels;
         },
       },
-      rhiInstrumentation: {
+      deviceFaults: {
         beforeSubmit: () => {
           submissions += 1;
           return undefined;

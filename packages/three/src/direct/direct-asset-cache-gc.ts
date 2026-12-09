@@ -7,6 +7,7 @@ import {
   buildKernel4BglCustomSurfaceWgsl,
   type KernelCustomMaterialLayoutEntry,
   type KernelPrimitiveTopology,
+  type KernelStandardCustomShaderOptions,
   type KernelStandardMaterialCustomBinding,
   type KernelStandardMaterialInput,
   type TextureId,
@@ -159,11 +160,15 @@ export function collectMaterialCustomShaderKeys(
 ): readonly string[] | undefined {
   const mainKey = entry.tslShaderKey ?? entry.tslPlan?.shaderKey ?? entry.matEnvCubeShaderKey;
   const shadowKey = entry.customShadowShaderKey ?? entry.tslPlan?.shadowShaderKey;
-  if (mainKey === undefined && shadowKey === undefined) return undefined;
-  if (mainKey !== undefined && shadowKey !== undefined && mainKey !== shadowKey) {
-    return [mainKey, shadowKey];
+  const gbufferKey = entry.tslPlan?.gbufferShaderKey;
+  if (mainKey === undefined && shadowKey === undefined && gbufferKey === undefined) {
+    return undefined;
   }
-  return [mainKey ?? (shadowKey as string)];
+  const out: string[] = [];
+  if (mainKey !== undefined) out.push(mainKey);
+  if (shadowKey !== undefined && !out.includes(shadowKey)) out.push(shadowKey);
+  if (gbufferKey !== undefined && !out.includes(gbufferKey)) out.push(gbufferKey);
+  return out;
 }
 
 /**
@@ -689,6 +694,9 @@ export function applyExtractedMaterialPropsToEntry(
   existing.anisotropy = props.anisotropy;
   existing.anisotropyRotation = props.anisotropyRotation;
   existing.specularIntensity = props.specularIntensity;
+  existing.specularColor[0] = props.specularColor[0];
+  existing.specularColor[1] = props.specularColor[1];
+  existing.specularColor[2] = props.specularColor[2];
   existing.alphaCutoff = props.alphaCutoff;
   existing.normalScale = props.normalScale;
   existing.normalScaleY = props.normalScaleY;
@@ -698,6 +706,7 @@ export function applyExtractedMaterialPropsToEntry(
   existing.vertexColors = props.vertexColors;
   existing.flatShading = props.flatShading;
   existing.alphaHash = props.alphaHash;
+  existing.canDiscard = props.masked || props.alphaHash || existing.tslCanDiscard === true;
   existing.alphaToCoverage = props.alphaToCoverage;
   existing.premultipliedAlpha = props.premultipliedAlpha;
   existing.noBlending = props.noBlending;
@@ -723,6 +732,7 @@ export function buildKernelMaterialInput(
   extraParams?: Float32Array,
   customBindings?: readonly KernelStandardMaterialCustomBinding[],
   customShadowShaderKey?: string,
+  customGBufferShaderKey?: string,
 ): KernelStandardMaterialInput {
   return {
     key,
@@ -740,10 +750,13 @@ export function buildKernelMaterialInput(
     anisotropy: props.anisotropy,
     anisotropyRotation: props.anisotropyRotation,
     specularIntensity: props.specularIntensity,
+    specularColor: props.specularColor,
     normalScale: props.normalScale,
     normalScaleY: props.normalScaleY,
     occlusionStrength: props.occlusionStrength,
     envMapIntensity: props.envMapIntensity,
+    // Three retains these material IDs across scene/camera changes, including clipping edits.
+    preserveFragmentDiscard: true,
     alphaMode: props.transparent ? 'blend' : props.masked ? 'mask' : 'opaque',
     alphaCutoff: props.alphaCutoff,
     ...(!props.transparent && props.stencilWrite && !props.colorWrite ? { queue: 1900 } : {}),
@@ -766,6 +779,9 @@ export function buildKernelMaterialInput(
     skinned,
     ...(customShaderKey === undefined ? {} : { customShaderKey }),
     ...(customShadowShaderKey === undefined ? {} : { customShadowShaderKey }),
+    ...(customGBufferShaderKey === undefined || props.transparent
+      ? {}
+      : { customGBufferShaderKey }),
     ...(extraParams === undefined ? {} : { extraParams }),
     ...(customBindings === undefined ? {} : { customBindings }),
     ...(primitiveTopology === 'triangle-list' ? {} : { primitiveTopology }),
@@ -778,4 +794,39 @@ export function buildKernelMaterialInput(
     occlusionTextureKey: tex.aoTex?.key,
     label: material.name || `three.mat.${material.id}`,
   };
+}
+
+export function registerTslGBufferShaderIfNeeded(
+  renderer: {
+    registerCustomShader(
+      key: string,
+      code: string,
+      options: KernelStandardCustomShaderOptions,
+    ): { readonly ok: boolean };
+  },
+  registeredTslShaders: Set<string>,
+  skinned: boolean,
+  plan: DirectNodeSurfacePlan,
+  props?: ExtractedMaterialProps,
+): void {
+  if (
+    props?.transparent === true ||
+    plan.gbufferShaderKey === undefined ||
+    plan.gbufferWgsl === undefined ||
+    registeredTslShaders.has(plan.gbufferShaderKey)
+  ) {
+    return;
+  }
+  const gbReg = renderer.registerCustomShader(plan.gbufferShaderKey, plan.gbufferWgsl, {
+    skinned,
+    colorFormats: ['rgba16float', 'rgba8unorm', 'rgba8unorm', 'rgba8unorm'],
+    sampleCount: 1,
+    ...(plan.customMaterialLayout === undefined
+      ? {}
+      : { customMaterialLayout: plan.customMaterialLayout }),
+    label: plan.gbufferShaderKey,
+  });
+  if (gbReg.ok) {
+    registeredTslShaders.add(plan.gbufferShaderKey);
+  }
 }

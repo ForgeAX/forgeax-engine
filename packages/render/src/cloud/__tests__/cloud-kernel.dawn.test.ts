@@ -4,14 +4,13 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { ok, type TextureAsset } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Camera, perspective } from '../../components/camera';
 import { DirectionalLight } from '../../components/directional-light';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
+import { createOwnedHeadlessKernel } from '../../kernel/__tests__/owned-kernel.fixture';
 import { KernelRenderHost } from '../../kernel/kernel-render-host';
 import { worldRenderResources } from '../../publication/resource-scope';
 import { cloudMaterialInstanceKind, cloudMaterialKind } from '../authoring/assets';
@@ -22,20 +21,14 @@ import {
   type CloudMaterialInstanceAsset,
   type CloudParameter,
 } from '../contracts';
+import { CLOUD_FRAME, cloudComposeWgsl } from '../kernel-wgsl';
 
 afterEach(() => vi.restoreAllMocks());
 
 const SIZE = 96;
 
 async function createScene() {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',
@@ -402,4 +395,95 @@ describe('cloud layer on the kernel render host [dawn]', () => {
       scene.dispose();
     }
   });
+});
+
+it('distinguishes far opaque pixels from clear sky when sampling the scene depth', async () => {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) throw new Error('Dawn adapter unavailable');
+  const device = await adapter.requestDevice();
+  try {
+    const module = device.createShaderModule({
+      code:
+        cloudComposeWgsl(false) +
+        `
+@fragment fn probe() -> @location(0) f32 {
+  return cloud_scene_meters(vec2f(0.5));
+}`,
+    });
+    const pipeline = await device.createRenderPipelineAsync({
+      layout: 'auto',
+      vertex: { module, entryPoint: 'vs_main' },
+      fragment: { module, entryPoint: 'probe', targets: [{ format: 'r32float' }] },
+    });
+    const depth = device.createTexture({
+      size: [1, 1],
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+    });
+    const output = device.createTexture({
+      size: [1, 1],
+      format: 'r32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+    });
+    const frame = new Float32Array(CLOUD_FRAME.floats);
+    for (const i of [0, 5, 10, 15]) frame[CLOUD_FRAME.invViewProj + i] = 1;
+    const uniform = device.createBuffer({
+      size: frame.byteLength,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(uniform, 0, frame);
+    const bindings = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: uniform } },
+        { binding: 1, resource: depth.createView() },
+      ],
+    });
+    const readback = device.createBuffer({
+      size: 512,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    const encoder = device.createCommandEncoder();
+    const opaque = Math.fround(2 ** -20);
+    for (const [index, depthClearValue] of [0, opaque].entries()) {
+      encoder
+        .beginRenderPass({
+          colorAttachments: [],
+          depthStencilAttachment: {
+            view: depth.createView(),
+            depthLoadOp: 'clear',
+            depthStoreOp: 'store',
+            depthClearValue,
+          },
+        })
+        .end();
+      const pass = encoder.beginRenderPass({
+        colorAttachments: [
+          {
+            view: output.createView(),
+            loadOp: 'clear',
+            storeOp: 'store',
+            clearValue: [0, 0, 0, 0],
+          },
+        ],
+      });
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, bindings);
+      pass.draw(3);
+      pass.end();
+      encoder.copyTextureToBuffer(
+        { texture: output },
+        { buffer: readback, offset: index * 256 },
+        [1, 1],
+      );
+    }
+    device.queue.submit([encoder.finish()]);
+    await readback.mapAsync(GPUMapMode.READ);
+    const values = new Float32Array(readback.getMappedRange());
+    expect(values[0]).toBeGreaterThan(1_000_000);
+    expect(values[64]).toBe(opaque);
+    readback.unmap();
+  } finally {
+    device.destroy();
+  }
 });

@@ -1,6 +1,7 @@
 // Runtime is the host assembly facade. Standard createRenderer() calls route
 // unconditionally onto the unified RenderKernel host (createKernelCompatRenderer).
 import type { RenderError, Renderer, RendererOptions } from '@forgeax/engine-render';
+import { RenderFeatureRegistrationConflictError } from '@forgeax/engine-render/internal';
 import { EngineEnvironmentError } from '@forgeax/engine-render/internal/backend-contract';
 import type { BundlerOptions } from '@forgeax/engine-render/internal/host-contract';
 import type { RhiCanvasTarget } from '@forgeax/engine-rhi';
@@ -35,13 +36,6 @@ function buildDiagnosticCompatOptions(
     ...(options.publicationSource === undefined
       ? {}
       : { publicationSource: options.publicationSource }),
-    ...(options.pipelineLibrary === undefined ? {} : { pipelineLibrary: options.pipelineLibrary }),
-    ...(options.backgroundPipelineLibrary === undefined
-      ? {}
-      : { backgroundPipelineLibrary: options.backgroundPipelineLibrary }),
-    ...(options.backgroundPipelineLibraryConcurrency === undefined
-      ? {}
-      : { backgroundPipelineLibraryConcurrency: options.backgroundPipelineLibraryConcurrency }),
     ...(options.captureGpuTimings === undefined
       ? {}
       : { captureGpuTimings: options.captureGpuTimings }),
@@ -55,7 +49,61 @@ function buildDiagnosticCompatOptions(
   };
 }
 
-function buildKernelCompatOptions(
+const RHI_DEBUG_KERNEL_DEVICE_OBSERVER = Symbol.for('forgeax.rhiDebug.createKernelDeviceObserver');
+
+function resolveRecorderDeviceObserver(
+  canvas: RhiCanvasTarget,
+  options: RendererOptions | undefined,
+): CreateKernelCompatRendererOptions['gpuDeviceObserver'] {
+  if (options?.gpuDeviceObserver !== undefined) return options.gpuDeviceObserver;
+  const rhi = (options as { readonly rhi?: unknown } | undefined)?.rhi;
+  if (typeof rhi !== 'object' || rhi === null) return undefined;
+  const factory = Reflect.get(rhi, RHI_DEBUG_KERNEL_DEVICE_OBSERVER);
+  if (typeof factory !== 'function') return undefined;
+  const getSurface = (): unknown => {
+    if (options?.renderBackend === 'webgl2') return undefined;
+    const isRealCanvas =
+      (typeof HTMLCanvasElement !== 'undefined' && canvas instanceof HTMLCanvasElement) ||
+      (typeof OffscreenCanvas !== 'undefined' && canvas instanceof OffscreenCanvas);
+    if (!isRealCanvas) return undefined;
+    return (
+      (canvas as { getContext?: (id: 'webgpu') => unknown }).getContext?.('webgpu') ?? undefined
+    );
+  };
+  return (
+    factory as (getSurface: () => unknown) => CreateKernelCompatRendererOptions['gpuDeviceObserver']
+  )(getSurface);
+}
+
+function resolveCompatDeviceFaults(
+  options: RendererOptions | undefined,
+): CreateKernelCompatRendererOptions['deviceFaults'] {
+  const faults = options?.deviceFaults;
+  const instr = (
+    options as
+      | {
+          readonly rhiInstrumentation?: {
+            readonly beforeSubmit?: () =>
+              | { readonly code?: string; readonly hint?: string }
+              | undefined;
+            readonly deviceLost?: () => Promise<{
+              readonly reason: string;
+              readonly message: string;
+            }>;
+          };
+        }
+      | undefined
+  )?.rhiInstrumentation;
+  const beforeSubmit = faults?.beforeSubmit ?? instr?.beforeSubmit;
+  const deviceLost = faults?.deviceLost ?? instr?.deviceLost;
+  if (beforeSubmit === undefined && deviceLost === undefined) return undefined;
+  return {
+    ...(beforeSubmit === undefined ? {} : { beforeSubmit }),
+    ...(deviceLost === undefined ? {} : { deviceLost }),
+  };
+}
+
+export function buildKernelCompatOptions(
   canvas: RhiCanvasTarget,
   options: RendererOptions | undefined,
   bundler: BundlerOptions | undefined,
@@ -63,12 +111,12 @@ function buildKernelCompatOptions(
   const sized = canvas as { readonly width?: number; readonly height?: number } | null | undefined;
   const width = typeof sized?.width === 'number' && sized.width > 0 ? sized.width : undefined;
   const height = typeof sized?.height === 'number' && sized.height > 0 ? sized.height : undefined;
+  const gpuDeviceObserver = resolveRecorderDeviceObserver(canvas, options);
+  const deviceFaults = resolveCompatDeviceFaults(options);
   return {
     ...(bundler === undefined ? {} : { bundler }),
-    ...(options?.rhi === undefined ? {} : { rhi: options.rhi }),
-    ...(options?.rhiInstrumentation === undefined
-      ? {}
-      : { rhiInstrumentation: options.rhiInstrumentation }),
+    ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
+    ...(deviceFaults === undefined ? {} : { deviceFaults }),
     ...(options?.gpuPassTiming === undefined ? {} : { gpuPassTiming: options.gpuPassTiming }),
     ...(options?.renderBackend === undefined ? {} : { renderBackend: options.renderBackend }),
     ...(options?.androidBackendPolicy === undefined
@@ -96,6 +144,9 @@ async function createKernelDefaultRenderer(
   );
   if (!compat.ok) {
     if (compat.error instanceof EngineEnvironmentError) return err(compat.error);
+    if (compat.error instanceof RenderFeatureRegistrationConflictError) {
+      return err(compat.error as unknown as RenderError);
+    }
     return err(
       new EngineEnvironmentError('renderer construction failed', { webgpuError: compat.error }),
     );
@@ -122,9 +173,6 @@ export async function createRenderer(
   options?: RendererOptions,
   bundler?: BundlerOptions,
 ): Promise<Result<Renderer, EngineEnvironmentError | RenderError>> {
-  if (options !== undefined && 'rhi' in options && options.rhi === undefined) {
-    return err(new EngineEnvironmentError('no usable rendering backend'));
-  }
   try {
     return await createKernelDefaultRenderer(canvas, options, bundler);
   } catch (cause) {

@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x715a2ef0f2885d66
+// ABI_HASH: 0x525fe279cb5cf3b6
 
 export interface ForgeaxNativeCAbiHost {
   readonly abiVersion: number;
@@ -183,6 +183,21 @@ export interface ForgeaxNativeCAbiHost {
   readonly uiDispose?: (doc: bigint) => void;
   readonly uiAddFont?: (doc: bigint, fontBytes: Uint8Array, familyName: string) => void;
   readonly uiResourceResponse?: (doc: bigint, id: number, bytes: Uint8Array) => void;
+  readonly uiBatchGeometry?: (doc: bigint, nodeIdsBytes: Uint8Array) => Uint8Array;
+  readonly uiLayoutVersion?: (doc: bigint) => number;
+  readonly uiRect?: (doc: bigint, id: bigint) => Uint8Array;
+  readonly uiScrollMetrics?: (doc: bigint, id: bigint) => Uint8Array;
+  readonly uiHit?: (doc: bigint, x: number, y: number) => bigint;
+  readonly uiFocused?: (doc: bigint) => bigint;
+  readonly uiActiveModal?: (doc: bigint) => bigint;
+  readonly uiCanFocus?: (doc: bigint, id: bigint) => boolean;
+  readonly uiTouchPanAxes?: (doc: bigint, id: bigint) => number;
+  readonly uiHasDetachedCandidates?: (doc: bigint) => boolean;
+  readonly uiCollectDetached?: (doc: bigint, retainedIdsBytes: Uint8Array) => number;
+  readonly uiQuerySelectorAll?: (doc: bigint, scope: bigint, selector: string) => Uint8Array;
+  readonly uiMatchesSelector?: (doc: bigint, id: bigint, selector: string) => boolean;
+  readonly uiNeedsClockTick?: (doc: bigint) => boolean;
+  readonly uiNextAnimationWakeMs?: (doc: bigint) => number;
   readonly uiApplyMutations?: (doc: bigint, mutationBytes: Uint8Array) => number;
   readonly uiQueryJson?: (doc: bigint, op: string, argsJson: string) => string;
   readonly uiPaintRgba?: (doc: bigint) => Uint8Array;
@@ -232,4 +247,20 @@ export interface ForgeaxNativeCAbiHost {
   readonly extHas: (name: string) => boolean;
   readonly extInvoke: (name: string, method: string, payload: Uint8Array) => Uint8Array;
   readonly extUnregister?: (name: string) => boolean;
+  readonly xrProbeCapabilitiesJson?: () => string;
+  readonly xrSessionCreate?: (configJson: string) => bigint;
+  readonly xrSessionDispose?: (session: bigint) => void;
+  readonly xrWaitAndPollFrameFxr1?: (session: bigint) => Uint8Array;
+  readonly xrSubmitFrameFxs1?: (session: bigint, submitBytes: Uint8Array) => number;
+  readonly xrSetReferenceSpace?: (session: bigint, spaceKind: number) => number;
+  readonly xrSetPassthrough?: (session: bigint, enabled: boolean) => number;
+  readonly xrTriggerHaptics?: (
+    session: bigint,
+    hand: number,
+    amplitude: number,
+    durationNs: bigint,
+    frequencyHz: number,
+  ) => number;
+  readonly xrUiLayerCreate?: (session: bigint, width: number, height: number) => bigint;
+  readonly xrUiLayerDestroy?: (session: bigint, layer: bigint) => void;
 }

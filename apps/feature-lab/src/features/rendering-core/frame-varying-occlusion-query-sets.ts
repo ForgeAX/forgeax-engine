@@ -1,6 +1,6 @@
 import { FrameRecorder, KernelRenderGraphBuilder } from '@forgeax/engine/render-kernel';
 import type { QuerySet } from '@forgeax/engine/rhi';
-import { rhi } from '@forgeax/engine/rhi-null';
+import { rhi } from '@forgeax/engine/rhi-debug/null-adapter';
 import { defineFeature } from '../../lab/feature';
 
 type Frame = { readonly page: QuerySet | undefined };

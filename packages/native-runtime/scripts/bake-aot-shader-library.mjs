@@ -26,13 +26,42 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const TSL_TEMPLATE_DISK_CACHE_VERSION = 14;
 const MAX_PERSISTED_TSL_TEMPLATES = 512;
 const FSPM_MAGIC = Buffer.from('FSPM', 'ascii');
 const FSPM_VERSION = 1;
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, '..', '..', '..');
+
+/**
+ * Resolve the authoritative `TSL_TEMPLATE_DISK_CACHE_VERSION` directly from
+ * `packages/three/src/direct/direct-tsl-disk-cache.ts` so build-time AOT baking
+ * can never silently drift behind runtime template cache format bumps.
+ */
+export function resolveTslTemplateDiskCacheVersion(root = repoRoot) {
+  const sourcePath = join(root, 'packages', 'three', 'src', 'direct', 'direct-tsl-disk-cache.ts');
+  if (!existsSync(sourcePath)) {
+    throw new Error(
+      `[bake-aot-shader-library] Missing authoritative TSL cache schema file: ${sourcePath}`,
+    );
+  }
+  const source = readFileSync(sourcePath, 'utf8');
+  const match = /\bexport\s+const\s+TSL_TEMPLATE_DISK_CACHE_VERSION\s*=\s*(\d+)\b/.exec(source);
+  if (!match) {
+    throw new Error(
+      `[bake-aot-shader-library] Could not parse TSL_TEMPLATE_DISK_CACHE_VERSION from ${sourcePath}`,
+    );
+  }
+  const version = Number.parseInt(match[1], 10);
+  if (!Number.isInteger(version) || version <= 0) {
+    throw new Error(
+      `[bake-aot-shader-library] Invalid TSL_TEMPLATE_DISK_CACHE_VERSION '${match[1]}' in ${sourcePath}`,
+    );
+  }
+  return version;
+}
+
+const TSL_TEMPLATE_DISK_CACHE_VERSION = resolveTslTemplateDiskCacheVersion(repoRoot);
 
 function parseArgs(argv) {
   const opts = {
@@ -43,6 +72,7 @@ function parseArgs(argv) {
     jobs: null,
     bakerBin: null,
     cargoTargetDir: process.env.CARGO_TARGET_DIR ?? null,
+    strict: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -53,6 +83,7 @@ function parseArgs(argv) {
     else if (arg === '--jobs') opts.jobs = argv[++i];
     else if (arg === '--baker-bin') opts.bakerBin = resolve(argv[++i]);
     else if (arg === '--cargo-target-dir') opts.cargoTargetDir = resolve(argv[++i]);
+    else if (arg === '--strict') opts.strict = true;
     else {
       console.error(`[bake-aot-shader-library] Unknown argument: ${arg}`);
       process.exit(2);
@@ -60,7 +91,7 @@ function parseArgs(argv) {
   }
   if (!opts.outDir) {
     console.error(
-      'Usage: bake-aot-shader-library.mjs [--tsl-cache <json>]... [--wgsl-dir <dir>]... --out-dir <dir> [--target all|android|ios]',
+      'Usage: bake-aot-shader-library.mjs [--tsl-cache <json>]... [--wgsl-dir <dir>]... --out-dir <dir> [--target all|android|ios] [--strict]',
     );
     process.exit(2);
   }
@@ -120,48 +151,53 @@ function encodeFspmManifest(items) {
   return Buffer.concat(chunks);
 }
 
-const opts = parseArgs(process.argv.slice(2));
-mkdirSync(opts.outDir, { recursive: true });
-
-// 1. Merge & validate TSL->WGSL template caches (Layer 1 read-only seed for Android + iOS).
-const mergedTsl = new Map();
-let mergedKernelShaderHash = null;
-let skippedTsl = 0;
-for (const cachePath of opts.tslCaches) {
-  if (!existsSync(cachePath)) {
-    console.warn(`[bake-aot-shader-library] WARN missing --tsl-cache: ${cachePath}`);
-    continue;
-  }
-  const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
-  const kh = typeof parsed?.kernelShaderHash === 'string' && parsed.kernelShaderHash.length > 0
-    ? parsed.kernelShaderHash
-    : null;
-  if (parsed?.v !== TSL_TEMPLATE_DISK_CACHE_VERSION || !kh || !parsed.entries) {
-    skippedTsl += 1;
-    continue;
-  }
-  if (mergedKernelShaderHash === null) {
-    mergedKernelShaderHash = kh;
-  } else if (mergedKernelShaderHash !== kh) {
-    console.warn(
-      `[bake-aot-shader-library] WARN kernelShaderHash mismatch in ${cachePath} (${kh} !== ${mergedKernelShaderHash}); skipping stale cache`,
-    );
-    skippedTsl += 1;
-    continue;
-  }
-  for (const [key, entry] of Object.entries(parsed.entries)) {
-    if (!isValidPersistedTemplate(entry)) {
+function mergeTslCaches(tslCaches) {
+  const mergedTsl = new Map();
+  let mergedKernelShaderHash = null;
+  let skippedTsl = 0;
+  for (const cachePath of tslCaches) {
+    if (!existsSync(cachePath)) {
+      console.warn(`[bake-aot-shader-library] WARN missing --tsl-cache: ${cachePath}`);
+      continue;
+    }
+    const parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+    const kh =
+      typeof parsed?.kernelShaderHash === 'string' && parsed.kernelShaderHash.length > 0
+        ? parsed.kernelShaderHash
+        : null;
+    if (parsed?.v !== TSL_TEMPLATE_DISK_CACHE_VERSION || !kh || !parsed.entries) {
+      console.warn(
+        `[bake-aot-shader-library] WARN skipping incompatible --tsl-cache ${cachePath} (v=${String(parsed?.v)}, expected=${TSL_TEMPLATE_DISK_CACHE_VERSION}, kernelShaderHash=${kh ?? 'missing'})`,
+      );
       skippedTsl += 1;
       continue;
     }
-    if (mergedTsl.size >= MAX_PERSISTED_TSL_TEMPLATES && !mergedTsl.has(key)) continue;
-    mergedTsl.set(key, entry);
+    if (mergedKernelShaderHash === null) {
+      mergedKernelShaderHash = kh;
+    } else if (mergedKernelShaderHash !== kh) {
+      console.warn(
+        `[bake-aot-shader-library] WARN kernelShaderHash mismatch in ${cachePath} (${kh} !== ${mergedKernelShaderHash}); skipping stale cache`,
+      );
+      skippedTsl += 1;
+      continue;
+    }
+    for (const [key, entry] of Object.entries(parsed.entries)) {
+      if (!isValidPersistedTemplate(entry)) {
+        skippedTsl += 1;
+        continue;
+      }
+      if (mergedTsl.size >= MAX_PERSISTED_TSL_TEMPLATES && !mergedTsl.has(key)) continue;
+      mergedTsl.set(key, entry);
+    }
   }
+  return { mergedTsl, mergedKernelShaderHash, skippedTsl };
 }
 
-const tslOutPath = join(opts.outDir, 'tsl-plan-templates-v1.json');
-let tslBytes = 0;
-if (mergedTsl.size > 0 && mergedKernelShaderHash !== null) {
+function writeMergedTslTemplates(outDir, mergedTsl, mergedKernelShaderHash) {
+  const tslOutPath = join(outDir, 'tsl-plan-templates-v1.json');
+  if (mergedTsl.size === 0 || mergedKernelShaderHash === null) {
+    return { tslOutPath, tslBytes: 0 };
+  }
   const sortedEntries = {};
   for (const key of Array.from(mergedTsl.keys()).sort()) {
     sortedEntries[key] = mergedTsl.get(key);
@@ -172,12 +208,10 @@ if (mergedTsl.size > 0 && mergedKernelShaderHash !== null) {
     entries: sortedEntries,
   });
   writeAtomic(tslOutPath, payload);
-  tslBytes = Buffer.byteLength(payload, 'utf8');
+  return { tslOutPath, tslBytes: Buffer.byteLength(payload, 'utf8') };
 }
 
-// 2. Collect all WGSL shaders (TSL main + shadow WGSL + harvested built-in WGSL dirs).
-let spvSummary = null;
-if (opts.target !== 'ios') {
+function collectWgslItems(mergedTsl, wgslDirs) {
   const wgslItems = [];
   for (const entry of mergedTsl.values()) {
     wgslItems.push({ vsEntry: 'vs_main', fsEntry: 'fs_main', wgsl: entry.wgsl });
@@ -189,7 +223,7 @@ if (opts.target !== 'ios') {
       });
     }
   }
-  for (const dir of opts.wgslDirs) {
+  for (const dir of wgslDirs) {
     if (!existsSync(dir)) {
       console.warn(`[bake-aot-shader-library] WARN missing --wgsl-dir: ${dir}`);
       continue;
@@ -210,29 +244,29 @@ if (opts.target !== 'ios') {
       }
     }
   }
+  return wgslItems;
+}
 
-  if (wgslItems.length > 0) {
-    const manifestPath = join(opts.outDir, `.bake-manifest.${process.pid}.fspm`);
-    const spvOutPath = join(opts.outDir, 'shaders.spvpack');
-    writeFileSync(manifestPath, encodeFspmManifest(wgslItems));
-    try {
-      const env = { ...process.env };
-      if (opts.cargoTargetDir) env.CARGO_TARGET_DIR = opts.cargoTargetDir;
-      const bakeArgs = ['--manifest', manifestPath, '--out', spvOutPath];
-      if (opts.jobs) bakeArgs.push('--jobs', String(opts.jobs));
+function bakeSpvPack(opts, wgslItems) {
+  if (wgslItems.length === 0) return null;
+  const manifestPath = join(opts.outDir, `.bake-manifest.${process.pid}.fspm`);
+  const spvOutPath = join(opts.outDir, 'shaders.spvpack');
+  writeFileSync(manifestPath, encodeFspmManifest(wgslItems));
+  try {
+    const env = { ...process.env };
+    if (opts.cargoTargetDir) env.CARGO_TARGET_DIR = opts.cargoTargetDir;
+    const bakeArgs = ['--manifest', manifestPath, '--out', spvOutPath];
+    if (opts.jobs) bakeArgs.push('--jobs', String(opts.jobs));
 
-      let res;
-      if (opts.bakerBin) {
-        res = spawnSync(opts.bakerBin, bakeArgs, { encoding: 'utf8', env });
-      } else {
-        const cargoManifest = join(repoRoot, 'packages', 'render-kernel', 'rust', 'Cargo.toml');
-        res = spawnSync(
+    const res = opts.bakerBin
+      ? spawnSync(opts.bakerBin, bakeArgs, { encoding: 'utf8', env })
+      : spawnSync(
           'cargo',
           [
             'run',
             '--release',
             '--manifest-path',
-            cargoManifest,
+            join(repoRoot, 'packages', 'render-kernel', 'rust', 'Cargo.toml'),
             '-p',
             'forgeax-render-kernel-wgpu',
             '--features',
@@ -244,26 +278,49 @@ if (opts.target !== 'ios') {
           ],
           { encoding: 'utf8', env },
         );
-      }
-      if (res.stderr) process.stderr.write(res.stderr);
-      if (res.status !== 0) {
-        throw new Error(`forgeax-spvpack-bake failed with exit ${res.status}`);
-      }
-      const stdoutLine = (res.stdout ?? '').trim().split('\n').pop() ?? '{}';
-      spvSummary = JSON.parse(stdoutLine);
-    } finally {
-      rmSync(manifestPath, { force: true });
+    if (res.stderr) process.stderr.write(res.stderr);
+    if (res.status !== 0) {
+      throw new Error(`forgeax-spvpack-bake failed with exit ${res.status}`);
     }
+    const stdoutLine = (res.stdout ?? '').trim().split('\n').pop() ?? '{}';
+    return JSON.parse(stdoutLine);
+  } finally {
+    rmSync(manifestPath, { force: true });
   }
 }
 
-console.log(
-  JSON.stringify({
-    ok: true,
-    target: opts.target,
-    outDir: opts.outDir,
-    tslTemplates: {
-      outPath: mergedTsl.size > 0 ? tslOutPath : null,
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  mkdirSync(opts.outDir, { recursive: true });
+
+  // 1. Merge & validate TSL->WGSL template caches (Layer 1 read-only seed for Android + iOS).
+  const { mergedTsl, mergedKernelShaderHash, skippedTsl } = mergeTslCaches(opts.tslCaches);
+  const { tslOutPath, tslBytes } = writeMergedTslTemplates(
+    opts.outDir,
+    mergedTsl,
+    mergedKernelShaderHash,
+  );
+
+  // 2. Collect all WGSL shaders (TSL main + shadow WGSL + harvested built-in WGSL dirs).
+  const spvSummary =
+    opts.target === 'ios' ? null : bakeSpvPack(opts, collectWgslItems(mergedTsl, opts.wgslDirs));
+
+  if (opts.strict && opts.tslCaches.length > 0 && mergedTsl.size === 0) {
+    console.error(
+      `[bake-aot-shader-library] ERROR --strict enabled but 0 valid v${TSL_TEMPLATE_DISK_CACHE_VERSION} TSL templates were merged from ${opts.tslCaches.length} input(s)`,
+    );
+    process.exit(1);
+  }
+
+  console.log(
+    JSON.stringify({
+      ok: true,
+      target: opts.target,
+      outDir: opts.outDir,
+      tslTemplates: {
+        version: TSL_TEMPLATE_DISK_CACHE_VERSION,
+        kernelShaderHash: mergedKernelShaderHash,
+        outPath: mergedTsl.size > 0 ? tslOutPath : null,
       entries: mergedTsl.size,
       skippedInvalid: skippedTsl,
       bytes: tslBytes,
@@ -271,3 +328,9 @@ console.log(
     spirvPack: spvSummary,
   }),
 );
+}
+
+const invokedPath = process.argv[1] ? resolve(process.argv[1]) : null;
+if (invokedPath && invokedPath === fileURLToPath(import.meta.url)) {
+  main();
+}

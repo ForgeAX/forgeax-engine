@@ -6,8 +6,8 @@
 // Tests the recorder integration at API level without a real GPU context.
 // Uses stubs/mocks for the RHI backend; no real canvas or device.
 
-import { createShaderModule } from '@forgeax/engine-rhi-null';
 import { describe, expect, it, vi } from 'vitest';
+import { createShaderModule } from '../null-adapter/index';
 import { type CreateShaderModuleFn, wrap, wrapCreateShaderModule } from '../recorder';
 import { recordedFrame } from './recorded-frame.fixture';
 

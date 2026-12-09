@@ -1,7 +1,7 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { attachRecorder, openReplay } from '../index';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import { decodeTape } from '../protocol/codec';
 import * as readback from '../readback';
 import { wrap } from '../recorder';

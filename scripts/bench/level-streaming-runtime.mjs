@@ -10,7 +10,7 @@ import {
   constructRendererHost,
   loadRhiPack,
 } from '../../packages/render/dist/construct-renderer.mjs';
-import * as webgpu from '../../packages/rhi-webgpu/dist/index.mjs';
+import * as webgpu from '../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 import { ok, textureFormatBlock } from '../../packages/types/dist/index.mjs';
 import {
   installBenchmarkWorld,

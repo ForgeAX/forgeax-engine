@@ -88,6 +88,7 @@ export type { PackBuildCacheSubject } from './scriptable-pack-build-core.js';
 export { scriptablePackFingerprint } from './scriptable-pack-fingerprint';
 export * from './scriptable-pack-host.js';
 export {
+  BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS,
   createAssetOutputProducerRegistry,
   createPreExternalizedSceneAssetOutputProducer,
   createSceneAssetOutputProducer,

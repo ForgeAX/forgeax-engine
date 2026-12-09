@@ -228,6 +228,13 @@ export interface SweepOptions {
   readonly frame?: FrameMode;
   /** Initial (rmf) or constant (up) section up direction (default +Y). */
   readonly up?: Tuple3;
+  /**
+   * A second path beside the first. The section's x axis points from each station toward the
+   * rail point at the same share of arc length, so the rail steers the section's roll station
+   * by station (a ribbon that turns from upright to flat). Replaces `frame` and `up`; `twist`
+   * still adds to it. A closed sweep takes a closed rail.
+   */
+  readonly rail?: PathInput;
   /** Section rotation in degrees: the end value from 0, or [start, end], linear in arc length. */
   readonly twist?: number | readonly [number, number];
   /** Uniform section scale, or [start, end] linear in arc length (default 1). */
@@ -260,6 +267,51 @@ function subdivide(points: readonly Tuple3[], closed: boolean, segments: number)
   }
   if (!closed) out.push([...(points.at(-1) as Tuple3)]);
   return out;
+}
+
+/**
+ * Frames whose x axis points at the rail: each station looks at the rail point at its own share
+ * of arc length, with the part along the tangent removed.
+ */
+function railFrames(
+  frames: readonly Frame[],
+  rail: PathInput,
+  closed: boolean,
+  total: number,
+  tolerance: number,
+): Result<Frame[], ModelingError> {
+  const sampled = samplePath(rail, closed, tolerance);
+  if (!sampled.ok) return sampled;
+  const points = sampled.value;
+  const railTotal = pathLength(points, closed);
+  const spans = closed ? points.length : points.length - 1;
+  const at = (share: number): Tuple3 => {
+    let left = share * railTotal;
+    for (let i = 0; i < spans; i++) {
+      const a = points[i] as Tuple3;
+      const b = points[(i + 1) % points.length] as Tuple3;
+      const span = length(sub(b, a));
+      if (left <= span || i === spans - 1)
+        return add(a, scale(sub(b, a), span === 0 ? 0 : left / span));
+      left -= span;
+    }
+    return points[0] as Tuple3;
+  };
+  const out: Frame[] = [];
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i] as Frame;
+    const toward = sub(at(frame.s / total), frame.point);
+    const across = sub(toward, scale(frame.tangent, dot(toward, frame.tangent)));
+    if (length(across) <= 1e-6 * Math.max(length(toward), tolerance)) {
+      return invalidArgument(
+        'the rail runs beside the path: at every station the rail point lies off the path and off its tangent line',
+        { station: i, point: frame.point },
+      );
+    }
+    const x = normalize(across);
+    out.push({ ...frame, x, y: cross(frame.tangent, x) });
+  }
+  return ok(out);
 }
 
 /** Squared closest distance between segments ab and cd. */
@@ -393,8 +445,13 @@ export function prepareSweep(
   const points = subdivide(sampled.value, closed, segments);
   const framed = pathFrames(points, closed, options.frame ?? 'rmf', up);
   if (!framed.ok) return framed;
-  const frames = framed.value;
   const total = pathLength(points, closed);
+  let frames = framed.value;
+  if (options.rail !== undefined) {
+    const railed = railFrames(frames, options.rail, closed, total, tolerance);
+    if (!railed.ok) return railed;
+    frames = railed.value;
+  }
   const n = (matched[0] as Point2[]).length;
   const sectionAt = (f: number): Point2[] => {
     if (matched.length === 1) return matched[0] as Point2[];
@@ -430,10 +487,15 @@ export function prepareSweep(
   });
   const stations = rows.length;
   const spans = closed ? stations : stations - 1;
+  // Every folding span is reported at once (the first 16, each with its worst vertex), so a path
+  // with several tight turns is corrected in one edit instead of one failure per build.
+  const folds: { span: number; profileVertex: number; advance: number; at: Tuple3 }[] = [];
+  let folded = 0;
   for (let i = 0; i < spans; i++) {
     const a = frames[i] as Frame;
     const b = frames[(i + 1) % stations] as Frame;
     const direction = normalize(sub(b.point, a.point));
+    let worst: { profileVertex: number; advance: number } | undefined;
     for (let j = 0; j < n; j++) {
       const advance = dot(
         sub(
@@ -442,14 +504,20 @@ export function prepareSweep(
         ),
         direction,
       );
-      if (advance <= tolerance) {
-        return failedPrecondition(
-          'every section point advances along each path span (the tube does not fold over itself)',
-          { span: i, profileVertex: j, advance, at: a.point },
-          'widen the path bends (bend radius larger than the section) or shrink the section',
-        );
-      }
+      if (advance <= tolerance && (worst === undefined || advance < worst.advance))
+        worst = { profileVertex: j, advance };
     }
+    if (worst === undefined) continue;
+    folded++;
+    if (folds.length < 16) folds.push({ span: i, ...worst, at: a.point });
+  }
+  const first = folds[0];
+  if (first !== undefined) {
+    return failedPrecondition(
+      'every section point advances along each path span (the tube does not fold over itself)',
+      { ...first, folds, foldedSpans: folded, spans },
+      'widen the path bends (bend radius larger than the section) or shrink the section; with a rail, a broad section turning about its own edge folds: spread the turn or the roll over more of the path (detail.folds lists every folding span)',
+    );
   }
   let radius = 0;
   for (const section of stationSections)

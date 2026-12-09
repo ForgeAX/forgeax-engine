@@ -38,7 +38,7 @@ const compatibilitySceneBrowserConfig = 'config/vitest.webgpu-scene.config.ts';
 const entityVisibilityBrowserTest =
   'apps/hello/entity-visibility/src/__tests__/visibility.browser.test.ts';
 const r32floatCapabilityGenerationTest =
-  'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
+  'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
 const advancedLightingBrowserFiles = new Set([
   'apps/learn-render/5.advanced-lighting/6.hdr/src/__tests__/onerror-gate.browser.test.ts',
   'apps/learn-render/5.advanced-lighting/7.bloom/src/__tests__/onerror-gate.browser.test.ts',

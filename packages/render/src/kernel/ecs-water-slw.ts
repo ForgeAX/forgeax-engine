@@ -2,6 +2,7 @@
 // procedural ripple/porous-foam fallback textures, and Terrain bathymetry (`WaterInfo`) baker
 // for `EcsWaterSync` on `KernelStandardSceneRenderer`.
 
+import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
 import {
   buildKernel4BglCustomSurfaceWgsl,
@@ -23,8 +24,9 @@ import { type CookedGerstnerWave, cookGerstnerWaveSet } from '@forgeax/engine-wa
 import { writePoseMatrixAt } from './ecs-extract';
 
 export const MAX_KERNEL_GERSTNER_WAVES = 16;
+export const WATER_SLW_WAVE_BASE_VEC4 = 14;
 /** First of the two fluid-field vectors: grid (centre x, z, 1 / extent x, z), then x = active. */
-export const WATER_SLW_FLUID_VEC4 = 10 + MAX_KERNEL_GERSTNER_WAVES * 2;
+export const WATER_SLW_FLUID_VEC4 = WATER_SLW_WAVE_BASE_VEC4 + MAX_KERNEL_GERSTNER_WAVES * 2;
 /** Ocean patch field: (1 / tile length m, normal strength, active, 0). */
 export const WATER_SLW_OCEAN_VEC4 = WATER_SLW_FLUID_VEC4 + 2;
 /** Bed: x = the body's level minus the level the bed's depths are measured from, m. */
@@ -74,6 +76,19 @@ export interface WaterRegistryLike {
         };
       }
     | { readonly ok: false };
+}
+
+export function resolveWaterRegistryGuid(
+  registry: WaterRegistryLike,
+  guid: string,
+): AssetHandle | undefined {
+  if (!guid) return undefined;
+  const viaRuntime = runtimeAssetReference(
+    registry as unknown as Parameters<typeof runtimeAssetReference>[0],
+    guid,
+  );
+  if (viaRuntime !== undefined) return viaRuntime as AssetHandle;
+  return registry.findByGuid?.(guid);
 }
 
 export function readWaterRegistryAsset<T>(
@@ -150,12 +165,14 @@ export function buildDefaultWaterNormalRgba(size = 64): Uint8Array {
     0.17 * Math.sin(tau * (u * 7 - v * 6) + 1.9) +
     0.1 * Math.cos(tau * (u * 11 + v * 9) - 0.8);
   const step = 1 / size;
+  const invTwoStep = 1 / (2 * step);
+  const heightScale = 0.055;
   for (let y = 0; y < size; y++) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const dx = (hAt(u + step, v) - hAt(u - step, v)) * 0.55;
-      const dy = (hAt(u, v + step) - hAt(u, v - step)) * 0.55;
+      const dx = (hAt(u + step, v) - hAt(u - step, v)) * invTwoStep * heightScale;
+      const dy = (hAt(u, v + step) - hAt(u, v - step)) * invTwoStep * heightScale;
       const len = Math.hypot(dx, dy, 1) || 1;
       const o = (y * size + x) * 4;
       data[o] = Math.round(((-dx / len) * 0.5 + 0.5) * 255);
@@ -276,19 +293,19 @@ function readVec3(
 
 function extractTexHandle(val: unknown, registry: WaterRegistryLike): AssetHandle | undefined {
   if (typeof val === 'number' && val > 0) return val as unknown as AssetHandle;
-  if (typeof val === 'string' && val.length > 0 && registry.findByGuid !== undefined) {
-    return registry.findByGuid(val);
+  if (typeof val === 'string' && val.length > 0) {
+    return resolveWaterRegistryGuid(registry, val);
   }
   if (val !== null && val !== undefined && typeof val === 'object') {
     const rec = val as { readonly texture?: unknown; readonly guid?: unknown };
     if (typeof rec.texture === 'number' && rec.texture > 0) {
       return rec.texture as unknown as AssetHandle;
     }
-    if (typeof rec.texture === 'string' && registry.findByGuid !== undefined) {
-      return registry.findByGuid(rec.texture);
+    if (typeof rec.texture === 'string') {
+      return resolveWaterRegistryGuid(registry, rec.texture);
     }
-    if (typeof rec.guid === 'string' && registry.findByGuid !== undefined) {
-      return registry.findByGuid(rec.guid);
+    if (typeof rec.guid === 'string') {
+      return resolveWaterRegistryGuid(registry, rec.guid);
     }
   }
   return undefined;
@@ -360,8 +377,8 @@ export function resolveBodyCookedWaves(
   readonly depthMaskM: number;
   readonly rev: number;
 } {
-  if (body.type !== 'river' && body.waveSetGuid && registry.findByGuid !== undefined) {
-    const handle = registry.findByGuid(body.waveSetGuid);
+  if (body.type !== 'river' && body.waveSetGuid) {
+    const handle = resolveWaterRegistryGuid(registry, body.waveSetGuid);
     if (handle !== undefined) {
       const revRes = registry.revision(handle);
       const waveAsset = readWaterRegistryAsset<WaterWaveSetAsset>(registry, handle);
@@ -473,7 +490,7 @@ export function bakeTerrainBathymetryIfNeeded(
   const fullSig = `${waterY.toFixed(3)}|${fixedDepthM.toFixed(2)}|${terrains.map((t) => t.sig).join(';')}`;
   if (prev !== undefined && prev.signature === fullSig) return prev;
 
-  const res = 192;
+  const res = 512;
   const data = new Uint8Array(res * res * 4);
   const spanX = maxX - minX;
   const spanZ = maxZ - minZ;
@@ -655,10 +672,36 @@ export function packWaterSlwUniforms(
   out[38] = input.farBounds[2];
   out[39] = input.farBounds[3];
 
+  // extra[10]: sceneDepthFoamAmount, sceneDepthFoamWidthM, foamHeightBias, foamContrast
+  out[40] = readNum(v, 'sceneDepthFoamAmount', 0.35);
+  out[41] = Math.max(0.05, readNum(v, 'sceneDepthFoamWidthM', 0.45));
+  out[42] = readNum(v, 'foamHeightBias', -0.25);
+  out[43] = Math.max(0.05, readNum(v, 'foamContrast', 1.0));
+
+  // extra[11]: foamPower, foamBoost, normalFarStartM, normalFarRangeM
+  out[44] = Math.max(0.05, readNum(v, 'foamPower', 0.65));
+  out[45] = Math.max(0.0, readNum(v, 'foamBoost', 1.0));
+  out[46] = Math.max(1.0, readNum(v, 'normalFarStartM', 50.0));
+  out[47] = Math.max(1.0, readNum(v, 'normalFarRangeM', 100.0));
+
+  // extra[12]: foamEmissiveColor.rgb, normalFlatness
+  const foamEmissive = readVec3(v, 'foamEmissiveColor', [0.0, 0.0, 0.0]);
+  out[48] = foamEmissive[0];
+  out[49] = foamEmissive[1];
+  out[50] = foamEmissive[2];
+  out[51] = Math.max(0.0, Math.min(1.0, readNum(v, 'normalFlatness', 0.5)));
+
+  // extra[13]: waterAlbedo.rgb, reserved
+  const waterAlbedo = readVec3(v, 'waterAlbedo', [0.85, 0.85, 0.85]);
+  out[52] = waterAlbedo[0];
+  out[53] = waterAlbedo[1];
+  out[54] = waterAlbedo[2];
+  out[55] = 0;
+
   for (let i = 0; i < count; i++) {
     const w = input.waves[i];
     if (w === undefined) continue;
-    const b0 = (10 + i * 2) * 4;
+    const b0 = (WATER_SLW_WAVE_BASE_VEC4 + i * 2) * 4;
     out[b0] = w.directionXZ[0];
     out[b0 + 1] = w.directionXZ[1];
     out[b0 + 2] = w.amplitudeM;
@@ -867,8 +910,8 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
   var _w_hgrad = vec3<f32>(0.0);
   var _w_slope_var = 0.0;
   for (var _wi: u32 = 0u; _wi < _w_count; _wi = _wi + 1u) {
-    let _wa = u_mat.extra[10u + _wi * 2u];
-    let _wb = u_mat.extra[11u + _wi * 2u];
+    let _wa = u_mat.extra[${WATER_SLW_WAVE_BASE_VEC4}u + _wi * 2u];
+    let _wb = u_mat.extra[${WATER_SLW_WAVE_BASE_VEC4 + 1}u + _wi * 2u];
     let _dir = _wa.xy;
     let _amp = _wa.z * _w_atten;
     let _k = _wa.w;
@@ -915,14 +958,17 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
   let _slw_near_tile = max(u_mat.extra[4].w, 0.5);
   let _slw_far_tile = max(u_mat.extra[5].x, 1.0);
   let _slw_n_speed = u_mat.extra[5].y;
-  let _slw_far_blend = smoothstep(45.0, 165.0, _slw_cam_dist);
+  let _slw_far_start = u_mat.extra[11].z;
+  let _slw_far_range = u_mat.extra[11].w;
+  let _slw_far_blend = smoothstep(_slw_far_start, _slw_far_start + _slw_far_range, _slw_cam_dist);
   let _slw_uv1 = in.world_pos.xz / _slw_near_tile + vec2<f32>(_slw_t * 0.045, _slw_t * -0.032) * _slw_n_speed;
   let _slw_uv2 = in.world_pos.xz / (_slw_near_tile * 2.17) + vec2<f32>(_slw_t * -0.031, _slw_t * 0.041) * _slw_n_speed;
   let _slw_uv_far = in.world_pos.xz / _slw_far_tile + vec2<f32>(_slw_t * 0.014, _slw_t * -0.011) * _slw_n_speed;
-  let _slw_n1 = textureSampleLevel(t_normal, s_albedo, _slw_uv1, 0.0).xyz * 2.0 - vec3<f32>(1.0);
-  let _slw_n2 = textureSampleLevel(t_normal, s_albedo, _slw_uv2, 0.0).xyz * 2.0 - vec3<f32>(1.0);
-  let _slw_nf = textureSampleLevel(t_normal, s_albedo, _slw_uv_far, 0.0).xyz * 2.0 - vec3<f32>(1.0);
-  let _slw_n_str = mix(u_mat.extra[5].z, u_mat.extra[5].w, _slw_far_blend) * smoothstep(0.0, 0.35, _slw_depth + 0.05);
+  let _slw_n1 = textureSample(t_normal, s_albedo, _slw_uv1).xyz * 2.0 - vec3<f32>(1.0);
+  let _slw_n2 = textureSample(t_normal, s_albedo, _slw_uv2).xyz * 2.0 - vec3<f32>(1.0);
+  let _slw_nf = textureSample(t_normal, s_albedo, _slw_uv_far).xyz * 2.0 - vec3<f32>(1.0);
+  let _slw_flatness = clamp(u_mat.extra[12].w, 0.0, 1.0);
+  let _slw_n_str = mix(u_mat.extra[5].z, u_mat.extra[5].w, _slw_far_blend) * (1.0 - _slw_flatness * 0.5) * smoothstep(0.0, 0.35, _slw_depth + 0.05);
   let _slw_rip_xy = mix((_slw_n1.xy + _slw_n2.xy) * 0.5, _slw_nf.xy, _slw_far_blend) * _slw_n_str;
   let _slw_macro_n = select(-raw_n, raw_n, is_front);
   let _slw_fluid_s = _slw_fluid(in.world_pos.xz);
@@ -949,31 +995,38 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
     1.0,
   );
 
-  // Porous cellular shoreline + Jacobian crest foam (EngineContent.water.materials)
+  // Porous cellular shoreline + Jacobian crest foam (aligned to water-surface.wgsl & EngineContent.water.materials)
   let _slw_foam_tile = max(u_mat.extra[6].x, 1.0);
   let _slw_fuv1 = in.world_pos.xz / _slw_foam_tile + vec2<f32>(_slw_t * 0.018, _slw_t * -0.014);
   let _slw_fuv2 = in.world_pos.xz / (_slw_foam_tile * 0.53) + vec2<f32>(_slw_t * -0.012, _slw_t * 0.016);
-  let _slw_f_tex1 = textureSampleLevel(t_albedo, s_albedo, _slw_fuv1, 0.0).r;
-  let _slw_f_tex2 = textureSampleLevel(t_albedo, s_albedo, _slw_fuv2, 0.0).r;
-  let _slw_porous = clamp(_slw_f_tex1 * 0.62 + _slw_f_tex2 * 0.52, 0.0, 1.0);
+  let _slw_f_tex1 = textureSample(t_albedo, s_albedo, _slw_fuv1).r;
+  let _slw_f_tex2 = textureSample(t_albedo, s_albedo, _slw_fuv2).r;
+  let _slw_porous_raw = clamp(_slw_f_tex1 * 0.62 + _slw_f_tex2 * 0.52, 0.0, 1.0);
+  let _slw_foam_pow = u_mat.extra[11].x;
+  let _slw_foam_boost = u_mat.extra[11].y;
+  let _slw_foam_contrast = u_mat.extra[10].w;
+  let _slw_foam_bias = u_mat.extra[10].z;
+  let _slw_porous = clamp(pow(max(_slw_porous_raw, 1e-4), max(1.0 / max(_slw_foam_pow * 2.5, 0.25), 0.35)) * _slw_foam_boost, 0.0, 1.0);
 
-  let _slw_shore_min = max(u_mat.extra[6].y, 0.05);
+  let _slw_shore_width = max(u_mat.extra[10].y, 0.05);
+  let _slw_shore_amount = u_mat.extra[10].x * u_mat.extra[6].z;
   let _slw_shore_mask = select(
     0.0,
-    (1.0 - smoothstep(0.0, _slw_shore_min, _slw_depth)) * u_mat.extra[6].z,
+    clamp((1.0 - smoothstep(0.0, _slw_shore_width, _slw_depth)) * _slw_shore_amount, 0.0, 1.0),
     u_mat.extra[8].z > 0.0,
   );
   let _slw_crest_min = u_mat.extra[7].y;
   let _slw_crest_rng = max(u_mat.extra[7].z, 0.05);
-  let _slw_crest_mask = smoothstep(_slw_crest_min, _slw_crest_min + _slw_crest_rng, in.water_meta.x) * u_mat.extra[7].x;
+  let _slw_crest_mask = smoothstep(_slw_crest_min, _slw_crest_min + _slw_crest_rng, in.water_meta.x) * u_mat.extra[7].x * u_mat.extra[6].z;
   let _slw_foam_drive = clamp(
     max(max(max(_slw_shore_mask, _slw_crest_mask), _slw_fluid_s.y), _slw_ocean_foam(in.world_pos.xz)),
     0.0,
     1.0,
   );
-  let _slw_foam_cov = clamp(smoothstep(1.0 - _slw_foam_drive * 0.92, 1.0, _slw_porous + _slw_foam_drive * 0.38) * _slw_foam_drive, 0.0, 0.92) * _slw_meniscus;
+  let _slw_height_lerp = clamp(_slw_porous - 1.0 + 2.0 * _slw_foam_drive + _slw_foam_bias * 0.12, 0.0, 1.0);
+  let _slw_foam_cov = clamp(pow(_slw_height_lerp, _slw_foam_contrast) * _slw_foam_drive, 0.0, 0.92) * _slw_meniscus;
 
-  let _slw_fn_raw = textureSampleLevel(t_emissive, s_albedo, _slw_fuv1 * 1.5, 0.0).xyz * 2.0 - vec3<f32>(1.0);
+  let _slw_fn_raw = textureSample(t_emissive, s_albedo, _slw_fuv1 * 1.5).xyz * 2.0 - vec3<f32>(1.0);
   n = normalize(mix(n, normalize(vec3<f32>(n.x + _slw_fn_raw.x * 0.35, n.y, n.z + _slw_fn_raw.y * 0.35)), _slw_foam_cov));
   roughness = clamp(mix(_slw_water_rough, u_mat.extra[6].w, _slw_foam_cov), 0.045, 1.0);
   metallic = 0.0;
@@ -1012,8 +1065,10 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
   ) * _slw_sky_i * _slw_fresnel * (1.0 - _slw_foam_cov);
   let _slw_sky_scat = _slw_scatter_int * (u_view.sky_color_intensity.rgb * _slw_sky_i * 0.42) * (1.0 - _slw_fresnel) * (1.0 - _slw_foam_cov);
 
-  base = vec3<f32>(0.93, 0.96, 0.99) * _slw_foam_cov;
-  emissive = _slw_transmitted + _slw_sky_refl + _slw_sky_scat;
+  let _slw_albedo = max(u_mat.extra[13].xyz, vec3<f32>(0.0));
+  let _slw_foam_emissive = max(u_mat.extra[12].xyz, vec3<f32>(0.0)) * _slw_foam_cov * 0.15;
+  base = vec3<f32>(0.93, 0.96, 0.99) * _slw_foam_cov + _slw_albedo * (1.0 - _slw_foam_cov) * 0.02;
+  emissive = _slw_transmitted + _slw_sky_refl + _slw_sky_scat + _slw_foam_emissive;
   alpha = _slw_meniscus;
 `;
 

@@ -16,7 +16,13 @@ import type { AppError as AppErrorType } from '../errors';
 import type { RuntimePackOptions } from '../runtime-packs.js';
 import type { CanvasDrawingBufferSize } from '../types';
 import { bootstrapError, validateExecutionBootstrapData } from './bootstrap-url';
-import type { ExecutionBootstrapValue } from './types';
+import { readRendererInspection } from './renderer-inspection';
+import type {
+  ExecutionBootstrapValue,
+  ExecutionRendererInspectionOptions,
+  ExecutionRendererInspectionResult,
+} from './types';
+import { readLocalGiDiagnostics } from './worker-configuration-bridge';
 
 export { validateExecutionBootstrapData } from './bootstrap-url';
 
@@ -55,6 +61,19 @@ export interface ExecutionBootstrapHost {
   readonly querySubmittedTerrainHeight?: (
     request: SubmittedTerrainHeightRequest,
   ) => Promise<Result<number | undefined, import('@forgeax/engine-types').TerrainError>>;
+  /** Runtime quality and Global Illumination configuration control for this realm. */
+  readonly configuration?: import('../configuration-control').EngineConfigurationControl;
+  /** Synchronous read-only Global Illumination diagnostic snapshot (`RenderInspection['gi']`). */
+  readonly readGiDiagnostics?: () => import('@forgeax/engine-render').GiDiagnostics | undefined;
+  /** Cross-realm read-only Renderer inspection (`RenderInspection` field projection). */
+  readonly inspectRenderer?: <
+    K extends
+      keyof import('@forgeax/engine-render').RenderInspection = keyof import('@forgeax/engine-render').RenderInspection,
+  >(
+    options?: ExecutionRendererInspectionOptions<K>,
+  ) => Promise<
+    ExecutionRendererInspectionResult<Pick<import('@forgeax/engine-render').RenderInspection, K>>
+  >;
   setPointerLockAllowed(allowed: boolean): void;
 }
 
@@ -104,6 +123,9 @@ export function executionBootstrapHostPlugin(
       ctx.provide('executionBootstrapHost', {
         ...host,
         dynamicGeometry: createAsyncDynamicGeometryHost(renderer),
+        readGiDiagnostics: () => readLocalGiDiagnostics(renderer),
+        inspectRenderer: (options) =>
+          Promise.resolve(readRendererInspection(renderer, options?.signal, options)),
         get canvas() {
           return host.canvas;
         },

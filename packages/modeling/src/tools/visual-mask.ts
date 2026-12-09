@@ -117,7 +117,9 @@ export function foregroundMask(image: ColorImage, alpha?: Uint8Array): Foregroun
     for (let i = 0; i < n; i++) raw[i] = dist(i) > threshold ? 1 : 0;
     borderOk = border.filter((i) => raw[i] === 0).length / border.length >= BORDER_UNIFORM;
   }
-  raw = largestComponent(raw, w, h);
+  // An alpha channel is the author's subject mask and keeps detached parts; a keyed mask keeps the
+  // largest part, since stray background specks key as subject.
+  if (source !== 'alpha') raw = largestComponent(raw, w, h);
   let count = 0;
   for (let i = 0; i < n; i++) count += raw[i] as number;
   const coverage = count / n;
@@ -125,7 +127,7 @@ export function foregroundMask(image: ColorImage, alpha?: Uint8Array): Foregroun
   const reason =
     count === 0 || coverage < MIN_COVERAGE
       ? 'empty'
-      : coverage > MAX_COVERAGE
+      : coverage > MAX_COVERAGE && source !== 'alpha'
         ? 'fills-frame'
         : borderOk
           ? undefined

@@ -60,9 +60,30 @@ export const SOURCE_ASSET_PRODUCERS = new Map([
     'Render tsup text loader owns Terrain WGSL inlining',
   ],
   [
+    'packages/shader/src/scene-velocity-source.ts',
+    'Shader tsup text loader owns velocity WGSL inlining',
+  ],
+  [
     'packages/shader/src/embedded-wgsl.ts',
     'Shader tsup text loader embeds standalone runtime WGSL',
   ],
+  [
+    'packages/shader/src/hzb-ssr-ssao-wgsl.ts',
+    'Shader tsup text loader owns HZB, SSR and SSAO WGSL inlining',
+  ],
+  [
+    'packages/shader/src/atmosphere-source.ts',
+    'Shader tsup text loader owns atmosphere WGSL inlining',
+  ],
+  [
+    'packages/shader/src/standard-output-source.ts',
+    'Shader tsup text loader owns standard-output WGSL inlining',
+  ],
+  [
+    'packages/shader/src/subsurface-source.ts',
+    'Shader tsup text loader owns subsurface WGSL inlining',
+  ],
+  ['packages/shader/src/tsr-source.ts', 'Shader tsup text loader owns TSR WGSL inlining'],
 ]);
 
 export const TOOL_SOURCE_SCOPES = new Map([

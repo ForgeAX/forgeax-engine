@@ -3,7 +3,8 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const repoRoot = resolve(import.meta.dirname, '../../../..');
-const rhiNullName = '@forgeax/engine-rhi-null';
+// The null adapter replay runs on ships inside RHI Debug.
+const rhiNullName = '@forgeax/engine-rhi-debug';
 
 interface PackageManifest {
   readonly dependencies?: Record<string, string>;
@@ -15,7 +16,7 @@ async function readManifest(relativePath: string): Promise<PackageManifest> {
 }
 
 describe('DevKit package build dependency graph', () => {
-  it('waits for rhi-null production output before the DevKit build can start', async () => {
+  it('waits for RHI Debug production output, which carries the null adapter, before the DevKit build can start', async () => {
     const devkit = await readManifest('packages/devkit/package.json');
     const buildScript = await readFile(resolve(repoRoot, 'scripts/build-packages.mjs'), 'utf8');
     const productionDependencies = new Set(Object.keys(devkit.dependencies ?? {}));

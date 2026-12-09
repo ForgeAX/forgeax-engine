@@ -421,16 +421,22 @@ impl Node {
                     write_attr_name(&attr.name, writer);
                     writer.push_str("=\"");
                     let is_style_attr = attr.name.ns == ns!() && attr.name.local.as_str() == "style";
+                    let lazy_style = if is_style_attr && data.style_attr_dirty {
+                        data.serialized_style_attr()
+                    } else {
+                        None
+                    };
+                    let raw_attr_val: &str = lazy_style.as_deref().unwrap_or(&attr.value);
                     let base_value = match current_color.as_deref() {
                         Some(cc)
-                            if attr.value.contains("currentColor")
-                                || attr.value.contains("currentcolor") =>
+                            if raw_attr_val.contains("currentColor")
+                                || raw_attr_val.contains("currentcolor") =>
                         {
-                            Some(replace_current_color(&attr.value, cc))
+                            Some(replace_current_color(raw_attr_val, cc))
                         }
                         _ => None,
                     };
-                    let base_str = base_value.as_deref().unwrap_or(&attr.value);
+                    let base_str = base_value.as_deref().unwrap_or(raw_attr_val);
                     if is_style_attr && !computed_svg_style.is_empty() {
                         wrote_style_attr = true;
                         let mut merged = String::with_capacity(

@@ -5,6 +5,11 @@ import { Transform } from '@forgeax/engine-scene';
 import { delta } from './ssao-evidence';
 import type { spawnSsaoRoom } from './ssao-room';
 
+// Ambient occlusion runs the kernel's temporally denoised GTAO, which keeps 0.65 of its
+// history each frame. An edit is settled once that share is a hundredth of an 8-bit step,
+// so that it no longer moves a displayed value across a rounding boundary.
+const AO_SETTLE_FRAMES = Math.ceil(Math.log(1 / 25500) / Math.log(0.65));
+
 export async function verifySsaoRoom(
   app: App,
   capture: () => Promise<Uint8Array>,
@@ -21,7 +26,7 @@ export async function verifySsaoRoom(
   const cameraPos = Array.from(app.world.get(camera, Transform).unwrap().pos);
   const polePos = Array.from(app.world.get(room.pole, Transform).unwrap().pos);
   const sample = async () => {
-    for (let frame = 0; frame < 4; frame++) await advance();
+    for (let frame = 0; frame < AO_SETTLE_FRAMES; frame++) await advance();
     const pixels = new Uint8Array(await capture());
     const gpu = app.renderer.inspect().renderScene.gpuDriven;
     if (!gpu.submitted || gpu.indirectDrawCount === 0 || gpu.cpuFallbackDrawItems !== 0)

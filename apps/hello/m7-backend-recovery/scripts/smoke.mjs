@@ -35,23 +35,6 @@ try {
     'src/__tests__/renderer-recover.unit.test.ts',
   ]);
 
-  run('wgpu structured contracts', [
-    '--filter',
-    '@forgeax/engine-rhi-wgpu',
-    'exec',
-    'vitest',
-    'run',
-    'src/__tests__/rhi-wgpu.unit.test.ts',
-  ]);
-
-  run('browser submit recovery', [
-    'exec',
-    'node',
-    'scripts/ci/run-split-vitest-browser.mjs',
-    '--file',
-    'packages/rhi-wgpu/src/__tests__/submit-error-fanout.browser.test.ts',
-  ]);
-
   run('browser/driver device-loss recovery', [
     '--filter',
     '@forgeax/hello-m7-backend-recovery',

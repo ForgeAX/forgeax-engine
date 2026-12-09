@@ -10,8 +10,7 @@
         "packages/preview/assets/canonical-kit",
         "packages/ui-blitz/pkg",
         "packages/physics-rapier2d/pkg",
-        "packages/physics-rapier3d/pkg",
-        "packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm"
+        "packages/physics-rapier3d/pkg"
       ],
       "producer": "core-build",
       "transferArtifact": "core-build"

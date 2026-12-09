@@ -22,7 +22,7 @@ pub use custom_widget::{
 pub use element::{
     CanvasData, DocumentData, ElementData, ImageData, ImageResourceData, LayoutData,
     ListItemLayout, ListItemLayoutPosition, Marker, RasterImageData, SpecialElementData,
-    SpecialElementType, Status,
+    SpecialElementType, Status, StyleMutationResult,
 };
 pub use node::*;
 pub use range::{RANGE_THUMB_SIZE, NumericConstraints, RangeInput};

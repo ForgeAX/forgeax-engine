@@ -15,8 +15,6 @@ import { resolve } from 'node:path';
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createPlaneGeometry } from '@forgeax/engine-geometry';
-import { createRenderKernel, type RenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -25,25 +23,11 @@ import { MeshFilter } from '../../components/mesh-filter';
 import { MeshRenderer } from '../../components/mesh-renderer';
 import type { ShaderSourceProviderLike } from '../ecs-custom-surface-sync';
 import { createKernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernelWithDevice } from './owned-kernel.fixture';
 
 const REPO_ROOT = resolve(import.meta.dirname, '../../../../..');
 
-async function createDawnKernel(): Promise<{
-  readonly kernel: RenderKernel;
-  readonly native: GPUDevice;
-}> {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const native = device.nativeDevice().unwrap();
-  native.pushErrorScope('validation');
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (_dev, desc) => createShaderModuleImmediate(device, desc),
-    })
-  ).unwrap();
-  return { kernel, native };
-}
+const createDawnKernel = () => createOwnedHeadlessKernelWithDevice({ validation: true });
 
 function attachShaderRegistry(assets: AssetRegistry, provider: ShaderSourceProviderLike): void {
   const withProjection = {

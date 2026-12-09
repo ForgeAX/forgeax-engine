@@ -321,16 +321,6 @@ const commandSchemas: Readonly<Record<string, ToolJsonSchema>> = {
     requireUi: boolean,
     timeoutMs: positiveInteger,
   }),
-  'dev.pipelines.export': schema(
-    {
-      ...root,
-      ...liveIdentity,
-      output: string,
-      limits: schema(props(positiveInteger, 'outputBytes temporaryBytes entries')),
-      requestedOnly: boolean,
-    },
-    ['revision'],
-  ),
   'dev.reload': rootOnly,
   'dev.stop': rootOnly,
   'dev.eval': schema({ ...readyLive, code: string, timeoutMs: integer, lease: boolean }, [
@@ -1052,28 +1042,6 @@ export function createUnifiedCommandContributions(
         })) as CommandValue,
       'host',
     ),
-    command(
-      'dev.pipelines.export',
-      'Export observed pipeline library',
-      'Writes the current device pipeline recipes and compilation receipt for startup preparation.',
-      async (args) => {
-        const { exportPipelineLibrary } = await import('../pipeline-library-export.js');
-        return exportPipelineLibrary(projectRoot, {
-          revision: args.revision as string,
-          ...(typeof args.output === 'string' ? { output: args.output } : {}),
-          ...(args.limits === undefined
-            ? {}
-            : {
-                limits: args.limits as NonNullable<
-                  Parameters<typeof exportPipelineLibrary>[1]['limits']
-                >,
-              }),
-          ...(args.requestedOnly === true ? { requestedOnly: true } : {}),
-        });
-      },
-      'host',
-      { capabilities: ['live-instance', 'world-observation'] },
-    ),
     ...LIVE_COMMANDS.map(live),
     command(
       'native.doctor',
@@ -1148,6 +1116,97 @@ export function createUnifiedCommandContributions(
           },
           ['platform', 'output', 'bundleId', 'appName'],
         ),
+      },
+    ),
+    command(
+      'xr.doctor',
+      'Inspect OpenXR toolchain and devices',
+      'Reports Android SDK/NDK/JDK, Rust aarch64-linux-android target, OpenXR flavor manifests, build/verify scripts, and online ADB emulators/headsets.',
+      async (args) => {
+        const { inspectXrToolchainDoctor } = await import('../xr-commands.js');
+        return inspectXrToolchainDoctor(rootArgs(projectRoot, args).root);
+      },
+      'host',
+      { schema: schema({ ...root, json: boolean }) },
+    ),
+    command(
+      'xr.build-apk',
+      'Build signed OpenXR Android APK',
+      'Cross-compiles libforgeax_native_runtime.so (aarch64-linux-android, openxr-vulkan) and builds a signed vendor-neutral OpenXR 1.1 APK.',
+      async (args) => {
+        const { buildXrAndroidApk } = await import('../xr-commands.js');
+        return buildXrAndroidApk({
+          root: rootArgs(projectRoot, args).root,
+          ...(args.flavor === 'openxr-generic' || args.flavor === 'openxr-pico'
+            ? { flavor: args.flavor }
+            : {}),
+          ...(typeof args.out === 'string' ? { out: args.out } : {}),
+          ...(typeof args.workDir === 'string' ? { workDir: args.workDir } : {}),
+          ...(typeof args.release === 'boolean' ? { release: args.release } : {}),
+          ...(typeof args.device === 'string' ? { device: args.device } : {}),
+          ...(typeof args.launch === 'boolean' ? { launch: args.launch } : {}),
+          ...(typeof args.packageId === 'string' ? { packageId: args.packageId } : {}),
+        });
+      },
+      'host',
+      {
+        schema: schema({
+          ...root,
+          flavor: enumStr(['openxr-generic', 'openxr-pico']),
+          out: string,
+          workDir: string,
+          release: boolean,
+          device: string,
+          launch: boolean,
+          packageId: string,
+          json: boolean,
+        }),
+      },
+    ),
+    command(
+      'xr.verify',
+      'Verify OpenXR runtime on emulator or headset',
+      'Installs/launches the OpenXR APK on an explicit ADB target or emulator, collects structured FORGEAX_XR_TELEMETRY, enforces Tier 2/3 acceptance gates, and writes JSON + HTML reports.',
+      async (args) => {
+        const { verifyXrDevice } = await import('../xr-commands.js');
+        return verifyXrDevice({
+          root: rootArgs(projectRoot, args).root,
+          ...(typeof args.device === 'string' ? { device: args.device } : {}),
+          ...(typeof args.autoEmulator === 'boolean' ? { autoEmulator: args.autoEmulator } : {}),
+          ...(typeof args.apk === 'string' ? { apk: args.apk } : {}),
+          ...(typeof args.build === 'boolean' ? { build: args.build } : {}),
+          ...(args.flavor === 'openxr-generic' || args.flavor === 'openxr-pico'
+            ? { flavor: args.flavor }
+            : {}),
+          ...(args.tier === 'auto' || args.tier === 'tier2' || args.tier === 'tier3'
+            ? { tier: args.tier }
+            : {}),
+          ...(args.scene === 'smoke' || args.scene === 'kernel' ? { scene: args.scene } : {}),
+          ...(typeof args.passthrough === 'boolean' ? { passthrough: args.passthrough } : {}),
+          ...(typeof args.duration === 'number' ? { duration: args.duration } : {}),
+          ...(typeof args.minFrames === 'number' ? { minFrames: args.minFrames } : {}),
+          ...(typeof args.outDir === 'string' ? { outDir: args.outDir } : {}),
+          ...(typeof args.keepRunning === 'boolean' ? { keepRunning: args.keepRunning } : {}),
+        });
+      },
+      'host',
+      {
+        schema: schema({
+          ...root,
+          device: string,
+          autoEmulator: boolean,
+          apk: string,
+          build: boolean,
+          flavor: enumStr(['openxr-generic', 'openxr-pico']),
+          tier: enumStr(['auto', 'tier2', 'tier3']),
+          scene: enumStr(['smoke', 'kernel']),
+          passthrough: boolean,
+          duration: integer,
+          minFrames: integer,
+          outDir: string,
+          keepRunning: boolean,
+          json: boolean,
+        }),
       },
     ),
   ] as readonly ToolContribution[];

@@ -14,6 +14,8 @@ import type {
   NativeHttpRequest,
   NativeHttpResponse,
   NativeOsPlatform,
+  NativeVfsByteRange,
+  NativeVfsReadResult,
   NativeWorkerHandle,
   NativeWorkerSpawnOptions,
 } from './spi.js';
@@ -98,6 +100,16 @@ export function createV8HostSpi(
 
   const httpRequest = host.httpRequest;
   const extensions = createNativeExtensionRegistry(native);
+  const ioReadAssetCandidatesAsync = (
+    native as unknown as {
+      readonly ioReadAssetCandidatesAsync?: (
+        candidates: readonly string[],
+        hasRange: boolean,
+        rangeStart: number,
+        rangeEnd: number,
+      ) => Promise<NativeVfsReadResult>;
+    }
+  ).ioReadAssetCandidatesAsync;
   return {
     hostKind: 'v8-host',
     platform: host.platform,
@@ -106,6 +118,20 @@ export function createV8HostSpi(
 
     readAsset: (relPath) => native.ioReadAsset(relPath),
     assetExists: (relPath) => native.ioAssetExists(relPath),
+    ...(typeof ioReadAssetCandidatesAsync === 'function'
+      ? {
+          readAssetCandidatesAsync: (
+            candidates: readonly string[],
+            range?: NativeVfsByteRange | null,
+          ): Promise<NativeVfsReadResult> =>
+            ioReadAssetCandidatesAsync(
+              candidates,
+              range != null,
+              range ? range.start : 0,
+              range ? range.end : -1,
+            ),
+        }
+      : {}),
     readData: (relPath) => {
       try {
         return native.ioReadData(relPath);

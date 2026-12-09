@@ -4,7 +4,17 @@
 // textures deterministically on dispose.
 
 import type { KernelOwnedAssetApi } from '../contract.js';
-import { gpuTextureFormatToCode, type TextureFormatCode } from '../dynamic-texture.js';
+import {
+  gpuTextureFormatToCode,
+  TEXTURE_FORMAT_R8_UNORM,
+  TEXTURE_FORMAT_R16_FLOAT,
+  TEXTURE_FORMAT_RG8_UNORM,
+  TEXTURE_FORMAT_RG32_FLOAT,
+  TEXTURE_FORMAT_RG32_UINT,
+  TEXTURE_FORMAT_RGBA16_FLOAT,
+  TEXTURE_FORMAT_RGBA32_FLOAT,
+  type TextureFormatCode,
+} from '../dynamic-texture.js';
 import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
 import type { TextureId } from '../handles.js';
 
@@ -24,6 +34,12 @@ export interface TemporalHistoryDesc {
   readonly mipLevelCount?: number;
   /** Optional explicit WebGPU texture usage bitmask (defaults to sampled + render/storage + copy). */
   readonly usage?: number;
+  /** Optional custom label prefix (defaults to `history.${key}.`). */
+  readonly labelPrefix?: string | undefined;
+  /** Optional exact label assigned to both ping-pong textures (overrides `labelPrefix`). */
+  readonly exactLabel?: string | undefined;
+  /** When true, upload zero-filled initial bytes on creation so RHI tapes see seeded history. */
+  readonly seedZeros?: boolean | undefined;
 }
 
 export interface TemporalHistorySlot {
@@ -44,6 +60,7 @@ export interface TemporalHistorySlot {
 
 interface InternalHistoryEntry {
   readonly key: string;
+  readonly viewKey: string;
   texA: TextureId;
   texB: TextureId;
   parity: 0 | 1;
@@ -86,18 +103,29 @@ export class TemporalHistoryPool {
     return this.entries.size;
   }
 
+  private static scopedKey(key: string, viewKey?: string): string {
+    return viewKey === undefined || viewKey === 'main' ? key : `${viewKey}::${key}`;
+  }
+
   /**
-   * Acquires (or reallocates on spec change) the ping-pong texture pair for `key`.
+   * Acquires (or reallocates on spec change) the ping-pong texture pair for `key`
+   * scoped to `viewKey` (defaults to `'main'`; XR stereo views use `'xr.eye.0'` /
+   * `'xr.eye.1'` to prevent cross-eye temporal contamination).
    * Marks the entry touched in the current frame so `advanceFrame()` swaps `read`/`write`
    * and promotes `historyValid = true` for the next frame.
    */
-  acquire(key: string, desc: TemporalHistoryDesc): Result<TemporalHistorySlot, KernelError> {
+  acquire(
+    key: string,
+    desc: TemporalHistoryDesc,
+    viewKey = 'main',
+  ): Result<TemporalHistorySlot, KernelError> {
+    const scoped = TemporalHistoryPool.scopedKey(key, viewKey);
     if (this.isDisposed) {
       return kernelErr(
         'kernel-disposed',
         'TemporalHistoryPool.acquire',
         'live history pool',
-        `cannot acquire history slot '${key}' after dispose`,
+        `cannot acquire history slot '${scoped}' after dispose`,
       );
     }
     const width = Math.max(1, desc.width | 0);
@@ -109,7 +137,7 @@ export class TemporalHistoryPool {
     const mipLevelCount = Math.max(1, (desc.mipLevelCount ?? 1) | 0);
     const usage = desc.usage ?? defaultUsageForDimension(dimension);
 
-    const existing = this.entries.get(key);
+    const existing = this.entries.get(scoped);
     if (
       existing !== undefined &&
       existing.width === width &&
@@ -134,7 +162,7 @@ export class TemporalHistoryPool {
     }
 
     const pairRes = this.createPair(
-      key,
+      scoped,
       width,
       height,
       depth,
@@ -142,11 +170,15 @@ export class TemporalHistoryPool {
       format,
       mipLevelCount,
       usage,
+      desc.labelPrefix,
+      desc.seedZeros === true,
+      desc.exactLabel,
     );
     if (!pairRes.ok) return pairRes;
 
     const entry: InternalHistoryEntry = {
-      key,
+      key: scoped,
+      viewKey,
       texA: pairRes.value.texA,
       texB: pairRes.value.texB,
       parity: 0,
@@ -161,13 +193,13 @@ export class TemporalHistoryPool {
       usage,
       generation: nextGen,
     };
-    this.entries.set(key, entry);
+    this.entries.set(scoped, entry);
     return ok(this.toSlot(entry));
   }
 
   /** Reads an existing slot without allocating or marking touched. */
-  peek(key: string): TemporalHistorySlot | undefined {
-    const entry = this.entries.get(key);
+  peek(key: string, viewKey = 'main'): TemporalHistorySlot | undefined {
+    const entry = this.entries.get(TemporalHistoryPool.scopedKey(key, viewKey));
     return entry === undefined ? undefined : this.toSlot(entry);
   }
 
@@ -185,15 +217,24 @@ export class TemporalHistoryPool {
   }
 
   /** Invalidates history for a single key (e.g. camera teleport / scene cut). */
-  invalidate(key: string): void {
-    const entry = this.entries.get(key);
+  invalidate(key: string, viewKey = 'main'): void {
+    const entry = this.entries.get(TemporalHistoryPool.scopedKey(key, viewKey));
     if (entry !== undefined) {
       entry.valid = false;
       entry.touchedThisFrame = false;
     }
   }
 
-  /** Invalidates all temporal history slots (e.g. camera cut or level transition). */
+  /** Invalidates all temporal history slots owned by a specific view (e.g. `'xr.eye.0'`). */
+  invalidateView(viewKey: string): void {
+    for (const entry of this.entries.values()) {
+      if (entry.viewKey !== viewKey) continue;
+      entry.valid = false;
+      entry.touchedThisFrame = false;
+    }
+  }
+
+  /** Invalidates all temporal history slots (e.g. camera cut, XR teleport, or level transition). */
   invalidateAll(): void {
     for (const entry of this.entries.values()) {
       entry.valid = false;
@@ -202,12 +243,23 @@ export class TemporalHistoryPool {
   }
 
   /** Releases GPU textures for a single slot immediately. */
-  release(key: string): void {
-    const entry = this.entries.get(key);
+  release(key: string, viewKey = 'main'): void {
+    const scoped = TemporalHistoryPool.scopedKey(key, viewKey);
+    const entry = this.entries.get(scoped);
     if (entry === undefined) return;
     this.assets.destroyTexture(entry.texA);
     this.assets.destroyTexture(entry.texB);
-    this.entries.delete(key);
+    this.entries.delete(scoped);
+  }
+
+  /** Releases all GPU textures owned by a specific view (e.g. when an XR session ends). */
+  releaseView(viewKey: string): void {
+    for (const [scoped, entry] of this.entries) {
+      if (entry.viewKey !== viewKey) continue;
+      this.assets.destroyTexture(entry.texA);
+      this.assets.destroyTexture(entry.texB);
+      this.entries.delete(scoped);
+    }
   }
 
   /**
@@ -246,28 +298,56 @@ export class TemporalHistoryPool {
     format: TextureFormatCode,
     mipLevelCount: number,
     usage: number,
+    labelPrefix?: string,
+    seedZeros = false,
+    exactLabel?: string,
   ): Result<{ readonly texA: TextureId; readonly texB: TextureId }, KernelError> {
-    const aRes = this.assets.createTexture({
-      width,
-      height,
-      format,
-      usage,
-      mipLevelCount,
-      arrayLayerCount: depth,
-      dimension,
-      label: `history.${key}.a`,
-    });
+    const prefix = labelPrefix ?? `history.${key}.`;
+    const labelA = exactLabel ?? `${prefix}a`;
+    const labelB = exactLabel ?? `${prefix}b`;
+    let initialBytes: Uint8Array | undefined;
+    if (seedZeros && dimension === '2d' && mipLevelCount === 1) {
+      const bpp =
+        format === TEXTURE_FORMAT_RGBA32_FLOAT
+          ? 16
+          : format === TEXTURE_FORMAT_RGBA16_FLOAT ||
+              format === TEXTURE_FORMAT_RG32_FLOAT ||
+              format === TEXTURE_FORMAT_RG32_UINT
+            ? 8
+            : format === TEXTURE_FORMAT_R16_FLOAT || format === TEXTURE_FORMAT_RG8_UNORM
+              ? 2
+              : format === TEXTURE_FORMAT_R8_UNORM
+                ? 1
+                : 4;
+      initialBytes = new Uint8Array(width * height * depth * bpp);
+    }
+    const aRes = this.assets.createTexture(
+      {
+        width,
+        height,
+        format,
+        usage,
+        mipLevelCount,
+        arrayLayerCount: depth,
+        dimension,
+        label: labelA,
+      },
+      initialBytes,
+    );
     if (!aRes.ok) return aRes;
-    const bRes = this.assets.createTexture({
-      width,
-      height,
-      format,
-      usage,
-      mipLevelCount,
-      arrayLayerCount: depth,
-      dimension,
-      label: `history.${key}.b`,
-    });
+    const bRes = this.assets.createTexture(
+      {
+        width,
+        height,
+        format,
+        usage,
+        mipLevelCount,
+        arrayLayerCount: depth,
+        dimension,
+        label: labelB,
+      },
+      initialBytes,
+    );
     if (!bRes.ok) {
       this.assets.destroyTexture(aRes.value);
       return bRes;

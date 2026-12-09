@@ -1,10 +1,63 @@
 // Non-stable implementation seam for engine-owned consumers and tests.
+import { getKernelRenderGraphCompileCount } from '@forgeax/engine-render-kernel';
 
 export function renderGraphCompileCount(): number {
-  return 0;
+  return getKernelRenderGraphCompileCount();
+}
+
+export function renderOrderedViewBindCount(): number {
+  return getKernelRenderGraphCompileCount();
+}
+
+export type GraphTargetCaptureReadbackValidation =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly code:
+        | 'capture-readback-length'
+        | 'capture-readback-untouched-sentinel'
+        | 'capture-readback-empty'
+        | 'capture-readback-non-finite';
+    };
+
+/** Validate a mapped color capture in its storage format before decoding. */
+export function validateGraphTargetCaptureReadback(input: {
+  readonly format: 'rgba8unorm' | 'rgba16float';
+  readonly bytes: Uint8Array;
+  readonly expectedByteLength: number;
+  readonly sentinel?: Uint8Array;
+  readonly allowZero?: boolean;
+}): GraphTargetCaptureReadbackValidation {
+  const { bytes, expectedByteLength, sentinel, allowZero = false } = input;
+  if (bytes.byteLength !== expectedByteLength) {
+    return { ok: false, code: 'capture-readback-length' };
+  }
+  if (sentinel?.every((value, index) => bytes[index] === value)) {
+    return { ok: false, code: 'capture-readback-untouched-sentinel' };
+  }
+  if (!allowZero && bytes.every((value) => value === 0)) {
+    return { ok: false, code: 'capture-readback-empty' };
+  }
+  if (input.format === 'rgba8unorm') return { ok: true };
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let index = 0;
+  for (; index + 3 < bytes.byteLength; index += 4) {
+    const word = view.getUint32(index, true);
+    if ((word & 0x7c00) === 0x7c00 || (word & 0x7c000000) === 0x7c000000) {
+      return { ok: false, code: 'capture-readback-non-finite' };
+    }
+  }
+  if (index + 1 < bytes.byteLength && (view.getUint16(index, true) & 0x7c00) === 0x7c00) {
+    return { ok: false, code: 'capture-readback-non-finite' };
+  }
+  return { ok: true };
 }
 
 export { deviceOptionsForAdapter } from './assembly/device-feature-admission';
+export {
+  type DirectionalShadowInspectionSource,
+  projectDirectionalShadowInspectionSource,
+} from './assembly/directional-shadow-inspection';
 export {
   createDynamicGeometrySourceHost,
   type DynamicGeometryResidencyPort,
@@ -15,9 +68,20 @@ export {
   isObsoleteSourceViewFailure,
   type SourceViewPreparation,
 } from './assembly/source-view-preparation';
+export {
+  createViewportHitCapture,
+  type ViewportHitCapture,
+} from './assembly/viewport-hit-proxy';
+export {
+  createViewportHitRequests,
+  type ViewportHitFrameState,
+} from './assembly/viewport-hit-requests';
 export { assertCameraProjectionOffset, validateCameraPerspectiveFov } from './components/camera';
 export { assertTextureMipSkip } from './device/texture-mip-skip';
-export { createLightResourceUnavailable } from './errors/render';
+export {
+  createLightResourceUnavailable,
+  RenderFeatureRegistrationConflictError,
+} from './errors/render';
 export { renderMaterialContext } from './extract/material-context';
 export {
   type FullscreenRenderFeatureDeclaration,
@@ -96,6 +160,7 @@ export {
   type StagedMeshSourceStatus,
 } from './scene/staged-mesh-source';
 export { type StreamingMaterialRejection, streamingMaterialRejection } from './streaming-material';
+export { getTransparentSortConfig } from './systems/transparent-sort-config';
 export * from './water/underwater-feature';
 export { createWaterInfoSourceFeature } from './water/water-info-feature';
 export {

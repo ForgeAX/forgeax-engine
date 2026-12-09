@@ -1,5 +1,9 @@
 import { ok, type RhiDevice, type RhiRenderCommands } from '@forgeax/engine-rhi';
-import { acquireCanvasContext, createShaderModule, RhiNullAdapter } from '@forgeax/engine-rhi-null';
+import {
+  acquireCanvasContext,
+  createShaderModule,
+  RhiNullAdapter,
+} from '@forgeax/engine-rhi-debug/null-adapter';
 
 /** Extend legacy raw-device doubles so their existing pass spies observe executed
  * bundle commands, including reuse after the spies are cleared between frames.

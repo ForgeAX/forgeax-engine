@@ -7,8 +7,8 @@ import {
   type RhiDevice,
   type RhiError,
 } from '@forgeax/engine-rhi';
-import { rhi } from '@forgeax/engine-rhi-null';
 import { expect, it, vi } from 'vitest';
+import { rhi } from '../null-adapter/index';
 import {
   readbackBufferBytes,
   readbackBufferBytesBatch,

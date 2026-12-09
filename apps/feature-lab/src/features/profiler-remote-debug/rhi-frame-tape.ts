@@ -8,7 +8,7 @@ export default defineFeature({
   catalog: 'RHI frame tape',
   kind: 'probe',
   summary:
-    'attachRecorder wraps the WebGPU backend before resources exist; captureFrame between two frameBoundary calls yields a self-contained v7 tape.',
+    'attachGpuDeviceRecorder records a GPUDevice from before its resources exist; captureFrame between two frameBoundary calls yields a self-contained v7 tape.',
   expect:
     'The tape decodes to one pass and one draw work, seeds every resource it reads, and re-encodes to the same digest.',
   async setup({ world }) {

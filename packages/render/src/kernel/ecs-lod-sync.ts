@@ -180,11 +180,17 @@ function computeProjectedHeight(
   );
 }
 
-function extractCameraLodParams(world: World, scratch: Float32Array): LodCameraParams | undefined {
+/** The camera a view selects levels for: the given entity, or the first Camera without one. */
+function extractCameraLodParams(
+  world: World,
+  scratch: Float32Array,
+  cameraEntity: EntityHandle | undefined,
+): LodCameraParams | undefined {
   const q = world.query({ read: [Camera], optional: [Transform, GlobalTransform] });
   if (!q.ok) return undefined;
   let result: LodCameraParams | undefined;
-  q.value.forEach((row) => {
+  type Row = Parameters<Parameters<typeof q.value.forEach>[0]>[0];
+  const read = (row: Row): void => {
     if (result !== undefined) return;
     const cam = row.get(Camera);
     writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), scratch, 0);
@@ -197,7 +203,10 @@ function extractCameraLodParams(world: World, scratch: Float32Array): LodCameraP
       fov: cam.fov > 0 ? cam.fov : (60 * Math.PI) / 180,
       orthoHeight: Math.abs(cam.top - cam.bottom),
     };
-  });
+  };
+  const own = cameraEntity === undefined ? undefined : q.value.at(cameraEntity);
+  if (own !== undefined) read(own);
+  else q.value.forEach(read);
   return result;
 }
 
@@ -226,6 +235,16 @@ export class EcsLodSync {
 
   get trackedCount(): number {
     return this.records.size;
+  }
+
+  resolveEntityForSceneId(sceneId: number): EntityHandle | undefined {
+    for (const rec of this.records.values()) {
+      const span = rec.rowCount * 2 * rec.subCount;
+      if (sceneId >= rec.baseId && sceneId < rec.baseId + span) {
+        return rec.entity;
+      }
+    }
+    return undefined;
   }
 
   get lastStats(): EcsLodSyncStats {
@@ -307,12 +326,13 @@ export class EcsLodSync {
     assetSync: EcsAssetSync,
     upsertsOut: KernelStandardRenderObjectInput[],
     removedOut: number[],
+    cameraEntity?: EntityHandle,
   ): void {
     if (this.records.size === 0) {
       this.stats = EMPTY_LOD_STATS;
       return;
     }
-    const cam = extractCameraLodParams(world, this.camScratch);
+    const cam = extractCameraLodParams(world, this.camScratch, cameraEntity);
     if (cam === undefined) {
       this.stats = EMPTY_LOD_STATS;
       return;

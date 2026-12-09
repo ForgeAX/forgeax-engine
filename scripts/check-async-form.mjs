@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // AC-12 (Promise<Result<T,E>>) — async form contract grep gate.
 //
-// Walks packages/rhi/src + packages/rhi-webgpu/src + packages/rhi-wgpu/src
+// Walks packages/rhi/src + packages/rhi-debug/src/webgpu-adapter
 // looking for `Promise<` occurrences. Splits hits into two buckets:
 //   - whitelisted: a `// forgeax-async-whitelist: <category>` comment lives on
 //     the same line or one of the four lines above;
@@ -20,7 +20,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 
-const ROOTS = ['packages/rhi/src', 'packages/rhi-webgpu/src', 'packages/rhi-wgpu/src'];
+const ROOTS = ['packages/rhi/src', 'packages/rhi-debug/src/webgpu-adapter'];
 
 const PROMISE_RE = /Promise<([^<>]|<[^<>]*>)*>/g;
 const WHITELIST_RE = /\/\/\s*forgeax-async-whitelist\b/;

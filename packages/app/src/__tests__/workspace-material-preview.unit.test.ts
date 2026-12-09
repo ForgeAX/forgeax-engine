@@ -150,4 +150,50 @@ describe('material preview native ownership', () => {
       assets.dispose();
     }
   });
+
+  it('keeps companion pass entities synchronized for mesh swaps, rotation, reset and cleanup', async () => {
+    const assets = new AssetRegistry({});
+    publishWorkspaceAssets(assets, []);
+    const world = new World({ assets });
+    const original = assets.create(createBoxGeometry(2, 2, 2).unwrap()).unwrap();
+    const backMaterial = assets.create(Materials.unlit([0, 1, 0, 0.5])).unwrap();
+    const frontMaterial = assets.create(Materials.unlit([0, 1, 0, 0.5])).unwrap();
+    const backEntity = world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 0] } },
+        { component: MeshFilter, data: { assetHandle: original } },
+        { component: MeshRenderer, data: { materials: [backMaterial] } },
+      )
+      .unwrap();
+    const frontEntity = world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 0] } },
+        { component: MeshFilter, data: { assetHandle: original } },
+        { component: MeshRenderer, data: { materials: [frontMaterial] } },
+      )
+      .unwrap();
+    assets.release(original).unwrap();
+    assets.release(backMaterial).unwrap();
+    assets.release(frontMaterial).unwrap();
+    try {
+      const preview = await createWorkspaceMaterialPreview({ world, assets }, frontEntity, 'cube', [
+        backEntity,
+      ]);
+      const sharedMesh = world.get(frontEntity, MeshFilter).unwrap().assetHandle;
+      expect(world.get(backEntity, MeshFilter).unwrap().assetHandle).toBe(sharedMesh);
+      const rotated = await preview.material.rotate({ yaw: 0.5, pitch: -0.25 });
+      expect(Array.from(world.get(backEntity, Transform).unwrap().quat)).toEqual(rotated.rotation);
+      await preview.material.set('sphere');
+      expect(world.get(backEntity, MeshFilter).unwrap().assetHandle).toBe(sharedMesh);
+      await preview.material.reset();
+      expect(Array.from(world.get(backEntity, Transform).unwrap().quat)).toEqual([0, 0, 0, 1]);
+      await preview.close();
+      expect(world.get(backEntity, MeshFilter).unwrap().assetHandle).toBe(original);
+      expect(world.get(frontEntity, MeshFilter).unwrap().assetHandle).toBe(original);
+    } finally {
+      world.despawn(frontEntity).unwrap();
+      world.despawn(backEntity).unwrap();
+      assets.dispose();
+    }
+  });
 });

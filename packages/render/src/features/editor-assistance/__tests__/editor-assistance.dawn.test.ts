@@ -2,12 +2,11 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { Camera, MeshFilter, MeshRenderer } from '../../../components';
 import { Outline } from '../../../components/outline';
+import { createOwnedHeadlessKernelWithDevice } from '../../../kernel/__tests__/owned-kernel.fixture';
 import { KernelRenderHost } from '../../../kernel/kernel-render-host';
 import { Materials } from '../../../materials';
 import { editorAssistance } from '../state';
@@ -15,21 +14,14 @@ import { editorAssistance } from '../state';
 it.each([0, 2])('renders detached helpers, same-frame depth and independent outlines with AA=%s', {
   timeout: 120_000,
 }, async (antialias) => {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
   const gpuErrors: string[] = [];
-  device
-    .nativeDevice()
-    .unwrap()
-    .addEventListener('uncapturederror', (e) => {
-      gpuErrors.push(e.error.message);
-    });
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const { kernel } = await createOwnedHeadlessKernelWithDevice({
+    deviceCreated(device) {
+      device.addEventListener('uncapturederror', (e) => {
+        gpuErrors.push(e.error.message);
+      });
+    },
+  });
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',

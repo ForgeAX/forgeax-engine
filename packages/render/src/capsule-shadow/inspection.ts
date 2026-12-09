@@ -9,10 +9,3 @@ export interface CapsuleShadowInspection {
   readonly tileCount: number;
   readonly tileOverflow: number;
 }
-
-export interface CapsuleShadowSubmission {
-  readonly capsuleCount: number;
-  readonly droppedCapsules: number;
-  readonly tileCount: number;
-  readonly tileOverflow: number;
-}

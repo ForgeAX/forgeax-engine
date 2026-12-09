@@ -53,7 +53,6 @@
     "@forgeax/engine-fbx": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "vite": "8.3.5"

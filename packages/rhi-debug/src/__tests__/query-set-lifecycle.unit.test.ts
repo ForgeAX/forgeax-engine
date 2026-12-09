@@ -1,6 +1,6 @@
 import type { RhiDevice } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import { decodeTape, encodeTape } from '../protocol/codec';
 import type { RhiCallEvent, Tape } from '../protocol/types';
 import { validateTape } from '../protocol/validation';

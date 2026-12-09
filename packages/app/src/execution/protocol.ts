@@ -104,8 +104,7 @@ export type FrameCompletionDisposition = 'accepted' | 'duplicate' | 'stale-world
  */
 export const DEFAULT_RENDER_PIPELINE_CAPACITY = 3;
 
-const PIPELINE_LIBRARIES = ['pipelineLibrary', 'backgroundPipelineLibrary'] as const;
-const PIPELINE_POLICY = ['viewportHitWarmup', 'backgroundPipelineLibraryConcurrency'] as const;
+const PIPELINE_POLICY = ['viewportHitWarmup'] as const;
 const DISPLAY_POLICY = ['outputColorSpace', 'renderBackend'] as const;
 const STREAMING_BUDGETS = [
   'dynamicGeometryMeshBudgetBytes',
@@ -113,14 +112,12 @@ const STREAMING_BUDGETS = [
   'textureMipSkip',
 ] as const;
 
-export const PIPELINE_PREPARATION_FIELDS = [...PIPELINE_LIBRARIES, ...PIPELINE_POLICY] as const;
 export const RENDER_HOST_FIELDS = [
-  ...PIPELINE_PREPARATION_FIELDS,
+  ...PIPELINE_POLICY,
   ...DISPLAY_POLICY,
   'staticShadowBudgetBytes',
   ...STREAMING_BUDGETS,
 ] as const;
-/** The split source transfers pipeline libraries separately, once per receiver session. */
 export const SPLIT_SOURCE_RENDER_FIELDS = [
   ...PIPELINE_POLICY,
   ...DISPLAY_POLICY,
@@ -291,6 +288,8 @@ export class FrameCreditLedger {
 export interface ExecutionInitMessage {
   /** Already resolved Host construction intent; receivers never rematch devices. */
   readonly startup?: import('../configuration').EngineStartupPlan;
+  /** Original pure configuration definition for pre-ready Worker bootstrap quality overrides. */
+  readonly configuration?: import('../configuration').EngineConfigurationDefinition;
   readonly kind: 'init';
   /** App-owned startup policy also bounds Renderer realm creation and replacement. */
   readonly startupTimeoutMs: number | null;
@@ -318,22 +317,12 @@ export interface ExecutionInitMessage {
   readonly animation?: import('@forgeax/engine-animation').AnimationPlaybackOptions;
   readonly diagnostics?: import('./types').ExecutionDiagnosticsOptions;
   /** Installed in the Engine Worker and forwarded to the Render Worker realm. */
-  readonly gpuStub?: import('@forgeax/engine-rhi-webgpu').WebGpuStubProfile;
+  readonly gpuStub?: import('./webgpu-stub').WebGpuStubProfile;
   /** Renderer-realm display output color space; the Renderer owns negotiation. */
   readonly outputColorSpace?: import('@forgeax/engine-render').OutputColorSpace;
   /** Renderer backend preference, applied in whichever realm owns the Renderer. */
   readonly renderBackend?: import('@forgeax/engine-render').RendererOptions['renderBackend'];
-  /**
-   * Captured exact pipeline recipes, prepared before renderer initialization completes.
-   * The Host supplies them with every message that starts a Renderer realm (`init`,
-   * `rebuild`, `render-replace`); startup records drop them after handing them
-   * to the active Renderer owner.
-   */
-  readonly pipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /** Captured recipes compiled after renderer readiness without blocking it. */
-  readonly backgroundPipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
   readonly viewportHitWarmup?: boolean;
-  readonly backgroundPipelineLibraryConcurrency?: number;
   readonly dynamicGeometryMeshBudgetBytes?: number;
   readonly staticShadowBudgetBytes?: number;
   readonly assetBudgetBytes?: number;
@@ -345,8 +334,8 @@ export interface ExecutionInitMessage {
   readonly workers: import('./types').ExecutionSelection;
 }
 
-/** Realm-retained startup facts. Startup-only payloads are supplied by each starting message. */
-export type RetainedExecutionInit = Omit<ExecutionInitMessage, 'pipelineLibrary'>;
+/** Realm-retained startup facts. */
+export type RetainedExecutionInit = ExecutionInitMessage;
 
 export interface ExecutionHostControlMessage {
   readonly kind: 'host-control';
@@ -359,6 +348,49 @@ export interface ExecutionReadyMessage {
   readonly worldIdentity: string;
   readonly realm: 'worker';
   readonly workerWebGpu: boolean;
+  readonly startup?: import('../configuration').EngineStartupPlan;
+  readonly gi?: import('@forgeax/engine-render').GiDiagnostics;
+}
+
+export interface ExecutionConfigurationSetQualityMessage {
+  readonly kind: 'host-configuration-set-quality';
+  readonly requestId: number;
+  readonly worldIdentity: string;
+  readonly selection: import('../configuration').QualitySelection;
+}
+
+export interface HostConfigurationSetQualityResultMessage {
+  readonly kind: 'host-configuration-result';
+  readonly requestId: number;
+  readonly worldIdentity: string;
+  readonly requested?: import('../configuration').EngineStartupPlan;
+  readonly applied?: import('../configuration').EngineStartupPlan;
+  readonly pendingRestart?: import('../configuration').EngineStartupPlan;
+  readonly result:
+    | { readonly ok: true; readonly value: import('../configuration').EngineStartupPlan }
+    | {
+        readonly ok: false;
+        readonly error: Pick<
+          import('../configuration').EngineConfigurationError,
+          'code' | 'expected' | 'hint' | 'detail'
+        >;
+      };
+}
+
+export interface ExecutionRendererInspectMessage {
+  readonly kind: 'renderer-inspect';
+  readonly requestId: number;
+  readonly worldIdentity: string;
+  readonly fields?: readonly (keyof import('@forgeax/engine-render').RenderInspection)[];
+}
+
+export interface ExecutionRendererInspectResultMessage {
+  readonly kind: 'renderer-inspect-result';
+  readonly requestId: number;
+  readonly worldIdentity: string;
+  readonly result: import('./types').ExecutionRendererInspectionResult<
+    Partial<import('@forgeax/engine-render').RenderInspection>
+  >;
 }
 
 export interface ExecutionFaultMessage extends ExecutionFault {
@@ -370,15 +402,12 @@ export interface ExecutionRebuildMessage {
   readonly kind: 'rebuild';
   readonly canvas?: OffscreenCanvas;
   readonly worldIdentity: string;
-  readonly pipelineLibrary?: ExecutionInitMessage['pipelineLibrary'];
 }
 
 export interface ExecutionRenderReplaceMessage {
   readonly kind: 'render-replace';
   readonly epoch: number;
   readonly canvas: OffscreenCanvas;
-  readonly pipelineLibrary?: ExecutionInitMessage['pipelineLibrary'];
-  readonly backgroundPipelineLibrary?: ExecutionInitMessage['backgroundPipelineLibrary'];
 }
 
 export interface ExecutionRebuiltMessage {
@@ -453,6 +482,8 @@ export interface ExecutionSurfaceResultMessage {
 
 export type HostToEngineMessage =
   | import('../configuration-apply').ConfigurationApplyRequest
+  | HostConfigurationSetQualityResultMessage
+  | ExecutionRendererInspectMessage
   | ExecutionSurfaceResultMessage
   | ExecutionRenderReplaceMessage
   | ExecutionInitMessage
@@ -518,6 +549,7 @@ export type EngineToHostMessage =
       readonly limits?: ExecutionRenderLimits;
       /** Device texture bound for Host canvas sizing; not part of the report limits. */
       readonly maxTextureDimension2D?: number;
+      readonly gi?: import('@forgeax/engine-render').GiDiagnostics;
     }
   | ExecutionRenderErrorMessage
   | { readonly kind: 'render-lost'; readonly epoch: number; readonly detail: string }
@@ -530,6 +562,7 @@ export type EngineToHostMessage =
       readonly kind: 'render-complete';
       readonly epoch: number;
       readonly frame: ExecutionFrameCompletion;
+      readonly gi?: import('@forgeax/engine-render').GiDiagnostics;
     }
   | {
       readonly kind: 'frame-admission';
@@ -545,6 +578,8 @@ export type EngineToHostMessage =
   | ExecutionInspectStartedMessage
   | ExecutionInspectCanceledMessage
   | ExecutionInspectResultMessage
+  | ExecutionConfigurationSetQualityMessage
+  | ExecutionRendererInspectResultMessage
   | ExecutionHostControlMessage;
 
 export interface TaskWorkerConnectMessage {

@@ -207,6 +207,8 @@ impl LayoutPassState<'_> {
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
         let measuring = self.measuring;
+        let can_cache_perform =
+            !measuring && inputs.run_mode == RunMode::PerformLayout && (block_ctx.is_none() || !cfg!(feature = "floats"));
         if measuring && inputs.run_mode == RunMode::PerformLayout {
             self.invalidate_retained_layout(dom_node_id(node_id));
         }
@@ -214,6 +216,12 @@ impl LayoutPassState<'_> {
         let mut output = self.dispatch_child_layout(node_id, inputs, block_ctx);
         if inputs.run_mode == RunMode::PerformLayout {
             compute_oof_layout(self, node_id, &mut output);
+            if can_cache_perform {
+                self.nodes[dom_node_id(node_id)].last_perform_layout =
+                    Some((inputs, output.clone()));
+            } else if !measuring {
+                self.nodes[dom_node_id(node_id)].last_perform_layout = None;
+            }
         }
         self.measuring = measuring;
         output
@@ -1003,6 +1011,7 @@ impl RoundTree for LayoutPassState<'_> {
             border: node.unrounded_layout().border,
             ..*layout
         };
+        node.base_scroll_overflow = layout.scrollable_overflow_rect;
         *node.final_layout_mut() = *layout;
     }
 

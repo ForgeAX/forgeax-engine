@@ -4,7 +4,7 @@
 //   - Subsurface Scattering (materials with `shadingModel: 'subsurface'` or `subsurfaceOpacity > 0`)
 //   - Weighted Blended OIT (`Camera.transparency === TRANSPARENCY_WEIGHTED_BLENDED`)
 //   - Stereo Output (`StereoCamera`: off-axis eye projection + side-by-side/top-bottom/anaglyph)
-//   - PCSS Contact Shadows (`DirectionalLight.shadowFilter` pcssMedium / pcssHigh + `sourceAngle`)
+//   - Shadow-Map PCSS state tracking (`DirectionalLight.shadowFilter` pcssMedium / pcssHigh)
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
@@ -23,10 +23,13 @@ import {
   type LightShaftsKernelFeatureOptions,
   MAX_WATER_ADVANCED_BODIES,
   MAX_WATER_ADVANCED_WAVES,
+  OIT_VERTEX_FLOATS,
+  OIT_VERTEX_MODE_PBR_PREMUL,
+  OIT_VERTEX_MODE_PBR_STRAIGHT,
+  OIT_VERTEX_MODE_UNLIT_PREMUL,
+  OIT_VERTEX_MODE_UNLIT_STRAIGHT,
   type OitCompositeKernelFeatureHandle,
   type OitCompositeKernelFeatureOptions,
-  type PcssContactShadowKernelFeatureHandle,
-  type PcssContactShadowKernelFeatureOptions,
   type Result,
   type StereoCompositeKernelFeatureHandle,
   type StereoCompositeKernelFeatureOptions,
@@ -37,15 +40,18 @@ import {
   type WaterAdvancedKernelFeatureHandle,
   type WaterAdvancedKernelFeatureOptions,
 } from '@forgeax/engine-render-kernel';
+import { RhiError } from '@forgeax/engine-rhi';
 import {
   GlobalTransform,
   Transform,
   WaterBodyInstance,
   WaterZoneInstance,
 } from '@forgeax/engine-scene';
+import { Skin } from '@forgeax/engine-skinning';
 import type {
   AssetHandle,
   MaterialAsset,
+  MaterialRenderState,
   MeshAsset,
   WaterBodyAsset,
   WaterZoneAsset,
@@ -62,16 +68,21 @@ import { DirectionalShadowFilterValue } from '../components/directional-shadow-f
 import { LightShafts, resolveLightShafts } from '../components/light-shafts';
 import { MeshFilter } from '../components/mesh-filter';
 import { MeshRenderer } from '../components/mesh-renderer';
+import { ReflectionProbe } from '../components/reflection-probe';
 import { StereoCamera, StereoLayoutValue, stereoFrustumShift } from '../components/stereo-camera';
-import { sunSourceRadiusOf } from '../components/sun-source-radius';
 import { Visibility, VisibilityStateValue } from '../components/visibility';
+import type { AtmosphereOptics } from '../environment/ground-solar';
+import {
+  classifyOitDraw,
+  type OitDrawEligibility,
+  type OitIneligibleReason,
+} from '../oit/eligibility';
 import { type CloudSyncHostAdapter, type CloudSyncStatus, EcsCloudSync } from './ecs-cloud-sync';
 import type { EcsEnvFrameBinding } from './ecs-env-sync';
 import { writePoseMatrixAt } from './ecs-extract';
 import type { MaterialUseIndex } from './material-use-index';
 
 const GPU_TEX_USAGE_RENDER_SAMPLE = 0x10 | 0x04 | 0x02 | 0x01;
-const OIT_VERTEX_FLOATS = 7;
 
 interface AssetSnapshotLike {
   read<T>(handle: number): { readonly ok: true; readonly value: T } | { readonly ok: false };
@@ -79,6 +90,9 @@ interface AssetSnapshotLike {
 }
 
 interface AssetRegistryLike {
+  revision?(
+    handle: AssetHandle,
+  ): { readonly ok: true; readonly value: number } | { readonly ok: false };
   snapshot(
     handle: AssetHandle,
   ): { readonly ok: true; readonly value: AssetSnapshotLike } | { readonly ok: false };
@@ -149,6 +163,7 @@ const EMPTY_WATER_BODY: Omit<SyncedWaterBody, 'waves'> = {
 };
 
 export interface SubsystemsFrameContext {
+  readonly atmosphere?: AtmosphereOptics | undefined;
   readonly width: number;
   readonly height: number;
   readonly camera: KernelStandardCameraInput;
@@ -162,6 +177,7 @@ export interface SubsystemsFrameContext {
   /** Entities `collectOitClaimedEntities` moved from the sorted pass to weighted blending. */
   readonly oitClaimedEntities?: ReadonlySet<EntityHandle> | undefined;
   readonly renderPath?: 'forward' | 'deferred' | undefined;
+  readonly subsurfaceQuality?: 'low' | 'high' | undefined;
   readonly deltaSeconds?: number | undefined;
   readonly elapsedSeconds?: number | undefined;
 }
@@ -189,13 +205,11 @@ export interface SubsystemsHostAdapter extends CloudSyncHostAdapter {
   enableStereoComposite(
     options?: StereoCompositeKernelFeatureOptions,
   ): Result<StereoCompositeKernelFeatureHandle, KernelError>;
-  enablePcssContactShadow(
-    options?: PcssContactShadowKernelFeatureOptions,
-  ): Result<PcssContactShadowKernelFeatureHandle, KernelError>;
   enableLightShafts?(
     options?: LightShaftsKernelFeatureOptions,
   ): Result<LightShaftsKernelFeatureHandle, KernelError>;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
+  invalidateFeatureGraph?(): void;
   renderLeftEyeCapture(input: {
     readonly width: number;
     readonly height: number;
@@ -211,8 +225,20 @@ export interface SubsystemsHostAdapter extends CloudSyncHostAdapter {
   }): Result<unknown, KernelError>;
 }
 
+export interface CloudLayerMode0Status {
+  readonly viewId: string;
+  readonly materialIdentity: string;
+  readonly historyValid: boolean;
+  readonly preparedPhase: number;
+  readonly acceptedFrame: number | undefined;
+  readonly acceptedPhase: number | undefined;
+  readonly resetReasons: readonly string[];
+}
+
 export interface SubsystemsSyncStatus {
   readonly waterAdvancedActive: boolean;
+  readonly waterUnderwaterActive: boolean;
+  readonly waterUnderwaterPostActive: boolean;
   /** Level of the body first in overlap order. */
   readonly waterLevel: number;
   readonly waterBodies: number;
@@ -220,12 +246,14 @@ export interface SubsystemsSyncStatus {
   readonly waterBodiesDropped: number;
   readonly volumetricCloudActive: boolean;
   readonly volumetricCloud: CloudSyncStatus;
+  readonly cloudMode0?: CloudLayerMode0Status | undefined;
   readonly subsurfaceActive: boolean;
   readonly oitActive: boolean;
   readonly oitTriangleCount: number;
   readonly oitRequestedMode: 'sorted' | 'weighted-blended';
   readonly oitAccumulatedDrawCount: number;
   readonly oitSortedDrawCount: number;
+  readonly oitIneligible: Readonly<Record<OitIneligibleReason, number>>;
   readonly stereoActive: boolean;
   readonly stereoLayout: 0 | 1 | 2;
   readonly pcssActive: boolean;
@@ -359,8 +387,9 @@ function buildStereoEyeCamera(
   shiftedWorld[14] = Number(camWorld[14]) + rz * halfOffset;
   const view = kernelMat4Invert(shiftedWorld, new Float32Array(16));
   const proj = new Float32Array(baseProj);
+  proj[0] = Number(proj[5]) / Math.max(aspect, 1e-6);
   const shift = stereoFrustumShift({ eyeSeparation, convergence }, eye, fov, aspect);
-  proj[8] = Number(proj[8]) - shift;
+  proj[8] = Number(proj[8]) + shift;
   const viewProj = kernelMat4Multiply(proj, view, new Float32Array(16));
   return {
     ...baseCamera,
@@ -371,14 +400,119 @@ function buildStereoEyeCamera(
   };
 }
 
+const IMPLICIT_STRAIGHT_OVER_BLEND: GPUBlendState = {
+  color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+  alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
+};
+
+interface OitMaterialInfo {
+  readonly rgba: readonly [number, number, number, number];
+  readonly metallic: number;
+  readonly roughness: number;
+  readonly emissive: readonly [number, number, number];
+  readonly isUnlit: boolean;
+}
+
+const DEFAULT_STANDARD_SURFACE_MODULES = new Set([
+  '',
+  'forgeax::standard_surface',
+  'forgeax_material::standard_surface',
+  'forgeax::default_standard_surface',
+  'forgeax_material::default_standard_surface',
+  'forgeax::default-standard-pbr',
+  'forgeax_material::default_standard_pbr',
+]);
+
+function selectForwardPass(mat: MaterialAsset) {
+  const passes = 'passes' in mat ? mat.passes : undefined;
+  if (passes === undefined || passes.length === 0) return undefined;
+  return (
+    passes.find(
+      (p) =>
+        p.name === 'forward' ||
+        (p.renderState?.tags as Record<string, string> | undefined)?.LightMode === 'Forward',
+    ) ?? passes[0]
+  );
+}
+
+function canonicalOitShaderId(
+  moduleName: string | undefined,
+  surfaceSlot: string | undefined,
+): string | undefined {
+  if (surfaceSlot !== undefined && !DEFAULT_STANDARD_SURFACE_MODULES.has(surfaceSlot)) {
+    return surfaceSlot;
+  }
+  if (moduleName === undefined) return undefined;
+  if (moduleName === 'forgeax_material::unlit') return 'forgeax::default-unlit';
+  if (
+    moduleName === 'forgeax_material::standard' ||
+    moduleName === 'forgeax_material::default_standard_pbr'
+  ) {
+    return 'forgeax::default-standard-pbr';
+  }
+  return moduleName;
+}
+
+function readMaterialTranslucentInfo(mat: MaterialAsset): OitMaterialInfo | undefined {
+  const vals = mat.values as Record<string, unknown> | undefined;
+  const passes = 'passes' in mat ? mat.passes : undefined;
+  const hasBlend = passes?.some((p) => p.renderState?.blend !== undefined) === true;
+  const alphaMode = (mat as { readonly alphaMode?: string }).alphaMode ?? vals?.alphaMode;
+  const bc = vals?.baseColor as ArrayLike<number> | undefined;
+  const opacity = typeof vals?.opacity === 'number' ? vals.opacity : undefined;
+  const a = opacity ?? (bc !== undefined && bc.length >= 4 ? Number(bc[3]) : 1);
+  if (!hasBlend && alphaMode !== 'blend' && !(a < 0.99)) return undefined;
+  if (a <= 1e-3) return undefined;
+  const fwdPass = selectForwardPass(mat);
+  const mod = fwdPass?.program?.module;
+  const isUnlit = mod === 'forgeax::default-unlit' || mod === 'forgeax_material::unlit';
+  const metallic = typeof vals?.metallic === 'number' ? vals.metallic : 0;
+  const roughness = typeof vals?.roughness === 'number' ? vals.roughness : 0.5;
+  const em = vals?.emissive as ArrayLike<number> | undefined;
+  const emInt = typeof vals?.emissiveIntensity === 'number' ? vals.emissiveIntensity : 1;
+  return {
+    rgba: [
+      bc !== undefined ? Number(bc[0]) : 1,
+      bc !== undefined ? Number(bc[1]) : 1,
+      bc !== undefined ? Number(bc[2]) : 1,
+      Math.min(1, Math.max(0, a)),
+    ],
+    metallic: Number.isFinite(metallic) ? metallic : 0,
+    roughness: Number.isFinite(roughness) ? roughness : 0.5,
+    emissive:
+      em !== undefined && em.length >= 3
+        ? [Number(em[0]) * emInt, Number(em[1]) * emInt, Number(em[2]) * emInt]
+        : [0, 0, 0],
+    isUnlit,
+  };
+}
+
+function classifyMaterialAssetForOit(mat: MaterialAsset, skinned: boolean): OitDrawEligibility {
+  const pass = selectForwardPass(mat);
+  const rawState = pass?.renderState as MaterialRenderState | undefined;
+  const effectiveState: MaterialRenderState | undefined =
+    rawState?.blend !== undefined ? rawState : { ...rawState, blend: IMPLICIT_STRAIGHT_OVER_BLEND };
+  const surfaceSlot = (
+    pass?.program as { readonly moduleSlots?: { readonly surface?: string } } | undefined
+  )?.moduleSlots?.surface;
+  return classifyOitDraw({
+    materialShaderId: canonicalOitShaderId(pass?.program?.module, surfaceSlot),
+    skinned,
+    renderState: effectiveState,
+    fragmentEntry: pass?.program?.fragmentEntry,
+  });
+}
+
 function appendWorldTrianglesForOit(
   mesh: MeshAsset,
   worldMat: Float32Array,
-  rgba: readonly [number, number, number, number],
+  info: OitMaterialInfo,
+  premultiplied: boolean,
   out: number[],
 ): void {
   const posWin = meshAttributeWindow(mesh, 'position');
   if (posWin === undefined || posWin.count < 3) return;
+  const normWin = meshAttributeWindow(mesh, 'normal');
   const { data: pos, offset, stride } = posWin;
   const indices = mesh.indices;
   const triCount =
@@ -395,6 +529,13 @@ function appendWorldTrianglesForOit(
   const m12 = Number(worldMat[12]);
   const m13 = Number(worldMat[13]);
   const m14 = Number(worldMat[14]);
+  const mode = info.isUnlit
+    ? premultiplied
+      ? OIT_VERTEX_MODE_UNLIT_PREMUL
+      : OIT_VERTEX_MODE_UNLIT_STRAIGHT
+    : premultiplied
+      ? OIT_VERTEX_MODE_PBR_PREMUL
+      : OIT_VERTEX_MODE_PBR_STRAIGHT;
 
   for (let t = 0; t < triCount; t++) {
     for (let k = 0; k < 3; k++) {
@@ -403,54 +544,51 @@ function appendWorldTrianglesForOit(
       const lx = Number(pos[base]);
       const ly = Number(pos[base + 1]);
       const lz = Number(pos[base + 2]);
+      let nx = 0;
+      let ny = 1;
+      let nz = 0;
+      if (normWin !== undefined && vi < normWin.count) {
+        const nb = normWin.offset + vi * normWin.stride;
+        const lnx = Number(normWin.data[nb]);
+        const lny = Number(normWin.data[nb + 1]);
+        const lnz = Number(normWin.data[nb + 2]);
+        const wnx = m0 * lnx + m4 * lny + m8 * lnz;
+        const wny = m1 * lnx + m5 * lny + m9 * lnz;
+        const wnz = m2 * lnx + m6 * lny + m10 * lnz;
+        const nLen = Math.hypot(wnx, wny, wnz);
+        if (nLen > 1e-6) {
+          nx = wnx / nLen;
+          ny = wny / nLen;
+          nz = wnz / nLen;
+        }
+      }
       out.push(
         m0 * lx + m4 * ly + m8 * lz + m12,
         m1 * lx + m5 * ly + m9 * lz + m13,
         m2 * lx + m6 * ly + m10 * lz + m14,
-        rgba[0],
-        rgba[1],
-        rgba[2],
-        rgba[3],
+        info.roughness,
+        info.rgba[0],
+        info.rgba[1],
+        info.rgba[2],
+        info.rgba[3],
+        nx,
+        ny,
+        nz,
+        info.metallic,
+        info.emissive[0],
+        info.emissive[1],
+        info.emissive[2],
+        mode,
       );
     }
   }
 }
 
-function isAdditiveOrSpecialBlend(mat: MaterialAsset): boolean {
-  const passes = 'passes' in mat ? mat.passes : undefined;
-  const blend = passes?.[0]?.renderState?.blend as
-    | { readonly color?: { readonly dstFactor?: string } }
-    | null
-    | undefined;
-  if (blend === undefined || blend === null) return false;
-  const dst = blend.color?.dstFactor;
-  return dst !== undefined && dst !== 'one-minus-src-alpha';
-}
-
-function readMaterialTranslucentColor(
-  mat: MaterialAsset,
-): readonly [number, number, number, number] | undefined {
-  const vals = mat.values as Record<string, unknown> | undefined;
-  const passes = 'passes' in mat ? mat.passes : undefined;
-  const hasBlend = passes?.some((p) => p.renderState?.blend !== undefined) === true;
-  const alphaMode = (mat as { readonly alphaMode?: string }).alphaMode ?? vals?.alphaMode;
-  const bc = vals?.baseColor as ArrayLike<number> | undefined;
-  const opacity = typeof vals?.opacity === 'number' ? vals.opacity : undefined;
-  const a = opacity ?? (bc !== undefined && bc.length >= 4 ? Number(bc[3]) : 1);
-  if (!hasBlend && alphaMode !== 'blend' && !(a < 0.99)) return undefined;
-  if (a <= 1e-3) return undefined;
-  return [
-    bc !== undefined ? Number(bc[0]) : 1,
-    bc !== undefined ? Number(bc[1]) : 1,
-    bc !== undefined ? Number(bc[2]) : 1,
-    Math.min(1, Math.max(0, a)),
-  ];
-}
-
 /**
  * Returns the set of visible translucent `MeshRenderer` entities claimed by Weighted Blended OIT
  * for the current frame so `EcsSceneSource` skips them from the standard sorted transparent pass
- * (preventing double-blending). Additive/special-blend materials stay in the sorted pass.
+ * (preventing double-blending). Uses canonical `classifyOitDraw` so additive, depth-writing,
+ * skinned, and custom-shader transparent draws remain in the sorted pass.
  */
 export function collectOitClaimedEntities(world: World): ReadonlySet<EntityHandle> | undefined {
   let wantOit = false;
@@ -468,7 +606,7 @@ export function collectOitClaimedEntities(world: World): ReadonlySet<EntityHandl
   const claimed = new Set<EntityHandle>();
   const meshQ = world.query({
     read: [MeshFilter, MeshRenderer, Transform],
-    optional: [Visibility],
+    optional: [Visibility, Skin],
   });
   if (meshQ.ok) {
     meshQ.value.forEach((row) => {
@@ -477,8 +615,9 @@ export function collectOitClaimedEntities(world: World): ReadonlySet<EntityHandl
       const matHandle = row.get(MeshRenderer).materials[0];
       if (matHandle === undefined || Number(matHandle) === 0) return;
       const mat = readAsset<MaterialAsset>(registry, matHandle as unknown as AssetHandle);
-      if (mat === undefined || isAdditiveOrSpecialBlend(mat)) return;
-      if (readMaterialTranslucentColor(mat) !== undefined) {
+      if (mat === undefined || readMaterialTranslucentInfo(mat) === undefined) return;
+      const eligibility = classifyMaterialAssetForOit(mat, row.get(Skin) !== undefined);
+      if (eligibility.eligible) {
         claimed.add(row.entity);
       }
     });
@@ -486,12 +625,18 @@ export function collectOitClaimedEntities(world: World): ReadonlySet<EntityHandl
   return claimed.size > 0 ? claimed : undefined;
 }
 
-function readSubsurfaceMaterialParams(mat: MaterialAsset):
+function subsurfaceRadiusByte(radius: number): number {
+  return Math.floor(Math.fround(0.5 + Math.fround(255 * Math.fround(Math.fround(radius) / 12))));
+}
+
+function readSubsurfaceMaterialKey(mat: MaterialAsset):
   | {
+      readonly key: number;
       readonly radiusPx: number;
       readonly profileRgb: readonly [number, number, number];
       readonly strength: number;
     }
+  | 'invalid-values'
   | undefined {
   const raw = mat as unknown as {
     readonly shadingModel?: string;
@@ -501,28 +646,54 @@ function readSubsurfaceMaterialParams(mat: MaterialAsset):
   const sssOpacity = typeof vals?.subsurfaceOpacity === 'number' ? vals.subsurfaceOpacity : 0;
   const scatterMask = typeof vals?.scatterMask === 'number' ? vals.scatterMask : 0;
   const shape = vals?.profileShapeMm as ArrayLike<number> | undefined;
+  if (shape !== undefined) {
+    if (
+      shape.length < 3 ||
+      !Number.isFinite(Number(shape[0])) ||
+      !Number.isFinite(Number(shape[1])) ||
+      !Number.isFinite(Number(shape[2])) ||
+      Number(shape[0]) < 0 ||
+      Number(shape[0]) > 12 ||
+      Number(shape[1]) < 0 ||
+      Number(shape[1]) > 12 ||
+      Number(shape[2]) < 0 ||
+      Number(shape[2]) > 12 ||
+      !Number.isFinite(scatterMask) ||
+      scatterMask < 0 ||
+      scatterMask > 1
+    ) {
+      return 'invalid-values';
+    }
+  }
   const sr = shape !== undefined && shape.length >= 3 ? Number(shape[0]) : 0;
   const sg = shape !== undefined && shape.length >= 3 ? Number(shape[1]) : 0;
   const sb = shape !== undefined && shape.length >= 3 ? Number(shape[2]) : 0;
   const maxShape = Math.max(sr, sg, sb);
-  const hasShape = maxShape > 0;
-
-  if (
-    raw.shadingModel !== 'subsurface' &&
-    sssOpacity <= 0.01 &&
-    !(scatterMask > 0.1 && (shape === undefined || hasShape))
-  ) {
+  const key =
+    shape !== undefined && maxShape > 0
+      ? subsurfaceRadiusByte(sr) |
+        (subsurfaceRadiusByte(sg) << 8) |
+        (subsurfaceRadiusByte(sb) << 16)
+      : 0;
+  const hasProfile = scatterMask > 0.1 && key !== 0;
+  const hasLegacy = shape === undefined && (raw.shadingModel === 'subsurface' || sssOpacity > 0.01);
+  if (!hasProfile && !hasLegacy) {
     return undefined;
   }
-  const radiusPx = hasShape ? Math.min(12, Math.max(1, maxShape * 1.5)) : 4.0;
-  const profileRgb: readonly [number, number, number] = hasShape
-    ? [sr / maxShape, sg / maxShape, sb / maxShape]
-    : [1.0, 0.45, 0.25];
+  const effectiveKey =
+    key !== 0
+      ? key
+      : subsurfaceRadiusByte(4.0) |
+        (subsurfaceRadiusByte(1.8) << 8) |
+        (subsurfaceRadiusByte(1.0) << 16);
+  const radiusPx = maxShape > 0 ? Math.min(12, Math.max(1, maxShape * 1.5)) : 4.0;
+  const profileRgb: readonly [number, number, number] =
+    maxShape > 0 ? [sr / maxShape, sg / maxShape, sb / maxShape] : [1.0, 0.45, 0.25];
   const strength = Math.min(
     1,
     Math.max(0.15, scatterMask > 0.1 ? scatterMask : sssOpacity || 0.45),
   );
-  return { radiusPx, profileRgb, strength };
+  return { key: effectiveKey, radiusPx, profileRgb, strength };
 }
 
 type WaterBodyWaves = NonNullable<ReturnType<NonNullable<SubsystemsHostAdapter['waterBodyWaves']>>>;
@@ -614,7 +785,10 @@ function writeWaterBodyBounds(
 export class EcsSubsystemsSync {
   private waterHandle: WaterAdvancedKernelFeatureHandle | undefined;
   private waterEnabled = false;
+  private waterUnderwater = false;
+  private waterUnderwaterPost = false;
   private waterLevel = 0;
+  private waterCameraUnderwater = false;
   private waterBodyCount = 0;
   private waterBodiesDropped = 0;
   private readonly waterBodies: SyncedWaterBody[] = [];
@@ -628,6 +802,10 @@ export class EcsSubsystemsSync {
     boundsMaxXZ: [number, number];
   }> = [];
 
+  get isCameraUnderwater(): boolean {
+    return this.waterCameraUnderwater;
+  }
+
   private cloudSync = new EcsCloudSync();
 
   private sssHandle: SubsurfaceScatterKernelFeatureHandle | undefined;
@@ -639,15 +817,20 @@ export class EcsSubsystemsSync {
   private oitRequestedMode: 'sorted' | 'weighted-blended' = 'sorted';
   private oitAccumulatedDrawCount = 0;
   private oitSortedDrawCount = 0;
+  private oitIneligible: Record<OitIneligibleReason, number> = {
+    'blend-not-eligible': 0,
+    'depth-write-enabled': 0,
+    'program-without-oit-output': 0,
+  };
 
   private stereoHandle: StereoCompositeKernelFeatureHandle | undefined;
   private stereoEnabled = false;
   private stereoLayout: 0 | 1 | 2 = 0;
   private stereoLeftTexId: TextureId | undefined;
+  private stereoRightTexId: TextureId | undefined;
   private stereoLeftW = 0;
   private stereoLeftH = 0;
 
-  private pcssHandle: PcssContactShadowKernelFeatureHandle | undefined;
   private pcssEnabled = false;
 
   private lightShaftsHandle: LightShaftsKernelFeatureHandle | undefined;
@@ -685,11 +868,18 @@ export class EcsSubsystemsSync {
     try {
       const registry = getWorldRegistry(world);
       const sun = extractPrimarySun(world);
-      this.syncWaterAdvanced(world, registry, host, sun.towardSun);
-      this.cloudSync.sync(world, host, sun, skylightRadiance(ctx.skylight));
-      this.syncSubsurface(registry, host, ctx.materialUse, ctx.renderPath);
-      this.syncOit(world, registry, host, ctx);
-      this.syncPcss(host, sun);
+      this.syncWaterAdvanced(world, registry, host, sun.towardSun, ctx.camera.position);
+      this.cloudSync.sync(world, host, sun, skylightRadiance(ctx.skylight), ctx.atmosphere);
+      this.syncSubsurface(
+        world,
+        registry,
+        host,
+        ctx.materialUse,
+        ctx.renderPath,
+        ctx.subsurfaceQuality,
+      );
+      this.syncOit(world, registry, host, ctx, sun);
+      this.syncPcss(sun);
       this.syncLightShafts(world, host, sun);
       this.msaaSampleCount = resolveCameraMsaaSampleCount(world);
       const camWithMsaa =
@@ -707,6 +897,7 @@ export class EcsSubsystemsSync {
     registry: AssetRegistryLike | undefined,
     host: SubsystemsHostAdapter,
     towardSun: readonly [number, number, number],
+    camPos: readonly [number, number, number],
   ): void {
     const bodies = this.waterBodies;
     let count = 0;
@@ -803,7 +994,34 @@ export class EcsSubsystemsSync {
     this.waterLevel = found ? (bodies[0] as SyncedWaterBody).level : 0;
     this.waterBodyCount = count;
     this.waterBodiesDropped = visible - count;
-    if (found && this.waterHandle === undefined) {
+    let postProcessingEnabled = true;
+    const camQ = world.query({ read: [Camera] });
+    if (camQ.ok) {
+      let seenCam = false;
+      camQ.value.forEach((row) => {
+        if (seenCam) return;
+        seenCam = true;
+        if (row.get(Camera).postProcessing === false) postProcessingEnabled = false;
+      });
+    }
+    let underwater = false;
+    for (let index = 0; index < count; index++) {
+      const body = bodies[index] as SyncedWaterBody;
+      if (
+        camPos[0] >= body.minX &&
+        camPos[0] <= body.maxX &&
+        camPos[2] >= body.minZ &&
+        camPos[2] <= body.maxZ
+      ) {
+        underwater = camPos[1] < body.level;
+        break;
+      }
+    }
+    this.waterUnderwater = underwater;
+    this.waterCameraUnderwater = underwater;
+    this.waterUnderwaterPost = underwater && postProcessingEnabled;
+    const shouldEnable = found && postProcessingEnabled;
+    if (shouldEnable && this.waterHandle === undefined) {
       const created = host.enableWaterAdvanced({ enabled: true });
       if (created.ok) {
         this.waterHandle = created.value;
@@ -812,41 +1030,80 @@ export class EcsSubsystemsSync {
     }
     if (this.waterHandle === undefined) return;
     this.waterHandle.setParams({
-      active: found,
+      active: shouldEnable,
       bodies: published,
       sunDirection: towardSun,
       aboveWaterSurfaceHandled: true,
     });
-    if (this.waterEnabled !== found) {
-      host.setFeatureEnabled(this.waterHandle.featureName, found);
-      this.waterEnabled = found;
+    if (this.waterEnabled !== shouldEnable) {
+      host.setFeatureEnabled(this.waterHandle.featureName, shouldEnable);
+      this.waterEnabled = shouldEnable;
     }
   }
 
   private syncSubsurface(
+    world: World,
     registry: AssetRegistryLike | undefined,
     host: SubsystemsHostAdapter,
     materialUse: MaterialUseIndex,
     renderPath?: 'forward' | 'deferred',
+    subsurfaceQuality?: 'low' | 'high',
   ): void {
-    let found:
+    let first:
       | {
+          readonly key: number;
           readonly radiusPx: number;
           readonly profileRgb: readonly [number, number, number];
           readonly strength: number;
         }
       | undefined;
+    const distinctKeys: number[] = [];
+    const seenKeys = new Set<number>();
     if (registry !== undefined && renderPath !== 'forward') {
-      // The first rendered material with a subsurface profile drives the shared pass.
       for (const key of materialUse.materials()) {
         const mat = this.readFrameMaterial(registry, key as unknown as AssetHandle);
         if (mat === undefined) continue;
-        found = readSubsurfaceMaterialParams(mat);
-        if (found !== undefined) break;
+        const parsed = readSubsurfaceMaterialKey(mat);
+        if (parsed === 'invalid-values') {
+          throw RhiError.invalidDescriptor(
+            'profileShapeMm RGB in [0,12] millimetres and mask in [0,1]',
+            'repair the ordinary MaterialAsset values and re-cook the same GUID',
+          );
+        }
+        if (parsed !== undefined) {
+          first ??= parsed;
+          if (!seenKeys.has(parsed.key)) {
+            seenKeys.add(parsed.key);
+            distinctKeys.push(parsed.key);
+          }
+        }
       }
     }
 
-    const active = found !== undefined;
+    if (distinctKeys.length > 16) {
+      throw RhiError.invalidDescriptor(
+        'at most 16 active subsurface RGB profiles per view',
+        'reduce the distinct radius tuples in the ordinary material roster',
+      );
+    }
+
+    const active = first !== undefined;
+    if (active && renderPath === 'deferred') {
+      const probeQ = world.query({ read: [ReflectionProbe] });
+      let hasProbe = false;
+      if (probeQ.ok) {
+        probeQ.value.forEach(() => {
+          hasProbe = true;
+        });
+      }
+      if (hasProbe) {
+        throw RhiError.invalidDescriptor(
+          'single-sample Deferred subsurface display/target view (GI requires the Default GBuffer)',
+          'select the supported Standard profile and remove the unsupported combination',
+        );
+      }
+    }
+
     if (active && this.sssHandle === undefined) {
       const created = host.enableSubsurfaceScatter({ enabled: true });
       if (created.ok) {
@@ -856,12 +1113,14 @@ export class EcsSubsystemsSync {
     }
     if (this.sssHandle === undefined) return;
     this.sssHandle.setParams(
-      found !== undefined
+      first !== undefined
         ? {
             active: true,
-            radiusPx: found.radiusPx,
-            profileRgb: found.profileRgb,
-            strength: found.strength,
+            quality: subsurfaceQuality ?? 'high',
+            compactProfiles: distinctKeys,
+            radiusPx: first.radiusPx,
+            profileRgb: first.profileRgb,
+            strength: first.strength,
           }
         : { active: false },
     );
@@ -876,17 +1135,34 @@ export class EcsSubsystemsSync {
    * blending, otherwise those with additive or special blending.
    */
   private countSortedTranslucent(
+    world: World,
     registry: AssetRegistryLike,
     materialUse: MaterialUseIndex,
     wantOit: boolean,
+    ineligible: Record<OitIneligibleReason, number>,
   ): number {
     let sortedDraws = 0;
     for (const key of materialUse.materials()) {
       const users = materialUse.usersOfFirstSlot(key);
       if (users.size === 0) continue;
       const mat = this.readFrameMaterial(registry, key as unknown as AssetHandle);
-      if (mat === undefined || readMaterialTranslucentColor(mat) === undefined) continue;
-      if (!wantOit || isAdditiveOrSpecialBlend(mat)) sortedDraws += users.size;
+      if (mat === undefined || readMaterialTranslucentInfo(mat) === undefined) continue;
+      if (!wantOit) {
+        sortedDraws += users.size;
+        continue;
+      }
+      const rigid = classifyMaterialAssetForOit(mat, false);
+      if (!rigid.eligible) {
+        sortedDraws += users.size;
+        ineligible[rigid.reason] += users.size;
+        continue;
+      }
+      for (const entity of users) {
+        if (world.hasComponent(entity, Skin)) {
+          sortedDraws += 1;
+          ineligible['program-without-oit-output'] += 1;
+        }
+      }
     }
     return sortedDraws;
   }
@@ -908,13 +1184,15 @@ export class EcsSubsystemsSync {
       const matHandle = renderer.value.materials[0];
       if (matHandle === undefined) continue;
       const mat = this.readFrameMaterial(registry, matHandle as unknown as AssetHandle);
-      const rgba = mat === undefined ? undefined : readMaterialTranslucentColor(mat);
+      const info = mat === undefined ? undefined : readMaterialTranslucentInfo(mat);
       const mesh = readAsset<MeshAsset>(registry, filter.value.assetHandle);
-      if (rgba === undefined || mesh === undefined) continue;
+      if (mat === undefined || info === undefined || mesh === undefined) continue;
+      const verdict = classifyMaterialAssetForOit(mat, false);
+      if (!verdict.eligible) continue;
       accumulatedDraws += 1;
       const global = world.get(entity, GlobalTransform);
       writePoseMatrixAt(global.ok ? global.value : undefined, local.value, this.matScratch, 0);
-      appendWorldTrianglesForOit(mesh, this.matScratch, rgba, packed);
+      appendWorldTrianglesForOit(mesh, this.matScratch, info, verdict.premultiplied, packed);
     }
     return accumulatedDraws;
   }
@@ -924,6 +1202,7 @@ export class EcsSubsystemsSync {
     registry: AssetRegistryLike | undefined,
     host: SubsystemsHostAdapter,
     ctx: SubsystemsFrameContext,
+    sun: ReturnType<typeof extractPrimarySun>,
   ): void {
     let wantOit = false;
     const camQ = world.query({ read: [Camera] });
@@ -937,10 +1216,21 @@ export class EcsSubsystemsSync {
     this.oitRequestedMode = wantOit ? 'weighted-blended' : 'sorted';
 
     const packed: number[] = [];
+    const ineligible: Record<OitIneligibleReason, number> = {
+      'blend-not-eligible': 0,
+      'depth-write-enabled': 0,
+      'program-without-oit-output': 0,
+    };
     let accumulatedDraws = 0;
     let sortedDraws = 0;
     if (registry !== undefined) {
-      sortedDraws = this.countSortedTranslucent(registry, ctx.materialUse, wantOit);
+      sortedDraws = this.countSortedTranslucent(
+        world,
+        registry,
+        ctx.materialUse,
+        wantOit,
+        ineligible,
+      );
       accumulatedDraws = this.accumulateClaimedTriangles(
         world,
         registry,
@@ -951,6 +1241,7 @@ export class EcsSubsystemsSync {
 
     this.oitAccumulatedDrawCount = accumulatedDraws;
     this.oitSortedDrawCount = sortedDraws;
+    this.oitIneligible = ineligible;
 
     const vertexCount = Math.floor(packed.length / OIT_VERTEX_FLOATS);
     this.oitTriangleCount = Math.floor(vertexCount / 3);
@@ -964,9 +1255,16 @@ export class EcsSubsystemsSync {
     }
     if (this.oitHandle === undefined) return;
     if (active) {
+      const skyColor = ctx.skylight?.skyColor ?? [1, 1, 1];
+      const skyIntensity = ctx.skylight?.intensity ?? 0;
       this.oitHandle.setTriangles(new Float32Array(packed), vertexCount, {
         fog: ctx.fog,
         exposure: ctx.camera.exposure ?? 1.0,
+        sunDirection: sun.towardSun,
+        sunColor: sun.color,
+        sunIntensity: sun.found ? sun.intensity : 0,
+        skylightColor: skyColor,
+        skylightIntensity: skyIntensity,
       });
     } else {
       this.oitHandle.clear();
@@ -977,60 +1275,58 @@ export class EcsSubsystemsSync {
     }
   }
 
-  private syncPcss(host: SubsystemsHostAdapter, sun: ReturnType<typeof extractPrimarySun>): void {
+  private syncPcss(sun: ReturnType<typeof extractPrimarySun>): void {
     const isMedium = sun.shadowFilter === DirectionalShadowFilterValue.pcssMedium;
     const isHigh = sun.shadowFilter === DirectionalShadowFilterValue.pcssHigh;
-    const want = sun.found && sun.castShadow && (isMedium || isHigh);
-
-    if (want && this.pcssHandle === undefined) {
-      const created = host.enablePcssContactShadow({ enabled: true });
-      if (created.ok) {
-        this.pcssHandle = created.value;
-        this.pcssEnabled = true;
-      }
-    }
-    if (this.pcssHandle === undefined) return;
-    this.pcssHandle.setParams({
-      active: want,
-      sunDirection: sun.towardSun,
-      sunSourceRadius: sunSourceRadiusOf(sun.sourceAngle),
-      intensity: Math.min(0.75, Math.max(0.15, sun.shadowIntensity * 0.55)),
-      qualityPreset: isHigh ? 'high' : 'medium',
-    });
-    if (this.pcssEnabled !== want) {
-      host.setFeatureEnabled(this.pcssHandle.featureName, want);
-      this.pcssEnabled = want;
-    }
+    // Shadow-map PCSS executes natively inside `shared-shaders.ts` (`shadow_dir_pcss`).
+    this.pcssEnabled = sun.found && sun.castShadow && (isMedium || isHigh);
   }
 
-  private ensureStereoLeftTexture(
+  private ensureStereoEyeTextures(
     assets: KernelAssetApi & KernelOwnedAssetApi,
     width: number,
     height: number,
-  ): TextureId | undefined {
+  ): { readonly leftTexId: TextureId; readonly rightTexId: TextureId } | undefined {
     if (
       this.stereoLeftTexId !== undefined &&
+      this.stereoRightTexId !== undefined &&
       this.stereoLeftW === width &&
       this.stereoLeftH === height
     ) {
-      return this.stereoLeftTexId;
+      return { leftTexId: this.stereoLeftTexId, rightTexId: this.stereoRightTexId };
     }
     if (this.stereoLeftTexId !== undefined) {
       assets.destroyTexture(this.stereoLeftTexId);
       this.stereoLeftTexId = undefined;
     }
-    const created = assets.createTexture({
+    if (this.stereoRightTexId !== undefined) {
+      assets.destroyTexture(this.stereoRightTexId);
+      this.stereoRightTexId = undefined;
+    }
+    const createdLeft = assets.createTexture({
       width,
       height,
       format: TEXTURE_FORMAT_RGBA8_UNORM,
       usage: GPU_TEX_USAGE_RENDER_SAMPLE,
       label: 'ecs.stereo.left-eye',
     });
-    if (!created.ok) return undefined;
-    this.stereoLeftTexId = created.value;
+    if (!createdLeft.ok) return undefined;
+    const createdRight = assets.createTexture({
+      width,
+      height,
+      format: TEXTURE_FORMAT_RGBA8_UNORM,
+      usage: GPU_TEX_USAGE_RENDER_SAMPLE,
+      label: 'ecs.stereo.right-eye',
+    });
+    if (!createdRight.ok) {
+      assets.destroyTexture(createdLeft.value);
+      return undefined;
+    }
+    this.stereoLeftTexId = createdLeft.value;
+    this.stereoRightTexId = createdRight.value;
     this.stereoLeftW = width;
     this.stereoLeftH = height;
-    return created.value;
+    return { leftTexId: createdLeft.value, rightTexId: createdRight.value };
   }
 
   private syncStereo(
@@ -1064,8 +1360,9 @@ export class EcsSubsystemsSync {
         this.stereoLayout = layout;
         const eyeW = layout === 0 ? Math.max(1, ctx.width >>> 1) : ctx.width;
         const eyeH = layout === 1 ? Math.max(1, ctx.height >>> 1) : ctx.height;
-        const leftTexId = this.ensureStereoLeftTexture(assets, eyeW, eyeH);
-        if (leftTexId === undefined) return;
+        const eyeTextures = this.ensureStereoEyeTextures(assets, eyeW, eyeH);
+        if (eyeTextures === undefined) return;
+        const { leftTexId, rightTexId } = eyeTextures;
 
         writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.matScratch, 0);
         const fov = cam.fov > 0 ? cam.fov : Math.PI / 3;
@@ -1106,6 +1403,22 @@ export class EcsSubsystemsSync {
           deltaSeconds: ctx.deltaSeconds,
           elapsedSeconds: ctx.elapsedSeconds,
         });
+        const separateRightCapture = eyeW !== ctx.width || eyeH !== ctx.height;
+        if (separateRightCapture) {
+          host.renderLeftEyeCapture({
+            width: eyeW,
+            height: eyeH,
+            camera: rightCam,
+            lights: ctx.lights,
+            skylight: ctx.skylight,
+            fog: ctx.fog,
+            skybox: ctx.skybox,
+            envBinding: ctx.envBinding,
+            outputTextureId: rightTexId,
+            deltaSeconds: ctx.deltaSeconds,
+            elapsedSeconds: ctx.elapsedSeconds,
+          });
+        }
 
         if (this.stereoHandle === undefined) {
           const created = host.enableStereoComposite({
@@ -1121,6 +1434,7 @@ export class EcsSubsystemsSync {
           this.stereoHandle.setParams({
             active: true,
             leftEyeTextureId: leftTexId,
+            rightEyeTextureId: separateRightCapture ? rightTexId : undefined,
             layout,
             swapEyes: stereo.swapEyes === true,
           });
@@ -1129,7 +1443,7 @@ export class EcsSubsystemsSync {
             this.stereoEnabled = true;
           }
         }
-        outCamera = rightCam;
+        outCamera = separateRightCapture ? { ...rightCam, cullMask: 0 } : rightCam;
       });
     }
 
@@ -1162,15 +1476,21 @@ export class EcsSubsystemsSync {
           readonly tint: readonly [number, number, number];
         }
       | undefined;
+    let camNear: number | undefined;
+    let camFar: number | undefined;
 
     if (sun.found) {
       const q = world.query({ read: [Camera, LightShafts] });
       if (q.ok) {
         q.value.forEach((row) => {
           if (resolved !== undefined) return;
+          const cam = row.get(Camera);
+          if (cam.postProcessing === false) return;
           const res = resolveLightShafts(row.get(LightShafts));
           if (res.ok && res.value !== undefined) {
             resolved = res.value;
+            camNear = cam.near;
+            camFar = cam.far;
           }
         });
       }
@@ -1190,6 +1510,7 @@ export class EcsSubsystemsSync {
         ? {
             active: true,
             towardSun: sun.towardSun,
+            lightIntensity: sun.intensity,
             intensity: resolved.intensity,
             threshold: resolved.threshold,
             maxBrightness: resolved.maxBrightness,
@@ -1197,6 +1518,8 @@ export class EcsSubsystemsSync {
             occlusionDepthRange: resolved.occlusionDepthRange,
             samples: resolved.samples,
             tint: resolved.tint,
+            near: camNear,
+            far: camFar,
           }
         : { active: false },
     );
@@ -1207,19 +1530,38 @@ export class EcsSubsystemsSync {
   }
 
   getStatus(): SubsystemsSyncStatus {
+    const cloudStatus = this.cloudSync.status();
+    const cloudFeature = cloudStatus.feature;
+    const cloudMode0: CloudLayerMode0Status | undefined = cloudFeature?.active
+      ? {
+          viewId: 'cloud:kernel',
+          materialIdentity: cloudFeature.medium ?? 'procedural',
+          historyValid: cloudFeature.historyUsed,
+          preparedPhase: cloudFeature.phase ?? cloudFeature.frames & 3,
+          acceptedFrame: cloudFeature.frames,
+          acceptedPhase: cloudFeature.phase ?? cloudFeature.frames & 3,
+          resetReasons:
+            cloudFeature.lastResetReasons ??
+            (cloudFeature.historyResets > 0 ? ['history-reset'] : []),
+        }
+      : undefined;
     return {
       waterAdvancedActive: this.waterEnabled,
+      waterUnderwaterActive: this.waterUnderwater,
+      waterUnderwaterPostActive: this.waterUnderwaterPost,
       waterLevel: this.waterLevel,
       waterBodies: this.waterBodyCount,
       waterBodiesDropped: this.waterBodiesDropped,
-      volumetricCloudActive: this.cloudSync.status().active,
-      volumetricCloud: this.cloudSync.status(),
+      volumetricCloudActive: cloudStatus.active,
+      volumetricCloud: cloudStatus,
+      ...(cloudMode0 === undefined ? {} : { cloudMode0 }),
       subsurfaceActive: this.sssEnabled,
       oitActive: this.oitEnabled,
       oitTriangleCount: this.oitTriangleCount,
       oitRequestedMode: this.oitRequestedMode,
       oitAccumulatedDrawCount: this.oitAccumulatedDrawCount,
       oitSortedDrawCount: this.oitSortedDrawCount,
+      oitIneligible: Object.freeze({ ...this.oitIneligible }),
       stereoActive: this.stereoEnabled,
       stereoLayout: this.stereoLayout,
       pcssActive: this.pcssEnabled,
@@ -1233,10 +1575,17 @@ export class EcsSubsystemsSync {
       assets.destroyTexture(this.stereoLeftTexId);
       this.stereoLeftTexId = undefined;
     }
+    if (this.stereoRightTexId !== undefined) {
+      assets.destroyTexture(this.stereoRightTexId);
+      this.stereoRightTexId = undefined;
+    }
     this.stereoLeftW = 0;
     this.stereoLeftH = 0;
     this.waterHandle = undefined;
     this.waterEnabled = false;
+    this.waterUnderwater = false;
+    this.waterUnderwaterPost = false;
+    this.waterCameraUnderwater = false;
     this.cloudSync = new EcsCloudSync();
     this.sssHandle = undefined;
     this.sssEnabled = false;
@@ -1246,9 +1595,13 @@ export class EcsSubsystemsSync {
     this.oitRequestedMode = 'sorted';
     this.oitAccumulatedDrawCount = 0;
     this.oitSortedDrawCount = 0;
+    this.oitIneligible = {
+      'blend-not-eligible': 0,
+      'depth-write-enabled': 0,
+      'program-without-oit-output': 0,
+    };
     this.stereoHandle = undefined;
     this.stereoEnabled = false;
-    this.pcssHandle = undefined;
     this.pcssEnabled = false;
     this.lightShaftsHandle = undefined;
     this.lightShaftsEnabled = false;

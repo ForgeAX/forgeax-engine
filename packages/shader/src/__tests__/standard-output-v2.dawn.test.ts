@@ -2,7 +2,7 @@ import { ShaderRegistry } from '@forgeax/engine-shader';
 import { expect, it } from 'vitest';
 import { prepareShaderProgramCompiler } from '../../../shader-compiler/src/program-template';
 import { buildEngineShaderTemplateManifest } from '../../../vite-plugin-shader/src/index';
-import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from './standard-output-layout.fixture';
+import { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from '../standard-output';
 
 let preparedSource: Promise<string> | undefined;
 const compiled = () =>

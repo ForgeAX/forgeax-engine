@@ -100,7 +100,7 @@ kernel workers 接 eligible shared numeric span，与 render placement 独立。
 
 ## 无 GPU 的 CPU 诊断 stub
 
-createApp(canvas,{gpuStub:profile}) 在 main capability probe 前装 rhi-webgpu stub，转发到 Engine/Render Worker，均在 Renderer 前安装。Worker WebGPU 计为可用，使拓扑与 GPU host 一致。generated host 把 ?forgeax-gpu-stub=1 映射到 DEFAULT_WEBGPU_STUB_PROFILE。仅用于 CPU attribution，见测量参考。
+createApp(canvas,{gpuStub:profile}) 在 main capability probe 前装 App 的 WebGPU stub，转发到 Engine/Render Worker，均在 Renderer 前安装。Worker WebGPU 计为可用，使拓扑与 GPU host 一致。generated host 把 ?forgeax-gpu-stub=1 映射到 DEFAULT_WEBGPU_STUB_PROFILE。仅用于 CPU attribution，见测量参考。
 
 ## 可选 CPU profiling
 

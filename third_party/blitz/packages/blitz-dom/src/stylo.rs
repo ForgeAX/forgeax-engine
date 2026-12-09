@@ -65,7 +65,19 @@ use style_dom::ElementState;
 use style::values::computed::text::TextAlign as StyloTextAlign;
 
 impl crate::document::BaseDocument {
-    fn invalidate_relative_snapshots(&self) {
+    fn invalidate_relative_snapshots(&self) -> (bool, bool) {
+        use selectors::context::SelectorCaches;
+        use selectors::matching::{
+            CompoundSelectorMatchingResult, MatchingContext, MatchingForInvalidation, MatchingMode,
+            NeedsSelectorFlags, matches_compound_selector_from,
+        };
+        use style::invalidation::element::element_wrapper::ElementWrapper;
+
+        let mut rel_match_dirty = false;
+        let mut rel_filter_dirty = false;
+        let quirks = self.stylist.quirks_mode();
+        let mut tmp_caches = SelectorCaches::default();
+
         for (opaque, snapshot) in self.snapshots.iter() {
             let id = NodeId::from_u64(opaque.id() as u64);
             let Some(element) = self
@@ -76,10 +88,139 @@ impl crate::document::BaseDocument {
             else {
                 continue;
             };
+            let state = snapshot.state().unwrap_or_else(|| element.state()) ^ element.state();
+            // Precisely test whether any *changed* state/class/id/attr on this element actually
+            // matches a `:has()` dependency compound selector on either the new element or old
+            // snapshot. Also separate `rel_match_dirty` (match-result cache) from `rel_filter_dirty`
+            // (subtree bloom filter, which only hashes tag/id/class/attr names and never needs
+            // clearing on pseudo-state changes or removals).
+            if (!rel_match_dirty || !rel_filter_dirty) && (!state.is_empty() || snapshot.has_attrs())
+            {
+                let wrapper = ElementWrapper::new(element, &self.snapshots);
+                let mut check_dep = |dep: &style::invalidation::element::invalidation_map::Dependency,
+                                     may_dirty_filter: bool,
+                                     match_dirty: &mut bool,
+                                     filter_dirty: &mut bool| {
+                    if *match_dirty && (!may_dirty_filter || *filter_dirty) {
+                        return;
+                    }
+                    // `dep.selector_offset` is in match order (right-to-left), while
+                    // `matches_compound_selector_from` takes a parse-order offset. Convert
+                    // by subtracting the compound's length from `len - selector_offset`.
+                    let compound_len = dep.selector.iter_from(dep.selector_offset).count();
+                    if compound_len == 0 {
+                        return;
+                    }
+                    let start_parse_offset = (dep.selector.len() - dep.selector_offset) - compound_len;
+                    let mut ctx = MatchingContext::new(
+                        MatchingMode::Normal,
+                        None,
+                        &mut tmp_caches,
+                        quirks,
+                        NeedsSelectorFlags::No,
+                        MatchingForInvalidation::Yes,
+                    );
+                    let new_matched = !matches!(
+                        matches_compound_selector_from(&dep.selector, start_parse_offset, &mut ctx, &element),
+                        CompoundSelectorMatchingResult::NotMatched
+                    );
+                    let old_matched = !new_matched
+                        && !matches!(
+                            matches_compound_selector_from(&dep.selector, start_parse_offset, &mut ctx, &wrapper),
+                            CompoundSelectorMatchingResult::NotMatched
+                        );
+                    if new_matched || old_matched {
+                        *match_dirty = true;
+                        if may_dirty_filter && new_matched {
+                            *filter_dirty = true;
+                        }
+                    }
+                };
+                self.stylist
+                    .for_each_cascade_data_with_scope(element, |data, _| {
+                        let map = data.relative_selector_invalidation_map();
+                        if !state.is_empty() && !map.state_affecting_selectors.is_empty() {
+                            map.state_affecting_selectors.lookup_with_additional(
+                                element,
+                                quirks,
+                                None,
+                                &[],
+                                state,
+                                |dep| {
+                                    if dep.state.intersects(state) {
+                                        // Pseudo-states are never hashed into RelativeSelectorFilterMap.
+                                        check_dep(&dep.dep, false, &mut rel_match_dirty, &mut rel_filter_dirty);
+                                    }
+                                    !rel_match_dirty
+                                },
+                            );
+                        }
+                        if !snapshot.has_attrs() {
+                            return;
+                        }
+                        let case_sens = quirks.classes_and_ids_case_sensitivity();
+                        // Removed classes cannot cause Bloom filter false negatives.
+                        snapshot.each_class(|c| {
+                            if !rel_match_dirty && !element.has_class(c, case_sens) {
+                                if let Some(deps) = map.class_to_selector.get(c, quirks) {
+                                    for dep in deps {
+                                        check_dep(dep, false, &mut rel_match_dirty, &mut rel_filter_dirty);
+                                    }
+                                }
+                            }
+                        });
+                        // Added classes may dirty both match cache and Bloom filter if compound matches.
+                        element.each_class(|c| {
+                            if (!rel_match_dirty || !rel_filter_dirty)
+                                && !snapshot.has_class(c, case_sens)
+                            {
+                                if let Some(deps) = map.class_to_selector.get(c, quirks) {
+                                    for dep in deps {
+                                        check_dep(dep, true, &mut rel_match_dirty, &mut rel_filter_dirty);
+                                    }
+                                }
+                            }
+                        });
+                        if snapshot.id_attr() != element.id() {
+                            if let Some(old_id) = snapshot.id_attr() {
+                                if let Some(deps) =
+                                    map.id_to_selector.get(AtomIdent::cast(old_id), quirks)
+                                {
+                                    for dep in deps {
+                                        check_dep(dep, false, &mut rel_match_dirty, &mut rel_filter_dirty);
+                                    }
+                                }
+                            }
+                            if let Some(new_id) = element.id() {
+                                if let Some(deps) =
+                                    map.id_to_selector.get(AtomIdent::cast(new_id), quirks)
+                                {
+                                    for dep in deps {
+                                        check_dep(dep, true, &mut rel_match_dirty, &mut rel_filter_dirty);
+                                    }
+                                }
+                            }
+                        }
+                        snapshot.each_attr_changed(|name| {
+                            if let Some(deps) = map.other_attribute_affecting_selectors.get(name) {
+                                let had_attr = snapshot
+                                    .attrs
+                                    .as_deref()
+                                    .is_some_and(|attrs| attrs.iter().any(|(n, _)| n.local_name == *name));
+                                let has_attr = element
+                                    .element_data()
+                                    .is_some_and(|e| e.attrs().iter().any(|a| a.name.local == **name));
+                                let attr_added = !had_attr && has_attr;
+                                for dep in deps {
+                                    check_dep(dep, attr_added, &mut rel_match_dirty, &mut rel_filter_dirty);
+                                }
+                            }
+                        });
+                    });
+            }
             if element.relative_selector_search_direction().is_empty() {
                 continue;
             }
-            let state = snapshot.state().unwrap_or_else(|| element.state()) ^ element.state();
             self.relative_invalidator(
                 element,
                 Some(&self.snapshots),
@@ -138,6 +279,7 @@ impl crate::document::BaseDocument {
                 },
             );
         }
+        (rel_match_dirty, rel_filter_dirty)
     }
 
     fn relative_invalidator<'a>(
@@ -163,6 +305,103 @@ impl crate::document::BaseDocument {
             },
             sibling_traversal_map,
             _marker: std::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn note_subtree_inserted_for_selector_caches(&mut self, root_id: NodeId) {
+        if self.selector_caches_rel_filter_dirty {
+            return;
+        }
+        use selectors::context::SelectorCaches;
+        use selectors::matching::{
+            CompoundSelectorMatchingResult, MatchingContext, MatchingForInvalidation, MatchingMode,
+            NeedsSelectorFlags, matches_compound_selector_from,
+        };
+
+        let quirks = self.stylist.quirks_mode();
+        let mut tmp_caches = SelectorCaches::default();
+        let mut dirty = false;
+        let mut stack = vec![root_id];
+
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            for &child in &node.children {
+                stack.push(child);
+            }
+            let Some(element) = node.as_element() else {
+                continue;
+            };
+            let mut check_dep = |dep: &style::invalidation::element::invalidation_map::Dependency,
+                                 dirty: &mut bool| {
+                if *dirty {
+                    return;
+                }
+                let compound_len = dep.selector.iter_from(dep.selector_offset).count();
+                if compound_len == 0 {
+                    return;
+                }
+                let start_parse_offset = (dep.selector.len() - dep.selector_offset) - compound_len;
+                let mut ctx = MatchingContext::new(
+                    MatchingMode::Normal,
+                    None,
+                    &mut tmp_caches,
+                    quirks,
+                    NeedsSelectorFlags::No,
+                    MatchingForInvalidation::Yes,
+                );
+                if !matches!(
+                    matches_compound_selector_from(&dep.selector, start_parse_offset, &mut ctx, &element),
+                    CompoundSelectorMatchingResult::NotMatched
+                ) {
+                    *dirty = true;
+                }
+            };
+            self.stylist
+                .for_each_cascade_data_with_scope(element, |data, _| {
+                    if dirty {
+                        return;
+                    }
+                    let map = data.relative_selector_invalidation_map();
+                    let add_map = data.relative_invalidation_map_attributes();
+                    if let Some(id_atom) = element.id() {
+                        if let Some(deps) = map.id_to_selector.get(AtomIdent::cast(id_atom), quirks) {
+                            for dep in deps {
+                                check_dep(dep, &mut dirty);
+                            }
+                        }
+                    }
+                    element.each_class(|c| {
+                        if !dirty {
+                            if let Some(deps) = map.class_to_selector.get(c, quirks) {
+                                for dep in deps {
+                                    check_dep(dep, &mut dirty);
+                                }
+                            }
+                        }
+                    });
+                    element.each_attr_name(|name| {
+                        if !dirty {
+                            if let Some(deps) = map.other_attribute_affecting_selectors.get(name) {
+                                for dep in deps {
+                                    check_dep(dep, &mut dirty);
+                                }
+                            }
+                        }
+                    });
+                    if !dirty {
+                        if let Some(deps) = add_map.type_to_selector.get(element.local_name()) {
+                            for dep in deps {
+                                check_dep(dep, &mut dirty);
+                            }
+                        }
+                    }
+                });
+            if dirty {
+                self.selector_caches_rel_filter_dirty = true;
+                return;
+            }
         }
     }
 
@@ -221,29 +460,508 @@ impl crate::document::BaseDocument {
             );
     }
 
+    #[inline]
+    pub(crate) fn is_node_non_empty(&self, node_id: NodeId) -> bool {
+        let Some(node) = self.nodes.get(node_id) else {
+            return false;
+        };
+        node.children.iter().any(|&cid| {
+            self.nodes.get(cid).is_some_and(|c| match &c.data {
+                NodeData::Element(_) => true,
+                NodeData::Text(t) => !t.content.is_empty(),
+                _ => false,
+            })
+        })
+    }
+
+    /// Precisely determines whether inserting or removing `subtree_root` under `parent_id`
+    /// can invalidate any cached `:has(...)` match result, avoiding unnecessary wipes of
+    /// `persistent_selector_caches.relative_selector` on unrelated DOM mutations
+    /// (e.g. chat lines, world markers, HUD labels).
+    pub(crate) fn note_subtree_mutated_for_rel_match(
+        &mut self,
+        parent_id: Option<NodeId>,
+        subtree_root: NodeId,
+        parent_empty_toggled: bool,
+    ) {
+        if self.selector_caches_rel_match_dirty {
+            return;
+        }
+        if parent_empty_toggled {
+            self.selector_caches_rel_match_dirty = true;
+            return;
+        }
+        // If the direct parent itself anchors a relative selector (e.g. `:has(> :nth-child(2))`),
+        // any direct child addition/removal may affect it.
+        if let Some(pid) = parent_id {
+            if let Some(pel) = self.nodes.get(pid).and_then(|n| n.element_data()) {
+                if pel
+                    .selector_flags
+                    .get()
+                    .intersects(ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR)
+                {
+                    self.selector_caches_rel_match_dirty = true;
+                    return;
+                }
+            }
+        }
+        let quirks = self.stylist.quirks_mode();
+        let mut stack: smallvec::SmallVec<[NodeId; 16]> = smallvec::smallvec![subtree_root];
+        let mut visited = 0usize;
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > 32 {
+                self.selector_caches_rel_match_dirty = true;
+                return;
+            }
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            if let Some(el) = node.element_data() {
+                let mut hit = false;
+                let tag_key = GenericAtomIdent::cast(&el.name.local);
+                for (cascade, _) in self.stylist.iter_origins() {
+                    let map = cascade.relative_selector_invalidation_map();
+                    if let Some(ref id_atom) = el.id {
+                        if map
+                            .id_to_selector
+                            .get(AtomIdent::cast(id_atom), quirks)
+                            .is_some()
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    if el.classes.iter().any(|c| {
+                        map.class_to_selector
+                            .get(AtomIdent::cast(c), quirks)
+                            .is_some()
+                    }) {
+                        hit = true;
+                        break;
+                    }
+                    if !map.state_affecting_selectors.is_empty() && !node.state().is_empty() {
+                        hit = true;
+                        break;
+                    }
+                    if el.attrs().iter().any(|a| {
+                        map.other_attribute_affecting_selectors
+                            .contains_key(GenericAtomIdent::cast(&a.name.local))
+                    }) {
+                        hit = true;
+                        break;
+                    }
+                    // Also check tag-based `:has(custom-tag)` tracked by `LiveHasTokens`.
+                    if cascade.tracked_has_local_names().contains(tag_key) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if hit {
+                    self.selector_caches_rel_match_dirty = true;
+                    return;
+                }
+            }
+            for &cid in node.children.iter() {
+                stack.push(cid);
+            }
+        }
+    }
+
+    pub(crate) fn rebuild_live_has_tokens(&mut self) {
+        self.live_has_class_counts.clear();
+        self.live_has_id_counts.clear();
+        self.live_has_local_name_counts.clear();
+        self.live_has_attr_counts.clear();
+        self.live_has_non_empty_class_counts.clear();
+        for (cascade, _) in self.stylist.iter_origins() {
+            for c in cascade.tracked_has_classes() {
+                self.live_has_class_counts.entry(c.clone()).or_insert(0);
+            }
+            for id in cascade.tracked_has_ids() {
+                self.live_has_id_counts.entry(id.clone()).or_insert(0);
+            }
+            for ln in cascade.tracked_has_local_names() {
+                self.live_has_local_name_counts.entry(ln.clone()).or_insert(0);
+            }
+            for a in cascade.tracked_has_attrs() {
+                self.live_has_attr_counts.entry(a.clone()).or_insert(0);
+            }
+            for nec in cascade.tracked_has_non_empty_classes() {
+                self.live_has_non_empty_class_counts
+                    .entry(nec.clone())
+                    .or_insert(0);
+            }
+        }
+        for &shadow_id in &self.shadow_root_nodes {
+            if let Some(cascade) = self.nodes.get(shadow_id).and_then(|n| n.shadow_cascade()) {
+                for c in cascade.tracked_has_classes() {
+                    self.live_has_class_counts.entry(c.clone()).or_insert(0);
+                }
+                for id in cascade.tracked_has_ids() {
+                    self.live_has_id_counts.entry(id.clone()).or_insert(0);
+                }
+                for ln in cascade.tracked_has_local_names() {
+                    self.live_has_local_name_counts.entry(ln.clone()).or_insert(0);
+                }
+                for a in cascade.tracked_has_attrs() {
+                    self.live_has_attr_counts.entry(a.clone()).or_insert(0);
+                }
+                for nec in cascade.tracked_has_non_empty_classes() {
+                    self.live_has_non_empty_class_counts
+                        .entry(nec.clone())
+                        .or_insert(0);
+                }
+            }
+        }
+
+        let any_tracked = !self.live_has_class_counts.is_empty()
+            || !self.live_has_id_counts.is_empty()
+            || !self.live_has_local_name_counts.is_empty()
+            || !self.live_has_attr_counts.is_empty()
+            || !self.live_has_non_empty_class_counts.is_empty();
+
+        {
+            let live = self.stylist.live_has_tokens_mut();
+            live.classes.clear();
+            live.ids.clear();
+            live.local_names.clear();
+            live.attrs.clear();
+            live.non_empty_classes.clear();
+            if !any_tracked {
+                live.enabled = false;
+                self.live_has_tokens_need_rebuild = false;
+                return;
+            }
+            live.enabled = true;
+        }
+
+        let track_non_empty = !self.live_has_non_empty_class_counts.is_empty();
+        let track_attrs = !self.live_has_attr_counts.is_empty();
+        let track_tags = !self.live_has_local_name_counts.is_empty();
+
+        for (node_id, node) in self.nodes.iter() {
+            if !node.flags.is_in_document() {
+                continue;
+            }
+            let Some(el) = node.element_data() else {
+                continue;
+            };
+            let non_empty = track_non_empty
+                && !el.classes.is_empty()
+                && self.is_node_non_empty(node_id);
+            let live = self.stylist.live_has_tokens_mut();
+            if let Some(ref id_atom) = el.id {
+                if let Some(cnt) = self.live_has_id_counts.get_mut(id_atom) {
+                    if *cnt == 0 {
+                        live.ids.insert(id_atom.clone());
+                    }
+                    *cnt = cnt.saturating_add(1);
+                }
+            }
+            for cls in &el.classes {
+                if let Some(cnt) = self.live_has_class_counts.get_mut(cls) {
+                    if *cnt == 0 {
+                        live.classes.insert(cls.clone());
+                    }
+                    *cnt = cnt.saturating_add(1);
+                }
+                if non_empty {
+                    if let Some(cnt) = self.live_has_non_empty_class_counts.get_mut(cls) {
+                        if *cnt == 0 {
+                            live.non_empty_classes.insert(cls.clone());
+                        }
+                        *cnt = cnt.saturating_add(1);
+                    }
+                }
+            }
+            if track_tags {
+                let tag_key = GenericAtomIdent::cast(&el.name.local);
+                if let Some(cnt) = self.live_has_local_name_counts.get_mut(tag_key) {
+                    if *cnt == 0 {
+                        live.local_names.insert(tag_key.clone());
+                    }
+                    *cnt = cnt.saturating_add(1);
+                }
+            }
+            if track_attrs {
+                for attr in el.attrs() {
+                    let attr_key = GenericAtomIdent::cast(&attr.name.local);
+                    if let Some(cnt) = self.live_has_attr_counts.get_mut(attr_key) {
+                        if *cnt == 0 {
+                            live.attrs.insert(attr_key.clone());
+                        }
+                        *cnt = cnt.saturating_add(1);
+                    }
+                }
+            }
+        }
+        let live = self.stylist.live_has_tokens();
+        self.prev_resolve_has_classes = live.classes.clone();
+        self.prev_resolve_has_ids = live.ids.clone();
+        self.prev_resolve_has_local_names = live.local_names.clone();
+        self.prev_resolve_has_attrs = live.attrs.clone();
+        self.prev_resolve_has_non_empty_classes = live.non_empty_classes.clone();
+        self.live_has_tokens_need_rebuild = false;
+    }
+
+    /// Incrementally updates `live_has_*_counts` and `self.stylist.live_has_tokens()`
+    /// when an element enters/leaves the document or mutates a tracked attribute.
+    #[inline]
+    pub(crate) fn note_live_has_tokens_for_node(&mut self, node_id: NodeId, add: bool) {
+        if self.live_has_tokens_need_rebuild || !self.stylist.live_has_tokens().enabled {
+            return;
+        }
+        let non_empty = !self.live_has_non_empty_class_counts.is_empty()
+            && self
+                .nodes
+                .get(node_id)
+                .and_then(|n| n.element_data())
+                .is_some_and(|el| !el.classes.is_empty())
+            && self.is_node_non_empty(node_id);
+        let Some(el) = self.nodes.get(node_id).and_then(|n| n.element_data()) else {
+            return;
+        };
+        let live = self.stylist.live_has_tokens_mut();
+        if let Some(ref id_atom) = el.id {
+            if let Some(cnt) = self.live_has_id_counts.get_mut(id_atom) {
+                if add {
+                    if *cnt == 0 {
+                        live.ids.insert(id_atom.clone());
+                    }
+                    *cnt = cnt.saturating_add(1);
+                } else {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        live.ids.remove(id_atom);
+                    }
+                }
+            }
+        }
+        for cls in &el.classes {
+            if let Some(cnt) = self.live_has_class_counts.get_mut(cls) {
+                if add {
+                    if *cnt == 0 {
+                        live.classes.insert(cls.clone());
+                    }
+                    *cnt = cnt.saturating_add(1);
+                } else {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        live.classes.remove(cls);
+                    }
+                }
+            }
+            if non_empty {
+                if let Some(cnt) = self.live_has_non_empty_class_counts.get_mut(cls) {
+                    if add {
+                        if *cnt == 0 {
+                            live.non_empty_classes.insert(cls.clone());
+                        }
+                        *cnt = cnt.saturating_add(1);
+                    } else {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            live.non_empty_classes.remove(cls);
+                        }
+                    }
+                }
+            }
+        }
+        if !self.live_has_local_name_counts.is_empty() {
+            let tag_key = GenericAtomIdent::cast(&el.name.local);
+            if let Some(cnt) = self.live_has_local_name_counts.get_mut(tag_key) {
+                if add {
+                    if *cnt == 0 {
+                        live.local_names.insert(tag_key.clone());
+                    }
+                    *cnt = cnt.saturating_add(1);
+                } else {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        live.local_names.remove(tag_key);
+                    }
+                }
+            }
+        }
+        if !self.live_has_attr_counts.is_empty() {
+            for attr in el.attrs() {
+                let attr_key = GenericAtomIdent::cast(&attr.name.local);
+                if let Some(cnt) = self.live_has_attr_counts.get_mut(attr_key) {
+                    if add {
+                        if *cnt == 0 {
+                            live.attrs.insert(attr_key.clone());
+                        }
+                        *cnt = cnt.saturating_add(1);
+                    } else {
+                        *cnt = cnt.saturating_sub(1);
+                        if *cnt == 0 {
+                            live.attrs.remove(attr_key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Updates `live_has_non_empty_class_counts` when an in-document element transitions
+    /// between CSS `:empty` and non-`:empty`.
+    #[inline]
+    pub(crate) fn note_live_has_non_empty_transition(&mut self, node_id: NodeId, was_non_empty: bool) {
+        if self.live_has_tokens_need_rebuild || self.live_has_non_empty_class_counts.is_empty() {
+            return;
+        }
+        let Some(node) = self.nodes.get(node_id) else {
+            return;
+        };
+        if !node.flags.is_in_document() {
+            return;
+        }
+        let is_non_empty = self.is_node_non_empty(node_id);
+        if was_non_empty == is_non_empty {
+            return;
+        }
+        let Some(el) = self.nodes.get(node_id).and_then(|n| n.element_data()) else {
+            return;
+        };
+        let live = self.stylist.live_has_tokens_mut();
+        for cls in &el.classes {
+            if let Some(cnt) = self.live_has_non_empty_class_counts.get_mut(cls) {
+                if is_non_empty {
+                    if *cnt == 0 {
+                        live.non_empty_classes.insert(cls.clone());
+                    }
+                    *cnt = cnt.saturating_add(1);
+                } else {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        live.non_empty_classes.remove(cls);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn resolve_stylist(&mut self, now: f64) {
+        let mut stylo_phases_us = [0u32; 6];
+        let st0 = crate::util::PerfTimer::now();
+        let shadow_was_dirty = self.shadow_styles_dirty;
         self.rebuild_shadow_styles();
+        stylo_phases_us[0] = st0.elapsed_us_u32();
         style::thread_state::enter(ThreadState::LAYOUT);
 
+        let st1 = crate::util::PerfTimer::now();
+        let stylist_was_dirty = self.stylist_dirty;
+        {
+            let read_guard = self.guard.read();
+            let guards = StylesheetGuards {
+                author: &read_guard,
+                ua_or_user: &read_guard,
+            };
+            let root = TDocument::as_node(&&self.nodes[self.root_node_id])
+                .first_element_child()
+                .unwrap()
+                .as_element()
+                .unwrap();
+            self.stylist
+                .flush(&guards)
+                .process_style(root, Some(&self.snapshots));
+        }
+        self.stylist_dirty = false;
+
+        if (stylist_was_dirty || shadow_was_dirty)
+            && self.style_depends_on_attr(&local_name!("style"))
+        {
+            let guard_clone = self.guard.clone();
+            for (_, node) in self.nodes.iter_mut() {
+                if let Some(el) = node.element_data_mut() {
+                    if el.style_attr_dirty {
+                        el.ensure_style_attr_serialized(&guard_clone);
+                    }
+                }
+            }
+        }
+
+        if stylist_was_dirty || shadow_was_dirty || self.live_has_tokens_need_rebuild {
+            self.rebuild_live_has_tokens();
+        } else if self.stylist.live_has_tokens().enabled {
+            let live = self.stylist.live_has_tokens();
+            let needs_has_restyle = live
+                .classes
+                .iter()
+                .any(|c| !self.prev_resolve_has_classes.contains(c))
+                || live.ids.iter().any(|id| !self.prev_resolve_has_ids.contains(id))
+                || live
+                    .local_names
+                    .iter()
+                    .any(|ln| !self.prev_resolve_has_local_names.contains(ln))
+                || live.attrs.iter().any(|a| !self.prev_resolve_has_attrs.contains(a))
+                || live
+                    .non_empty_classes
+                    .iter()
+                    .any(|c| !self.prev_resolve_has_non_empty_classes.contains(c))
+                || self
+                    .prev_resolve_has_non_empty_classes
+                    .iter()
+                    .any(|c| !live.non_empty_classes.contains(c));
+            let any_changed = needs_has_restyle
+                || self.prev_resolve_has_classes.len() != live.classes.len()
+                || self.prev_resolve_has_ids.len() != live.ids.len()
+                || self.prev_resolve_has_local_names.len() != live.local_names.len()
+                || self.prev_resolve_has_attrs.len() != live.attrs.len()
+                || self.prev_resolve_has_non_empty_classes.len() != live.non_empty_classes.len();
+            if needs_has_restyle {
+                // A tracked positive `:has(...)` token was absent at the previous resolve
+                // and is now present. Trigger a one-time subtree restyle so newly eligible
+                // `:has(...)` rules match and stamp Stylo's relative-selector flags.
+                // Transient 1 -> 0 -> 1 rebuilds within the same frame do not trigger this path.
+                self.selector_caches_rel_match_dirty = true;
+                self.selector_caches_rel_filter_dirty = true;
+                let root_el_id = self.root_element().id;
+                self.nodes[root_el_id].set_restyle_hint(RestyleHint::restyle_subtree());
+            }
+            if any_changed {
+                let live = self.stylist.live_has_tokens();
+                self.prev_resolve_has_classes = live.classes.clone();
+                self.prev_resolve_has_ids = live.ids.clone();
+                self.prev_resolve_has_local_names = live.local_names.clone();
+                self.prev_resolve_has_attrs = live.attrs.clone();
+                self.prev_resolve_has_non_empty_classes = live.non_empty_classes.clone();
+            }
+        }
         let guard = &self.guard;
         let guards = StylesheetGuards {
             author: &guard.read(),
             ua_or_user: &guard.read(),
         };
 
-        let root = TDocument::as_node(&&self.nodes[self.root_node_id])
-            .first_element_child()
-            .unwrap()
-            .as_element()
-            .unwrap();
+        let (snap_rel_match_dirty, snap_rel_filter_dirty) = self.invalidate_relative_snapshots();
+        if stylist_was_dirty {
+            self.persistent_selector_caches = selectors::context::SelectorCaches::default();
+            self.selector_caches_nth_dirty = false;
+            self.selector_caches_rel_match_dirty = false;
+            self.selector_caches_rel_filter_dirty = false;
+        } else {
+            if self.selector_caches_nth_dirty {
+                self.persistent_selector_caches.nth_index = Default::default();
+                self.selector_caches_nth_dirty = false;
+            }
+            if self.selector_caches_rel_match_dirty || snap_rel_match_dirty {
+                self.persistent_selector_caches.relative_selector = Default::default();
+                self.selector_caches_rel_match_dirty = false;
+            }
+            if self.selector_caches_rel_filter_dirty || snap_rel_filter_dirty {
+                self.persistent_selector_caches.relative_selector_filter_map = Default::default();
+                self.selector_caches_rel_filter_dirty = false;
+            }
+        }
+        stylo_phases_us[1] = st1.elapsed_us_u32();
 
-        self.stylist
-            .flush(&guards)
-            .process_style(root, Some(&self.snapshots));
-
-        self.invalidate_relative_snapshots();
-
-        // Mark actively animating nodes as dirty
+        // Mark actively animating nodes as dirty, pruning animations that are currently
+        // inside an already-cascaded constant keyframe plateau / delay window or belong
+        // to an entirely `visibility: hidden` subtree with zero `visibility: visible` descendants.
+        let mut invisible_skipped_nodes: smallvec::SmallVec<[NodeId; 4]> =
+            smallvec::SmallVec::new();
         let mut sets = self.animations.sets.write();
         for (key, set) in sets.iter_mut() {
             let node_id = NodeId::from_u64(key.node.id() as u64);
@@ -264,30 +982,83 @@ impl crate::document::BaseDocument {
                 continue;
             }
 
-            self.nodes[node_id].set_restyle_hint(RestyleHint::RESTYLE_SELF);
+            if !set.needs_animation_ticks() {
+                continue;
+            }
 
+            const TIME_F32_EPS_SECS: f64 = 2e-7;
             for animation in set.animations.iter_mut() {
-                if animation.state == AnimationState::Pending && animation.started_at <= now {
+                if animation.state == AnimationState::Pending
+                    && animation.started_at <= now + TIME_F32_EPS_SECS
+                {
                     animation.state = AnimationState::Running;
                 }
-                animation.iterate_if_necessary(now);
+                animation.iterate_if_necessary(now + TIME_F32_EPS_SECS);
 
-                if animation.state == AnimationState::Running && animation.has_ended(now) {
+                if animation.state == AnimationState::Running
+                    && animation.has_ended(now + TIME_F32_EPS_SECS)
+                {
                     animation.state = AnimationState::Finished;
                 }
             }
 
             for transition in set.transitions.iter_mut() {
-                if transition.state == AnimationState::Pending && transition.start_time <= now {
+                if transition.state == AnimationState::Pending
+                    && transition.start_time <= now + TIME_F32_EPS_SECS
+                {
                     transition.state = AnimationState::Running;
                 }
-                if transition.state == AnimationState::Running && transition.has_ended(now) {
+                if transition.state == AnimationState::Running
+                    && transition.has_ended(now + TIME_F32_EPS_SECS)
+                {
                     transition.state = AnimationState::Finished;
                 }
             }
+
+            if self.incremental_layout
+                && self.nodes[node_id].primary_styles().is_some()
+                && set.is_settled_at(now)
+            {
+                continue;
+            }
+
+            if self.incremental_layout
+                && key.pseudo_element.is_none()
+                && self.is_animation_target_effectively_invisible(node_id, set)
+            {
+                set.clear_settled_windows();
+                invisible_skipped_nodes.push(node_id);
+                continue;
+            }
+
+            let anim_hint = if key.pseudo_element.is_none()
+                && self.nodes[node_id].primary_styles().is_some()
+            {
+                let mut h = RestyleHint::empty();
+                if !set.animations.is_empty() {
+                    h |= RestyleHint::RESTYLE_CSS_ANIMATIONS;
+                }
+                if !set.transitions.is_empty() {
+                    h |= RestyleHint::RESTYLE_CSS_TRANSITIONS;
+                }
+                if h.is_empty() {
+                    RestyleHint::RESTYLE_SELF
+                } else {
+                    h
+                }
+            } else {
+                RestyleHint::RESTYLE_SELF
+            };
+            self.nodes[node_id].set_restyle_hint(anim_hint);
         }
         drop(sets);
 
+        let st2 = crate::util::PerfTimer::now();
+        let mut persistent_caches = std::mem::take(&mut self.persistent_selector_caches);
+        let use_parallel =
+            matches!(self.style_threading, StyleThreading::Parallel) && !self.initial_layout_done;
+        let pool_guard = use_parallel.then(|| STYLE_THREAD_POOL.pool());
+        let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
         // Build the style context used by the style traversal
         let context = SharedStyleContext {
             traversal_flags: TraversalFlags::empty(),
@@ -310,17 +1081,90 @@ impl crate::document::BaseDocument {
         if token.should_traverse() {
             // Style the elements, resolving their data
             let mut traverser = RecalcStyle::new(context);
-            // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
-            let pool_guard = matches!(self.style_threading, StyleThreading::Parallel)
-                .then(|| STYLE_THREAD_POOL.pool());
-            let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
-            style::driver::traverse_dom(&traverser, token, rayon_pool);
+            // `Sequential` bypasses Stylo's global pool. Use parallel Rayon traversal for the
+            // initial full-document cascade, and stay sequential on incremental per-frame
+            // updates to avoid multi-core thread wakeup/barrier latency for small dirty subtrees.
+            style::driver::traverse_dom_with_selector_caches(
+                &traverser,
+                token,
+                rayon_pool,
+                if rayon_pool.is_none() {
+                    Some(&mut persistent_caches)
+                } else {
+                    None
+                },
+            );
+            stylo_phases_us[4] = traverser.visited_elements.load(Ordering::Relaxed);
+            stylo_phases_us[5] = traverser.damaged_elements.load(Ordering::Relaxed);
             nodes_needing_style_image_flush =
                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
+
+            // If a descendant inside a previously `visibility: hidden` animated subtree was just
+            // restyled to `visibility: visible` on this pass, immediately catch up the skipped
+            // ancestor animation so the newly visible child renders with zero frame lag.
+            if !invisible_skipped_nodes.is_empty() {
+                let mut newly_visible: smallvec::SmallVec<[NodeId; 4]> = smallvec::SmallVec::new();
+                {
+                    let sets_read = self.animations.sets.read();
+                    for &nid in &invisible_skipped_nodes {
+                        let key = AnimationSetKey::new_for_non_pseudo(TNode::opaque(&&self.nodes[nid]));
+                        if let Some(set) = sets_read.get(&key) {
+                            if !self.is_animation_target_effectively_invisible(nid, set) {
+                                newly_visible.push(nid);
+                            }
+                        }
+                    }
+                }
+                if !newly_visible.is_empty() {
+                    invisible_skipped_nodes.retain(|id| !newly_visible.contains(id));
+                    for nid in newly_visible {
+                        self.nodes[nid].set_restyle_hint(
+                            RestyleHint::RESTYLE_CSS_ANIMATIONS
+                                | RestyleHint::RESTYLE_CSS_TRANSITIONS,
+                        );
+                    }
+                    let catchup_guards = StylesheetGuards {
+                        author: &guard.read(),
+                        ua_or_user: &guard.read(),
+                    };
+                    let catchup_ctx = SharedStyleContext {
+                        traversal_flags: TraversalFlags::empty(),
+                        stylist: &self.stylist,
+                        options: GLOBAL_STYLE_DATA.options.clone(),
+                        guards: catchup_guards,
+                        visited_styles_enabled: false,
+                        animations: self.animations.clone(),
+                        current_time_for_animations: now,
+                        snapshot_map: &self.snapshots,
+                        registered_speculative_painters: &RegisteredPaintersImpl,
+                    };
+                    let catchup_root = self.root_element();
+                    let catchup_tok = RecalcStyle::pre_traverse(catchup_root, &catchup_ctx);
+                    if catchup_tok.should_traverse() {
+                        let mut catchup_trav = RecalcStyle::new(catchup_ctx);
+                        style::driver::traverse_dom_with_selector_caches(
+                            &catchup_trav,
+                            catchup_tok,
+                            None,
+                            Some(&mut persistent_caches),
+                        );
+                        stylo_phases_us[4] = stylo_phases_us[4]
+                            .saturating_add(catchup_trav.visited_elements.load(Ordering::Relaxed));
+                        stylo_phases_us[5] = stylo_phases_us[5]
+                            .saturating_add(catchup_trav.damaged_elements.load(Ordering::Relaxed));
+                        nodes_needing_style_image_flush.extend(std::mem::take(
+                            catchup_trav.nodes_needing_style_image_flush.get_mut().unwrap(),
+                        ));
+                    }
+                }
+            }
         }
+        self.persistent_selector_caches = persistent_caches;
         self.pending_style_image_nodes
             .extend(nodes_needing_style_image_flush);
+        stylo_phases_us[2] = st2.elapsed_us_u32();
 
+        let st3 = crate::util::PerfTimer::now();
         for opaque in self.snapshots.keys() {
             let id = NodeId::from_u64(opaque.id() as u64);
             if let Some(node) = self.nodes.get_mut(id) {
@@ -360,10 +1204,19 @@ impl crate::document::BaseDocument {
             }
             true
         });
+        for (key, set) in sets.iter_mut() {
+            let node_id = NodeId::from_u64(key.node.id() as u64);
+            if key.pseudo_element.is_none() && invisible_skipped_nodes.contains(&node_id) {
+                continue;
+            }
+            set.mark_settled_at(now);
+        }
         self.has_active_animations = sets.values().any(|state| state.needs_animation_ticks());
 
         // Maybe run garbage collection. Stylo has internal to determine whether to run or not.
         self.stylist.rule_tree().maybe_gc();
+        stylo_phases_us[3] = st3.elapsed_us_u32();
+        self.last_stylo_phases_us = stylo_phases_us;
 
         style::thread_state::exit(ThreadState::LAYOUT);
     }
@@ -606,27 +1459,21 @@ impl selectors::Element for BlitzNode<'_> {
     // These methods are implemented naively since we only threaded real nodes and not fake nodes
     // we should try and use `find` instead of this foward/backward stuff since its ugly and slow
     fn prev_sibling_element(&self) -> Option<Self> {
-        let mut n = 1;
-        while let Some(node) = self.backward(n) {
-            if node.is_element() {
-                return Some(node);
-            }
-            n += 1;
-        }
-
-        None
+        let parent = &self.tree()[self.parent?];
+        let idx = parent.children.iter().position(|&id| id == self.id)?;
+        parent.children[..idx].iter().rev().find_map(|&id| {
+            let node = self.with(id);
+            node.is_element().then_some(node)
+        })
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
-        let mut n = 1;
-        while let Some(node) = self.forward(n) {
-            if node.is_element() {
-                return Some(node);
-            }
-            n += 1;
-        }
-
-        None
+        let parent = &self.tree()[self.parent?];
+        let idx = parent.children.iter().position(|&id| id == self.id)?;
+        parent.children[idx + 1..].iter().find_map(|&id| {
+            let node = self.with(id);
+            node.is_element().then_some(node)
+        })
     }
 
     fn first_element_child(&self) -> Option<Self> {
@@ -656,6 +1503,22 @@ impl selectors::Element for BlitzNode<'_> {
         local_name: &GenericAtomIdent<LocalNameStaticSet>,
         operation: &AttrSelectorOperation<&AtomString>,
     ) -> bool {
+        if local_name.0 == local_name!("style") {
+            if let Some(el) = self.element_data() {
+                if el.style_attr_dirty {
+                    let ns_ok = match ns {
+                        NamespaceConstraint::Any => true,
+                        NamespaceConstraint::Specific(ns) => ns.0 == ns!(),
+                    };
+                    if !ns_ok {
+                        return false;
+                    }
+                    return el
+                        .serialized_style_attr()
+                        .is_some_and(|val| operation.eval_str(&val));
+                }
+            }
+        }
         let Some(attrs) = self.data.attrs() else {
             return false;
         };
@@ -783,18 +1646,11 @@ impl selectors::Element for BlitzNode<'_> {
         search_name: &<Self::Impl as selectors::SelectorImpl>::Identifier,
         case_sensitivity: selectors::attr::CaseSensitivity,
     ) -> bool {
-        let class_attr = self.data.attr(local_name!("class"));
-        if let Some(class_attr) = class_attr {
-            // split the class attribute
-            for pheme in class_attr.split_ascii_whitespace() {
-                let atom = Atom::from(pheme);
-                if case_sensitivity.eq_atom(&atom, search_name) {
-                    return true;
-                }
-            }
-        }
-
-        false
+        self.element_data().is_some_and(|data| {
+            data.classes
+                .iter()
+                .any(|atom| case_sensitivity.eq_atom(atom, search_name))
+        })
     }
 
     fn imported_part(
@@ -897,12 +1753,9 @@ impl<'a> TElement for BlitzNode<'a> {
     where
         F: FnMut(&style::values::AtomIdent),
     {
-        let class_attr = self.data.attr(local_name!("class"));
-        if let Some(class_attr) = class_attr {
-            // split the class attribute
-            for pheme in class_attr.split_ascii_whitespace() {
-                let atom = Atom::from(pheme); // interns the string
-                callback(AtomIdent::cast(&atom));
+        if let Some(data) = self.element_data() {
+            for atom in &data.classes {
+                callback(AtomIdent::cast(atom));
             }
         }
     }
@@ -1526,6 +2379,8 @@ pub struct RecalcStyle<'a> {
     /// dedicated storage on the node (see `flush_image_layers_from_style`)
     /// because their style changed during this traversal.
     nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
+    visited_elements: std::sync::atomic::AtomicU32,
+    damaged_elements: std::sync::atomic::AtomicU32,
 }
 
 impl<'a> RecalcStyle<'a> {
@@ -1533,6 +2388,8 @@ impl<'a> RecalcStyle<'a> {
         RecalcStyle {
             context,
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
+            visited_elements: std::sync::atomic::AtomicU32::new(0),
+            damaged_elements: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }
@@ -1546,6 +2403,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
         note_child: F,
     ) {
         if let Some(el) = node.as_element() {
+            self.visited_elements.fetch_add(1, Ordering::Relaxed);
             // let mut data = el.mutate_data().unwrap();
             let mut data = unsafe { el.ensure_data() };
             recalc_style_at(self, context, el, &mut data, note_child);
@@ -1553,6 +2411,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             sync_pseudo_element_styles(el, &data, &self.nodes_needing_style_image_flush);
 
             if !data.damage.is_empty() {
+                self.damaged_elements.fetch_add(1, Ordering::Relaxed);
                 // Mark the ancestor chain so that the damage propagation pass
                 // visits this element.
                 el.mark_damaged();

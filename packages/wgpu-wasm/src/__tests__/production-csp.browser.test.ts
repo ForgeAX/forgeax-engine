@@ -29,7 +29,7 @@ it.each([
       ok: true,
       fingerprint,
       singleton: true,
-      hasRhi: true,
+      hasKernel: true,
       dataProbe: 'TypeError',
     });
   } finally {

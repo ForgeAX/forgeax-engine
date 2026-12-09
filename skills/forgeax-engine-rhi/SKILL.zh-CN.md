@@ -5,10 +5,6 @@
 
 # forgeax-engine-rhi
 
-## 延迟 pipeline 检查
-
-`device.pipelineLibrary?.inspect({runtimeRequests:true})` 显式物化 WebGPU owner 有界 runtime-demand history。Renderer/Worker 调用者使用 runtimeRequests:true；普通 inspection 不展开。history mode 省略旧完整 pending recipe list，避免哈希未缓存 Shader 文本；compilation counters/cached nullable identities 仍可用。recipe 用 semantic identity，request 用 (libraryId, sequence)。null recipe、不支持 history、ring eviction 都是不完整证据。同步 returned handle 不等于 native completion。nearest-recipe matching、Shader source copy、scene/provenance 遍历不能进入逐帧处理。见 [owner 契约](../../packages/rhi-webgpu/README.md#device-pipeline-library)。
-
 > RHI 是 Engine/GPU 间的纯接口。不明渲染失败先用 [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md)；材质用 [Material](../forgeax-engine-material/SKILL.zh-CN.md)，pass/后处理用 [Render Pipeline](../forgeax-engine-render-pipeline/SKILL.zh-CN.md)。本技能负责 backend、capability、descriptor、resource lifetime。rhi-webgpu 适配浏览器；rhi-wgpu + wgpu-wasm 提供兼容路径；显式注入 rhi-null 用于结构测试。
 
 opaque ray-query 基础工作查[参考验证](../../scripts/raytracing/README.md)和 [native owner](../../packages/rhi-wgpu-native/README.md#opaque-scene-reference-transport)。portable compute replay、native scene re-execution、RHI AS command capture 分开。RHI Debug 可在支持 ray-query 的 RhiNull，以及 Node opt-in napi addon @forgeax/engine-rhi-wgpu-native 的 native-wgpu device 记录 BLAS/TLAS build，见 [Node binding](../../packages/rhi-wgpu-native/README.md#node-binding-napi-rs)。
@@ -38,7 +34,7 @@ RHI 遵循四项规则，契约以 AGENTS 的 RHI form rules 为准：
 
 功能用 device.caps.X 准入，字段以 RhiCaps 为准，不在此复制。Windows native source-pin 变化用[可选 artifact producer](../../scripts/ci/README.md)，addon load/独立 conformance executable 是不同路径，保留完整 terminal report（unsupported、upstream/performance cases、真实 array readback），exit 0 不等于 API qualification。可选 upstream diagnostic 用固定 source/fixture bundle，在本地 GPU lease 下运行 packages/rhi-wgpu-native/scripts/run-wgpu-upstream-prebuilt.mjs。原 test name、截图阈值、timeout 保留，不重设 fixture baseline。producer Naga CPU 与物理 DX12 GPU 结果分开；native paired-query benchmark 不是 Renderer GI 性能。wgpu pin 变化触发 build/windows-dx12-desktop producer，等待新 source-bound artifact，不能复用旧 pin 结果。
 
-WebGL2 device loss 用 backend device.lost 和现有 Renderer recovery。renderer.recover() 前恢复 retained browser context；App split Render Worker 替换 realm/canvas。真实 GL loss、host injected loss、OS reset 分开。无 DOM event native canvas 仅证明 active-queue detection，见[后端契约](../../packages/rhi-wgpu/README.md#device-loss)。
+WebGL2 device loss 用 backend device.lost 和现有 Renderer recovery。renderer.recover() 前恢复 retained browser context；App split Render Worker 替换 realm/canvas。真实 GL loss、host injected loss、OS reset 分开。无 DOM event native canvas 仅证明 active-queue detection，见[后端契约](../../packages/wgpu-wasm/README.md#rhiwgpudevice)。
 
 Rust owner PR 改 WASM 时，stable/WebKit consumer 用既有 source-qualified preparation action。缺 main-only release asset 不是 GPU 失败，应验证或构建当前源码，不复用旧字节。见 [CI preparation](../../scripts/ci/README.md)，各 carrier 断言/期限不变。
 
@@ -98,11 +94,11 @@ if (caps.rgba16floatRenderable) {
 
 ## RhiNull：无头空操作后端
 
-@forgeax/engine-rhi-null 无 GPU/DOM 依赖，单元测试断言 command structure。通过 Channel 1 显式注入，绝不由 navigator.gpu 自动选择：
+@forgeax/engine-rhi-debug/null-adapter 无 GPU/DOM 依赖，单元测试断言 command structure。通过 Channel 1 显式注入，绝不由 navigator.gpu 自动选择：
 
 ```ts
-import type { RhiNullDevice } from '@forgeax/engine-rhi-null';
-import { rhi } from '@forgeax/engine-rhi-null';
+import type { RhiNullDevice } from '@forgeax/engine-rhi-debug/null-adapter';
+import { rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { createRenderer } from '@forgeax/engine-runtime';
 
 // canvas is a required positional param; RhiNull never touches the DOM, so a
@@ -136,12 +132,12 @@ console.log(renderer.inspect().capabilities.backendKind); // 'null'
 - 无像素：getCurrentTexture 只有 brand，无 GPU texture data，不能替代 smoke/Dawn readback。
 - 每个 injected createRenderer 各有独立 RhiNullDevice/Bookkeeper。
 
-API/caps/bookkeeping/与 Vitest mock 差异见 packages/rhi-null/README.md。
+API/caps/bookkeeping/与 Vitest mock 差异见 packages/rhi-debug/README.md。
 
 <a id="webgpu-stub-cpu-diagnostics-without-gpu-work"></a>
 ## WebGPU stub：无 GPU 工作的 CPU 诊断
 
-@forgeax/engine/rhi-webgpu 导出的 installWebGpuStub(profile) 替换当前 realm navigator.gpu 和 webgpu canvas context 为 no-op GPU。createApp({ gpuStub }) 在 main、Engine Worker、Render Worker 安装。generated host 用 ?forgeax-gpu-stub=1 及 DEFAULT_WEBGPU_STUB_PROFILE（Chrome155、Apple M4 Pro）。其他设备 profile 在该设备用 captureWebGpuStubProfile(navigator.gpu, name) 捕获。
+@forgeax/engine/app 导出的 installWebGpuStub(profile) 替换当前 realm navigator.gpu 和 webgpu canvas context 为 no-op GPU。createApp({ gpuStub }) 在 main、Engine Worker、Render Worker 安装。generated host 用 ?forgeax-gpu-stub=1 及 DEFAULT_WEBGPU_STUB_PROFILE（Chrome155、Apple M4 Pro）。其他设备 profile 在该设备用 captureWebGpuStubProfile(navigator.gpu, name) 捕获。
 
 | 问题 | RhiNull | WebGPU stub |
 |:--|:--|:--|
@@ -229,12 +225,6 @@ host 不提供 element 的 VideoPlayer 在同 record 路径经 renderer error ch
 | Dawn 不解码视频 | 无 HTMLVideoElement/VideoFrame realm，零复制和视频像素需 browser e2e；GPUTexture import/texture_external layout 可在 Dawn 运行。 |
 | RHI Debug | recorder 把每个导入帧快照为 rgba8 texture view，tape 无 media object 也可 replay。 |
 | 不处理 audio track | 视频音频不属于 RHI。 |
-
-## Pipeline library 所有权
-
-device.pipelineLibrary 仍可选。支持设备上 resource identity 跨累积注册增长保留；真实 handles、active requests、command/bundle owners 保留依赖，Renderer roster 为其 generation 保留 prewarm 结果。device content index 不增 strong reuse cache/source-body quota。source/state 不同仍不同，label 不授权等价。
-
-export(limits?) 与 prepare(manifest,{inputLimits}) 有独立有限 action policy，兼容默认值在 PIPELINE_LIBRARY_LIMITS。限制覆盖 output、escaping、temporary materialization、transport，不是 process memory。export failure 保留 readiness/recovery 且可重试；未知 dependency/pending compilation 明确失败。Renderer/Worker inspection 转发 pipelineLibraryLimits，返回真实 pipelineLibraryPolicy。改限额前查 [owner 契约](../../packages/rhi-webgpu/README.md#device-pipeline-library)。retained-live-graph export 不证明全路覆盖。
 
 ## 资源释放：destroyBuffer / destroyTexture
 
@@ -333,8 +323,8 @@ Render 为唯一 timing owner。opaque pass descriptor timestampWrites -> resolv
 - 封闭错误码：packages/rhi/src/errors.ts。
 - Capability 层与字段：RHI README、packages/rhi/src/index.ts。
 - RHI form rules（规范、不透明、无数学依赖、双实现、single-wasm、命名）：AGENTS 对应章节。
-- Backend/WASM：packages/rhi-webgpu/src/、packages/rhi-wgpu/src/、packages/wgpu-wasm/；Rust 构建见 CONTRIBUTING。
-- Null 契约与实现：packages/rhi-null/README.md、src/。
+- Backend/WASM：packages/rhi-debug/src/webgpu-adapter/、packages/rhi-wgpu/src/、packages/wgpu-wasm/；Rust 构建见 CONTRIBUTING。
+- Null 契约与实现：packages/rhi-debug/README.md、src/。
 - 声明式 RHI-pure graph：[Render Pipeline](../forgeax-engine-render-pipeline/SKILL.zh-CN.md)；RenderGraphErrorCode 在 packages/render-graph/src/errors.ts。
 - createBindGroupLayout 接受变长 entries；material group1 从上游 shader paramSchema 派生，RHI 只创建装配 descriptor。sampler-first 见 [Shader](../forgeax-engine-shader/SKILL.zh-CN.md)。
 - 渲染诊断先 [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md)，再用 [Debug](../forgeax-engine-debug/SKILL.zh-CN.md) 找 owner 症状。

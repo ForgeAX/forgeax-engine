@@ -25,6 +25,7 @@ import {
   RGB_BPTC_UNSIGNED_Format,
   RGB_ETC2_Format,
   RGBA_ASTC_4x4_Format,
+  RGBA_ASTC_6x6_Format,
   RGBA_BPTC_Format,
   RGBA_ETC2_EAC_Format,
   RGBA_S3TC_DXT1_Format,
@@ -84,6 +85,8 @@ const GPU_FORMAT_MAP: Readonly<Record<string, ThreeFormatInfo>> = {
   'bc6h-rgb-ufloat': [RGB_BPTC_UNSIGNED_Format, true, HalfFloatType],
   'astc-4x4-unorm': [RGBA_ASTC_4x4_Format, true, UnsignedByteType],
   'astc-4x4-unorm-srgb': [RGBA_ASTC_4x4_Format, true, UnsignedByteType],
+  'astc-6x6-unorm': [RGBA_ASTC_6x6_Format, true, UnsignedByteType],
+  'astc-6x6-unorm-srgb': [RGBA_ASTC_6x6_Format, true, UnsignedByteType],
   'etc2-rgb8unorm': [RGB_ETC2_Format, true, UnsignedByteType],
   'etc2-rgb8unorm-srgb': [RGB_ETC2_Format, true, UnsignedByteType],
   'etc2-rgba8unorm': [RGBA_ETC2_EAC_Format, true, UnsignedByteType],
@@ -276,11 +279,14 @@ export class KTX2Loader extends Loader {
     const colorModel = parsed.dfd?.colorModel;
     const model: TranscodeModel =
       colorModel === 163 ? 'etc1s' : colorModel === 167 ? 'uastc-hdr' : 'uastc-ldr';
+    const hasAlpha =
+      model === 'etc1s' ? (parsed.dfd?.samples.some((s) => s.channelType === 15) ?? false) : true;
     const targetFormat = selectTranscodeTarget(
       {
         model,
         srgb: ktx2ColorSpace(parsed) === 'srgb',
         channels: ktx2ChannelLanes(parsed).channels,
+        hasAlpha,
       },
       this.caps(),
     );

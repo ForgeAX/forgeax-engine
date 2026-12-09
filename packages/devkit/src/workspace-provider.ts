@@ -339,6 +339,7 @@ function assertProject(value: unknown, facts: ProjectFacts): EngineWorkspaceProj
     id: facts.id,
     root: facts.root,
     assetRoots: facts.assetRoots,
+    assetLibraries: facts.assetLibraries.map((library) => library.specifier),
     name: typeof project.name === 'string' ? project.name : facts.name,
     ...(typeof project.revision === 'string' ? { revision: project.revision } : {}),
   };
@@ -587,6 +588,7 @@ export function createDevKitWorkspaceProvider(
       root: facts.root,
       name: facts.name,
       assetRoots: facts.assetRoots,
+      assetLibraries: facts.assetLibraries.map((library) => library.specifier),
     };
     const startupController = new AbortController();
     const listeners = new Set<() => void>();

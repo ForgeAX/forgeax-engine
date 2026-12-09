@@ -64,6 +64,8 @@ import {
 import { SCENE_ENTITY_KEYS, tryResolveCourtyardEntity } from './scene-refs.ts';
 
 const DEFAULT_FOG_DENSITY = 0.0075;
+// Preserve L_A2 brick-niche aspect ratio (0.35 / 0.50) when adjusting the uniform scale slider.
+const A2_SCALE_Y_RATIO = 0.35 / 0.5;
 const DEFAULT_PIP_LAYOUT = Object.freeze({
   sizePx: 200,
   rightPx: 16,
@@ -511,6 +513,11 @@ export async function installLightFunctionController(
     }
   };
 
+  // Sync calibrated C3 HDR boost onto the shared volume-noise material at startup.
+  updateMatValues(matC3, {
+    hdrBoost: DEFAULT_COURTYARD_LIGHTS_STATE.C3.hdrBoost,
+  });
+
   // Clone mutable-free snapshot of all 10 light groups.
   const initialE7Spot = lightLE7 !== undefined ? world.get(lightLE7, SpotLight) : undefined;
   let lights: CourtyardLightsState = {
@@ -758,7 +765,7 @@ export async function installLightFunctionController(
       });
     }
     syncLightFunctionComponent(lightLA2, next.lfEnabled, matA2, {
-      scale: [next.scale, next.scale, 1.0],
+      scale: [next.scale, next.scale * A2_SCALE_Y_RATIO, 1.0],
       disabledBrightness: 0.25,
       uvMode: uvModeValue(next.uvMode),
       rollDeg: next.rollDeg,

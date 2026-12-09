@@ -568,7 +568,7 @@ test('completed ordinary children retain their expensive measured file shares', 
     ['packages/modeling/examples/mech-gt/__tests__/s6c.case.dawn.test.ts', 282.232],
     // Run 41959265373 measured the new buffer compatibility file at 176 ms,
     // plus its equal share of the completed ordinary-2 process overhead.
-    ['packages/rhi-webgpu/src/__tests__/buffer-compatibility.dawn.test.ts', 1.521],
+    ['packages/rhi-debug/src/webgpu-adapter/__tests__/buffer-compatibility.dawn.test.ts', 1.521],
     ['packages/three/src/__tests__/render.dawn.test.ts', 98.374],
     // All four ordinary children completed in 41541125949; cleanup remains
     // part of their file shares even though a later native owner was interrupted.

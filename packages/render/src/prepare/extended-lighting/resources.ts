@@ -1,6 +1,6 @@
 import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '@forgeax/engine-render-kernel';
-import type { Buffer, Result, RhiDevice, RhiError, Sampler, Texture } from '@forgeax/engine-rhi';
-import { mipDimension, numMipLevels, ok } from '@forgeax/engine-types';
+import type { Buffer, RhiDevice, Sampler, Texture } from '@forgeax/engine-rhi';
+import { mipDimension, numMipLevels } from '@forgeax/engine-types';
 import type { DeviceScope } from '../../device/device-scope';
 
 export const EXTENDED_LIGHTING_TOPOLOGY = 'extendedLighting' as const;
@@ -31,29 +31,6 @@ function cookieMipChainBytes(): number {
   return bytes;
 }
 
-/** Write one slice's level-0-first RGBA8 mip chain into the light-texture array. */
-export function writeCookieSliceMipChain(
-  device: RhiDevice,
-  texture: Texture,
-  slice: number,
-  data: Uint8Array,
-): Result<void, RhiError> {
-  let offset = 0;
-  for (let level = 0; level < COOKIE_MIP_LEVEL_COUNT; level += 1) {
-    const size = mipDimension(COOKIE_SLICE_SIZE, level);
-    const bytes = size * size * 4;
-    const result = device.queue.writeTexture(
-      { texture, mipLevel: level, origin: { x: 0, y: 0, z: slice } },
-      data.subarray(offset, offset + bytes),
-      { offset: 0, bytesPerRow: size * 4, rowsPerImage: size },
-      { width: size, height: size, depthOrArrayLayers: 1 },
-    );
-    if (!result.ok) return result;
-    offset += bytes;
-  }
-  return ok(undefined);
-}
-export const COOKIE_MATRIX_BYTES = COOKIE_SLICE_CAPACITY * 16 * Float32Array.BYTES_PER_ELEMENT;
 /**
  * Minimum per-stage sampled-texture limit for the shared PBR + extended-
  * lighting pipeline-layout topology. The current BGL closure reserves 28

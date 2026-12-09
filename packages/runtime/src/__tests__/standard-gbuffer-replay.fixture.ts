@@ -21,13 +21,12 @@ import {
   type RecorderAttachment,
   type ReplayReadbackResult,
   type ReplaySession,
-  replayDeviceRequest,
+  requestReplayBackend,
   tapeDigest,
   type V7Tape,
   type WorkEntry,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { assert, expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -104,7 +103,7 @@ async function readGBufferStages(
       )
     : undefined;
   const traceOutput = trace?.bindings.find(
-    (binding) => binding.groupIndex === 0 && binding.binding === 4,
+    (binding) => binding.groupIndex === 0 && binding.binding === 8,
   )?.resourceId;
   const traceRequests =
     trace && traceOutput ? [{ resourceId: traceOutput, workIndex: trace.workIndex }] : [];
@@ -149,16 +148,11 @@ async function verifyMissingLightingFalsifier(
   ).unwrap();
   await save('missing-lighting.falsifier.rhitape', corrupted);
   const decoded = decodeTape(corrupted).unwrap();
-  const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const device = (
-    await adapter.requestDevice(replayDeviceRequest(decoded, adapter.features, adapter.limits))
-  ).unwrap();
-  const raw = webgpu._internal_getRawDevice(device);
+  const device = (await requestReplayBackend(decoded, navigator.gpu)).unwrap();
+  const raw = device.gpuDevice;
   if (raw === undefined) throw new Error('falsifier replay device unavailable');
   devices.push(raw);
-  const replay = (
-    await openReplay(decoded, { device, createShaderModule: webgpu.createShaderModule })
-  ).unwrap();
+  const replay = (await openReplay(decoded, device)).unwrap();
   try {
     const inspection = (await replay.inspectWork(lighting.workIndex, ['pixels'])).unwrap();
     if (inspection.attachment === undefined) throw new Error('missing falsifier attachment');
@@ -272,8 +266,6 @@ export async function verifyStandardGBufferReplay(
   const sky = world
     .spawn({ component: Skylight, data: { intensity: 0.4, color: [0.3, 0.4, 0.5] } })
     .unwrap();
-  const sh = new Float32Array(27);
-  sh.set([4, 8, 12]);
   const lease = renderValue(renderer.attach(world));
   const evidence: unknown[] = [];
   let litReference: number[] | undefined;
@@ -444,19 +436,14 @@ export async function verifyStandardGBufferReplay(
           },
         },
       });
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const fresh = (
-        await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-      ).unwrap();
-      const raw = webgpu._internal_getRawDevice(fresh);
+      const fresh = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+      const raw = fresh.gpuDevice;
       if (raw === undefined) throw new Error('fresh native replay device unavailable');
       replayDevices.push(raw);
       const replayErrors: string[] = [];
       raw.addEventListener('uncapturederror', (event) => replayErrors.push(event.error.message));
       raw.pushErrorScope('validation');
-      const replay = (
-        await openReplay(tape, { device: fresh, createShaderModule: webgpu.createShaderModule })
-      ).unwrap();
+      const replay = (await openReplay(tape, fresh)).unwrap();
       const reads: unknown[] = [];
       try {
         const stageReads = await readGBufferStages(
@@ -535,7 +522,8 @@ export async function verifyStandardGBufferReplay(
         expect(((normalScalars ?? 0) >>> 8) & 255).toBe(255);
         expect(f0Word >>> 24).toBe(255);
         expect(colorWord >>> 24).toBe(0);
-        expect(contextWord & 0xffffff).toBeGreaterThan(0);
+        // Post-#5867: receiveShadows is true (no NO_RECEIVE bit) and legacy probeRow was removed.
+        expect(contextWord & 0xffffff).toBe(0);
         const normal = [0, 10, 20].map((shift) => ((normalWord >>> shift) & 1023) * (2 / 1023) - 1);
         const length = Math.hypot(...normal);
         const expectedNormal = [Math.SQRT1_2, 0, Math.SQRT1_2];
@@ -575,7 +563,7 @@ export async function verifyStandardGBufferReplay(
           expect(occlusion.format).toBe('r8unorm');
           expect(occlusion.bytes.some((visibility) => visibility < 255)).toBe(true);
           const traceOutput = trace.bindings.find(
-            (binding) => binding.groupIndex === 0 && binding.binding === 4,
+            (binding) => binding.groupIndex === 0 && binding.binding === 8,
           );
           if (traceOutput?.resourceId === undefined || traceOutput.resourceId === null)
             throw new Error('missing SSR trace output binding');

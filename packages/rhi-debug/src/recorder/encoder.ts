@@ -11,13 +11,7 @@ import type {
 import { RhiError } from '@forgeax/engine-rhi';
 import type { HandleId, RecordedBlasBuild, RecordedTlasBuild } from '../types';
 import type { RecorderInternal } from './core';
-import {
-  allocHandleId,
-  getHandleId,
-  invalidateIndexBufferShadow,
-  invalidateTinyTextureShadow,
-  pushEvent,
-} from './core';
+import { allocHandleId, getHandleId, invalidateTinyTextureShadow, pushEvent } from './core';
 import { createComputePassProxy, createRenderPassProxy } from './pass';
 
 function recordedBuilds(
@@ -58,7 +52,7 @@ function recordedBuilds(
 
 /**
  * An encoder created between captures stays unrecorded. Observe only writes
- * that change retained replay state: BLAS/TLAS builds and WebGL2 INDEX data.
+ * that change retained replay state: BLAS/TLAS builds.
  */
 export function observeIdleResourceMutations(
   s: RecorderInternal,
@@ -66,30 +60,6 @@ export function observeIdleResourceMutations(
 ): RhiCommandEncoder {
   return new Proxy(realEnc, {
     get(target, key) {
-      if (key === 'copyBufferToBuffer') {
-        return (...args: unknown[]) => {
-          invalidateIndexBufferShadow(s, args[typeof args[1] === 'number' ? 2 : 1] as object);
-          return (target.copyBufferToBuffer as (...values: unknown[]) => void)(...args);
-        };
-      }
-      if (key === 'copyTextureToBuffer') {
-        return (...args: Parameters<RhiCommandEncoder['copyTextureToBuffer']>) => {
-          invalidateIndexBufferShadow(s, args[1].buffer as object);
-          return target.copyTextureToBuffer(...args);
-        };
-      }
-      if (key === 'clearBuffer') {
-        return (...args: Parameters<RhiCommandEncoder['clearBuffer']>) => {
-          invalidateIndexBufferShadow(s, args[0] as object);
-          return target.clearBuffer(...args);
-        };
-      }
-      if (key === 'resolveQuerySet') {
-        return (...args: Parameters<RhiCommandEncoder['resolveQuerySet']>) => {
-          invalidateIndexBufferShadow(s, args[3] as object);
-          return target.resolveQuerySet(...args);
-        };
-      }
       if (key === 'buildAccelerationStructures') {
         return (blas: readonly BlasBuildEntry[], tlas: readonly TlasBuildEntry[]) => {
           const result = target.buildAccelerationStructures(blas, tlas);
@@ -231,7 +201,6 @@ export function createCommandEncoderProxy(
       const destination = (fiveArg ? args[2] : args[1]) as Buffer;
       const sourceId = getHandleId(s, source as object, 'buffer');
       const destinationId = getHandleId(s, destination as object, 'buffer');
-      invalidateIndexBufferShadow(s, destination as object);
       const sourceOffset = fiveArg ? (args[1] as number) : 0;
       const destinationOffset = fiveArg ? (args[3] as number) : 0;
       const declaredSize = s.descriptorTable.get(sourceId)?.size;
@@ -269,7 +238,6 @@ export function createCommandEncoderProxy(
       invalidateTinyTextureShadow(s, destination.texture as object);
     },
     copyTextureToBuffer(source, destination, copySize) {
-      invalidateIndexBufferShadow(s, destination.buffer as object);
       pushEvent(s, {
         kind: 'copyTextureToBuffer',
         cmdHandleId: cmdHId,
@@ -291,7 +259,6 @@ export function createCommandEncoderProxy(
       invalidateTinyTextureShadow(s, destination.texture as object);
     },
     clearBuffer(buffer, offset, size) {
-      invalidateIndexBufferShadow(s, buffer as object);
       const bufId = getHandleId(s, buffer as object, 'buffer');
       pushEvent(s, {
         kind: 'clearBuffer',
@@ -303,7 +270,6 @@ export function createCommandEncoderProxy(
       realEnc.clearBuffer(buffer, offset, size);
     },
     resolveQuerySet(querySet, firstQuery, queryCount, destination, destinationOffset) {
-      invalidateIndexBufferShadow(s, destination as object);
       const result = realEnc.resolveQuerySet(
         querySet,
         firstQuery,

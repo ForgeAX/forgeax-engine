@@ -1,5 +1,5 @@
 import { multisampleRenderCapability, probeMultisampleRenderCapability } from '@forgeax/engine-rhi';
-import { rhi } from '@forgeax/engine-rhi-null';
+import { rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { expect, it, vi } from 'vitest';
 
 it('never admits Null pixels as MSAA evidence and scopes a single probe to its physical device', async () => {

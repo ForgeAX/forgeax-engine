@@ -16,7 +16,7 @@
 // Banlist (engine-neutral; their src/ must have zero hits):
 //   types, ecs, rhi, render-graph, shader, console, pack, image, input,
 //   physics*, audio*, font, gltf, import, vite-plugin-*, shader-compiler,
-//   naga, wgpu-wasm, rhi-webgpu, rhi-wgpu, math.
+//   naga, wgpu-wasm, math.
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -70,8 +70,6 @@ const BANLIST_PACKAGES = [
   'packages/shader-compiler',
   'packages/naga',
   'packages/wgpu-wasm',
-  'packages/rhi-webgpu',
-  'packages/rhi-wgpu',
   'packages/math',
 ];
 

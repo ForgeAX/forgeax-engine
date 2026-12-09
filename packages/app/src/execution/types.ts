@@ -245,6 +245,12 @@ export interface ExecutionControl {
    * Throws `RangeError` unless the value is `null` or finite and positive.
    */
   setFrameRateLimit(framesPerSecond: number | null): void;
+  /** Synchronous read-only Global Illumination diagnostic projection (`RenderInspection['gi']`). */
+  readGiDiagnostics?(): import('@forgeax/engine-render').GiDiagnostics | undefined;
+  /** Read-only Renderer inspection across local and Worker execution realms. */
+  inspectRenderer?<K extends keyof RenderInspection = keyof RenderInspection>(
+    options?: ExecutionRendererInspectionOptions<K>,
+  ): Promise<ExecutionRendererInspectionResult<Pick<RenderInspection, K>>>;
 }
 
 /** Detached facts from the actual selected Renderer; fields may be selected before transport. */

@@ -3,13 +3,15 @@ use std::collections::HashSet;
 use std::mem;
 use std::ops::{Deref, DerefMut};
 
-use crate::layout::damage::ALL_DAMAGE;
+use crate::layout::damage::{ALL_DAMAGE, CONSTRUCT_BOX};
+use style::selector_parser::RestyleDamage;
 use crate::net::{ImageHandler, ResourceHandler, StylesheetHandler};
 use crate::node::{CanvasData, NodeFlags, SpecialElementData};
 use crate::stylo_device::DeviceChanges;
 use crate::util::ImageType;
 use crate::{Attribute, BaseDocument, Document, ElementData, Node, NodeData, QualName, local_name};
 use blitz_traits::shell::Viewport;
+use selectors::matching::ElementSelectorFlags;
 use style::Atom;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::stylesheets::OriginSet;
@@ -203,20 +205,94 @@ impl DocumentMutator<'_> {
 
         let changed = text.content != value;
         if changed {
-            self.mutations_occurred |= node_is_in_document;
-            text.content.clear();
-            text.content.push_str(value);
-            node.insert_damage(ALL_DAMAGE);
-            // Mark ancestors dirty so the style traversal visits this subtree.
-            // Without this, the traversal may skip nodes with pending damage.
-            node.mark_ancestors_dirty();
+            let was_empty = text.content.is_empty();
+            let is_empty = value.is_empty();
+            let empty_toggled = was_empty != is_empty;
+            let whitespace_toggled =
+                text.content.trim().is_empty() != value.trim().is_empty();
             let parent_id = node.parent;
+            let parent_was_non_empty = if node_is_in_document && empty_toggled {
+                parent_id.map(|pid| self.doc.is_node_non_empty(pid))
+            } else {
+                None
+            };
+            self.mutations_occurred |= node_is_in_document;
+            if let NodeData::Text(ref mut text) = self.doc.nodes[node_id].data {
+                text.content.clear();
+                text.content.push_str(value);
+            }
+            if let (Some(pid), Some(was_ne)) = (parent_id, parent_was_non_empty) {
+                self.doc.note_live_has_non_empty_transition(pid, was_ne);
+            }
+            if node_is_in_document && empty_toggled {
+                self.doc.selector_caches_rel_match_dirty = true;
+            }
 
-            // Also insert damage on the parent element (or shadow host when the
-            // parent is a ShadowRoot), since text content changes affect the
-            // container's layout (text may wrap differently, change size, etc.)
-            if let Some(parent_id) = parent_id {
-                self.damage_container(parent_id, false);
+            // Fast path for in-place non-empty text updates (e.g. counters, timers, HUD numbers):
+            // when the enclosing inline root is already a live non-anonymous inline root with no
+            // anonymous blocks, re-shape its inline layout directly without `CONSTRUCT_BOX` or
+            // `build_paint_tree`.
+            let mut fast_inline_root = None;
+            if node_is_in_document && !empty_toggled && !whitespace_toggled {
+                if let Some(pid) = parent_id {
+                    if let Some(inline_root_id) = self
+                        .doc
+                        .nodes
+                        .get(pid)
+                        .and_then(|p| p.inline_root_ancestor())
+                        .map(|n| n.id)
+                    {
+                        let ir = &self.doc.nodes[inline_root_id];
+                        let already_queued = self
+                            .doc
+                            .deferred_construction_nodes
+                            .iter()
+                            .any(|t| t.node_id == inline_root_id);
+                        if !ir.is_anonymous()
+                            && ir.anonymous_blocks.is_empty()
+                            && ir.layout_children.borrow().is_some()
+                            && (already_queued
+                                || ir
+                                    .element_data()
+                                    .is_some_and(|el| el.inline_layout_data.is_some()))
+                        {
+                            fast_inline_root = Some((inline_root_id, already_queued));
+                        }
+                    }
+                }
+            }
+
+            if let Some((inline_root_id, already_queued)) = fast_inline_root {
+                if !already_queued {
+                    let layout = self.doc.nodes[inline_root_id]
+                        .element_data_mut()
+                        .and_then(|el| el.inline_layout_data.take())
+                        .unwrap_or_else(|| Box::new(crate::node::TextLayout::new()));
+                    self.doc
+                        .deferred_construction_nodes
+                        .push(crate::layout::construct::ConstructionTask {
+                            node_id: inline_root_id,
+                            data: crate::layout::construct::ConstructionTaskData::InlineLayout(
+                                layout,
+                            ),
+                        });
+                }
+                let ir_node = &mut self.doc.nodes[inline_root_id];
+                ir_node.insert_damage(RestyleDamage::RELAYOUT);
+                ir_node.mark_ancestors_dirty();
+            } else {
+                let node = &mut self.doc.nodes[node_id];
+                node.insert_damage(CONSTRUCT_BOX | RestyleDamage::RELAYOUT);
+                // Mark ancestors dirty so the style traversal visits this subtree.
+                // Without this, the traversal may skip nodes with pending damage.
+                node.mark_ancestors_dirty();
+
+                // Also insert damage on the parent element (or shadow host when the
+                // parent is a ShadowRoot), since text content changes affect the
+                // container's layout (text may wrap differently, change size, etc.)
+                if let Some(parent_id) = parent_id {
+                    self.damage_container(parent_id, RestyleHint::empty());
+                }
             }
 
             self.maybe_record_node(parent_id);
@@ -234,8 +310,13 @@ impl DocumentMutator<'_> {
         node.mark_ancestors_dirty();
         match node.text_data_mut() {
             Some(data) => {
+                let was_empty = data.content.is_empty();
                 data.content += text;
+                let empty_toggled = was_empty != data.content.is_empty();
                 self.mutations_occurred |= node_is_in_document;
+                if node_is_in_document && empty_toggled {
+                    self.doc.selector_caches_rel_match_dirty = true;
+                }
                 Ok(())
             }
             None => Err(AppendTextErr::NotTextNode),
@@ -275,36 +356,117 @@ impl DocumentMutator<'_> {
         } else {
             None
         };
+        let is_style_attr = name.local == local_name!("style");
+        let is_value_attr = name.local == local_name!("value");
+        if is_style_attr
+            && self.doc.nodes[node_id]
+                .element_data()
+                .is_some_and(|el| el.style_attr_dirty)
+        {
+            let guard = self.doc.guard.clone();
+            if let Some(el) = self.doc.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard);
+            }
+        }
+        if !is_value_attr
+            && self.doc.nodes[node_id]
+                .element_data()
+                .and_then(|el| el.attrs.iter().find(|a| a.name == name))
+                .is_some_and(|existing| existing.value == value)
+        {
+            return;
+        }
+        let is_non_stylo_layout_attr = !is_style_attr
+            && (self.doc.nodes[node_id]
+                .element_data()
+                .is_some_and(|el| el.name.ns != markup5ever::ns!(html))
+                || matches!(
+                    name.local.as_ref(),
+                    "src"
+                        | "width"
+                        | "height"
+                        | "size"
+                        | "cols"
+                        | "rows"
+                        | "colspan"
+                        | "rowspan"
+                        | "value"
+                        | "type"
+                        | "min"
+                        | "max"
+                        | "step"
+                        | "checked"
+                        | "selected"
+                        | "open"
+                        | "disabled"
+                        | "hidden"
+                        | "placeholder"
+                        | "multiple"
+                        | "dir"
+                        | "align"
+                        | "valign"
+                        | "cellpadding"
+                        | "cellspacing"
+                        | "border"
+                ));
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
-            self.doc.snapshot_node(node_id);
-
-            let node = &mut self.doc.nodes[node_id];
-            if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
-                data.hint |= RestyleHint::restyle_subtree();
-                data.damage.insert(ALL_DAMAGE);
-            }
-            node.mark_damaged();
-
-            // TODO: make this fine grained / conditional based on ElementSelectorFlags
-            let parent = node.parent;
-            if let Some(parent_id) = parent {
-                let target_id = self.doc.nodes[parent_id]
-                    .shadow_host_id()
-                    .unwrap_or(parent_id);
-                let parent = &mut self.doc.nodes[target_id];
-                if let Some(mut data) = parent
-                    .try_stylo_element_data_mut()
-                    .and_then(|s| s.get_mut())
+            let has_shadow = self.doc.nodes[node_id].shadow_root_id().is_some();
+            if is_style_attr {
+                // Only snapshot the `style` attribute if a stylesheet actually has a `[style]`
+                // attribute selector; otherwise `RESTYLE_STYLE_ATTRIBUTE` re-cascades the inline
+                // declaration block directly without cloning attributes or re-matching rules.
+                if self.doc.style_depends_on_attr(&name.local) {
+                    self.doc.snapshot_node_for_attr(node_id, &name.local);
+                }
+                let node = &mut self.doc.nodes[node_id];
+                node.mark_damaged();
+                node.mark_ancestors_dirty();
+            } else if is_non_stylo_layout_attr {
+                self.doc.snapshot_node_for_attr(node_id, &name.local);
+                let node = &mut self.doc.nodes[node_id];
+                if let Some(mut data) =
+                    node.try_stylo_element_data_mut().and_then(|s| s.get_mut())
                 {
                     data.hint |= RestyleHint::restyle_subtree();
+                    data.damage.insert(ALL_DAMAGE);
+                }
+                node.mark_damaged();
+                node.mark_ancestors_dirty();
+            } else {
+                let is_id_or_class =
+                    name.local == local_name!("id") || name.local == local_name!("class");
+                if is_id_or_class || has_shadow || self.doc.style_depends_on_attr(&name.local) {
+                    // Stylo attribute/class/id/data-* invalidation is driven by `snapshot_node_for_attr`
+                    // (handling descendants, sibling combinators, and `:has()`). Avoid forcing
+                    // `ALL_DAMAGE` or restyling parent/siblings so pure paint/class toggles skip
+                    // Taffy relayout, and skip Stylo entirely for unreferenced custom attributes.
+                    self.doc.snapshot_node_for_attr(node_id, &name.local);
+                    let node = &mut self.doc.nodes[node_id];
+                    if let Some(mut data) =
+                        node.try_stylo_element_data_mut().and_then(|s| s.get_mut())
+                    {
+                        if has_shadow {
+                            data.hint |= RestyleHint::restyle_subtree();
+                        } else {
+                            data.hint |= RestyleHint::RESTYLE_SELF;
+                        }
+                    }
+                    node.mark_damaged();
+                    node.mark_ancestors_dirty();
                 }
             }
+        }
 
-            // Mark ancestors dirty so the style traversal visits this subtree.
-            // Without this, the traversal may skip nodes with pending RestyleHint/damage
-            // because it uses dirty_descendants flags to determine which subtrees to visit.
-            self.doc.nodes[node_id].mark_ancestors_dirty();
+        let update_live_has = node_is_in_document
+            && (name.local == local_name!("id")
+                || name.local == local_name!("class")
+                || self
+                    .doc
+                    .live_has_attr_counts
+                    .contains_key(style::values::GenericAtomIdent::cast(&name.local)));
+        if update_live_has {
+            self.doc.note_live_has_tokens_for_node(node_id, false);
         }
 
         if name.local == local_name!("id") && node_is_in_document {
@@ -336,6 +498,19 @@ impl DocumentMutator<'_> {
         }
 
         element.attrs.set(name.clone(), value);
+        if name.local == local_name!("class") {
+            element.sync_classes_attr(Some(value));
+        }
+        if name.local == local_name!("id") {
+            element.id = Some(Atom::from(value));
+        }
+        if update_live_has {
+            self.doc.note_live_has_tokens_for_node(node_id, true);
+        }
+        let node = &mut self.doc.nodes[node_id];
+        let NodeData::Element(ref mut element) = node.data else {
+            return;
+        };
         if let Some(value) = checkable_value {
             element.attrs.set(crate::qual_name!("value"), &value);
         }
@@ -373,7 +548,7 @@ impl DocumentMutator<'_> {
         }
 
         if *attr == local_name!("id") {
-            element.id = Some(Atom::from(value))
+            element.id = Some(Atom::from(value));
         }
 
         if *attr == local_name!("value") {
@@ -448,21 +623,108 @@ impl DocumentMutator<'_> {
         if name.local == local_name!("open") && self.doc.nodes[node_id].is_modal_dialog() {
             self.doc.set_dialog_modal(node_id, false);
         }
+        let is_style_attr = name.local == local_name!("style");
+        if is_style_attr
+            && self.doc.nodes[node_id]
+                .element_data()
+                .is_some_and(|el| el.style_attr_dirty)
+        {
+            let guard = self.doc.guard.clone();
+            if let Some(el) = self.doc.nodes[node_id].element_data_mut() {
+                el.ensure_style_attr_serialized(&guard);
+            }
+        }
+        if self.doc.nodes[node_id]
+            .element_data()
+            .and_then(|el| el.attrs.iter().find(|a| a.name == name))
+            .is_none()
+        {
+            return;
+        }
+        let is_non_stylo_layout_attr = !is_style_attr
+            && (self.doc.nodes[node_id]
+                .element_data()
+                .is_some_and(|el| el.name.ns != markup5ever::ns!(html))
+                || matches!(
+                    name.local.as_ref(),
+                    "src"
+                        | "width"
+                        | "height"
+                        | "size"
+                        | "cols"
+                        | "rows"
+                        | "colspan"
+                        | "rowspan"
+                        | "value"
+                        | "type"
+                        | "min"
+                        | "max"
+                        | "step"
+                        | "checked"
+                        | "selected"
+                        | "open"
+                        | "disabled"
+                        | "hidden"
+                        | "placeholder"
+                        | "multiple"
+                        | "dir"
+                        | "align"
+                        | "valign"
+                        | "cellpadding"
+                        | "cellspacing"
+                        | "border"
+                ));
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
-            self.doc.snapshot_node(node_id);
-
-            let node = &mut self.doc.nodes[node_id];
-
-            if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
-                data.hint |= RestyleHint::restyle_subtree();
-                data.damage.insert(ALL_DAMAGE);
+            let has_shadow = self.doc.nodes[node_id].shadow_root_id().is_some();
+            if is_style_attr {
+                if self.doc.style_depends_on_attr(&name.local) {
+                    self.doc.snapshot_node_for_attr(node_id, &name.local);
+                }
+                let node = &mut self.doc.nodes[node_id];
+                node.mark_damaged();
+                node.mark_ancestors_dirty();
+            } else if is_non_stylo_layout_attr {
+                self.doc.snapshot_node_for_attr(node_id, &name.local);
+                let node = &mut self.doc.nodes[node_id];
+                if let Some(mut data) =
+                    node.try_stylo_element_data_mut().and_then(|s| s.get_mut())
+                {
+                    data.hint |= RestyleHint::restyle_subtree();
+                    data.damage.insert(ALL_DAMAGE);
+                }
+                node.mark_damaged();
+                node.mark_ancestors_dirty();
+            } else {
+                let is_id_or_class =
+                    name.local == local_name!("id") || name.local == local_name!("class");
+                if is_id_or_class || has_shadow || self.doc.style_depends_on_attr(&name.local) {
+                    self.doc.snapshot_node_for_attr(node_id, &name.local);
+                    let node = &mut self.doc.nodes[node_id];
+                    if let Some(mut data) =
+                        node.try_stylo_element_data_mut().and_then(|s| s.get_mut())
+                    {
+                        if has_shadow {
+                            data.hint |= RestyleHint::restyle_subtree();
+                        } else {
+                            data.hint |= RestyleHint::RESTYLE_SELF;
+                        }
+                    }
+                    node.mark_damaged();
+                    node.mark_ancestors_dirty();
+                }
             }
-            node.mark_damaged();
+        }
 
-            // Mark ancestors dirty so the style traversal visits this subtree.
-            // Without this, the traversal may skip nodes with pending RestyleHint/damage.
-            node.mark_ancestors_dirty();
+        let update_live_has = node_is_in_document
+            && (name.local == local_name!("id")
+                || name.local == local_name!("class")
+                || self
+                    .doc
+                    .live_has_attr_counts
+                    .contains_key(style::values::GenericAtomIdent::cast(&name.local)));
+        if update_live_has {
+            self.doc.note_live_has_tokens_for_node(node_id, false);
         }
 
         if name.local == local_name!("id") && node_is_in_document {
@@ -486,6 +748,9 @@ impl DocumentMutator<'_> {
         }
         let had_attr = removed_attr.is_some();
         if !had_attr {
+            if update_live_has {
+                self.doc.note_live_has_tokens_for_node(node_id, true);
+            }
             return;
         }
         self.mutations_occurred |= node_is_in_document;
@@ -507,7 +772,16 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("id") {
             element.id = None;
+        } else if name.local == local_name!("class") {
+            element.sync_classes_attr(None);
         }
+        if update_live_has {
+            self.doc.note_live_has_tokens_for_node(node_id, true);
+        }
+        let node = &mut self.doc.nodes[node_id];
+        let Some(element) = node.element_data_mut() else {
+            return;
+        };
 
         // As in `set_attribute`: taking one of these away can make the element
         // unfocusable again.
@@ -618,18 +892,49 @@ impl DocumentMutator<'_> {
     /// restyle. When `container_id` is a `ShadowRoot`, it owns the DOM child
     /// list while its shadow host owns the Stylo `ElementData` and layout box,
     /// so `RestyleDamage` and `RestyleHint` must be recorded on the host.
-    fn damage_container(&mut self, container_id: NodeId, restyle_subtree: bool) {
+    fn container_needs_child_restyle(
+        &self,
+        container_id: NodeId,
+        empty_toggled: bool,
+    ) -> RestyleHint {
+        let target_id = self.doc.nodes[container_id]
+            .shadow_host_id()
+            .unwrap_or(container_id);
+        let target = &self.doc.nodes[target_id];
+        if target.shadow_root_id().is_some() {
+            return RestyleHint::restyle_subtree();
+        }
+        let Some(el) = target.element_data() else {
+            return RestyleHint::empty();
+        };
+        let flags = el.selector_flags.get();
+        if flags.intersects(
+            ElementSelectorFlags::HAS_SLOW_SELECTOR
+                | ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS
+                | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH
+                | ElementSelectorFlags::HAS_SLOW_SELECTOR_NTH_OF
+                | ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR,
+        ) {
+            return RestyleHint::restyle_subtree();
+        }
+        if empty_toggled && flags.intersects(ElementSelectorFlags::HAS_EMPTY_SELECTOR) {
+            return RestyleHint::RESTYLE_SELF;
+        }
+        RestyleHint::empty()
+    }
+
+    fn damage_container(&mut self, container_id: NodeId, restyle_hint: RestyleHint) {
         let target_id = self.doc.nodes[container_id]
             .shadow_host_id()
             .unwrap_or(container_id);
         let target = &mut self.doc.nodes[target_id];
-        target.insert_damage(ALL_DAMAGE);
-        if restyle_subtree && target.flags.is_in_document() {
+        target.insert_damage(CONSTRUCT_BOX | RestyleDamage::RELAYOUT);
+        if !restyle_hint.is_empty() && target.flags.is_in_document() {
             if let Some(mut data) = target
                 .try_stylo_element_data_mut()
                 .and_then(|s| s.get_mut())
             {
-                data.hint |= RestyleHint::restyle_subtree();
+                data.hint |= restyle_hint;
             }
             // Mark ancestors dirty so the style traversal visits this subtree.
             // Use `container_id` so that a ShadowRoot also marks its host.
@@ -640,7 +945,12 @@ impl DocumentMutator<'_> {
     /// Remove the node from it's parent but don't drop it
     pub fn remove_node(&mut self, node_id: NodeId) {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        let orig_parent_id = self.doc.nodes[node_id].parent;
+        let orig_parent_was_non_empty = orig_parent_id
+            .filter(|_| node_is_in_document)
+            .map(|pid| self.doc.is_node_non_empty(pid));
         if node_is_in_document {
+            self.doc.selector_caches_nth_dirty = true;
             self.doc.invalidate_relative_tree_change(node_id, true);
         }
         // Process the subtree *before* severing the parent link so that
@@ -652,9 +962,26 @@ impl DocumentMutator<'_> {
 
         // Update child_idx values
         if let Some(parent_id) = node.parent.take() {
+            let parent_was_non_empty =
+                orig_parent_was_non_empty.unwrap_or_else(|| self.doc.is_node_non_empty(parent_id));
             self.mutations_occurred |= node_is_in_document;
             self.doc.nodes[parent_id].children.retain(|id| *id != node_id);
-            self.damage_container(parent_id, false);
+            self.doc
+                .note_live_has_non_empty_transition(parent_id, parent_was_non_empty);
+            let empty_toggled = parent_was_non_empty != self.doc.is_node_non_empty(parent_id);
+            if node_is_in_document {
+                self.doc.note_subtree_mutated_for_rel_match(
+                    Some(parent_id),
+                    node_id,
+                    empty_toggled,
+                );
+            }
+            let restyle = if node_is_in_document {
+                self.container_needs_child_restyle(parent_id, empty_toggled)
+            } else {
+                RestyleHint::empty()
+            };
+            self.damage_container(parent_id, restyle);
             // Mark ancestors dirty so the style traversal visits this subtree.
             self.doc.nodes[parent_id].mark_ancestors_dirty();
             self.doc.reconcile_select(parent_id);
@@ -674,7 +1001,10 @@ impl DocumentMutator<'_> {
         on_drop: &mut dyn FnMut(NodeId),
     ) -> Option<Node> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        let orig_parent_id = self.doc.nodes[node_id].parent;
         if node_is_in_document {
+            self.doc.selector_caches_nth_dirty = true;
+            self.doc.note_subtree_mutated_for_rel_match(orig_parent_id, node_id, false);
             self.doc.invalidate_relative_tree_change(node_id, true);
         }
         self.process_removed_subtree(node_id);
@@ -684,9 +1014,21 @@ impl DocumentMutator<'_> {
 
         // Update child_idx values
         if let Some(parent_id) = node.as_ref().and_then(|node| node.parent) {
+            let parent_was_non_empty = self.doc.is_node_non_empty(parent_id);
             self.doc.nodes[parent_id].children.retain(|id| *id != node_id);
-            // TODO: make this fine grained / conditional based on ElementSelectorFlags
-            self.damage_container(parent_id, true);
+            self.doc
+                .note_live_has_non_empty_transition(parent_id, parent_was_non_empty);
+            let empty_toggled = parent_was_non_empty != self.doc.is_node_non_empty(parent_id);
+            if node_is_in_document && empty_toggled {
+                self.doc.selector_caches_rel_match_dirty = true;
+            }
+            let restyle = if node_is_in_document {
+                self.container_needs_child_restyle(parent_id, empty_toggled)
+            } else {
+                RestyleHint::empty()
+            };
+            self.damage_container(parent_id, restyle);
+            self.doc.nodes[parent_id].mark_ancestors_dirty();
             self.doc.reconcile_select(parent_id);
             self.maybe_record_node(parent_id);
         }
@@ -698,13 +1040,25 @@ impl DocumentMutator<'_> {
         let parent_is_in_doc = self.doc.nodes[node_id].flags.is_in_document();
         if parent_is_in_doc {
             for child in &self.doc.nodes[node_id].children {
+                self.doc.selector_caches_nth_dirty = true;
+                self.doc.selector_caches_rel_match_dirty = true;
                 self.doc.invalidate_relative_tree_change(*child, true);
             }
         }
+        let parent_was_non_empty = parent_is_in_doc && self.doc.is_node_non_empty(node_id);
         let children = mem::take(&mut self.doc.nodes[node_id].children);
+        if parent_is_in_doc {
+            self.doc
+                .note_live_has_non_empty_transition(node_id, parent_was_non_empty);
+        }
         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
-        // TODO: make this fine grained / conditional based on ElementSelectorFlags
-        self.damage_container(node_id, true);
+        let restyle = if parent_is_in_doc {
+            self.container_needs_child_restyle(node_id, parent_was_non_empty)
+        } else {
+            RestyleHint::empty()
+        };
+        self.damage_container(node_id, restyle);
+        self.doc.nodes[node_id].mark_ancestors_dirty();
         for child_id in children {
             self.process_removed_subtree(child_id);
             let _ = self.doc.drop_node_ignoring_parent(child_id);
@@ -768,6 +1122,10 @@ impl DocumentMutator<'_> {
         for child_id in child_ids.iter().copied() {
             self.doc.focus_navigation_removing(child_id);
             if self.doc.nodes[child_id].flags.is_in_document() {
+                let old_p = self.doc.nodes[child_id].parent;
+                self.doc.selector_caches_nth_dirty = true;
+                self.doc
+                    .note_subtree_mutated_for_rel_match(old_p, child_id, false);
                 self.doc.invalidate_relative_tree_change(child_id, true);
             }
             let child = &mut self.doc.nodes[child_id];
@@ -777,19 +1135,57 @@ impl DocumentMutator<'_> {
                 continue;
             };
 
+            let old_parent_was_non_empty = self.doc.is_node_non_empty(old_parent_id);
             self.doc.nodes[old_parent_id]
                 .children
                 .retain(|id| *id != child_id);
-            // TODO: make this fine grained / conditional based on ElementSelectorFlags
-            self.damage_container(old_parent_id, child_was_in_doc);
+            self.doc
+                .note_live_has_non_empty_transition(old_parent_id, old_parent_was_non_empty);
+            let old_empty_toggled =
+                old_parent_was_non_empty != self.doc.is_node_non_empty(old_parent_id);
+            if child_was_in_doc && old_empty_toggled {
+                self.doc.selector_caches_rel_match_dirty = true;
+            }
+            let restyle_old = if child_was_in_doc {
+                self.container_needs_child_restyle(old_parent_id, old_empty_toggled)
+            } else {
+                RestyleHint::empty()
+            };
+            self.damage_container(old_parent_id, restyle_old);
+            self.doc.nodes[old_parent_id].mark_ancestors_dirty();
             self.maybe_record_node(old_parent_id);
         }
 
-        // TODO: make this fine grained / conditional based on ElementSelectorFlags
-        self.damage_container(parent_id, new_parent_is_in_document);
+        let new_parent_was_non_empty =
+            new_parent_is_in_document && self.doc.is_node_non_empty(parent_id);
         let new_parent = &mut self.doc.nodes[parent_id];
 
         insert_children_fn(new_parent, child_ids);
+        if new_parent_is_in_document {
+            self.doc
+                .note_live_has_non_empty_transition(parent_id, new_parent_was_non_empty);
+        }
+        let new_empty_toggled = new_parent_is_in_document
+            && (new_parent_was_non_empty != self.doc.is_node_non_empty(parent_id));
+        let restyle_new = if new_parent_is_in_document {
+            self.container_needs_child_restyle(parent_id, new_empty_toggled)
+        } else {
+            RestyleHint::empty()
+        };
+        self.damage_container(parent_id, restyle_new);
+        if new_parent_is_in_document {
+            self.doc.nodes[parent_id].set_dirty_descendants();
+            self.doc.nodes[parent_id].mark_ancestors_dirty();
+            if !restyle_new.contains(RestyleHint::RESTYLE_DESCENDANTS) {
+                for &child_id in child_ids {
+                    if self.doc.nodes[child_id].primary_styles().is_some() {
+                        self.doc.nodes[child_id]
+                            .set_restyle_hint(RestyleHint::restyle_subtree());
+                    }
+                }
+            }
+        }
+        let new_parent = &self.doc.nodes[parent_id];
         if let Some(index) = child_ids
             .first()
             .and_then(|id| new_parent.children.iter().position(|child| child == id))
@@ -816,6 +1212,13 @@ impl DocumentMutator<'_> {
                 self.process_removed_subtree(child_id);
             }
             if new_parent_is_in_document {
+                self.doc.selector_caches_nth_dirty = true;
+                self.doc.note_subtree_mutated_for_rel_match(
+                    Some(parent_id),
+                    child_id,
+                    new_empty_toggled,
+                );
+                self.doc.note_subtree_inserted_for_selector_caches(child_id);
                 self.doc.invalidate_relative_tree_change(child_id, false);
             }
             let checked: Vec<_> =
@@ -1056,9 +1459,16 @@ impl<'doc> DocumentMutator<'doc> {
 
     fn process_added_subtree(&mut self, node_id: NodeId) {
         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
-            let node = &mut doc.nodes[node_id];
-            node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
-            node.insert_damage(ALL_DAMAGE);
+            let was_in_doc = doc.nodes[node_id].flags.is_in_document();
+            {
+                let node = &mut doc.nodes[node_id];
+                node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
+                node.insert_damage(ALL_DAMAGE);
+            }
+            if !was_in_doc {
+                doc.note_live_has_tokens_for_node(node_id, true);
+            }
+            let node = &doc.nodes[node_id];
 
             // If the node has an "id" attribute, store it in the ID map.
             if let Some(id_attr) = node.attr(local_name!("id")).map(ToString::to_string) {
@@ -1121,6 +1531,10 @@ impl<'doc> DocumentMutator<'doc> {
         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
             if doc.nodes[node_id].is_modal_dialog() {
                 doc.set_dialog_modal(node_id, false);
+            }
+            let was_in_doc = doc.nodes[node_id].flags.is_in_document();
+            if was_in_doc {
+                doc.note_live_has_tokens_for_node(node_id, false);
             }
             doc.nodes[node_id]
                 .flags
@@ -1301,6 +1715,7 @@ impl<'doc> DocumentMutator<'doc> {
 
         self.doc.nodes_to_stylesheet.remove(&node_id);
         self.doc.stylesheet_generation += 1;
+        self.doc.stylist_dirty = true;
         drop(guard);
         self.doc.invalidate_shadow_styles();
     }

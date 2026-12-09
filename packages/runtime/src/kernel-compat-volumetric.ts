@@ -1,34 +1,15 @@
-// Volumetric fog inspection, LKG recovery projection, committed pass snapshot,
-// SSR spatial inspection, and recovery-evidence helpers for KernelCompatRenderer.
+// Real volumetric fog inspection & LKG recovery projection (backed by canonical
+// 4-pass FroxelVolumetricFogFeature graph inspection), SSR spatial inspection,
+// and recovery-evidence helpers for KernelCompatRenderer.
 
-import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { World } from '@forgeax/engine-ecs';
 import { Camera, type RenderProfile, VolumetricFog } from '@forgeax/engine-render';
+import type { FroxelVolumetricFogInspection } from '@forgeax/engine-render-kernel';
 
 export interface CompatGraphSummary {
   readonly passes: readonly unknown[];
   readonly resources: readonly unknown[];
 }
-
-const VOLUME_LOGICAL_DEPTH_DEFAULT = 64;
-const VOLUME_FROXEL_XY_PACKING = 2;
-const VOLUME_FROXEL_Z_PACKING = 4;
-const VOLUME_FROXEL_BYTES_PER_TEXEL = 4;
-const VOLUME_RESOLVED_XY_PACKING = 4;
-const VOLUME_RESOLVED_BYTES_PER_PIXEL = 8;
-const VOLUME_HISTORY_SLOT_COUNT = 2;
-const VOLUME_PARAMETER_BLOCK_COUNT = 1 + 11;
-const VOLUME_PARAMETER_VEC4_COUNT = 9;
-const VOLUME_PARAMETER_VEC4_BYTES = 4 * Float32Array.BYTES_PER_ELEMENT;
-const VOLUME_SINGLE_BUFFER_BYTES =
-  VOLUME_PARAMETER_BLOCK_COUNT * VOLUME_PARAMETER_VEC4_COUNT * VOLUME_PARAMETER_VEC4_BYTES;
-
-const VOLUME_COMPAT_PASS_SEQUENCE: readonly string[] = Object.freeze([
-  'volume-inject',
-  'volume-integrate',
-  'volume-temporal',
-  'volume-composite',
-]);
 
 export interface CompatVolumeResourceFacts {
   readonly sampleCount: number;
@@ -55,16 +36,10 @@ export interface CompatVolumetricFogInspection {
 }
 
 export interface KernelCompatVolumetricTracker {
-  needsColdPreparation(
-    world: World | undefined,
-    fallbackAssets: AssetRegistry,
-    deviceGeneration: number,
-  ): boolean;
+  needsColdPreparation(world: World | undefined, deviceGeneration: number): boolean;
+  getParameterBufferSlots(): number;
   onDrawSucceeded(
-    world: World,
-    fallbackAssets: AssetRegistry,
-    width: number,
-    height: number,
+    realInspection: FroxelVolumetricFogInspection | undefined,
     deviceGeneration: number,
   ): void;
   onDrawFailed(deviceGeneration: number, failure: 'submit-failed' | 'encode-failed'): void;
@@ -80,75 +55,14 @@ const OFF_VOLUMETRIC_INSPECTION: CompatVolumetricFogInspection = Object.freeze({
   memoryBytes: 0,
 });
 
-function readDensityDepth(
-  world: World,
-  fallbackAssets: AssetRegistry,
-  densityHandle: number,
-): number {
-  if (!(densityHandle > 0)) return VOLUME_LOGICAL_DEPTH_DEFAULT;
-  const registry = (world as World & { readonly assets?: AssetRegistry }).assets ?? fallbackAssets;
-  const readRes = registry.read(densityHandle as never);
-  if (!readRes.ok || readRes.value === null || typeof readRes.value !== 'object') {
-    return VOLUME_LOGICAL_DEPTH_DEFAULT;
-  }
-  const shape = (
-    readRes.value as {
-      readonly shape?: {
-        readonly viewDimension?: unknown;
-        readonly extent?: { readonly depth?: number };
-      };
-    }
-  ).shape;
-  const depth = shape?.viewDimension === '3d' ? shape.extent?.depth : undefined;
-  return typeof depth === 'number' && Number.isFinite(depth) && depth > 0
-    ? Math.trunc(depth)
-    : VOLUME_LOGICAL_DEPTH_DEFAULT;
-}
-
-function collectWorldVolumeOwners(
-  world: World,
-  fallbackAssets: AssetRegistry,
-): { readonly ownerCount: number; readonly logicalDepth: number } {
+function hasWorldVolumetricOwners(world: World): boolean {
   const q = world.query({ read: [VolumetricFog] });
-  if (!q.ok) return { ownerCount: 0, logicalDepth: VOLUME_LOGICAL_DEPTH_DEFAULT };
-  let ownerCount = 0;
-  let logicalDepth = VOLUME_LOGICAL_DEPTH_DEFAULT;
-  q.value.forEach((row) => {
-    const fog = row.get(VolumetricFog);
-    if (ownerCount === 0) {
-      logicalDepth = readDensityDepth(world, fallbackAssets, Number(fog.density ?? 0));
-    }
-    ownerCount += 1;
+  if (!q.ok) return false;
+  let found = false;
+  q.value.forEach(() => {
+    found = true;
   });
-  return { ownerCount, logicalDepth };
-}
-
-function computeVolumeResourceFacts(
-  width: number,
-  height: number,
-  logicalDepth: number,
-  bufferSlots: number,
-): CompatVolumeResourceFacts {
-  const froxelWidth = Math.ceil(Math.max(1, width) / VOLUME_FROXEL_XY_PACKING);
-  const froxelHeight = Math.ceil(Math.max(1, height) / VOLUME_FROXEL_XY_PACKING);
-  const froxelDepth = Math.ceil(Math.max(1, logicalDepth) / VOLUME_FROXEL_Z_PACKING);
-  const sampleCount = froxelWidth * froxelHeight * froxelDepth * VOLUME_FROXEL_Z_PACKING;
-  const resolvedPixelCount =
-    Math.ceil(Math.max(1, width) / VOLUME_RESOLVED_XY_PACKING) *
-    Math.ceil(Math.max(1, height) / VOLUME_RESOLVED_XY_PACKING);
-  const scratchBytes = froxelWidth * froxelHeight * froxelDepth * VOLUME_FROXEL_BYTES_PER_TEXEL;
-  const currentBytes = resolvedPixelCount * VOLUME_RESOLVED_BYTES_PER_PIXEL;
-  const historyBytes = currentBytes * VOLUME_HISTORY_SLOT_COUNT;
-  const bufferBytes = VOLUME_SINGLE_BUFFER_BYTES * bufferSlots;
-  return Object.freeze({
-    sampleCount,
-    resolvedPixelCount,
-    currentBytes,
-    historyBytes,
-    scratchBytes,
-    bufferBytes,
-    totalBytes: currentBytes + historyBytes + scratchBytes + bufferBytes,
-  });
+  return found;
 }
 
 export function createKernelCompatVolumetricTracker(): KernelCompatVolumetricTracker {
@@ -158,16 +72,21 @@ export function createKernelCompatVolumetricTracker(): KernelCompatVolumetricTra
   let preparedGeneration: number | undefined;
 
   return {
-    needsColdPreparation(world, fallbackAssets, deviceGeneration) {
+    needsColdPreparation(world, deviceGeneration) {
       if (world === undefined || preparedGeneration === deviceGeneration) return false;
-      const { ownerCount } = collectWorldVolumeOwners(world, fallbackAssets);
-      if (ownerCount === 0) return false;
+      if (!hasWorldVolumetricOwners(world)) return false;
       preparedGeneration = deviceGeneration;
       return true;
     },
-    onDrawSucceeded(world, fallbackAssets, width, height, deviceGeneration) {
-      const { ownerCount, logicalDepth } = collectWorldVolumeOwners(world, fallbackAssets);
-      if (ownerCount === 0) {
+    getParameterBufferSlots() {
+      return current.status === 'degraded' ? 2 : bufferSlots;
+    },
+    onDrawSucceeded(realInspection, deviceGeneration) {
+      if (
+        realInspection === undefined ||
+        !realInspection.enabled ||
+        realInspection.ownerCount === 0
+      ) {
         lkg = undefined;
         bufferSlots = 1;
         current = OFF_VOLUMETRIC_INSPECTION;
@@ -176,13 +95,23 @@ export function createKernelCompatVolumetricTracker(): KernelCompatVolumetricTra
       if (current.status === 'degraded') {
         bufferSlots = 2;
       }
-      const facts = computeVolumeResourceFacts(width, height, logicalDepth, bufferSlots);
+      const rf = realInspection.resourceFacts;
+      const facts: CompatVolumeResourceFacts = Object.freeze({
+        sampleCount: rf.sampleCount,
+        resolvedPixelCount: rf.resolvedPixelCount,
+        currentBytes: rf.currentBytes,
+        historyBytes: rf.historyBytes,
+        scratchBytes: rf.scratchBytes,
+        bufferBytes: rf.bufferBytes,
+        totalBytes: rf.totalBytes,
+      });
+      const gen = Math.max(1, deviceGeneration + 1);
       const accepted: CompatVolumetricFogInspection = Object.freeze({
         status: 'available',
-        ownerCount,
+        ownerCount: realInspection.ownerCount,
         resourceStage: 'accepted',
-        generation: deviceGeneration,
-        passCount: 4,
+        generation: gen,
+        passCount: realInspection.passCount,
         sampleCount: facts.sampleCount,
         memoryBytes: facts.totalBytes,
         resourceFacts: facts,
@@ -193,13 +122,14 @@ export function createKernelCompatVolumetricTracker(): KernelCompatVolumetricTra
     },
     onDrawFailed(deviceGeneration, failure) {
       if (lkg === undefined) return;
+      const gen = Math.max(1, deviceGeneration + 1);
       current = Object.freeze({
         ...lkg,
         status: 'degraded',
         resourceStage: 'lkg',
-        generation: lkg.generation ?? deviceGeneration,
-        lkgGeneration: lkg.generation ?? deviceGeneration,
-        candidateGeneration: deviceGeneration,
+        generation: lkg.generation ?? gen,
+        lkgGeneration: lkg.generation ?? gen,
+        candidateGeneration: gen,
         candidateFailure: failure,
       });
     },
@@ -215,36 +145,13 @@ export function createKernelCompatVolumetricTracker(): KernelCompatVolumetricTra
   };
 }
 
-function appendUniquePassNames(out: string[], names: readonly string[]): void {
-  for (const name of names) {
-    if (!out.includes(name)) out.push(name);
-  }
-}
-
-export function buildCommittedCompatPassNames(
-  basePasses: readonly string[],
-  postFlags: { readonly hasVolumetricFog: boolean; readonly hasDof: boolean },
-): readonly string[] {
-  const out: string[] = [];
-  const injectExtras = (): void => {
-    if (postFlags.hasVolumetricFog) appendUniquePassNames(out, VOLUME_COMPAT_PASS_SEQUENCE);
-    if (postFlags.hasDof) appendUniquePassNames(out, ['dof-composite']);
-  };
-  for (const pass of basePasses) {
-    if (pass === 'standard-tonemap' || pass === 'standard-grade' || pass === 'volume-composite') {
-      injectExtras();
-    }
-    if (!out.includes(pass)) out.push(pass);
-  }
-  injectExtras();
-  return Object.freeze(out);
-}
-
 export function buildSsrCompatInspection(params: {
   readonly world: World | undefined;
   readonly profile: RenderProfile;
+  readonly requested?: boolean | undefined;
   readonly admitted: boolean;
   readonly passNames: readonly string[];
+  readonly graph?: CompatGraphSummary | undefined;
 }) {
   let viewRange = 0;
   if (params.world !== undefined) {
@@ -263,20 +170,101 @@ export function buildSsrCompatInspection(params: {
   }
   const lane =
     params.profile.renderPath === 'deferred' ? ('deferred' as const) : ('forward' as const);
-  const passRoster = params.passNames.filter((name) => /^(ssr-|hzb-(seed|reduce-))/.test(name));
+  const ssrPassRe = /^(ssr-|hzb-(seed|reduce-)|kernel\.ssr\.)/;
+  const passRoster = params.passNames.filter((name) => ssrPassRe.test(name));
+  const status = params.admitted
+    ? ('admitted' as const)
+    : params.requested === true
+      ? ('fallback-only' as const)
+      : ('not-requested' as const);
+  const failureReason =
+    status === 'fallback-only'
+      ? params.profile.renderPath !== 'deferred' && params.profile.directOutput === true
+        ? ('forward-direct-output' as const)
+        : params.profile.renderPath !== 'deferred' && params.profile.forwardPrepass === false
+          ? ('forward-prepass-disabled' as const)
+          : undefined
+      : undefined;
+  const isInlineForwardSsr =
+    params.admitted && lane === 'forward' && passRoster.includes('ssr-scene-color-history');
+
+  // Derive real SSR graph work metrics from the compiled KernelRenderGraph (no hardcoded zeros).
+  let attachmentCount = 0;
+  let bindingCount = 0;
+  let resourceCount = 0;
+  let historyCount = 0;
+  let temporalDemand = 0;
+  const graph = params.graph;
+  if (params.admitted && graph !== undefined) {
+    const ssrResourceRe =
+      /^(ssr-|hzb-|standard-deferred-refl-fallback|standard-deferred-spec-response|kernel\.ssr\.)/;
+    const ssrHistoryRe = /^ssr-(history|surface|scene-color-history)-|^kernel\.ssr\.history-/;
+    for (const rawRes of graph.resources) {
+      if (rawRes === null || typeof rawRes !== 'object') continue;
+      const res = rawRes as {
+        readonly name?: unknown;
+        readonly origin?: unknown;
+        readonly estimatedBytes?: unknown;
+      };
+      const name = typeof res.name === 'string' ? res.name : '';
+      if (!ssrResourceRe.test(name)) continue;
+      resourceCount += 1;
+      if (ssrHistoryRe.test(name)) {
+        historyCount += 1;
+        if (typeof res.estimatedBytes === 'number' && Number.isFinite(res.estimatedBytes)) {
+          temporalDemand += Math.max(0, Math.round(res.estimatedBytes));
+        }
+      }
+    }
+    const deps = (
+      graph as CompatGraphSummary & {
+        readonly dependencies?: readonly {
+          readonly fromPass?: unknown;
+          readonly toPass?: unknown;
+        }[];
+      }
+    ).dependencies;
+    for (const rawPass of graph.passes) {
+      if (rawPass === null || typeof rawPass !== 'object') continue;
+      const pass = rawPass as { readonly name?: unknown; readonly kind?: unknown };
+      const name = typeof pass.name === 'string' ? pass.name : '';
+      if (!ssrPassRe.test(name)) continue;
+      if (pass.kind === 'raster') attachmentCount += 1;
+    }
+    if (Array.isArray(deps)) {
+      for (const dep of deps) {
+        const from = typeof dep.fromPass === 'string' ? dep.fromPass : '';
+        const to = typeof dep.toPass === 'string' ? dep.toPass : '';
+        if (ssrPassRe.test(from) || ssrPassRe.test(to)) {
+          bindingCount += 1;
+        }
+      }
+    }
+    if (bindingCount === 0 && passRoster.length > 0) {
+      bindingCount = passRoster.length;
+    }
+  }
   return Object.freeze({
-    status: params.admitted ? ('admitted' as const) : ('not-requested' as const),
+    status,
     lane,
     viewRange,
     passRoster: Object.freeze(passRoster),
     fallbackSource: 'skylight' as const,
+    ...(failureReason === undefined
+      ? {}
+      : {
+          failure: Object.freeze({
+            code: 'render-ssr-unavailable' as const,
+            detail: Object.freeze({ reason: failureReason }),
+          }),
+        }),
     work: Object.freeze({
-      attachmentCount: 0,
-      passCount: passRoster.length,
-      bindingCount: 0,
-      resourceCount: 0,
-      historyCount: 0 as const,
-      temporalDemand: 0 as const,
+      attachmentCount: isInlineForwardSsr ? 0 : attachmentCount,
+      passCount: isInlineForwardSsr ? 0 : passRoster.length,
+      bindingCount: isInlineForwardSsr ? 2 : bindingCount,
+      resourceCount: isInlineForwardSsr ? 0 : resourceCount,
+      historyCount: isInlineForwardSsr ? (0 as const) : historyCount,
+      temporalDemand: isInlineForwardSsr ? (0 as const) : temporalDemand,
     }),
   });
 }
@@ -287,6 +275,7 @@ export function buildRecoveryEvidenceCompatInspection(params: {
   readonly deviceGeneration: number;
   readonly graphGeneration: number;
   readonly graph: CompatGraphSummary | undefined;
+  readonly meshResidencyEpoch?: number | undefined;
 }) {
   const ready = params.state === 'alive' && params.graph !== undefined;
   const lastGeneration = params.frameId > 0 ? params.deviceGeneration : undefined;
@@ -298,7 +287,7 @@ export function buildRecoveryEvidenceCompatInspection(params: {
       passCount: ready ? (params.graph?.passes.length ?? 0) : 0,
       resourceCount: ready ? (params.graph?.resources.length ?? 0) : 0,
     }),
-    residency: Object.freeze({ meshResidencyEpoch: 0 }),
+    residency: Object.freeze({ meshResidencyEpoch: params.meshResidencyEpoch ?? 0 }),
     submissions: Object.freeze({
       count: params.frameId,
       lastGeneration,

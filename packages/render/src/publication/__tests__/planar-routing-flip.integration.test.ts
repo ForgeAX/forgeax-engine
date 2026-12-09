@@ -2,7 +2,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { createMaterialProgramSetDigest } from '@forgeax/engine-pack';
-import { RhiNullAdapter } from '@forgeax/engine-rhi-null';
+import { RhiNullAdapter } from '@forgeax/engine-rhi-debug/null-adapter';
 import { Transform } from '@forgeax/engine-scene';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import type { MaterialAsset, MaterialPass } from '@forgeax/engine-types';

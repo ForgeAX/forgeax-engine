@@ -3,7 +3,7 @@ import { maxOf } from './arrays';
 import { TriangleBvh } from './compute/bvh';
 import { cos, hypot3, sin } from './dmath';
 import { invalidArgument, type ModelingError, modelingError, modelingFailure } from './errors';
-import { occlusionFaces } from './face-triangles';
+import { localFaceTriangles, occlusionFaces } from './face-triangles';
 import {
   type Axis,
   axisVector,
@@ -1490,6 +1490,16 @@ export const faceSel = {
   hidden(): FaceSelector {
     return new Selector('face', 'hidden()', (mesh) => hiddenFaces(mesh));
   },
+  /**
+   * Faces that lie wholly inside another closed part: the points just outside the face at its
+   * centroid and near each corner are all enclosed by a closed connected part the face does
+   * not belong to (ray-crossing parity). Stricter than `hidden()`: a face that is merely
+   * covered, or seen only through a gap, is not selected, so deleting the selection cannot
+   * change what any view shows. Open parts enclose nothing.
+   */
+  enclosed(): FaceSelector {
+    return new Selector('face', 'enclosed()', (mesh) => enclosedFaces(mesh));
+  },
 };
 
 /** Edge selector constructors. */
@@ -1612,6 +1622,200 @@ const OCCLUSION_DIRECTIONS: readonly Tuple3[] = (() => {
 const OCCLUSION_FACING = 0.15;
 /** Ray origin lift off the face, over the model's bounding diagonal. */
 const OCCLUSION_LIFT = 1e-5;
+
+/** Parity ray for `enclosed()`: skewed off every axis and diagonal so it does not run along faces of boxes. */
+const ENCLOSURE_RAY: Tuple3 = normalize([0.8017, 0.5345, 0.2673]);
+/** Barycentric margin of the surface-meets-face test, so a face that only touches a shell is kept. */
+const ENCLOSURE_MARGIN = 1e-7;
+
+function enclosedFaces(mesh: EditMesh): number[] {
+  const faces = mesh.faces();
+  const { positions, indices, lo, hi } = occlusionFaces(mesh, faces);
+  if (indices.length === 0) return [];
+  // Connected parts over shared vertices; a part with a boundary edge is open and encloses nothing.
+  const parent = Int32Array.from({ length: mesh.vertexHighWater }, (_, i) => i);
+  const find = (a: number) => indexRoot(parent, a);
+  for (const f of faces) {
+    const vertices = mesh.faceVertices(f);
+    const root = find(vertices[0] as number);
+    for (let k = 1; k < vertices.length; k++) parent[find(vertices[k] as number)] = root;
+  }
+  const partOf = (f: number) => find(mesh.faceVertices(f)[0] as number);
+  const open = new Set<number>();
+  for (const e of mesh.edges()) {
+    const f = mesh.hFace[e * 2] as number;
+    const g = mesh.hFace[e * 2 + 1] as number;
+    if (f === NONE && g !== NONE) open.add(partOf(g));
+    else if (g === NONE && f !== NONE) open.add(partOf(f));
+  }
+  // Triangles and bounds per closed part. The count below visits every triangle of a candidate part:
+  // stepping a nearest-hit query along the ray would drop one of two coincident faces (a cab standing
+  // on a body's deck meets it at the same distance), and one dropped crossing flips the parity.
+  const shells = new Map<number, { triangles: number[]; lo: Tuple3; hi: Tuple3 }>();
+  /** First triangle and triangle count of each face in the snapshot. */
+  const span = new Map<number, readonly [number, number]>();
+  let triangle = 0;
+  for (const f of faces) {
+    const part = partOf(f);
+    // The snapshot skips a face it cannot triangulate: its part has a hole for the parity count and encloses nothing.
+    const local = localFaceTriangles(mesh, mesh.faceVertices(f), 'vertex');
+    if (local === undefined) {
+      open.add(part);
+      continue;
+    }
+    let shell = shells.get(part);
+    if (shell === undefined) {
+      shell = {
+        triangles: [],
+        lo: [Infinity, Infinity, Infinity],
+        hi: [-Infinity, -Infinity, -Infinity],
+      };
+      shells.set(part, shell);
+    }
+    span.set(f, [triangle, local.length / 3]);
+    for (let i = 0; i < local.length; i += 3) shell.triangles.push(triangle++);
+    for (const v of mesh.faceVertices(f))
+      for (let k = 0; k < 3; k++) {
+        const x = mesh.pos[3 * v + k] as number;
+        if (x < (shell.lo[k] as number)) shell.lo[k] = x;
+        if (x > (shell.hi[k] as number)) shell.hi[k] = x;
+      }
+  }
+  for (const part of open) shells.delete(part);
+  const lift = OCCLUSION_LIFT * Math.max(1e-9, hypot3(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]));
+  const [dx, dy, dz] = ENCLOSURE_RAY;
+  const at = (i: number, k: number) => positions[3 * (indices[i] as number) + k] as number;
+  /** Crossings of the parity ray from `o` with one shell (Moeller-Trumbore, forward hits only). */
+  const crossings = (o: readonly number[], triangles: readonly number[]): number => {
+    let count = 0;
+    for (const t of triangles) {
+      const i = 3 * t;
+      const ax = at(i, 0),
+        ay = at(i, 1),
+        az = at(i, 2);
+      const e1x = at(i + 1, 0) - ax,
+        e1y = at(i + 1, 1) - ay,
+        e1z = at(i + 1, 2) - az;
+      const e2x = at(i + 2, 0) - ax,
+        e2y = at(i + 2, 1) - ay,
+        e2z = at(i + 2, 2) - az;
+      const hx = dy * e2z - dz * e2y,
+        hy = dz * e2x - dx * e2z,
+        hz = dx * e2y - dy * e2x;
+      const det = e1x * hx + e1y * hy + e1z * hz;
+      if (Math.abs(det) < 1e-300) continue;
+      const sx = (o[0] as number) - ax,
+        sy = (o[1] as number) - ay,
+        sz = (o[2] as number) - az;
+      const u = (sx * hx + sy * hy + sz * hz) / det;
+      if (u < 0 || u > 1) continue;
+      const qx = sy * e1z - sz * e1y,
+        qy = sz * e1x - sx * e1z,
+        qz = sx * e1y - sy * e1x;
+      const v = (dx * qx + dy * qy + dz * qz) / det;
+      if (v < 0 || u + v > 1) continue;
+      if ((e2x * qx + e2y * qy + e2z * qz) / det > 0) count++;
+    }
+    return count;
+  };
+  /** Whether the segment p to q meets the triangle a, b, c (ends and rims included, with a small margin). */
+  const meets = (
+    p: readonly number[],
+    q: readonly number[],
+    a: readonly number[],
+    b: readonly number[],
+    c: readonly number[],
+  ): boolean => {
+    const sx = (q[0] as number) - (p[0] as number),
+      sy = (q[1] as number) - (p[1] as number),
+      sz = (q[2] as number) - (p[2] as number);
+    const e1x = (b[0] as number) - (a[0] as number),
+      e1y = (b[1] as number) - (a[1] as number),
+      e1z = (b[2] as number) - (a[2] as number);
+    const e2x = (c[0] as number) - (a[0] as number),
+      e2y = (c[1] as number) - (a[1] as number),
+      e2z = (c[2] as number) - (a[2] as number);
+    const hx = sy * e2z - sz * e2y,
+      hy = sz * e2x - sx * e2z,
+      hz = sx * e2y - sy * e2x;
+    const det = e1x * hx + e1y * hy + e1z * hz;
+    if (Math.abs(det) < 1e-300) return false;
+    const tx = (p[0] as number) - (a[0] as number),
+      ty = (p[1] as number) - (a[1] as number),
+      tz = (p[2] as number) - (a[2] as number);
+    const u = (tx * hx + ty * hy + tz * hz) / det;
+    if (u < -ENCLOSURE_MARGIN || u > 1 + ENCLOSURE_MARGIN) return false;
+    const qx = ty * e1z - tz * e1y,
+      qy = tz * e1x - tx * e1z,
+      qz = tx * e1y - ty * e1x;
+    const v = (sx * qx + sy * qy + sz * qz) / det;
+    if (v < -ENCLOSURE_MARGIN || u + v > 1 + ENCLOSURE_MARGIN) return false;
+    const t = (e2x * qx + e2y * qy + e2z * qz) / det;
+    return t >= -ENCLOSURE_MARGIN && t <= 1 + ENCLOSURE_MARGIN;
+  };
+  const corner = (i: number): Tuple3 => [at(i, 0), at(i, 1), at(i, 2)];
+  return faces.filter((f) => {
+    const own = partOf(f);
+    const tris = span.get(f);
+    if (tris === undefined) return false;
+    const n = faceNormal(mesh, f);
+    const c = faceCentroid(mesh, f);
+    const o = [c[0] + n[0] * lift, c[1] + n[1] * lift, c[2] + n[2] * lift];
+    // The face, lifted off its own surface, as triangles with their bounds.
+    const mine: Tuple3[] = [];
+    const flo = [Infinity, Infinity, Infinity];
+    const fhi = [-Infinity, -Infinity, -Infinity];
+    for (let i = 3 * tris[0]; i < 3 * (tris[0] + tris[1]); i++) {
+      const p: Tuple3 = [at(i, 0) + n[0] * lift, at(i, 1) + n[1] * lift, at(i, 2) + n[2] * lift];
+      mine.push(p);
+      for (let k = 0; k < 3; k++) {
+        if ((p[k] as number) < (flo[k] as number)) flo[k] = p[k] as number;
+        if ((p[k] as number) > (fhi[k] as number)) fhi[k] = p[k] as number;
+      }
+    }
+    for (const [part, shell] of shells) {
+      if (part === own) continue;
+      // Wholly inside this shell: the face's bounds lie in the shell's, one point of the face is inside it,
+      // and the shell's surface nowhere meets the face. Sampling the centroid and corners alone took a wide
+      // ledge whose samples all stood under walls while the floor between them was in view.
+      if (
+        [0, 1, 2].some(
+          (k) =>
+            (flo[k] as number) < (shell.lo[k] as number) ||
+            (fhi[k] as number) > (shell.hi[k] as number),
+        )
+      )
+        continue;
+      if (crossings(o, shell.triangles) % 2 === 0) continue;
+      let cut = false;
+      for (const t of shell.triangles) {
+        const [a, b, d] = [corner(3 * t), corner(3 * t + 1), corner(3 * t + 2)];
+        if (
+          [0, 1, 2].some(
+            (k) =>
+              Math.max(a[k] as number, b[k] as number, d[k] as number) <
+                (flo[k] as number) - lift ||
+              Math.min(a[k] as number, b[k] as number, d[k] as number) > (fhi[k] as number) + lift,
+          )
+        )
+          continue;
+        for (let j = 0; j < mine.length && !cut; j += 3) {
+          const [p, q, r] = [mine[j] as Tuple3, mine[j + 1] as Tuple3, mine[j + 2] as Tuple3];
+          cut =
+            meets(a, b, p, q, r) ||
+            meets(b, d, p, q, r) ||
+            meets(d, a, p, q, r) ||
+            meets(p, q, a, b, d) ||
+            meets(q, r, a, b, d) ||
+            meets(r, p, a, b, d);
+        }
+        if (cut) break;
+      }
+      if (!cut) return true;
+    }
+    return false;
+  });
+}
 
 function hiddenFaces(mesh: EditMesh): number[] {
   const faces = mesh.faces();

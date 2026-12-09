@@ -51,7 +51,6 @@
     "@codemirror/view": "^6.43.4",
     "@forgeax/engine-naga": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/view-components": "workspace:*",
     "@lezer/highlight": "^1.2.3",

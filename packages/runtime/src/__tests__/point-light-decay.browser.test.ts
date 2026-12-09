@@ -12,8 +12,7 @@ import {
   VolumetricFog,
   VolumetricFogSamplingValue,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
@@ -21,6 +20,7 @@ import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { compactTape } from './compact-tape.fixture';
 import { luminanceRgba16f } from './contact-shadow.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { testAssets } from './helpers/runtime-assets';
 import { collectWebGpuValidationErrors } from './webgpu-validation.fixture';
 
@@ -55,16 +55,13 @@ it.each([
     const canvas = document.createElement('canvas');
     canvas.width = canvas.height = 64;
     document.body.append(canvas);
-    const recorder = attachRecorder(webgpu).unwrap();
+    const recording = recordKernelDevice(canvas);
     const identity = { source: 'point-decay', epoch: 1 };
     const validation = collectWebGpuValidationErrors();
     const { renderer, assets } = value(
       await createKernelCompatRenderer(canvas, {
-        rhi: recorder.backend.rhi,
+        ...recording.options,
         ...(mode === 'publication' ? { publicationSource: identity } : {}),
-        rhiInstrumentation: {
-          resolveSurfaceDevice: recorder.backend.unwrapDeviceForSurface,
-        },
         bundler: { shaderManifestUrl: '/shaders/manifest.json' },
       }),
     );
@@ -154,8 +151,8 @@ it.each([
     const draw = async (observe: boolean) => {
       world.update(1 / 60).unwrap();
       propagateTransforms(world).unwrap();
-      const pending = observe ? recorder.captureFrame() : undefined;
-      if (pending) (await recorder.frameBoundary()).unwrap();
+      const pending = observe ? recording.recorder.captureFrame() : undefined;
+      if (pending) (await recording.recorder.frameBoundary()).unwrap();
       let recycling: Promise<void> | undefined;
       const receipt = await completeReadyFrame(
         () => {
@@ -198,7 +195,7 @@ it.each([
         if (mode === 'volume') value(await renderer.observe(receipt, { include: ['linear-hdr'] }));
         return undefined;
       }
-      (await recorder.frameBoundary()).unwrap();
+      (await recording.recorder.frameBoundary()).unwrap();
       const tape = (await pending).unwrap();
       const decoded = decodeTape(tape.bytes).unwrap();
       const model = buildFrameModel(decoded);
@@ -270,7 +267,7 @@ it.each([
       testAssets(world).release(material).unwrap();
       if (density !== undefined) testAssets(world).release(density).unwrap();
       value(await renderer.dispose());
-      (await recorder.dispose()).unwrap();
+      await recording.dispose();
       canvas.remove();
     }
   },

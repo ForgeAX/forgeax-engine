@@ -1,5 +1,5 @@
 import { World } from '@forgeax/engine-ecs';
-import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { createPrimitiveMesh, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
 import {
   Camera,
   CapsuleShadow,
@@ -13,6 +13,7 @@ import {
   VisibilityStateValue,
 } from '@forgeax/engine-render';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
+import { Skin } from '@forgeax/engine-skinning';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 
@@ -89,11 +90,42 @@ describe('Module 1 Wave M1-B: real Dawn GPU diagnostics parity on KernelCompatRe
       const world = new World({ assets });
       registerPropagateTransforms(world);
 
-      const cube = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
+      const rawCube = createPrimitiveMesh('cube').unwrap();
+      const cube = assets.create(rawCube).unwrap();
+      const posAttr = rawCube.attributes.position;
+      const vCount = posAttr instanceof Float32Array ? posAttr.length / 3 : 24;
+      const skinnedAttrs = {
+        ...rawCube.attributes,
+        skinIndex: new Uint16Array(vCount * 4),
+        skinWeight: Float32Array.from({ length: vCount * 4 }, (_, i) => (i % 4 === 0 ? 1 : 0)),
+      };
+      const skinnedCube = assets
+        .create({
+          ...rawCube,
+          attributes: skinnedAttrs,
+          vertices: packInterleavedVertexAttributes(skinnedAttrs, vCount).unwrap().vertices,
+        })
+        .unwrap();
+      const ibm = new Float32Array(16);
+      ibm[0] = ibm[5] = ibm[10] = ibm[15] = 1;
+      const skeleton = assets
+        .create({
+          kind: 'skeleton',
+          jointCount: 1,
+          inverseBindMatrices: ibm,
+          bounds: new Float32Array([-0.5, -0.5, -0.5, 0.5, 0.5, 0.5]),
+          shadowCapsules: {
+            joints: new Uint16Array([0]),
+            shapes: new Float32Array([0, -0.4, 0, 0, 0.4, 0, 0.25]),
+          },
+        })
+        .unwrap();
+      const joint = world.spawn({ component: Transform, data: { pos: [0, 0, 0] } }).unwrap();
       world.spawn(
         { component: Transform, data: { pos: [0, 0, 0] } },
-        { component: MeshFilter, data: { assetHandle: cube } },
+        { component: MeshFilter, data: { assetHandle: skinnedCube } },
         { component: MeshRenderer, data: {} },
+        { component: Skin, data: { skeleton, joints: new Uint32Array([joint]) } },
         { component: CapsuleShadow, data: {} },
       );
       world.spawn(

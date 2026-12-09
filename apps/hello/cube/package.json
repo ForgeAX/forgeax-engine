@@ -22,7 +22,7 @@
       "id": "hello-cube-dawn",
       "script": "smoke",
       "domains": ["World and host contract", "GPU abstraction and implementations"],
-      "packages": ["@forgeax/engine-ecs", "@forgeax/engine-runtime", "@forgeax/engine-rhi-wgpu"],
+      "packages": ["@forgeax/engine-ecs", "@forgeax/engine-runtime"],
       "risks": ["baseline", "gpu", "behavioral"],
       "phaseInputs": ["baseline"],
       "evidence": {
@@ -64,8 +64,6 @@
     "@forgeax/engine-app": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
-    "@forgeax/engine-rhi-wgpu": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-math": "workspace:*",

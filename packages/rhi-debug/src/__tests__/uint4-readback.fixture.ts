@@ -1,7 +1,7 @@
 import type { Texture } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
 import { readbackTexturePixels } from '../readback';
+import * as webgpu from '../webgpu-adapter/index';
 
 const FORMATS = ['rgba16float', 'r32uint', 'r32uint', 'r32uint', 'r32uint', 'rgba32uint'] as const;
 const SOURCE = `

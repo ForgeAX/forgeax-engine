@@ -25,6 +25,8 @@ export interface DebugDrawPackedBatch {
 
 /** Structural port satisfied by `@forgeax/engine-debug-draw`'s `DebugDrawSource`. */
 export interface DebugDrawBatchSource {
+  /** Non-destructive check for staged vertices so empty frames skip the raster pass. */
+  hasPending?(): boolean;
   take(): DebugDrawPackedBatch | null;
 }
 
@@ -79,7 +81,9 @@ export function createDebugDrawKernelFeature(
 ): Result<DebugDrawKernelFeatureHandle, KernelError> {
   const maxVertices = Math.max(2, (options.maxVertices ?? 16384) | 0);
   const hdrFormat = options.hdrFormat ?? 'rgba16float';
-  const depthMode = options.depthMode ?? 'less-equal';
+  const rawDepthMode = options.depthMode ?? 'less-equal';
+  const depthMode: GPUCompareFunction =
+    rawDepthMode === 'less-equal' ? 'greater-equal' : rawDepthMode;
   const autoClear = options.autoClear ?? false;
   const prefix = options.name ?? 'kernel.debug-draw';
 
@@ -176,6 +180,14 @@ export function createDebugDrawKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
     stage: options.stage ?? 'after-transparent',
+    after: [
+      'kernel.oit',
+      'kernel.vfx',
+      'kernel.volumetric-fog',
+      'kernel.water-advanced',
+      'kernel.depth-of-field',
+      'standard-light-shafts',
+    ],
     enabled: options.enabled ?? true,
     install(builder, targets) {
       if (targets.sceneDepth === undefined) return ok(undefined);
@@ -188,7 +200,7 @@ export function createDebugDrawKernelFeature(
       return builder.addRasterPass(`${prefix}.pass`, {
         colorAttachments: [{ target: colorTarget, loadOp: 'load', storeOp: 'store' }],
         depthAttachment: { target: sceneDepth, readOnly: true },
-        when: () => count > 0 || boundSource !== null,
+        when: () => count > 0 || (boundSource !== null && (boundSource.hasPending?.() ?? true)),
         prepare: (frame, res) => {
           drainedSourceThisFrame = false;
           if (boundSource !== null) {

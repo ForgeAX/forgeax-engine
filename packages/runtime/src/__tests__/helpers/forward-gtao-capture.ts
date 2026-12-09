@@ -78,7 +78,9 @@ interface GraphTargetSnapshot {
     readonly format: string;
     readonly width: number;
     readonly height: number;
+    readonly size: { readonly width: number; readonly height: number };
     readonly usage: number;
+    readonly sample: number;
   };
   readonly graphGeneration: number;
   readonly textureIdentity: number;
@@ -93,6 +95,8 @@ export type ForwardGtaoTargetName =
   | 'ssao-calc'
   | 'ssao-raw'
   | 'ssao-blurred'
+  | 'gtao-calc'
+  | 'gtao-resolve'
   | 'standard-scene-surface-normal'
   | 'ssr-forward-normal'
   | 'gbuffer-normal-roughness'
@@ -102,7 +106,7 @@ type ForwardGtaoCaptureTargetName = Exclude<ForwardGtaoTargetName, 'standard-clu
 export type ForwardGtaoCaptureHost = RendererHostAssembly['debugDrawHost'] & {
   getCurrentGraphTarget(name: string): GraphTargetSnapshot | undefined;
   requestGraphTargetCapture(request: GraphTargetCaptureRequest): void;
-  cancelGraphTargetCapture(name: string): void;
+  cancelGraphTargetCapture(requestOrName: string | GraphTargetCaptureRequest): void;
   clusterWorkFrameTraceForConformance(frameId?: number): ForwardGtaoFrameTrace | undefined;
 };
 export type ForwardGtaoPresentation = FrameReceipt['presentation'];
@@ -532,6 +536,19 @@ function descriptorLabel(
   return typeof desc.label === 'string' ? desc.label : undefined;
 }
 
+function descriptorFormat(
+  descriptor: FrameModel['resources'][number]['descriptor'],
+): string | undefined {
+  if (descriptor === null || typeof descriptor !== 'object' || Array.isArray(descriptor)) {
+    return undefined;
+  }
+  if (!('desc' in descriptor)) return undefined;
+  const desc = descriptor.desc;
+  if (desc === null || typeof desc !== 'object' || Array.isArray(desc)) return undefined;
+  if (!('format' in desc)) return undefined;
+  return typeof desc.format === 'string' ? desc.format : undefined;
+}
+
 function isStandardMainWork(work: FrameModel['works'][number]): boolean {
   return (
     work.pipeline.status === 'available' &&
@@ -539,7 +556,8 @@ function isStandardMainWork(work: FrameModel['works'][number]): boolean {
       (shader) =>
         shader.stage === 'fragment' &&
         ['fs_main', 'fs_opaque', 'fs_transparent'].includes(shader.entryPoint ?? '') &&
-        shader.source?.includes('sampleStandardAmbientOcclusion') === true,
+        (shader.source?.includes('sampleStandardAmbientOcclusion') === true ||
+          shader.source?.includes('t_ssao_mask') === true),
     )
   );
 }
@@ -573,9 +591,16 @@ export function recordedClusterOwnerWrite(
 ): ForwardGtaoRecordedOwnerWrite {
   const resourceKind = transport === 'storage-buffer' ? 'buffer' : 'texture';
   const label = transport === 'storage-buffer' ? 'hdrp-light-data' : 'standard-cluster-tables';
-  const namedResources = model.resources.filter(
-    (resource) => resource.kind === resourceKind && descriptorLabel(resource.descriptor) === label,
-  );
+  const namedResources = model.resources.filter((resource) => {
+    if (resource.kind !== resourceKind) return false;
+    const resLabel = descriptorLabel(resource.descriptor);
+    if (resLabel === label) return true;
+    return (
+      transport === 'cpu-texture' &&
+      resLabel === 'kernel.dynamic-tex' &&
+      descriptorFormat(resource.descriptor) === 'rgba32uint'
+    );
+  });
   const mainWorks = model.works.filter(isStandardMainWork);
   const boundResources = namedResources.filter((resource) => {
     const boundIds = new Set([resource.resourceId]);

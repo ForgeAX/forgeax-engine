@@ -3,23 +3,45 @@ import { World } from '@forgeax/engine-ecs';
 import { createWorldReplicaSource } from '@forgeax/engine-ecs/replica';
 import { createBoxGeometry, createPrimitiveMesh } from '@forgeax/engine-geometry';
 import {
+  AmbientOcclusion,
+  ANTIALIAS_TSR,
+  Atmosphere,
+  CAMERA_EXPOSURE_MODE_AUTO_UE,
   Camera,
+  CameraView,
+  CapsuleShadow,
+  CubeCamera,
+  DepthOfField,
   DirectionalLight,
   type FrameReceipt,
   getActiveCamera,
   LightFunction,
+  LightShafts,
   Materials,
   MeshFilter,
   MeshRenderer,
+  Outline,
+  PlanarReflection,
   PointLight,
+  PointLightShadow,
+  PostProcessParams,
+  ProjectedDecal,
   RectAreaLight,
+  ReflectionProbe,
   type Renderer,
+  type RenderTarget,
   type RenderWorldLease,
   readLightFunctionAtlasSettings,
+  ScreenSpaceReflection,
+  ShadowParticipation,
   SpotLight,
+  TRANSPARENCY_WEIGHTED_BLENDED,
+  VolumetricFog,
+  VolumetricFogSamplingValue,
 } from '@forgeax/engine-render';
 import {
   encodeRenderPublication,
+  getTransparentSortConfig,
   RENDER_WORLD_COMPONENTS,
   type RenderPublication,
 } from '@forgeax/engine-render/internal';
@@ -255,7 +277,7 @@ function createBaseRenderer(deviceGeneration: number) {
 function countRows(world: World, read: readonly unknown[]): number {
   let count = 0;
   world
-    .query({ read: read as never })
+    .query({ with: read as never })
     .unwrap()
     .forEach(() => {
       count += 1;
@@ -608,6 +630,76 @@ describe('createKernelPublishedRendererAdapter', () => {
     assets.dispose();
   });
 
+  it('binds a Level texture that is retained after the material that samples it was registered', async () => {
+    const assets = new AssetRegistry();
+    assets.create(Materials.standard({ baseColor: [0, 0, 0, 1] })).unwrap();
+    const base = createBaseRenderer(1);
+    const identity = { source: 'worker-test', epoch: 1 };
+    const { renderer, levelHost } = createKernelPublishedRendererAdapter({
+      baseRenderer: base.renderer,
+      assets,
+      identity,
+    });
+    const source = createSource(identity);
+    const mesh = source.assets.create(createPrimitiveMesh('cube').unwrap()).unwrap() as number;
+    const texture = source.assets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array(16),
+      } as never)
+      .unwrap() as number;
+    const material = source.assets
+      .create(
+        Materials.standard({ baseColor: [1, 1, 1, 1], baseColorTexture: { texture } } as never),
+      )
+      .unwrap() as number;
+    const held = (handle: number) =>
+      levelHost.retainAsset(identity, {
+        handle,
+        revision: 1,
+        value: source.assets.read(handle as never).unwrap(),
+      } as never);
+
+    // The material is held and a row names it before the texture's own retention arrives.
+    expect(held(material).ok).toBe(true);
+    spawnBox(source, mesh, material);
+    expect(
+      renderer.draw({
+        publication: encodeRenderPublication(source.publish([mesh])),
+        displayFrameId: 1,
+      }).ok,
+    ).toBe(true);
+    const replicaWorld = base.state.attachedWorld as World;
+    const localMaterial = () =>
+      [...replicaWorld.query({ read: [MeshRenderer] }).unwrap()][0]?.get(MeshRenderer)
+        .materials[0] as number;
+    const boundTexture = () =>
+      (
+        assets.read(localMaterial() as never).unwrap() as {
+          readonly values?: { readonly baseColorTexture?: { readonly texture?: number } };
+        }
+      ).values?.baseColorTexture?.texture;
+    expect(localMaterial()).toBeGreaterThan(0);
+    expect(boundTexture()).toBeUndefined();
+
+    expect(held(texture).ok).toBe(true);
+    expect(
+      renderer.draw({ publication: encodeRenderPublication(source.publish()), displayFrameId: 2 })
+        .ok,
+    ).toBe(true);
+    const bound = boundTexture();
+    expect(bound).toBeGreaterThan(0);
+    expect((assets.read(bound as never).unwrap() as { kind: string }).kind).toBe('texture');
+
+    await renderer.dispose();
+    source.assets.dispose();
+    assets.dispose();
+  });
+
   it('creates a static-switch material with the program contract its row carries', async () => {
     const assets = new AssetRegistry();
     const base = createBaseRenderer(1);
@@ -670,6 +762,19 @@ describe('createKernelPublishedRendererAdapter', () => {
       expect(assets.getMaterialProjection(handle as never).unwrap()?.staticSelection).toEqual(
         projection.staticSelection,
       );
+    // The refused row is reported, and leaves the report once a row for it is accepted.
+    expect(renderer.inspect({ fields: ['receivedAssets'] }).receivedAssets?.refused).toEqual([
+      { sourceHandle: cleared, kind: 'material', code: 'material-specialization-not-cooked' },
+    ]);
+    const repaired = source.publish([], {
+      assets: [
+        { handle: cleared, revision: 2, value: value(0.25), materialProjection: projection },
+      ],
+    });
+    expect(
+      renderer.draw({ publication: encodeRenderPublication(repaired), displayFrameId: 2 }).ok,
+    ).toBe(true);
+    expect(renderer.inspect({ fields: ['receivedAssets'] }).receivedAssets?.refused).toEqual([]);
 
     await renderer.dispose();
     source.assets.dispose();
@@ -720,6 +825,271 @@ describe('createKernelPublishedRendererAdapter', () => {
     // A malformed patch rejects the publication.
     const malformed = { ...patch, revision: 3, fields: { passes: [] } };
     expect(draw(source.publish([], { assetPatches: [malformed] }), 3).ok).toBe(false);
+
+    await renderer.dispose();
+    source.assets.dispose();
+    assets.dispose();
+  });
+
+  it('binds a held Level texture that only a material value patch names', async () => {
+    const assets = new AssetRegistry();
+    assets.create(Materials.standard({ baseColor: [0, 0, 0, 1] })).unwrap();
+    const base = createBaseRenderer(1);
+    const identity = { source: 'worker-test', epoch: 1 };
+    const { renderer, levelHost } = createKernelPublishedRendererAdapter({
+      baseRenderer: base.renderer,
+      assets,
+      identity,
+    });
+    const source = createSource(identity);
+    const mesh = source.assets.create(createPrimitiveMesh('cube').unwrap()).unwrap() as number;
+    const createTexture = () =>
+      source.assets
+        .create({
+          kind: 'texture',
+          shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+          format: 'rgba8unorm',
+          colorSpace: 'linear',
+          mips: { kind: 'none' },
+          data: new Uint8Array(16),
+        } as never)
+        .unwrap() as number;
+    const first = createTexture();
+    const texture = createTexture();
+    const material = source.assets
+      .create(
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          baseColorTexture: { texture: first },
+        } as never),
+      )
+      .unwrap() as number;
+    spawnBox(source, mesh, material);
+    const draw = (packet: RenderPublication, displayFrameId: number) =>
+      renderer.draw({ publication: encodeRenderPublication(packet), displayFrameId });
+    expect(draw(source.publish([mesh, first, material]), 1).ok).toBe(true);
+    const row = [
+      ...(base.state.attachedWorld as World).query({ read: [MeshRenderer] }).unwrap(),
+    ][0];
+    const local = row?.get(MeshRenderer).materials[0] as number;
+
+    const boundTexture = () =>
+      (
+        assets.read(local as never).unwrap() as {
+          readonly values?: { readonly baseColorTexture?: { readonly texture?: number } };
+        }
+      ).values?.baseColorTexture?.texture;
+    const boundBefore = boundTexture();
+    expect(boundBefore).toBeGreaterThan(0);
+
+    // The Level holds the second texture; no row and no registered material names it yet.
+    expect(
+      levelHost.retainAsset(identity, {
+        handle: texture,
+        revision: 1,
+        value: source.assets.read(texture as never).unwrap(),
+      } as never).ok,
+    ).toBe(true);
+    const patch = {
+      handle: material,
+      base: 1,
+      revision: 2,
+      fields: { values: { baseColor: [1, 1, 1, 1], baseColorTexture: { texture } } },
+      removed: [],
+      ranges: [],
+    };
+    expect(draw(source.publish([], { assetPatches: [patch] }), 2).ok).toBe(true);
+    const bound = boundTexture();
+    expect(bound).toBeGreaterThan(0);
+    expect(bound).not.toBe(boundBefore);
+    expect((assets.read(bound as never).unwrap() as { kind: string }).kind).toBe('texture');
+
+    await renderer.dispose();
+    source.assets.dispose();
+    assets.dispose();
+  });
+
+  it('keeps a value patch applied while the material waits for its Level texture', async () => {
+    const assets = new AssetRegistry();
+    assets.create(Materials.standard({ baseColor: [0, 0, 0, 1] })).unwrap();
+    const base = createBaseRenderer(1);
+    const identity = { source: 'worker-test', epoch: 1 };
+    const { renderer, levelHost } = createKernelPublishedRendererAdapter({
+      baseRenderer: base.renderer,
+      assets,
+      identity,
+    });
+    const source = createSource(identity);
+    const mesh = source.assets.create(createPrimitiveMesh('cube').unwrap()).unwrap() as number;
+    const texture = source.assets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array(16),
+      } as never)
+      .unwrap() as number;
+    const material = source.assets
+      .create(
+        Materials.standard({ baseColor: [1, 1, 1, 1], baseColorTexture: { texture } } as never),
+      )
+      .unwrap() as number;
+    const held = (handle: number) =>
+      levelHost.retainAsset(identity, {
+        handle,
+        revision: 1,
+        value: source.assets.read(handle as never).unwrap(),
+      } as never);
+    const draw = (packet: RenderPublication, displayFrameId: number) =>
+      renderer.draw({ publication: encodeRenderPublication(packet), displayFrameId });
+
+    // The material is registered by its row before the texture is held: it waits.
+    expect(held(material).ok).toBe(true);
+    spawnBox(source, mesh, material);
+    expect(draw(source.publish([mesh]), 1).ok).toBe(true);
+    const local = () =>
+      [...(base.state.attachedWorld as World).query({ read: [MeshRenderer] }).unwrap()][0]?.get(
+        MeshRenderer,
+      ).materials[0] as number;
+    const values = () =>
+      (
+        assets.read(local() as never).unwrap() as {
+          readonly values: {
+            readonly baseColor: ArrayLike<number>;
+            readonly baseColorTexture?: { readonly texture?: number };
+          };
+        }
+      ).values;
+    expect(values().baseColorTexture).toBeUndefined();
+
+    // A newer value patch arrives while it waits.
+    const patch = {
+      handle: material,
+      base: 1,
+      revision: 2,
+      fields: { values: { baseColor: [0.25, 1, 0.25, 1], baseColorTexture: { texture } } },
+      removed: [],
+      ranges: [],
+    };
+    expect(draw(source.publish([], { assetPatches: [patch] }), 2).ok).toBe(true);
+    expect(Array.from(values().baseColor)).toEqual([0.25, 1, 0.25, 1]);
+    expect(values().baseColorTexture).toBeUndefined();
+
+    // The texture arrives: the material binds it and keeps the patched colour.
+    expect(held(texture).ok).toBe(true);
+    expect(draw(source.publish(), 3).ok).toBe(true);
+    expect(values().baseColorTexture?.texture).toBeGreaterThan(0);
+    expect(Array.from(values().baseColor)).toEqual([0.25, 1, 0.25, 1]);
+
+    await renderer.dispose();
+    source.assets.dispose();
+    assets.dispose();
+  });
+
+  it('keeps a value patch on a material that samples a render target when the target changes', async () => {
+    const assets = new AssetRegistry();
+    const base = createBaseRenderer(1);
+    let localSources = 0;
+    Object.assign(base.renderer, {
+      createRenderTarget: () => ok({}),
+      resizeRenderTarget: () => ok(undefined),
+      destroyRenderTarget: () => ok(undefined),
+      createRenderTargetTextureSource: () => {
+        localSources += 1;
+        return ok({
+          kind: 'render-texture-source',
+          owner: 'receiver',
+          id: localSources,
+          source: 'target',
+        });
+      },
+    });
+    const identity = { source: 'worker-test', epoch: 1 };
+    const { renderer } = createKernelPublishedRendererAdapter({
+      baseRenderer: base.renderer,
+      assets,
+      identity,
+    });
+    const source = createSource(identity);
+    const mesh = source.assets.create(createPrimitiveMesh('cube').unwrap()).unwrap() as number;
+    const token = { kind: 'render-texture-source', owner: 'publisher', id: 1, source: 'target' };
+    // The contract declares the texture parameter; the published value samples the target.
+    const placeholder = source.assets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array(16),
+      } as never)
+      .unwrap() as number;
+    const material = source.assets
+      .create(
+        Materials.standard({
+          baseColor: [1, 1, 1, 1],
+          baseColorTexture: { texture: placeholder },
+        } as never),
+      )
+      .unwrap() as number;
+    spawnBox(source, mesh, material);
+    const target = {};
+    const targets = (width: number) => ({
+      targets: [{ id: 1, token: target, descriptor: { width, height: 4 } }],
+      targetSources: [
+        { token, target, options: { aspect: 'color', dimension: '2d', mipLevel: 0 } },
+      ],
+    });
+    const draw = (packet: RenderPublication, displayFrameId: number) =>
+      renderer.draw({ publication: encodeRenderPublication(packet), displayFrameId });
+    const first = source.publish([mesh], targets(4) as never);
+    const sampled = {
+      ...(source.assets.read(material as never).unwrap() as object),
+      values: { baseColor: [1, 1, 1, 1], baseColorTexture: { source: token } },
+    };
+    expect(
+      draw(
+        {
+          ...first,
+          assets: [...first.assets, { handle: material, revision: 1, value: sampled as never }],
+        },
+        1,
+      ).ok,
+    ).toBe(true);
+    const local = [
+      ...(base.state.attachedWorld as World).query({ read: [MeshRenderer] }).unwrap(),
+    ][0]?.get(MeshRenderer).materials[0] as number;
+    const values = () =>
+      (
+        assets.read(local as never).unwrap() as {
+          readonly values: {
+            readonly baseColor: ArrayLike<number>;
+            readonly baseColorTexture?: { readonly source?: { readonly owner?: string } };
+          };
+        }
+      ).values;
+    expect(values().baseColorTexture?.source?.owner).toBe('receiver');
+
+    const patch = {
+      handle: material,
+      base: 1,
+      revision: 2,
+      fields: { values: { baseColor: [0.25, 1, 0.25, 1], baseColorTexture: { source: token } } },
+      removed: [],
+      ranges: [],
+    };
+    expect(draw(source.publish([], { assetPatches: [patch], ...targets(4) } as never), 2).ok).toBe(
+      true,
+    );
+    expect(Array.from(values().baseColor)).toEqual([0.25, 1, 0.25, 1]);
+    expect(values().baseColorTexture?.source?.owner).toBe('receiver');
+
+    // The target is resized: the material binds its new source and keeps the patched colour.
+    expect(draw(source.publish([], targets(8) as never), 3).ok).toBe(true);
+    expect(values().baseColorTexture?.source?.owner).toBe('receiver');
+    expect(Array.from(values().baseColor)).toEqual([0.25, 1, 0.25, 1]);
 
     await renderer.dispose();
     source.assets.dispose();
@@ -853,6 +1223,391 @@ describe('createKernelPublishedRendererAdapter', () => {
     source.assets.dispose();
     assets.dispose();
   });
+
+  it('replicates restored subsystems, binds PlanarReflection/CubeCamera targets, applies transparentSort, and forwards adapted VFX features and canvasFrames', async () => {
+    const assets = new AssetRegistry();
+    let attachedWorld: World | undefined;
+    const syncedCanvasFrames: unknown[] = [];
+    const forwardedFeatures: unknown[] = [];
+    let createdTargetId = 0;
+    const baseRenderer = {
+      attach: vi.fn((world: World) => {
+        attachedWorld = world;
+        return ok({ dispose: vi.fn() } as unknown as RenderWorldLease);
+      }),
+      draw: vi.fn(() =>
+        ok({
+          frameId: 1,
+          deviceGeneration: 1,
+          backendId: 'webgpu',
+          completed: Promise.resolve(ok(undefined)),
+        } as unknown as FrameReceipt),
+      ),
+      createRenderTarget: vi.fn((descriptor: unknown) => {
+        createdTargetId += 1;
+        return ok({ localTargetId: createdTargetId, descriptor } as unknown as RenderTarget);
+      }),
+      resizeRenderTarget: vi.fn(() => ok(undefined)),
+      destroyRenderTarget: vi.fn(),
+      createRenderTargetTextureSource: vi.fn((target: unknown) => ok({ target })),
+      syncPublishedCanvasFrames: vi.fn((frames: unknown) => {
+        syncedCanvasFrames.push(frames);
+      }),
+      setPublishedFeatures: vi.fn(
+        (rows: readonly { readonly identity: string; readonly data: unknown }[]) => {
+          forwardedFeatures.push(...rows);
+          return new Set(['forgeax.vfx.gpu-particles']);
+        },
+      ),
+      collectFeatureSourceFeedback: vi.fn(() => [
+        {
+          identity: 'forgeax.vfx.gpu-particles',
+          feedback: { completedEpoch: 7 },
+          submission: { works: ['vfx.sim'] },
+        },
+      ]),
+      inspect: vi.fn(() => ({
+        state: 'alive',
+        renderArchitecture: 'kernel',
+        frame: { frameId: 1, deviceGeneration: 1, width: 64, height: 64 },
+        capabilities: { backendKind: 'webgpu', storageBuffer: true },
+      })),
+      dispose: vi.fn(async () => ok(undefined)),
+    } as unknown as Renderer;
+
+    const identity = { source: 'all-subsystems-worker-test', epoch: 1 };
+    const { renderer } = createKernelPublishedRendererAdapter({
+      baseRenderer,
+      assets,
+      identity,
+    });
+
+    const source = createSource(identity);
+    const meshHandle = source.assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap() as number;
+    const matHandle = source.assets
+      .create(Materials.standard({ baseColor: [0.9, 0.5, 0.3, 0.45] }) as never)
+      .unwrap() as number;
+    const decalMatHandle = source.assets
+      .create(Materials.decal({ baseColor: [0.9, 0.2, 0.1, 1] }) as never)
+      .unwrap() as number;
+    const fogDensityHandle = source.assets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '3d', extent: { width: 4, height: 4, depth: 4 } },
+        format: 'r8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array(64).fill(128),
+      } as never)
+      .unwrap() as number;
+
+    const planarTargetToken = { kind: 'pub-planar-target' } as unknown as RenderTarget;
+    const cubeTargetToken = { kind: 'pub-cube-target' } as unknown as RenderTarget;
+    const planarTargetRef = source.world.internSharedRef('RenderTarget', planarTargetToken);
+    const cubeTargetRef = source.world.internSharedRef('RenderTarget', cubeTargetToken);
+
+    const meshEntity = source.world
+      .spawn(
+        { component: Transform, data: { pos: [0, 0, 0] } },
+        { component: GlobalTransform, data: { world: AT_X5 } },
+        { component: MeshFilter, data: { assetHandle: meshHandle } as never },
+        { component: MeshRenderer, data: { materials: [matHandle] } as never },
+        { component: ShadowParticipation, data: { receive: false } as never },
+        { component: CapsuleShadow, data: {} as never },
+      )
+      .unwrap() as number;
+
+    const camEntity = source.world
+      .spawn(
+        { component: Transform, data: { pos: [0, 2, 10] } },
+        { component: GlobalTransform, data: { world: AT_X5 } },
+        {
+          component: Camera,
+          data: {
+            antialias: ANTIALIAS_TSR,
+            transparency: TRANSPARENCY_WEIGHTED_BLENDED,
+            exposureMode: CAMERA_EXPOSURE_MODE_AUTO_UE,
+            compensationEv: 0.5,
+          } as never,
+        },
+        { component: CameraView, data: { order: 0 } as never },
+        {
+          component: PlanarReflection,
+          data: { target: planarTargetRef, resolutionScale: 0.5 } as never,
+        },
+        { component: AmbientOcclusion, data: { enabled: true, radius: 1.2 } as never },
+        { component: ScreenSpaceReflection, data: { maxDistance: 24 } as never },
+        { component: DepthOfField, data: { focusDistance: 6 } as never },
+        { component: LightShafts, data: { intensity: 1.8 } as never },
+        { component: Outline, data: { entities: [meshEntity] } as never },
+      )
+      .unwrap() as number;
+
+    const cubeEntity = source.world
+      .spawn(
+        { component: Transform, data: { pos: [0, 1, 0] } },
+        { component: GlobalTransform, data: { world: AT_X5 } },
+        { component: CubeCamera, data: { target: cubeTargetRef, near: 0.2, far: 40 } as never },
+      )
+      .unwrap() as number;
+
+    const dirLightEntity = source.world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: GlobalTransform, data: { world: AT_X5 } },
+        { component: DirectionalLight, data: { intensity: 2 } as never },
+      )
+      .unwrap() as number;
+
+    source.world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: GlobalTransform, data: { world: AT_X5 } },
+        { component: PointLight, data: { color: [1, 0.5, 0.25], intensity: 4 } as never },
+        { component: PointLightShadow, data: { mapSize: 256 } as never },
+      )
+      .unwrap();
+
+    source.world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: GlobalTransform, data: { world: AT_X5 } },
+        {
+          component: SpotLight,
+          data: { castShadow: true, innerConeDeg: 15, outerConeDeg: 30 } as never,
+        },
+      )
+      .unwrap();
+
+    source.world
+      .spawn(
+        { component: Atmosphere, data: {} as never },
+        { component: PostProcessParams, data: {} as never },
+      )
+      .unwrap();
+
+    source.world
+      .spawn({
+        component: VolumetricFog,
+        data: {
+          sampling: VolumetricFogSamplingValue.density,
+          density: fogDensityHandle,
+          light: dirLightEntity,
+        } as never,
+      })
+      .unwrap();
+
+    source.world
+      .spawn(
+        { component: Transform, data: { pos: [0, 2, 0] } },
+        { component: GlobalTransform, data: { world: AT_X5 } },
+        {
+          component: ReflectionProbe,
+          data: { resolution: 128, boxProjection: true } as never,
+        },
+      )
+      .unwrap();
+
+    source.world
+      .spawn(
+        { component: Transform, data: { pos: [2, 0, 0] } },
+        { component: GlobalTransform, data: { world: AT_X5 } },
+        {
+          component: ProjectedDecal,
+          data: { material: decalMatHandle, opacity: 0.9 } as never,
+        },
+      )
+      .unwrap();
+
+    const basePacket = source.publish([meshHandle, matHandle, decalMatHandle, fogDensityHandle], {
+      transparentSort: { mode: 2, yzAlpha: 0.75 },
+      canvasFrames: [
+        {
+          id: 9,
+          version: 3,
+          flipY: true,
+          disposed: false,
+          frame: { width: 16, height: 16, close: vi.fn() } as never,
+        },
+      ],
+      targets: [
+        {
+          id: 1,
+          token: planarTargetToken,
+          descriptor: {
+            shape: '2d',
+            width: 128,
+            height: 128,
+            format: 'rgba16float',
+          } as never,
+        },
+        {
+          id: 2,
+          token: cubeTargetToken,
+          descriptor: {
+            shape: 'cube',
+            width: 64,
+            height: 64,
+            format: 'rgba16float',
+          } as never,
+        },
+      ],
+      features: [
+        {
+          identity: 'forgeax.vfx.gpu-particles',
+          data: { epoch: 7, intents: [{ id: 1 }] },
+        },
+        {
+          identity: 'custom.uninstalled-feature',
+          data: { ping: 1 },
+        },
+      ],
+    });
+    const packet = {
+      ...basePacket,
+      metadata: {
+        ...basePacket.metadata,
+        cameras: [
+          {
+            ...basePacket.metadata.cameras[0],
+            entityKey: camEntity,
+          },
+        ],
+        auxiliaryCameras: [
+          {
+            ...basePacket.metadata.cameras[0],
+            entityKey: camEntity,
+            target: planarTargetToken,
+            planarReflection: {
+              normal: new Float32Array([0, 1, 0]),
+              distance: 0,
+              clipBias: 0.001,
+              distortion: 0.02,
+              resolutionScale: 0.5,
+              generateMipmaps: true,
+              distanceFadeStartM: 2,
+              distanceFadeEndM: 20,
+              angleFadeStartDegrees: 5,
+              angleFadeEndDegrees: 80,
+              captureCullMask: 0xffff_ffff,
+              captureExtraFovDegrees: 0,
+              updateIntervalFrames: 1,
+              requestVersion: 1,
+            },
+          },
+        ],
+        cubeCameras: [
+          {
+            entityKey: cubeEntity,
+            target: cubeTargetToken,
+            position: [0, 1, 0],
+            near: 0.2,
+            far: 40,
+            updateIntent: 'once',
+            requestVersion: 1,
+            faceBudget: 6,
+          },
+        ],
+      },
+    } as unknown as RenderPublication;
+
+    const submittedFeatures: {
+      readonly id: string;
+      readonly feedback: unknown;
+      readonly submission: unknown;
+    }[] = [];
+    const drawRes = renderer.draw({
+      publication: encodeRenderPublication(packet),
+      displayFrameId: 1,
+      onFeatureSourceSubmitted: (id, feedback, submission) => {
+        submittedFeatures.push({ id, feedback, submission });
+      },
+    });
+
+    expect(drawRes.ok).toBe(true);
+    expect(attachedWorld).toBeDefined();
+    if (attachedWorld !== undefined) {
+      const camRows = [
+        ...attachedWorld
+          .query({
+            read: [
+              Camera,
+              CameraView,
+              PlanarReflection,
+              AmbientOcclusion,
+              ScreenSpaceReflection,
+              DepthOfField,
+              LightShafts,
+              Outline,
+            ],
+          })
+          .unwrap(),
+      ];
+      expect(camRows).toHaveLength(1);
+      const camRow = camRows[0];
+      expect(camRow).toBeDefined();
+      if (camRow !== undefined) {
+        const cam = camRow.get(Camera);
+        expect(cam.antialias).toBe(ANTIALIAS_TSR);
+        expect(cam.transparency).toBe(TRANSPARENCY_WEIGHTED_BLENDED);
+        expect(cam.exposureMode).toBe(CAMERA_EXPOSURE_MODE_AUTO_UE);
+        expect(cam.compensationEv).toBeCloseTo(0.5);
+        expect(camRow.get(AmbientOcclusion).radius).toBeCloseTo(1.2);
+        expect(camRow.get(ScreenSpaceReflection).maxDistance).toBeCloseTo(24);
+        expect(camRow.get(DepthOfField).focusDistance).toBeCloseTo(6);
+        expect(camRow.get(LightShafts).intensity).toBeCloseTo(1.8);
+        const pr = camRow.get(PlanarReflection);
+        expect(pr.resolutionScale).toBeCloseTo(0.5);
+        expect(pr.target).toBeGreaterThan(0);
+        const boundPlanarTarget = attachedWorld.sharedRefs
+          .resolve<'RenderTarget', { readonly localTargetId?: number }>(pr.target as never)
+          .unwrap();
+        expect(boundPlanarTarget?.localTargetId).toBe(1);
+        expect(camRow.get(Outline).entities.length).toBe(1);
+      }
+
+      const cubeRows = [...attachedWorld.query({ read: [CubeCamera] }).unwrap()];
+      expect(cubeRows).toHaveLength(1);
+      const cubeRow = cubeRows[0];
+      expect(cubeRow).toBeDefined();
+      if (cubeRow !== undefined) {
+        const cc = cubeRow.get(CubeCamera);
+        expect(cc.target).toBeGreaterThan(0);
+        const boundCubeTarget = attachedWorld.sharedRefs
+          .resolve<'RenderTarget', { readonly localTargetId?: number }>(cc.target as never)
+          .unwrap();
+        expect(boundCubeTarget?.localTargetId).toBe(2);
+      }
+
+      expect(getTransparentSortConfig(attachedWorld)).toEqual({ mode: 2, yzAlpha: 0.75 });
+
+      expect(countRows(attachedWorld, [Atmosphere])).toBe(1);
+      expect(countRows(attachedWorld, [PostProcessParams])).toBe(1);
+      expect(countRows(attachedWorld, [VolumetricFog])).toBe(1);
+      expect(countRows(attachedWorld, [ReflectionProbe])).toBe(1);
+      expect(countRows(attachedWorld, [ProjectedDecal])).toBe(1);
+      expect(
+        countRows(attachedWorld, [MeshFilter, MeshRenderer, ShadowParticipation, CapsuleShadow]),
+      ).toBe(1);
+      expect(countRows(attachedWorld, [PointLight, PointLightShadow])).toBe(1);
+      expect(countRows(attachedWorld, [SpotLight])).toBe(1);
+    }
+
+    // Adapted VFX RenderFeature forwarded to KernelRenderHost + real feedback/submission returned
+    expect(
+      forwardedFeatures.some(
+        (f) => (f as { identity: string }).identity === 'forgeax.vfx.gpu-particles',
+      ),
+    ).toBe(true);
+    const vfxSubmitted = submittedFeatures.find((f) => f.id === 'forgeax.vfx.gpu-particles');
+    expect(vfxSubmitted?.feedback).toEqual({ completedEpoch: 7 });
+    expect(vfxSubmitted?.submission).toEqual({ works: ['vfx.sim'] });
+    expect(syncedCanvasFrames).toHaveLength(1);
+
+    await renderer.dispose();
+    source.assets.dispose();
+    assets.dispose();
+  });
 });
 
 describe('worker-renderer-host construction', () => {
@@ -872,13 +1627,11 @@ describe('worker-renderer-host construction', () => {
     };
     const timing = { enabled: true } as never;
     const profiler = { beginFrame: vi.fn() } as never;
-    const rhiInstrumentation = { beforeSubmit: vi.fn() } as never;
     hostMocks.createKernelCompatRenderer.mockResolvedValueOnce(ok(fakeKernel));
     const kernelResult = await constructWorkerRendererHost({
       canvas,
       rendererOptions: {
         renderBackend: 'auto',
-        rhiInstrumentation,
         gpuPassTiming: timing,
         profiler,
       },
@@ -892,7 +1645,6 @@ describe('worker-renderer-host construction', () => {
       width: 320,
       height: 180,
       renderBackend: 'auto',
-      rhiInstrumentation,
       gpuPassTiming: timing,
       profiler,
       pickViewportHit: expect.any(Function),

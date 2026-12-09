@@ -4,72 +4,12 @@
 //     respecting `swapEyes`.
 // Executes identically across Dawn WebGPU, Native Rust wgpu, and Browser WebGL2 WASM.
 
+import { STEREO_COMPOSITE_WGSL, STEREO_EYE_BLIT_WGSL } from '@forgeax/engine-shader';
 import type { KernelAssetApi } from '../../contract.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
 import type { KernelRenderFeature, KernelRenderFeatureStage } from '../../graph/types.js';
 import type { BindingSetId, SamplerId, ShaderProgramId, TextureId } from '../../handles.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
-
-const STEREO_COMPOSITE_WGSL = /* wgsl */ `
-struct StereoUniforms {
-  // x: layout (0=side-by-side, 1=top-bottom, 2=anaglyph), y: swapEyes (0|1), z: enabled, w: pad
-  params: vec4<f32>,
-};
-
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
-}
-
-@group(0) @binding(0) var<uniform> u_stereo: StereoUniforms;
-@group(0) @binding(1) var t_right: texture_2d<f32>;
-@group(0) @binding(2) var t_left: texture_2d<f32>;
-@group(0) @binding(3) var s_lin: sampler;
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  if (u_stereo.params.z < 0.5) {
-    return textureSampleLevel(t_right, s_lin, in.uv, 0.0);
-  }
-  let stereoMode = u32(u_stereo.params.x + 0.5);
-  let swapped = u_stereo.params.y >= 0.5;
-
-  if (stereoMode == 2u) {
-    let l = textureSampleLevel(t_left, s_lin, in.uv, 0.0);
-    let r = textureSampleLevel(t_right, s_lin, in.uv, 0.0);
-    let first = select(l, r, swapped);
-    let second = select(r, l, swapped);
-    return vec4<f32>(first.r, second.g, second.b, 1.0);
-  }
-
-  if (stereoMode == 1u) {
-    let is_first = in.uv.y < 0.5;
-    let sub_uv = vec2<f32>(in.uv.x, select((in.uv.y - 0.5) * 2.0, in.uv.y * 2.0, is_first));
-    let use_left = select(!is_first, is_first, !swapped);
-    return select(
-      textureSampleLevel(t_right, s_lin, sub_uv, 0.0),
-      textureSampleLevel(t_left, s_lin, sub_uv, 0.0),
-      use_left,
-    );
-  }
-
-  // Default: side-by-side (0).
-  let is_first = in.uv.x < 0.5;
-  let sub_uv = vec2<f32>(select((in.uv.x - 0.5) * 2.0, in.uv.x * 2.0, is_first), in.uv.y);
-  let use_left = select(!is_first, is_first, !swapped);
-  return select(
-    textureSampleLevel(t_right, s_lin, sub_uv, 0.0),
-    textureSampleLevel(t_left, s_lin, sub_uv, 0.0),
-    use_left,
-  );
-}
-`;
 
 export interface StereoCompositeKernelFeatureOptions {
   readonly name?: string | undefined;
@@ -81,6 +21,7 @@ export interface StereoCompositeKernelFeatureOptions {
 export interface StereoCompositeRuntimeParams {
   readonly active: boolean;
   readonly leftEyeTextureId: TextureId | undefined;
+  readonly rightEyeTextureId?: TextureId | undefined;
   /** 0 = side-by-side, 1 = top-bottom, 2 = anaglyph. */
   readonly layout: 0 | 1 | 2;
   readonly swapEyes: boolean;
@@ -112,6 +53,15 @@ export function createStereoCompositeKernelFeature(
     label: `${featureName}.pass`,
   });
   if (!shaderRes.ok) return shaderRes;
+  const eyeBlitRes = assets.registerShaderProgram({
+    code: STEREO_EYE_BLIT_WGSL,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_main',
+    layoutFamilyId: 0,
+    colorFormats: [outputFormat],
+    label: `${featureName}.eye-blit`,
+  });
+  if (!eyeBlitRes.ok) return eyeBlitRes;
   const samplerRes = assets.createSampler({
     magFilter: 'linear',
     minFilter: 'linear',
@@ -122,6 +72,7 @@ export function createStereoCompositeKernelFeature(
   if (!samplerRes.ok) return samplerRes;
 
   const passShader: ShaderProgramId = shaderRes.value;
+  const eyeBlitShader: ShaderProgramId = eyeBlitRes.value;
   const linearSampler: SamplerId = samplerRes.value;
   const uboF32 = new Float32Array(4);
   const uboBytes = new Uint8Array(uboF32.buffer);
@@ -136,13 +87,20 @@ export function createStereoCompositeKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: featureName,
     stage: options.stage ?? 'after-tonemap',
+    after: ['kernel.smaa', 'kernel.editor-assistance'],
     enabled: options.enabled ?? true,
     install(builder, targets) {
       const srcColor = targets.currentColor ?? targets.sceneColor;
-      const outRes = builder.createTexture(`${featureName}.output`, { format: outputFormat });
+      const dstColor = targets.outputTarget ?? srcColor;
+      const outRes =
+        dstColor.id === srcColor.id
+          ? builder.createTexture(`${featureName}.output`, { format: outputFormat })
+          : ok(dstColor);
       if (!outRes.ok) return outRes;
 
       let bgId = 0;
+      let bgLeft = 0;
+      let bgRight = 0;
       const passRes = builder.addRasterPass(`${featureName}.composite`, {
         reads: [srcColor],
         colorAttachments: [
@@ -150,6 +108,22 @@ export function createStereoCompositeKernelFeature(
         ],
         prepare: (_frame, res) => {
           const active = params.active && params.leftEyeTextureId !== undefined;
+          if (active && (params.layout === 0 || params.layout === 1)) {
+            const bL = res.beginBindingSet();
+            bL.bindTexture(0, params.leftEyeTextureId as TextureId);
+            bL.bindSampler(1, linearSampler);
+            bgLeft = bL.finish();
+
+            const bR = res.beginBindingSet();
+            if (params.rightEyeTextureId !== undefined) {
+              bR.bindTexture(0, params.rightEyeTextureId);
+            } else {
+              res.bindTexture(bR, 0, srcColor);
+            }
+            bR.bindSampler(1, linearSampler);
+            bgRight = bR.finish();
+            return;
+          }
           uboF32[0] = params.layout;
           uboF32[1] = params.swapEyes ? 1.0 : 0.0;
           uboF32[2] = active ? 1.0 : 0.0;
@@ -157,7 +131,11 @@ export function createStereoCompositeKernelFeature(
           const slice = res.writeUniform(uboBytes);
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, slice.offset, slice.length);
-          res.bindTexture(b, 1, srcColor);
+          if (active && params.rightEyeTextureId !== undefined) {
+            b.bindTexture(1, params.rightEyeTextureId);
+          } else {
+            res.bindTexture(b, 1, srcColor);
+          }
           if (active && params.leftEyeTextureId !== undefined) {
             b.bindTexture(2, params.leftEyeTextureId);
           } else {
@@ -166,7 +144,26 @@ export function createStereoCompositeKernelFeature(
           b.bindSampler(3, linearSampler);
           bgId = b.finish();
         },
-        encode: (pass) => {
+        encode: (pass, frame) => {
+          const active = params.active && params.leftEyeTextureId !== undefined;
+          if (active && (params.layout === 0 || params.layout === 1)) {
+            const firstBg = (params.swapEyes ? bgRight : bgLeft) as BindingSetId;
+            const secondBg = (params.swapEyes ? bgLeft : bgRight) as BindingSetId;
+            if (params.layout === 0) {
+              const halfW = frame.width * 0.5;
+              pass.setViewport(0, 0, halfW, frame.height);
+              pass.drawFullscreen(eyeBlitShader, firstBg);
+              pass.setViewport(halfW, 0, halfW, frame.height);
+              pass.drawFullscreen(eyeBlitShader, secondBg);
+            } else {
+              const halfH = frame.height * 0.5;
+              pass.setViewport(0, 0, frame.width, halfH);
+              pass.drawFullscreen(eyeBlitShader, firstBg);
+              pass.setViewport(0, halfH, frame.width, halfH);
+              pass.drawFullscreen(eyeBlitShader, secondBg);
+            }
+            return;
+          }
           pass.drawFullscreen(passShader, bgId as BindingSetId);
         },
       });

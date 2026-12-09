@@ -126,6 +126,8 @@ impl DocumentMutator<'_> {
         self.doc.nodes[host].set_restyle_hint(RestyleHint::restyle_subtree());
         self.doc.nodes[host].insert_damage(crate::layout::damage::ALL_DAMAGE);
         self.doc.nodes[host].mark_ancestors_dirty();
+        self.doc.shadow_root_nodes.push(root);
+        self.doc.shadow_styles_dirty = true;
         self.doc.stylesheet_generation += 1;
         Ok(root)
     }
@@ -133,10 +135,17 @@ impl DocumentMutator<'_> {
 
 impl BaseDocument {
     pub(crate) fn invalidate_shadow_styles(&mut self) {
-        for (_, node) in self.nodes.iter_mut() {
-            if let NodeData::DocumentFragment(data) = &mut node.data {
-                if let Some(shadow) = &mut data.shadow {
-                    shadow.cascade = None;
+        if self.shadow_root_nodes.is_empty() {
+            self.shadow_styles_dirty = false;
+            return;
+        }
+        self.shadow_styles_dirty = true;
+        for &id in &self.shadow_root_nodes {
+            if let Some(node) = self.nodes.get_mut(id) {
+                if let NodeData::DocumentFragment(data) = &mut node.data {
+                    if let Some(shadow) = &mut data.shadow {
+                        shadow.cascade = None;
+                    }
                 }
             }
         }
@@ -145,10 +154,19 @@ impl BaseDocument {
     /// Rebuild only after an author sheet or device changes. Each shadow tree
     /// gets Stylo's native author cascade; selectors are never rewritten.
     pub(crate) fn rebuild_shadow_styles(&mut self) {
+        if !self.shadow_styles_dirty || self.shadow_root_nodes.is_empty() {
+            self.shadow_styles_dirty = false;
+            return;
+        }
+        self.shadow_styles_dirty = false;
         let roots: Vec<_> = self
-            .nodes
+            .shadow_root_nodes
             .iter()
-            .filter_map(|(id, node)| node.shadow_host_id().map(|host| (id, host)))
+            .filter_map(|&id| {
+                self.nodes
+                    .get(id)
+                    .and_then(|node| node.shadow_host_id().map(|host| (id, host)))
+            })
             .collect();
         for (root, host) in roots {
             if self.nodes[root].shadow_cascade().is_some() {

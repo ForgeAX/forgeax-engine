@@ -1,5 +1,5 @@
 import type { Result, RhiRenderCommands } from '@forgeax/engine-rhi';
-import * as backend from '@forgeax/engine-rhi-webgpu';
+import * as backend from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { buildFrameModel } from '../../../rhi-debug/src/frame-model';

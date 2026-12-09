@@ -249,21 +249,10 @@ describe('Worker ExecutionApp terminal stop', () => {
       cloneNode: vi.fn(() => replacement),
       replaceWith: vi.fn(),
     } as unknown as HTMLCanvasElement;
-    // The Host resupplies its startup-only pipeline library with every rebuild.
-    const pipelineLibrary = {
-      version: 1 as const,
-      backend: 'webgpu' as const,
-      shaders: [],
-      bindGroupLayouts: [],
-      pipelineLayouts: [],
-      renderPipelines: [],
-      computePipelines: [],
-    };
     const result = await createWorkerExecutionApp({
       canvas,
       appOptions: {
         execution: { bootstrap: 'https://example.test/game.js' },
-        ...(render ? { pipelineLibrary } : {}),
       },
       capabilities,
       selection: workerSelection({ render, kernels: false }),
@@ -300,7 +289,6 @@ describe('Worker ExecutionApp terminal stop', () => {
           kind: 'rebuild',
           worldIdentity: 'worker-world',
           canvas: offscreen,
-          ...(render ? { pipelineLibrary } : {}),
         },
         [offscreen],
       );
@@ -381,22 +369,10 @@ describe('Worker ExecutionApp terminal stop', () => {
       cloneNode: vi.fn(() => replacement),
       replaceWith: vi.fn(),
     } as unknown as HTMLCanvasElement;
-    const pipelineLibrary = {
-      version: 1 as const,
-      backend: 'webgpu' as const,
-      shaders: [],
-      bindGroupLayouts: [],
-      pipelineLayouts: [],
-      renderPipelines: [],
-      computePipelines: [],
-    };
-    const backgroundPipelineLibrary = { ...pipelineLibrary, shaders: [{ code: '// background' }] };
     const result = await createWorkerExecutionApp({
       canvas,
       appOptions: {
         execution: { bootstrap: 'https://example.test/game.js' },
-        pipelineLibrary,
-        backgroundPipelineLibrary,
       },
       capabilities,
       selection: workerSelection({ render: true, kernels: false }),
@@ -414,8 +390,6 @@ describe('Worker ExecutionApp terminal stop', () => {
           kind: 'render-replace',
           epoch: 2,
           canvas: offscreen,
-          pipelineLibrary,
-          backgroundPipelineLibrary,
         },
         [offscreen],
       );

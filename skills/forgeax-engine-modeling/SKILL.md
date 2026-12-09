@@ -44,9 +44,12 @@ Professional know-how (what to look at, trade-offs, thresholds, recovery from fa
 
 ## The smallest build
 
+Source: [`modeling-helmet.pack.ts`](../../packages/engine/examples/modeling-helmet.pack.ts).
+
+<!-- verified-example: packages/engine/examples/modeling-helmet.pack.ts -->
 ```ts
-import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import { model, sel } from '@forgeax/engine/modeling';
+import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 
 export default definePack({
   schemaVersion: '2.0.0',
@@ -56,9 +59,15 @@ export default definePack({
     const m = model();
     m.box({ size: [0.42, 0.3, 0.36], tag: 'shell' });
     m.inset(sel.tag('shell').and(sel.facing('+z', 10)).largest().one(), {
-      thickness: 0.02, region: 'merged', label: 'visor',
+      thickness: 0.02,
+      region: 'merged',
+      label: 'visor',
     });
-    m.extrude(sel.createdBy('visor', 'inner'), { distance: -p.depth, region: 'merged', label: 'visor-depth' });
+    m.extrude(sel.createdBy('visor', 'inner'), {
+      distance: -p.depth,
+      region: 'merged',
+      label: 'visor-depth',
+    });
     m.markSharp(sel.edges.dihedral('>', 40));
     m.uv.project({ mode: 'box', scale: 0.5 });
     m.assign(sel.createdBy('visor-depth', 'top'), 'glow');

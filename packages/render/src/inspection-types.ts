@@ -5,7 +5,7 @@
  */
 
 import type { MaterialSurfacePassKind } from '@forgeax/engine-types';
-import { type BarrelDistortionMapping, freezeBarrelDistortionMapping } from './barrel-distortion';
+import type { BarrelDistortionMapping } from './barrel-distortion';
 import type { DirectionalShadowFilterLabel } from './components/directional-shadow-filter';
 import type { DepthOfFieldRequestFailure } from './features/depth-of-field/depth-of-field-params';
 import type { RenderGraphResourceAllocationInspection } from './graph-types';
@@ -152,14 +152,6 @@ interface ResourceClassSplitFields {
   readonly resourceClassSplitReasons?: readonly string[];
 }
 
-export function projectLightInspection(input: LightInspectionInput): LightInspection {
-  return Object.freeze({ ...input, failureKeys: [...input.failureKeys] });
-}
-
-export function lightInspectionIdentity(topology: string, generation: number): string {
-  return `${topology}:generation-${generation}`;
-}
-
 export type BloomGraphStatus = 'empty' | 'valid' | 'invalid';
 
 export interface BloomInspection {
@@ -181,25 +173,6 @@ export interface BloomInspection {
   readonly generation: number;
   readonly state: 'off' | 'active' | 'retiring';
 }
-
-export const emptyBloomInspection = (): BloomInspection => ({
-  graphStatus: 'empty',
-  enabled: false,
-  levelCount: 0,
-  levelDimensions: [],
-  horizontalPassCount: 0,
-  verticalPassCount: 0,
-  targetCount: 0,
-  targetBytes: 0,
-  resourceCount: 0,
-  passCount: 0,
-  encodeCount: 0,
-  bindGroupCount: 0,
-  uploadCount: 0,
-  residentChildBytes: 0,
-  generation: 0,
-  state: 'off',
-});
 export type { TransmissionInspection } from './transmission/inspection';
 
 export interface BatchTopologyInspection extends ResourceClassSplitFields {
@@ -369,26 +342,6 @@ export interface BarrelDistortionInspection extends FrameGenerationStamp {
   readonly effectiveMapping: BarrelDistortionMapping | undefined;
   readonly extent: Extent2D | undefined;
   readonly lastKnownGood: boolean;
-}
-
-export type BarrelDistortionInspectionInput = Omit<BarrelDistortionInspection, 'extent'>;
-
-/** Project one immutable, public barrel frame context. */
-export function projectBarrelDistortionInspection(
-  input: BarrelDistortionInspectionInput,
-): BarrelDistortionInspection {
-  const effectiveMapping =
-    input.effectiveMapping === undefined
-      ? undefined
-      : freezeBarrelDistortionMapping(input.effectiveMapping);
-  return Object.freeze({
-    ...input,
-    effectiveMapping,
-    extent:
-      effectiveMapping === undefined
-        ? undefined
-        : Object.freeze({ width: effectiveMapping.width, height: effectiveMapping.height }),
-  });
 }
 
 /** Canonical feature identity for Lumen Hardware Ray-Traced GI in `featureDiagnostics`. */

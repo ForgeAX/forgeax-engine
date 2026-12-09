@@ -1,7 +1,7 @@
 // Declarative cross-backend RenderGraph & RenderPipeline/RenderFeature contract over RenderKernel.
 // Low-frequency topology/access/MSAA compilation runs in TS without requiring a TS RhiDevice;
 // steady-state frames lower directly into FrameRecorder bytecode and execute identically on
-// WebGPU/Dawn (RhiPhysicalExecutor), Browser WebGL2 (WasmWgpuRenderKernel), and Desktop Native (kernel-wgpu).
+// WebGPU/Dawn and Browser WebGL2 (WasmWgpuRenderKernel), and Desktop Native (kernel-wgpu).
 
 import type { BindingSetBuilder, KernelDrawRenderersDesc } from '../command-stream.js';
 import type { KernelError, Result } from '../errors.js';
@@ -46,6 +46,8 @@ export interface KernelGraphTextureDesc {
   readonly scale?: number;
   readonly sampleCount?: 1 | 4;
   readonly mipLevelCount?: number;
+  /** When true, derives the complete mip chain `floor(log2(max(width, height))) + 1` from the compiled extent. */
+  readonly fullMipChain?: boolean | undefined;
   readonly arrayLayerCount?: number;
   /** Texture dimensionality (`'3d'` uses `depth ?? arrayLayerCount` as depth slices). */
   readonly dimension?: '2d' | '3d';
@@ -137,6 +139,30 @@ export interface KernelGraphFrameResources {
   bindSceneRtInstances(builder: BindingSetBuilder, slot: number): void;
   /** Binds the engine-owned packed triangle face-normal storage buffer into `builder`. */
   bindSceneRtTriangles(builder: BindingSetBuilder, slot: number): void;
+  /** Binds the engine-owned world bounds of the scene's object rows into `builder`. */
+  bindSceneBounds(builder: BindingSetBuilder, slot: number): void;
+  /** Binds the engine-owned instance-row indirection buffer into `builder`. */
+  bindSceneInstanceRows(builder: BindingSetBuilder, slot: number): void;
+  /** Binds the frame's occluded-draw arguments, slot-to-draw table and visible rows. */
+  bindSceneOcclusionDraws(
+    builder: BindingSetBuilder,
+    argsSlot: number,
+    slotDrawSlot: number,
+    visibleRowsSlot: number,
+  ): void;
+  /** Binds the argument records of the first test and of the retest, to read their counts. */
+  bindSceneOcclusionArguments(
+    builder: BindingSetBuilder,
+    firstSlot: number,
+    retestSlot: number,
+  ): void;
+  /** Binds the retest's arguments, the slot-to-draw table and the retest's rows. */
+  bindSceneOcclusionRetest(
+    builder: BindingSetBuilder,
+    argsSlot: number,
+    slotDrawSlot: number,
+    rowsSlot: number,
+  ): void;
 }
 
 /** Declarative raster pass encoder lowering directly into `FrameRecorder` (zero JS heap allocs). */
@@ -164,7 +190,12 @@ export interface KernelGraphRasterEncoder {
   setPipeline(pso: PipelineId): void;
   setBindGroup(slot: number, bindingSet: BindingSetId, dynamicOffsets?: Uint32Array): void;
   setVertexBuffer(slot: number, bufferOrMesh: BufferId | MeshId, offsetBytes?: number): void;
-  setIndexBuffer(bufferOrMesh: BufferId | MeshId, isUint32?: boolean, offsetBytes?: number): void;
+  setIndexBuffer(
+    bufferOrMesh: BufferId | MeshId,
+    isUint32?: boolean,
+    offsetBytes?: number,
+    rawBuffer?: boolean,
+  ): void;
   draw(
     vertexCount: number,
     instanceCount?: number,
@@ -179,6 +210,7 @@ export interface KernelGraphRasterEncoder {
     firstInstance?: number,
   ): void;
   drawIndirect(indirectBuffer: BufferId, offsetBytes?: number): void;
+  drawIndexedIndirect(indirectBuffer: BufferId, offsetBytes?: number): void;
   setViewport(
     x: number,
     y: number,
@@ -189,6 +221,8 @@ export interface KernelGraphRasterEncoder {
   ): void;
   setScissor(x: number, y: number, width: number, height: number): void;
   setStencilReference(reference: number): void;
+  /** Draws the frame's occluded draws again from the retest arguments and rows. */
+  drawOcclusionRetest(): void;
 }
 
 /** Declarative compute pass encoder lowering directly into `FrameRecorder`. */
@@ -247,7 +281,16 @@ export interface KernelGraphCopyTexturePassDesc<Frame> {
   readonly width?: number | ((frame: Frame) => number);
   readonly height?: number | ((frame: Frame) => number);
   readonly depth?: number;
+  /** Texel origin of the copied region in the source and in the destination; the default is 0. */
+  readonly origin?: (frame: Frame) => KernelGraphCopyTextureOrigin | undefined;
   readonly when?: (frame: Frame) => boolean;
+}
+
+export interface KernelGraphCopyTextureOrigin {
+  readonly srcX: number;
+  readonly srcY: number;
+  readonly dstX?: number | undefined;
+  readonly dstY?: number | undefined;
 }
 
 /** Rasterizes native UI against the specified color before it is composited. */
@@ -266,6 +309,15 @@ export interface KernelGraphCopyBufferPassDesc<Frame> {
   readonly when?: (frame: Frame) => boolean;
 }
 
+export interface KernelGraphCopyTextureToBufferPassDesc<Frame> {
+  readonly source: KernelGraphTextureRef;
+  readonly destination: KernelGraphBufferHandle;
+  readonly width?: number | ((frame: Frame) => number);
+  readonly height?: number | ((frame: Frame) => number);
+  readonly bytesPerRow: number | ((frame: Frame) => number);
+  readonly when?: (frame: Frame) => boolean;
+}
+
 export interface KernelGraphReadbackPassDesc<Frame> {
   readonly source: KernelGraphTextureRef;
   readonly ticketId: number | ((frame: Frame) => number);
@@ -278,6 +330,7 @@ export type KernelGraphPassKind =
   | 'raster'
   | 'compute'
   | 'copy-texture'
+  | 'copy-texture-to-buffer'
   | 'native-ui'
   | 'copy-buffer'
   | 'mipgen'
@@ -334,12 +387,15 @@ export type KernelRenderFeatureStage =
   | 'before-scene'
   | 'before-opaque'
   | 'after-depth'
+  /** Between the opaque pass and its occlusion retest pass: depth holds what the first pass drew. */
+  | 'after-opaque-visible'
   | 'after-opaque'
   | 'before-medium'
   | 'before-transparent'
   | 'after-transparent'
   | 'scene'
   | 'before-post'
+  | 'after-motion-blur'
   | 'after-tonemap'
   | 'post'
   | 'after-post'
@@ -349,6 +405,8 @@ export type KernelRenderFeatureStage =
 export interface KernelPipelineTargets {
   readonly sceneColor: KernelGraphTextureHandle;
   readonly sceneDepth?: KernelGraphTextureHandle;
+  /** Single-sample resolved depth (`depth32float`) when `sceneDepth` is multisampled (4x MSAA). */
+  readonly resolvedDepth?: KernelGraphTextureHandle;
   readonly shadowMap?: KernelGraphTextureHandle;
   readonly ldrColor?: KernelGraphTextureHandle;
   /** Active color texture in the ping-pong chain (defaults to `sceneColor`). */
@@ -356,34 +414,66 @@ export interface KernelPipelineTargets {
   readonly outputTarget: KernelGraphTextureHandle;
   /** Render-domain resolution scale relative to `outputTarget` (e.g. `0.5..1.0` for TSR). */
   readonly sceneScale?: number;
+  /** Aligned render-domain extent when `sceneScale < 1` (matches `render-extent.ts` 8-px alignment). */
+  readonly sceneExtent?: { readonly width: number; readonly height: number };
+  /** True when the compiled graph includes post-opaque transparent draws. */
+  readonly hasTransparent?: boolean | undefined;
   readonly extras?: Readonly<Record<string, KernelGraphTextureHandle>>;
+  readonly extraBuffers?: Readonly<Record<string, KernelGraphBufferHandle>>;
+  readonly extraBufferResolvers?: Readonly<Record<string, () => BufferId>>;
   /** Advance the active color texture so subsequent features and output passes read `next`. */
   setCurrentColor?(next: KernelGraphTextureHandle): void;
   /** Publish a named intermediate texture handle for downstream features. */
   setExtra?(name: string, handle: KernelGraphTextureHandle): void;
+  /** Publish a named intermediate buffer handle and per-frame resolver for downstream passes. */
+  setExtraBuffer?(name: string, handle: KernelGraphBufferHandle, resolveId?: () => BufferId): void;
 }
 
 /** Mutable pipeline target carrier constructed by pipeline builders for ping-pong handoff. */
 export interface MutableKernelPipelineTargets extends KernelPipelineTargets {
   sceneColor: KernelGraphTextureHandle;
   sceneDepth?: KernelGraphTextureHandle;
+  resolvedDepth?: KernelGraphTextureHandle;
   shadowMap?: KernelGraphTextureHandle;
   ldrColor?: KernelGraphTextureHandle;
   currentColor: KernelGraphTextureHandle;
   outputTarget: KernelGraphTextureHandle;
   readonly sceneScale?: number;
+  readonly sceneExtent?: { readonly width: number; readonly height: number };
   readonly extras: Record<string, KernelGraphTextureHandle>;
+  readonly extraBuffers: Record<string, KernelGraphBufferHandle>;
+  readonly extraBufferResolvers: Record<string, () => BufferId>;
   setCurrentColor(next: KernelGraphTextureHandle): void;
   setExtra(name: string, handle: KernelGraphTextureHandle): void;
+  setExtraBuffer(name: string, handle: KernelGraphBufferHandle, resolveId?: () => BufferId): void;
 }
 
 export interface KernelRenderFeature<Frame> {
   readonly name: string;
   readonly stage: KernelRenderFeatureStage;
-  /** Optional feature names that must execute before this feature within the same stage. */
+  /** Optional feature names that must execute before this feature within the same stage (hard requirement). */
   readonly dependencies?: readonly string[];
+  /** Optional peer feature names in the same stage that this feature must execute before (soft ordering). */
+  readonly before?: readonly string[];
+  /** Optional peer feature names in the same stage that this feature must execute after (soft ordering). */
+  readonly after?: readonly string[];
   /** When explicitly `false`, this feature is skipped during graph compilation. */
   readonly enabled?: boolean;
+  /** When true on a post/after-tonemap feature, requests an unjittered output-domain depth pass (`output-depth`). */
+  readonly needsOutputDepth?: boolean | undefined;
+  /**
+   * True when the feature only samples `targets.sceneColor` and writes its own attachment
+   * (handed on through `setCurrentColor`). Such a feature never renders into `sceneColor`,
+   * so it does not pin the scene HDR format to `rgba16float`: enabling it keeps packed
+   * `rg11b10ufloat` scenes packed and leaves pixels it does not touch unchanged.
+   */
+  readonly samplesSceneColorOnly?: boolean | undefined;
+  /**
+   * Optional hint for `'post'`-stage features that read `targets.sceneColor` (HDR) directly and
+   * write `targets.outputTarget`, allowing the standard graph to omit allocating the unused
+   * intermediate LDR tonemap target and skip the redundant built-in `standard-tonemap` pass.
+   */
+  readonly replacesTonemap?: boolean;
   install(
     builder: KernelRenderGraphBuilderLike<Frame>,
     targets: KernelPipelineTargets,
@@ -432,6 +522,10 @@ export interface KernelRenderGraphBuilderLike<Frame> {
   addCopyBufferPass(
     name: string,
     desc: KernelGraphCopyBufferPassDesc<Frame>,
+  ): Result<void, KernelError>;
+  addCopyTextureToBufferPass?(
+    name: string,
+    desc: KernelGraphCopyTextureToBufferPassDesc<Frame>,
   ): Result<void, KernelError>;
   addMipGenPass(
     name: string,

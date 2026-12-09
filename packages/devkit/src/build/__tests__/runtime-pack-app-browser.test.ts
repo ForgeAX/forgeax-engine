@@ -464,7 +464,6 @@ it.each([
         mode,
         language,
         browser: browser.version(),
-        rhi: 'null',
         guardArmed: compilation.armed,
         calls: compilation.calls,
         browserCompilerImports: compilerImports,

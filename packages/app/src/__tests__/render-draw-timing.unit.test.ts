@@ -26,11 +26,10 @@ describe('renderStallReason', () => {
 
 describe('RenderDrawTiming', () => {
   function fixture() {
-    const state = { now: 0, compiles: 0, pipelines: 0 };
+    const state = { now: 0, compiles: 0 };
     const timing = new RenderDrawTiming({
       now: () => state.now,
       graphCompiles: () => state.compiles,
-      pipelineCreations: () => state.pipelines,
     });
     return { state, timing };
   }
@@ -43,7 +42,6 @@ describe('RenderDrawTiming', () => {
     timing.begin(first);
     state.now = 104.123;
     state.compiles = 2;
-    state.pipelines = 3;
     timing.submit();
     expect(timing.intervalMs).toBeUndefined();
     expect(timing.stallReason).toBeUndefined();
@@ -51,7 +49,6 @@ describe('RenderDrawTiming', () => {
     expect(timing.awaitMs).toBe(0);
     expect(timing.queuedMs).toBe(0);
     expect(timing.graphCompiles).toBe(2);
-    expect(timing.pipelineCreations).toBe(3);
   });
 
   it('decomposes the interval into previous turn, await and queue', () => {
@@ -78,7 +75,6 @@ describe('RenderDrawTiming', () => {
     timing.submit();
     timing.end();
     expect(timing.graphCompiles).toBe(0);
-    expect(timing.pipelineCreations).toBe(0);
   });
 
   it('reports a queued wait when the draw arrived during the previous turn', () => {

@@ -11,7 +11,7 @@ import { dawnOrdinaryWorkers } from '../scripts/lib/runner-resources.mjs';
 
 // Every exclusion is derived from the same roster used by local, PR and nightly.
 const R32FLOAT_CAPABILITY_GENERATION_TEST =
-  'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
+  'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
 const RUNNING_DIRECT_LIGHT_PARTITION = process.env.FORGEAX_DAWN_PARTITION !== undefined;
 const RUNNING_DAWN_COMPACT = process.env.FORGEAX_DAWN_COMPACT === '1';
 const RUNNING_DAWN_ISOLATED = process.env.FORGEAX_DAWN_ISOLATED === '1';
@@ -43,7 +43,6 @@ export const dawnProject = defineProject({
         : dawnOrdinaryWorkers(),
     include: [
       '**/*.dawn.test.ts',
-      'packages/rhi-wgpu/src/__tests__/**/*.dawn.test.ts',
       'packages/runtime/src/__tests__/transform-hierarchy-pixel-diff.dawn.test.ts',
       // feat-20260707 M5 / w32: the equirect BC6H HDR-chain integration
       // test needs the dawn-node GPU env to read texture-compression-bc

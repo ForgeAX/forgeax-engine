@@ -98,8 +98,32 @@ export interface GameHost {
   readonly presentationPort?: MessagePort;
   /** The realm-local AssetRegistry. */
   readonly assets: AssetRegistry;
-  /** Source realms expose World/assets; presentation Hosts expose local App controls. */
-  readonly app: Pick<App, 'world' | 'assets'> | App | ExecutionApp;
+  /** Source realms expose World/assets (and configuration when configured); presentation Hosts expose local App controls. */
+  readonly app:
+    | (Pick<App, 'world' | 'assets'> & {
+        readonly configuration?: import('./configuration-control').EngineConfigurationControl;
+      })
+    | App
+    | ExecutionApp;
+  /**
+   * Read-only diagnostic projection of the active Renderer's Global Illumination
+   * status (`RenderInspection['gi']`), available across local and Worker realms.
+   */
+  readonly readGiDiagnostics?: () => import('@forgeax/engine-render').GiDiagnostics | undefined;
+  /**
+   * Cross-realm read-only Renderer inspection (`RenderInspection` field projection),
+   * available in Engine Worker, presentation Host, and local single-realm modes.
+   */
+  readonly inspectRenderer?: <
+    K extends
+      keyof import('@forgeax/engine-render').RenderInspection = keyof import('@forgeax/engine-render').RenderInspection,
+  >(
+    options?: import('./execution/types').ExecutionRendererInspectionOptions<K>,
+  ) => Promise<
+    import('./execution/types').ExecutionRendererInspectionResult<
+      Pick<import('@forgeax/engine-render').RenderInspection, K>
+    >
+  >;
   /**
    * Controlled UI container for this presentation realm. UI plugins require this
    * mount and create nodes through its ownerDocument; it may be a real browser

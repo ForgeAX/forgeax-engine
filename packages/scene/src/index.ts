@@ -16,6 +16,7 @@ export {
   WaterDispersiveMotion,
   WaterExclusionMode,
   WaterExclusionVolume,
+  WaterFluidImpulseStream,
   WaterFluidSimulation,
   WaterPontoonSet,
   WaterShallowCollider,

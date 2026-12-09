@@ -20,6 +20,7 @@ import {
   buildMediumDynamicInputStubWgsl,
   buildSingleLayerMedium4BglOptions,
   isSingleLayerMediumMaterialAsset,
+  MEDIUM_EXTRA_GROUP1_LAYOUT,
   readSingleLayerMediumModuleName,
 } from './ecs-medium-surface-wgsl';
 
@@ -36,12 +37,24 @@ export interface MaterialManifestEntryLike {
 
 export interface MaterialArtifactLike {
   readonly source?: string | undefined;
+  readonly bytes?: Uint8Array | undefined;
+  readonly digest?: string | undefined;
+  readonly metadata?:
+    | {
+        readonly templateIdentity?: string | undefined;
+        readonly module?: string | undefined;
+        readonly backend?: string | undefined;
+        readonly capability?: string | undefined;
+      }
+    | undefined;
   readonly program?: { readonly source?: string | undefined } | undefined;
 }
 
 export interface ShaderSourceProviderLike {
   shaderTemplateSources?(): Readonly<Record<string, string>> | undefined;
+  materialTemplateModuleSource?(moduleName: string): string | undefined;
   materialShaderManifestEntry?(identifier: string): MaterialManifestEntryLike | undefined;
+  materialShaderIdentifiers?(): Iterable<string>;
   findMaterialArtifact?(
     identifier: string,
     purpose?: 'optional',
@@ -55,25 +68,56 @@ export interface ShaderSourceProviderLike {
   }>;
 }
 
+export interface MaterialTemplateSourcesLike {
+  readonly engine?: Readonly<Record<string, string>> | undefined;
+  readonly project?: Readonly<Record<string, string>> | undefined;
+}
+
 export interface CustomTextureParamBinding {
   readonly binding: number;
   readonly name: string;
   readonly cubeView?: boolean | undefined;
 }
 
+export interface CustomSamplerParamBinding {
+  readonly binding: number;
+  readonly name: string;
+}
+
 export interface CustomSurfaceResolution {
   readonly customShaderKey: KernelResourceKey;
+  readonly customShadowShaderKey?: KernelResourceKey | undefined;
+  readonly customDepthPrepassShaderKey?: KernelResourceKey | undefined;
+  readonly customScreenShadowShaderKey?: KernelResourceKey | undefined;
+  readonly customDeferredGbufferShaderKey?: KernelResourceKey | undefined;
   readonly extraParams: Float32Array;
   readonly skinned?: boolean | undefined;
   readonly customTextureParams?: readonly CustomTextureParamBinding[] | undefined;
+  readonly customSamplerParams?: readonly CustomSamplerParamBinding[] | undefined;
   readonly preserveAuthoredAlpha?: boolean | undefined;
   readonly requiresSceneBackdrop?: boolean | undefined;
+  readonly isSingleLayerMedium?: boolean | undefined;
+  readonly compiledWgsl?: string | undefined;
+  readonly surfaceModule?: string | undefined;
+}
+
+function hashWgslSource(source: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ((ch + i) & 0xffff), 0x85ebca6b) >>> 0;
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
 }
 
 const DEFAULT_STANDARD_SURFACE_MODULES = new Set([
   '',
   'forgeax::standard_surface',
   'forgeax_material::standard_surface',
+  'forgeax::default_standard_surface',
+  'forgeax_material::default_standard_surface',
   'forgeax::default-standard-pbr',
 ]);
 
@@ -83,6 +127,7 @@ interface PackedParamSlot {
   readonly slotIndex: number;
   readonly components: number;
   readonly kind: 'f32' | 'i32' | 'u32';
+  readonly defaultValue?: MaterialValue | undefined;
 }
 
 function classifyParamType(type: string):
@@ -119,10 +164,20 @@ function classifyParamType(type: string):
 
 function buildParamSlots(
   parameters: readonly MaterialParameter[] | undefined,
+  wgslSource?: string | undefined,
 ): readonly PackedParamSlot[] {
   if (parameters === undefined || parameters.length === 0) return [];
+  let referenced: Set<string> | undefined;
+  if (wgslSource !== undefined) {
+    referenced = new Set<string>();
+    const re = /(?<![.\w])material\.([A-Za-z_][A-Za-z0-9_]*)/g;
+    for (const m of wgslSource.matchAll(re)) {
+      if (m[1] !== undefined) referenced.add(m[1]);
+    }
+  }
   const slots: PackedParamSlot[] = [];
   for (const param of parameters) {
+    if (referenced !== undefined && referenced.size > 0 && !referenced.has(param.name)) continue;
     const info = classifyParamType(param.type);
     if (info === undefined) continue;
     slots.push({
@@ -131,6 +186,7 @@ function buildParamSlots(
       slotIndex: slots.length,
       components: info.components,
       kind: info.kind,
+      defaultValue: (param as { readonly default?: MaterialValue | undefined }).default,
     });
   }
   return slots;
@@ -144,7 +200,7 @@ function packParamValues(
   const out = new Float32Array(vec4Count * 4);
   for (const slot of slots) {
     const base = slot.slotIndex * 4;
-    const raw = values[slot.name];
+    const raw = values[slot.name] ?? slot.defaultValue;
     if (typeof raw === 'number' && Number.isFinite(raw)) {
       out[base] = raw;
       continue;
@@ -170,9 +226,12 @@ function buildDefinesKey(defines: Readonly<Record<string, unknown>> | undefined)
   return keys.map((k) => `${k}=${String(defines[k])}`).join(',');
 }
 
-function readProgramDefines(asset: MaterialAsset): Readonly<Record<string, unknown>> | undefined {
+function readProgramDefines(
+  asset: MaterialAsset,
+  passIndex = 0,
+): Readonly<Record<string, unknown>> | undefined {
   const passes = 'passes' in asset ? asset.passes : undefined;
-  const program = passes?.[0]?.program as
+  const program = passes?.[passIndex]?.program as
     | { readonly defines?: Readonly<Record<string, unknown>> | undefined }
     | undefined;
   return program?.defines;
@@ -224,12 +283,77 @@ function readNonLazyEntrySource(entry: {
   return undefined;
 }
 
+function extractCookedSurfaceModuleWgsl(
+  cookedArtifactKey: string | undefined,
+  shaderRegistry: ShaderSourceProviderLike | undefined,
+): string | undefined {
+  if (cookedArtifactKey === undefined || shaderRegistry === undefined) return undefined;
+  const composed = resolveSurfaceModuleWgsl(cookedArtifactKey, shaderRegistry);
+  if (composed === undefined) return undefined;
+  const evalMatch = /\bfn\s+evaluate_surface(X_naga_oil_mod_[A-Za-z0-9_]+)?\s*\(/.exec(composed);
+  if (evalMatch === null) return undefined;
+  const modSuffix = evalMatch[1] ?? '';
+  const chunks: string[] = [];
+  if (modSuffix.length > 0) {
+    const escapedSuffix = modSuffix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const constRe = new RegExp(`^\\s*const\\s+[A-Za-z_][A-Za-z0-9_]*${escapedSuffix}[^;]*;`, 'gm');
+    for (const m of composed.matchAll(constRe)) {
+      chunks.push(m[0].trim());
+    }
+    const structRe = new RegExp(`\\bstruct\\s+[A-Za-z_][A-Za-z0-9_]*${escapedSuffix}\\s*\\{`, 'g');
+    for (const m of composed.matchAll(structRe)) {
+      const start = m.index ?? 0;
+      const brace = composed.indexOf('{', start);
+      const block = brace >= 0 ? extractBalancedBlock(composed, brace) : undefined;
+      if (block !== undefined) chunks.push(composed.slice(start, block.endIdx));
+    }
+    const fnRe = new RegExp(`\\bfn\\s+[A-Za-z_][A-Za-z0-9_]*${escapedSuffix}\\s*\\(`, 'g');
+    for (const m of composed.matchAll(fnRe)) {
+      const start = m.index ?? 0;
+      const brace = composed.indexOf('{', start);
+      const block = brace >= 0 ? extractBalancedBlock(composed, brace) : undefined;
+      if (block !== undefined) chunks.push(composed.slice(start, block.endIdx));
+    }
+  } else {
+    const start = evalMatch.index;
+    const brace = composed.indexOf('{', start);
+    const block = brace >= 0 ? extractBalancedBlock(composed, brace) : undefined;
+    if (block !== undefined) chunks.push(composed.slice(start, block.endIdx));
+  }
+  if (chunks.length === 0) return undefined;
+  let extracted = chunks.join('\n');
+  if (modSuffix.length > 0) {
+    extracted = extracted.replaceAll(modSuffix, '');
+  }
+  extracted = extracted
+    .replace(/\bSurfaceInputX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'SurfaceInput')
+    .replace(/\bSurfaceDataX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'SurfaceData')
+    .replace(/\bSurfaceVertexInputX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'SurfaceVertexInput')
+    .replace(/\bSurfaceVertexX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'SurfaceVertex')
+    .replace(/\bsurfaceVertexX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfaceVertex')
+    .replace(
+      /\bSingleLayerMediumSurfaceInputX_naga_oil_mod_[A-Za-z0-9_]+\b/g,
+      'SingleLayerMediumSurfaceInput',
+    )
+    .replace(
+      /\bSingleLayerMediumSurfaceDataX_naga_oil_mod_[A-Za-z0-9_]+\b/g,
+      'SingleLayerMediumSurfaceData',
+    )
+    .replace(/\bread_([A-Za-z0-9_]+)X_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'read_$1')
+    .replace(/\bsurfaceGeometryNormalX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfaceGeometryNormal')
+    .replace(/\bsurfaceEmissionOnlyX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'surfaceEmissionOnly')
+    .replace(/\bmaterialX_naga_oil_mod_[A-Za-z0-9_]+\b/g, 'material');
+  return extracted;
+}
+
 function resolveSurfaceModuleWgsl(
   moduleName: string,
   shaderRegistry: ShaderSourceProviderLike | undefined,
   definesKey = '',
 ): string | undefined {
   if (shaderRegistry === undefined) return undefined;
+  const admittedSource = shaderRegistry.materialTemplateModuleSource?.(moduleName);
+  if (typeof admittedSource === 'string' && admittedSource.length > 0) return admittedSource;
   const templates = shaderRegistry.shaderTemplateSources?.();
   if (templates !== undefined) {
     const direct = templates[moduleName];
@@ -314,6 +438,48 @@ struct SurfaceData {
   alphaClipThreshold: f32,
   reactive: f32,
 };
+
+struct SurfaceVertexInput {
+  positionOS: vec3<f32>,
+  normalOS: vec3<f32>,
+  uv0: vec2<f32>,
+  uv1: vec2<f32>,
+  uv2: vec2<f32>,
+  uv3: vec2<f32>,
+  uv4: vec2<f32>,
+  uv5: vec2<f32>,
+  uv6: vec2<f32>,
+  uv7: vec2<f32>,
+  frameTime: f32,
+};
+
+struct SurfaceVertex {
+  positionOS: vec3<f32>,
+  normalOS: vec3<f32>,
+  uv0: vec2<f32>,
+  uv1: vec2<f32>,
+  uv2: vec2<f32>,
+  uv3: vec2<f32>,
+  uv4: vec2<f32>,
+  uv5: vec2<f32>,
+  uv6: vec2<f32>,
+  uv7: vec2<f32>,
+};
+
+fn surfaceVertex(input: SurfaceVertexInput) -> SurfaceVertex {
+  return SurfaceVertex(
+    input.positionOS,
+    input.normalOS,
+    input.uv0,
+    input.uv1,
+    input.uv2,
+    input.uv3,
+    input.uv4,
+    input.uv5,
+    input.uv6,
+    input.uv7,
+  );
+}
 
 fn surfaceGeometryNormal(input: SurfaceInput) -> vec3<f32> {
   return select(-input.geometricNormalWS, input.geometricNormalWS, input.frontFacing);
@@ -401,7 +567,7 @@ const SURFACE_V1_FS_HOOK_WGSL = /* wgsl */ `
     mat_uv,
     mat_uv,
     mat_uv,
-    vec4<f32>(v_col, 1.0),
+    vec4<f32>(in.v_color, 1.0),
     is_front,
     _fx_uv_fp,
     _fx_uv_fp,
@@ -424,6 +590,12 @@ const SURFACE_V1_FS_HOOK_WGSL = /* wgsl */ `
 `;
 
 export function readCustomSurfaceModuleName(asset: MaterialAsset): string | undefined {
+  const directSurface = (
+    asset as { readonly surface?: { readonly module?: string | undefined } | undefined }
+  ).surface?.module;
+  if (typeof directSurface === 'string' && !DEFAULT_STANDARD_SURFACE_MODULES.has(directSurface)) {
+    return directSurface;
+  }
   const passes = 'passes' in asset ? asset.passes : undefined;
   const slots = (
     passes?.[0]?.program as { readonly moduleSlots?: Readonly<Record<string, string>> } | undefined
@@ -494,9 +666,9 @@ fn sampleSphericalMap(v: vec3<f32>) -> vec2<f32> {
 }
 `;
 
-function readCustomPassModuleName(asset: MaterialAsset): string | undefined {
+function readCustomPassModuleName(asset: MaterialAsset, passIndex = 0): string | undefined {
   const passes = 'passes' in asset ? asset.passes : undefined;
-  const mod = passes?.[0]?.program?.module;
+  const mod = passes?.[passIndex]?.program?.module;
   if (typeof mod !== 'string' || mod.length === 0) return undefined;
   if (mod.startsWith('forgeax::') || mod.startsWith('forgeax_material::')) return undefined;
   return mod;
@@ -562,7 +734,13 @@ function extractBalancedBlock(
   return undefined;
 }
 
-const SKIPPED_LEGACY_STRUCTS = new Set(['VsIn', 'VsOut', 'VertexOut', 'MaterialParameters']);
+const SKIPPED_LEGACY_STRUCTS = new Set([
+  'Input',
+  'VsIn',
+  'VsOut',
+  'VertexOut',
+  'MaterialParameters',
+]);
 
 function extractLegacyHelperFunctions(src: string): string {
   const helpers: string[] = [];
@@ -577,13 +755,17 @@ function extractLegacyHelperFunctions(src: string): string {
     const brace = src.indexOf('{', start);
     if (brace < 0) continue;
     const block = extractBalancedBlock(src, brace);
-    if (block !== undefined) helpers.push(src.slice(start, block.endIdx));
+    if (block === undefined) continue;
+    if (/@(?:location|builtin)\s*\(/.test(block.body)) continue;
+    helpers.push(src.slice(start, block.endIdx));
   }
   const fnRe = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
   for (const m of src.matchAll(fnRe)) {
     const name = m[1];
     if (name === 'vs_main' || name === 'fs_main' || name === 'fs_main_hdr') continue;
     const start = m.index ?? 0;
+    const prefix = src.slice(Math.max(0, start - 64), start);
+    if (/@(?:vertex|fragment|compute)\b/.test(prefix)) continue;
     const brace = src.indexOf('{', start);
     if (brace < 0) continue;
     const block = extractBalancedBlock(src, brace);
@@ -716,6 +898,7 @@ function rewriteCustomVertexParams(body: string, paramList: string): string {
     const p = paramName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return body
       .replace(new RegExp(`\\b${p}\\.pos\\b`, 'g'), '_fx_vs_pos')
+      .replace(new RegExp(`\\b${p}\\.position\\b`, 'g'), '_fx_vs_pos')
       .replace(new RegExp(`\\b${p}\\.normal\\b`, 'g'), '_fx_vs_normal')
       .replace(new RegExp(`\\b${p}\\.uv\\b`, 'g'), '_fx_vs_uv');
   }
@@ -754,12 +937,36 @@ function extractBalancedParens(
 function extractCustomClipVertex(
   cleaned: string,
   slots: readonly PackedParamSlot[],
+  vertexEntry = 'vs_main',
 ): LegacyCustomVertexInfo | undefined {
-  const vsHead = /@vertex\s+fn\s+vs_main\s*\(/.exec(cleaned);
+  const escapedVs = vertexEntry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const vsHead = new RegExp(`@vertex\\s+fn\\s+${escapedVs}\\s*\\(`).exec(cleaned);
   if (vsHead === null) return undefined;
   const params = extractBalancedParens(cleaned, vsHead.index + vsHead[0].length - 1);
   if (params === undefined) return undefined;
-  const tailMatch = /^\s*->\s*([A-Za-z_][A-Za-z0-9_]*)[^{]*\{/.exec(cleaned.slice(params.endIdx));
+  const tailSlice = cleaned.slice(params.endIdx);
+  const directPosTail = /^\s*->\s*@builtin\s*\(\s*position\s*\)\s*vec4\s*<\s*f32\s*>\s*\{/.exec(
+    tailSlice,
+  );
+  if (directPosTail !== null) {
+    const braceIdx = params.endIdx + directPosTail[0].length - 1;
+    const vsBlock = extractBalancedBlock(cleaned, braceIdx);
+    if (vsBlock === undefined) return undefined;
+    if (
+      /\b(?:worldViewProj|viewProj|meshes(?:X_naga_oil_mod_[A-Za-z0-9_]+)?)\b/.test(vsBlock.body)
+    ) {
+      return undefined;
+    }
+    const rewrittenBody = rewriteCustomVertexParams(
+      rewriteMaterialSlotAccess(vsBlock.body, slots),
+      params.body,
+    );
+    return {
+      helperWgsl: `fn _fx_legacy_vs(_fx_vs_pos: vec3<f32>, _fx_vs_normal: vec3<f32>, _fx_vs_uv: vec2<f32>) -> vec4<f32> {\n${rewrittenBody}\n}\n`,
+      vsClipOverrideWgsl: '  out.pos = _fx_legacy_vs(pos, normal, uv);',
+    };
+  }
+  const tailMatch = /^\s*->\s*([A-Za-z_][A-Za-z0-9_]*)[^{]*\{/.exec(tailSlice);
   if (tailMatch === null) return undefined;
   const braceIdx = params.endIdx + tailMatch[0].length - 1;
   const vsBlock = extractBalancedBlock(cleaned, braceIdx);
@@ -792,41 +999,58 @@ function extractCustomClipVertex(
   };
 }
 
-function buildLegacyShaderRenderOptions(renderState: MaterialRenderState | undefined): {
+function buildLegacyShaderRenderOptions(
+  renderState: MaterialRenderState | undefined,
+  vertexEntry = 'vs_main',
+  fragmentEntry = 'fs_main',
+): {
   readonly options: KernelStandardCustomShaderOptions;
   readonly stateSig: string;
 } {
   if (renderState === undefined) {
     return {
-      options: { vertexEntryPoint: 'vs_main', fragmentEntryPoint: 'fs_main' },
-      stateSig: '',
+      options: { vertexEntryPoint: vertexEntry, fragmentEntryPoint: fragmentEntry },
+      stateSig: `${vertexEntry}/${fragmentEntry}`,
     };
   }
   const cullMode = renderState.cullMode;
   const blendState = renderState.blend as GPUBlendState | undefined;
-  const hasDepth =
-    renderState.depthCompare !== undefined || renderState.depthWriteEnabled !== undefined;
+  const hasBlend = blendState !== undefined && blendState !== null;
+  const effectiveDepthWrite =
+    renderState.depthWriteEnabled !== undefined
+      ? renderState.depthWriteEnabled
+      : hasBlend
+        ? false
+        : undefined;
+  const hasDepth = renderState.depthCompare !== undefined || effectiveDepthWrite !== undefined;
   const depthStencil = hasDepth
     ? {
         format: 'depth32float' as const,
         ...(renderState.depthCompare === undefined
           ? {}
-          : { depthCompare: renderState.depthCompare }),
-        ...(renderState.depthWriteEnabled === undefined
-          ? {}
-          : { depthWriteEnabled: renderState.depthWriteEnabled }),
+          : {
+              depthCompare:
+                renderState.depthCompare === 'less'
+                  ? 'greater'
+                  : renderState.depthCompare === 'less-equal'
+                    ? 'greater-equal'
+                    : renderState.depthCompare,
+            }),
+        ...(effectiveDepthWrite === undefined ? {} : { depthWriteEnabled: effectiveDepthWrite }),
       }
     : undefined;
   const stateSig = [
+    vertexEntry,
+    fragmentEntry,
     cullMode ?? '',
     blendState !== undefined ? JSON.stringify(blendState) : '',
     renderState.depthCompare ?? '',
-    renderState.depthWriteEnabled === undefined ? '' : String(renderState.depthWriteEnabled),
+    effectiveDepthWrite === undefined ? '' : String(effectiveDepthWrite),
   ].join(':');
   return {
     options: {
-      vertexEntryPoint: 'vs_main',
-      fragmentEntryPoint: 'fs_main',
+      vertexEntryPoint: vertexEntry,
+      fragmentEntryPoint: fragmentEntry,
       ...(cullMode === undefined ? {} : { cullMode }),
       ...(blendState === undefined ? {} : { blendState }),
       ...(depthStencil === undefined ? {} : { depthStencil }),
@@ -935,6 +1159,8 @@ function buildLegacyModuleFullWgsl(input: {
   readonly extraVec4Count: number;
   readonly extraTex: ExtraTextureParamLayout | undefined;
   readonly customVertex: LegacyCustomVertexInfo | undefined;
+  readonly vertexEntryPoint?: string | undefined;
+  readonly fragmentEntryPoint?: string | undefined;
 }): string {
   const rewrittenHelpers = rewriteLegacyFragmentBody(
     input.strippedHelpers,
@@ -975,6 +1201,10 @@ function buildLegacyModuleFullWgsl(input: {
     skinned: false,
     extraVec4Count: input.extraVec4Count,
     unlit: true,
+    ...(input.vertexEntryPoint === undefined ? {} : { vertexEntryPoint: input.vertexEntryPoint }),
+    ...(input.fragmentEntryPoint === undefined
+      ? {}
+      : { fragmentEntryPoint: input.fragmentEntryPoint }),
     ...(input.extraTex === undefined ? {} : { extraGroup1BindingsWgsl: input.extraTex.wgsl }),
     helperWgsl,
     ...(input.customVertex === undefined
@@ -988,6 +1218,92 @@ function buildLegacyModuleFullWgsl(input: {
   });
 }
 
+function mapWgslVertexAttributeType(
+  wgslType: string,
+): { readonly format: GPUVertexFormat; readonly byteSize: number } | undefined {
+  const clean = wgslType.replace(/\s+/g, '');
+  switch (clean) {
+    case 'vec4<f32>':
+      return { format: 'float32x4', byteSize: 16 };
+    case 'vec3<f32>':
+      return { format: 'float32x3', byteSize: 12 };
+    case 'vec2<f32>':
+      return { format: 'float32x2', byteSize: 8 };
+    case 'f32':
+      return { format: 'float32', byteSize: 4 };
+    case 'vec4<u32>':
+      return { format: 'uint32x4', byteSize: 16 };
+    case 'vec3<u32>':
+      return { format: 'uint32x3', byteSize: 12 };
+    case 'vec2<u32>':
+      return { format: 'uint32x2', byteSize: 8 };
+    case 'u32':
+      return { format: 'uint32', byteSize: 4 };
+    case 'vec4<i32>':
+      return { format: 'sint32x4', byteSize: 16 };
+    case 'vec3<i32>':
+      return { format: 'sint32x3', byteSize: 12 };
+    case 'vec2<i32>':
+      return { format: 'sint32x2', byteSize: 8 };
+    case 'i32':
+      return { format: 'sint32', byteSize: 4 };
+    default:
+      return undefined;
+  }
+}
+
+function deriveShadowVertexBufferLayouts(
+  wgsl: string,
+  vertexEntry: string,
+): readonly GPUVertexBufferLayout[] {
+  const escapedVs = vertexEntry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const vsHead = new RegExp(`@vertex\\s+fn\\s+${escapedVs}\\s*\\(`).exec(wgsl);
+  const found = new Map<number, { readonly format: GPUVertexFormat; readonly byteSize: number }>();
+  if (vsHead !== null) {
+    const params = extractBalancedParens(wgsl, vsHead.index + vsHead[0].length - 1);
+    if (params !== undefined) {
+      const scanLocations = (text: string): void => {
+        for (const m of text.matchAll(
+          /@location\s*\(\s*(\d+)\s*\)\s*[A-Za-z_][A-Za-z0-9_]*\s*:\s*([A-Za-z0-9_<> ]+)/g,
+        )) {
+          const loc = Number(m[1]);
+          const mapped = mapWgslVertexAttributeType(m[2] ?? '');
+          if (mapped !== undefined && !found.has(loc)) found.set(loc, mapped);
+        }
+      };
+      scanLocations(params.body);
+      for (const m of params.body.matchAll(
+        /(?:^|,)\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s+)*[A-Za-z_][A-Za-z0-9_]*\s*:\s*([A-Za-z_][A-Za-z0-9_]*)/g,
+      )) {
+        const typeName = m[1];
+        if (typeName === undefined) continue;
+        const escType = typeName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const stMatch = new RegExp(`\\bstruct\\s+${escType}\\s*\\{`).exec(wgsl);
+        if (stMatch === null) continue;
+        const block = extractBalancedBlock(wgsl, stMatch.index + stMatch[0].length - 1);
+        if (block !== undefined) scanLocations(block.body);
+      }
+    }
+  }
+  if (found.size === 0) {
+    return [
+      {
+        arrayStride: 12,
+        stepMode: 'vertex',
+        attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+      },
+    ];
+  }
+  const ordered = [...found.entries()].sort((a, b) => a[0] - b[0]);
+  const attributes: GPUVertexAttribute[] = [];
+  let offset = 0;
+  for (const [loc, info] of ordered) {
+    attributes.push({ shaderLocation: loc, offset, format: info.format });
+    offset += info.byteSize;
+  }
+  return [{ arrayStride: offset, stepMode: 'vertex', attributes }];
+}
+
 /**
  * Compiles and caches custom WGSL `surfaceModule` materials on `KernelSceneSource`.
  */
@@ -995,7 +1311,29 @@ export class EcsCustomSurfaceSync {
   private readonly compiledShaders = new Map<string, KernelResourceKey>();
   private readonly shaderSlots = new Map<KernelResourceKey, readonly PackedParamSlot[]>();
   private readonly shaderTimeSlots = new Map<KernelResourceKey, number>();
+  private readonly prewarmedShadowCasters = new Set<string>();
+  private readonly shaderWgslByKey = new Map<KernelResourceKey, string>();
   private spriteLitRegistered = false;
+
+  prewarmCookedShadowCaster(
+    source: KernelSceneSource,
+    artifactKey: string,
+    wgsl: string,
+    vertexEntry: string,
+  ): void {
+    const dedupeKey = `${artifactKey}:${vertexEntry}`;
+    if (this.prewarmedShadowCasters.has(dedupeKey)) return;
+    const vertexBufferLayouts = deriveShadowVertexBufferLayouts(wgsl, vertexEntry);
+    const reg = source.registerCustomShader(`ecs.shadow:${dedupeKey}`, wgsl, {
+      vertexEntryPoint: vertexEntry,
+      colorFormats: [],
+      layoutFamilyId: 0,
+      vertexBufferLayouts,
+      prewarmDepthOnly: true,
+      label: `cooked.shadow-caster.${artifactKey}`,
+    });
+    if (reg.ok) this.prewarmedShadowCasters.add(dedupeKey);
+  }
 
   repackExtraParams(
     customShaderKey: KernelResourceKey,
@@ -1042,8 +1380,35 @@ export class EcsCustomSurfaceSync {
     fallbackShaderRegistry?: ShaderSourceProviderLike | undefined,
     cookedArtifactKey?: string | undefined,
     elapsedSeconds = 0,
+    templateSources?: MaterialTemplateSourcesLike | undefined,
+    linearValues?: Readonly<Record<string, MaterialValue | null | undefined>> | undefined,
   ): CustomSurfaceResolution | undefined {
-    if (isSingleLayerMediumMaterialAsset(asset)) {
+    return this.resolvePass(
+      source,
+      asset,
+      0,
+      shaderRegistry,
+      fallbackShaderRegistry,
+      cookedArtifactKey,
+      elapsedSeconds,
+      templateSources,
+      linearValues,
+    );
+  }
+
+  resolvePass(
+    source: KernelSceneSource,
+    asset: MaterialAsset,
+    passIndex: number,
+    shaderRegistry: ShaderSourceProviderLike | undefined,
+    fallbackShaderRegistry?: ShaderSourceProviderLike | undefined,
+    cookedArtifactKey?: string | undefined,
+    elapsedSeconds = 0,
+    templateSources?: MaterialTemplateSourcesLike | undefined,
+    linearValues?: Readonly<Record<string, MaterialValue | null | undefined>> | undefined,
+  ): CustomSurfaceResolution | undefined {
+    const resolvedValues = linearValues ?? asset.values ?? {};
+    if (passIndex === 0 && isSingleLayerMediumMaterialAsset(asset)) {
       const mediumModule = readSingleLayerMediumModuleName(asset);
       if (mediumModule !== undefined) {
         return (
@@ -1053,6 +1418,9 @@ export class EcsCustomSurfaceSync {
             mediumModule,
             shaderRegistry,
             elapsedSeconds,
+            cookedArtifactKey,
+            templateSources,
+            resolvedValues,
           ) ??
           (fallbackShaderRegistry === undefined
             ? undefined
@@ -1062,14 +1430,26 @@ export class EcsCustomSurfaceSync {
                 mediumModule,
                 fallbackShaderRegistry,
                 elapsedSeconds,
+                cookedArtifactKey,
+                templateSources,
+                resolvedValues,
               ))
         );
       }
     }
-    const surfaceModule = readCustomSurfaceModuleName(asset);
+    const surfaceModule = passIndex === 0 ? readCustomSurfaceModuleName(asset) : undefined;
     if (surfaceModule !== undefined) {
       return (
-        this.resolveSurfaceModule(source, asset, surfaceModule, shaderRegistry, elapsedSeconds) ??
+        this.resolveSurfaceModule(
+          source,
+          asset,
+          surfaceModule,
+          shaderRegistry,
+          elapsedSeconds,
+          cookedArtifactKey,
+          templateSources,
+          resolvedValues,
+        ) ??
         (fallbackShaderRegistry === undefined
           ? undefined
           : this.resolveSurfaceModule(
@@ -1078,13 +1458,23 @@ export class EcsCustomSurfaceSync {
               surfaceModule,
               fallbackShaderRegistry,
               elapsedSeconds,
+              cookedArtifactKey,
+              templateSources,
+              resolvedValues,
             ))
       );
     }
-    const legacyModule = readCustomPassModuleName(asset);
+    const legacyModule = readCustomPassModuleName(asset, passIndex);
     if (legacyModule !== undefined) {
       return (
-        this.resolveLegacyModule(source, asset, legacyModule, shaderRegistry, cookedArtifactKey) ??
+        this.resolveLegacyModule(
+          source,
+          asset,
+          legacyModule,
+          shaderRegistry,
+          cookedArtifactKey,
+          passIndex,
+        ) ??
         (fallbackShaderRegistry === undefined
           ? undefined
           : this.resolveLegacyModule(
@@ -1093,6 +1483,7 @@ export class EcsCustomSurfaceSync {
               legacyModule,
               fallbackShaderRegistry,
               cookedArtifactKey,
+              passIndex,
             ))
       );
     }
@@ -1105,20 +1496,45 @@ export class EcsCustomSurfaceSync {
     surfaceModule: string,
     shaderRegistry: ShaderSourceProviderLike | undefined,
     elapsedSeconds: number,
+    cookedArtifactKey?: string | undefined,
+    templateSources?: MaterialTemplateSourcesLike | undefined,
+    resolvedValues?: Readonly<Record<string, MaterialValue | null | undefined>> | undefined,
   ): CustomSurfaceResolution | undefined {
-    const rawWgsl = resolveSurfaceModuleWgsl(surfaceModule, shaderRegistry);
+    const rawWgsl =
+      templateSources?.project?.[surfaceModule] ??
+      templateSources?.engine?.[surfaceModule] ??
+      resolveSurfaceModuleWgsl(surfaceModule, shaderRegistry) ??
+      extractCookedSurfaceModuleWgsl(cookedArtifactKey, shaderRegistry);
     if (rawWgsl === undefined) return undefined;
 
-    const slots = buildParamSlots(asset.parameters);
+    const defines = readProgramDefines(asset, 0);
+    const definesKey = buildDefinesKey(defines);
+    const preprocessed = stripPreprocessorIfdefBlocks(stripModuleDirectives(rawWgsl), defines);
+    const slots = buildParamSlots(asset.parameters, preprocessed);
     const extraTex = buildExtraTextureParamLayout(asset.parameters);
-    const usesTime = /\bframeTime\b/.test(rawWgsl);
+    const usesTime = /\bframeTime\b/.test(preprocessed);
     const timeSlot = usesTime ? slots.length : undefined;
     const extraVec4Count = Math.max(1, slots.length + (usesTime ? 1 : 0));
     const isV2 = rawWgsl.includes('single_layer_medium_surface_v2');
-    const sig = `medium:${surfaceModule}|v:${isV2 ? 2 : 1}|s:${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|tm:${Number(usesTime)}`;
+    const dynFields = (
+      asset as unknown as {
+        readonly surface?: {
+          readonly dynamicInput?: {
+            readonly name?: string;
+            readonly fields?: readonly { readonly name: string; readonly type: string }[];
+          };
+        };
+      }
+    ).surface?.dynamicInput;
+    const dynSig =
+      dynFields?.name === undefined
+        ? ''
+        : `${dynFields.name}:${(dynFields.fields ?? []).map((f) => `${f.name}@${f.type}`).join(',')}`;
+    const rawHash = hashWgslSource(rawWgsl);
+    const sig = `medium:${surfaceModule}|h:${rawHash}|df:${definesKey}|v:${isV2 ? 2 : 1}|s:${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|d:${dynSig}|tm:${Number(usesTime)}`;
     let shaderKey = this.compiledShaders.get(sig);
     if (shaderKey === undefined) {
-      const cleaned = rewriteMaterialParamAccess(stripModuleDirectives(rawWgsl));
+      const cleaned = rewriteMaterialParamAccess(preprocessed);
       const dynStub = buildMediumDynamicInputStubWgsl(asset, cleaned);
       const helperBodyWgsl = `${buildParamsStructAndUnpackerWgsl(slots)}\n${dynStub}${cleaned}`;
       const fullWgsl = buildKernel4BglCustomSurfaceWgsl(
@@ -1130,27 +1546,40 @@ export class EcsCustomSurfaceSync {
           extraGroup1BindingsWgsl: extraTex?.wgsl,
         }),
       );
+      const customMaterialLayout = [
+        ...(extraTex?.layout ?? STANDARD_GROUP1_LAYOUT),
+        ...MEDIUM_EXTRA_GROUP1_LAYOUT,
+      ];
       const key = `ecs.medium:${sig}`;
       const reg = source.registerCustomShader(key, fullWgsl, {
         vertexEntryPoint: 'vs_main',
         fragmentEntryPoint: 'fs_main',
         blendMode: 'alpha',
-        ...(extraTex === undefined ? {} : { customMaterialLayout: extraTex.layout }),
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'greater-equal',
+        },
+        customMaterialLayout,
       });
       if (!reg.ok) return undefined;
       shaderKey = key;
       this.compiledShaders.set(sig, shaderKey);
       this.shaderSlots.set(shaderKey, slots);
+      this.shaderWgslByKey.set(shaderKey, fullWgsl);
       if (timeSlot !== undefined) this.shaderTimeSlots.set(shaderKey, timeSlot);
     }
 
+    const vals = resolvedValues ?? asset.values ?? {};
     const extraParams =
-      this.repackExtraParams(shaderKey, asset.values ?? {}, elapsedSeconds) ??
-      packParamValues(slots, asset.values ?? {});
+      this.repackExtraParams(shaderKey, vals, elapsedSeconds) ?? packParamValues(slots, vals);
     return {
       customShaderKey: shaderKey,
       extraParams,
       requiresSceneBackdrop: true,
+      isSingleLayerMedium: true,
+      compiledWgsl: source.getCustomShaderCode?.(shaderKey) ?? this.shaderWgslByKey.get(shaderKey),
+      surfaceModule,
       ...(extraTex === undefined ? {} : { customTextureParams: extraTex.params }),
     };
   }
@@ -1161,26 +1590,45 @@ export class EcsCustomSurfaceSync {
     surfaceModule: string,
     shaderRegistry: ShaderSourceProviderLike | undefined,
     elapsedSeconds: number,
+    cookedArtifactKey?: string | undefined,
+    templateSources?: MaterialTemplateSourcesLike | undefined,
+    resolvedValues?: Readonly<Record<string, MaterialValue | null | undefined>> | undefined,
   ): CustomSurfaceResolution | undefined {
-    const rawWgsl = resolveSurfaceModuleWgsl(surfaceModule, shaderRegistry);
+    const rawWgsl =
+      templateSources?.project?.[surfaceModule] ??
+      templateSources?.engine?.[surfaceModule] ??
+      resolveSurfaceModuleWgsl(surfaceModule, shaderRegistry) ??
+      extractCookedSurfaceModuleWgsl(cookedArtifactKey, shaderRegistry);
     if (rawWgsl === undefined) return undefined;
 
-    const slots = buildParamSlots(asset.parameters);
+    const defines = readProgramDefines(asset, 0);
+    const definesKey = buildDefinesKey(defines);
+    const preprocessed = stripPreprocessorIfdefBlocks(stripModuleDirectives(rawWgsl), defines);
+    const slots = buildParamSlots(asset.parameters, preprocessed);
     const extraTex = buildExtraTextureParamLayout(asset.parameters);
-    const usesTime = /\bframeTime\b/.test(rawWgsl);
+    const usesTime = /\bframeTime\b/.test(preprocessed);
+    const hasDeformVertex = /\bfn\s+deform_vertex\s*\(/.test(preprocessed);
     const timeSlot = usesTime ? slots.length : undefined;
     const extraVec4Count = Math.max(1, slots.length + (usesTime ? 1 : 0));
-    const sig = `${surfaceModule}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|tm:${Number(usesTime)}`;
+    const rawHash = hashWgslSource(rawWgsl);
+    const sig = `${surfaceModule}|h:${rawHash}|d:${definesKey}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|tm:${Number(usesTime)}`;
     let shaderKey = this.compiledShaders.get(sig);
     if (shaderKey === undefined) {
-      const cleaned = rewriteMaterialParamAccess(stripModuleDirectives(rawWgsl));
+      const cleaned = rewriteMaterialParamAccess(preprocessed);
       const helperWgsl = `${SURFACE_V1_PREAMBLE_WGSL}\n${buildParamsStructAndUnpackerWgsl(slots)}\n${cleaned}`;
-      const timeLet = `  let _fx_frame_time = ${timeSlot !== undefined ? `u_mat.extra[${timeSlot}].x` : '0.0'};\n`;
+      const timeExpr = timeSlot !== undefined ? `u_mat.extra[${timeSlot}].x` : '0.0';
+      const timeLet = `  let _fx_frame_time = ${timeExpr};\n`;
       const fullWgsl = buildKernel4BglCustomSurfaceWgsl({
         skinned: false,
         extraVec4Count,
         ...(extraTex === undefined ? {} : { extraGroup1BindingsWgsl: extraTex.wgsl }),
         helperWgsl,
+        ...(hasDeformVertex
+          ? {
+              vsDeformWgsl: `  let _fx_vs_in = SurfaceVertexInput(local_pos, local_n, uv, uv, uv, uv, uv, uv, uv, uv, ${timeExpr});\n  let _fx_vs_out = deform_vertex(_fx_vs_in);\n  local_pos = _fx_vs_out.positionOS;\n  local_n = _fx_vs_out.normalOS;`,
+              vsExtraVaryingsWgsl: '  out.uv = _fx_vs_out.uv0;',
+            }
+          : {}),
         fsSurfaceWgsl: timeLet + SURFACE_V1_FS_HOOK_WGSL,
       });
       const key = `ecs.surface:${sig}`;
@@ -1193,15 +1641,18 @@ export class EcsCustomSurfaceSync {
       shaderKey = key;
       this.compiledShaders.set(sig, shaderKey);
       this.shaderSlots.set(shaderKey, slots);
+      this.shaderWgslByKey.set(shaderKey, fullWgsl);
       if (timeSlot !== undefined) this.shaderTimeSlots.set(shaderKey, timeSlot);
     }
 
+    const vals = resolvedValues ?? asset.values ?? {};
     const extraParams =
-      this.repackExtraParams(shaderKey, asset.values ?? {}, elapsedSeconds) ??
-      packParamValues(slots, asset.values ?? {});
+      this.repackExtraParams(shaderKey, vals, elapsedSeconds) ?? packParamValues(slots, vals);
     return {
       customShaderKey: shaderKey,
       extraParams,
+      compiledWgsl: source.getCustomShaderCode?.(shaderKey) ?? this.shaderWgslByKey.get(shaderKey),
+      surfaceModule,
       ...(extraTex === undefined ? {} : { customTextureParams: extraTex.params }),
     };
   }
@@ -1212,17 +1663,26 @@ export class EcsCustomSurfaceSync {
     moduleName: string,
     shaderRegistry: ShaderSourceProviderLike | undefined,
     cookedArtifactKey?: string | undefined,
+    passIndex = 0,
   ): CustomSurfaceResolution | undefined {
-    const defines = readProgramDefines(asset);
+    const defines = readProgramDefines(asset, passIndex);
     const definesKey = buildDefinesKey(defines);
+    // Prefer the immutable cooked publication artifact key over the stable semantic module name
+    // so hot-reloaded revisions and explicit copies keep distinct live GPU programs.
     const rawWgsl =
-      resolveSurfaceModuleWgsl(moduleName, shaderRegistry, definesKey) ??
       (cookedArtifactKey === undefined
         ? undefined
-        : resolveSurfaceModuleWgsl(cookedArtifactKey, shaderRegistry, definesKey));
+        : resolveSurfaceModuleWgsl(cookedArtifactKey, shaderRegistry, definesKey)) ??
+      resolveSurfaceModuleWgsl(moduleName, shaderRegistry, definesKey);
     if (rawWgsl === undefined) return undefined;
+    const pass = 'passes' in asset ? asset.passes?.[passIndex] : undefined;
+    const vertexEntry = pass?.program?.vertexEntry ?? 'vs_main';
+    const fragmentEntry = pass?.program?.fragmentEntry ?? 'fs_main';
     const cleaned = stripPreprocessorIfdefBlocks(stripModuleDirectives(rawWgsl), defines);
-    const fsMatch = /@fragment\s+fn\s+fs_main\s*\(([^)]*)\)\s*->[^{]*\{/.exec(cleaned);
+    const escapedFs = fragmentEntry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const fsMatch = new RegExp(
+      `@fragment\\s+fn\\s+${escapedFs}\\s*\\(([^)]*)\\)\\s*->[^{]*\\{`,
+    ).exec(cleaned);
     if (fsMatch === null) return undefined;
     const braceIdx = fsMatch.index + fsMatch[0].length - 1;
     const fsBlock = extractBalancedBlock(cleaned, braceIdx);
@@ -1232,17 +1692,29 @@ export class EcsCustomSurfaceSync {
     const rawHelpers = extractLegacyHelperFunctions(cleaned);
     const extraTex = buildExtraTextureParamLayout(asset.parameters);
     const strippedBody = stripNagaOilParamSuffixes(fsBlock.body, extraTex);
+    // Reject raw engine-internal PBR/shadow shaders that depend on non-4BGL symbols.
+    if (
+      /\b(?:evalDirectionalShadowFactor|shadowMap|shadowSampler|shadowCasterCascade|frontFacing)\b|\.(?:paintPos|viewZ)\b/.test(
+        strippedBody,
+      )
+    ) {
+      return undefined;
+    }
     const strippedHelpers = stripNagaOilParamSuffixes(rawHelpers, extraTex);
     const slots = inferSlotsFromValues(asset, `${strippedHelpers}\n${strippedBody}`);
-    const customVertex = extractCustomClipVertex(cleaned, slots);
-    const renderState = 'passes' in asset ? asset.passes?.[0]?.renderState : undefined;
-    const { options: baseShaderOpts, stateSig } = buildLegacyShaderRenderOptions(renderState);
+    const customVertex = extractCustomClipVertex(cleaned, slots, vertexEntry);
+    const renderState = pass?.renderState;
+    const { options: baseShaderOpts, stateSig } = buildLegacyShaderRenderOptions(
+      renderState,
+      vertexEntry,
+      fragmentEntry,
+    );
     const shaderOpts: KernelStandardCustomShaderOptions =
       extraTex === undefined
         ? baseShaderOpts
         : { ...baseShaderOpts, customMaterialLayout: extraTex.layout };
     const extraVec4Count = Math.max(1, slots.length);
-    const sig = `legacy:${moduleName}|d:${definesKey}|s:${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|r:${stateSig}`;
+    const sig = `legacy:${moduleName}|c:${cookedArtifactKey ?? ''}|p:${passIndex}|d:${definesKey}|s:${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|r:${stateSig}`;
     let shaderKey = this.compiledShaders.get(sig);
     if (shaderKey === undefined) {
       const fullWgsl = buildLegacyModuleFullWgsl({
@@ -1253,6 +1725,8 @@ export class EcsCustomSurfaceSync {
         extraVec4Count,
         extraTex,
         customVertex,
+        vertexEntryPoint: vertexEntry,
+        fragmentEntryPoint: fragmentEntry,
       });
       const key = `ecs.legacy:${sig}`;
       const reg = source.registerCustomShader(key, fullWgsl, shaderOpts);
@@ -1276,6 +1750,8 @@ export class EcsCustomSurfaceSync {
     this.compiledShaders.clear();
     this.shaderSlots.clear();
     this.shaderTimeSlots.clear();
+    this.prewarmedShadowCasters.clear();
+    this.shaderWgslByKey.clear();
     this.spriteLitRegistered = false;
   }
 }

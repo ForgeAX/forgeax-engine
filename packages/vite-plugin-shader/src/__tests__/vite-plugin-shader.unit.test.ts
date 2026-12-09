@@ -2848,7 +2848,7 @@ ${MINIMAL_WGSL.trim()}
       }) as unknown as PluginWithVirtualHooks;
       const resolved = plugin.resolveId?.call(undefined, VIRTUAL_ID) as string;
       const source = plugin.load?.call(undefined, resolved) as string;
-      expect(source).toContain('attachRhiRecorder');
+      expect(source).toContain('attachGpuDeviceRecorder');
       expect(source).toContain("import.meta.env.FORGEAX_ENGINE_RHI_DEBUG === '1'");
       expect(source).toContain("import.meta.env.VITE_FORGEAX_ENGINE_BRIDGE === '1'");
       expect(source).toContain('import.meta.hot.dispose(dispose)');
@@ -2871,7 +2871,7 @@ ${MINIMAL_WGSL.trim()}
       const disposers: Array<() => void> = [];
       const adapter = evaluate({}, { dispose: (dispose: () => void) => disposers.push(dispose) });
       expect(adapter.remoteServe).toBe(true);
-      expect(typeof adapter.attachRhiRecorder).toBe('function');
+      expect(typeof adapter.attachGpuDeviceRecorder).toBe('function');
       expect(adapter.browserRemoteBridge.port).toBe('6123');
       expect(typeof adapter.browserRemoteBridge.installLocalBridge).toBe('function');
       expect(typeof adapter.browserRemoteBridge.installExecutionBridge).toBe('function');
@@ -2896,7 +2896,7 @@ ${MINIMAL_WGSL.trim()}
         );
         const adapter = evaluate({});
         expect(adapter.remoteServe).toBe(false);
-        expect(adapter.attachRhiRecorder).toBeUndefined();
+        expect(adapter.attachGpuDeviceRecorder).toBeUndefined();
         expect(adapter.browserRemoteBridge).toBeUndefined();
       } finally {
         if (previous === undefined) delete process.env.FORGEAX_ENGINE_REMOTE_SERVE;
@@ -2928,7 +2928,7 @@ ${MINIMAL_WGSL.trim()}
       writeFileSync(
         hostAdapter,
         `export const hostAdapterMarker = 'optional-host-adapter-payload';
-export async function attachBrowserRhiRecorder() { return {}; }
+export async function attachBrowserGpuDeviceRecorder() { return {}; }
 export async function installBrowserRemoteBridge() { return () => {}; }
 export async function installBrowserExecutionBridge() { return () => {}; }
 `,
@@ -2966,14 +2966,14 @@ export async function installBrowserExecutionBridge() { return () => {}; }
       try {
         const production = await bundle(false, '0', '0');
         expect(production).not.toContain('optional-host-adapter-payload');
-        expect(production).not.toContain('attachBrowserRhiRecorder');
+        expect(production).not.toContain('attachBrowserGpuDeviceRecorder');
         expect(production).not.toContain('installBrowserRemoteBridge');
         expect(production).not.toContain('browserRemoteBridge');
         expect(production).not.toContain('import.meta.hot');
 
         const enabled = await bundle(true, '1', '1');
         expect(enabled).toContain('optional-host-adapter-payload');
-        expect(enabled).toContain('attachBrowserRhiRecorder');
+        expect(enabled).toContain('attachBrowserGpuDeviceRecorder');
         expect(enabled).toContain('installBrowserRemoteBridge');
         expect(enabled).toContain('browserRemoteBridge');
       } finally {

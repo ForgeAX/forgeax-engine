@@ -37,9 +37,24 @@ pub(crate) const CONSTRUCT_FC: RestyleDamage =
     RestyleDamage::from_bits_retain(0b_0000_0000_0100_0000);
 pub(crate) const CONSTRUCT_DESCENDENT: RestyleDamage =
     RestyleDamage::from_bits_retain(0b_0000_0000_1000_0000);
+/// Orthogonal marker bit (shared with `ServoRestyleDamage` bit 8) indicating that
+/// stacking-context / paint-tree topology actually changed and `build_paint_tree` must run.
+pub(crate) const PAINT_TREE_DIRTY: RestyleDamage =
+    RestyleDamage::from_bits_retain(0b_0000_0001_0000_0000);
 
 pub(crate) const ALL_DAMAGE: RestyleDamage =
-    RestyleDamage::from_bits_retain(0b_0000_0000_1110_1111);
+    RestyleDamage::from_bits_retain(0b_0000_0001_1110_1111);
+
+/// Returns true iff `damage` requires rebuilding `paint_children` / `stacking_context` topology.
+/// Pure size/position relayouts (`RELAYOUT` without `PAINT_TREE_DIRTY`) and transform value updates
+/// (`RECALCULATE_OVERFLOW` without `PAINT_TREE_DIRTY`) keep existing paint-tree topology intact.
+#[inline]
+pub(crate) fn damage_rebuilds_paint_tree(damage: RestyleDamage) -> bool {
+    const ONLY_OVERFLOW: RestyleDamage = RestyleDamage::from_bits_retain(0b_0000_0000_0000_0100);
+    damage.intersects(PAINT_TREE_DIRTY | CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT)
+        || (damage.contains(RestyleDamage::REBUILD_STACKING_CONTEXT)
+            && !damage.intersects(ONLY_RELAYOUT | ONLY_OVERFLOW))
+}
 
 impl BaseDocument {
     /// Union `RestyleDamage` up the tree and clear the layout caches of every
@@ -52,7 +67,7 @@ impl BaseDocument {
     /// therefore never visited; their caches are invalidated by walking
     /// `layout_parent` upward from each damaged node instead.
     pub(crate) fn propagate_damage_flags(&mut self, node_id: NodeId) -> RestyleDamage {
-        let mut damage = if let Some(data) = self.nodes[node_id]
+        let own_damage = if let Some(data) = self.nodes[node_id]
             .try_stylo_element_data_mut()
             .and_then(|s| s.get_mut())
         {
@@ -60,6 +75,7 @@ impl BaseDocument {
         } else {
             return RestyleDamage::empty();
         };
+        let mut damage = own_damage;
 
         // Skip subtrees which contain no damage. Anonymous nodes are never
         // skipped themselves because damage marking walks the DOM parent
@@ -68,6 +84,15 @@ impl BaseDocument {
         {
             let node = &self.nodes[node_id];
             if damage.is_empty() && !node.has_damaged_descendants() && !node.is_anonymous() {
+                return RestyleDamage::empty();
+            }
+            // Mutations strictly inside an already-`display: none` subtree cannot affect
+            // visible layout, transforms, or pixels (transitions into/out of `display: none`
+            // carry `CONSTRUCT_FC` in `own_damage` and still propagate).
+            if !own_damage.contains(CONSTRUCT_FC)
+                && !node.is_anonymous()
+                && node.display_style().is_some_and(|d| d.is_none())
+            {
                 return RestyleDamage::empty();
             }
         }
@@ -100,22 +125,62 @@ impl BaseDocument {
         damage |= damage_from_children;
 
         self.nodes[child_owner].children = children;
+        let paint_gen = self.paint_generation;
         let node = &mut self.nodes[node_id];
+
+        if !damage.is_empty() {
+            node.paint_version = paint_gen;
+        }
 
         if damage.contains(CONSTRUCT_BOX) {
             damage.insert(RestyleDamage::RELAYOUT);
         }
 
-        // Compute damage to propagate to parent
-        let mut damage_for_parent = damage; // & RestyleDamage::RELAYOUT;
+        // Compute damage to propagate to parent.
+        let mut damage_for_parent = damage;
 
         if reorder {
             damage.insert(CONSTRUCT_BOX);
             damage_for_parent.insert(CONSTRUCT_DESCENDENT);
         }
 
+        // Scope `CONSTRUCT_BOX` / `CONSTRUCT_FC` to the innermost HTML block-level formatting
+        // container whose own box did not change (`!own_damage.contains(CONSTRUCT_FC)`).
+        // Ancestors only need `CONSTRUCT_DESCENDENT` (so `resolve_layout_children` descends
+        // to this container without destroying/re-collecting sibling boxes or anonymous blocks
+        // on `<body>` / `<html>`) plus `RELAYOUT` for Taffy re-measurement.
+        if damage_for_parent.intersects(CONSTRUCT_BOX | CONSTRUCT_FC)
+            && !own_damage.contains(CONSTRUCT_FC)
+            && !node.is_anonymous()
+            && node.layout_children.borrow().is_some()
+        {
+            let is_isolated_html_block = node.element_data().is_some_and(|el| {
+                el.name.ns == markup5ever::ns!(html)
+                    && el.name.local != markup5ever::local_name!("svg")
+            }) && node.display_style().is_some_and(|d| {
+                d.outside() == DisplayOutside::Block
+                    && matches!(
+                        d.inside(),
+                        DisplayInside::Flow
+                            | DisplayInside::FlowRoot
+                            | DisplayInside::Flex
+                            | DisplayInside::Grid
+                    )
+            });
+            if is_isolated_html_block {
+                damage_for_parent.remove(CONSTRUCT_BOX | CONSTRUCT_FC);
+                damage_for_parent.insert(CONSTRUCT_DESCENDENT);
+            }
+        }
+
         // If the node or any of it's children have been mutated or their layout styles
         // have changed, then we should clear it's layout cache.
+        if own_damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX | CONSTRUCT_FC) {
+            node.own_layout_dirty_gen = paint_gen;
+        }
+        if damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX | CONSTRUCT_FC | CONSTRUCT_DESCENDENT) {
+            node.layout_dirty_gen = paint_gen;
+        }
         let mut invalidate_anonymous_ancestors = false;
         if damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX) {
             node.invalidate_layout_cache();
@@ -395,8 +460,9 @@ impl BaseDocument {
         let layout_ctx = &mut self.layout_ctx;
 
         let mut anon_nodes = Vec::new();
+        let mut dirty_nodes = Vec::new();
 
-        for (_, node) in self.nodes.iter_mut() {
+        for (id, node) in self.nodes.iter_mut() {
             if !(node.flags.contains(NodeFlags::IS_IN_DOCUMENT)) {
                 continue;
             }
@@ -407,21 +473,30 @@ impl BaseDocument {
 
             if element.inline_layout_data.is_some() || element.select_data().is_some() {
                 if node.is_anonymous() {
-                    anon_nodes.push(node.id);
+                    anon_nodes.push(id);
                 } else {
                     node.insert_damage(ALL_DAMAGE);
+                    dirty_nodes.push(id);
                 }
             } else if let Some(input) = element.text_input_data_mut() {
                 input.editor.set_scale(scale);
                 let mut font_ctx = font_ctx.lock().unwrap();
                 input.editor.refresh_layout(&mut font_ctx, layout_ctx);
                 node.insert_damage(ONLY_RELAYOUT);
+                dirty_nodes.push(id);
             }
         }
 
         for node_id in anon_nodes {
             if let Some(parent_id) = *(self.nodes[node_id].layout_parent.get_mut()) {
                 self.nodes[parent_id].insert_damage(ALL_DAMAGE);
+                dirty_nodes.push(parent_id);
+            }
+        }
+
+        for node_id in dirty_nodes {
+            if let Some(node) = self.nodes.get(node_id) {
+                node.mark_ancestors_dirty();
             }
         }
     }

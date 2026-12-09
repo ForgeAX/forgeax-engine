@@ -592,3 +592,564 @@ fn trim_pool_textures_reclaims_vello_transient_layers_and_rerenders_cleanly() {
     assert!(run_pass(&mut exec, tex_id, Some(live)));
     exec.poll_device_sync();
 }
+
+fn readback_rgba8_tex(
+    exec: &WgpuKernelExecutor,
+    tex: &wgpu::Texture,
+    w: u32,
+    h: u32,
+) -> Vec<u8> {
+    let bpr = (w * 4).div_ceil(256) * 256;
+    let readback = exec.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test.vello.readback"),
+        size: u64::from(bpr * h),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = exec.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test.vello.readback.enc"),
+    });
+    enc.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpr),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    exec.queue.submit(std::iter::once(enc.finish()));
+    let slice = readback.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = exec.device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().unwrap().unwrap();
+    let data = slice.get_mapped_range().unwrap();
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        let start = (y * bpr) as usize;
+        out.extend_from_slice(&data[start..start + (w * 4) as usize]);
+    }
+    drop(data);
+    readback.unmap();
+    readback.destroy();
+    out
+}
+
+fn load_test_cjk_and_latin_fonts() -> (
+    vello_common::peniko::FontData,
+    vello_common::peniko::FontData,
+) {
+    let cjk_bytes = include_bytes!(
+        "../../../../../../packages/modeling/src/__tests__/fixtures/NotoSansSC-Bold-subset.ttf"
+    );
+    let latin_bytes = include_bytes!(
+        "../../../../../../third_party/blitz/packages/blitz-dom/tests/fonts/dejavu-sans-ascii.ttf"
+    );
+    let cjk = vello_common::peniko::FontData::new(
+        vello_common::peniko::Blob::new(std::sync::Arc::new(cjk_bytes.to_vec())),
+        0,
+    );
+    let latin = vello_common::peniko::FontData::new(
+        vello_common::peniko::Blob::new(std::sync::Arc::new(latin_bytes.to_vec())),
+        0,
+    );
+    (cjk, latin)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mixed_cjk_latin_frame(
+    scene: &mut vello_gpu::Scene,
+    resources: &mut vello_gpu::Resources,
+    cjk_font: &vello_common::peniko::FontData,
+    latin_font: &vello_common::peniko::FontData,
+    cjk_ids: &[u32],
+    latin_ids: &[u32],
+    stroke_gid: u32,
+    force_atlas_override: Option<bool>,
+) {
+    scene.reset();
+
+    // Row 1: CJK multi-size (28px + 18px) with solid tinting
+    scene.set_paint(AlphaColor::<Srgb>::from_rgba8(255, 240, 200, 255));
+    let cjk_run_large = scene.glyph_run(resources, cjk_font).font_size(28.0);
+    let cjk_run_large = match force_atlas_override {
+        Some(flag) => cjk_run_large.atlas_cache(flag),
+        None => cjk_run_large,
+    };
+    let _ = cjk_run_large.fill_glyphs(cjk_ids.iter().enumerate().map(|(i, &id)| {
+        vello_gpu::Glyph {
+            id,
+            x: 8.0 + (i as f32) * 32.0,
+            y: 34.0,
+        }
+    }));
+
+    // Row 2: Latin hinted multi-size (16px + 24px)
+    scene.set_paint(AlphaColor::<Srgb>::from_rgba8(120, 220, 255, 255));
+    let latin_run = scene
+        .glyph_run(resources, latin_font)
+        .font_size(22.0)
+        .hint(true);
+    let latin_run = match force_atlas_override {
+        Some(flag) => latin_run.atlas_cache(flag),
+        None => latin_run,
+    };
+    let _ = latin_run.fill_glyphs(latin_ids.iter().enumerate().map(|(i, &id)| {
+        vello_gpu::Glyph {
+            id,
+            x: 8.0 + (i as f32) * 20.0,
+            y: 66.0,
+        }
+    }));
+
+    // Row 3: Stroked glyph outline + small CJK caption (14px)
+    scene.set_paint(AlphaColor::<Srgb>::from_rgba8(255, 110, 140, 255));
+    scene.set_stroke(vello_common::kurbo::Stroke::new(1.75));
+    let stroke_run = scene.glyph_run(resources, cjk_font).font_size(30.0);
+    let stroke_run = match force_atlas_override {
+        Some(flag) => stroke_run.atlas_cache(flag),
+        None => stroke_run,
+    };
+    let _ = stroke_run.stroke_glyphs(std::iter::once(vello_gpu::Glyph {
+        id: stroke_gid,
+        x: 12.0,
+        y: 108.0,
+    }));
+
+    scene.set_paint(AlphaColor::<Srgb>::from_rgba8(180, 255, 180, 255));
+    let small_run = scene.glyph_run(resources, cjk_font).font_size(14.0);
+    let small_run = match force_atlas_override {
+        Some(flag) => small_run.atlas_cache(flag),
+        None => small_run,
+    };
+    let _ = small_run.fill_glyphs(cjk_ids.iter().take(4).enumerate().map(|(i, &id)| {
+        vello_gpu::Glyph {
+            id,
+            x: 56.0 + (i as f32) * 18.0,
+            y: 104.0,
+        }
+    }));
+}
+
+#[test]
+fn vello_3slot_single_authority_atlas_cjk_latin_multisz_stroke_zero_collision() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let (cjk_font, latin_font) = load_test_cjk_and_latin_fonts();
+    let w = 192u32;
+    let h = 128u32;
+    let tex_id = 41;
+    exec.create_dynamic_texture(tex_id, w, h, 0);
+
+    let mut pool = exec.init_vello_gpu_pool(w, h, 3);
+    assert_eq!(pool.len(), 3);
+    // All 3 pooled slots MUST share the exact same single-authority Resources with atlas_cache(true).
+    assert!(pool[0].1.atlas_cache_enabled());
+    assert!(pool[0].1.ptr_eq(&pool[1].1));
+    assert!(pool[1].1.ptr_eq(&pool[2].1));
+    assert!(pool[0]
+        .1
+        .ptr_eq(&exec.vello_gpu_host.as_ref().unwrap().renderer.shared_resources()));
+    let probe_res = pool[0].1.share();
+
+    // Multi-frame sequence cycling through all 3 slots, revisiting Frame 0's exact glyphs on
+    // Frame 3 (Slot 0) and Frame 7 after Slots 1 & 2 encoded disjoint CJK/Latin glyphs.
+    let frames: [([u32; 4], [u32; 5], u32); 8] = [
+        ([4, 9, 15, 21], [10, 22, 34, 46, 58], 7),
+        ([25, 31, 37, 43], [60, 72, 84, 96, 108], 19),
+        ([46, 48, 50, 52], [15, 29, 43, 57, 71], 33),
+        ([4, 9, 15, 21], [10, 22, 34, 46, 58], 7), // Re-renders Frame 0 from GPU glyph atlas!
+        ([11, 17, 23, 29], [20, 40, 60, 80, 100], 12),
+        ([33, 39, 45, 51], [25, 45, 65, 85, 105], 28),
+        ([25, 31, 37, 43], [60, 72, 84, 96, 108], 19), // Re-renders Frame 1 from GPU glyph atlas!
+        ([4, 9, 15, 21], [10, 22, 34, 46, 58], 7),     // Steady-state 100% cache hit frame!
+    ];
+
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::channel();
+    let mut frame_outputs: Vec<Vec<u8>> = Vec::with_capacity(frames.len());
+    for (cjk_ids, latin_ids, stroke_gid) in &frames {
+        while let Ok(recycled) = recycle_rx.try_recv() {
+            pool.insert(0, recycled);
+        }
+        let (mut scene, mut res) = pool.pop().expect("3-slot pool must supply slot");
+        // Leave `force_atlas_override = None` to prove default `.glyph_run(...)` uses the
+        // single-authority GPU glyph atlas automatically (just like `ui-blitz` does).
+        draw_mixed_cjk_latin_frame(
+            &mut scene,
+            &mut res,
+            &cjk_font,
+            &latin_font,
+            cjk_ids,
+            latin_ids,
+            *stroke_gid,
+            None,
+        );
+        exec.queue_vello_gpu_ui(PendingVelloGpuUi {
+            tex_id,
+            width: w,
+            height: h,
+            reallocated: false,
+            scene,
+            resources: res,
+            ext_images: Vec::new(),
+            canvas_textures: Vec::new(),
+            backdrop_blur_rects: Vec::new(),
+            recycle_tx: recycle_tx.clone(),
+        });
+        assert!(run_pass(&mut exec, tex_id, None));
+        let tex = &exec.dynamic_textures.get(&tex_id).unwrap().texture;
+        frame_outputs.push(readback_rgba8_tex(&exec, tex, w, h));
+    }
+
+    let (atlas_pages, cached_entries, hits_before_last, misses_after_all) =
+        probe_res.glyph_atlas_stats();
+    assert!(
+        atlas_pages >= 1 && cached_entries >= 20,
+        "expected populated GPU glyph atlas, got pages={atlas_pages} entries={cached_entries}"
+    );
+    assert!(
+        hits_before_last >= 25,
+        "expected cross-frame glyph atlas cache hits across 3-slot pipeline, got hits={hits_before_last} misses={misses_after_all}"
+    );
+
+    // Frame 0 (initial atlas upload), Frame 3 (Slot 0 revisit after Slots 1 & 2 wrote to atlas),
+    // and Frame 7 must be BIT-FOR-BIT IDENTICAL (0 slot collision! Baseline failed with max_diff=255).
+    assert_eq!(
+        frame_outputs[0], frame_outputs[3],
+        "Frame 3 must match Frame 0 bit-for-bit without 3-slot atlas coordinate collision"
+    );
+    assert_eq!(
+        frame_outputs[0], frame_outputs[7],
+        "Frame 7 steady-state cached render must match Frame 0 bit-for-bit"
+    );
+    assert_eq!(
+        frame_outputs[1], frame_outputs[6],
+        "Frame 6 cached revisit must match Frame 1 bit-for-bit"
+    );
+    let non_zero_px = frame_outputs[0]
+        .chunks_exact(4)
+        .filter(|px| px[3] > 0)
+        .count();
+    assert!(
+        non_zero_px > 250,
+        "expected visible CJK + Latin + stroked glyph coverage, got non_zero_px={non_zero_px}"
+    );
+}
+
+#[test]
+fn vello_3slot_atlas_page_overflow_autogrow_and_lru_eviction_reuse_pixel_exact() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let (cjk_font, latin_font) = load_test_cjk_and_latin_fonts();
+    let w = 160u32;
+    let h = 96u32;
+    let tex_id = 42;
+    exec.create_dynamic_texture(tex_id, w, h, 0);
+
+    // Configure a compact 128x128 multi-page atlas (up to 6 pages, auto_grow=true) so ~35 large
+    // 38px-44px CJK & Latin glyphs deterministically overflow Page 0 into Pages 1..3, then evict
+    // and reuse Page 0 slots under aggressive LRU settings (`max_entry_age=4, eviction_frequency=1`).
+    let mut settings = WgpuKernelExecutor::vello_gpu_render_settings_for_mobile(true);
+    settings.memory_settings.image_atlas_config = vello_common::multi_atlas::AtlasConfig {
+        initial_atlas_count: 0,
+        max_atlases: 6,
+        atlas_size: (128, 128),
+        auto_grow: true,
+        ..Default::default()
+    };
+    let mut pool = exec.init_vello_gpu_pool_with_settings(w, h, 3, settings);
+    pool[0].1.set_glyph_cache_config(vello_gpu::GlyphCacheConfig {
+        max_entry_age: 4,
+        eviction_frequency: 1,
+        max_cached_font_size: 128.0,
+    });
+    let mut probe_res = pool[0].1.share();
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::channel();
+
+    let render_three_glyphs = |exec: &mut WgpuKernelExecutor,
+                               pool: &mut Vec<(vello_gpu::Scene, vello_gpu::Resources)>,
+                               font: &vello_common::peniko::FontData,
+                               gids: [u32; 3],
+                               size: f32|
+     -> Vec<u8> {
+        while let Ok(recycled) = recycle_rx.try_recv() {
+            pool.insert(0, recycled);
+        }
+        let (mut scene, mut res) = pool.pop().expect("pool slot");
+        scene.reset();
+        scene.set_paint(AlphaColor::<Srgb>::from_rgba8(255, 255, 255, 255));
+        let _ = scene
+            .glyph_run(&mut res, font)
+            .font_size(size)
+            .hint(false)
+            .fill_glyphs(gids.iter().enumerate().map(|(i, &id)| vello_gpu::Glyph {
+                id,
+                x: 10.0 + (i as f32) * 46.0,
+                y: 62.0,
+            }));
+        exec.queue_vello_gpu_ui(PendingVelloGpuUi {
+            tex_id,
+            width: w,
+            height: h,
+            reallocated: false,
+            scene,
+            resources: res,
+            ext_images: Vec::new(),
+            canvas_textures: Vec::new(),
+            backdrop_blur_rects: Vec::new(),
+            recycle_tx: recycle_tx.clone(),
+        });
+        assert!(run_pass(exec, tex_id, None));
+        let tex = &exec.dynamic_textures.get(&tex_id).unwrap().texture;
+        readback_rgba8_tex(exec, tex, w, h)
+    };
+
+    // Wave 1: Capture baseline pixels for target triplet `[5, 18, 31]`, then pack 36 large 42px
+    // CJK glyphs across 12 pipelined frames to overflow Page 0 (128x128 fits ~9 glyphs at ~44x44)
+    // and auto-grow across multiple atlas pages!
+    let target_triplet = [5u32, 18, 31];
+    let wave1_target_px = render_three_glyphs(&mut exec, &mut pool, &cjk_font, target_triplet, 40.0);
+
+    // Burst 11 more frames (within max_entry_age/multi-page pressure) to force multi-page growth.
+    // Pack 12 glyphs per frame across 3 frames so all 36 glyphs coexist simultaneously on GPU!
+    for batch in 0..3u32 {
+        while let Ok(recycled) = recycle_rx.try_recv() {
+            pool.insert(0, recycled);
+        }
+        let (mut scene, mut res) = pool.pop().expect("pool slot");
+        scene.reset();
+        scene.set_paint(AlphaColor::<Srgb>::from_rgba8(255, 255, 255, 255));
+        let base = 3 + batch * 15;
+        let _ = scene
+            .glyph_run(&mut res, &cjk_font)
+            .font_size(38.0)
+            .hint(false)
+            .fill_glyphs((0..15u32).map(|k| vello_gpu::Glyph {
+                id: (base + k) % 53 + 1,
+                x: 4.0 + ((k % 5) as f32) * 30.0,
+                y: 30.0 + ((k / 5) as f32) * 30.0,
+            }));
+        exec.queue_vello_gpu_ui(PendingVelloGpuUi {
+            tex_id,
+            width: w,
+            height: h,
+            reallocated: false,
+            scene,
+            resources: res,
+            ext_images: Vec::new(),
+            canvas_textures: Vec::new(),
+            backdrop_blur_rects: Vec::new(),
+            recycle_tx: recycle_tx.clone(),
+        });
+        assert!(run_pass(&mut exec, tex_id, None));
+    }
+
+    let (pages_after_overflow, peak_entries, _, _) = probe_res.glyph_atlas_stats();
+    let gpu_pages = exec
+        .vello_gpu_host
+        .as_ref()
+        .unwrap()
+        .renderer
+        .gpu_atlas_page_count();
+    assert!(
+        pages_after_overflow >= 3 && gpu_pages >= 3,
+        "128x128 page overflow must auto-grow to >=3 GPU atlas pages, got pages={pages_after_overflow} gpu_pages={gpu_pages} peak_entries={peak_entries}"
+    );
+
+    // Wave 2: Render 6 frames of small Latin glyphs so Wave 1's 38px-40px CJK entries exceed
+    // `max_entry_age = 4` and are evicted + GPU scissor-cleared (`clear_atlas_region`).
+    for step in 0..6u32 {
+        let g = 10 + step * 3;
+        let _ = render_three_glyphs(&mut exec, &mut pool, &latin_font, [g, g + 1, g + 2], 24.0);
+    }
+    let (_, entries_after_eviction, _, _) = probe_res.glyph_atlas_stats();
+    assert!(
+        entries_after_eviction < peak_entries,
+        "LRU eviction must reclaim stale Wave 1 glyph slots: peak={peak_entries}, after={entries_after_eviction}"
+    );
+
+    // Wave 3: Allocate new Latin glyphs into the freshly evicted & cleared Page 0 slots, then
+    // re-allocate and render the original CJK `target_triplet` and verify ZERO ghost bleed and
+    // pixel-exact fidelity against `wave1_target_px`!
+    let latin_reuse_triplet = [68u32, 79, 91];
+    let latin_cached_px =
+        render_three_glyphs(&mut exec, &mut pool, &latin_font, latin_reuse_triplet, 38.0);
+    // Compare against uncached direct outline Golden Reference for `latin_reuse_triplet`:
+    probe_res.set_atlas_cache_enabled(false);
+    let latin_golden_px =
+        render_three_glyphs(&mut exec, &mut pool, &latin_font, latin_reuse_triplet, 38.0);
+    probe_res.set_atlas_cache_enabled(true);
+
+    let max_latin_diff = latin_cached_px
+        .iter()
+        .zip(latin_golden_px.iter())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    // Note: Atlas rasterization vs direct path rasterization can differ by <= 1-2 subpixel AA LSBs
+    // at curved edges, whereas ghost bleed from an un-cleared evicted CJK glyph produces diff >= 180!
+    assert!(
+        max_latin_diff <= 4,
+        "evicted atlas slot reuse must have zero stale glyph bleed (got max_latin_diff={max_latin_diff})"
+    );
+
+    let wave3_reinsert_cjk_px =
+        render_three_glyphs(&mut exec, &mut pool, &cjk_font, target_triplet, 40.0);
+    assert_eq!(
+        wave1_target_px, wave3_reinsert_cjk_px,
+        "re-inserted CJK glyphs after eviction & slot reuse must match Wave 1 bit-for-bit"
+    );
+}
+
+#[test]
+fn vello_retained_live_backdrop_and_concurrent_worker_3slot_pipeline_stay_glyph_safe() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let (cjk_font, latin_font) = load_test_cjk_and_latin_fonts();
+    let w = 160u32;
+    let h = 96u32;
+    let tex_id = 43;
+    exec.create_dynamic_texture(tex_id, w, h, 0);
+
+    let mut pool = exec.init_vello_gpu_pool(w, h, 3);
+    pool[0].1.set_glyph_cache_config(vello_gpu::GlyphCacheConfig {
+        max_entry_age: 4,
+        eviction_frequency: 1,
+        max_cached_font_size: 128.0,
+    });
+
+    // Part A: Retained live-backdrop scene re-rasterized across 16 clean frames (4x `max_entry_age`)
+    // without re-encoding `scene` MUST NOT self-evict its own glyph `ImageId`s.
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::channel();
+    {
+        let (mut scene, mut res) = pool.pop().expect("slot");
+        scene.reset();
+        let clip_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
+        let clip_path: BezPath = clip_rect.to_path(0.1);
+        let backdrop_filter = Filter::from_primitive(FilterPrimitive::GaussianBlur {
+            std_deviation: 2.0,
+            edge_mode: EdgeMode::Duplicate,
+        });
+        scene.push_backdrop_layer(&clip_path, BlendMode::default(), 1.0, None, backdrop_filter);
+        scene.set_paint(AlphaColor::<Srgb>::from_rgba8(20, 30, 50, 120));
+        scene.fill_rect(&clip_rect);
+        scene.pop_layer();
+        scene.set_paint(AlphaColor::<Srgb>::from_rgba8(255, 255, 255, 255));
+        let _ = scene
+            .glyph_run(&mut res, &cjk_font)
+            .font_size(28.0)
+            .fill_glyphs([6u32, 14, 22, 35].into_iter().enumerate().map(|(i, id)| {
+                vello_gpu::Glyph {
+                    id,
+                    x: 8.0 + (i as f32) * 34.0,
+                    y: 56.0,
+                }
+            }));
+        scene.prepend_backdrop_image(vello_gpu::FRAME_BACKDROP_TEXTURE);
+        exec.queue_vello_gpu_ui(PendingVelloGpuUi {
+            tex_id,
+            width: w,
+            height: h,
+            reallocated: false,
+            scene,
+            resources: res,
+            ext_images: Vec::new(),
+            canvas_textures: Vec::new(),
+            backdrop_blur_rects: Vec::new(),
+            recycle_tx: recycle_tx.clone(),
+        });
+    }
+    let live = make_source_tex(
+        &exec.device,
+        w,
+        h,
+        wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
+    assert!(run_pass(&mut exec, tex_id, Some(live.clone())));
+    let frame1_px = readback_rgba8_tex(
+        &exec,
+        &exec.dynamic_textures.get(&tex_id).unwrap().texture,
+        w,
+        h,
+    );
+    for _ in 1..16 {
+        assert!(run_pass(&mut exec, tex_id, Some(live.clone())));
+    }
+    let frame16_px = readback_rgba8_tex(
+        &exec,
+        &exec.dynamic_textures.get(&tex_id).unwrap().texture,
+        w,
+        h,
+    );
+    assert_eq!(
+        frame1_px, frame16_px,
+        "16 consecutive retained live-backdrop re-renders must preserve glyph atlas entries intact"
+    );
+
+    // Part B: Concurrent background producer thread (`ui_raster_worker` model) encoding 18 frames
+    // across the 3-slot pool while the render thread drains & renders concurrently.
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<PendingVelloGpuUi>();
+    let worker_tx = recycle_tx.clone();
+    let producer = std::thread::spawn(move || {
+        let mut local_pool = pool;
+        for f in 0..18u32 {
+            while let Ok(pair) = recycle_rx.try_recv() {
+                local_pool.push(pair);
+            }
+            let (mut sc, mut rs) = match local_pool.pop() {
+                Some(p) => p,
+                None => recycle_rx.recv().expect("recycle channel open"),
+            };
+            let g0 = (f * 3) % 48 + 1;
+            let l0 = (f * 5) % 90 + 10;
+            draw_mixed_cjk_latin_frame(
+                &mut sc,
+                &mut rs,
+                &cjk_font,
+                &latin_font,
+                &[g0, g0 + 1, g0 + 2, g0 + 3],
+                &[l0, l0 + 2, l0 + 4, l0 + 6, l0 + 8],
+                g0 + 4,
+                None,
+            );
+            ui_tx
+                .send(PendingVelloGpuUi {
+                    tex_id,
+                    width: w,
+                    height: h,
+                    reallocated: false,
+                    scene: sc,
+                    resources: rs,
+                    ext_images: Vec::new(),
+                    canvas_textures: Vec::new(),
+                    backdrop_blur_rects: Vec::new(),
+                    recycle_tx: worker_tx.clone(),
+                })
+                .expect("send pending ui");
+        }
+    });
+
+    let mut rendered_frames = 0u32;
+    while let Ok(pending) = ui_rx.recv() {
+        exec.queue_vello_gpu_ui(pending);
+        assert!(run_pass(&mut exec, tex_id, None));
+        rendered_frames += 1;
+    }
+    producer.join().expect("producer thread must not panic");
+    assert_eq!(rendered_frames, 18);
+}

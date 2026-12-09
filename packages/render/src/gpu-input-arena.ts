@@ -1,13 +1,5 @@
 import { mat4 } from '@forgeax/engine-math';
-import {
-  type Buffer,
-  err,
-  ok,
-  type Result,
-  type RhiDevice,
-  RhiError,
-  type RhiQueue,
-} from '@forgeax/engine-rhi';
+import { type Buffer, err, ok, type Result, RhiError, type RhiQueue } from '@forgeax/engine-rhi';
 import { shouldShrinkCapacity } from './dynamic-capacity';
 import { StableRangeAllocator } from './stable-range-allocator';
 
@@ -256,19 +248,6 @@ function invalid(expected: string): RhiError {
 function u32(value: number): void {
   if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff)
     throw invalid('u32 numeric arena addresses and extents');
-}
-
-/** Device limits constrain uploads; storage-less consumers still use the CPU facts. */
-export function gpuInputByteLimit(device?: RhiDevice): number {
-  const storage = device?.caps.storageBuffer
-    ? Number(device.limits.maxStorageBufferBindingSize)
-    : NaN;
-  const buffer = Number(device?.limits.maxBufferSize);
-  return Math.min(
-    0xffffffff * 4,
-    Number.isFinite(storage) && storage > 0 ? storage : Infinity,
-    Number.isFinite(buffer) && buffer > 0 ? buffer : Infinity,
-  );
 }
 
 export interface GpuInputUpload {

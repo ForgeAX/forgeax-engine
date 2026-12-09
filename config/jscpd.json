@@ -171,7 +171,6 @@
       "rationale": "feat-20260626-3d-third-person-collectathon-showcase-game M2: collectathon and 10.anti-aliasing-msaa dawn-node smokes share the dawn-node loader + mock canvas + N-frame loop + onError tally boilerplate. Charter F1 grep-anchor: each demo smoke is self-contained; per-demo verdict stays inline."
     },
     ["packages/math/src/quat.ts", "packages/math/src/vec4.ts"],
-    ["packages/rhi-webgpu/package.json", "packages/vite-plugin-shader/package.json"],
     [
       "apps/hello/room/scripts/smoke-dawn.mjs",
       "apps/parity/instancing-static/scripts/smoke-dawn.mjs"

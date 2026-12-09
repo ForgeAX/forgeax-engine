@@ -517,6 +517,8 @@ export interface WaterFluidKernelInspection {
   /** Bytes of state and field textures currently held. */
   readonly bytes: number;
   readonly stepsExecuted: number;
+  /** Impulses taken into an instance for its next step. */
+  readonly impulsesQueued: number;
   readonly impulsesDropped: number;
   /** Times an instance started again from rest: its first frame and every reset after it. */
   readonly restarts: number;
@@ -825,6 +827,7 @@ export function createWaterFluidKernelFeature(
   const instances = new Map<string, Instance>();
   const bySlot: (Instance | undefined)[] = new Array(MAX_WATER_FLUID_INSTANCES).fill(undefined);
   let stepsExecuted = 0;
+  let impulsesQueued = 0;
   let impulsesDropped = 0;
   let restarts = 0;
 
@@ -925,6 +928,7 @@ export function createWaterFluidKernelFeature(
         impulsesDropped++;
         continue;
       }
+      impulsesQueued++;
       const base = instance.forceCount++ * 8;
       instance.forces[base] = impulse.positionM[0];
       instance.forces[base + 1] = impulse.positionM[2];
@@ -1397,7 +1401,14 @@ export function createWaterFluidKernelFeature(
           (8 +
             (instance.bake === undefined ? 0 : 16) +
             instance.states.length * (instance.format === 'rgba32float' ? 16 : 8));
-      return { instances: instances.size, bytes, stepsExecuted, impulsesDropped, restarts };
+      return {
+        instances: instances.size,
+        bytes,
+        stepsExecuted,
+        impulsesQueued,
+        impulsesDropped,
+        restarts,
+      };
     },
     dispose() {
       for (const instance of instances.values()) release(instance);

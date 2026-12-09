@@ -6,8 +6,7 @@ import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import * as webgpu from '../../../../packages/rhi-webgpu/dist/index.mjs';
-import { decodeTape, buildFrameModel, openReplay, replayDeviceRequest } from '../../../../packages/rhi-debug/dist/index.mjs';
+import { decodeTape, buildFrameModel, openReplay, requestReplayBackend } from '../../../../packages/rhi-debug/dist/index.mjs';
 
 
 const directory = resolve(process.env.FORGEAX_ATMOSPHERE_EVIDENCE ?? 'artifacts/atmosphere/browser');
@@ -23,12 +22,10 @@ for (const row of report.results.filter(row=>row.capture!==undefined)) {
   const stored=await readFile(tapePath);
   const bytes=new Uint8Array(tapePath.endsWith('.gz')?gunzipSync(stored):stored);
   const tape=decodeTape(bytes).unwrap(), model=buildFrameModel(tape);
-  const adapter=(await webgpu.rhi.requestAdapter()).unwrap();
-  const limits={};for(const key in adapter.limits) if(typeof adapter.limits[key]==='number')limits[key]=adapter.limits[key];
-  const device=(await adapter.requestDevice(replayDeviceRequest(tape,adapter.features,limits))).unwrap();
-  const raw=webgpu._internal_getRawDevice(device), errors=[];
+  const device=(await requestReplayBackend(tape,navigator.gpu)).unwrap();
+  const raw=device.gpuDevice, errors=[];
   raw.addEventListener('uncapturederror',event=>errors.push(event.error.message));
-  const replay=(await openReplay(tape,{device,createShaderModule:webgpu.createShaderModule})).unwrap();
+  const replay=(await openReplay(tape,device)).unwrap();
   try {
     const last=model.works.at(-1), handle=last.attachments.colorViewHandleIds[0];
     const result=(await replay.readResourceAtWork(handle,last.workIndex)).unwrap();

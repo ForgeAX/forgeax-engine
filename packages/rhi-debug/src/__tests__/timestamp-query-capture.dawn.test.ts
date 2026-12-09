@@ -1,9 +1,9 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
 import { decodeTape } from '../protocol/codec';
 import { validateTape } from '../protocol/validation';
 import { wrap } from '../recorder';
 import { assembleTape } from '../recorder/assemble';
+import { createShaderModule, rhi } from '../webgpu-adapter/index';
 import { recordedFrame } from './recorded-frame.fixture';
 
 describe('timestamp query capture ownership', () => {

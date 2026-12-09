@@ -70,11 +70,10 @@
   },
   "devDependencies": {
     "@forgeax/engine-image": "workspace:*",
+    "@forgeax/engine-wgpu-wasm": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
-    "@forgeax/engine-rhi-null": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-physics-rapier3d": "workspace:*"
   },

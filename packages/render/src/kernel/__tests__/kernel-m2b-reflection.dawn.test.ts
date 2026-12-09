@@ -9,8 +9,6 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import { Camera, perspective } from '../../components/camera';
@@ -23,17 +21,7 @@ import { REFLECTION_PROBE_UPDATE_ONCE, ReflectionProbe } from '../../components/
 import { Skylight } from '../../components/skylight';
 import { Materials } from '../../materials';
 import { KernelRenderHost } from '../kernel-render-host';
-
-async function createDawnKernel() {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  return (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
-}
+import { createOwnedHeadlessKernel as createDawnKernel } from './owned-kernel.fixture';
 
 function measureLowerHalfRedness(pixels: Uint8Array, width: number, height: number): number {
   let redScore = 0;
@@ -290,15 +278,16 @@ describe('KernelRenderHost Wave M2B-2 Planar & Cube Reflections [dawn-metal-gpu]
         )
         .unwrap();
 
-      // First render schedules 6-face GPU captures for both CubeCamera and ReflectionProbe.
+      // First render captures CubeCamera faces and advances the GPU ReflectionProbe by one bounded step.
       host.renderWorld(world, { width: 64, height: 64, readbackTicketId: 4203 }).unwrap();
       (await host.readbackTicket(4203)).unwrap();
 
-      // Poll briefly for async GPU face readbacks + PMREM upload to settle.
-      for (let i = 0; i < 30; i++) {
+      // Advance bounded per-frame probe capture/PMREM steps and let async CubeCamera readbacks settle.
+      for (let i = 0; i < 40; i++) {
         const st = host.getReflectionStatus();
         if (st.cubeCaptures.every((c) => c.completedGeneration >= 1)) break;
-        await new Promise((r) => setTimeout(r, 25));
+        host.renderWorld(world, { width: 64, height: 64 }).unwrap();
+        await new Promise((r) => setTimeout(r, 15));
       }
 
       const status = host.getReflectionStatus();
@@ -323,6 +312,210 @@ describe('KernelRenderHost Wave M2B-2 Planar & Cube Reflections [dawn-metal-gpu]
         }
       }
       expect(litPixels).toBeGreaterThan(200);
+    } finally {
+      host.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('binds two simultaneous ReflectionProbes into one PMREM texture array with per-pixel box projection on Forward and Deferred paths', async () => {
+    const kernel = await createDawnKernel();
+    const host = KernelRenderHost.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+      shadowMapSize: 128,
+    }).unwrap();
+
+    try {
+      const assets = new AssetRegistry();
+      const world = new World({ assets });
+      const box = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+      const chromeMat = assets
+        .create(
+          Materials.standard({
+            baseColor: [1, 1, 1, 1],
+            metallic: 1.0,
+            roughness: 0.05,
+          }),
+        )
+        .unwrap();
+      const redEmitter = assets
+        .create(
+          Materials.standard({
+            baseColor: [0, 0, 0, 1],
+            emissive: [4.0, 0.1, 0.1],
+            roughness: 1,
+          }),
+        )
+        .unwrap();
+      const blueEmitter = assets
+        .create(
+          Materials.standard({
+            baseColor: [0, 0, 0, 1],
+            emissive: [0.1, 0.1, 4.0],
+            roughness: 1,
+          }),
+        )
+        .unwrap();
+
+      // Dark global Skylight so reflections come strictly from the two local ReflectionProbes.
+      world
+        .spawn({
+          component: Skylight,
+          data: { color: new Float32Array([0.02, 0.02, 0.02]), intensity: 0.02 },
+        })
+        .unwrap();
+
+      // Left room (x < 0): wide red emissive wall BEHIND the main camera (z = 10)
+      // covering the box-projected reflection ray (-9, 0, 10) from the left chrome receiver.
+      world
+        .spawn(
+          {
+            component: Transform,
+            data: { pos: new Float32Array([-7, 0, 10.0]), scale: new Float32Array([12, 12, 0.2]) },
+          },
+          { component: MeshFilter, data: { assetHandle: box } },
+          { component: MeshRenderer, data: { materials: [redEmitter] } },
+        )
+        .unwrap();
+      // Right room (x > 0): wide blue emissive wall BEHIND the main camera (z = 10)
+      // covering the box-projected reflection ray (+9, 0, 10) from the right chrome receiver.
+      world
+        .spawn(
+          {
+            component: Transform,
+            data: { pos: new Float32Array([7, 0, 10.0]), scale: new Float32Array([12, 12, 0.2]) },
+          },
+          { component: MeshFilter, data: { assetHandle: box } },
+          { component: MeshRenderer, data: { materials: [blueEmitter] } },
+        )
+        .unwrap();
+
+      // Two chrome receivers at x = -4 (inside red probe) and x = +4 (inside blue probe).
+      world
+        .spawn(
+          {
+            component: Transform,
+            data: { pos: new Float32Array([-4, 0, 0]), scale: new Float32Array([2.2, 2.2, 0.5]) },
+          },
+          { component: MeshFilter, data: { assetHandle: box } },
+          { component: MeshRenderer, data: { materials: [chromeMat] } },
+        )
+        .unwrap();
+      world
+        .spawn(
+          {
+            component: Transform,
+            data: { pos: new Float32Array([4, 0, 0]), scale: new Float32Array([2.2, 2.2, 0.5]) },
+          },
+          { component: MeshFilter, data: { assetHandle: box } },
+          { component: MeshRenderer, data: { materials: [chromeMat] } },
+        )
+        .unwrap();
+
+      // Probe B (right, blue room, boxProjection = true, non-overlapping X bounds [+0.5, +7.5])
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([4, 0, 1.0]) } },
+          {
+            component: ReflectionProbe,
+            data: {
+              halfExtents: new Float32Array([3.5, 4.0, 10.0]),
+              priority: 2,
+              intensity: 1.5,
+              boxProjection: true,
+              resolution: 32,
+              updateIntent: REFLECTION_PROBE_UPDATE_ONCE,
+            },
+          },
+        )
+        .unwrap();
+      // Probe A (left, red room, boxProjection = true, non-overlapping X bounds [-7.5, -0.5])
+      world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([-4, 0, 1.0]) } },
+          {
+            component: ReflectionProbe,
+            data: {
+              halfExtents: new Float32Array([3.5, 4.0, 10.0]),
+              priority: 2,
+              intensity: 1.5,
+              boxProjection: true,
+              resolution: 32,
+              updateIntent: REFLECTION_PROBE_UPDATE_ONCE,
+            },
+          },
+        )
+        .unwrap();
+
+      // Main camera at z = 8 looking toward -Z; red/blue walls at z = 10 stay behind the camera.
+      const cam = world
+        .spawn(
+          { component: Transform, data: { pos: new Float32Array([0, 0, 8.0]) } },
+          {
+            component: Camera,
+            data: {
+              ...perspective({ fov: Math.PI / 3, aspect: 2, near: 0.1, far: 100 }),
+              clearColor: new Float32Array([0.02, 0.02, 0.02, 1]),
+            },
+          },
+        )
+        .unwrap();
+      expect(cam).toBeDefined();
+
+      // Each frame completes at most one probe capture face or PMREM filter step so Frame 0
+      // stays bounded; two 32x32 probes settle within 60 frames (2 * (6 capture + 24 filter)).
+      host.renderWorld(world, { width: 128, height: 64, readbackTicketId: 4301 }).unwrap();
+      (await host.readbackTicket(4301)).unwrap();
+      expect(host.getReflectionStatus().activeProbeCount).toBe(0);
+      for (let frame = 1; frame < 70; frame++) {
+        host.renderWorld(world, { width: 128, height: 64 }).unwrap();
+        if (host.getReflectionStatus().activeProbeCount === 2) break;
+      }
+
+      const status = host.getReflectionStatus();
+      expect(status.activeProbeCount).toBe(2);
+      expect(status.probeTable?.rows.length).toBe(2);
+      expect(status.pmremArrays?.classes.length ?? 0).toBeGreaterThanOrEqual(1);
+      expect(status.pmremArrays?.classes[0]?.leasedLayers).toBe(2);
+
+      // Verify both Forward and Deferred render paths sample both distinct probe array layers simultaneously.
+      for (const [idx, renderPath] of (['forward', 'deferred'] as const).entries()) {
+        const ticket = 4302 + idx;
+        host
+          .renderWorld(world, {
+            width: 128,
+            height: 64,
+            renderPath,
+            readbackTicketId: ticket,
+          })
+          .unwrap();
+        const img = (await host.readbackTicket(ticket)).unwrap();
+        const sampleBox = (cx: number, cy: number) => {
+          let r = 0;
+          let b = 0;
+          let n = 0;
+          for (let dy = -2; dy <= 2; dy++) {
+            for (let dx = -2; dx <= 2; dx++) {
+              const off = ((cy + dy) * 128 + (cx + dx)) * 4;
+              r += img.pixels[off] ?? 0;
+              b += img.pixels[off + 2] ?? 0;
+              n += 1;
+            }
+          }
+          return { r: r / n, b: b / n };
+        };
+        const left = sampleBox(35, 32);
+        const right = sampleBox(93, 32);
+        expect(
+          left.r,
+          `${renderPath} left chrome box should reflect red probe (got R=${left.r.toFixed(1)}, B=${left.b.toFixed(1)})`,
+        ).toBeGreaterThan(left.b + 20);
+        expect(
+          right.b,
+          `${renderPath} right chrome box should reflect blue probe (got R=${right.r.toFixed(1)}, B=${right.b.toFixed(1)})`,
+        ).toBeGreaterThan(right.r + 20);
+      }
     } finally {
       host.dispose();
       kernel.dispose();

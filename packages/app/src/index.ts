@@ -10,6 +10,13 @@ export {
   prepareEngineStartup,
   projectEngineStartup,
 } from './configuration-core';
+export {
+  captureWebGpuStubProfile,
+  DEFAULT_WEBGPU_STUB_PROFILE,
+  installedWebGpuStub,
+  installWebGpuStub,
+  type WebGpuStubProfile,
+} from './execution/webgpu-stub';
 export { renderStartupCover, STARTUP_COVER_STYLES } from './startup-cover';
 export type {
   PackDraftField,
@@ -148,8 +155,11 @@ export * from './game-context';
 export * from './game-saves';
 export { inputPlugin } from './input-plugin';
 export {
+  createKernelDeviceRecorder,
+  type KernelDeviceRecorder,
+} from './internal/kernel-device-recorder';
+export {
   createRhiCapture,
-  createRhiInstrumentation,
   type RhiCapture,
   type RhiTapeArtifactRef,
 } from './internal/rhi-capture';

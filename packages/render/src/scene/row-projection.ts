@@ -3,7 +3,7 @@ import type { MaterialResource } from '../material-resource';
 import type { RenderResourceScope } from '../publication/resource-scope';
 import { type FrameList, getOrSet, growTypedArray } from './frame-list';
 import { slotContent } from './mesh-draw';
-import { MeshFrame } from './mesh-frame';
+import type { MeshFrame } from './mesh-frame';
 import { effectiveMeshMaterials, meshMaterialGeometry } from './mesh-materials';
 import type { RenderSceneSlot } from './render-scene-types';
 import { SceneSlotFrame } from './scene-slots';
@@ -18,30 +18,13 @@ export interface ProjectedRows {
   readonly meshes: MeshFrame;
 }
 
-const NO_MATERIALS: MaterialFrameLike = {
+const _NO_MATERIALS: MaterialFrameLike = {
   revision: 0,
   changedHandles: new Set<number>(),
   get: () => undefined,
   changesSince: () => false,
-  with: () => NO_MATERIALS,
+  with: () => _NO_MATERIALS,
 };
-const NO_MESHES = new MeshFrame();
-
-/** A scene state's complete retained composition; a filtered view stands for its own rows. */
-export function projectedRows(scene: {
-  readonly retained?: ProjectedRows;
-  readonly slots: FrameList<RenderSceneSlot>;
-  readonly meshes?: MeshFrame;
-}): ProjectedRows {
-  return (
-    scene.retained ?? {
-      identity: scene,
-      slots: scene.slots,
-      materials: NO_MATERIALS,
-      meshes: scene.meshes ?? NO_MESHES,
-    }
-  );
-}
 
 /** Declares that a row's projection read one asset payload by handle. */
 export type ReadAsset = (scope: RenderResourceScope, handle: number) => void;

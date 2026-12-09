@@ -107,6 +107,7 @@ export function makeLocalExecutionControl(
     readonly capabilities: import('./execution/types').ExecutionCapabilities;
     readonly selection: import('./execution/types').ExecutionSelection;
   },
+  renderer?: Renderer,
 ) {
   const caps = execution?.capabilities ?? unavailableExecutionCapabilities('local assembly');
   const selection =
@@ -116,6 +117,7 @@ export function makeLocalExecutionControl(
     ...(audioBackend === undefined ? {} : { audio: () => audioBackend.getState() }),
     world: () => world.execution,
     frame: () => frameInspection.current(),
+    ...(renderer === undefined ? {} : { renderer: () => renderer }),
   });
 }
 
@@ -170,6 +172,8 @@ export async function createAppFromAssemble(
     args.world,
     assembledAudioBackend,
     frameInspection,
+    undefined,
+    args.renderer,
   );
   const remoteHandle = shouldStartRemote
     ? await startRemoteServer(
@@ -298,7 +302,8 @@ export async function buildApp(args: BuildAppArgs): Promise<Result<App, AppError
   );
   let lastError: AppDispatchError | undefined;
   const execution =
-    args.executionControl ?? makeLocalExecutionControl(world, audioBackend, frameInspection);
+    args.executionControl ??
+    makeLocalExecutionControl(world, audioBackend, frameInspection, undefined, renderer);
 
   function dispatch(e: AppDispatchError): void {
     lastError = e;

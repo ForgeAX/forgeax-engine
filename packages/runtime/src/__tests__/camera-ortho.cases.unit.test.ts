@@ -93,7 +93,7 @@ afterEach(() => vi.restoreAllMocks());
     });
 
     it('defensive fall-back: unknown discriminator values narrow to perspective', () => {
-      expect(cameraProjectionFromF32(2)).toBe('perspective');
+      expect(cameraProjectionFromF32(3)).toBe('perspective');
       expect(cameraProjectionFromF32(-1)).toBe('perspective');
       expect(cameraProjectionFromF32(Number.NaN)).toBe('perspective');
     });

@@ -7,14 +7,12 @@ import {
   DirectionalShadowFilterValue,
   type RenderResult,
 } from '@forgeax/engine-render';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { luminanceRgba16f } from './contact-shadow.fixture';
-import { offscreenCanvas } from './hdr-evidence.fixture';
 import { buildPcssScene } from './helpers/portable-pcss';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
@@ -35,9 +33,9 @@ interface ModeEvidence {
 it('light shadow settings: PCF1 collapses the PCSS penumbra and castShadow false removes shadows', {
   timeout: 240_000,
 }, async () => {
-  const target = offscreenCanvas(SIZE);
-  const host = await createKernelCompatRenderer(target.canvas, {
-    rhi: webgpu.rhi,
+  const host = await createKernelCompatRenderer(null, {
+    width: SIZE,
+    height: SIZE,
     bundler: { shaderManifestUrl: manifestUrl },
   });
   if (!host.ok) throw new Error(JSON.stringify(host.error));
@@ -122,6 +120,5 @@ it('light shadow settings: PCF1 collapses the PCSS penumbra and castShadow false
     lease.dispose();
     unwrap(renderer.setProfile(original));
     renderer.dispose();
-    target.destroy();
   }
 });

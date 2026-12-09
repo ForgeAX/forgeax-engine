@@ -120,6 +120,7 @@ describe('Wave M2B-4 unit parity (MSAA, LightShafts, ShadowTarget, EditorAssista
         throw new Error('the cloud layer is not part of this test');
       },
       resolveCloudTexture: () => undefined,
+      surfaceCloudShadow: true,
       enableSubsurfaceScatter: () =>
         ok({ feature: dummyFeature('s'), featureName: 's', setParams() {}, dispose() {} }),
       enableOit: () =>
@@ -132,8 +133,6 @@ describe('Wave M2B-4 unit parity (MSAA, LightShafts, ShadowTarget, EditorAssista
         }),
       enableStereoComposite: () =>
         ok({ feature: dummyFeature('st'), featureName: 'st', setParams() {}, dispose() {} }),
-      enablePcssContactShadow: () =>
-        ok({ feature: dummyFeature('p'), featureName: 'p', setParams() {}, dispose() {} }),
       enableLightShafts: () =>
         ok({
           feature: dummyFeature('standard-light-shafts'),

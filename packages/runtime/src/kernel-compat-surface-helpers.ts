@@ -40,6 +40,7 @@ import {
   ExternalTextureStateInvalidError,
   type ExternalTextureStateInvalidReason,
   freezeBarrelDistortionMapping,
+  getActiveCamera,
   isExternalTextureSource,
   MeshFilter,
   MeshRenderer,
@@ -54,16 +55,10 @@ import {
   Skylight,
 } from '@forgeax/engine-render';
 import { extractWorldViewToKernel, type KernelRenderHost } from '@forgeax/engine-render/kernel';
-import type {
-  RhiCanvasTarget,
-  RhiDevice,
-  RhiError,
-  ExternalTexture as RhiExternalTexture,
-  Texture,
-  TextureView,
-} from '@forgeax/engine-rhi';
-import { GlobalTransform, Transform } from '@forgeax/engine-scene';
+import type { RhiCanvasTarget } from '@forgeax/engine-rhi';
+import { GlobalTransform, Transform, WaterBodyInstance } from '@forgeax/engine-scene';
 import { type AssetHandle, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
+import { waterSceneSnapshot } from './water-scene-plugin';
 
 const GPU_TEXTURE_BINDING_USAGE = 0x04;
 
@@ -135,14 +130,16 @@ function findCameraBarrelData(
   let projection: 'perspective' | 'orthographic' = 'perspective';
   let far = 1000;
   let selectedEntity: EntityHandle | undefined;
+  const targetKey = cameraEntityKey ?? getActiveCamera(world)?.entity;
   const cq = world.query({ read: [Camera] });
   if (cq.ok) {
     cq.value.forEach((row) => {
       const entity = row.entity;
-      const matchesRequested =
-        cameraEntityKey !== undefined && Number(entity) === Number(cameraEntityKey);
+      const matchesRequested = targetKey !== undefined && Number(entity) === Number(targetKey);
       if (selectedEntity !== undefined && !matchesRequested) return;
       const cam = row.get(Camera);
+      if (targetKey === undefined && (cam.target ?? 0) !== 0 && selectedEntity !== undefined)
+        return;
       selectedEntity = entity;
       projection =
         cam.projection === CAMERA_PROJECTION_ORTHOGRAPHIC ? 'orthographic' : 'perspective';
@@ -153,14 +150,6 @@ function findCameraBarrelData(
   if (selectedEntity !== undefined) {
     const bd = world.get(selectedEntity, BarrelDistortion);
     if (bd.ok) barrel = bd.value;
-  }
-  if (barrel === undefined) {
-    const bq = world.query({ read: [BarrelDistortion] });
-    if (bq.ok) {
-      bq.value.forEach((row) => {
-        if (barrel === undefined) barrel = row.get(BarrelDistortion);
-      });
-    }
   }
   return { projection, far, barrel };
 }
@@ -210,13 +199,6 @@ function makeExternalStateError(
   generation: number,
 ): ExternalTextureStateInvalidError {
   return new ExternalTextureStateInvalidError({ operation, reason, generation });
-}
-
-function mapRhiImportFailureReason(error: RhiError): ExternalTextureInvalidReason {
-  if (error.code === 'rhi-not-available') return 'device-mismatch';
-  if (error.code === 'device-lost') return 'device-lost';
-  if (error.code === 'feature-not-enabled') return 'capability-absent';
-  return 'usage';
 }
 
 function validateExternalGpuTextureShape(
@@ -289,49 +271,47 @@ function readVideoSourceExtent(
   return undefined;
 }
 
+type OwningKernelAssets = NonNullable<KernelRenderHost['renderer']['kernel']['assets']>;
+type KernelTextureId = Parameters<NonNullable<OwningKernelAssets['destroyTexture']>>[0];
+
 interface ImportedExternalGpuTexture {
-  readonly texture: Texture;
-  readonly view: TextureView;
-  readonly device: RhiDevice;
+  /** The id the kernel bound the caller's texture as. */
+  readonly kernelTextureId: KernelTextureId;
+  /** Frees the import's bookkeeping; the caller's GPUTexture is never destroyed. */
+  readonly release: () => void;
   readonly width: number;
   readonly height: number;
   readonly format: GPUTextureFormat;
-}
-
-interface VideoCopySurface {
-  readonly texture: Texture;
-  readonly view: TextureView;
-  readonly device: RhiDevice;
-  readonly width: number;
-  readonly height: number;
-  readonly allocVersion: number;
-  copiedVersion: number;
 }
 
 interface KernelExternalTextureEntry {
   readonly source: ExternalTextureSource;
   input: ExternalTextureInput;
   imported: ImportedExternalGpuTexture | undefined;
-  copySurface: VideoCopySurface | undefined;
   generation: number;
   version: number;
   released: boolean;
   reported: ExternalTextureStateInvalidReason | undefined;
 }
 
-interface KernelExternalTextureResolvedView {
-  readonly kind: 'textureView';
-  readonly texture: Texture;
-  readonly view: TextureView;
-  readonly width: number;
-  readonly height: number;
-  readonly format: GPUTextureFormat;
-  readonly version: number;
-}
-
 type KernelExternalTextureResolved =
-  | KernelExternalTextureResolvedView
-  | { readonly kind: 'externalTexture'; readonly value: RhiExternalTexture };
+  | {
+      /** The owning kernel holds this frame's import under `externalId`. */
+      readonly kind: 'kernelExternal';
+      readonly externalId: number;
+    }
+  | {
+      readonly kind: 'kernelTexture';
+      readonly textureId: KernelTextureId;
+      readonly version: number;
+    }
+  | {
+      /** The kernel that owns the device copies this image into a texture it owns. */
+      readonly kind: 'imageSource';
+      readonly source: HTMLVideoElement | VideoFrame;
+      readonly width: number;
+      readonly height: number;
+    };
 
 export interface KernelExternalTextureController {
   nativeDevice(): RenderResult<GPUDevice, RenderError>;
@@ -342,133 +322,31 @@ export interface KernelExternalTextureController {
     source: ExternalTextureSource,
     slotExternal: boolean,
   ): KernelExternalTextureResolved | undefined;
+  bindsKernelExternal(source: ExternalTextureSource): boolean;
   beginFrame(): void;
   recover(): void;
   dispose(): void;
 }
 
-// TEXTURE_BINDING (0x04) | COPY_DST (0x02) | RENDER_ATTACHMENT (0x10)
-const VIDEO_COPY_TEX_USAGE = 0x04 | 0x02 | 0x10;
-
-function dropEntryCopySurface(entry: KernelExternalTextureEntry): void {
-  const surface = entry.copySurface;
-  entry.copySurface = undefined;
-  if (surface !== undefined) {
-    surface.device.destroyTexture(surface.texture);
-  }
-}
-
-function ensureVideoCopySurface(
-  entry: KernelExternalTextureEntry,
-  device: RhiDevice,
-  width: number,
-  height: number,
-  nextAllocVersion: () => number,
-): VideoCopySurface | undefined {
-  const current = entry.copySurface;
-  if (
-    current !== undefined &&
-    current.device === device &&
-    current.width === width &&
-    current.height === height
-  ) {
-    return current;
-  }
-  dropEntryCopySurface(entry);
-  const texRes = device.createTexture({
-    label: 'forgeax:external-video-copy',
-    size: { width, height, depthOrArrayLayers: 1 },
-    format: 'rgba8unorm',
-    usage: VIDEO_COPY_TEX_USAGE,
-  });
-  if (!texRes.ok) return undefined;
-  const viewRes = device.createTextureView(texRes.value, { dimension: '2d' });
-  if (!viewRes.ok) {
-    device.destroyTexture(texRes.value);
-    return undefined;
-  }
-  const created: VideoCopySurface = {
-    texture: texRes.value,
-    view: viewRes.value,
-    device,
-    width,
-    height,
-    allocVersion: nextAllocVersion(),
-    copiedVersion: -1,
-  };
-  entry.copySurface = created;
-  return created;
-}
-
-function resolveVideoCopyView(
-  entry: KernelExternalTextureEntry,
-  source: HTMLVideoElement | VideoFrame,
-  device: RhiDevice,
-  nextAllocVersion: () => number,
-): KernelExternalTextureResolvedView | undefined {
-  const extent = readVideoSourceExtent(source);
-  if (extent === undefined) {
-    const lkg = entry.copySurface;
-    if (lkg === undefined || lkg.device !== device) return undefined;
-    return {
-      kind: 'textureView',
-      texture: lkg.texture,
-      view: lkg.view,
-      width: lkg.width,
-      height: lkg.height,
-      format: 'rgba8unorm',
-      version: lkg.allocVersion,
-    };
-  }
-  const surface = ensureVideoCopySurface(
-    entry,
-    device,
-    extent.width,
-    extent.height,
-    nextAllocVersion,
-  );
-  if (surface === undefined) return undefined;
-  const needsCopy = !isVideoFrameSource(source) || surface.copiedVersion !== entry.version;
-  if (needsCopy) {
-    const copied = device.queue.copyExternalImageToTexture(
-      { source, flipY: false },
-      { texture: surface.texture },
-      { width: extent.width, height: extent.height },
-    );
-    if (!copied.ok) return undefined;
-    surface.copiedVersion = entry.version;
-  }
-  return {
-    kind: 'textureView',
-    texture: surface.texture,
-    view: surface.view,
-    width: surface.width,
-    height: surface.height,
-    format: 'rgba8unorm',
-    version: surface.allocVersion,
-  };
-}
+const GPU_TEXTURE_USAGE_TEXTURE_BINDING = 0x04;
+const GPU_SHADER_STAGE_FRAGMENT = 0x2;
 
 export function createKernelExternalTextureController(options: {
-  readonly getDevice: () => RhiDevice | undefined;
+  /** The asset API of the kernel that owns the device. */
+  readonly getOwningKernelAssets: () => OwningKernelAssets | undefined;
   readonly getGeneration: () => number;
   readonly isDeviceLost: () => boolean;
   readonly onError: (error: RenderError) => void;
 }): KernelExternalTextureController {
   const ownerId = `kernel-ext-${Math.random().toString(36).slice(2, 10)}`;
   let nextId = 1;
-  let nextCopyAllocVersion = 1;
   const entries = new Map<number, KernelExternalTextureEntry>();
   const foreignReported = new Set<string>();
-  let frameImports = new Map<HTMLVideoElement | VideoFrame, RhiExternalTexture | null>();
 
   const dropImported = (entry: KernelExternalTextureEntry): void => {
     const current = entry.imported;
     entry.imported = undefined;
-    if (current !== undefined) {
-      // RHI borrowed texture release frees bookkeeping only; caller GPUTexture is never destroyed.
-      current.device.destroyTexture(current.texture);
-    }
+    current?.release();
   };
 
   const emitBindStateOnce = (
@@ -480,27 +358,52 @@ export function createKernelExternalTextureController(options: {
     options.onError(makeExternalStateError('bind', reason, entry.generation));
   };
 
-  const resolveExternalVideoFrame = (
+  // Sources an owning kernel already holds an import of in this frame.
+  let ownedFrameImports = new Map<HTMLVideoElement | VideoFrame, boolean>();
+  // The external texture the owning kernel currently holds for each entry id.
+  const ownedImports = new Map<number, GPUExternalTexture>();
+
+  /**
+   * Imports `source` on the device an owning kernel renders with and binds it under the entry's
+   * id. Returns `'unsupported'` when the kernel has no external-texture binding (WebGL2).
+   */
+  const importOnOwningKernel = (
     entry: KernelExternalTextureEntry,
     source: HTMLVideoElement | VideoFrame,
-    device: RhiDevice,
-  ): KernelExternalTextureResolved | undefined => {
-    const memo = frameImports.get(source);
+  ): KernelExternalTextureResolved | undefined | 'unsupported' => {
+    const assets = options.getOwningKernelAssets();
+    const native = assets?.nativeGpuDevice?.();
+    if (assets?.setExternalTexture === undefined || native === undefined) return 'unsupported';
+    const bound: KernelExternalTextureResolved = {
+      kind: 'kernelExternal',
+      externalId: entry.source.id,
+    };
+    const memo = ownedFrameImports.get(source);
     if (memo !== undefined) {
-      if (memo === null) {
-        emitBindStateOnce(entry, 'source-expired');
-        return undefined;
-      }
-      entry.reported = undefined;
-      return { kind: 'externalTexture', value: memo };
+      if (memo) return bound;
+      emitBindStateOnce(entry, 'source-expired');
+      return undefined;
     }
-    const imported = device.importExternalTexture({ source, label: 'forgeax:external-video' });
-    if (imported.ok) {
-      frameImports.set(source, imported.value);
-      entry.reported = undefined;
-      return { kind: 'externalTexture', value: imported.value };
+    let imported: GPUExternalTexture | undefined;
+    try {
+      imported = native.importExternalTexture({ source, label: 'forgeax:external-video' });
+    } catch {
+      imported = undefined;
     }
-    frameImports.set(source, null);
+    // The browser returns the same object for an unchanged video frame; the kernel's bind
+    // group for it stays valid, so only a new object is handed over.
+    const unchanged = imported !== undefined && ownedImports.get(entry.source.id) === imported;
+    if (
+      imported !== undefined &&
+      (unchanged || assets.setExternalTexture(entry.source.id, imported).ok)
+    ) {
+      ownedImports.set(entry.source.id, imported);
+      ownedFrameImports.set(source, true);
+      entry.reported = undefined;
+      return bound;
+    }
+    ownedFrameImports.set(source, false);
+    ownedImports.delete(entry.source.id);
     emitBindStateOnce(entry, 'source-expired');
     return undefined;
   };
@@ -509,20 +412,19 @@ export function createKernelExternalTextureController(options: {
     operation: 'import' | 'replace',
     input: ExternalTextureInput,
   ): Promise<RenderResult<KernelExternalTextureEntry['imported'], RenderError>> => {
-    const device = options.getDevice();
-    if (device === undefined) {
-      return err(
-        makeExternalInvalidError(
-          operation,
-          input.kind,
-          'capability-absent',
-          'no active RhiDevice',
-          'an active WebGPU RhiDevice',
-          'create a WebGPU renderer before importing external textures',
-        ),
+    const kernelAssets = options.getOwningKernelAssets();
+    const kernelCopies = kernelAssets?.copyExternalImageToTexture !== undefined;
+    const deviceAbsent = (): RenderError =>
+      makeExternalInvalidError(
+        operation,
+        input.kind,
+        'capability-absent',
+        kernelAssets === undefined ? 'no kernel-owned device' : 'the kernel device is not WebGPU',
+        'an active WebGPU device',
+        'create a WebGPU renderer before importing external textures',
       );
-    }
     if (input.kind === 'video') {
+      if (!kernelCopies) return err(deviceAbsent());
       if (!isLiveVideoSource(input.source)) {
         return err(
           makeExternalInvalidError(
@@ -537,63 +439,51 @@ export function createKernelExternalTextureController(options: {
       }
       return ok(undefined);
     }
-    if (!device.caps.textureImport) {
-      return err(
-        makeExternalInvalidError(
-          operation,
-          'gpu-texture',
-          'capability-absent',
-          `backend=${device.caps.backendKind}`,
-          'caps.textureImport === true',
-          'GPUTexture import requires the WebGPU backend',
-        ),
+    const importGpuTexture = kernelAssets?.importGpuTexture;
+    if (importGpuTexture === undefined) return err(deviceAbsent());
+    const native = kernelAssets?.nativeGpuDevice?.();
+    if (native === undefined) return err(deviceAbsent());
+    const shape = validateExternalGpuTextureShape(operation, input.texture);
+    if (shape !== undefined) return err(shape);
+    const invalid = (reason: 'usage' | 'device-mismatch', actual: string): RenderError =>
+      makeExternalInvalidError(
+        operation,
+        'gpu-texture',
+        reason,
+        actual,
+        'a sampleable GPUTexture created by renderer.nativeDevice()',
+        'create the texture on renderer.nativeDevice() with TEXTURE_BINDING',
       );
+    if ((input.texture.usage & GPU_TEXTURE_USAGE_TEXTURE_BINDING) === 0) {
+      return err(invalid('usage', `usage=${input.texture.usage}`));
     }
-    const shapeErr = validateExternalGpuTextureShape(operation, input.texture);
-    if (shapeErr !== undefined) return err(shapeErr);
-    if (options.isDeviceLost()) {
-      return err(
-        makeExternalInvalidError(
-          operation,
-          'gpu-texture',
-          'device-lost',
-          'renderer device lost',
-          'a live importing device',
-          'recover the renderer before importing a texture',
-        ),
-      );
-    }
-    const importedRes = await device.importTexture(input.texture);
-    if (!importedRes.ok) {
-      return err(
-        makeExternalInvalidError(
-          operation,
-          'gpu-texture',
-          mapRhiImportFailureReason(importedRes.error),
-          importedRes.error.hint,
-          'a GPUTexture created by renderer.nativeDevice()',
-          'import textures created on the same device',
-        ),
-      );
-    }
-    const viewRes = device.createTextureView(importedRes.value, { dimension: '2d' });
-    if (!viewRes.ok) {
-      device.destroyTexture(importedRes.value);
+    // A texture carries no reference to its device; binding it on ours is the membership test.
+    native.pushErrorScope('validation');
+    native.createBindGroup({
+      layout: native.createBindGroupLayout({
+        entries: [{ binding: 0, visibility: GPU_SHADER_STAGE_FRAGMENT, texture: {} }],
+      }),
+      entries: [{ binding: 0, resource: input.texture.createView({ dimension: '2d' }) }],
+    });
+    const rejected = await native.popErrorScope();
+    if (rejected !== null) return err(invalid('device-mismatch', rejected.message));
+    const bound = importGpuTexture(input.texture);
+    if (!bound.ok) {
       return err(
         makeExternalInvalidError(
           operation,
           'gpu-texture',
           'usage',
-          viewRes.error.hint,
-          'a 2D sampleable texture view',
-          'create the texture with TEXTURE_BINDING',
+          bound.error.message,
+          'a GPUTexture created by renderer.nativeDevice()',
+          'import textures created on the same device',
         ),
       );
     }
+    const kernelTextureId = bound.value;
     return ok({
-      texture: importedRes.value,
-      view: viewRes.value,
-      device,
+      kernelTextureId,
+      release: () => kernelAssets?.unregisterBorrowedTexture?.(kernelTextureId),
       width: input.texture.width,
       height: input.texture.height,
       format: input.texture.format,
@@ -602,33 +492,18 @@ export function createKernelExternalTextureController(options: {
 
   return {
     nativeDevice(): RenderResult<GPUDevice, RenderError> {
-      const device = options.getDevice();
-      if (device === undefined || typeof device.nativeDevice !== 'function') {
-        return err(
-          makeExternalInvalidError(
-            'native-device',
-            'gpu-texture',
-            'capability-absent',
-            'nativeDevice unavailable',
-            'WebGPU native device accessor',
-            'use the WebGPU backend when importing caller GPUTextures',
-          ),
-        );
-      }
-      const res = device.nativeDevice();
-      if (!res.ok) {
-        return err(
-          makeExternalInvalidError(
-            'native-device',
-            'gpu-texture',
-            mapRhiImportFailureReason(res.error),
-            res.error.hint,
-            'live native GPUDevice',
-            'recover the renderer before requesting nativeDevice()',
-          ),
-        );
-      }
-      return ok(res.value);
+      const owned = options.getOwningKernelAssets()?.nativeGpuDevice?.();
+      if (owned !== undefined) return ok(owned);
+      return err(
+        makeExternalInvalidError(
+          'native-device',
+          'gpu-texture',
+          'capability-absent',
+          'nativeDevice unavailable',
+          'WebGPU native device accessor',
+          'use the WebGPU backend when importing caller GPUTextures',
+        ),
+      );
     },
     async importTexture(
       input: ExternalTextureInput,
@@ -646,7 +521,6 @@ export function createKernelExternalTextureController(options: {
         source,
         input,
         imported: admitted.value,
-        copySurface: undefined,
         generation: options.getGeneration(),
         version: 1,
         released: false,
@@ -666,7 +540,6 @@ export function createKernelExternalTextureController(options: {
           if (!nextAdmitted.ok) return nextAdmitted;
           dropImported(entry);
           if (entry.input.kind !== nextInput.kind) {
-            dropEntryCopySurface(entry);
           }
           entry.input = nextInput;
           entry.imported = nextAdmitted.value;
@@ -681,7 +554,6 @@ export function createKernelExternalTextureController(options: {
           }
           entry.released = true;
           dropImported(entry);
-          dropEntryCopySurface(entry);
           return ok(undefined);
         },
       };
@@ -725,40 +597,49 @@ export function createKernelExternalTextureController(options: {
           return undefined;
         }
         return {
-          kind: 'textureView',
-          texture: entry.imported.texture,
-          view: entry.imported.view,
-          width: entry.imported.width,
-          height: entry.imported.height,
-          format: entry.imported.format,
+          kind: 'kernelTexture',
+          textureId: entry.imported.kernelTextureId,
           version: entry.version,
         };
       }
-      const device = options.getDevice();
-      if (device === undefined) return undefined;
-      if (slotExternal && device.caps.externalTexture) {
-        return resolveExternalVideoFrame(entry, entry.input.source, device);
+      const video = entry.input.source;
+      if (slotExternal) {
+        const imported = importOnOwningKernel(entry, video);
+        if (imported !== 'unsupported') return imported;
       }
-      return resolveVideoCopyView(entry, entry.input.source, device, () => nextCopyAllocVersion++);
+      if (
+        slotExternal ||
+        options.getOwningKernelAssets()?.copyExternalImageToTexture === undefined
+      ) {
+        return undefined;
+      }
+      const extent = readVideoSourceExtent(video);
+      return extent === undefined
+        ? undefined
+        : { kind: 'imageSource', source: video, width: extent.width, height: extent.height };
+    },
+    bindsKernelExternal(source: ExternalTextureSource): boolean {
+      const entry = source.owner === ownerId ? entries.get(source.id) : undefined;
+      if (entry === undefined || entry.released || entry.input.kind === 'gpu-texture') return false;
+      const assets = options.getOwningKernelAssets();
+      return assets?.setExternalTexture !== undefined && assets.nativeGpuDevice?.() !== undefined;
     },
     beginFrame(): void {
-      if (frameImports.size > 0) frameImports = new Map();
+      if (ownedFrameImports.size > 0) ownedFrameImports = new Map();
     },
     recover(): void {
-      frameImports = new Map();
+      ownedFrameImports = new Map();
+      ownedImports.clear();
       for (const entry of entries.values()) {
         if (entry.input.kind === 'gpu-texture') {
           dropImported(entry);
         }
-        dropEntryCopySurface(entry);
       }
     },
     dispose(): void {
-      frameImports = new Map();
       for (const entry of entries.values()) {
         entry.released = true;
         dropImported(entry);
-        dropEntryCopySurface(entry);
       }
       entries.clear();
       foreignReported.clear();
@@ -904,7 +785,7 @@ export function createKernelDynamicGeometryController(options: {
   readonly getRenderPath?: () => 'forward' | 'deferred' | undefined;
   readonly maxMeshBytes?: number | undefined;
 }): KernelDynamicGeometryController {
-  const lifecycle = createDynamicGeometryLifecycle(undefined, options.maxMeshBytes);
+  let lifecycle = createDynamicGeometryLifecycle(undefined, options.maxMeshBytes);
   const candidateMeshes = new Map<
     string | number,
     { readonly mesh: MeshAsset; readonly revision: number | undefined }
@@ -1262,10 +1143,38 @@ export function createKernelDynamicGeometryController(options: {
       return lifecycle.cancel(candidate);
     },
     retireDynamicGeometry(candidate) {
-      return lifecycle.retire(candidate);
+      const receipt = lifecycle.receipt(candidate);
+      const res = lifecycle.retire(candidate);
+      if (res.ok) {
+        const done = receipt?.frame?.completed;
+        if (done !== undefined) {
+          void done.finally(() => {
+            lifecycle.finalizeRetirement(candidate);
+            candidateMeshes.delete(candidate.candidateId);
+          });
+        } else {
+          lifecycle.finalizeRetirement(candidate);
+          candidateMeshes.delete(candidate.candidateId);
+        }
+      }
+      return res;
     },
     retireSupersededDynamicGeometry(candidate, _successor) {
-      return lifecycle.retire(candidate);
+      const receipt = lifecycle.receipt(candidate);
+      const res = lifecycle.retire(candidate);
+      if (res.ok) {
+        const done = receipt?.frame?.completed;
+        if (done !== undefined) {
+          void done.finally(() => {
+            lifecycle.finalizeRetirement(candidate);
+            candidateMeshes.delete(candidate.candidateId);
+          });
+        } else {
+          lifecycle.finalizeRetirement(candidate);
+          candidateMeshes.delete(candidate.candidateId);
+        }
+      }
+      return res;
     },
     prepareMeshResidency(world, meshHandle) {
       const mesh = readMesh(world, meshHandle);
@@ -1302,6 +1211,12 @@ export function createKernelDynamicGeometryController(options: {
     },
     reset() {
       lifecycle.dispose();
+      lifecycle = createDynamicGeometryLifecycle(undefined, options.maxMeshBytes);
+      candidateMeshes.clear();
+      warmCacheGen = -1;
+      warmedPipelines.clear();
+      warmSyncKeys.clear();
+      warmModules.clear();
     },
   };
 }
@@ -1901,11 +1816,24 @@ export function worldHasIndirectAmbientSource(world: World | undefined): boolean
 export function buildCompatFeatureGraphInspection(
   renderPath: string | undefined,
   kernelTopologyKey: string | undefined,
+  compactTopology?:
+    | {
+        readonly compactGbuffer?: string | undefined;
+        readonly compactReceiver?: string | undefined;
+      }
+    | undefined,
+  waterDisplay?: { readonly immersion: 'above' | 'underwater' } | undefined,
+  compileSuccesses = 1,
 ): RenderFeatureGraphInspection {
   const pass = renderPath === 'deferred' ? 'deferredDisplay' : 'forwardDisplay';
-  const topologyKey = JSON.stringify({ pass, kernel: kernelTopologyKey ?? '' });
+  const topologyKey = JSON.stringify({
+    pass,
+    kernel: kernelTopologyKey ?? '',
+    ...(compactTopology !== undefined ? { topology: compactTopology } : {}),
+    ...(waterDisplay !== undefined ? { [pass]: { water: waterDisplay } } : {}),
+  });
   return Object.freeze({
-    planRevision: 1,
+    planRevision: compileSuccesses,
     signatureValidationCalls: 1,
     signatureValidationBytes: 0,
     signatureValidationChars: 0,
@@ -1915,8 +1843,8 @@ export function buildCompatFeatureGraphInspection(
     ensureCalls: 1,
     reuseHits: 1,
     rebuildAttempts: 0,
-    compileAttempts: 1,
-    compileSuccesses: 1,
+    compileAttempts: compileSuccesses,
+    compileSuccesses,
     compileFailures: 0,
     validationFailures: 0,
     buildFailures: 0,
@@ -1926,7 +1854,7 @@ export function buildCompatFeatureGraphInspection(
     compileChangedDependencies: Object.freeze({}),
     candidatesWithPreparedBatches: 0,
     preparedKeyChanges: 0,
-    accepted: 1,
+    accepted: compileSuccesses,
     rejected: 0,
     abandoned: 0,
     last: Object.freeze({
@@ -1935,6 +1863,210 @@ export function buildCompatFeatureGraphInspection(
       preparedResourceKey: undefined,
     }),
   });
+}
+
+export function collectActiveWaterBodyEntities(world: World | undefined): readonly number[] {
+  if (world === undefined) return [];
+  const q = world.query({ read: [WaterBodyInstance] });
+  if (!q.ok) return [];
+  const ids: number[] = [];
+  q.value.forEach((row) => {
+    ids.push(Number(row.entity));
+  });
+  return ids;
+}
+
+export function buildCompatWaterGraphInspection(params: {
+  readonly world: World | undefined;
+  readonly frameId: number;
+  readonly deviceGeneration: number;
+  readonly graphGeneration: number;
+  readonly renderPath: string | undefined;
+  readonly ssrAdmitted: boolean;
+  readonly msaa: boolean;
+  readonly motionBlurActive: boolean;
+}): Record<string, unknown> | undefined {
+  const entities = collectActiveWaterBodyEntities(params.world);
+  if (entities.length === 0 || params.world === undefined) return undefined;
+  const compact = params.renderPath === 'deferred';
+  const ssr = params.ssrAdmitted;
+  const forwardSsr = !compact && ssr;
+  const msaa = !compact && params.msaa;
+  const motion = params.motionBlurActive;
+
+  const innerColorAccesses: { readonly resource: string; readonly usage: string }[] = [
+    { resource: compact ? 'hdrp-depth' : 'standard-scene-depth', usage: 'depth-stencil-write' },
+  ];
+  if (compact && !ssr) {
+    innerColorAccesses.push({ resource: 'scene-velocity', usage: 'color-attachment' });
+  }
+  if (forwardSsr) {
+    innerColorAccesses.push(
+      { resource: 'hzb', usage: 'sampled-read' },
+      { resource: 'water-no-water-raw-depth', usage: 'sampled-read' },
+    );
+  }
+  if (motion) {
+    innerColorAccesses.push({
+      resource: msaa ? 'standard-scene-temporal' : 'scene-velocity',
+      usage: 'color-attachment',
+    });
+  }
+
+  const passes: {
+    readonly name: string;
+    readonly kind: string;
+    readonly executionIndex: number;
+    readonly accesses: readonly { readonly resource: string; readonly usage: string }[];
+  }[] = [];
+  let execIdx = 0;
+  if (compact) {
+    passes.push(
+      {
+        name: 'water-tile-reset',
+        kind: 'compute',
+        executionIndex: execIdx++,
+        accesses: [{ resource: 'water-tile-list', usage: 'storage-write' }],
+      },
+      {
+        name: 'water-tile-classify',
+        kind: 'compute',
+        executionIndex: execIdx++,
+        accesses: [
+          { resource: 'hdrp-depth', usage: 'sampled-read' },
+          { resource: 'water-tile-list', usage: 'storage-write' },
+        ],
+      },
+      {
+        name: 'water-slw-inner-color',
+        kind: 'raster',
+        executionIndex: execIdx++,
+        accesses: innerColorAccesses,
+      },
+    );
+    if (ssr) {
+      passes.push({
+        name: 'water-ssr-trace',
+        kind: 'compute',
+        executionIndex: execIdx++,
+        accesses: [
+          { resource: 'water-tile-list', usage: 'storage-read' },
+          { resource: 'hdrp-depth', usage: 'sampled-read' },
+          { resource: 'water-ssr-radiance', usage: 'storage-write' },
+        ],
+      });
+    }
+    passes.push({
+      name: 'water-reflection-composite',
+      kind: 'raster',
+      executionIndex: execIdx++,
+      accesses: ssr ? [{ resource: 'water-ssr-radiance', usage: 'sampled-read' }] : [],
+    });
+  } else {
+    if (msaa) {
+      passes.push({
+        name: 'water-opaque-msaa-surface-resolve',
+        kind: 'compute',
+        executionIndex: execIdx++,
+        accesses: motion ? [{ resource: 'water-opaque-temporal-msaa', usage: 'sampled-read' }] : [],
+      });
+    }
+    passes.push({
+      name: 'water-slw-inner-color',
+      kind: 'raster',
+      executionIndex: execIdx++,
+      accesses: innerColorAccesses,
+    });
+  }
+
+  const resources: {
+    readonly label: string;
+    readonly descriptor: { readonly kind: string; readonly format?: string };
+  }[] = [];
+  if (compact) {
+    resources.push(
+      { label: 'hdrp-depth', descriptor: { kind: 'texture', format: 'depth32float' } },
+      { label: 'water-tile-list', descriptor: { kind: 'buffer' } },
+    );
+    if (ssr) {
+      resources.push({
+        label: 'water-ssr-radiance',
+        descriptor: { kind: 'texture', format: 'rgba16float' },
+      });
+    } else {
+      resources.push({
+        label: 'scene-velocity',
+        descriptor: { kind: 'texture', format: 'r32uint' },
+      });
+    }
+  } else {
+    if (forwardSsr) {
+      resources.push(
+        { label: 'hzb', descriptor: { kind: 'texture', format: 'r32float' } },
+        {
+          label: 'water-no-water-raw-depth',
+          descriptor: { kind: 'texture', format: 'depth32float' },
+        },
+      );
+    }
+    if (msaa && motion) {
+      resources.push({
+        label: 'water-opaque-temporal-msaa',
+        descriptor: { kind: 'texture', format: 'rgba16float' },
+      });
+    }
+    if (motion) {
+      resources.push({
+        label: msaa ? 'standard-scene-temporal' : 'scene-velocity',
+        descriptor: { kind: 'texture', format: msaa ? 'rgba16float' : 'r32uint' },
+      });
+    }
+  }
+
+  const rows = entities.map((entity) => {
+    const snap = waterSceneSnapshot(params.world as World, entity);
+    return {
+      bodyGuid: `scene-entity:${entity}`,
+      frameGeneration: params.frameId,
+      outputGeneration: snap?.outputGenerations.waterInfo ?? 0,
+    };
+  });
+
+  return {
+    generation: params.graphGeneration,
+    passes,
+    resources,
+    waterInfo: [
+      {
+        viewIdentity: 'primary',
+        frameGeneration: params.frameId,
+        deviceGeneration: params.deviceGeneration,
+        graphResourceVersion: String(params.graphGeneration),
+        targets: [],
+        rows,
+        unavailable: [],
+      },
+    ],
+  };
+}
+
+export function buildCompatWaterMeshMaterialBindings(
+  world: World | undefined,
+  frameId: number,
+): readonly {
+  readonly entityKey: number;
+  readonly bindings: readonly { readonly drawReceipt: { readonly frameId: number } }[];
+}[] {
+  const entities = collectActiveWaterBodyEntities(world);
+  if (entities.length === 0) return Object.freeze([]);
+  return Object.freeze(
+    entities.map((entityKey) =>
+      Object.freeze({
+        entityKey,
+        bindings: Object.freeze([Object.freeze({ drawReceipt: Object.freeze({ frameId }) })]),
+      }),
+    ),
+  );
 }
 
 function makeSubsurfaceDescriptorError(expected: string): RenderError {
@@ -2008,4 +2140,106 @@ export function validateDeferredSubsurfaceScene(
     }
   }
   return ok(undefined);
+}
+
+export function detectCompactReceiverChannels(world: World | undefined): 'channels' | 'default' {
+  if (world === undefined) return 'default';
+  const q = world.query({ read: [MeshRenderer] });
+  if (!q.ok) return 'default';
+  let hasExplicit = false;
+  q.value.forEach((row) => {
+    if (hasExplicit) return;
+    const ch = row.get(MeshRenderer).lightingChannels;
+    if (ch !== undefined) {
+      const bits = ch >>> 0;
+      if (bits !== 0xffff_ffff && bits !== 1) {
+        hasExplicit = true;
+      }
+    }
+  });
+  return hasExplicit ? 'channels' : 'default';
+}
+
+export function validateCompactGbufferScene(
+  world: World | undefined,
+  fallbackAssets: AssetRegistry,
+  renderPath: string | undefined,
+  gbufferFormat: string | undefined,
+): Result<void, RenderError> {
+  if (world === undefined || renderPath !== 'deferred' || gbufferFormat !== 'default') {
+    return ok(undefined);
+  }
+  const registry = (world as World & { readonly assets?: AssetRegistry }).assets ?? fallbackAssets;
+  const q = world.query({ read: [MeshRenderer] });
+  if (!q.ok) return ok(undefined);
+  let hasColoredDielectric = false;
+  q.value.forEach((row) => {
+    if (hasColoredDielectric) return;
+    const mats = row.get(MeshRenderer).materials;
+    for (let i = 0; i < mats.length; i++) {
+      const mh = mats[i];
+      if (mh === undefined || Number(mh) === 0) continue;
+      const readRes = registry.read(mh as never);
+      if (!readRes.ok || readRes.value === null || typeof readRes.value !== 'object') continue;
+      const vals = (readRes.value as { readonly values?: Record<string, unknown> }).values;
+      const metallic = typeof vals?.metallic === 'number' ? vals.metallic : 0;
+      if (metallic >= 0.99) continue;
+      const sc = vals?.specularColor as ArrayLike<number> | undefined;
+      if (sc !== undefined && sc.length >= 3) {
+        const r = Number(sc[0] ?? 1);
+        const g = Number(sc[1] ?? 1);
+        const b = Number(sc[2] ?? 1);
+        if (Math.abs(r - g) > 1e-4 || Math.abs(g - b) > 1e-4 || Math.abs(r - b) > 1e-4) {
+          hasColoredDielectric = true;
+          return;
+        }
+      }
+    }
+  });
+  if (hasColoredDielectric) {
+    return err(makeSubsurfaceDescriptorError('a view supported by the Default GBuffer format'));
+  }
+  return ok(undefined);
+}
+
+export function buildCompatRenderGraphAllocation(
+  graph:
+    | {
+        readonly resources?: readonly {
+          readonly origin?: string;
+          readonly estimatedBytes?: number;
+        }[];
+      }
+    | undefined,
+) {
+  let liveBytes = 0;
+  let resourceCount = 0;
+  let importedResourceCount = 0;
+  if (graph?.resources !== undefined) {
+    for (const r of graph.resources) {
+      if (r.origin === 'imported') {
+        importedResourceCount += 1;
+      } else if (
+        r.origin === 'transient' &&
+        typeof r.estimatedBytes === 'number' &&
+        r.estimatedBytes > 0
+      ) {
+        liveBytes += r.estimatedBytes;
+        resourceCount += 1;
+      }
+    }
+  }
+  return Object.freeze({
+    unit: 'engine-allocation-bytes' as const,
+    physicalResidency: 'unknown' as const,
+    liveBytes,
+    peakBytes: liveBytes,
+    liveCount: resourceCount,
+    importedResourceCount,
+    unknownByteSizeCount: 0,
+    pendingRetirementBytes: 0,
+    pendingRetirementCount: 0,
+    failedAllocationRollbacks: 0,
+    failedAllocationRollbackBytes: 0,
+  });
 }

@@ -18,7 +18,10 @@
     "package": "FORGEAX_EXECUTION_WORKERS='{\"engine\":false,\"render\":false,\"kernels\":false}' forgeax project package --format web-zip"
   },
   "forgeax": {
-    "assetRoots": ["../../forgeax-engine-assets/demo-assets/light-function"],
+    "assetRoots": [
+      "../../forgeax-engine-assets/demo-assets/light-function",
+      "../../forgeax-engine-assets/demo-assets/light-function-materials"
+    ],
     "pointShadows": true,
     "startupTimeoutMs": 120000,
     "frameTimeoutMs": 45000,
@@ -47,7 +50,8 @@
   },
   "dependencies": {
     "@forgeax/engine": "workspace:*",
-    "@forgeax-assets/light-function": "file:../../forgeax-engine-assets/demo-assets/light-function"
+    "@forgeax-assets/light-function": "file:../../forgeax-engine-assets/demo-assets/light-function",
+    "@forgeax-assets/light-function-materials": "file:../../forgeax-engine-assets/demo-assets/light-function-materials"
   },
   "devDependencies": {
     "@types/node": "^20.19.40",

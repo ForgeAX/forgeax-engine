@@ -38,7 +38,7 @@ vi.mock('../../pkg/wgpu_wasm.js', () => {
     parse: vi.fn(),
     validate: vi.fn(),
     emit_reflection: vi.fn(),
-    RhiWgpuInstance: { create: vi.fn() },
+    createWasmWgpuKernelForCanvas: vi.fn(),
   };
 });
 
@@ -92,8 +92,16 @@ async function manifestFor(artifact: Uint8Array): Promise<Uint8Array> {
   );
 }
 
+/** Paths under this prefix do not exist, as for a bundle's root-absolute asset URLs in Node. */
+let missingPathPrefix: string | undefined;
+
 vi.mock('node:fs/promises', () => ({
   readFile: vi.fn(async (path: string) => {
+    if (missingPathPrefix !== undefined && path.startsWith(missingPathPrefix)) {
+      throw Object.assign(new Error(`ENOENT: no such file or directory, open '${path}'`), {
+        code: 'ENOENT',
+      });
+    }
     if (path.endsWith('provenance.json')) return mockManifestBytes;
     if (path.endsWith('wgpu_wasm_glue.bytes')) return MOCK_GLUE;
     return mockArtifactBytes;
@@ -107,6 +115,7 @@ describe('ensureReady singleton wrapper', () => {
     _initBehaviour = 'success';
     mockManifestBytes = MOCK_MANIFEST;
     mockArtifactBytes = MOCK_ARTIFACT;
+    missingPathPrefix = undefined;
     vi.resetModules();
   });
 
@@ -289,5 +298,66 @@ describe('ensureReady singleton wrapper', () => {
       expect(_initCallCount).toBe(1);
     }
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reads bundler-inlined provenance and glue under Node, where the artifact is a file', async () => {
+    // A bundled engine run by Node (a Dawn probe importing a Vite build) keeps the WASM as a
+    // file beside the bundle while the small manifest and glue arrive as data URLs.
+    const mod = await import('../index.js');
+    const NativeURL = globalThis.URL;
+    const embedded = `data:application/json;base64,${btoa(new TextDecoder().decode(MOCK_MANIFEST))}`;
+    const embeddedGlue = `data:application/octet-stream;base64,${btoa(
+      String.fromCharCode(...MOCK_GLUE),
+    )}`;
+    vi.stubGlobal(
+      'URL',
+      class extends NativeURL {
+        constructor(input: string | URL, base?: string | URL) {
+          const source = String(input);
+          super(
+            source.endsWith('/provenance.json')
+              ? embedded
+              : source.endsWith('/dist/wgpu_wasm_glue.bytes')
+                ? embeddedGlue
+                : input,
+            base,
+          );
+        }
+      },
+    );
+    await expect(mod.ensureReady()).resolves.toBeDefined();
+    expect(_initCallCount).toBe(1);
+  });
+
+  it('finds payload files beside the module when a bundler made their URLs root-absolute', async () => {
+    // A browser bundle built with base '/' refers to '/assets/<name>'. Run by Node, that is a
+    // path at the filesystem root, while the files sit beside the bundled module.
+    const mod = await import('../index.js');
+    const NativeURL = globalThis.URL;
+    const bundled: Record<string, string> = {
+      '/pkg/wgpu_wasm_bg.wasm': 'file:///assets/wgpu_wasm_bg-HASH.wasm',
+      '/pkg/provenance.json': 'file:///assets/provenance-HASH.provenance.json',
+      '/dist/wgpu_wasm_glue.bytes': 'file:///assets/glue-HASH.wgpu_wasm_glue.bytes',
+    };
+    vi.stubGlobal(
+      'URL',
+      class extends NativeURL {
+        constructor(input: string | URL, base?: string | URL) {
+          const source = String(input);
+          const suffix = Object.keys(bundled).find((key) => source.endsWith(key));
+          super(suffix === undefined ? input : (bundled[suffix] as string), base);
+        }
+      },
+    );
+    missingPathPrefix = '/assets/';
+    await expect(mod.ensureReady()).resolves.toBeDefined();
+    expect(_initCallCount).toBe(1);
+  });
+
+  it('reports the first missing payload path when it is nowhere', async () => {
+    const mod = await import('../index.js');
+    missingPathPrefix = '/';
+    await expect(mod.ensureReady()).rejects.toThrow('ENOENT');
+    expect(_initCallCount).toBe(0);
   });
 });

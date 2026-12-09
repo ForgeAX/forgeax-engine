@@ -1,5 +1,3 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -8,6 +6,7 @@ import {
   verifyFramebufferSnapshot,
   verifyPublicationSnapshot,
 } from './framebuffer-snapshot.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { gbufferReplayIdentity, renderValue } from './standard-gbuffer-replay.fixture';
 
 async function host(publicationSource?: { source: string; epoch: number }) {
@@ -15,10 +14,10 @@ async function host(publicationSource?: { source: string; epoch: number }) {
   canvas.width = SNAPSHOT_CANVAS;
   canvas.height = SNAPSHOT_CANVAS;
   document.body.append(canvas);
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = recordKernelDevice(canvas);
   const built = renderValue(
     await createKernelCompatRenderer(canvas, {
-      rhi: recorder.backend.rhi,
+      ...recording.options,
       ssrIdentity: gbufferReplayIdentity,
       surfaceAlphaMode: publicationSource === undefined ? 'opaque' : 'premultiplied',
       ...(publicationSource === undefined ? {} : { publicationSource }),
@@ -26,11 +25,11 @@ async function host(publicationSource?: { source: string; epoch: number }) {
   );
   return {
     ...built,
-    recorder,
+    recorder: recording.recorder,
     async dispose() {
       renderValue(await built.renderer.dispose());
       canvas.remove();
-      (await recorder.dispose()).unwrap();
+      await recording.dispose();
     },
   };
 }

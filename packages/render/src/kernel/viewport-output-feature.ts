@@ -219,7 +219,7 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
   let g_diff = textureLoad(t_gbuf_diffuse, g_px, 0);
   let g_mr = textureLoad(t_gbuf_mr, g_px, 0);
 
-  let valid = depth < 0.9999 && g_norm.w > 0.5;
+  let valid = depth > 0.0 && g_norm.w > 0.5;
   if (!valid) {
     if (mode == 10u) {
       return aces_preview(lit_col * u_vis.depth_tuning.w);
@@ -246,7 +246,7 @@ fn evaluate_channel(mode: u32, sample_uv: vec2<f32>, screen_px: vec2<i32>) -> ve
       let d_rx = textureLoad(t_depth, clamp(d_px + vec2<i32>(1, 0), vec2<i32>(0), d_dims - vec2<i32>(1)), 0);
       let d_ry = textureLoad(t_depth, clamp(d_px + vec2<i32>(0, 1), vec2<i32>(0), d_dims - vec2<i32>(1)), 0);
       var gn = world_n;
-      if (d_rx < 0.9999 && d_ry < 0.9999) {
+      if (d_rx > 0.0 && d_ry > 0.0) {
         let p0 = reconstruct_world_pos(sample_uv, depth);
         let px = reconstruct_world_pos(sample_uv + vec2<f32>(inv_d.x, 0.0), d_rx);
         let py = reconstruct_world_pos(sample_uv + vec2<f32>(0.0, inv_d.y), d_ry);

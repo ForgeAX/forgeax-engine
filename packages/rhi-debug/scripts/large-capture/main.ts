@@ -1,6 +1,6 @@
 // Synthetic large-capture page driven by ../measure-large-capture.mjs.
 // Query: ?mb=<total seeded MiB>&mode=live-dev|upload
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import * as webgpu from '../../src/webgpu-adapter/index';
 import { attachRecorder } from '../../src/index';
 import { uploadTape } from '../../src/browser';
 

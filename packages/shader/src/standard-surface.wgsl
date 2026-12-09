@@ -367,8 +367,9 @@ fn evaluateStandardSurfaceWithNormalMode(
   );
   let n = select(applyTBN(in.worldNormal.xyz, in.worldTangent, normTangent), normalize(geometricNormal), useWorldNormal);
 
-  // Both spreads are taken before alpha test, while control flow is uniform.
-  let normalSpread = max(geometricNormalSpread(geometricNormal), shadingNormalSpread(n));
+  // Geometric specular anti-aliasing only (0.5 * geometricNormalSpread) so fine
+  // normal-map detail is not washed out.
+  let normalSpread = geometricNormalSpread(geometricNormal);
   let baseUv = transformedMaterialUv(material.baseColorTextureCoordinatesTransform, material.baseColorTextureCoordinatesMetadata, material.baseColorTextureCoordinatesRotation, in);
   let baseSample = sampleMaterialTexture(baseColorTexture, baseColorTexture_sampler, baseUv, material.baseColorTextureCoordinatesMetadata.zw);
   let vertexColor = materialVertexColor(in);
@@ -440,7 +441,11 @@ fn evaluateStandardSurfaceWithNormalMode(
     0.0,
     1.0,
   );
-  let ray = standardRefraction(n, v, finiteScalar(dot(n, v), 0.0), safeIor, dielectricF0, transmissionFactor, metallic);
+  let ray = standardRefraction(n, v, finiteScalar(dot(n, v), 0.0), safeIor, dielectricF0, iblRoughness, transmissionFactor, metallic,
+#ifdef ENV_BRDF_LUT
+    brdfLut, irradianceSampler,
+#endif
+  );
   diffuseAlbedo = albedo * (1.0 - ray.energy);
 #endif
   let coatRoughness = specularAntiAliasedRoughness(max(factors.clearcoatRoughness, 0.04), normalSpread);

@@ -13,7 +13,10 @@ import {
   MorphWeights,
   Transform,
   WaterBodyInstance,
+  WaterExclusionVolume,
+  WaterFluidImpulseStream,
   WaterFluidSimulation,
+  WaterTerrainProvider,
   WaterZoneInstance,
 } from '@forgeax/engine-scene';
 import { Skin } from '@forgeax/engine-skinning';
@@ -76,6 +79,9 @@ export const RENDER_WORLD_COMPONENTS: readonly Component[] = Object.freeze([
   MorphWeights,
   WaterBodyInstance,
   WaterZoneInstance,
+  WaterTerrainProvider,
+  WaterExclusionVolume,
+  WaterFluidImpulseStream,
   WaterFluidSimulation,
   Skin,
   Terrain,

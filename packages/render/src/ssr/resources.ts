@@ -1,0 +1,173 @@
+import type {
+  KernelError,
+  KernelGraphTextureHandle,
+  KernelGraphTextureViewHandle,
+  KernelRenderGraphBuilderLike,
+  Result,
+} from '@forgeax/engine-render-kernel';
+import { ok } from '@forgeax/engine-types';
+import { estimateDepthPyramidMemory } from '../depth-pyramid/graph.js';
+import type { DepthPyramidExtent } from '../depth-pyramid/plan.js';
+import { ssrColorExtent } from './scene-color-input.js';
+
+export const SSR_TRACE_FORMAT = 'rgba16float' as const;
+export const SSR_R32FLOAT_BYTES_PER_PIXEL = 4 as const;
+export const SSR_RGBA16FLOAT_BYTES_PER_PIXEL = 8 as const;
+export const SSR_SPATIAL_MEMORY_BUDGET_BYTES = 335_544_320 as const;
+
+export interface SsrSpatialTexture {
+  readonly texture: KernelGraphTextureHandle;
+  readonly view: KernelGraphTextureViewHandle;
+  readonly width: number;
+  readonly height: number;
+  readonly format: typeof SSR_TRACE_FORMAT;
+}
+
+export interface SsrSpatialResources {
+  readonly trace: SsrSpatialTexture;
+  /** Full-resolution reactivity of the admitted reflection source taps. */
+  readonly hitReactivity?: KernelGraphTextureViewHandle;
+}
+
+export interface SsrSpatialMemoryEstimate {
+  readonly width: number;
+  readonly height: number;
+  readonly traceWidth: number;
+  readonly traceHeight: number;
+  /** The complete view HZB, included conservatively in SSR admission. */
+  readonly depthPyramidBytes: number;
+  readonly fragmentScratchBytes: number;
+  readonly sceneColorBytes: number;
+  readonly forwardInputsBytes: number;
+  readonly traceBytes: number;
+  readonly hitReactivityBytes: number;
+  /** Full-resolution fallback output allocated only for SSR; included in the total. */
+  readonly fallbackInputBytes: number;
+  /** Total additional descriptor bytes, including the lighting-owned fallback, before aliasing. */
+  readonly ssrOwnedBytes: number;
+  readonly budgetBytes: typeof SSR_SPATIAL_MEMORY_BUDGET_BYTES;
+  readonly withinBudget: boolean;
+}
+
+export function ssrTraceExtent(
+  extent: DepthPyramidExtent,
+  resolutionScale = 1,
+): DepthPyramidExtent {
+  return {
+    width: Math.max(1, Math.floor(extent.width * resolutionScale)),
+    height: Math.max(1, Math.floor(extent.height * resolutionScale)),
+  };
+}
+
+function byteCount(width: number, height: number, bytesPerPixel: number): number {
+  const bytes = width * height * bytesPerPixel;
+  if (!Number.isSafeInteger(bytes)) {
+    throw new RangeError('SSR spatial descriptor byte count exceeds safe integer range');
+  }
+  return bytes;
+}
+
+/** Derive descriptor bytes for one admitted full-resolution SSR frame. */
+export function estimateSsrSpatialMemory(
+  extent: DepthPyramidExtent,
+  options: {
+    readonly execution?: 'compute' | 'fragment';
+    readonly forward?: boolean;
+    readonly water?: boolean;
+    readonly depthPyramidBytes?: number | undefined;
+    readonly resolutionScale?: number | undefined;
+  } = {},
+): SsrSpatialMemoryEstimate {
+  const trace = ssrTraceExtent(extent, options.resolutionScale);
+  const depthPyramidBytes = options.depthPyramidBytes ?? estimateDepthPyramidMemory(extent);
+  const traceBytes = byteCount(trace.width, trace.height, SSR_RGBA16FLOAT_BYTES_PER_PIXEL);
+  const hitReactivityBytes =
+    options.water === true ? 0 : byteCount(trace.width, trace.height, SSR_R32FLOAT_BYTES_PER_PIXEL);
+  const fallbackInputBytes = byteCount(
+    extent.width,
+    extent.height,
+    SSR_RGBA16FLOAT_BYTES_PER_PIXEL,
+  );
+  const colorExtent = ssrColorExtent(extent);
+  const sceneColorBytes = byteCount(
+    colorExtent.width,
+    colorExtent.height,
+    SSR_RGBA16FLOAT_BYTES_PER_PIXEL,
+  );
+  const fragmentScratchBytes = options.execution === 'fragment' ? depthPyramidBytes + 16 : 0;
+  // Conservative incremental demand for portable non-deferred callers.
+  const forwardInputsBytes =
+    options.forward === true ? byteCount(extent.width, extent.height, 36) : 0;
+  const ssrOwnedBytes =
+    fragmentScratchBytes +
+    sceneColorBytes +
+    forwardInputsBytes +
+    depthPyramidBytes +
+    traceBytes +
+    hitReactivityBytes +
+    fallbackInputBytes;
+  return Object.freeze({
+    width: extent.width,
+    height: extent.height,
+    traceWidth: trace.width,
+    traceHeight: trace.height,
+    depthPyramidBytes,
+    traceBytes,
+    fragmentScratchBytes,
+    sceneColorBytes,
+    forwardInputsBytes,
+    hitReactivityBytes,
+    fallbackInputBytes,
+    ssrOwnedBytes,
+    budgetBytes: SSR_SPATIAL_MEMORY_BUDGET_BYTES,
+    withinBudget: ssrOwnedBytes <= SSR_SPATIAL_MEMORY_BUDGET_BYTES,
+  });
+}
+
+function create2dTarget<FrameCtx, Format extends typeof SSR_TRACE_FORMAT | 'r32float'>(
+  graph: KernelRenderGraphBuilderLike<FrameCtx>,
+  label: string,
+  format: Format,
+  extent: DepthPyramidExtent,
+): Result<
+  {
+    readonly texture: KernelGraphTextureHandle;
+    readonly view: KernelGraphTextureViewHandle;
+    readonly width: number;
+    readonly height: number;
+    readonly format: Format;
+  },
+  KernelError
+> {
+  const created = graph.createTexture(label, {
+    format,
+    width: extent.width,
+    height: extent.height,
+  });
+  if (!created.ok) return created;
+  const view = graph.view(created.value, { baseMipLevel: 0, mipLevelCount: 1 });
+  return ok({
+    texture: created.value,
+    view,
+    width: extent.width,
+    height: extent.height,
+    format,
+  });
+}
+
+/** Allocate only the transient resources required by an admitted spatial path on KernelRenderGraph. */
+export function createSsrSpatialResources<FrameCtx>(
+  graph: KernelRenderGraphBuilderLike<FrameCtx>,
+  extent: DepthPyramidExtent,
+  label = 'ssr',
+  resolutionScale = 1,
+  water = false,
+): Result<SsrSpatialResources, KernelError> {
+  const traceExtent = ssrTraceExtent(extent, resolutionScale);
+  const trace = create2dTarget(graph, `${label}-trace`, SSR_TRACE_FORMAT, traceExtent);
+  if (!trace.ok) return trace;
+  if (water) return ok({ trace: trace.value });
+  const hitReactivity = create2dTarget(graph, `${label}-hit-reactivity`, 'r32float', traceExtent);
+  if (!hitReactivity.ok) return hitReactivity;
+  return ok({ trace: trace.value, hitReactivity: hitReactivity.value.view });
+}

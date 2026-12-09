@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 
 import { Transform } from "@forgeax/engine-scene";
 import { summarizeGpuPassTimingIntervals } from "@forgeax/engine-render/internal";
-import { attachRecorder } from "@forgeax/engine-rhi-debug";
+import { attachGpuDeviceRecorder } from "@forgeax/engine-rhi-debug";
 import {
   createNativeWindow,
   installNavigatorGpu,
@@ -360,31 +360,30 @@ try {
     ...(presentModeOption === "" ? {} : { presentMode: /** @type {any} */ (presentModeOption) }),
   }).unwrap();
   installNavigatorGpu(nativeWindow.gpu).unwrap();
-  let rendererRhi = nativeWindow.rhi;
-  if (captureRhiAfterReadyFrames > 0) {
-    const recorder = attachRecorder({
-      rhi: nativeWindow.rhi,
-      createShaderModule: nativeWindow.rhi.createShaderModule,
-      createShaderModuleImmediate: nativeWindow.rhi.createShaderModuleImmediate,
-    });
-    if (recorder.ok === false)
-      throw new Error(`cannot attach native RHI recorder: ${JSON.stringify(recorder.error)}`);
-    nativeRhiCapture = createNativeSponzaCapture(recorder.value, {
-      outputPath: rhiCaptureFile,
-      snapshotTimeoutMs: 30_000,
-      byteBudget: captureRhiBudgets.byteBudget,
-      maxResourceBytes: captureRhiBudgets.maxResourceBytes,
-    });
-    const recordedRhi = /** @type {typeof import('@forgeax/engine-rhi-webgpu').rhi} */ (
-      /** @type {unknown} */ (nativeRhiCapture.rhi)
-    );
-    if (
-      typeof recordedRhi.createShaderModule !== "function" ||
-      typeof recordedRhi.createShaderModuleImmediate !== "function"
-    )
-      throw new Error("the RHI Debug wrapper did not preserve the native shader factories");
-    rendererRhi = recordedRhi;
-  }
+  // RHI Debug records the device the renderer's kernel creates for itself.
+  const captureObserver =
+    captureRhiAfterReadyFrames > 0
+      ? {
+          gpuDeviceObserver: {
+            /** @param {GPUDevice} device */
+            async deviceCreated(device) {
+              const recorder = await attachGpuDeviceRecorder(device, {
+                surface: /** @type {GPUCanvasContext} */ (
+                  /** @type {unknown} */ (nativeWindow.canvas.getContext("webgpu"))
+                ),
+              });
+              if (recorder.ok === false)
+                throw new Error(`cannot attach native RHI recorder: ${JSON.stringify(recorder.error)}`);
+              nativeRhiCapture = createNativeSponzaCapture(recorder.value, {
+                outputPath: rhiCaptureFile,
+                snapshotTimeoutMs: 30_000,
+                byteBudget: captureRhiBudgets.byteBudget,
+                maxResourceBytes: captureRhiBudgets.maxResourceBytes,
+              });
+            },
+          },
+        }
+      : {};
   const adapter = await nativeWindow.gpu.requestAdapter({ powerPreference: "high-performance" });
   if (adapter === null) throw new Error("native window has no compatible high-performance adapter");
   if (adapter.isFallbackAdapter)
@@ -418,7 +417,7 @@ try {
   const host = await createNativeSponzaRendererHost(
     nativeWindow.canvas,
     {
-      rhi: rendererRhi,
+      ...captureObserver,
       ui: debugUi.rendererUi,
       ...(gpuTiming === undefined ? {} : { gpuPassTiming: { maxPassesPerFrame: 1024 } }),
     },

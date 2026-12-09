@@ -1,6 +1,6 @@
 import { parse, validate } from '@forgeax/engine-naga';
 import { readbackTexturePixels, type WorkEntry } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
+import { createShaderModule, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { abortedPreviewError, type PreviewError, previewError } from './errors';
 

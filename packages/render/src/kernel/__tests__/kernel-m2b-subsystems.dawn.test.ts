@@ -12,8 +12,6 @@ import {
   createPrimitiveMesh,
 } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform, WaterBodyInstance } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
 import {
@@ -43,6 +41,7 @@ import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
 import { samplerContribution } from '../../index';
 import { Materials } from '../../materials';
 import { KernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernel as createDawnKernel } from './owned-kernel.fixture';
 
 const SINGLE_LAYER_MEDIUM_SURFACE_EXAMPLE = {
   kind: 'material',
@@ -67,17 +66,6 @@ const SINGLE_LAYER_MEDIUM_SURFACE_EXAMPLE = {
   parameters: [],
   values: {},
 } as const;
-
-async function createDawnKernel() {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  return (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
-}
 
 function makeOceanAsset(baseHeightM = 0): WaterBodyAsset {
   const mkPt = (inputKey: number, x: number, z: number) => ({

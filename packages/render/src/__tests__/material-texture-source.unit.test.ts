@@ -1,11 +1,6 @@
-import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { describe, expect, it } from 'vitest';
-import { Materials } from '../materials';
-import { createRenderTargetAuthoring } from '../publication/target-authoring';
-import {
-  collectMaterialTextureSources,
-  materialTextureSourceFields,
-} from '../render-system-extract';
+import type { createRenderTargetAuthoring } from '../publication/target-authoring';
+import { materialTextureSourceFields } from '../render-system-extract';
 import type { RenderTargetDescriptor } from '../targets/contracts';
 import { CanvasTexture, canvasTextureState } from '../textures/canvas-texture';
 
@@ -25,7 +20,7 @@ function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }
   return result.value;
 }
 
-function targetSource(host: ReturnType<typeof createRenderTargetAuthoring>) {
+function _targetSource(host: ReturnType<typeof createRenderTargetAuthoring>) {
   const target = value(host.createRenderTarget(descriptor));
   return {
     target,
@@ -40,48 +35,6 @@ function targetSource(host: ReturnType<typeof createRenderTargetAuthoring>) {
 }
 
 describe('material texture source projection', () => {
-  it('reads explicit sources only from declared slots without probing numeric references', () => {
-    const host = createRenderTargetAuthoring();
-    const { source } = targetSource(host);
-    const stats = { sourceFieldsVisited: 0, producerRoutes: {} };
-    const values = { roughness: { source }, baseColorTexture: { source }, numeric: 2147483647 };
-    const selected = collectMaterialTextureSources(
-      values,
-      new Set(['baseColorTexture', 'numeric']),
-      stats,
-    );
-    expect([...selected]).toEqual([['baseColorTexture', source]]);
-    expect(stats).toEqual({ sourceFieldsVisited: 2, producerRoutes: { target: 1 } });
-    expect(
-      collectMaterialTextureSources({ texture: 2147483647, nested: { texture: 2147483647 } }).size,
-    ).toBe(0);
-    host.dispose();
-  });
-
-  it('retains a source through asset read, copy and update with one native owner', () => {
-    const assets = new AssetRegistry();
-    const host = createRenderTargetAuthoring();
-    const other = createRenderTargetAuthoring();
-    const { target, source } = targetSource(host);
-    const material = assets
-      .create(Materials.unlit([1, 1, 1, 1], { baseColorTexture: { source } }))
-      .unwrap();
-    const copied = assets.copy(material).unwrap();
-    assets.update(copied, { values: { baseColor: [0, 1, 0, 1] } }).unwrap();
-    const read = assets.read(copied).unwrap();
-    const clone = collectMaterialTextureSources(read.values ?? {}).get('baseColorTexture');
-    expect(clone).toEqual(source);
-    expect(clone).not.toBe(source);
-    if (clone?.source !== 'target') throw new Error('missing target source');
-    expect(host.resolveRenderTargetTextureSource(clone)?.target).toBe(target);
-    expect(other.resolveRenderTargetTextureSource(clone)).toBeUndefined();
-    value(host.destroyRenderTarget(target));
-    expect(host.resolveRenderTargetTextureSource(clone)).toBeUndefined();
-    host.dispose();
-    other.dispose();
-    assets.dispose();
-  });
-
   it('derives source fields from the published parameter schema', () => {
     const fields = materialTextureSourceFields([
       { name: 'roughness', type: 'f32' },

@@ -21,8 +21,11 @@
 // - ManifestEntry — re-exported from `@forgeax/engine-types` (manifest schema SSOT)
 
 export type { ManifestEntry, ParamSchemaEntry } from '@forgeax/engine-types';
+export * from './atmosphere-source.js';
+export * from './canonical-receiver-reconstruction-wgsl.js';
 export { DIRECT_DFG_LUT_SIZE, directDfgLutBytes } from './direct-dfg-lut-data.js';
 export * from './embedded-wgsl.js';
+export * from './hzb-ssr-ssao-wgsl.js';
 export {
   expandShaderManifestPublication,
   materialShaderSourceEquals,
@@ -31,9 +34,12 @@ export {
   SHADER_MANIFEST_PUBLICATION_VERSION,
   shaderSourceDigestInput,
 } from './manifest-publication.js';
+export * from './outline-source.js';
 export { SDF_INSTANCE_WORD_GUARDS_WGSL } from './sdf-instance-word-guards-wgsl.js';
+export { SDF_MESH_DF_APPROX_WGSL } from './sdf-mesh-df-approx-wgsl.js';
 export { SDF_MESH_MARCH_STATE, SDF_MESH_MARCH_WGSL } from './sdf-mesh-march-wgsl.js';
 export { SDF_SCENE_TEXTURE_LAYOUT, SDF_SCENE_TEXTURE_READ_WGSL } from './sdf-scene-texture-wgsl.js';
+export * from './sdf-surface-candidates-wgsl.js';
 export * from './sdf-surface-intersection-wgsl.js';
 export { SDF_SURFACE_MARCH_FOUNDATION_WGSL } from './sdf-surface-march-wgsl.js';
 export { SDF_SURFACE_POOL_LAYOUT, SDF_SURFACE_POOL_WGSL } from './sdf-surface-pool-wgsl.js';
@@ -140,6 +146,7 @@ export {
   standardVertexTextureMask,
 } from './material-schemas.js';
 export {
+  DEPTH_PYRAMID_SHADER_MODULES,
   FORGEAX_RESERVED_PATH_PREFIX,
   type MaterialShaderByteEntry,
   type MaterialShaderEntry,
@@ -152,6 +159,7 @@ export {
   type ShaderRegistryDevice as ShaderCatalogDevice,
   type ShaderRegistryOptions,
   type ShaderRegistryOptions as ShaderCatalogOptions,
+  SSR_SHADER_MODULES,
 } from './ShaderRegistry.js';
 export { supportedVariantDefines } from './supported-variant-defines.js';
 export {
@@ -186,6 +194,13 @@ export const DEFAULT_STANDARD_SURFACE_MODULE =
   'forgeax_material::default_standard_surface' as const;
 
 export * from './light-texture-resample.js';
+/**
+ * Full-resolution raw-depth producer used by the Standard single-layer
+ * medium graph. This is a post-process source rather than a material module:
+ * it copies the opaque depth attachment into an independent sampled r32float
+ * target before the medium color pass writes scene depth.
+ */
+export * from './single-layer-medium-raw-depth.js';
 
 /**
  * Material modules whose shader source and parameter contract are owned by
@@ -360,12 +375,26 @@ export {
   type ShaderTemplateManifest,
   shaderTemplateVariantEntry,
 } from './program-template-manifest.js';
+export * from './scene-velocity-source';
 export {
   SDF_SURFACE_BOUNDS_WGSL,
   SDF_SURFACE_TRACE_ROOT_WGSL,
   SDF_SURFACE_TRACE_WGSL,
   SDF_SURFACE_TRACE_WITH_BOUNDS_WGSL,
 } from './sdf-surface-trace-wgsl';
+export { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from './standard-output.js';
+export {
+  buildStandardOutputKernelWgsl,
+  STANDARD_OUTPUT_CORE_WGSL,
+  STANDARD_TONEMAP_CORE_WGSL,
+  type StandardOutputKernelOptions,
+} from './standard-output-source.js';
+export {
+  SUBSURFACE_DIFFUSION_COMPACT_WGSL,
+  SUBSURFACE_DIFFUSION_WGSL,
+} from './subsurface-source.js';
 export * from './texture-generator-source.js';
 export { TONEMAP_PARAMS_LAYOUT, TONEMAP_SHADER_MODE } from './tonemap.js';
+/** Renderer-owned TSR analysis and reconstruction programs. */
+export * from './tsr-source';
 export { materialShaderAxes, materialShaderHasVariants } from './types.js';

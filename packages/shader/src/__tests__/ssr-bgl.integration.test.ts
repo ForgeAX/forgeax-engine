@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { DEPTH_PYRAMID_SHADER_MODULES, SSR_SHADER_MODULES } from '../index.js';
 
 interface CompileValue {
   readonly bindings: readonly Readonly<Record<string, unknown>>[];
@@ -246,6 +247,21 @@ describe('SSR built-in shader binding contract', () => {
       access: 'write-only',
       format: 'rgba16float',
       viewDimension: '2d',
+    });
+  });
+
+  it('requires a registry-discoverable stable module id for each artifact', () => {
+    const registrySource = readFileSync(
+      resolve(import.meta.dirname, '../ShaderRegistry.ts'),
+      'utf8',
+    );
+    expect(registrySource).toContain('SSR_SHADER_MODULES');
+    expect(DEPTH_PYRAMID_SHADER_MODULES).toEqual({
+      seed: 'forgeax_depth_pyramid::seed',
+      reduce: 'forgeax_depth_pyramid::reduce',
+    });
+    expect(SSR_SHADER_MODULES).toEqual({
+      trace: 'forgeax_ssr::trace',
     });
   });
 });

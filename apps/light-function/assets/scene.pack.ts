@@ -240,7 +240,7 @@ function buildCourtyardScene(): SceneAsset {
   const mC3 = findMount('L_C3');
   const mE7 = findMount('L_E7');
 
-  const corridorSconceLights = ZONE_E.columnPositions.map((colPos, index) => {
+  const corridorSconceLights = ZONE_E.columnPositions.map((_colPos, index) => {
     const mountId = `L_E${index + 1}` as FixtureMount['id'];
     const mount = findMount(mountId);
     return keyed(`light/${mountId}`, {
@@ -248,12 +248,12 @@ function buildCourtyardScene(): SceneAsset {
         Name: { value: `Corridor Sconce Light ${index + 1}` },
         Transform: { pos: mount.position },
         SpotLight: {
-          direction: normalizeDir(mount.position, [colPos[0], 0.08, 7.65]),
+          direction: normalizeDir(mount.position, mount.target),
           color: [1.0, 0.92, 0.78],
           intensity: 58,
-          range: 9.5,
-          innerConeDeg: 22,
-          outerConeDeg: 50,
+          range: 6.0,
+          innerConeDeg: 16,
+          outerConeDeg: 30,
         },
         // All 6 corridor sconces share ONE MaterialChildAsset -> 1 Atlas slot (deduplicatedCount = 5)!
         LightFunction: {
@@ -305,8 +305,8 @@ function buildCourtyardScene(): SceneAsset {
           antialias: ANTIALIAS_FXAA,
           exposure: 1.28,
           bloom: BLOOM_ENABLED,
-          bloomThreshold: 0.92,
-          bloomIntensity: 0.22,
+          bloomThreshold: 1.15,
+          bloomIntensity: 0.16,
           bloomRadius: 0.42,
           clearColor: [0.012, 0.022, 0.048, 1],
         },
@@ -343,8 +343,8 @@ function buildCourtyardScene(): SceneAsset {
     }),
 
     // -----------------------------------------------------------------------
-    // Standard Preview Lighting (No Light Functions — Clean Base Scene)
-    // 4 SpotLight shadow tiles (L_A1, L_A2, L_A3, L_E7) + 1 Directional CSM (L_D1) + 1 Point Shadow (L_B1)
+    // Courtyard Light Function Lighting
+    // 5 SpotLight shadow tiles (L_A1, L_A2, L_A3, L_C2, L_E7) + 1 Directional CSM (L_D1) + 2 Point Shadows (L_B1, L_C3)
     // -----------------------------------------------------------------------
     keyed('light/L_D1', {
       components: {
@@ -357,7 +357,7 @@ function buildCourtyardScene(): SceneAsset {
           shadowDistance: 58,
           mapSize: 2048,
           cascadeCount: 3,
-          shadowIntensity: 0.85,
+          shadowIntensity: 0.92,
           sourceAngle: 0.65,
         },
         LightFunction: {
@@ -381,16 +381,16 @@ function buildCourtyardScene(): SceneAsset {
           direction: normalizeDir(mA1.position, mA1.target),
           color: [0.58, 0.92, 1.0],
           intensity: 210,
-          range: 14,
-          innerConeDeg: 22,
-          outerConeDeg: 40,
+          range: 8.5,
+          innerConeDeg: 20,
+          outerConeDeg: 35,
           castShadow: true,
           mapSize: 1024,
-          shadowIntensity: 0.85,
+          shadowIntensity: 1.0,
         },
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.radialFan),
-          scale: [0.76, 0.76, 1.0],
+          scale: [0.68, 0.68, 1.0],
           fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.25,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
@@ -408,16 +408,16 @@ function buildCourtyardScene(): SceneAsset {
           direction: normalizeDir(mA2.position, mA2.target),
           color: [1.0, 0.99, 0.97],
           intensity: 260,
-          range: 14,
-          innerConeDeg: 32,
-          outerConeDeg: 44,
+          range: 8.5,
+          innerConeDeg: 24,
+          outerConeDeg: 34,
           castShadow: true,
           mapSize: 1024,
-          shadowIntensity: 0.85,
+          shadowIntensity: 1.0,
         },
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.videoWall),
-          scale: [0.55, 0.55, 1.0],
+          scale: [0.5, 0.35, 1.0],
           fadeDistance: LOCAL_LIGHT_FUNCTION_FADE_DISTANCE,
           disabledBrightness: 0.25,
           uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp,
@@ -435,12 +435,12 @@ function buildCourtyardScene(): SceneAsset {
           direction: normalizeDir(mA3.position, mA3.target),
           color: [1.0, 0.98, 0.96],
           intensity: 220,
-          range: 14,
+          range: 8.5,
           innerConeDeg: 26,
           outerConeDeg: 40,
           castShadow: true,
           mapSize: 1024,
-          shadowIntensity: 0.85,
+          shadowIntensity: 1.0,
         },
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.sanhuLogo),
@@ -461,13 +461,13 @@ function buildCourtyardScene(): SceneAsset {
         PointLight: {
           color: [1.0, 0.94, 0.86],
           intensity: 64,
-          range: 14,
+          range: 5.4,
         },
         PointLightShadow: {
           mapSize: 512,
-          nearPlane: 0.38,
-          farPlane: 14,
-          shadowIntensity: 0.85,
+          nearPlane: 0.3,
+          farPlane: 5.5,
+          shadowIntensity: 1.0,
         },
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.cubeLantern),
@@ -493,7 +493,7 @@ function buildCourtyardScene(): SceneAsset {
           intensity: 11.5,
           width: 2.2,
           height: 1.4,
-          range: 12,
+          range: 6.2,
         },
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.rectBlinds),
@@ -515,9 +515,12 @@ function buildCourtyardScene(): SceneAsset {
           direction: normalizeDir(mC2.position, mC2.target),
           color: [0.92, 0.97, 1.0],
           intensity: 82,
-          range: 10,
-          innerConeDeg: 28,
-          outerConeDeg: 44,
+          range: 5.2,
+          innerConeDeg: 24,
+          outerConeDeg: 36,
+          castShadow: true,
+          mapSize: 1024,
+          shadowIntensity: 1.0,
         },
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.rt2dRipple),
@@ -537,8 +540,14 @@ function buildCourtyardScene(): SceneAsset {
         Transform: { pos: mC3.position },
         PointLight: {
           color: [0.92, 0.98, 1.0],
-          intensity: 13,
-          range: 8.5,
+          intensity: 6.5,
+          range: 5.0,
+        },
+        PointLightShadow: {
+          mapSize: 512,
+          nearPlane: 0.22,
+          farPlane: 5.5,
+          shadowIntensity: 1.0,
         },
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.volumeNoise3d),
@@ -562,14 +571,14 @@ function buildCourtyardScene(): SceneAsset {
           direction: normalizeDir(mE7.position, mE7.target),
           color: [1.0, 0.96, 0.88],
           intensity: 165,
-          range: 10,
-          innerConeDeg: 22,
-          outerConeDeg: 40,
+          range: 4.8,
+          innerConeDeg: 18,
+          outerConeDeg: 32,
           iesProfile: guidText(LF_TEXTURE_REFS.iesPedestal),
           cookie: guidText(LF_TEXTURE_REFS.cookieVignette),
           castShadow: true,
           mapSize: 1024,
-          shadowIntensity: 0.85,
+          shadowIntensity: 1.0,
         },
         LightFunction: {
           material: guidText(LF_MATERIAL_REFS.orthogonalGrid),

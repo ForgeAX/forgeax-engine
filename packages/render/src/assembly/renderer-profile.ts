@@ -46,7 +46,6 @@ const RENDER_PROFILE_KEYS = new Set([
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
-const freezeOpt = <T extends object>(v: T): Readonly<T> => Object.freeze({ ...v });
 
 function validateConfigurationProfile(profile: RenderProfile): string | undefined {
   if (
@@ -370,6 +369,8 @@ function validateSsaoProfile(profile: RenderProfile): string | undefined {
     return 'RenderProfile.ambientOcclusion contains an unsupported parameter';
   return undefined;
 }
+
+const freezeOpt = <T extends object>(v: T): Readonly<T> => Object.freeze({ ...v });
 
 export function freezeRenderProfile(profile: RenderProfile): RenderProfile {
   const { atmosphere, quality, gbufferBatchOrderDiagnostic: batchOrder } = profile;

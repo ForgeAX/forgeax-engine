@@ -46,7 +46,7 @@ Object.defineProperty(globalThis.navigator, 'gpu', {
 });
 
 const debug = await import(resolve(root, 'packages/rhi-debug/dist/index.mjs'));
-const gpu = await import(resolve(root, 'packages/rhi-webgpu/dist/index.mjs'));
+const gpu = await import(resolve(root, 'packages/rhi-debug/dist/webgpu-adapter/index.mjs'));
 
 let peakRss = 0;
 let peakHeap = 0;

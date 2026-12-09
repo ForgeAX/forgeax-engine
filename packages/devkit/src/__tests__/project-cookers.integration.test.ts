@@ -230,10 +230,6 @@ describe('native build root process', () => {
     { time: { fixedDeltaSeconds: NaN } },
     { time: { maxStepsPerUpdate: 1.5 } },
     { time: { maxStepsPerUpdate: 0 } },
-    { backgroundPipelineLibraryConcurrency: 0 },
-    { backgroundPipelineLibraryConcurrency: 5 },
-    { backgroundPipelineLibraryConcurrency: 1.5 },
-    { backgroundPipelineLibraryConcurrency: '2' },
     { time: { maxDeltaSeconds: -1 } },
     { time: { maxDeltaSeconds: '0.1' } },
     {

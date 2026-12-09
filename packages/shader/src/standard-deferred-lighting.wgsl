@@ -429,7 +429,7 @@ fn resolveReflectionOverflow(in : ReflectionOverflowVertex, compact : bool, cont
   );
   let specular = surface.dielectricSpecular;
   let dielectric = environmentSingleScatteringFromDfg(ab, specular.rgb, specular.a);
-  let metal = environmentSingleScatteringFromDfg(ab, surface.albedo.rgb, specular.a);
+  let metal = environmentSingleScatteringFromDfg(ab, surface.albedo.rgb, 1.0);
   let ao = surface.response.a * deferredScreenOcclusion(in.position.xy);
   return radiance * mix(dielectric, metal, surface.albedo.a)
     * standardSpecularOcclusion(nDotV, ao, surface.roughness);

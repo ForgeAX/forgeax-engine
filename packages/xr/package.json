@@ -1,0 +1,59 @@
+{
+  "name": "@forgeax/engine-xr",
+  "version": "0.0.0",
+  "private": false,
+  "type": "module",
+  "license": "Apache-2.0",
+  "sideEffects": false,
+  "description": "Vendor-neutral OpenXR 1.1 Full-Space ECS core, FXR1 zero-allocation binary frame codec, spatial UI ray bridge, and Tier 1 mock XR transport.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "src",
+    "!src/**/__tests__/**",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@forgeax/engine-ecs": "workspace:*",
+    "@forgeax/engine-math": "workspace:*",
+    "@forgeax/engine-scene": "workspace:*",
+    "@forgeax/engine-types": "workspace:*"
+  },
+  "forgeax": {
+    "metrics": {
+      "bundle-size": {
+        "enabled": true,
+        "path": "dist/index.mjs",
+        "compression": "gzip"
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "library package; XR frame pacing verified by native OpenXR harness"
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "core XR contracts verified by unit tests and Tier 1 simulated driver"
+      },
+      "gate": {
+        "enabled": false,
+        "reason": "covered by unit tests and Tier 1/2 OpenXR validation pipeline"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "not a spike package"
+      }
+    }
+  }
+}

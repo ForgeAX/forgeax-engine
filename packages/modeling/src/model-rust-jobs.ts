@@ -1,5 +1,6 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
+  type KernelResult,
   type RustFullOpError,
   type RustFxemRemeshDirection,
   type RustFxemRemeshFlow,
@@ -37,7 +38,7 @@ import { decodeSdf } from './compute/voxel-ts';
 import {
   degenerateGeometry,
   invalidArgument,
-  type ModelingError,
+  ModelingError,
   modelingError,
   modelingFailure,
 } from './errors';
@@ -434,6 +435,17 @@ export function mapRustFullOpError(error: RustFullOpError, budget?: number): Mod
     }
   }
   return mapped;
+}
+
+export function readRustJob<T>(
+  result: KernelResult<
+    | { readonly ok: true; readonly value: T }
+    | { readonly ok: false; readonly error: RustFullOpError }
+  >,
+  budget?: number,
+): T | ModelingError {
+  if (!result.ok) return kernelErrorToModelingError(result.error);
+  return result.value.ok ? result.value.value : mapRustFullOpError(result.value.error, budget);
 }
 
 // =========================================================================
@@ -1008,9 +1020,8 @@ function runRemeshOnRustStore(
     const fullParams = toRustRemeshParams(params, all ? undefined : effFaces, budget);
     const fp = fingerprintRustStore(inputStore);
     const raw = rustMeshRemeshJob(inputStore.rustMesh, fullParams);
-    if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-    if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-    const res = raw.value.value;
+    const res = readRustJob(raw, budget);
+    if (res instanceof ModelingError) return err(res);
     const outStore = adoptRustMesh(res.output, res.names);
     const report = makeRustJobReport('remesh', [fp], params, res.workSpent, res.metrics);
     return verifyRemeshResult(
@@ -1523,9 +1534,9 @@ function executeVoxelizeJob(
     sign,
     workBudget: budget,
   });
-  if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-  if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-  if (raw.value.value.kind !== 'sdf') {
+  const result = readRustJob(raw, budget);
+  if (result instanceof ModelingError) return err(result);
+  if (result.kind !== 'sdf') {
     return err(modelingError('model-internal', 'voxel sdf job returns an FXSD grid', {}));
   }
   const sourceFxem = encodeStoreFxem(store);
@@ -1540,10 +1551,10 @@ function executeVoxelizeJob(
       band,
       sign,
     },
-    raw.value.value.workSpent,
-    raw.value.value.metrics,
+    result.workSpent,
+    result.metrics,
   );
-  return ok({ bytes: raw.value.value.sdfBytes, sourceFxem: sourceFxem.value, report });
+  return ok({ bytes: result.sdfBytes, sourceFxem: sourceFxem.value, report });
 }
 
 /** Handle-resident `voxel.fromMesh` directly on a `RustEditMeshStore` (zero JS `EditMesh`). */
@@ -1883,20 +1894,14 @@ function executeVoxelToMeshJob(
     },
     grid._bytes,
   );
-  if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-  if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-  if (raw.value.value.kind !== 'mesh') {
+  const result = readRustJob(raw, budget);
+  if (result instanceof ModelingError) return err(result);
+  if (result.kind !== 'mesh') {
     return err(modelingError('model-internal', 'voxel mesh job returns a surface mesh', {}));
   }
-  const surfStore = adoptRustMesh(raw.value.value.output, raw.value.value.names);
-  const report = makeRustJobReport(
-    'voxel',
-    inputs,
-    jobParams,
-    raw.value.value.workSpent,
-    raw.value.value.metrics,
-  );
-  return ok({ surfStore, provenance: raw.value.value.faceProvenance, report });
+  const surfStore = adoptRustMesh(result.output, result.names);
+  const report = makeRustJobReport('voxel', inputs, jobParams, result.workSpent, result.metrics);
+  return ok({ surfStore, provenance: result.faceProvenance, report });
 }
 
 /** Handle-resident `voxel.toMesh` directly onto a `RustEditMeshStore`. */
@@ -2106,12 +2111,12 @@ function executeVoxelRebuildJob(
     ...extraParams,
     workBudget: budget,
   });
-  if (!raw.ok) return err(kernelErrorToModelingError(raw.error));
-  if (!raw.value.ok) return err(mapRustFullOpError(raw.value.error, budget));
-  if (raw.value.value.kind !== 'mesh') {
+  const result = readRustJob(raw, budget);
+  if (result instanceof ModelingError) return err(result);
+  if (result.kind !== 'mesh') {
     return err(modelingError('model-internal', `${op} returns a surface mesh`, {}));
   }
-  const surfStore = adoptRustMesh(raw.value.value.output, raw.value.value.names);
+  const surfStore = adoptRustMesh(result.output, result.names);
   const report = makeRustJobReport(
     'voxel',
     [fp],
@@ -2123,14 +2128,14 @@ function executeVoxelRebuildJob(
       sign: cfg.sign,
       ...extraParams,
     },
-    raw.value.value.workSpent,
-    raw.value.value.metrics,
+    result.workSpent,
+    result.metrics,
   );
   return ok({
     surfStore,
     sourceStore: store,
     ownsSource: false,
-    provenance: raw.value.value.faceProvenance,
+    provenance: result.faceProvenance,
     report,
   });
 }

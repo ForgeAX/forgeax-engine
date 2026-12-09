@@ -1,9 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
-import { offscreenCanvas } from './hdr-evidence.fixture';
 import { observeNativeDeviceRequests } from './native-device-work.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
 import {
@@ -24,22 +22,21 @@ const TOLERANCE = 0.03;
 // restores profile and disposes leases.
 const nativeDevices = observeNativeDeviceRequests();
 async function createFogHost() {
-  const target = offscreenCanvas(TRANSLUCENT_FOG_SIZE);
-  const host = await createKernelCompatRenderer(target.canvas, {
-    rhi: webgpu.rhi,
+  const host = await createKernelCompatRenderer(null, {
+    width: TRANSLUCENT_FOG_SIZE,
+    height: TRANSLUCENT_FOG_SIZE,
     surfaceAlphaMode: 'premultiplied',
     bundler: { shaderManifestUrl: manifestUrl },
   });
   if (!host.ok) throw new Error(JSON.stringify(host.error));
-  return { target, host };
+  return { host };
 }
 let sharedHost: ReturnType<typeof createFogHost> | undefined;
 afterAll(async () => {
   try {
     if (sharedHost === undefined) return;
-    const { target, host } = await sharedHost;
+    const { host } = await sharedHost;
     (await host.value.renderer.dispose()).unwrap();
-    target.destroy();
     nativeDevices.assertMaximum(2);
   } finally {
     nativeDevices.restore();

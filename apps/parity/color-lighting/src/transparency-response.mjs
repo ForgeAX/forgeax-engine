@@ -6,14 +6,13 @@ import { createPlaneGeometry } from '@forgeax/engine/geometry';
 import { Camera, Fog, Materials, MeshFilter, MeshRenderer, TONEMAP_LINEAR, TONEMAP_REINHARD } from '@forgeax/engine/render';
 import { propagateTransforms, Transform } from '@forgeax/engine/scene';
 import { halfFloat } from '@forgeax/engine/math';
-import * as webgpu from '@forgeax/engine/rhi-webgpu';
 import * as THREE from 'three/webgpu';
 import { fog, float, vec3, exp, positionView, texture } from 'three/tsl';
 
 const size=128;
 const unwrap= (result) =>{if(!result?.ok)throw result?.error??new Error('Missing result');return result.value;};
-const recorder=new URLSearchParams(location.search).has('capture')?(await import('@forgeax/engine/rhi-debug')).attachRecorder(webgpu).unwrap():undefined;
-const renderer=unwrap(await createRenderer(document.querySelector('#forgeax'),{rhi:recorder?.backend.rhi??webgpu.rhi},forgeaxBundlerAdapter()));
+const recorder=new URLSearchParams(location.search).has('capture')?(await import('@forgeax/engine/rhi-debug')).kernelDeviceRecorder():undefined;
+const renderer=unwrap(await createRenderer(document.querySelector('#forgeax'),recorder ? { gpuDeviceObserver: recorder.observer } : {},forgeaxBundlerAdapter()));
 const three=new THREE.WebGPURenderer({canvas:document.querySelector('#three'),antialias:false,alpha:true});await three.init();three.setSize(size,size,false);
 const planes=[{z:-4,size:5,color:[.1,2,.5],alpha:.35},{z:-2,size:1.4,color:[4,.4,.1],alpha:.4}];
 const fogColor=[.3,.4,.5], background=[.05,.1,.3];
@@ -54,9 +53,9 @@ async function native(p,capture) {
   if(ready.presentation!=='ready')throw new Error('Scene did not become ready');
   const ticket=unwrap(renderer.requestTargetReadback(target,{mipLevel:0}));
   let pending;
-  if(capture){if(!recorder)throw new Error('Open with ?capture');pending=recorder.captureFrame();unwrap(await recorder.frameBoundary());}
+  if(capture){if(!recorder)throw new Error('Open with ?capture');pending=recorder.recorder.captureFrame();unwrap(await recorder.recorder.frameBoundary());}
   const frame=await draw(true);
-  if(capture){unwrap(await recorder.frameBoundary());const tape=unwrap(await pending);const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([tape.bytes]));link.download='transparency.rhitape';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),10000);}
+  if(capture){unwrap(await recorder.recorder.frameBoundary());const tape=unwrap(await pending);const link=document.createElement('a');link.href=URL.createObjectURL(new Blob([tape.bytes]));link.download='transparency.rhitape';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),10000);}
   const observed=unwrap(await renderer.observe(frame,{include:['linear-hdr','final-display','target-readbacks'],targetReadbacks:[ticket]}));
   const result={};
   for(const item of observed.observations)result[item.domain]=decode(item.bytes,item.metadata);

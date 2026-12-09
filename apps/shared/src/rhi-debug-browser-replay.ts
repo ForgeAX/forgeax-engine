@@ -5,9 +5,8 @@ import {
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-webgpu';
 import { selectCaptureWorkIndex } from './capture-work-selection.mjs';
 
 export interface BrowserReplayPixels {
@@ -34,20 +33,16 @@ export async function replayCapturedFrameInBrowser(
     throw new Error('browser replay tape has no workIndex entries');
   }
 
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) {
-    throw new Error(`browser replay adapter request failed: ${adapter.error.code}`);
-  }
-  const device = await adapter.value.requestDevice(
-    replayDeviceRequest(tape, adapter.value.features, adapter.value.limits),
-  );
-  if (!device.ok) {
-    throw new Error(`browser replay device request failed: ${device.error.code}`);
+  const backend = await requestReplayBackend(tape, navigator.gpu);
+  if (!backend.ok) {
+    throw new Error(
+      `browser replay device request failed: ${backend.error.code} ${JSON.stringify(backend.error.detail)}`,
+    );
   }
 
   let session: import('@forgeax/engine-rhi-debug').ReplaySession | undefined;
   try {
-    const replay = await openReplay(tape, { device: device.value, createShaderModule });
+    const replay = await openReplay(tape, backend.value);
     if (!replay.ok) throw new Error(`browser replay session open failed: ${replay.error.code}`);
     session = replay.value;
     const inspection = await session.inspectWork(selectedWorkIndex, ['pixels']);
@@ -76,8 +71,7 @@ export async function replayCapturedFrameInBrowser(
     try {
       if (session !== undefined) await session.dispose();
     } finally {
-      const native = device.value.nativeDevice();
-      if (native.ok) native.value.destroy();
+      backend.value.dispose();
     }
   }
 }

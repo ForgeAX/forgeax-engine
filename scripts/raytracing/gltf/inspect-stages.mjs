@@ -7,7 +7,7 @@ import {
   decodeTape,
   openReplay,
 } from '../../../packages/rhi-debug/dist/index.mjs';
-import * as gpu from '../../../packages/rhi-webgpu/dist/index.mjs';
+import * as gpu from '../../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 
 const directory = resolve(process.argv[2] ?? 'artifacts/ray-sponza');
 const bytes = await readFile(resolve(directory, 'sponza.rhitape'));

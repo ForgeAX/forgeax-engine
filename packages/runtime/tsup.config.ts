@@ -21,9 +21,9 @@ export default defineConfig({
     '@forgeax/engine-ecs',
     '@forgeax/engine-math',
     '@forgeax/engine-pack',
-    // Preserve the backend package boundary. rhi-wgpu owns the lazy wasm
-    // import, and engine-wgpu-wasm owns the physical sibling `pkg/` asset.
-    '@forgeax/engine-rhi-webgpu',
-    '@forgeax/engine-rhi-wgpu',
+    // Preserve the kernel package boundary. render-kernel owns the lazy wasm import and its
+    // host-conditional loader, and engine-wgpu-wasm resolves its sibling `pkg/` payload
+    // relative to its own dist entry; inlining either here would break that path.
+    '@forgeax/engine-render-kernel',
   ],
 });

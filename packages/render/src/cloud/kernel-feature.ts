@@ -12,6 +12,8 @@ import {
   type KernelAssetApi,
   type KernelError,
   type KernelRenderFeature,
+  type KernelStandardCloudShadow,
+  type KernelStandardCloudShadowSource,
   type KernelStandardPipelineFrame,
   kernelMat4Invert,
   ok,
@@ -69,6 +71,14 @@ export interface CloudKernelShadowMap {
   readonly biasMeters: number;
   readonly strength: number;
   readonly surfaceStrength: number;
+  /** How much of the Beer factor the air below the layer receives; omitted means none. */
+  readonly atmosphereStrength?: number | undefined;
+}
+
+export interface CloudKernelProgramTexture {
+  readonly name: string;
+  readonly dimension: '2d' | '3d';
+  readonly textureId: TextureId;
 }
 
 /** Everything one frame of one layer needs; lengths are meters, extinction is inverse meters. */
@@ -84,6 +94,8 @@ export interface CloudKernelLayer {
         readonly wgsl: string;
         /** Packed by `encodeCloudRendererParameters`; floats past the frame's slots are ignored. */
         readonly parameters: Float32Array;
+        readonly textures?: readonly CloudKernelProgramTexture[] | undefined;
+        readonly samplerName?: string | undefined;
       }
     | undefined;
   /** Cooked reference textures; required by the `sampled` medium. */
@@ -156,6 +168,10 @@ export interface CloudKernelInspection {
   /** Times history was discarded since creation. */
   readonly historyResets: number;
   readonly frames: number;
+  /** Checkerboard phase (0..3) traced on the last completed frame. */
+  readonly phase?: number | undefined;
+  /** Reset reasons recorded on the last completed frame (empty when history was reused). */
+  readonly lastResetReasons?: readonly string[] | undefined;
   /** Present while the layer casts a map and one has been rendered. */
   readonly shadow: CloudKernelShadowProjection | undefined;
   /**
@@ -176,6 +192,13 @@ export interface CloudKernelFeatureHandle {
   /** Sets or clears the layer. Programs for a new medium are registered here, not in a frame. */
   setLayer(layer: CloudKernelLayer | undefined): Result<void, KernelError>;
   resetHistory(): void;
+  /**
+   * The Beer shadow map as the surfaces of a view at `cameraPosition` read it this frame, when
+   * the layer casts one with a surface strength above zero. Same placement the map pass uses.
+   */
+  readonly surfaceShadow: KernelStandardCloudShadowSource;
+  /** The same map and placement at the layer's atmosphere strength, for the sky's ray march. */
+  readonly atmosphereShadow: KernelStandardCloudShadowSource;
   inspect(): CloudKernelInspection;
   dispose(): void;
 }
@@ -232,8 +255,14 @@ export function createCloudKernelFeature(
   };
   const lanes = [lane, lane, lane] as const;
   /** Names a layer's medium shaders: the medium, and for a program material its identity. */
-  const mediumKey = (value: CloudKernelLayer): string =>
-    value.medium === 'program' ? `program.${value.program?.identity ?? ''}` : value.medium;
+  const mediumKey = (value: CloudKernelLayer): string => {
+    if (value.medium !== 'program') return value.medium;
+    const base = `program.${value.program?.identity ?? ''}`;
+    const textures = value.program?.textures;
+    if (textures === undefined || textures.length === 0) return base;
+    const sig = textures.map((t) => `${t.name}:${t.dimension}`).join(',');
+    return `${base}.tex(${sig}).${value.program?.samplerName ?? 'cloudSampler'}`;
+  };
   let programMediumKey: string | undefined;
   const retireProgramMedium = () => {
     if (programMediumKey === undefined) return;
@@ -293,10 +322,14 @@ export function createCloudKernelFeature(
   let layer: CloudKernelLayer | undefined;
   let chain: ShadowChain | undefined;
   let pendingReset = true;
+  let pendingResetReasons: string[] = ['initialization'];
+  let lastResetReasons: readonly string[] = [];
   let historyEpoch = Number.NaN;
   let historyResets = 0;
   let historyUsed = false;
   let frames = 0;
+  let phaseCounter = 0;
+  let lastPhase = 0;
   let traceWidth = 0;
   let traceHeight = 0;
   let shadowRendered = false;
@@ -357,6 +390,38 @@ export function createCloudKernelFeature(
     frameData[offset + 3] = w;
   };
 
+  /**
+   * Places the map for a camera: a light-plane basis that stays stable while the sun moves, and
+   * an anchor snapped to the published map's texel grid so camera motion cannot slide the pattern.
+   */
+  const projectShadowMap = (
+    map: CloudKernelShadowMap,
+    cameraPosition: readonly [number, number, number],
+    toLight: [number, number, number],
+  ): void => {
+    const reference: [number, number, number] = Math.abs(toLight[1]) > 0.99 ? [1, 0, 0] : [0, 1, 0];
+    shadowRight = normalize3(cross3(reference, toLight));
+    shadowUp = cross3(toLight, shadowRight);
+    shadowDirection = toLight;
+    const published = Math.max(
+      1,
+      Math.ceil((chain as ShadowChain).resolution / 2 ** shadowPasses(map)),
+    );
+    const texel = map.extentMeters / published;
+    const anchor: [number, number, number] = [cameraPosition[0], 0, cameraPosition[2]];
+    const dot = (axis: readonly [number, number, number]) =>
+      anchor[0] * axis[0] + anchor[1] * axis[1] + anchor[2] * axis[2];
+    const alongRight = Math.round(dot(shadowRight) / texel) * texel;
+    const alongUp = Math.round(dot(shadowUp) / texel) * texel;
+    const alongLight = dot(toLight) + map.lightDistanceMeters;
+    for (let axis = 0; axis < 3; axis++) {
+      shadowOrigin[axis] =
+        (shadowRight[axis] as number) * alongRight +
+        (shadowUp[axis] as number) * alongUp +
+        (toLight[axis] as number) * alongLight;
+    }
+  };
+
   /** Fills the frame uniform from the layer and this view. */
   const fillFrame = (frame: KernelStandardPipelineFrame, current: CloudKernelLayer): void => {
     const camera = frame.camera;
@@ -366,7 +431,7 @@ export function createCloudKernelFeature(
       hasPreviousViewProj ? previousViewProj : camera.viewProj,
       CLOUD_FRAME.prevViewProj,
     );
-    const phase = (frames % 4) * 2;
+    const phase = lastPhase * 2;
     writeVec(
       CLOUD_FRAME.camera,
       camera.position[0],
@@ -452,30 +517,7 @@ export function createCloudKernelFeature(
     const toLight = normalize3(current.directionToLight);
     const map = wantsShadowMap();
     if (map !== undefined) {
-      // A light-plane basis that stays stable while the sun moves, and an anchor snapped to the
-      // published map's texel grid so camera motion cannot slide the pattern.
-      const reference: [number, number, number] =
-        Math.abs(toLight[1]) > 0.99 ? [1, 0, 0] : [0, 1, 0];
-      shadowRight = normalize3(cross3(reference, toLight));
-      shadowUp = cross3(toLight, shadowRight);
-      shadowDirection = toLight;
-      const published = Math.max(
-        1,
-        Math.ceil((chain as ShadowChain).resolution / 2 ** shadowPasses(map)),
-      );
-      const texel = map.extentMeters / published;
-      const anchor: [number, number, number] = [camera.position[0], 0, camera.position[2]];
-      const dot = (axis: readonly [number, number, number]) =>
-        anchor[0] * axis[0] + anchor[1] * axis[1] + anchor[2] * axis[2];
-      const alongRight = Math.round(dot(shadowRight) / texel) * texel;
-      const alongUp = Math.round(dot(shadowUp) / texel) * texel;
-      const alongLight = dot(toLight) + map.lightDistanceMeters;
-      for (let axis = 0; axis < 3; axis++) {
-        shadowOrigin[axis] =
-          (shadowRight[axis] as number) * alongRight +
-          (shadowUp[axis] as number) * alongUp +
-          (toLight[axis] as number) * alongLight;
-      }
+      projectShadowMap(map, camera.position, toLight);
       writeVec(
         CLOUD_FRAME.mapOrigin,
         shadowOrigin[0],
@@ -548,6 +590,21 @@ export function createCloudKernelFeature(
     builder.bindSampler(first + 4, wrap);
   };
 
+  const bindProgramTextures = (
+    builder: BindingSetBuilder,
+    first: number,
+    current: CloudKernelLayer,
+  ) => {
+    if (current.medium !== 'program') return;
+    const textures = current.program?.textures;
+    if (textures === undefined || textures.length === 0) return;
+    for (let index = 0; index < textures.length; index++) {
+      const entry = textures[index];
+      if (entry !== undefined) builder.bindTexture(first + index, entry.textureId);
+    }
+    builder.bindSampler(first + textures.length, wrap);
+  };
+
   const shadowFeature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: CLOUD_KERNEL_SHADOW_FEATURE,
     stage: 'before-shadow',
@@ -576,6 +633,7 @@ export function createCloudKernelFeature(
           const set = resources.beginBindingSet();
           set.bindUniformSlice(0, slice.offset, slice.length);
           bindMedium(set, 1, frame, current);
+          bindProgramTextures(set, 6, current);
           bindings = set.finish();
           shadowRendered = true;
         },
@@ -688,9 +746,21 @@ export function createCloudKernelFeature(
           const current = layer as CloudKernelLayer;
           ensureSlots(frame);
           const valid = slots.every((slot) => slot?.historyValid === true);
-          if (pendingReset || !valid) historyResets++;
+          const didReset = pendingReset || !valid;
+          if (didReset) {
+            historyResets++;
+            phaseCounter = 0;
+            const reasons = [...pendingResetReasons];
+            if (!valid && !reasons.includes('allocation')) reasons.push('allocation');
+            if (reasons.length === 0) reasons.push('initialization');
+            lastResetReasons = reasons;
+          } else {
+            lastResetReasons = [];
+          }
+          lastPhase = phaseCounter & 3;
           historyUsed = valid && !pendingReset && hasPreviousViewProj;
           pendingReset = false;
+          pendingResetReasons = [];
           fillFrame(frame, current);
           const slice = resources.writeUniform(frameBytes);
           const set = resources.beginBindingSet();
@@ -703,6 +773,7 @@ export function createCloudKernelFeature(
               ? (publishedShadowTexture() ?? frame.defaultWhiteTexture)
               : frame.defaultWhiteTexture,
           );
+          bindProgramTextures(set, 8, current);
           traceBindings = set.finish();
         },
         encode: (pass, frame) => {
@@ -745,6 +816,7 @@ export function createCloudKernelFeature(
               ? (publishedShadowTexture() ?? frame.defaultWhiteTexture)
               : frame.defaultWhiteTexture,
           );
+          bindProgramTextures(set, 8, current);
           probeBindings = set.finish();
         },
         encode: (pass, frame) => {
@@ -803,6 +875,7 @@ export function createCloudKernelFeature(
           previousViewProj.set(frame.camera.viewProj);
           hasPreviousViewProj = true;
           frames++;
+          phaseCounter = (lastPhase + 1) & 3;
         },
         encode: (pass, frame) =>
           pass.drawFullscreen(
@@ -817,6 +890,26 @@ export function createCloudKernelFeature(
     },
   };
 
+  /** The published map as a view at `cameraPosition` reads it, at one consumer's strength. */
+  const castShadow = (
+    cameraPosition: readonly [number, number, number],
+    strength: number,
+  ): KernelStandardCloudShadow | undefined => {
+    const map = wantsShadowMap();
+    if (layer === undefined || map === undefined || !map.cast || !(strength > 0)) return undefined;
+    projectShadowMap(map, cameraPosition, normalize3(layer.directionToLight));
+    return {
+      texture: (chain as ShadowChain).levels[shadowPasses(map)] as TextureId,
+      origin: shadowOrigin,
+      right: shadowRight,
+      up: shadowUp,
+      directionToLight: shadowDirection,
+      extentMeters: map.extentMeters,
+      depthMeters: map.depthMeters,
+      strength,
+    };
+  };
+
   return ok({
     feature,
     shadowFeature,
@@ -824,24 +917,41 @@ export function createCloudKernelFeature(
       if (next === undefined) {
         layer = undefined;
         pendingReset = true;
+        pendingResetReasons = ['initialization'];
         return ok(undefined);
       }
       const medium = next.medium;
       const key = mediumKey(next);
       // A program medium without its module fails here as a shader error, not in a frame.
       const wgsl = medium === 'program' ? next.program?.wgsl : undefined;
+      const programTextures = medium === 'program' ? next.program?.textures : undefined;
+      const programSamplerName = medium === 'program' ? next.program?.samplerName : undefined;
       // One program material's shaders are retained: a new identity retires the previous one.
       if (medium === 'program' && key !== programMediumKey) {
         retireProgramMedium();
         programMediumKey = key;
       }
       const registered = [
-        program(`trace.${key}`, () => cloudTraceWgsl(medium, false, wgsl), lanes),
-        program(`trace.${key}.msaa`, () => cloudTraceWgsl(medium, true, wgsl), lanes),
+        program(
+          `trace.${key}`,
+          () => cloudTraceWgsl(medium, false, wgsl, programTextures, programSamplerName),
+          lanes,
+        ),
+        program(
+          `trace.${key}.msaa`,
+          () => cloudTraceWgsl(medium, true, wgsl, programTextures, programSamplerName),
+          lanes,
+        ),
       ];
       const map = next.shadowMap;
       if (map !== undefined && (map.lighting || map.cast)) {
-        registered.push(program(`shadow.${key}`, () => cloudShadowWgsl(medium, wgsl), [lane]));
+        registered.push(
+          program(
+            `shadow.${key}`,
+            () => cloudShadowWgsl(medium, wgsl, programTextures, programSamplerName),
+            [lane],
+          ),
+        );
         const ensured = ensureChain(map);
         if (!ensured.ok) return ensured;
       } else {
@@ -849,8 +959,16 @@ export function createCloudKernelFeature(
       }
       if (next.diagnosticMode === 1 || next.diagnosticMode === 2) {
         registered.push(
-          program(`probe.${key}`, () => cloudProbeWgsl(medium, false, wgsl), ['rgba32float']),
-          program(`probe.${key}.msaa`, () => cloudProbeWgsl(medium, true, wgsl), ['rgba32float']),
+          program(
+            `probe.${key}`,
+            () => cloudProbeWgsl(medium, false, wgsl, programTextures, programSamplerName),
+            ['rgba32float'],
+          ),
+          program(
+            `probe.${key}.msaa`,
+            () => cloudProbeWgsl(medium, true, wgsl, programTextures, programSamplerName),
+            ['rgba32float'],
+          ),
         );
         if (probeTexture === undefined) {
           const created = assets.createTexture({
@@ -867,15 +985,29 @@ export function createCloudKernelFeature(
         destroyProbe();
       }
       for (const result of registered) if (!result.ok) return result;
-      if (next.historyEpoch !== historyEpoch || layer === undefined || key !== mediumKey(layer))
+      const resetReasons: string[] = [];
+      if (layer === undefined || next.historyEpoch !== historyEpoch)
+        resetReasons.push('initialization');
+      if (layer !== undefined && key !== mediumKey(layer)) resetReasons.push('material');
+      if (resetReasons.length > 0) {
         pendingReset = true;
+        for (const reason of resetReasons) {
+          if (!pendingResetReasons.includes(reason)) pendingResetReasons.push(reason);
+        }
+      }
       historyEpoch = next.historyEpoch;
       layer = next;
       return ok(undefined);
     },
     resetHistory() {
       pendingReset = true;
+      if (!pendingResetReasons.includes('initialization'))
+        pendingResetReasons.push('initialization');
     },
+    surfaceShadow: (cameraPosition) =>
+      castShadow(cameraPosition, wantsShadowMap()?.surfaceStrength ?? 0),
+    atmosphereShadow: (cameraPosition) =>
+      castShadow(cameraPosition, wantsShadowMap()?.atmosphereStrength ?? 0),
     inspect() {
       const map = wantsShadowMap();
       const texture = publishedShadowTexture();
@@ -890,6 +1022,8 @@ export function createCloudKernelFeature(
         historyUsed,
         historyResets,
         frames,
+        phase: lastPhase,
+        lastResetReasons,
         shadow:
           map === undefined || texture === undefined || !map.cast || !shadowRendered
             ? undefined

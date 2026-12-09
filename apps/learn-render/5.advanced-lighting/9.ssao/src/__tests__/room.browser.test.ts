@@ -35,7 +35,8 @@ onerrorGate('learn-render SSAO and PCSS room', async () => {
     try {
       const result = await scope.__verifySsao();
       if (result.stableFrames !== 60) throw new Error('Room journey did not complete 60 stable frames');
-      if (capturedFrames !== 76 || settlingFrames !== 64)
+      // Sixteen settled samples, each waiting 24 frames for the ambient occlusion history.
+      if (capturedFrames !== 76 || settlingFrames !== 384)
         throw new Error(`Room journey changed: captures=${capturedFrames}, settling=${settlingFrames}`);
       console.info(`[ssao-room] settlingFrames=${settlingFrames} stableFrames=${result.stableFrames} capturedFrames=${capturedFrames} elapsedMs=${Math.round(performance.now() - started)}`);
     } finally {

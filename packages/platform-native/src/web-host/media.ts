@@ -1,7 +1,12 @@
 // VFS-backed fetch, XMLHttpRequest shim, NativeImageBitmap, and RGBA resampling for Native Web Hosts.
 import type { Result } from '@forgeax/engine-types';
-import type { NativeHostSpi } from '../spi.js';
-import { createVfsOkResponse, decodeBase64ToBytes } from './utils.js';
+import type { NativeHostSpi, NativeVfsByteRange } from '../spi.js';
+import {
+  createVfsOkResponse,
+  createVfsRangeResponse,
+  createVfsStrongEtag,
+  decodeBase64ToBytes,
+} from './utils.js';
 
 export interface DecodedRgbaImage {
   readonly width: number;
@@ -9,7 +14,9 @@ export interface DecodedRgbaImage {
   readonly data: Uint8Array;
 }
 
-export type RgbaImageDecoder = (bytes: Uint8Array) => Result<DecodedRgbaImage, Error>;
+export type RgbaImageDecoder = (
+  bytes: Uint8Array,
+) => Result<DecodedRgbaImage, Error> | Promise<Result<DecodedRgbaImage, Error>>;
 
 export class NativeImageBitmap {
   readonly width: number;
@@ -133,7 +140,7 @@ async function decodeImageBitmapSource(
 ): Promise<DecodedRgbaImage> {
   if (source instanceof Uint8Array || source instanceof ArrayBuffer) {
     const bytes = source instanceof Uint8Array ? source : new Uint8Array(source);
-    const decoded = decodeRgba(bytes);
+    const decoded = await decodeRgba(bytes);
     if (!decoded.ok) throw decoded.error;
     return decoded.value;
   }
@@ -144,7 +151,7 @@ async function decodeImageBitmapSource(
     const bytes = new Uint8Array(
       await (source as { arrayBuffer: () => Promise<ArrayBuffer> }).arrayBuffer(),
     );
-    const decoded = decodeRgba(bytes);
+    const decoded = await decodeRgba(bytes);
     if (!decoded.ok) throw decoded.error;
     return decoded.value;
   }
@@ -252,7 +259,10 @@ export function normalizeBundledFileUrl(
 }
 
 export interface CreateNativeVfsFetchOptions {
-  readonly spi: Pick<NativeHostSpi, 'assetExists' | 'readAsset' | 'httpRequest'>;
+  readonly spi: Pick<
+    NativeHostSpi,
+    'assetExists' | 'readAsset' | 'readAssetCandidatesAsync' | 'httpRequest'
+  >;
   readonly origin: string;
   readonly bundlePathMarkers?: readonly string[];
   readonly assetPrefixes?: readonly string[];
@@ -262,6 +272,131 @@ export interface CreateNativeVfsFetchOptions {
 
 const DEFAULT_VFS_ASSET_PREFIXES = ['', 'bundle', 'assets'] as const;
 const ASSETS_DIR_PREFIX = 'assets/';
+
+function readHeaderCaseInsensitive(headers: RequestInit['headers'], name: string): string | null {
+  if (!headers) return null;
+  const target = name.toLowerCase();
+  if (typeof (headers as Headers).get === 'function') {
+    return (headers as Headers).get(name) ?? (headers as Headers).get(target);
+  }
+  if (Array.isArray(headers)) {
+    for (const pair of headers) {
+      if (pair && String(pair[0]).toLowerCase() === target) return String(pair[1]);
+    }
+    return null;
+  }
+  for (const [k, v] of Object.entries(headers as Record<string, string>)) {
+    if (k.toLowerCase() === target) return String(v);
+  }
+  return null;
+}
+
+function parseHttpByteRange(init?: RequestInit): NativeVfsByteRange | null {
+  const raw = readHeaderCaseInsensitive(init?.headers, 'range');
+  if (!raw) return null;
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(raw.trim());
+  if (!m) return null;
+  const sStr = m[1] ?? '';
+  const eStr = m[2] ?? '';
+  if (!sStr && !eStr) return null;
+  if (!sStr) {
+    const suffix = Number.parseInt(eStr, 10);
+    if (!Number.isFinite(suffix) || suffix <= 0) return null;
+    return { start: -suffix, end: -1 };
+  }
+  const start = Number.parseInt(sStr, 10);
+  if (!Number.isFinite(start) || start < 0) return null;
+  if (!eStr) return { start, end: -1 };
+  const end = Number.parseInt(eStr, 10);
+  if (!Number.isFinite(end) || end < start) return null;
+  return { start, end };
+}
+
+function expandVfsAssetCandidates(
+  relPaths: readonly string[],
+  prefixes: readonly string[],
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (candidate: string) => {
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      out.push(candidate);
+    }
+  };
+  const hasEmptyPrefix = prefixes.some((p) => p.replace(/\/+$/, '') === '');
+  for (const relPath of relPaths) {
+    const normalized = relPath.replace(/^(?:\.\/|\/)+/, '');
+    if (!normalized || normalized.includes('\0') || normalized.includes('\\')) continue;
+    let bad = false;
+    for (const seg of normalized.split('/')) {
+      if (seg === '..') {
+        bad = true;
+        break;
+      }
+    }
+    if (bad) continue;
+    for (const prefix of prefixes) {
+      const cleanPrefix = prefix.replace(/\/+$/, '');
+      pushUnique(cleanPrefix ? `${cleanPrefix}/${normalized}` : normalized);
+    }
+    if (normalized.startsWith(ASSETS_DIR_PREFIX) && normalized.length > ASSETS_DIR_PREFIX.length) {
+      const stripped = normalized.slice(ASSETS_DIR_PREFIX.length);
+      for (const prefix of prefixes) {
+        const cleanPrefix = prefix.replace(/\/+$/, '');
+        if (hasEmptyPrefix && cleanPrefix === 'assets') continue;
+        pushUnique(cleanPrefix ? `${cleanPrefix}/${stripped}` : stripped);
+      }
+    }
+  }
+  return out;
+}
+
+function createSyncRangeOrOkResponse(
+  urlStr: string,
+  bytes: Uint8Array,
+  range: NativeVfsByteRange | null,
+  ifRange: string | null = null,
+): Response {
+  if (!range) return createVfsOkResponse(urlStr, bytes);
+  const total = bytes.byteLength;
+  if (ifRange && ifRange !== createVfsStrongEtag(urlStr, total)) {
+    return createVfsOkResponse(urlStr, bytes);
+  }
+  if (total === 0) {
+    return new Response(null, {
+      status: 416,
+      statusText: 'Range Not Satisfiable',
+      headers: { 'content-range': 'bytes */0' },
+    });
+  }
+  const last = total - 1;
+  let start: number;
+  let end: number;
+  if (range.start < 0) {
+    const suffix = Math.abs(range.start);
+    start = Math.max(0, total - suffix);
+    end = last;
+  } else {
+    start = range.start;
+    if (start > last) {
+      return new Response(null, {
+        status: 416,
+        statusText: 'Range Not Satisfiable',
+        headers: { 'content-range': `bytes */${total}` },
+      });
+    }
+    end = range.end < 0 ? last : Math.min(range.end, last);
+    if (end < start) {
+      return new Response(null, {
+        status: 416,
+        statusText: 'Range Not Satisfiable',
+        headers: { 'content-range': `bytes */${total}` },
+      });
+    }
+  }
+  return createVfsRangeResponse(urlStr, bytes.subarray(start, end + 1), start, end, total);
+}
 
 /**
  * Resolves a relative VFS asset path across configured prefixes (`''`, `'bundle'`, `'assets'`),
@@ -325,6 +460,89 @@ function extractFetchUrl(input: unknown): string {
   return String((input as { url?: string })?.url ?? input);
 }
 
+async function fetchVfsCandidatesAsync(
+  readAsync: NonNullable<NativeHostSpi['readAssetCandidatesAsync']>,
+  urlStr: string,
+  candidates: readonly string[],
+  range: ReturnType<typeof parseHttpByteRange>,
+  ifRange: string | null,
+): Promise<Response | null> {
+  if (candidates.length === 0) return null;
+  const res = await readAsync(candidates, range);
+  if (res.status === 206) {
+    if (ifRange && ifRange !== createVfsStrongEtag(urlStr, res.totalLength)) {
+      const fullRes = await readAsync(candidates, null);
+      if (fullRes.status === 200) return createVfsOkResponse(urlStr, fullRes.bytes, true);
+    }
+    return createVfsRangeResponse(
+      urlStr,
+      res.bytes,
+      res.rangeStart,
+      res.rangeEnd,
+      res.totalLength,
+      true,
+    );
+  }
+  if (res.status === 200) return createVfsOkResponse(urlStr, res.bytes, true);
+  if (res.status === 416) {
+    return new Response(null, {
+      status: 416,
+      statusText: 'Range Not Satisfiable',
+      headers: { 'content-range': `bytes */${res.totalLength}` },
+    });
+  }
+  return null;
+}
+
+async function fetchRemoteHttp(
+  httpRequest: NonNullable<NativeHostSpi['httpRequest']>,
+  urlStr: string,
+  init: RequestInit | undefined,
+  encoder: TextEncoder,
+): Promise<Response> {
+  const body =
+    init?.body instanceof Uint8Array
+      ? init.body
+      : typeof init?.body === 'string'
+        ? encoder.encode(init.body)
+        : undefined;
+  const resp = await httpRequest({
+    url: urlStr,
+    ...(init?.method ? { method: init.method } : {}),
+    ...(body ? { body } : {}),
+  });
+  const copy = new Uint8Array(resp.body.byteLength);
+  copy.set(resp.body);
+  return new Response(copy, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers: resp.headers,
+  });
+}
+
+function collectVfsRelCandidates(
+  urlStr: string,
+  originHref: string,
+  markers: readonly string[],
+): string[] {
+  const clean = (
+    urlStr
+      .replace(/^file:\/\//, '')
+      .replace(originHref, '')
+      .split(/[?#]/)[0] ?? ''
+  ).replaceAll('\\', '/');
+  const relCandidates: string[] = [];
+  for (const marker of markers) {
+    const idx = clean.indexOf(`/${marker}/`);
+    if (idx >= 0) {
+      const tail = clean.slice(idx + marker.length + 2);
+      relCandidates.push(`bundle/${tail}`, tail);
+    }
+  }
+  relCandidates.push(clean.replace(/^\/+/, ''));
+  return relCandidates;
+}
+
 export function createNativeVfsFetch(options: CreateNativeVfsFetchOptions) {
   const encoder = new TextEncoder();
   const originHref = new URL(options.origin).origin;
@@ -348,52 +566,45 @@ export function createNativeVfsFetch(options: CreateNativeVfsFetchOptions) {
       return parseDataUrl(urlStr, encoder);
     }
 
+    const range = parseHttpByteRange(init);
+    const ifRange = readHeaderCaseInsensitive(init?.headers, 'if-range')?.trim() ?? null;
+
     const bundledUiPath = options.resolveUiBundlePath?.(urlStr);
     if (bundledUiPath) {
-      const bytes = readVfsAssetWithFallback(options.spi, bundledUiPath, prefixes);
-      if (bytes) return createVfsOkResponse(urlStr, bytes);
+      const uiResp = options.spi.readAssetCandidatesAsync
+        ? await fetchVfsCandidatesAsync(
+            options.spi.readAssetCandidatesAsync,
+            urlStr,
+            expandVfsAssetCandidates([bundledUiPath], prefixes),
+            range,
+            ifRange,
+          )
+        : (() => {
+            const bytes = readVfsAssetWithFallback(options.spi, bundledUiPath, prefixes);
+            return bytes ? createSyncRangeOrOkResponse(urlStr, bytes, range, ifRange) : null;
+          })();
+      if (uiResp) return uiResp;
     }
 
     if (/^https?:\/\//i.test(urlStr) && !urlStr.startsWith(originHref) && options.spi.httpRequest) {
-      const body =
-        init?.body instanceof Uint8Array
-          ? init.body
-          : typeof init?.body === 'string'
-            ? encoder.encode(init.body)
-            : undefined;
-      const resp = await options.spi.httpRequest({
-        url: urlStr,
-        ...(init?.method ? { method: init.method } : {}),
-        ...(body ? { body } : {}),
-      });
-      const copy = new Uint8Array(resp.body.byteLength);
-      copy.set(resp.body);
-      return new Response(copy, {
-        status: resp.status,
-        statusText: resp.statusText,
-        headers: resp.headers,
-      });
+      return fetchRemoteHttp(options.spi.httpRequest, urlStr, init, encoder);
     }
 
-    const clean = (
-      urlStr
-        .replace(/^file:\/\//, '')
-        .replace(originHref, '')
-        .split(/[?#]/)[0] ?? ''
-    ).replaceAll('\\', '/');
-    const relCandidates: string[] = [];
-    for (const marker of markers) {
-      const idx = clean.indexOf(`/${marker}/`);
-      if (idx >= 0) {
-        const tail = clean.slice(idx + marker.length + 2);
-        relCandidates.push(`bundle/${tail}`, tail);
-      }
+    const relCandidates = collectVfsRelCandidates(urlStr, originHref, markers);
+    if (options.spi.readAssetCandidatesAsync) {
+      const resp = await fetchVfsCandidatesAsync(
+        options.spi.readAssetCandidatesAsync,
+        urlStr,
+        expandVfsAssetCandidates(relCandidates, prefixes),
+        range,
+        ifRange,
+      );
+      return resp ?? new Response(null, { status: 404, statusText: 'Not Found' });
     }
-    relCandidates.push(clean.replace(/^\/+/, ''));
 
     for (const rel of relCandidates) {
       const hit = readVfsAssetWithFallback(options.spi, rel, prefixes);
-      if (hit) return createVfsOkResponse(urlStr, hit);
+      if (hit) return createSyncRangeOrOkResponse(urlStr, hit, range, ifRange);
     }
     return new Response(null, { status: 404, statusText: 'Not Found' });
   };

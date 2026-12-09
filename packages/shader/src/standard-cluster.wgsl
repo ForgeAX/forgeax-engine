@@ -8,6 +8,9 @@
 #ifdef SHEEN_AVAILABLE
 #import forgeax_pbr::sheen::{SheenLayer}
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+#import forgeax_pbr::clearcoat::{ClearcoatLayer}
+#endif
 #import forgeax_view::common::{DirectLightSlot, lightingChannelsMatch, view}
 #ifdef ANISOTROPY_AVAILABLE
 #import forgeax_pbr::anisotropy::{AnisotropicLobe}
@@ -426,6 +429,9 @@ fn evaluateStandardClusterLobes(
 #ifdef SHEEN_AVAILABLE
   sheen : SheenLayer,
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+  clearcoat : ClearcoatLayer,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -494,6 +500,9 @@ fn evaluateStandardClusterLobes(
 #endif
 #ifdef SHEEN_AVAILABLE
   ms.sheen = sheen;
+#endif
+#ifdef CLEARCOAT_AVAILABLE
+  ms.clearcoat = clearcoat;
 #endif
   let surface = DirectSurface(
     normal, view_dir, base_color, metallic, alpha_sq, f0, transmission, ms, useDirectDfgLut,
@@ -571,6 +580,9 @@ fn evaluateStandardClusterLights(
 #endif
 #ifdef SHEEN_AVAILABLE
     SheenLayer(),
+#endif
+#ifdef CLEARCOAT_AVAILABLE
+    ClearcoatLayer(),
 #endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,

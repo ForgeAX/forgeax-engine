@@ -40,7 +40,6 @@ Play 和生产构建交付同一套 Engine 源模板，运行时按实际需求�
 | 创作参数、保存与撤销 | [Pack 创作操作](README.md#pack-authoring-operations) |
 | 玩家资产包 | [资产分包](README.md#player-asset-bundles) |
 | 压缩传输 | [压缩交付文档](README.md#compressed-delivery-documents) |
-| 游戏管线准备 | [收集和准备游戏管线](README.md#collect-and-prepare-gameplay-pipelines) |
 | GPU 纹理呈现 | [GPU 纹理资源呈现](README.md#gpu-texture-resource-presentation) |
 
 ## 宿主、平台与生命周期

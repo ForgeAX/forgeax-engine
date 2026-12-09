@@ -1,16 +1,14 @@
 // Dual-Backend KernelContractSuite:
 // Runs the EXACT same protocol & GPU pixel contracts on BOTH:
-//   1. WebGPU / Dawn (`WasmRenderKernel` + TS `rhi-replay.ts`)
+//   1. WebGPU / Dawn (`WasmWgpuRenderKernel` on a device it owns)
 //   2. Native Rust (`NativeRenderKernel` + Rust `kernel-wgpu` on Metal/DX12/Vulkan)
 // Enforces zero protocol drift across backends for Stencil, 3D/Storage Compute,
 // TemporalHistoryPool, custom @group(1) layouts, and multi-SceneSource partitioning.
 
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {
   buildKernel4BglCustomSurfaceWgsl,
-  createRenderKernel,
   type KernelAssetApi,
   KernelRenderGraphBuilder,
   KernelStandardSceneRenderer,
@@ -22,6 +20,7 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureFormatCode,
 } from '../index.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 interface ContractBackendHarness {
   readonly name: string;
@@ -31,22 +30,13 @@ interface ContractBackendHarness {
 }
 
 async function createDawnHarness(): Promise<ContractBackendHarness> {
-  const adapterRes = await webgpuRhi.requestAdapter();
-  if (!adapterRes.ok) throw new Error(`adapter failed: ${adapterRes.error.message}`);
-  const deviceRes = await adapterRes.value.requestDevice();
-  if (!deviceRes.ok) throw new Error(`device failed: ${deviceRes.error.message}`);
-  const kernelRes = await createRenderKernel({
-    device: deviceRes.value,
-    createShaderModuleImmediate,
-    backend: 'wasm',
-  });
-  if (!kernelRes.ok) throw new Error(`dawn kernel failed: ${kernelRes.error.hint}`);
+  const kernel = await createOwnedHeadlessKernel();
   return {
-    name: 'dawn-rhi-replay',
-    kernel: kernelRes.value,
-    assets: kernelRes.value.assets,
+    name: 'dawn-wgpu-wasm',
+    kernel,
+    assets: kernel.assets,
     dispose() {
-      kernelRes.value.dispose();
+      kernel.dispose();
     },
   };
 }
@@ -185,7 +175,7 @@ const BACKENDS: readonly {
   readonly create: () => Promise<ContractBackendHarness>;
 }[] = [
   {
-    label: 'dawn-rhi-replay',
+    label: 'dawn-wgpu-wasm',
     available: () => true,
     create: createDawnHarness,
   },

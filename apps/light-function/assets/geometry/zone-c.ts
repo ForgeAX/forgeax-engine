@@ -63,6 +63,12 @@ function buildGalleryShell(): MeshAsset {
     uvScale: 0.6,
     skipFaces: { negY: true, posY: true, posX: true },
   });
+  // Solid south-west backing panel closing the vertical light-leak gap behind the SW corner
+  // column (z >= 2.162 clears column maxZ = 2.16; butts flush against south return wall at x = -2.45).
+  g.addBoxBounds(-hw, plinthTopY, hd - 0.088, -2.45, wallHeight, hd, {
+    uvScale: 0.6,
+    skipFaces: { negY: true, posY: true, posX: true },
+  });
 
   // Two slender west corner columns leaving the entire west facade open to Cam 4
   for (const sz of [-1, 1] as const) {

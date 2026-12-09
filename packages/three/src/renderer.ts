@@ -16,10 +16,8 @@ import type {
 import type {
   CaptureFrameOptions,
   EncodedTape,
-  RecordableBackend,
   RecorderAttachment,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import CanvasTarget from 'three/src/renderers/common/CanvasTarget.js';
 import type Color4 from 'three/src/renderers/common/Color4.js';
 import type { RenderItem } from 'three/src/renderers/common/Renderer.js';
@@ -104,8 +102,6 @@ export interface WebGPURendererParameters extends Omit<UpstreamParameters, 'canv
     readonly shadowMapSize?: number;
     /** Opt-in RHI debug recorder attachment (defaults to false for zero per-frame overhead). */
     readonly rhiDebug?: boolean;
-    /** Default: the browser WebGPU backend. An explicit backend is never silently replaced. */
-    readonly backend?: RecordableBackend;
     /**
      * Android-only backend admission policy when `backend` is omitted (ignored on non-Android).
      * `WebGPURenderer` defaults to `'permissive'`; `WebGLRenderer` defaults to `'conservative'`.
@@ -220,6 +216,9 @@ const ALLOWED_RENDERER_PARAMS = new Set([
   'requiredLimits',
   'trackTimestamp',
 ]);
+
+/** Bytes of kernel calls a WebGL2 renderer without WebGPU keeps for an RHI Debug capture. */
+const KERNEL_JOURNAL_BUDGET_BYTES = 64 * 1024 * 1024;
 
 function notReady(subject: string, hint: string): ThreeCompatibilityError {
   return new ThreeCompatibilityError('renderer-not-ready', subject, hint);
@@ -668,56 +667,75 @@ export class WebGPURenderer {
     void this.initializing.catch(() => undefined);
   }
 
-  private async resolveDirectBackendForInit(
+  /**
+   * The renderer's own kernel: it creates its device and presents to the canvas. RHI Debug
+   * records the WebGPU device, on WebGL2 the kernel's WebGPU twin, or its journal when the host
+   * has no WebGPU.
+   */
+  private async resolveOwningKernelForInit(
     options: WebGPURendererParameters['forgeax'],
-    forceWgpuFallback = false,
-  ): Promise<{
-    readonly rhi: RecordableBackend['rhi'];
-    readonly kind: 'injected' | 'webgpu' | 'wgpu-webgl2';
-  }> {
-    let rawPack: RecordableBackend;
-    let kind: 'injected' | 'webgpu' | 'wgpu-webgl2';
-    if (!forceWgpuFallback && options?.backend !== undefined) {
-      rawPack = options.backend;
-      kind = 'injected';
-    } else if (
-      forceWgpuFallback ||
-      isAndroidHost() ||
-      (options?.renderer?.renderBackend ?? 'auto') !== 'auto'
+    canvas: HTMLCanvasElement | OffscreenCanvas | undefined,
+    forceWebGl2 = false,
+  ): Promise<NonNullable<DirectKernelHostOptions['owningKernel']>> {
+    // The kernel binds a DOM or Worker canvas only.
+    if (
+      canvas !== undefined &&
+      !(typeof HTMLCanvasElement !== 'undefined' && canvas instanceof HTMLCanvasElement) &&
+      !(typeof OffscreenCanvas !== 'undefined' && canvas instanceof OffscreenCanvas)
     ) {
-      const { loadBackendPack } = await import(
-        '@forgeax/engine-runtime/internal/backend-selection'
+      throw notReady(
+        'WebGPURenderer canvas',
+        'pass an HTMLCanvasElement or OffscreenCanvas, set forgeax.headless for a renderer without a canvas surface, or supply forgeax.createCanvasTarget',
       );
-      const selection = await loadBackendPack(
-        {
-          ...(options?.renderer?.renderBackend === undefined
-            ? {}
-            : { renderBackend: options.renderer.renderBackend }),
+    }
+    const selection = await import('@forgeax/engine-runtime/internal/backend-selection');
+    const loadedModule = await selection.loadKernelWasmModule();
+    if (!loadedModule.ok) {
+      throw notReady(
+        'WebGPURenderer kernel',
+        `the wgpu-wasm kernel payload could not be loaded: ${loadedModule.reason}`,
+      );
+    }
+    const module = loadedModule.module;
+    const backend = forceWebGl2
+      ? 'webgl2'
+      : await selection.selectKernelDeviceBackend({
+          renderBackend: options?.renderer?.renderBackend,
           androidBackendPolicy: this.androidBackendPolicy,
-        },
-        forceWgpuFallback ? 'wgpu-webgl2' : undefined,
-      );
-      if (!selection.ok) throw selection.error;
-      rawPack = selection.value as unknown as RecordableBackend;
-      kind = selection.kind;
-      this.backendIsWebGPU = kind !== 'wgpu-webgl2';
-      this.backendGraphicsApi = kind === 'wgpu-webgl2' ? 'WebGL 2' : 'WebGPU';
-    } else {
-      rawPack = webgpu;
-      kind = 'webgpu';
-      this.backendIsWebGPU = true;
-      this.backendGraphicsApi = 'WebGPU';
-    }
-    if (options?.rhiDebug !== false) {
-      const { attachRecorder } = await import('@forgeax/engine-rhi-debug');
-      const attached = attachRecorder(rawPack).unwrap();
-      if (this.recorder !== undefined) {
-        await this.recorder.dispose();
-      }
-      this.recorder = attached;
-      return { rhi: attached.backend.rhi, kind };
-    }
-    return { rhi: rawPack.rhi, kind };
+        });
+    // On WebGPU the recorder is attached unless the caller opts out; WebGL2 records only on
+    // an explicit request, because its twin repeats every kernel call.
+    const record = backend === 'webgpu' ? options?.rhiDebug !== false : options?.rhiDebug === true;
+    this.backendIsWebGPU = backend === 'webgpu';
+    this.backendGraphicsApi = backend === 'webgpu' ? 'WebGPU' : 'WebGL 2';
+    return {
+      module: module as NonNullable<DirectKernelHostOptions['owningKernel']>['module'],
+      backend,
+      ...(record
+        ? {
+            gpuDeviceObserver: {
+              deviceCreated: async (device: GPUDevice) => {
+                const { attachGpuDeviceRecorder } = await import('@forgeax/engine-rhi-debug');
+                const surface =
+                  (canvas?.getContext('webgpu') as GPUCanvasContext | null | undefined) ??
+                  undefined;
+                const attached = await attachGpuDeviceRecorder(
+                  device,
+                  surface === undefined ? {} : { surface },
+                );
+                if (this.recorder !== undefined) await this.recorder.dispose();
+                this.recorder = attached.unwrap();
+              },
+              journalBudgetBytes: KERNEL_JOURNAL_BUDGET_BYTES,
+              journalCreated: async (read) => {
+                const { createKernelJournalRecorder } = await import('@forgeax/engine-rhi-debug');
+                if (this.recorder !== undefined) await this.recorder.dispose();
+                this.recorder = createKernelJournalRecorder(read);
+              },
+            },
+          }
+        : {}),
+    };
   }
 
   private async initializeDirectKernel(
@@ -725,23 +743,24 @@ export class WebGPURenderer {
     explicitCanvas: HTMLCanvasElement | OffscreenCanvas | undefined,
     format: 'rgba16float' | 'rgba8unorm',
   ): Promise<void> {
-    let selectedKind: 'injected' | 'webgpu' | 'wgpu-webgl2' = 'webgpu';
-    let directRhi: RecordableBackend['rhi'] | undefined;
-    if (options?.kernel === undefined && options?.createCanvasTarget === undefined) {
-      const resolved = await this.resolveDirectBackendForInit(options);
-      selectedKind = resolved.kind;
-      directRhi = resolved.rhi;
+    let owningKernel: DirectKernelHostOptions['owningKernel'];
+    const headless = options?.headless ?? explicitCanvas === undefined;
+    const bootstraps = options?.kernel === undefined && options?.createCanvasTarget === undefined;
+    if (bootstraps) {
+      owningKernel = await this.resolveOwningKernelForInit(
+        options,
+        headless ? undefined : explicitCanvas,
+      );
     }
     const makeHost = () =>
       new ThreeDirectKernelHost({
         kernel: options?.kernel,
-        rhi: directRhi,
-        recorder: this.recorder,
+        owningKernel,
         canvas: explicitCanvas,
         presentCanvas: options?.presentCanvas,
         createCanvasTarget: options?.createCanvasTarget,
         alpha: this.alpha,
-        headless: options?.headless ?? explicitCanvas === undefined,
+        headless,
         flipYRenderTargetBaseColor: this.coordinateSystem !== WebGPUCoordinateSystem,
         outputFormat: options?.outputFormat ?? (format === 'rgba16float' ? 'rgba8unorm' : format),
         shadowMapSize: options?.shadowMapSize,
@@ -755,31 +774,40 @@ export class WebGPURenderer {
       await host.init();
     } catch (error) {
       host.dispose();
-      const canFallback =
-        options?.kernel === undefined &&
-        options?.createCanvasTarget === undefined &&
-        options?.backend === undefined &&
-        selectedKind === 'webgpu' &&
-        (options?.renderer?.renderBackend ?? 'auto') === 'auto' &&
-        isAndroidHost();
-      if (!canFallback) {
-        if (this.recorder !== undefined) {
-          (await this.recorder.dispose()).unwrap();
+      const selection = await import('@forgeax/engine-runtime/internal/backend-selection');
+      if (
+        owningKernel !== undefined &&
+        selection.mayRetryKernelOnWebGl2(
+          options?.renderer?.renderBackend,
+          owningKernel.backend,
+          error instanceof Error ? error.message : String(error),
+        )
+      ) {
+        owningKernel = await this.resolveOwningKernelForInit(
+          options,
+          headless ? undefined : explicitCanvas,
+          true,
+        );
+        if (owningKernel !== undefined) {
+          host = makeHost();
+          try {
+            await host.init();
+          } catch (retryError) {
+            host.dispose();
+            throw retryError;
+          }
+          if (this.disposed) {
+            host.dispose();
+            return;
+          }
+          this.directHost = host;
+          return;
         }
-        throw error;
       }
-      const fallback = await this.resolveDirectBackendForInit(options, true);
-      directRhi = fallback.rhi;
-      host = makeHost();
-      try {
-        await host.init();
-      } catch (fallbackError) {
-        host.dispose();
-        if (this.recorder !== undefined) {
-          (await this.recorder.dispose()).unwrap();
-        }
-        throw fallbackError;
+      if (this.recorder !== undefined) {
+        (await this.recorder.dispose()).unwrap();
       }
+      throw error;
     }
     if (this.disposed) {
       host.dispose();

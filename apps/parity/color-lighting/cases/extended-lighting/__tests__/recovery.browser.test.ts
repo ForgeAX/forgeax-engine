@@ -56,6 +56,14 @@ describe('extended-lighting recovery browser carrier', () => {
     expect(receipt.recovery?.terminalState).toBe('alive');
     expect(new Set(receipt.recovery?.generations).size).toBe(4);
     expect(receipt.recovery?.resourceCounts.every((count) => count <= (receipt.recovery?.resourceCounts[0] ?? 0))).toBe(true);
+    expect(receipt.renderErrors).toHaveLength(3);
+    expect(
+      receipt.renderErrors.every(
+        (error) =>
+          error.code === 'device-operation-failed' &&
+          error.hint === 'device-lost reason: unknown; message: controlled comparison loss',
+      ),
+    ).toBe(true);
     expect(receipt.finalDisplay.nonBlackPixels).toBeGreaterThan(0);
   }, 90_000);
 });

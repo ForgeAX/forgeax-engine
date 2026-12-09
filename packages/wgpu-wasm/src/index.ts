@@ -1,7 +1,7 @@
 // packages/wgpu-wasm/src/index.ts — ensureReady singleton wrapper (plan-strategy D-P3 /
 // research F-4).
 //
-// SSOT for wasm init across all consumers (@forgeax/engine-rhi-wgpu + @forgeax/engine-naga thin shells).
+// SSOT for wasm init across all consumers (@forgeax/engine-render-kernel + @forgeax/engine-naga).
 // The single-Promise cache + null-reset-on-rejection semantics is required so that:
 //
 // 1. Multiple thin shells calling ensureReady() concurrently share one wasm instance
@@ -22,8 +22,8 @@ import init, * as wasm from '../pkg/wgpu_wasm.js';
 /**
  * The typed wasm namespace surface (camelCase per wasm-bindgen `js_name` rewrites).
  *
- * Consumers (@forgeax/engine-rhi-wgpu / @forgeax/engine-naga thin shells) destructure or call
- * methods directly: `const adapter = await wasm.RhiWgpuInstance.create()`,
+ * Consumers (@forgeax/engine-render-kernel / @forgeax/engine-naga) destructure or call
+ * methods directly: `await wasm.createWasmWgpuKernelForCanvas(...)`,
  * `const parsed = wasm.parse(source)`, etc.
  */
 export type WgpuWasm = typeof wasm;
@@ -239,10 +239,18 @@ async function verifyProvenance(
   return manifest;
 }
 
-async function readBrowserAsset(path: URL, description: string): Promise<Uint8Array> {
+/**
+ * Reads one payload file. A bundler may inline a small one as a data URL on any host, so that
+ * form is decoded first; otherwise Node reads the module-relative file through `readFile` and a
+ * browser fetches it.
+ */
+async function readPayload(
+  path: URL,
+  description: string,
+  readFile: ((path: URL) => Promise<Uint8Array>) | undefined,
+): Promise<Uint8Array> {
   if (path.protocol === 'data:') {
-    // Bundlers may inline small assets. Decode them directly instead of asking
-    // the host's connect-src policy to permit a data: fetch.
+    // Decoded directly instead of asking the host's connect-src policy to permit a data: fetch.
     const comma = path.href.indexOf(',');
     if (comma < 0) throw new Error(`wgpu-wasm ${description} data URL is malformed`);
     const payload = decodeURIComponent(path.href.slice(comma + 1));
@@ -250,14 +258,15 @@ async function readBrowserAsset(path: URL, description: string): Promise<Uint8Ar
       ? Uint8Array.from(atob(payload), (value) => value.charCodeAt(0))
       : new TextEncoder().encode(payload);
   }
+  if (readFile !== undefined) return readFile(path);
   const response = await fetch(path);
   if (!response.ok) throw new Error(`wgpu-wasm ${description} could not be fetched`);
   return new Uint8Array(await response.arrayBuffer());
 }
 
 async function _loadWasm(): Promise<LoadedWasm> {
-  // Branch: Node when process.versions.node exists. Both environments verify
-  // the same module-relative WASM, manifest and raw-glue bytes before init().
+  // Node when process.versions.node exists. Every host verifies the same module-relative
+  // WASM, manifest and raw-glue bytes before init().
   const proc = (globalThis as unknown as { process?: NodeProcessLike }).process;
   const isNode = typeof proc?.versions?.node === 'string';
 
@@ -269,7 +278,7 @@ async function _loadWasm(): Promise<LoadedWasm> {
   const manifestPath = new URL('../pkg/provenance.json', import.meta.url);
   const glueBytesPath = new URL('../dist/wgpu_wasm_glue.bytes', import.meta.url);
 
-  let provenance: WasmProvenance;
+  let readFile: ((path: URL) => Promise<Uint8Array>) | undefined;
   if (isNode) {
     // Dynamic imports via string literals avoid triggering missing @types/node
     // errors during ts static resolution.
@@ -277,26 +286,30 @@ async function _loadWasm(): Promise<LoadedWasm> {
     const urlModuleId = 'node:url';
     const fs = (await import(/* @vite-ignore */ fsModuleId)) as NodeFsLike;
     const url = (await import(/* @vite-ignore */ urlModuleId)) as NodeUrlLike;
-    const wasmBytes = await fs.readFile(url.fileURLToPath(wasmPath));
-    const manifestBytes = await fs.readFile(url.fileURLToPath(manifestPath));
-    const glueBytes = await fs.readFile(url.fileURLToPath(glueBytesPath));
-    provenance = await verifyProvenance(manifestBytes, wasmBytes, glueBytes);
-    await init({ module_or_path: wasmBytes });
-  } else {
-    const [manifestBytes, wasmResponse, glueBytes] = await Promise.all([
-      readBrowserAsset(manifestPath, 'provenance manifest'),
-      fetch(wasmPath),
-      readBrowserAsset(glueBytesPath, 'glue bytes'),
-    ]);
-    if (!wasmResponse.ok) throw new Error('wgpu-wasm artifact bytes could not be fetched');
-    const wasmBytes = await wasmResponse.arrayBuffer();
-    provenance = await verifyProvenance(
-      manifestBytes,
-      new Uint8Array(wasmBytes),
-      new Uint8Array(glueBytes),
-    );
-    await init({ module_or_path: wasmBytes });
+    readFile = async (path) => {
+      try {
+        return await fs.readFile(url.fileURLToPath(path));
+      } catch (missing) {
+        // A browser bundle refers to its assets by root-absolute URL ('/assets/<name>'). Run
+        // by Node that is a path at the filesystem root; the file sits beside this module.
+        const name = path.pathname.slice(path.pathname.lastIndexOf('/') + 1);
+        const beside = new URL(name, import.meta.url);
+        if (beside.href === path.href) throw missing;
+        try {
+          return await fs.readFile(url.fileURLToPath(beside));
+        } catch {
+          throw missing;
+        }
+      }
+    };
   }
+  const [manifestBytes, wasmBytes, glueBytes] = await Promise.all([
+    readPayload(manifestPath, 'provenance manifest', readFile),
+    readPayload(wasmPath, 'artifact bytes', readFile),
+    readPayload(glueBytesPath, 'glue bytes', readFile),
+  ]);
+  const provenance = await verifyProvenance(manifestBytes, wasmBytes, glueBytes);
+  await init({ module_or_path: wasmBytes });
   return { wasm: wasm as WgpuWasm, compilerFingerprint: provenance.compilerFingerprint };
 }
 

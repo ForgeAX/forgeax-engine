@@ -1,16 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import {
-  type KernelOwnedAssetApi,
-  TEXTURE_FORMAT_RGBA8_UNORM,
-  TEXTURE_FORMAT_RGBA8_UNORM_SRGB,
-} from '../contract.js';
+import type { KernelOwnedAssetApi } from '../contract.js';
+import { TEXTURE_FORMAT_RGBA8_UNORM, TEXTURE_FORMAT_RGBA8_UNORM_SRGB } from '../dynamic-texture.js';
 import { ok } from '../errors.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
 import type { TextureId } from '../handles.js';
 import { WGSL_KERNEL_4BGL_PBR, WGSL_KERNEL_UI_OVERLAY } from '../pipeline/shaders.js';
 import { KERNEL_WGSL_PBR_BRDF, kernelPbrLighting } from '../pipeline/shared-shaders.js';
 import { resolveTextureUploadConfig } from '../pipeline/standard-renderer-helpers.js';
-import { buildRhiRenderPipelineDesc } from '../rhi-replay-helpers.js';
 import { LIGHT_RECORD_WORDS, SCENE_DELTA_HEADER_BYTES, SceneDeltaWriter } from '../scene-delta.js';
 
 function decodePackedShadowExtra(
@@ -107,27 +103,6 @@ describe('per-light shadow bias, zero hardware shadow slope bias, and 2D-array m
     const s2 = decodePackedShadowExtra(z2, w2);
     expect(s2.hasExplicit).toBe(false);
     expect(s2.shadowIntensity).toBeCloseTo(0.5, 5);
-  });
-
-  it('does not inject hardcoded depthBiasSlopeScale=2.0 on depth-only shadow pipelines', () => {
-    const psoDesc = buildRhiRenderPipelineDesc(
-      {
-        desc: {
-          code: '',
-          vertexEntryPoint: 'vs_shadow',
-          layoutFamilyId: 2,
-          colorFormats: [],
-          depthFormat: 'depth32float',
-        },
-        module: {} as unknown as import('@forgeax/engine-rhi').ShaderModule,
-      },
-      0,
-      1,
-      0,
-      'auto',
-    );
-    expect(psoDesc.depthStencil?.depthBias).toBeUndefined();
-    expect(psoDesc.depthStencil?.depthBiasSlopeScale).toBeUndefined();
   });
 
   it('removes receiver-slope shared_overlap compensation and enforces UE 5.8.1 orthonormal aniso TBN + visible-hemisphere normal guard', () => {

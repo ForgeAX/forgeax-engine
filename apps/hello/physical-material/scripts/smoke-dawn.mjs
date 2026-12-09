@@ -16,7 +16,7 @@ import { evaluateCaseRecords, evaluatePairedSentinels, referencePlan } from '../
 import { createLinearHdrRoiEvidence, fnv1a, objectCoverage, resolveCaseRoi } from '../evidence/evaluator-core.mjs';
 import { captureGpuErrors, captureWorldErrors, requireFrameMaterials, disposeRenderResources, runPairedStages, runRenderPhase } from '../evidence/phase-executor.mjs';
 import { describeMaterialCase } from '../evidence/material-case-builder.mjs';
-import { buildFrameModel, decodeTape, readbackTexturePixels } from '@forgeax/engine-rhi-debug';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 
 import { emitSmokeReceipt, smokeFrameBudget } from '../../../shared/scripts/smoke-receipt.mjs';
 import { physicalMaterialChild, physicalMaterialRoots, withPhysicalMaterialModule } from '../src/material-contract.ts';
@@ -268,9 +268,9 @@ function describeMaterial(item, material) {
 
 const captureDirectory = process.env.FORGEAX_PHYSICAL_CAPTURE_DIR;
 const recorder = captureDirectory === undefined ? undefined :
-  (await import('@forgeax/engine-rhi-debug')).attachRecorder(await import('@forgeax/engine-rhi-webgpu')).unwrap();
+  (await import('@forgeax/engine-rhi-debug')).kernelDeviceRecorder();
 const constructed = await createKernelCompatRenderer(canvas, {
-  ...(recorder === undefined ? {} : { rhi: recorder.backend.rhi }),
+  ...(recorder === undefined ? {} : { gpuDeviceObserver: recorder.observer }),
   bundler: { shaderManifestUrl: productManifestUrl },
 });
 if (!constructed.ok) {
@@ -601,13 +601,6 @@ function describeRuntimeError(error) {
 async function captureObservation(receipt, host = observationHost) {
   const observed = await host.observeCurrentFrame({
     semantic: 'linear-hdr',
-    readback: (lease) => readbackTexturePixels(
-      host.device,
-      lease.descriptor.texture,
-      lease.descriptor.size.width,
-      lease.descriptor.size.height,
-      { bytesPerTexel: 8 },
-    ).then((bytes) => ({ ok: true, value: bytes })).catch((error) => ({ ok: false, error })),
   });
   if (!observed.ok) throw new Error(`linear HDR observation failed: ${JSON.stringify({ code: observed.error.code, reason: observed.error.detail?.reason, hint: observed.error.hint })}`);
   // The public Renderer receipt is one-based (the first submitted receipt is
@@ -734,14 +727,14 @@ const directReceipt = await runRenderPhase({
   yieldFrame: yieldToFrameLoop,
   beforeDraw: async (frame) => {
     if (recorder !== undefined && frameCapture === undefined && (frame === 0 || frame === 4)) {
-      frameCapture = recorder.captureFrame();
-      (await recorder.frameBoundary()).unwrap();
+      frameCapture = recorder.recorder.captureFrame();
+      (await recorder.recorder.frameBoundary()).unwrap();
     }
   },
   afterDraw: async (frame, receipt) => {
     requireCurrentMaterials(receipt);
     if (recorder !== undefined && frameCapture !== undefined) {
-      (await recorder.frameBoundary()).unwrap();
+      (await recorder.recorder.frameBoundary()).unwrap();
       mkdirSync(captureDirectory, { recursive: true });
       const captured = (await frameCapture).unwrap();
       writeFileSync(resolve(captureDirectory, `direct-${frame}.rhitape`), captured.bytes);

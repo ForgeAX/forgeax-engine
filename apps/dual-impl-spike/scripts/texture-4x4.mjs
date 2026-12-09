@@ -34,7 +34,7 @@
 //      navigator.gpu fast path + BROWSER_WEBGPU backend both removed by
 //      contract — dawn-node lacks a GL adapter, so this leg is not
 //      applicable. True dual-impl GL parity belongs in a separate CI job.)
-//   '[spike] PASS - rhi-webgpu round-trip 4x4 RGBA8unorm with epsilon=0 (rhi-wgpu skipped post-bug-20260610)'
+//   '[spike] PASS - rhi-webgpu round-trip 4x4 RGBA8unorm with epsilon=0'
 
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
@@ -219,18 +219,8 @@ async function runBackend(backendName, rhi, _internal_getRawDevice) {
   return { backend: backendName, status: 'ok', bytesPerRow, epsilon: 0 };
 }
 
-// Run both backends.
-//
-// bug-20260610: rhi-wgpu's contract changed — it is now strictly the
-// browser WebGL2 fallback and explicitly removes both (1) the navigator.gpu
-// fast path and (2) the `BROWSER_WEBGPU` wgpu backend. Under dawn-node
-// there is no GL adapter, so rhi-wgpu cannot acquire one. The dual-impl
-// invariant under dawn-node thus collapses to mono-WebGPU (rhi-webgpu
-// only). Skip rhi-wgpu here with an explicit reason rather than letting
-// requestAdapter fail; report it as `skipped` (not `fail`) so metric
-// runners can distinguish "contract-not-applicable" from real regressions.
-// True dual-impl GL parity belongs in a separate CI job (lavapipe etc.).
-const { rhi: rhiWebgpu, _internal_getRawDevice: webgpuGetRaw } = await import('@forgeax/engine-rhi-webgpu');
+// Run the WebGPU RHI backend.
+const { rhi: rhiWebgpu, _internal_getRawDevice: webgpuGetRaw } = await import('@forgeax/engine-rhi-debug/webgpu-adapter');
 
 const results = [];
 const webgpuResult = await runBackend('rhi-webgpu', rhiWebgpu, webgpuGetRaw);
@@ -241,19 +231,12 @@ if (webgpuResult.status === 'ok') {
   console.error(`[spike] backend=rhi-webgpu FAIL stage=${webgpuResult.stage} code=${webgpuResult.code ?? 'unknown'}`);
 }
 
-results.push({
-  backend: 'rhi-wgpu',
-  status: 'skipped',
-  reason: 'rhi-wgpu is the browser WebGL2 fallback (bug-20260610): no GL adapter under dawn-node, navigator.gpu fast path removed by contract',
-});
-console.log('[spike] backend=rhi-wgpu SKIPPED reason=wasm-GL-fallback-not-applicable-under-dawn-node');
-
 const failures = results.filter((r) => r.status === 'fail');
 if (failures.length > 0) {
   const first = failures[0];
   structuredFail(
     'dual-impl-epsilon-nonzero',
-    'rhi-webgpu + rhi-wgpu both round-trip 4x4 RGBA8unorm with epsilon=0',
+    'rhi-webgpu round-trips 4x4 RGBA8unorm with epsilon=0',
     `backend=${first.backend} stage=${first.stage} code=${first.code ?? 'unknown'}${first.detail ? ` detail=${JSON.stringify(first.detail)}` : ''}`,
     { backends: results },
   );
@@ -261,6 +244,6 @@ if (failures.length > 0) {
 
 writeReport({ verdict: 'pass', backends: results });
 console.log(
-  '[spike] PASS - rhi-webgpu round-trip 4x4 RGBA8unorm with epsilon=0 (rhi-wgpu skipped post-bug-20260610)',
+  '[spike] PASS - rhi-webgpu round-trip 4x4 RGBA8unorm with epsilon=0',
 );
 process.exit(0);

@@ -3,6 +3,8 @@
 
 pub mod android_policy;
 pub mod executor;
+pub mod hzb_occlusion;
+pub mod pass_timing;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pipeline_cache;
 #[cfg(not(target_arch = "wasm32"))]
@@ -18,6 +20,13 @@ pub mod thread;
 pub mod types;
 #[cfg(feature = "vello-gpu")]
 pub mod ui_backdrop_blur;
+#[cfg(feature = "vello-gpu")]
+pub mod ui_compositor;
+#[cfg(feature = "vello-gpu")]
+pub mod ui_oracle;
+pub mod xr_presentation;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod xr_calibration_tests;
 
 pub use android_policy::{
     evaluate_android_vulkan_policy, is_conservative_android_vulkan_gpu,
@@ -27,6 +36,8 @@ pub use android_policy::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use android_policy::{probe_adapter_info, run_one_frame_selftest};
 pub use executor::WgpuKernelExecutor;
+#[cfg(feature = "vello-gpu")]
+pub use executor::PendingVelloGpuUi;
 #[cfg(not(target_arch = "wasm32"))]
 pub use executor::set_wgsl_harvest_dir;
 #[cfg(not(target_arch = "wasm32"))]
@@ -57,12 +68,23 @@ pub use scene_gpu::{Scene4BglState, SceneSyncStats};
 pub use thread::DedicatedNativeRenderThread;
 #[cfg(feature = "vello-gpu")]
 pub use ui_backdrop_blur::UiBackdropBlurRect;
+#[cfg(feature = "vello-gpu")]
+pub use ui_compositor::{
+    PendingUiCompositorRaster, UiActiveTile, UiActiveVectorLayer, UiClipNode, UiCompositorOp,
+    UiCompositorPlan, UiEffectNode, UiPropertyTrees, UiRasterAtlasCopy, UiRasterBatchPlan,
+    UiRasterTarget, UiScrollNode, UiTileKey, UiTransformNode, UI_TILE_SIZE,
+};
 pub use types::{
     format_to_webgpu_str, NativeBufferDesc, NativeColorTargetDesc, NativeCullRequest,
     NativeCullSummary, NativeDepthStencilDesc, NativeFrameReceipt, NativeKernelError,
     NativeMaterialDesc, NativeMeshDesc, NativeSamplerDesc, NativeShaderProgramDesc,
     NativeSubmeshDesc, NativeTextureDesc, NativeThreadStats, NativeVertexAttribute,
     NativeVertexBufferLayout,
+};
+pub use xr_presentation::{
+    FakeOpenXrDriver, OpenXrError, OpenXrExecutedFrame, OpenXrFrameDriver, OpenXrFrameSubmitDesc,
+    OpenXrPresentationState, OpenXrSessionState, OpenXrSwapchainImage, OpenXrUiLayerSwapchain,
+    OpenXrWaitedFrame,
 };
 
 use forgeax_render_kernel_core::RenderKernelCore;
@@ -76,6 +98,7 @@ pub fn run_core_frame_on_wgpu(
 ) -> Result<u32, NativeKernelError> {
     core.submit_frame(input_cmds)
         .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))?;
+    executor.set_occlusion_plan(core.occlusion_slots, &core.occlusion_draws);
     executor.sync_scene_gpu_buffers(&mut core.scene, &core.draw_instance_rows);
     executor.prepare_scene_acceleration(&core.scene, &core.resolved_phys_cmds);
     executor.execute_physical_stream(&core.resolved_phys_cmds, uniform_bytes)
@@ -1181,6 +1204,7 @@ fn cs_main() {
                     format_code: 1, // Rgba8Unorm
                     usage: 0x04 | 0x02,
                     dimension: None,
+                    update_texture_id: None,
                     sample_count: 1,
                     label: Some("rt-red-tex".to_owned()),
                 },

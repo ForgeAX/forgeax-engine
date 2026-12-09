@@ -1,5 +1,6 @@
+export type { RendererBackendKind } from './backend-selection';
 export {
-  type BackendPackSelection,
-  loadBackendPack,
-  type RendererBackendKind,
-} from './backend-selection';
+  loadKernelWasmModule,
+  mayRetryKernelOnWebGl2,
+  selectKernelDeviceBackend,
+} from './kernel-device-backend';

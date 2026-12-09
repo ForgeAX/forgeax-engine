@@ -58,7 +58,7 @@ navigator.gpu.requestAdapter = async options => {
 // signal used by Render's deterministic browser fixtures, then exercises
 // recovery against a newly created real WebGPU device. It never labels an
 // intentional destroy as a driver fault.
-const rhiInstrumentation: NonNullable<CreateAppOptions['rhiInstrumentation']> = {
+const deviceFaults: NonNullable<CreateAppOptions['deviceFaults']> = {
   deviceLost: () => new Promise((resolve) => {
     const generation = lossSignals.length + 1;
     const signal = {
@@ -80,7 +80,7 @@ const result = await createBrowserApp(
     features: [host.feature],
     plugins: [scenePlugin()],
     assetRuntimeBinding: runtimeBinding,
-    rhiInstrumentation,
+    deviceFaults,
   },
   {
     ...forgeaxBundlerAdapter(),

@@ -86,10 +86,10 @@ describe('direct punctual lighting shader contract', () => {
       readFile(directionalShaderPath, 'utf8'),
     ]);
 
-    expect(brdf).toContain('exp2((-5.55473 * vDotH - 6.98316) * vDotH)');
+    expect(brdf).toContain('let fresnel = u2 * u2 * u;');
     expect(brdf).toContain('fn directMultiScatter(');
-    expect(brdf).toContain('energyLoss * favg * favg + vec3<f32>(1e-6)');
-    expect(brdf).not.toContain('energyLoss * favg + vec3<f32>(1e-6)');
+    expect(brdf).toContain('return F0 * max(1.0 / ess - 1.0, 0.0);');
+    expect(brdf).not.toContain('0.55 * clamp(roughness');
     expect(source).toContain(
       'standardOpaqueSpecularFromView(directAlpha, surface.fresnelBase, surface.ms, specularNDotL, nDotH, vDotH,',
     );
@@ -150,7 +150,8 @@ describe('direct punctual lighting shader contract', () => {
     expect(shared).toMatch(
       /evaluateStandardClusterLobes\(ndc, pixel, viewZ, worldPosition, normal, direction,\s*albedo, metallic, alpha, f0, transmission, false, receiveShadows, receiverChannels, projectedChannels,\s*useDirectDfgLut,/u,
     );
-    expect(source).toContain('clearcoatAlpha,');
+    expect(source).toContain('let clearcoatLayer = ClearcoatLayer(');
+    expect(source).toContain('clearcoatRoughnessValue * clearcoatRoughnessValue');
     expect(source).toContain('vec3<f32>(0.04),');
   });
 

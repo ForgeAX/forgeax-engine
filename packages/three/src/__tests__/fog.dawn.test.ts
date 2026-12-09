@@ -15,6 +15,7 @@ for (const law of ['linear', 'exp2'] as const)
     const renderer = new THREE.WebGPURenderer({
       canvas: target.canvas as unknown as OffscreenCanvas,
       forgeax: {
+        headless: true,
         bundler: {
           shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()),
         },

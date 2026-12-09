@@ -5,12 +5,11 @@ import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { resolve } from 'node:path';
 import { PNG } from 'pngjs';
-import * as webgpu from '../../../../packages/rhi-webgpu/dist/index.mjs';
 import {
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '../../../../packages/rhi-debug/dist/index.mjs';
 
 
@@ -29,18 +28,12 @@ for (const source of capture.rows) {
   if (digest !== source.digest) throw new Error('capture digest mismatch');
   const tape = decodeTape(bytes).unwrap(),
     model = buildFrameModel(tape);
-  const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const limits = {};
-  for (const key in adapter.limits)
-    if (typeof adapter.limits[key] === 'number') limits[key] = adapter.limits[key];
-  const device = (
-    await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, limits))
-  ).unwrap();
-  const raw = device.nativeDevice().unwrap(),
+  const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+  const raw = device.gpuDevice,
     errors = [];
   raw.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
   const session = (
-    await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
+    await openReplay(tape, device)
   ).unwrap();
   try {
     const firstBar = model.works[2],

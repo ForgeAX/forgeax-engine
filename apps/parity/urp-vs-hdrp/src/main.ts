@@ -130,39 +130,16 @@ async function bootstrap() {
     console.info('[parity-standard-lanes:startup]', 'direct-frame-ready', performance.now() - started);
     await drawReadyFrame(clusteredRenderer, { source: worldAttachment2.value });
   } catch (error) {
-    const inspectPipelinePreparation = (renderer: Renderer) => {
+    const stateOf = (renderer: Renderer) => {
       try {
-        const inspection = renderer.inspect();
-        const library = inspection.pipelineLibrary;
-        const pending = library?.pending?.pipelines ?? [];
-        return {
-          state: inspection.state,
-          backgroundState: inspection.backgroundPipelineLibraryState,
-          compilationPending: library?.compilationPending ?? null,
-          failures: library?.failures ?? null,
-          pendingCount: pending.length,
-          unidentifiedPending: library?.pending?.unidentified ?? null,
-          pending: pending.slice(0, 8).map(
-            ({ kind, origin, preload, stage, elapsedMs, shaders }) => ({
-              kind,
-              origin,
-              preload,
-              stage,
-              elapsedMs,
-              shaders: shaders.map(({ label }) => label),
-            }),
-          ),
-        };
+        return renderer.inspect().state;
       } catch (inspectionError) {
-        return { inspectionError: String(inspectionError) };
+        return String(inspectionError);
       }
     };
     console.error(
-      '[parity-standard-lanes:startup] pipeline preparation inspection',
-      JSON.stringify({
-        direct: inspectPipelinePreparation(directRenderer),
-        clustered: inspectPipelinePreparation(clusteredRenderer),
-      }),
+      '[parity-standard-lanes:startup] renderer state at the failed ready frame',
+      JSON.stringify({ direct: stateOf(directRenderer), clustered: stateOf(clusteredRenderer) }),
     );
     throw error;
   }

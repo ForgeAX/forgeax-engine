@@ -153,6 +153,105 @@ impl Encoder<'_> {
         }
     }
 
+    fn set_buffers(
+        &self,
+        buffers: &[*const ProtocolObject<dyn MTLBuffer>],
+        offsets: &[NSUInteger],
+        base_index: NSUInteger,
+    ) {
+        debug_assert_eq!(buffers.len(), offsets.len());
+        let range = NSRange::new(base_index, buffers.len());
+        unsafe {
+            let b_ptr = NonNull::new_unchecked(buffers.as_ptr().cast_mut());
+            let o_ptr = NonNull::new_unchecked(offsets.as_ptr().cast_mut());
+            match *self {
+                Self::Vertex(enc) => enc.setVertexBuffers_offsets_withRange(b_ptr, o_ptr, range),
+                Self::Fragment(enc) => {
+                    enc.setFragmentBuffers_offsets_withRange(b_ptr, o_ptr, range)
+                }
+                Self::Compute(enc) => enc.setBuffers_offsets_withRange(b_ptr, o_ptr, range),
+                Self::Task(enc) => {
+                    for i in 0..buffers.len() {
+                        enc.setObjectBuffer_offset_atIndex(
+                            buffers[i].as_ref(),
+                            offsets[i],
+                            base_index + i,
+                        );
+                    }
+                }
+                Self::Mesh(enc) => {
+                    for i in 0..buffers.len() {
+                        enc.setMeshBuffer_offset_atIndex(
+                            buffers[i].as_ref(),
+                            offsets[i],
+                            base_index + i,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_sampler_states(
+        &self,
+        samplers: &[NonNull<ProtocolObject<dyn MTLSamplerState>>],
+        base_index: NSUInteger,
+    ) {
+        const {
+            assert!(
+                size_of::<NonNull<ProtocolObject<dyn MTLSamplerState>>>()
+                    == size_of::<*const ProtocolObject<dyn MTLSamplerState>>()
+            );
+        }
+        let range = NSRange::new(base_index, samplers.len());
+        unsafe {
+            let ptr = NonNull::new_unchecked(
+                samplers.as_ptr() as *mut *const ProtocolObject<dyn MTLSamplerState>
+            );
+            match *self {
+                Self::Vertex(enc) => enc.setVertexSamplerStates_withRange(ptr, range),
+                Self::Fragment(enc) => enc.setFragmentSamplerStates_withRange(ptr, range),
+                Self::Compute(enc) => enc.setSamplerStates_withRange(ptr, range),
+                Self::Task(enc) => {
+                    for (i, s) in samplers.iter().enumerate() {
+                        enc.setObjectSamplerState_atIndex(Some(s.as_ref()), base_index + i);
+                    }
+                }
+                Self::Mesh(enc) => {
+                    for (i, s) in samplers.iter().enumerate() {
+                        enc.setMeshSamplerState_atIndex(Some(s.as_ref()), base_index + i);
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_textures(
+        &self,
+        textures: &[NonNull<ProtocolObject<dyn MTLTexture>>],
+        base_index: NSUInteger,
+    ) {
+        const {
+            assert!(
+                size_of::<NonNull<ProtocolObject<dyn MTLTexture>>>()
+                    == size_of::<*const ProtocolObject<dyn MTLTexture>>()
+            );
+        }
+        let range = NSRange::new(base_index, textures.len());
+        unsafe {
+            let ptr = NonNull::new_unchecked(
+                textures.as_ptr() as *mut *const ProtocolObject<dyn MTLTexture>
+            );
+            match *self {
+                Self::Vertex(enc) => enc.setVertexTextures_withRange(ptr, range),
+                Self::Fragment(enc) => enc.setFragmentTextures_withRange(ptr, range),
+                Self::Compute(enc) => enc.setTextures_withRange(ptr, range),
+                Self::Task(enc) => enc.setObjectTextures_withRange(ptr, range),
+                Self::Mesh(enc) => enc.setMeshTextures_withRange(ptr, range),
+            }
+        }
+    }
+
     fn set_texture(&self, texture: Option<&ProtocolObject<dyn MTLTexture>>, index: NSUInteger) {
         unsafe {
             match *self {
@@ -485,54 +584,147 @@ impl super::CommandEncoder {
             S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
         };
         let mut changes_sizes_buffer = false;
-        for index in 0..buffers {
-            let res = &group.buffers[(index_base.buffers + index) as usize];
-            match res {
-                super::BufferLikeResource::Buffer {
+        let buf_slice =
+            &group.buffers[index_base.buffers as usize..(index_base.buffers + buffers) as usize];
+        if buffers > 1 && buffers <= 16 {
+            let mut ptrs = [core::ptr::null::<ProtocolObject<dyn MTLBuffer>>(); 16];
+            let mut offs: [NSUInteger; 16] = [0; 16];
+            let mut all_plain = true;
+            for (index, res) in buf_slice.iter().enumerate() {
+                if let super::BufferLikeResource::Buffer {
                     ptr,
                     mut offset,
                     dynamic_index,
                     binding_size,
                     binding_location,
-                } => {
-                    let buffer = Some(unsafe { ptr.as_ref() });
+                } = res
+                {
                     if let Some(dyn_index) = dynamic_index {
                         offset += dynamic_offsets[*dyn_index as usize] as wgt::BufferAddress;
                     }
-                    let index = (resource_indices.buffers + index) as usize;
-                    encoder.set_buffer(buffer, offset as usize, index);
-                    let br = naga::ResourceBinding {
-                        group: group_index,
-                        binding: *binding_location,
-                    };
+                    ptrs[index] = ptr.as_ptr();
+                    offs[index] = offset as NSUInteger;
                     if let Some(size) = binding_size {
+                        let br = naga::ResourceBinding {
+                            group: group_index,
+                            binding: *binding_location,
+                        };
                         self.state.storage_buffer_length_map.insert((br, 0), *size);
                         changes_sizes_buffer = true;
                     }
+                } else {
+                    all_plain = false;
+                    break;
                 }
-                super::BufferLikeResource::StorageBindingArray {
-                    ptr,
-                    array_element_sizes,
-                    binding_location,
-                } => {
-                    let buffer = Some(unsafe { ptr.as_ref() });
-                    let index = (resource_indices.buffers + index) as usize;
-                    encoder.set_buffer(buffer, 0, index);
-                    let br = naga::ResourceBinding {
-                        group: group_index,
-                        binding: *binding_location,
-                    };
-                    for &(array_idx, size) in array_element_sizes {
-                        self.state
-                            .storage_buffer_length_map
-                            .insert((br, array_idx), size);
-                        changes_sizes_buffer = true;
+            }
+            if all_plain {
+                encoder.set_buffers(
+                    &ptrs[..buffers as usize],
+                    &offs[..buffers as usize],
+                    resource_indices.buffers as NSUInteger,
+                );
+            } else {
+                for (index, res) in buf_slice.iter().enumerate() {
+                    match res {
+                        super::BufferLikeResource::Buffer {
+                            ptr,
+                            mut offset,
+                            dynamic_index,
+                            binding_size,
+                            binding_location,
+                        } => {
+                            let buffer = Some(unsafe { ptr.as_ref() });
+                            if let Some(dyn_index) = dynamic_index {
+                                offset +=
+                                    dynamic_offsets[*dyn_index as usize] as wgt::BufferAddress;
+                            }
+                            let slot = (resource_indices.buffers as usize) + index;
+                            encoder.set_buffer(buffer, offset as usize, slot);
+                            if let Some(size) = binding_size {
+                                let br = naga::ResourceBinding {
+                                    group: group_index,
+                                    binding: *binding_location,
+                                };
+                                self.state.storage_buffer_length_map.insert((br, 0), *size);
+                                changes_sizes_buffer = true;
+                            }
+                        }
+                        super::BufferLikeResource::StorageBindingArray {
+                            ptr,
+                            array_element_sizes,
+                            binding_location,
+                        } => {
+                            let buffer = Some(unsafe { ptr.as_ref() });
+                            let slot = (resource_indices.buffers as usize) + index;
+                            encoder.set_buffer(buffer, 0, slot);
+                            let br = naga::ResourceBinding {
+                                group: group_index,
+                                binding: *binding_location,
+                            };
+                            for &(array_idx, size) in array_element_sizes {
+                                self.state
+                                    .storage_buffer_length_map
+                                    .insert((br, array_idx), size);
+                                changes_sizes_buffer = true;
+                            }
+                        }
+                        super::BufferLikeResource::AccelerationStructure(ptr) => {
+                            let buffer = Some(unsafe { ptr.as_ref() });
+                            let slot = (resource_indices.buffers as usize) + index;
+                            encoder.set_acceleration_structure(buffer, slot);
+                        }
                     }
                 }
-                super::BufferLikeResource::AccelerationStructure(ptr) => {
-                    let buffer = Some(unsafe { ptr.as_ref() });
-                    let index = (resource_indices.buffers + index) as usize;
-                    encoder.set_acceleration_structure(buffer, index);
+            }
+        } else {
+            for (index, res) in buf_slice.iter().enumerate() {
+                match res {
+                    super::BufferLikeResource::Buffer {
+                        ptr,
+                        mut offset,
+                        dynamic_index,
+                        binding_size,
+                        binding_location,
+                    } => {
+                        let buffer = Some(unsafe { ptr.as_ref() });
+                        if let Some(dyn_index) = dynamic_index {
+                            offset += dynamic_offsets[*dyn_index as usize] as wgt::BufferAddress;
+                        }
+                        let slot = (resource_indices.buffers as usize) + index;
+                        encoder.set_buffer(buffer, offset as usize, slot);
+                        if let Some(size) = binding_size {
+                            let br = naga::ResourceBinding {
+                                group: group_index,
+                                binding: *binding_location,
+                            };
+                            self.state.storage_buffer_length_map.insert((br, 0), *size);
+                            changes_sizes_buffer = true;
+                        }
+                    }
+                    super::BufferLikeResource::StorageBindingArray {
+                        ptr,
+                        array_element_sizes,
+                        binding_location,
+                    } => {
+                        let buffer = Some(unsafe { ptr.as_ref() });
+                        let slot = (resource_indices.buffers as usize) + index;
+                        encoder.set_buffer(buffer, 0, slot);
+                        let br = naga::ResourceBinding {
+                            group: group_index,
+                            binding: *binding_location,
+                        };
+                        for &(array_idx, size) in array_element_sizes {
+                            self.state
+                                .storage_buffer_length_map
+                                .insert((br, array_idx), size);
+                            changes_sizes_buffer = true;
+                        }
+                    }
+                    super::BufferLikeResource::AccelerationStructure(ptr) => {
+                        let buffer = Some(unsafe { ptr.as_ref() });
+                        let slot = (resource_indices.buffers as usize) + index;
+                        encoder.set_acceleration_structure(buffer, slot);
+                    }
                 }
             }
         }
@@ -555,11 +747,18 @@ impl super::CommandEncoder {
             S::Compute => group.counters.cs.samplers,
             S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
         };
-        for index in 0..samplers {
-            let res = group.samplers[(index_base.samplers + index) as usize];
-            let index = (resource_indices.samplers + index) as usize;
-            let state = Some(unsafe { res.as_ref() });
-            encoder.set_sampler_state(state, index);
+        if samplers == 1 {
+            let res = group.samplers[index_base.samplers as usize];
+            encoder.set_sampler_state(
+                Some(unsafe { res.as_ref() }),
+                resource_indices.samplers as usize,
+            );
+        } else if samplers > 1 {
+            encoder.set_sampler_states(
+                &group.samplers
+                    [index_base.samplers as usize..(index_base.samplers + samplers) as usize],
+                resource_indices.samplers as NSUInteger,
+            );
         }
 
         let textures = match encoder.stage() {
@@ -570,11 +769,18 @@ impl super::CommandEncoder {
             S::Compute => group.counters.cs.textures,
             S::RayGeneration | S::AnyHit | S::ClosestHit | S::Miss => unimplemented!(),
         };
-        for index in 0..textures {
-            let res = group.textures[(index_base.textures + index) as usize];
-            let index = (resource_indices.textures + index) as usize;
-            let texture = Some(unsafe { res.as_ref() });
-            encoder.set_texture(texture, index);
+        if textures == 1 {
+            let res = group.textures[index_base.textures as usize];
+            encoder.set_texture(
+                Some(unsafe { res.as_ref() }),
+                resource_indices.textures as usize,
+            );
+        } else if textures > 1 {
+            encoder.set_textures(
+                &group.textures
+                    [index_base.textures as usize..(index_base.textures + textures) as usize],
+                resource_indices.textures as NSUInteger,
+            );
         }
     }
 }
@@ -1237,53 +1443,74 @@ impl crate::CommandEncoder for super::CommandEncoder {
         let bg_info = layout.bind_group_infos[group_index as usize]
             .as_ref()
             .unwrap();
-        let render_encoder = self.state.render.clone();
-        let compute_encoder = self.state.compute.clone();
-        if let Some(encoder) = render_encoder {
-            self.update_bind_group_state(
-                Encoder::Vertex(&encoder),
-                // All zeros, as vs comes first
-                super::ResourceData::default(),
-                bg_info,
-                dynamic_offsets,
-                group_index,
-                group,
-            );
-            self.update_bind_group_state(
-                Encoder::Task(&encoder),
-                // All zeros, as ts comes first
-                super::ResourceData::default(),
-                bg_info,
-                dynamic_offsets,
-                group_index,
-                group,
-            );
-            self.update_bind_group_state(
-                Encoder::Mesh(&encoder),
-                group.counters.ts.clone(),
-                bg_info,
-                dynamic_offsets,
-                group_index,
-                group,
-            );
-            self.update_bind_group_state(
-                Encoder::Fragment(&encoder),
-                super::ResourceData {
-                    buffers: group.counters.vs.buffers
-                        + group.counters.ts.buffers
-                        + group.counters.ms.buffers,
-                    textures: group.counters.vs.textures
-                        + group.counters.ts.textures
-                        + group.counters.ms.textures,
-                    samplers: group.counters.vs.samplers
-                        + group.counters.ts.samplers
-                        + group.counters.ms.samplers,
-                },
-                bg_info,
-                dynamic_offsets,
-                group_index,
-                group,
-            );
+        let has_vs =
+            (group.counters.vs.buffers | group.counters.vs.textures | group.counters.vs.samplers)
+                != 0;
+        let has_ts =
+            (group.counters.ts.buffers | group.counters.ts.textures | group.counters.ts.samplers)
+                != 0;
+        let has_ms =
+            (group.counters.ms.buffers | group.counters.ms.textures | group.counters.ms.samplers)
+                != 0;
+        let has_fs =
+            (group.counters.fs.buffers | group.counters.fs.textures | group.counters.fs.samplers)
+                != 0;
+        let has_cs =
+            (group.counters.cs.buffers | group.counters.cs.textures | group.counters.cs.samplers)
+                != 0;
+        if let Some(encoder) = self.state.render.take() {
+            if has_vs {
+                self.update_bind_group_state(
+                    Encoder::Vertex(&encoder),
+                    // All zeros, as vs comes first
+                    super::ResourceData::default(),
+                    bg_info,
+                    dynamic_offsets,
+                    group_index,
+                    group,
+                );
+            }
+            if has_ts {
+                self.update_bind_group_state(
+                    Encoder::Task(&encoder),
+                    // All zeros, as ts comes first
+                    super::ResourceData::default(),
+                    bg_info,
+                    dynamic_offsets,
+                    group_index,
+                    group,
+                );
+            }
+            if has_ms {
+                self.update_bind_group_state(
+                    Encoder::Mesh(&encoder),
+                    group.counters.ts.clone(),
+                    bg_info,
+                    dynamic_offsets,
+                    group_index,
+                    group,
+                );
+            }
+            if has_fs {
+                self.update_bind_group_state(
+                    Encoder::Fragment(&encoder),
+                    super::ResourceData {
+                        buffers: group.counters.vs.buffers
+                            + group.counters.ts.buffers
+                            + group.counters.ms.buffers,
+                        textures: group.counters.vs.textures
+                            + group.counters.ts.textures
+                            + group.counters.ms.textures,
+                        samplers: group.counters.vs.samplers
+                            + group.counters.ts.samplers
+                            + group.counters.ms.samplers,
+                    },
+                    bg_info,
+                    dynamic_offsets,
+                    group_index,
+                    group,
+                );
+            }
             // Call useResource on all textures and buffers used indirectly so they are alive
             for (resource, use_info) in group.resources_to_use.iter() {
                 encoder.useResource_usage_stages(
@@ -1292,29 +1519,32 @@ impl crate::CommandEncoder for super::CommandEncoder {
                     use_info.stages,
                 );
             }
+            self.state.render = Some(encoder);
         }
-        if let Some(encoder) = compute_encoder {
-            self.update_bind_group_state(
-                Encoder::Compute(&encoder),
-                super::ResourceData {
-                    buffers: group.counters.vs.buffers
-                        + group.counters.ts.buffers
-                        + group.counters.ms.buffers
-                        + group.counters.fs.buffers,
-                    textures: group.counters.vs.textures
-                        + group.counters.ts.textures
-                        + group.counters.ms.textures
-                        + group.counters.fs.textures,
-                    samplers: group.counters.vs.samplers
-                        + group.counters.ts.samplers
-                        + group.counters.ms.samplers
-                        + group.counters.fs.samplers,
-                },
-                bg_info,
-                dynamic_offsets,
-                group_index,
-                group,
-            );
+        if let Some(encoder) = self.state.compute.take() {
+            if has_cs {
+                self.update_bind_group_state(
+                    Encoder::Compute(&encoder),
+                    super::ResourceData {
+                        buffers: group.counters.vs.buffers
+                            + group.counters.ts.buffers
+                            + group.counters.ms.buffers
+                            + group.counters.fs.buffers,
+                        textures: group.counters.vs.textures
+                            + group.counters.ts.textures
+                            + group.counters.ms.textures
+                            + group.counters.fs.textures,
+                        samplers: group.counters.vs.samplers
+                            + group.counters.ts.samplers
+                            + group.counters.ms.samplers
+                            + group.counters.fs.samplers,
+                    },
+                    bg_info,
+                    dynamic_offsets,
+                    group_index,
+                    group,
+                );
+            }
             // Call useResource on all textures and buffers used indirectly so they are alive
             for (resource, use_info) in group.resources_to_use.iter() {
                 if !use_info.visible_in_compute {
@@ -1322,6 +1552,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 }
                 encoder.useResource_usage(unsafe { resource.as_ref() }, use_info.uses);
             }
+            self.state.compute = Some(encoder);
         }
     }
 

@@ -32,12 +32,6 @@ import type {
   RendererHostAssembly,
 } from '@forgeax/engine-render/internal/host-contract';
 import { createRhiDebugError, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import {
-  type RhiCommandCounts,
-  readRhiCommandCounts,
-  subtractRhiCommandCounts,
-  webGpuPipelineCreationCount,
-} from '@forgeax/engine-rhi-webgpu';
 import { stagePublicationShaders } from '@forgeax/engine-runtime/internal/shader-publication';
 import { bindLoadProgressScope } from '@forgeax/engine-types';
 import {
@@ -48,13 +42,12 @@ import {
 } from '../configuration-apply';
 import type { EngineStartupPlan } from '../configuration-core';
 import { freezeConfiguration } from '../configuration-core';
-import { attachWorkerRhiRecorder } from '../internal/recordable-rhi';
 import {
   createRhiCapture,
-  createRhiInstrumentation,
   type RhiCapture,
   type RhiRemoteCaptureCompletion,
 } from '../internal/rhi-capture';
+import { attachWorkerRendererRecorder } from '../internal/worker-renderer-recorder';
 import { DEFAULT_LEVEL_WORK_SLICE_MS } from '../levels/app-level-owner';
 import { type PreparedExecutionBootstrap, prepareBootstrapEntry } from './bootstrap-entry';
 import type {
@@ -89,6 +82,7 @@ import {
   type PublishedLevelHost,
 } from './worker-published-kernel-bridge';
 import {
+  type ConstructWorkerRendererHostParams,
   constructWorkerRendererHost,
   type WorkerRendererHostBundlerOptions,
 } from './worker-renderer-host';
@@ -142,20 +136,17 @@ export class RenderDrawTiming {
   private previousEndedAt: number | undefined;
   private startedAt = 0;
   private graphCompilesAtStart = 0;
-  private pipelineCreationsAtStart = 0;
   intervalMs: number | undefined;
   awaitMs = 0;
   queuedMs = 0;
   stallReason: RenderStallReason | undefined;
   cpuMs = 0;
   graphCompiles = 0;
-  pipelineCreations = 0;
 
   constructor(
     private readonly sources: {
       readonly now: () => number;
       readonly graphCompiles: () => number;
-      readonly pipelineCreations: () => number;
     },
   ) {}
 
@@ -186,13 +177,11 @@ export class RenderDrawTiming {
             message.engineUpdateMs ?? 0,
           );
     this.graphCompilesAtStart = this.sources.graphCompiles();
-    this.pipelineCreationsAtStart = this.sources.pipelineCreations();
   }
 
   submit(): void {
     this.cpuMs = roundTimingMs(this.sources.now() - this.startedAt);
     this.graphCompiles = this.sources.graphCompiles() - this.graphCompilesAtStart;
-    this.pipelineCreations = this.sources.pipelineCreations() - this.pipelineCreationsAtStart;
   }
 
   end(): void {
@@ -330,6 +319,7 @@ import type {
   ExecutionGeometryObservationResult,
   ExecutionHdrObservationResult,
 } from './types';
+import { readLocalGiDiagnostics } from './worker-configuration-bridge';
 import { serializableDetail, workerError } from './worker-error';
 
 class RenderWorkerControlBoundary {
@@ -387,10 +377,7 @@ let taskClient: TaskClient | undefined;
 const drawTiming = new RenderDrawTiming({
   now: () => performance.now(),
   graphCompiles: renderGraphCompileCount,
-  pipelineCreations: webGpuPipelineCreationCount,
 });
-/** RHI command counts at the previous submitted frame; per-frame counts are the difference. */
-let previousCommandCounts: RhiCommandCounts | undefined;
 let inspectionWorldIdentity: string | undefined;
 let unsubscribeRenderer: (() => void) | undefined;
 let readyAnnounced = false;
@@ -426,6 +413,8 @@ let completing: Promise<void> = Promise.resolve();
 // predecessor's credit, never after the predecessor's held retirement.
 let crediting: Promise<void> = Promise.resolve();
 let attachment: RecorderAttachment | undefined;
+/** Set when the recorder attaches to the kernel's own WebGPU device and wraps no RHI. */
+let recorderDeviceObserver: ConstructWorkerRendererHostParams['gpuDeviceObserver'];
 let capture: RhiCapture | undefined;
 let captureBoundary: ReturnType<RecorderAttachment['frameBoundary']> | undefined;
 interface CaptureDrawTransaction {
@@ -846,11 +835,23 @@ async function completeFrame(
           ...(featureTextureReadbacks === undefined ? {} : { featureTextureReadbacks }),
           ...(featureTextureReadbackError === undefined ? {} : { featureTextureReadbackError }),
           ...(meshConsumption === undefined ? {} : { meshConsumption }),
+          ...(renderer === undefined
+            ? {}
+            : (() => {
+                const gi = readLocalGiDiagnostics(renderer);
+                return gi === undefined ? {} : { gi };
+              })()),
           frame,
         },
         transfers,
       );
-      hostPort?.postMessage({ kind: 'render-complete', epoch: message.publication.epoch, frame });
+      const completedGi = readLocalGiDiagnostics(renderer);
+      hostPort?.postMessage({
+        kind: 'render-complete',
+        epoch: message.publication.epoch,
+        frame,
+        ...(completedGi === undefined ? {} : { gi: completedGi }),
+      });
     };
     publishCompletion();
     // The Host may admit the next frame now; its draw can arrive during a
@@ -1168,7 +1169,8 @@ function receiveConfiguration(message: ConfigurationApplyRequest): void {
         }
       : applyRenderConfiguration(renderer, message.plan);
   if (result.ok) currentConfiguration = message.plan;
-  scope.postMessage(configurationApplyResponse(message, result));
+  const gi = result.ok ? readLocalGiDiagnostics(renderer) : undefined;
+  scope.postMessage(configurationApplyResponse(message, result, gi));
 }
 
 function receiveBounds(message: Extract<RenderWorkerInput, { kind: 'bounds' }>): void {
@@ -1288,24 +1290,13 @@ function adoptInitPolicies(message: InitMessage): void {
   gpuPassTimingSkippedFrames = 0;
 }
 
-function recorderRendererOptions(
-  recorder: RecorderAttachment | undefined,
-): Pick<RendererOptions, 'rhi' | 'rhiInstrumentation'> {
-  if (recorder === undefined) return {};
-  return {
-    rhi: recorder.backend.rhi,
-    rhiInstrumentation: {
-      ...createRhiInstrumentation(recorder),
-      onFrameBoundary: () => {
-        const current = attachment;
-        if (current === undefined) return;
-        const captureGeneration = current.captureGeneration;
-        if (current.isRecordingCapture(captureGeneration))
-          trackRecordingBoundary(captureGeneration);
-        captureBoundary = current.frameBoundary();
-      },
-    },
-  };
+/** A frame's commands were submitted: count it for an open capture and close the tape. */
+function recorderFrameBoundary(): void {
+  const current = attachment;
+  if (current === undefined) return;
+  const captureGeneration = current.captureGeneration;
+  if (current.isRecordingCapture(captureGeneration)) trackRecordingBoundary(captureGeneration);
+  captureBoundary = current.frameBoundary();
 }
 
 function initRendererOptions(
@@ -1313,7 +1304,6 @@ function initRendererOptions(
   prepared: PreparedExecutionBootstrap,
 ): RendererOptions {
   return {
-    ...recorderRendererOptions(attachment),
     publicationSource: message.identity,
     ...(taskClient === undefined ? {} : { tasks: taskClient }),
     maxRenderShortSide: message.startup?.settings.rendering?.view?.maxRenderShortSide ?? 0,
@@ -1504,8 +1494,11 @@ async function receiveInit(message: InitMessage): Promise<void> {
     message.startup,
   );
   if (!prepared.ok) throw prepared.error;
+  recorderDeviceObserver = undefined;
   if (message.rhiCapture === true) {
-    attachment = await attachWorkerRhiRecorder();
+    const recorder = attachWorkerRendererRecorder(message.canvas, recorderFrameBoundary);
+    attachment = recorder.attachment;
+    recorderDeviceObserver = recorder.observer;
     capture = createRhiCapture(attachment);
   }
   const staged = stagedShaderCatalog;
@@ -1541,6 +1534,7 @@ async function receiveInit(message: InitMessage): Promise<void> {
     gpuStub: message.gpuStub,
     rhiCapture: message.rhiCapture,
     bundler,
+    ...(recorderDeviceObserver === undefined ? {} : { gpuDeviceObserver: recorderDeviceObserver }),
   });
   let activeRenderer = constructed.renderer;
   let levelHost: PublishedLevelHost | undefined;
@@ -1602,6 +1596,7 @@ async function receiveInit(message: InitMessage): Promise<void> {
     deviceGeneration: inspection.frame.deviceGeneration,
     capabilities: inspection.capabilities,
     ...(inspection.limits === undefined ? {} : { limits: inspection.limits }),
+    gi: inspection.gi,
   });
   readyAnnounced = true;
 }
@@ -1777,12 +1772,6 @@ function postSubmitted(
 ): void {
   drawTiming.submit();
   const drawIntervalMs = drawTiming.intervalMs;
-  const commandCounts = readRhiCommandCounts();
-  const rhiCommands =
-    previousCommandCounts === undefined
-      ? undefined
-      : subtractRhiCommandCounts(commandCounts, previousCommandCounts);
-  previousCommandCounts = commandCounts;
   const submittedFrame = withFrameReceiptEvidence(
     {
       kind: 'frame-submitted',
@@ -1795,7 +1784,6 @@ function postSubmitted(
       renderAwaitMs: drawTiming.awaitMs,
       renderQueuedMs: drawTiming.queuedMs,
       renderGraphCompiles: drawTiming.graphCompiles,
-      renderPipelineCreations: drawTiming.pipelineCreations,
       ...(message.engineUpdateMs === undefined ? {} : { engineUpdateMs: message.engineUpdateMs }),
       ...(message.engineCreditWaitMs === undefined
         ? {}
@@ -1803,7 +1791,6 @@ function postSubmitted(
       ...(drawTiming.stallReason === undefined
         ? {}
         : { renderStallReason: drawTiming.stallReason }),
-      ...(rhiCommands === undefined ? {} : { rhiCommands }),
       publicationBytes: renderPublicationBytes(message.publication),
       ...(receipt.editorAssistance === undefined
         ? {}

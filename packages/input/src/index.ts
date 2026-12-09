@@ -74,6 +74,12 @@ export type {
   PointerType,
   VirtualAxisSample,
   VirtualJoystickConfig,
+  XrControllerInputSample,
+  XrHandInputSample,
+  XrInputHand,
+  XrInputReader,
+  XrInputSample,
+  XrPoseSnapshot,
 } from './input-snapshot';
 export { createInputSnapshot, snapshotFromSample } from './input-snapshot';
 export * from './resources';

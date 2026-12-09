@@ -6,7 +6,7 @@ import { decodeTape } from '../protocol/codec';
 import { attachRecorder, type RecordableBackend } from '../recorder/session';
 
 async function dawnBackend(): Promise<RecordableBackend> {
-  return (await import('@forgeax/engine-rhi-webgpu')) as unknown as RecordableBackend;
+  return (await import('../webgpu-adapter/index')) as unknown as RecordableBackend;
 }
 
 describe('RecorderSession steady-frame Dawn contract', () => {

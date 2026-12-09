@@ -1,7 +1,7 @@
 /// <reference types="@webgpu/types" />
 import type { RhiDevice } from '@forgeax/engine-rhi';
 import { decodeImage, readbackTexturePixels } from '@forgeax/engine-rhi-debug';
-import { _internal_getRawDevice, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+import { _internal_getRawDevice, rhi as webgpuRhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { describe, expect, it } from 'vitest';
 import {
   buildGtaoHorizonWgsl,
@@ -12,7 +12,9 @@ import {
   kernelMat4LookAt,
   kernelMat4Multiply,
   kernelMat4Ortho,
+  kernelMat4OrthoReverseZ,
   kernelMat4Perspective,
+  kernelMat4PerspectiveStandard,
 } from '../pipeline/math.js';
 
 const SKIP_DAWN = process.env.FORGEAX_SKIP_DAWN === '1';
@@ -34,6 +36,7 @@ interface FarPlaneCaseSpec {
   readonly label: string;
   readonly proj: Float32Array;
   readonly useGBufferNormal: boolean;
+  readonly reverseZ: boolean;
 }
 
 async function runFarPlaneCase(
@@ -108,7 +111,7 @@ async function runFarPlaneCase(
       colorAttachments: [],
       depthStencilAttachment: {
         view: depthTex.createView(),
-        depthClearValue: 1.0,
+        depthClearValue: spec.reverseZ ? 0.0 : 1.0,
         depthLoadOp: 'clear',
         depthStoreOp: 'store',
       },
@@ -213,7 +216,13 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
 @fragment fn fs_main() {}
 `,
       });
-      const planePip = device.createRenderPipeline({
+      const planePipReverseZ = device.createRenderPipeline({
+        layout: 'auto',
+        vertex: { module: planeMod, entryPoint: 'vs_main' },
+        fragment: { module: planeMod, entryPoint: 'fs_main', targets: [] },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+      });
+      const planePipStandardZ = device.createRenderPipeline({
         layout: 'auto',
         vertex: { module: planeMod, entryPoint: 'vs_main' },
         fragment: { module: planeMod, entryPoint: 'fs_main', targets: [] },
@@ -242,6 +251,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
             new Float32Array(16),
           ),
           useGBufferNormal: true,
+          reverseZ: true,
         },
         {
           label: 'perspective near=0.05 gbuffer-normal',
@@ -253,6 +263,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
             new Float32Array(16),
           ),
           useGBufferNormal: true,
+          reverseZ: true,
         },
         {
           label: 'perspective near=0.15 depth-normal',
@@ -264,11 +275,31 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
             new Float32Array(16),
           ),
           useGBufferNormal: false,
+          reverseZ: true,
         },
         {
-          label: 'orthographic gbuffer-normal',
+          label: 'orthographic reverse-z gbuffer-normal',
+          proj: kernelMat4OrthoReverseZ(-32, 32, -18, 18, 0.5, far, new Float32Array(16)),
+          useGBufferNormal: true,
+          reverseZ: true,
+        },
+        {
+          label: 'perspective standard-z near=0.15 gbuffer-normal',
+          proj: kernelMat4PerspectiveStandard(
+            (55 * Math.PI) / 180,
+            width / height,
+            0.15,
+            far,
+            new Float32Array(16),
+          ),
+          useGBufferNormal: true,
+          reverseZ: false,
+        },
+        {
+          label: 'orthographic standard-z gbuffer-normal',
           proj: kernelMat4Ortho(-32, 32, -18, 18, 0.5, far, new Float32Array(16)),
           useGBufferNormal: true,
+          reverseZ: false,
         },
       ];
 
@@ -276,7 +307,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
         const res = await runFarPlaneCase(
           rhiDevice,
           device,
-          planePip,
+          spec.reverseZ ? planePipReverseZ : planePipStandardZ,
           gtaoPip,
           width,
           height,

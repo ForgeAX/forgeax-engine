@@ -4,7 +4,7 @@
   "private": true,
   "packageManager": "pnpm@12.15.0",
   "type": "module",
-  "description": "ForgeAX 最小工程模板",
+  "description": "ForgeAX minimal empty game template",
   "license": "Apache-2.0",
   "scripts": {
     "test": "vitest run",
@@ -12,11 +12,11 @@
   },
   "forgeax": {
     "metrics": {
-      "bundle-size": { "enabled": false, "reason": "模板构建由 SDK 验证器负责" },
-      "fps": { "enabled": false, "reason": "模板没有独立基准工作负载" },
-      "bench": { "enabled": false, "reason": "模板基线由 Engine 应用负责" },
-      "gate": { "enabled": false, "reason": "浏览器验收由 SDK 验证器负责" },
-      "spike-report": { "enabled": false, "reason": "模板不是 spike 应用" }
+      "bundle-size": { "enabled": false, "reason": "template bundle is verified by the Engine verifier" },
+      "fps": { "enabled": false, "reason": "template has no standalone benchmark workload" },
+      "bench": { "enabled": false, "reason": "template baseline is owned by Engine apps" },
+      "gate": { "enabled": false, "reason": "browser acceptance is owned by the Engine verifier" },
+      "spike-report": { "enabled": false, "reason": "not a spike app" }
     }
   },
   "dependencies": { "@forgeax/engine": "workspace:*" },

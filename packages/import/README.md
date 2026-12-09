@@ -443,7 +443,7 @@ flowchart LR
 
 ### ScriptablePack build bridge
 
-`buildScriptablePack` decorates a host-provided Asset snapshot source with the ordinary `AssetReader`. Each GUID is fixed to one generation/digest and cloned for the current Build. The adapter validates the exact output-key/kind closure, stamps descriptor identity, dispatches each Asset to the reusable `AssetOutputProducerRegistry`, and derives external usage from actual reads plus serialized refs. Scene output uses the source definition's neutral `sceneComponents` schema; it never consults a global ECS component registry.
+`buildScriptablePack` decorates a host-provided Asset snapshot source with the ordinary `AssetReader`. Each GUID is fixed to one generation/digest and cloned for the current Build. The adapter validates the exact output-key/kind closure, stamps descriptor identity, dispatches each Asset to the reusable `AssetOutputProducerRegistry`, and derives external usage from actual reads plus serialized refs. Scene output pre-registers built-in Engine ECS component schemas (`BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS`) and extends them with the source definition's `sceneComponents` for custom components; it never consults a mutable runtime ECS world registry.
 
 | Derived usage | Input fingerprint | Runtime ref |
 |:--|:--|:--|

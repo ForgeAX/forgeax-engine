@@ -1,11 +1,6 @@
-import type { RhiAdapter, RhiDevice } from '@forgeax/engine-rhi';
-import { ok } from '@forgeax/engine-types';
-import { describe, expect, it, vi } from 'vitest';
-import {
-  deriveDeviceFeatureAdmission,
-  inspectDeviceCapabilities,
-  isTimestampQueryAdmitted,
-} from '../assembly/device-feature-admission.js';
+import type { RhiAdapter } from '@forgeax/engine-rhi';
+import { describe, expect, it } from 'vitest';
+import { deriveDeviceFeatureAdmission } from '../assembly/device-feature-admission.js';
 
 function adapter(
   features: string[],
@@ -15,13 +10,6 @@ function adapter(
     features: new Set(features) as RhiAdapter['features'],
     ...(limits === undefined ? {} : { limits }),
   };
-}
-
-function deviceCaps(
-  timestampQuery: boolean,
-  timestampPeriodNanoseconds: number | null,
-): Pick<RhiDevice['caps'], 'timestampQuery' | 'timestampPeriodNanoseconds'> {
-  return { timestampQuery, timestampPeriodNanoseconds };
 }
 
 describe('shared device feature admission', () => {
@@ -170,152 +158,11 @@ describe('shared device feature admission', () => {
     });
   });
 
-  it('requires both device capability and a finite positive period before admission', () => {
-    expect(isTimestampQueryAdmitted(deviceCaps(true, 1))).toBe(true);
-    expect(isTimestampQueryAdmitted(deviceCaps(false, 1))).toBe(false);
-    expect(isTimestampQueryAdmitted(deviceCaps(true, null))).toBe(false);
-    expect(isTimestampQueryAdmitted(deviceCaps(true, Number.NaN))).toBe(false);
-    expect(isTimestampQueryAdmitted(deviceCaps(true, 0))).toBe(false);
-  });
-
   it('derives byte-identical initial and recovery request descriptors', () => {
     const supported = adapter(['texture-compression-etc2', 'timestamp-query']);
 
     expect(deriveDeviceFeatureAdmission(supported)).toEqual(
       deriveDeviceFeatureAdmission(supported),
     );
-  });
-});
-
-describe('actual renderer device inspection', () => {
-  const info = (isFallbackAdapter: unknown = false) => ({
-    vendor: 'actual-vendor',
-    architecture: 'actual-architecture',
-    device: 'actual-device',
-    description: 'actual-description',
-    isFallbackAdapter,
-  });
-  const fixture = (adapterInfo: unknown) => {
-    const operations = {
-      requestAdapter: vi.fn(),
-      requestDevice: vi.fn(),
-      submit: vi.fn(),
-      probe: vi.fn(),
-    };
-    operations.requestAdapter.mockResolvedValue({ requestDevice: operations.requestDevice });
-    const nativeDevice = vi.fn(() =>
-      ok({ adapterInfo, queue: { submit: operations.submit } } as unknown as GPUDevice),
-    );
-    const device = {
-      caps: { backendKind: 'webgpu' },
-      limits: { maxTextureDimension2D: 8192 },
-      nativeDevice,
-      queue: { submit: operations.submit },
-      probeTextureFormatCapability: operations.probe,
-    } as unknown as RhiDevice;
-    return { device, nativeDevice, operations };
-  };
-
-  it.each([
-    false,
-    true,
-  ])('copies the actual native fallback flag %s without requesting GPU work', (fallback) => {
-    const original = info(fallback);
-    const { device, nativeDevice, operations } = fixture(original);
-    vi.stubGlobal('navigator', { gpu: { requestAdapter: operations.requestAdapter } });
-    try {
-      const snapshot = inspectDeviceCapabilities(device, 7).deviceInfo;
-      expect(snapshot).toEqual({ deviceGeneration: 7, adapterInfo: original });
-      expect(nativeDevice).toHaveBeenCalledOnce();
-      for (const operation of Object.values(operations)) expect(operation).not.toHaveBeenCalled();
-      original.vendor = 'later';
-      expect(snapshot?.adapterInfo?.vendor).toBe('actual-vendor');
-      expect(Object.isFrozen(snapshot)).toBe(true);
-      expect(Object.isFrozen(snapshot?.adapterInfo)).toBe(true);
-      expect(structuredClone(snapshot)).toEqual(snapshot);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it.each([
-    undefined,
-    null,
-    'false',
-    0,
-  ])('keeps an unavailable fallback flag %s unknown', (fallback) => {
-    const original = info();
-    Object.assign(original, { isFallbackAdapter: fallback });
-    const { device } = fixture(original);
-    expect(inspectDeviceCapabilities(device, 3).deviceInfo?.adapterInfo).toEqual({
-      ...original,
-      isFallbackAdapter: null,
-    });
-  });
-
-  it.each([
-    undefined,
-    null,
-    {},
-    { vendor: 42 },
-  ])('reports incomplete native adapter information %j as unavailable', (adapterInfo) => {
-    const { device } = fixture(adapterInfo);
-    expect(inspectDeviceCapabilities(device, 4).deviceInfo).toEqual({
-      deviceGeneration: 4,
-      adapterInfo: null,
-    });
-  });
-
-  it('reports unavailable or throwing native access without changing device capabilities', () => {
-    for (const nativeDevice of [
-      () => ({ ok: false }),
-      () => {
-        throw new Error('native access');
-      },
-      () =>
-        ok(
-          Object.defineProperty({}, 'adapterInfo', {
-            get() {
-              throw new Error('native info');
-            },
-          }),
-        ),
-      () =>
-        ok({
-          adapterInfo: Object.defineProperty(info(), 'isFallbackAdapter', {
-            get() {
-              throw new Error('fallback info');
-            },
-          }),
-        }),
-    ]) {
-      const { device } = fixture(info());
-      Object.assign(device, { nativeDevice });
-      const snapshot = inspectDeviceCapabilities(device, 6);
-      expect(snapshot.deviceInfo).toEqual({ deviceGeneration: 6, adapterInfo: null });
-      expect(snapshot.capabilities.backendKind).toBe('webgpu');
-      expect(snapshot.limits.maxTextureDimension2D).toBe(8192);
-    }
-  });
-
-  it('does not read native adapter information when its field is not selected', () => {
-    const { device, nativeDevice } = fixture(info());
-    const snapshot = inspectDeviceCapabilities(device, 5, false);
-    expect(snapshot).not.toHaveProperty('deviceInfo');
-    expect(nativeDevice).not.toHaveBeenCalled();
-  });
-
-  it('reads the current device and generation instead of retaining previous-generation facts', () => {
-    const old = fixture(info(true));
-    const replacement = fixture({ ...info(false), device: 'replacement-device' });
-    const previous = inspectDeviceCapabilities(old.device, 8).deviceInfo;
-    const current = inspectDeviceCapabilities(replacement.device, 9).deviceInfo;
-    expect(previous?.deviceGeneration).toBe(8);
-    expect(previous?.adapterInfo?.isFallbackAdapter).toBe(true);
-    expect(current?.deviceGeneration).toBe(9);
-    expect(current?.adapterInfo?.device).toBe('replacement-device');
-    expect(current?.adapterInfo?.isFallbackAdapter).toBe(false);
-    expect(old.nativeDevice).toHaveBeenCalledOnce();
-    expect(replacement.nativeDevice).toHaveBeenCalledOnce();
   });
 });

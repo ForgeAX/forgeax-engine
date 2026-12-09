@@ -89,6 +89,7 @@ fn map_gpu_format_to_basis(target_format: &str) -> Result<(u32, Option<u8>), Str
         "bc5-rg-unorm" => Ok((5, None)),                           // cTFBC5_RG
         "bc4-r-unorm" => Ok((4, None)),                            // cTFBC4_R
         "bc6h-rgb-ufloat" => Ok((22, None)),                       // cTFBC6H
+        "etc2-rgb8unorm" | "etc2-rgb8unorm-srgb" => Ok((0, None)), // cTFETC1_RGB
         "etc2-rgba8unorm" | "etc2-rgba8unorm-srgb" => Ok((1, None)), // cTFETC2_RGBA
         "eac-r11unorm" => Ok((20, None)),                          // cTFETC2_EAC_R11
         "eac-rg11unorm" => Ok((21, None)),                         // cTFETC2_EAC_RG11

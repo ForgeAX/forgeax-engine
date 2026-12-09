@@ -52,11 +52,12 @@ for (const helper of ['sampleIblRadiance', 'samplePmrem']) {
 if (countCallSites(lighting, 'sampleStandardReflectionRadiance') !== 3) {
   failures.push('standard-lighting.wgsl must share selected radiance between base and clearcoat');
 }
-// Nonlinear dielectric/metal scattering is evaluated before metalness mixing;
+// Nonlinear dielectric/metal scattering is evaluated before metalness mixing
+// (plus dielectric refraction Fresnel in standardRefraction);
 // radiance selection must not reintroduce a material response inside sampling.
-if (countCallSites(lighting, 'environmentScatteringFromDfg') !== 2) {
+if (countCallSites(lighting, 'environmentScatteringFromDfg') !== 3) {
   failures.push(
-    'standard-lighting.wgsl must evaluate dielectric and metallic scattering separately',
+    'standard-lighting.wgsl must evaluate dielectric, metallic, and refraction scattering separately',
   );
 }
 

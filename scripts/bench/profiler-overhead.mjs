@@ -227,7 +227,7 @@ async function createWorkload() {
     import('@forgeax/engine-render'),
     import('@forgeax/engine-ecs'),
     import('@forgeax/engine-app'),
-    import('@forgeax/engine-rhi-null'),
+    import('@forgeax/engine-rhi-debug/null-adapter'),
     import('@forgeax/engine-runtime'),
     import('@forgeax/engine-profiler'),
     import('@forgeax/engine-scene'),

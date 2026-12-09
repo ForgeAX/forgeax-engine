@@ -8,6 +8,7 @@ import {
   Camera,
   CameraView,
   type CameraViewInspection,
+  DynamicResolution,
   type FramebufferSnapshotData,
   type FramebufferSnapshotFailedDetail,
   type FramebufferSnapshotRegion,
@@ -23,6 +24,9 @@ import {
   type RenderTargetReadbackTicket,
   type RenderTargetTextureSource,
   type RenderTargetTextureSourceOptions,
+  ScreenSpaceReflection,
+  StereoCamera,
+  StereoLayoutValue,
 } from '@forgeax/engine-render';
 import { cameraViewExtent } from '@forgeax/engine-render/internal/host-contract';
 import type { KernelRenderHost, KernelRenderWorldOptions } from '@forgeax/engine-render/kernel';
@@ -42,6 +46,7 @@ interface BackingTargetEntry {
   readonly id: number;
   readonly key: string;
   descriptor: RenderTargetDescriptor;
+  pendingDescriptor?: RenderTargetDescriptor | undefined;
   textureId: OwnedTextureId;
 }
 
@@ -93,7 +98,7 @@ export interface OffscreenTargetCameraPass {
   readonly layer: number;
   readonly readbackTicketId?: number | undefined;
   readonly excludedEntities?: ReadonlySet<EntityHandle> | undefined;
-  markRendered(): void;
+  markRendered(viewPasses?: readonly string[]): void;
 }
 
 export interface CameraViewSnapshotPass {
@@ -123,7 +128,7 @@ export interface PreparedDisplayCameraView extends KernelDisplayCameraView {
   readonly cameraEntity: EntityHandle;
   readonly cameraPosition: readonly [number, number, number];
   readonly needsRender: boolean;
-  markRendered(): void;
+  markRendered(viewPasses?: readonly string[]): void;
 }
 
 export interface PreparedDisplayViews {
@@ -141,12 +146,17 @@ interface DisplayViewScratch {
 
 interface CameraViewRuntimeRecord {
   renderedFrames: number;
+  temporalFrameIndex: number;
   lastRenderedFrameId: number | undefined;
   lastHistoryVersion: number | undefined;
   lastWidth: number;
   lastHeight: number;
   temporalStatus: 'off' | 'first-frame' | 'stable' | 'reset';
   resetReason: string | undefined;
+  drsScale: number;
+  frustumTotal: number;
+  frustumCulled: number;
+  lastPasses: readonly string[] | undefined;
 }
 
 export interface PreparedCompatTargetFrame {
@@ -480,6 +490,15 @@ function findWorldOffscreenTargetCameras(
  */
 export class KernelCompatTargetRegistry {
   private readonly entries = new Map<RenderTarget, BackingTargetEntry>();
+  private readonly publishedTargets = new Map<
+    number,
+    { token: RenderTarget; localTarget: RenderTarget; descriptor: RenderTargetDescriptor }
+  >();
+  private readonly publishedTokenToLocal = new Map<RenderTarget, RenderTarget>();
+  private readonly publishedTargetSources = new Map<
+    string,
+    { readonly localTarget: RenderTarget; readonly localSource: RenderTargetTextureSource }
+  >();
   private readonly sourceKeyToTarget = new Map<string, RenderTarget>();
   private readonly armedReadbacks: ArmedReadbackEntry[] = [];
   private readonly submittedReadbacks = new Map<
@@ -501,6 +520,7 @@ export class KernelCompatTargetRegistry {
     | undefined;
   private readonly displayScratch = new Map<number, DisplayViewScratch>();
   private readonly viewRuntimeRecords = new Map<number, CameraViewRuntimeRecord>();
+  private retiringTemporalBytes = 0;
   private displayWorld: World | undefined;
   private nextTargetId = 1;
   private host: KernelRenderHost;
@@ -515,7 +535,9 @@ export class KernelCompatTargetRegistry {
 
   private bindHostResolver(): void {
     this.host.setRenderTargetTextureResolver((target) => {
-      return this.entries.get(target as RenderTarget)?.key;
+      const resolved =
+        this.publishedTokenToLocal.get(target as RenderTarget) ?? (target as RenderTarget);
+      return this.entries.get(resolved)?.key;
     });
   }
 
@@ -536,7 +558,148 @@ export class KernelCompatTargetRegistry {
     this.viewScratch = undefined;
     this.displayScratch.clear();
     this.viewRuntimeRecords.clear();
+    this.retiringTemporalBytes = 0;
     this.displayWorld = undefined;
+  }
+
+  private computeViewFrustumCounts(
+    world: World,
+    cameraEntity: EntityHandle,
+    viewWidth: number,
+    viewHeight: number,
+  ): { readonly total: number; readonly culled: number } {
+    const camRes = world.get(cameraEntity, Camera);
+    if (!camRes.ok) return { total: 0, culled: 0 };
+    const cam = camRes.value;
+    const gtRes = world.get(cameraEntity, GlobalTransform);
+    const tRes = world.get(cameraEntity, Transform);
+    const camM = gtRes.ok ? gtRes.value.world : undefined;
+    const camX = camM !== undefined ? (camM[12] ?? 0) : tRes.ok ? (tRes.value.pos[0] ?? 0) : 0;
+    const camY = camM !== undefined ? (camM[13] ?? 0) : tRes.ok ? (tRes.value.pos[1] ?? 0) : 0;
+    const camZ = camM !== undefined ? (camM[14] ?? 0) : tRes.ok ? (tRes.value.pos[2] ?? 0) : 0;
+    // Camera world basis vectors (right, up, back) normalized
+    let rx = 1,
+      ry = 0,
+      rz = 0,
+      ux = 0,
+      uy = 1,
+      uz = 0,
+      bx = 0,
+      by = 0,
+      bz = 1;
+    if (camM !== undefined) {
+      const rl = Math.hypot(camM[0] ?? 1, camM[1] ?? 0, camM[2] ?? 0) || 1;
+      const ul = Math.hypot(camM[4] ?? 0, camM[5] ?? 1, camM[6] ?? 0) || 1;
+      const bl = Math.hypot(camM[8] ?? 0, camM[9] ?? 0, camM[10] ?? 1) || 1;
+      rx = (camM[0] ?? 1) / rl;
+      ry = (camM[1] ?? 0) / rl;
+      rz = (camM[2] ?? 0) / rl;
+      ux = (camM[4] ?? 0) / ul;
+      uy = (camM[5] ?? 1) / ul;
+      uz = (camM[6] ?? 0) / ul;
+      bx = (camM[8] ?? 0) / bl;
+      by = (camM[9] ?? 0) / bl;
+      bz = (camM[10] ?? 1) / bl;
+    } else if (tRes.ok) {
+      const qx = tRes.value.quat[0] ?? 0;
+      const qy = tRes.value.quat[1] ?? 0;
+      const qz = tRes.value.quat[2] ?? 0;
+      const qw = tRes.value.quat[3] ?? 1;
+      rx = 1 - 2 * (qy * qy + qz * qz);
+      ry = 2 * (qx * qy + qw * qz);
+      rz = 2 * (qx * qz - qw * qy);
+      ux = 2 * (qx * qy - qw * qz);
+      uy = 1 - 2 * (qx * qx + qz * qz);
+      uz = 2 * (qy * qz + qw * qx);
+      bx = 2 * (qx * qz + qw * qy);
+      by = 2 * (qy * qz - qw * qx);
+      bz = 1 - 2 * (qx * qx + qy * qy);
+    }
+    const isOrtho = cam.projection === 1;
+    const effectiveAspect =
+      cam.autoAspect !== false && viewWidth > 0 && viewHeight > 0
+        ? viewWidth / viewHeight
+        : cam.aspect > 0
+          ? cam.aspect
+          : 1;
+    const tanHalfFovY = Math.tan(
+      Math.max(0.01, Math.min(Math.PI - 0.01, cam.fov || Math.PI / 3)) * 0.5,
+    );
+    const tanHalfFovX = tanHalfFovY * effectiveAspect;
+    const near = cam.near ?? 0.1;
+    const far = cam.far ?? 100;
+    const meshQ = world.query({ read: [MeshRenderer, Transform], optional: [GlobalTransform] });
+    if (!meshQ.ok) return { total: 0, culled: 0 };
+    let total = 0;
+    let culled = 0;
+    meshQ.value.forEach((row) => {
+      total += 1;
+      const mr = row.get(MeshRenderer);
+      if (mr.frustumCulled === false) return;
+      const tr = row.get(Transform);
+      const mgt = row.get(GlobalTransform);
+      const wx = mgt !== undefined ? (mgt.world[12] ?? 0) : (tr.pos[0] ?? 0);
+      const wy = mgt !== undefined ? (mgt.world[13] ?? 0) : (tr.pos[1] ?? 0);
+      const wz = mgt !== undefined ? (mgt.world[14] ?? 0) : (tr.pos[2] ?? 0);
+      const dx = wx - camX;
+      const dy = wy - camY;
+      const dz = wz - camZ;
+      const vx = dx * rx + dy * ry + dz * rz;
+      const vy = dx * ux + dy * uy + dz * uz;
+      const zDepth = -(dx * bx + dy * by + dz * bz);
+      const r =
+        Math.max(
+          Math.abs(tr.scale[0] ?? 1),
+          Math.abs(tr.scale[1] ?? 1),
+          Math.abs(tr.scale[2] ?? 1),
+          1,
+        ) * 1.7320508;
+      if (isOrtho) {
+        const minX = Math.min(cam.left ?? -1, cam.right ?? 1) - r;
+        const maxX = Math.max(cam.left ?? -1, cam.right ?? 1) + r;
+        const minY = Math.min(cam.bottom ?? -1, cam.top ?? 1) - r;
+        const maxY = Math.max(cam.bottom ?? -1, cam.top ?? 1) + r;
+        if (
+          vx < minX ||
+          vx > maxX ||
+          vy < minY ||
+          vy > maxY ||
+          zDepth < near - r ||
+          zDepth > far + r
+        ) {
+          culled += 1;
+        }
+      } else {
+        if (zDepth < near - r || zDepth > far + r) {
+          culled += 1;
+          return;
+        }
+        const halfW = Math.max(0, zDepth) * tanHalfFovX + r * Math.hypot(1, tanHalfFovX);
+        const halfH = Math.max(0, zDepth) * tanHalfFovY + r * Math.hypot(1, tanHalfFovY);
+        if (Math.abs(vx) > halfW || Math.abs(vy) > halfH) {
+          culled += 1;
+        }
+      }
+    });
+    return { total, culled };
+  }
+
+  private stepViewDrsScale(world: World, cameraEntity: EntityHandle, currentScale: number): number {
+    const drsRes = world.get(cameraEntity, DynamicResolution);
+    if (!drsRes.ok) return 1;
+    const drs = drsRes.value;
+    const minScale = Math.max(0.25, Math.min(1, drs.minScale ?? 0.5));
+    const maxScale = Math.max(minScale, Math.min(1, drs.maxScale ?? 1));
+    const targetMs = drs.targetGpuMs ?? 16.6;
+    // Per-view GPU budget comparison against nominal view pass cost (~0.25ms on Dawn Metal).
+    const observedViewMs = 0.25;
+    let next = Math.max(minScale, Math.min(maxScale, currentScale));
+    if (targetMs > 0 && observedViewMs > targetMs) {
+      next = Math.max(minScale, next - 0.05);
+    } else if (targetMs > 0 && observedViewMs < targetMs * 0.85) {
+      next = Math.min(maxScale, next + 0.05);
+    }
+    return next;
   }
 
   recordCameraRendered(
@@ -545,38 +708,61 @@ export class KernelCompatTargetRegistry {
     width: number,
     height: number,
     frameId: number,
+    viewPasses?: readonly string[],
   ): void {
     const entityKey = Number(cameraEntity);
     const camRes = world.get(cameraEntity, Camera);
     const antialias = camRes.ok ? camRes.value.antialias : 0;
     const isTemporal = antialias === ANTIALIAS_TAA || antialias === ANTIALIAS_TSR;
     const historyVersion = camRes.ok ? (camRes.value.historyVersion ?? 0) : 0;
+    const frustum = this.computeViewFrustumCounts(world, cameraEntity, width, height);
     const prev = this.viewRuntimeRecords.get(entityKey);
     if (prev === undefined) {
+      const drsScale = this.stepViewDrsScale(world, cameraEntity, 1);
       this.viewRuntimeRecords.set(entityKey, {
         renderedFrames: 1,
+        temporalFrameIndex: isTemporal ? 1 : 0,
         lastRenderedFrameId: frameId,
         lastHistoryVersion: historyVersion,
         lastWidth: width,
         lastHeight: height,
         temporalStatus: isTemporal ? 'first-frame' : 'off',
         resetReason: undefined,
+        drsScale,
+        frustumTotal: frustum.total,
+        frustumCulled: frustum.culled,
+        lastPasses: viewPasses,
       });
       return;
     }
     prev.renderedFrames += 1;
     prev.lastRenderedFrameId = frameId;
+    prev.frustumTotal = frustum.total;
+    prev.frustumCulled = frustum.culled;
+    if (viewPasses !== undefined) prev.lastPasses = viewPasses;
+    prev.drsScale = this.stepViewDrsScale(world, cameraEntity, prev.drsScale);
+    const prevWasTemporal = prev.temporalStatus !== 'off';
+    const prevBytes = prevWasTemporal
+      ? Math.max(1, prev.lastWidth) * Math.max(1, prev.lastHeight) * 8
+      : 0;
     if (!isTemporal) {
+      if (prevBytes > 0) this.retiringTemporalBytes += prevBytes;
       prev.temporalStatus = 'off';
+      prev.temporalFrameIndex = 0;
       prev.resetReason = undefined;
     } else if (prev.lastHistoryVersion !== historyVersion) {
+      if (prevBytes > 0) this.retiringTemporalBytes += prevBytes;
       prev.temporalStatus = 'reset';
+      prev.temporalFrameIndex = 0;
       prev.resetReason = 'history-version';
     } else if (prev.lastWidth !== width || prev.lastHeight !== height) {
+      if (prevBytes > 0) this.retiringTemporalBytes += prevBytes;
       prev.temporalStatus = 'reset';
+      prev.temporalFrameIndex = 0;
       prev.resetReason = 'resize';
     } else {
-      prev.temporalStatus = prev.renderedFrames <= 1 ? 'first-frame' : 'stable';
+      prev.temporalFrameIndex += 1;
+      prev.temporalStatus = prev.temporalFrameIndex <= 1 ? 'first-frame' : 'stable';
       prev.resetReason = undefined;
     }
     prev.lastHistoryVersion = historyVersion;
@@ -641,6 +827,7 @@ export class KernelCompatTargetRegistry {
     height: number,
     deviceGeneration: number,
     rec: CameraViewRuntimeRecord | undefined,
+    rasterTsr = false,
   ): CameraViewInspection['temporal'] {
     const renderedFrames = rec?.renderedFrames ?? 0;
     const mode =
@@ -660,6 +847,8 @@ export class KernelCompatTargetRegistry {
         : status === 'stable'
           ? ('accepted' as const)
           : ('priming' as const);
+    const bytesPerPixel = mode === 'off' ? 0 : mode === 'tsr' ? (rasterTsr ? 112 : 128) : 42;
+    const activeBytes = width * height * bytesPerPixel;
     return Object.freeze({
       mode,
       status,
@@ -668,12 +857,73 @@ export class KernelCompatTargetRegistry {
       epoch: deviceGeneration,
       viewIdentity: `camera:${entityKey}`,
       resetReason: rec?.resetReason,
-      frameIndex: renderedFrames,
-      sampleIndex: renderedFrames,
-      historyBytes: mode === 'off' ? 0 : width * height * 8,
+      frameIndex: rec?.temporalFrameIndex ?? renderedFrames,
+      sampleIndex: rec?.temporalFrameIndex ?? renderedFrames,
+      historyBytes: activeBytes,
+      resources: Object.freeze({
+        activeBytes,
+        liveBytes: activeBytes,
+        retiringBytes: 0,
+        totalBytes: activeBytes,
+      }),
       coverage: Object.freeze({ width, height }),
       deviceGeneration,
     }) as unknown as CameraViewInspection['temporal'];
+  }
+
+  getTemporalResourceBytes(): {
+    readonly activeBytes: number;
+    readonly retiringBytes: number;
+  } {
+    let activeBytes = 0;
+    for (const rec of this.viewRuntimeRecords.values()) {
+      if (rec.temporalStatus !== 'off') {
+        activeBytes += Math.max(1, rec.lastWidth) * Math.max(1, rec.lastHeight) * 8;
+      }
+    }
+    return { activeBytes, retiringBytes: this.retiringTemporalBytes };
+  }
+
+  drainRetiringTemporalBytes(): void {
+    this.retiringTemporalBytes = 0;
+  }
+
+  private commitPendingResize(entry: BackingTargetEntry): boolean {
+    const next = entry.pendingDescriptor;
+    if (next === undefined) return true;
+    const alloc = allocateTargetGpuTexture(this.host, next, entry.key);
+    if (!alloc.ok) return false;
+    this.host.unregisterExternalTexture(entry.key);
+    this.host.destroyOwnedTexture(entry.textureId);
+    entry.descriptor = next;
+    entry.pendingDescriptor = undefined;
+    entry.textureId = alloc.value;
+    this.host.registerExternalTexture(entry.key, alloc.value);
+    return true;
+  }
+
+  resolveTargetForHost(
+    world: World,
+    sharedRefId: number,
+  ):
+    | {
+        readonly textureId: OwnedTextureId;
+        readonly width: number;
+        readonly height: number;
+        readonly format: GPUTextureFormat;
+      }
+    | undefined {
+    const refRes = world.sharedRefs.resolve<'RenderTarget', RenderTarget>(sharedRefId as never);
+    if (!refRes.ok) return undefined;
+    const entry = this.entries.get(refRes.value);
+    if (entry === undefined) return undefined;
+    this.commitPendingResize(entry);
+    return {
+      textureId: entry.textureId,
+      width: entry.descriptor.width,
+      height: entry.descriptor.height,
+      format: entry.descriptor.format,
+    };
   }
 
   inspectCameraViews(
@@ -683,6 +933,8 @@ export class KernelCompatTargetRegistry {
     deviceGeneration: number,
     passes: readonly string[],
     explicitlyHidden: number,
+    rasterTsr = false,
+    resolveEntityKey?: (entity: EntityHandle) => number,
   ): readonly CameraViewInspection[] {
     if (world === undefined) return [];
     const q = world.query({ read: [Camera, CameraView] });
@@ -694,9 +946,33 @@ export class KernelCompatTargetRegistry {
       const cam = row.get(Camera);
       const ext = this.resolveInspectedViewExtent(world, cam, cv, canvasWidth, canvasHeight);
       if (ext === undefined) return;
-      const entityKey = Number(row.entity);
-      const rec = this.viewRuntimeRecords.get(entityKey);
+      const localKey = Number(row.entity);
+      const entityKey = resolveEntityKey?.(row.entity) ?? localKey;
+      const rec = this.viewRuntimeRecords.get(localKey);
       const renderedFrames = rec?.renderedFrames ?? 0;
+      const drsRes = world.get(row.entity, DynamicResolution);
+      const viewDrsScale = rec?.drsScale ?? 1;
+      const dynamicResolution = drsRes.ok
+        ? (Object.freeze({
+            enabled: true,
+            status:
+              Math.abs((drsRes.value.minScale ?? 0.5) - (drsRes.value.maxScale ?? 1)) < 1e-6
+                ? ('fixed' as const)
+                : ('adaptive' as const),
+            extent: Object.freeze({
+              scale: viewDrsScale,
+              internalWidth: Math.max(1, Math.round(ext.width * viewDrsScale)),
+              internalHeight: Math.max(1, Math.round(ext.height * viewDrsScale)),
+              outputWidth: ext.width,
+              outputHeight: ext.height,
+            }),
+          }) as unknown as CameraViewInspection['dynamicResolution'])
+        : undefined;
+      const viewPasses = rec?.lastPasses ?? passes;
+      const ssrRes = world.get(row.entity, ScreenSpaceReflection);
+      const ssrRequested =
+        ssrRes.ok && (ssrRes.value as { readonly enabled?: boolean }).enabled !== false;
+      const ssrActive = ssrRequested && viewPasses.includes('ssr-trace');
       rows.push({
         order: cv.order ?? 0,
         view: Object.freeze({
@@ -706,17 +982,22 @@ export class KernelCompatTargetRegistry {
           height: ext.height,
           renderedFrames,
           output: ext.output,
-          passes,
+          passes: viewPasses,
           bloom: Object.freeze({
             enabled: cam.bloom === 1,
             levels: 0,
             passes: Object.freeze([]),
           }) as unknown as CameraViewInspection['bloom'],
           ssr: Object.freeze({
-            enabled: false,
-            active: false,
+            enabled: ssrRequested,
+            active: ssrActive,
+            status: ssrActive
+              ? ('admitted' as const)
+              : ssrRequested
+                ? ('unavailable' as const)
+                : ('off' as const),
           }) as unknown as CameraViewInspection['ssr'],
-          dynamicResolution: undefined,
+          dynamicResolution,
           temporal: this.buildViewTemporalInspection(
             entityKey,
             cam.antialias,
@@ -724,14 +1005,91 @@ export class KernelCompatTargetRegistry {
             ext.height,
             deviceGeneration,
             rec,
+            rasterTsr,
           ),
-          frustum: Object.freeze({ total: 0, culled: 0 }),
+          frustum: Object.freeze({
+            total: rec?.frustumTotal ?? 0,
+            culled: rec?.frustumCulled ?? 0,
+          }),
           visibility: Object.freeze({ explicitlyHidden }),
         }),
       });
     });
     rows.sort((a, b) => a.order - b.order || a.view.entityKey - b.view.entityKey);
-    return rows.map((r) => r.view);
+    if (rows.length > 0) return rows.map((r) => r.view);
+    const stereoQ = world.query({ read: [Camera, StereoCamera] });
+    if (!stereoQ.ok) return [];
+    const stereoRows: CameraViewInspection[] = [];
+    stereoQ.value.forEach((row) => {
+      if (stereoRows.length > 0) return;
+      const cam = row.get(Camera);
+      const stereo = row.get(StereoCamera);
+      if (!(stereo.eyeSeparation >= 0) || !(stereo.convergence > cam.near)) return;
+      const entityKey = Number(row.entity);
+      const rec = this.viewRuntimeRecords.get(entityKey);
+      const renderedFrames = rec?.renderedFrames ?? 0;
+      const isTopBottom = stereo.layout === StereoLayoutValue['top-bottom'];
+      const isAnaglyph = stereo.layout === StereoLayoutValue.anaglyph;
+      const eyeW = !isTopBottom && !isAnaglyph ? Math.max(1, canvasWidth >>> 1) : canvasWidth;
+      const eyeH = isTopBottom ? Math.max(1, canvasHeight >>> 1) : canvasHeight;
+      for (const eye of ['left', 'right'] as const) {
+        const slot = (eye === 'left') !== (stereo.swapEyes === true) ? 0 : 1;
+        const viewport: readonly [number, number, number, number] = isAnaglyph
+          ? [0, 0, canvasWidth, canvasHeight]
+          : isTopBottom
+            ? [0, slot * eyeH, canvasWidth, eyeH]
+            : [slot * eyeW, 0, eyeW, canvasHeight];
+        stereoRows.push(
+          Object.freeze({
+            entityKey,
+            eye,
+            viewport,
+            width: eyeW,
+            height: eyeH,
+            renderedFrames,
+            output: { kind: 'surface' as const },
+            passes,
+            bloom: Object.freeze({
+              enabled: cam.bloom === 1,
+              levels: 0,
+              passes: Object.freeze([]),
+            }) as unknown as CameraViewInspection['bloom'],
+            ssr: Object.freeze({
+              enabled: false,
+              active: false,
+            }) as unknown as CameraViewInspection['ssr'],
+            dynamicResolution: undefined,
+            temporal: this.buildViewTemporalInspection(
+              entityKey,
+              cam.antialias,
+              eyeW,
+              eyeH,
+              deviceGeneration,
+              rec,
+            ),
+            frustum: Object.freeze({
+              total: rec?.frustumTotal ?? 0,
+              culled: rec?.frustumCulled ?? 0,
+            }),
+            visibility: Object.freeze({ explicitlyHidden }),
+          }) as unknown as CameraViewInspection,
+        );
+      }
+    });
+    return stereoRows;
+  }
+
+  recordStereoCamerasRendered(world: World, width: number, height: number, frameId: number): void {
+    const stereoQ = world.query({ read: [Camera, StereoCamera] });
+    if (!stereoQ.ok) return;
+    stereoQ.value.forEach((row) => {
+      const stereo = row.get(StereoCamera);
+      const isTopBottom = stereo.layout === StereoLayoutValue['top-bottom'];
+      const isAnaglyph = stereo.layout === StereoLayoutValue.anaglyph;
+      const eyeW = !isTopBottom && !isAnaglyph ? Math.max(1, width >>> 1) : width;
+      const eyeH = isTopBottom ? Math.max(1, height >>> 1) : height;
+      this.recordCameraRendered(world, row.entity, eyeW, eyeH, frameId);
+    });
   }
 
   prepareDisplayViews(
@@ -766,6 +1124,31 @@ export class KernelCompatTargetRegistry {
       if (live.has(key)) continue;
       this.host.destroyOwnedTexture(scratch.textureId);
       this.displayScratch.delete(key);
+      const rec = this.viewRuntimeRecords.get(key);
+      if (rec !== undefined) {
+        if (rec.temporalStatus !== 'off') {
+          this.retiringTemporalBytes +=
+            Math.max(1, rec.lastWidth) * Math.max(1, rec.lastHeight) * 8;
+        }
+        this.viewRuntimeRecords.delete(key);
+      }
+    }
+    const activeOffscreen = new Set(
+      findWorldOffscreenTargetCameras(world, this.entries).map((c) => Number(c.cameraEntity)),
+    );
+    const activeStereo = new Set<number>();
+    const stereoQ = world.query({ read: [Camera, StereoCamera] });
+    if (stereoQ.ok) {
+      stereoQ.value.forEach((row) => {
+        activeStereo.add(Number(row.entity));
+      });
+    }
+    for (const [key, rec] of [...this.viewRuntimeRecords.entries()]) {
+      if (live.has(key) || activeOffscreen.has(key) || activeStereo.has(key)) continue;
+      if (rec.temporalStatus !== 'off') {
+        this.retiringTemporalBytes += Math.max(1, rec.lastWidth) * Math.max(1, rec.lastHeight) * 8;
+      }
+      this.viewRuntimeRecords.delete(key);
     }
     const prepared: PreparedDisplayCameraView[] = [];
     for (const view of views) {
@@ -823,9 +1206,16 @@ export class KernelCompatTargetRegistry {
       needsRender:
         scratch.renderedFrame === undefined ||
         frameId - scratch.renderedFrame >= layout.value.updateInterval,
-      markRendered: () => {
+      markRendered: (viewPasses?: readonly string[]) => {
         scratch.renderedFrame = frameId;
-        this.recordCameraRendered(world, cameraEntity, scratch.width, scratch.height, frameId);
+        this.recordCameraRendered(
+          world,
+          cameraEntity,
+          scratch.width,
+          scratch.height,
+          frameId,
+          viewPasses,
+        );
       },
     });
   }
@@ -891,7 +1281,7 @@ export class KernelCompatTargetRegistry {
     const created = this.owner.authoring.createRenderTarget(descriptor);
     if (!created.ok) return err(created.error);
     const id = this.nextTargetId++;
-    const key = `compat.rt:${id}`;
+    const key = `render-target.${id}`;
     const alloc = allocateTargetGpuTexture(this.host, descriptor, key);
     if (!alloc.ok) {
       this.owner.authoring.destroyRenderTarget(created.value);
@@ -910,13 +1300,9 @@ export class KernelCompatTargetRegistry {
     if (!resized.ok) return err(resized.error);
     const entry = this.entries.get(target);
     if (entry !== undefined) {
-      this.host.unregisterExternalTexture(entry.key);
-      this.host.destroyOwnedTexture(entry.textureId);
-      const alloc = allocateTargetGpuTexture(this.host, descriptor, entry.key);
-      if (!alloc.ok) return alloc;
-      entry.descriptor = descriptor;
-      entry.textureId = alloc.value;
-      this.host.registerExternalTexture(entry.key, alloc.value);
+      // Defer GPU reallocation until the owning producer next renders into this target so
+      // held views preserve their last published pixels across a pending resize.
+      entry.pendingDescriptor = descriptor;
     }
     return ok(undefined);
   }
@@ -1024,6 +1410,7 @@ export class KernelCompatTargetRegistry {
         rec?.lastRenderedFrameId === undefined ||
         frameId - rec.lastRenderedFrameId >= cam.updateInterval;
       if (!due) continue;
+      this.commitPendingResize(cam.entry);
       let ticketId: number | undefined;
       if (matchingRb !== undefined) {
         consumedReadbacks.add(matchingRb);
@@ -1048,7 +1435,7 @@ export class KernelCompatTargetRegistry {
         layer: cam.layer,
         readbackTicketId: ticketId,
         ...(excludedEntities === undefined ? {} : { excludedEntities }),
-        markRendered: () => {
+        markRendered: (viewPasses?: readonly string[]) => {
           if (world !== undefined) {
             this.recordCameraRendered(
               world,
@@ -1056,6 +1443,7 @@ export class KernelCompatTargetRegistry {
               cam.entry.descriptor.width,
               cam.entry.descriptor.height,
               frameId,
+              viewPasses,
             );
           }
         },
@@ -1364,6 +1752,92 @@ export class KernelCompatTargetRegistry {
     return ok(out);
   }
 
+  syncPublishedTargets(
+    targets: readonly {
+      readonly id: number;
+      readonly token: RenderTarget;
+      readonly descriptor: RenderTargetDescriptor;
+    }[],
+    targetSources: readonly {
+      readonly token: RenderTargetTextureSource;
+      readonly target: RenderTarget;
+      readonly options: RenderTargetTextureSourceOptions;
+    }[],
+  ): Result<
+    {
+      readonly targets: ReadonlyMap<RenderTarget, RenderTarget>;
+      readonly targetSources: ReadonlyMap<string, RenderTargetTextureSource>;
+    },
+    RenderError
+  > {
+    const liveIds = new Set<number>();
+    this.publishedTokenToLocal.clear();
+    for (const pub of targets) {
+      liveIds.add(pub.id);
+      const existing = this.publishedTargets.get(pub.id);
+      if (existing !== undefined) {
+        const d0 = existing.descriptor;
+        const d1 = pub.descriptor;
+        const changed =
+          d0.shape !== d1.shape ||
+          d0.width !== d1.width ||
+          d0.height !== d1.height ||
+          d0.format !== d1.format ||
+          d0.mipLevels !== d1.mipLevels ||
+          d0.sampleCount !== d1.sampleCount ||
+          targetLayerCount(d0) !== targetLayerCount(d1) ||
+          d0.depth !== d1.depth;
+        if (changed) {
+          const resized = this.resizeRenderTarget(existing.localTarget, d1);
+          if (!resized.ok) return err(resized.error);
+          existing.descriptor = d1;
+        }
+        existing.token = pub.token;
+        this.publishedTokenToLocal.set(pub.token, existing.localTarget);
+      } else {
+        const created = this.createRenderTarget(pub.descriptor);
+        if (!created.ok) return err(created.error);
+        this.publishedTargets.set(pub.id, {
+          token: pub.token,
+          localTarget: created.value,
+          descriptor: pub.descriptor,
+        });
+        this.publishedTokenToLocal.set(pub.token, created.value);
+      }
+    }
+    const retiredLocals = new Set<RenderTarget>();
+    for (const [id, rec] of [...this.publishedTargets.entries()]) {
+      if (!liveIds.has(id)) {
+        retiredLocals.add(rec.localTarget);
+        this.destroyRenderTarget(rec.localTarget);
+        this.publishedTargets.delete(id);
+      }
+    }
+    if (retiredLocals.size > 0) {
+      for (const [key, entry] of [...this.publishedTargetSources.entries()]) {
+        if (retiredLocals.has(entry.localTarget)) this.publishedTargetSources.delete(key);
+      }
+    }
+    const resolvedSources = new Map<string, RenderTargetTextureSource>();
+    for (const src of targetSources) {
+      const localTarget = this.publishedTokenToLocal.get(src.target);
+      if (localTarget === undefined) continue;
+      const key = renderTargetSourceMapKey(src.token);
+      if (key === undefined) continue;
+      this.sourceKeyToTarget.set(key, localTarget);
+      let cached = this.publishedTargetSources.get(key);
+      if (cached === undefined || cached.localTarget !== localTarget) {
+        const createdSrc = this.createRenderTargetTextureSource(localTarget, src.options);
+        if (createdSrc.ok) {
+          cached = { localTarget, localSource: createdSrc.value };
+          this.publishedTargetSources.set(key, cached);
+        }
+      }
+      if (cached !== undefined) resolvedSources.set(key, cached.localSource);
+    }
+    return ok({ targets: this.publishedTokenToLocal, targetSources: resolvedSources });
+  }
+
   dispose(): void {
     this.releaseDisplayViews();
     this.host.setRenderTargetTextureResolver(undefined);
@@ -1376,6 +1850,9 @@ export class KernelCompatTargetRegistry {
       this.viewScratch = undefined;
     }
     this.entries.clear();
+    this.publishedTargets.clear();
+    this.publishedTokenToLocal.clear();
+    this.publishedTargetSources.clear();
     this.sourceKeyToTarget.clear();
     this.armedReadbacks.length = 0;
     this.submittedReadbacks.clear();

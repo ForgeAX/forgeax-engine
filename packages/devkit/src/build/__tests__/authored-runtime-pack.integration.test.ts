@@ -35,14 +35,12 @@ const entry = `
 import { createApp } from '@forgeax/engine/app/browser';
 import { createCatalogSource } from '@forgeax/engine/assets-runtime';
 import { AssetGuid, definePackageId } from '@forgeax/engine/pack/source';
-import { rhi } from '@forgeax/engine/rhi-null';
 import { createRuntimePackOptions } from './runtime-packs.ts';
 
 globalThis.run = async () => {
   const guid = (key, owner = '${packageId}') => AssetGuid.format(AssetGuid.derive(definePackageId(owner), key));
   const manifest = 'data:application/json,' + encodeURIComponent(JSON.stringify({schemaVersion:'5.0.0',receipts:[],entryPoints:[],fragments:[],sources:{},entries:[],materialShaders:[]}));
   const opened = await createApp(document.querySelector('canvas'), {
-    rhi,
     assetCatalog: createCatalogSource({ entries: [] }),
     runtimePacks: await createRuntimePackOptions('authored-test'),
     pluginPrograms: {

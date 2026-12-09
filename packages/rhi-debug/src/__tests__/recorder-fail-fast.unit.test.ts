@@ -12,9 +12,9 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: stub RHI mock objects at test boundary
 // biome-ignore-all lint/style/noNonNullAssertion: test assertions on mock stubs guarded by expect
 
-import { createShaderModule } from '@forgeax/engine-rhi-null';
 import { describe, expect, it, vi } from 'vitest';
 import type { RhiDebugError } from '../errors';
+import { createShaderModule } from '../null-adapter/index';
 import { type DebugRhiInstance, wrap } from '../recorder';
 import type { HandleId } from '../types';
 import { recordedFrame } from './recorded-frame.fixture';

@@ -69,7 +69,6 @@ import {
   vec3,
   vec4,
 } from '@forgeax/engine/three/tsl';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
 
 function getDroppedBuckets(renderer: WebGPURenderer): number {
@@ -92,7 +91,6 @@ function createDirectRenderer(size: number): WebGPURenderer {
     forgeax: {
       mode: 'direct-kernel',
       headless: true,
-      backend: { rhi: webgpuRhi, createShaderModuleImmediate },
     },
   });
   renderer.setSize(size, size, false);

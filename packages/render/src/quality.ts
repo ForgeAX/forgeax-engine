@@ -1,17 +1,7 @@
-import type { ExtractedCloudLayer } from './cloud/extract';
 import { assertTextureMipSkip } from './device/texture-mip-skip';
 import { DEFAULT_STANDARD_PROFILE, resolveVolumetricFogProfile } from './pipeline/standard-profile';
 import type { RenderProfile } from './render-contract';
 import type { SsaoParameterConfig } from './ssao-config';
-
-export interface QualityLightRoster {
-  readonly directionalCsmConfig?:
-    | { readonly mapSize: number; readonly cascadeCount: number; readonly [key: string]: unknown }
-    | undefined;
-  readonly spot: readonly { readonly mapSize: number; readonly [key: string]: unknown }[];
-  readonly pointShadow: readonly { readonly mapSize: number; readonly [key: string]: unknown }[];
-  readonly [key: string]: unknown;
-}
 
 /** Appearance and topology requirements; work budgets belong to quality groups. */
 export const RENDERING_REQUIREMENT_KEYS = [
@@ -67,12 +57,13 @@ export function renderProfileForRequirements(requirements: RenderingRequirements
 }
 
 export type RenderQualityLevel = 'low' | 'medium' | 'high';
+type GlobalIlluminationQualityLevel = 'off' | RenderQualityLevel;
 export interface RenderQualityGroups {
   readonly resolution: RenderQualityLevel;
   readonly shadows: RenderQualityLevel;
   readonly ambientOcclusion: RenderQualityLevel;
   readonly reflections: RenderQualityLevel;
-  readonly globalIllumination: RenderQualityLevel;
+  readonly globalIllumination: GlobalIlluminationQualityLevel;
   readonly volumetrics: RenderQualityLevel;
   readonly textures: RenderQualityLevel;
   readonly shading: RenderQualityLevel;
@@ -211,14 +202,19 @@ export function renderProfileForQuality(
       depth: groups.volumetrics === 'high' ? fog.depth : 48,
       tileSize: fog.tileSize === 16 || groups.volumetrics === 'low' ? 16 : 4,
     },
-    ...(gi === undefined ? {} : { gi: resolveGiQuality(gi, groups.globalIllumination) }),
+    ...(gi === undefined
+      ? groups.globalIllumination === 'off'
+        ? { gi: { mode: 'off' as const } }
+        : {}
+      : { gi: resolveGiQuality(gi, groups.globalIllumination) }),
   };
 }
 
 function resolveGiQuality(
   gi: NonNullable<RenderProfile['gi']>,
-  level: RenderQualityLevel,
-): typeof gi {
+  level: GlobalIlluminationQualityLevel,
+): NonNullable<RenderProfile['gi']> {
+  if (level === 'off') return { mode: 'off' };
   if (level === 'high' || gi.mode === 'off') return gi;
   const maxRays = level === 'low' ? 1 : 2;
   const raysPerProbe = Math.min(gi.raysPerProbe ?? 2, maxRays) as 1 | 2 | 3 | 4;
@@ -230,74 +226,6 @@ export function textureMipSkipForQuality(
   limits?: RenderQualityLimits,
 ): number {
   return Math.max(level === 'low' ? 2 : level === 'medium' ? 1 : 0, limits?.textureMipSkip ?? 0);
-}
-
-/** Projection precedes cascade fitting and resource allocation; source facts stay untouched. */
-export function lightsForQuality<T extends QualityLightRoster>(
-  source: T,
-  budget: RenderQualityBudgets | undefined,
-): T {
-  if (budget === undefined || (budget.shadowMapSize === 0 && budget.shadowCascades >= 4))
-    return source;
-  const cap = (size: number) =>
-    budget.shadowMapSize === 0 ? size : Math.min(size, budget.shadowMapSize);
-  return {
-    ...source,
-    directionalCsmConfig:
-      source.directionalCsmConfig === undefined
-        ? undefined
-        : {
-            ...source.directionalCsmConfig,
-            mapSize: cap(source.directionalCsmConfig.mapSize),
-            cascadeCount: Math.min(source.directionalCsmConfig.cascadeCount, budget.shadowCascades),
-          },
-    spot: source.spot.map((light) => ({ ...light, mapSize: cap(light.mapSize) })),
-    pointShadow: source.pointShadow.map((light) => ({ ...light, mapSize: cap(light.mapSize) })),
-  };
-}
-
-/** Both cooked programs and sampled clouds consume the same view and shadow limits. */
-export function cloudForQuality(
-  layer: ExtractedCloudLayer | undefined,
-  budget: RenderQualityBudgets | undefined,
-): ExtractedCloudLayer | undefined {
-  if (
-    layer === undefined ||
-    budget === undefined ||
-    (budget.cloudShadowSamples === 0 && budget.cloudSampleScale === 1)
-  )
-    return layer;
-  const samples = (value: number) =>
-    budget.cloudShadowSamples === 0 ? value : Math.min(value, budget.cloudShadowSamples);
-  return {
-    ...layer,
-    ...(layer.status === 'analytic'
-      ? {}
-      : { viewSampleCountScale: Math.min(layer.viewSampleCountScale, budget.cloudSampleScale) }),
-    ...(layer.lighting === undefined
-      ? {}
-      : {
-          lighting: {
-            ...layer.lighting,
-            shadow: [
-              layer.lighting.shadow[0],
-              samples(layer.lighting.shadow[1]),
-              layer.lighting.shadow[2],
-            ] as const,
-          },
-        }),
-    ...(layer.shadowSettings === undefined
-      ? {}
-      : {
-          shadowSettings: {
-            ...layer.shadowSettings,
-            mapSamples: samples(layer.shadowSettings.mapSamples),
-          },
-        }),
-    ...(layer.shadowMap === undefined
-      ? {}
-      : { shadowMap: { ...layer.shadowMap, mapSamples: samples(layer.shadowMap.mapSamples) } }),
-  };
 }
 
 const BUDGET_KEYS = [

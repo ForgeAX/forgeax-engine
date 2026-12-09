@@ -9,8 +9,6 @@
 //   (3) shader-dist-bad                  -> check-shader-no-naga-in-dist.mjs
 //   (4) shader-naga-shim-bad             -> check-shader-no-naga-in-dist.mjs
 //                                           (legacy naga_wasm leakage class)
-//   (5) reverse-coupling-shader-compiler-bad -> check-concern-reverse-coupling.mjs
-//   (6) reverse-coupling-rhi-wgpu-bad        -> check-concern-reverse-coupling.mjs
 //   (7) happy                            -> all four gates exit 0
 //
 // Reference:
@@ -29,7 +27,6 @@ const scripts = {
   noNagaInDist: resolve(repoRoot, 'scripts/check-shader-no-naga-in-dist.mjs'),
   runtimeDeps: resolve(repoRoot, 'scripts/check-shader-runtime-deps.mjs'),
   noCompilerImport: resolve(repoRoot, 'scripts/check-shader-no-compiler-import.mjs'),
-  reverseCoupling: resolve(repoRoot, 'scripts/check-concern-reverse-coupling.mjs'),
 };
 
 interface RunResult {
@@ -83,22 +80,6 @@ describe('grep gates — fail-fast on banned patterns', () => {
     expect(r.stderr).toMatch(/AC-06 \(a\) FAIL/);
     expect(r.stderr).toMatch(/naga_wasm/);
   });
-
-  it('(5) reverse-coupling-shader-compiler-bad: shader-compiler imports rhi-wgpu -> exit 1', () => {
-    const root = resolve(fixturesDir, 'reverse-coupling-shader-compiler-bad');
-    const r = run(scripts.reverseCoupling, ['--root', root]);
-    expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/concern-reverse-coupling FAIL/);
-    expect(r.stderr).toMatch(/shader-compiler -> rhi-wgpu/);
-  });
-
-  it('(6) reverse-coupling-rhi-wgpu-bad: rhi-wgpu imports naga -> exit 1', () => {
-    const root = resolve(fixturesDir, 'reverse-coupling-rhi-wgpu-bad');
-    const r = run(scripts.reverseCoupling, ['--root', root]);
-    expect(r.status).toBe(1);
-    expect(r.stderr).toMatch(/concern-reverse-coupling FAIL/);
-    expect(r.stderr).toMatch(/rhi-wgpu -> naga/);
-  });
 });
 
 describe('grep gates — happy path (no violations)', () => {
@@ -123,11 +104,5 @@ describe('grep gates — happy path (no violations)', () => {
     const r = run(scripts.noNagaInDist, [distRoot]);
     expect(r.status).toBe(0);
     expect(r.stdout).toMatch(/AC-06 \(a\) OK/);
-  });
-
-  it('(7d) reverse-coupling gate: forward-direction deps -> exit 0', () => {
-    const r = run(scripts.reverseCoupling, ['--root', happyRoot]);
-    expect(r.status).toBe(0);
-    expect(r.stdout).toMatch(/concern-reverse-coupling OK/);
   });
 });

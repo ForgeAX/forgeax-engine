@@ -266,6 +266,14 @@ function validateNonFiniteAuditOptions(
   return ok(undefined);
 }
 
+function readJsonQuery<T>(
+  result: ReturnType<typeof rustMeshAuditVisibility>,
+): Result<T, ModelingError> {
+  if (!result.ok) return err(kernelErrorToModelingError(result.error));
+  if (!result.value.ok) return err(parseJsonErrorToModelingError(result.value.errorText));
+  return ok(JSON.parse(result.value.json) as T);
+}
+
 /** Run `auditVisibility` directly on a `RustEditMeshStore`. */
 export function rustStoreAuditVisibility(
   store: RustEditMeshStore,
@@ -281,10 +289,9 @@ export function rustStoreAuditVisibility(
   if (options?.minVisible !== undefined) payload.minVisible = options.minVisible;
   if (faces !== undefined) payload.faces = [...faces];
 
-  const res = rustMeshAuditVisibility(store.rustMesh, JSON.stringify(payload));
-  if (!res.ok) return err(kernelErrorToModelingError(res.error));
-  if (!res.value.ok) return err(parseJsonErrorToModelingError(res.value.errorText));
-  return ok(JSON.parse(res.value.json) as VisibilityAudit);
+  return readJsonQuery<VisibilityAudit>(
+    rustMeshAuditVisibility(store.rustMesh, JSON.stringify(payload)),
+  );
 }
 
 // ---- 4. Seam visibility ------------------------------------------------------------
@@ -328,10 +335,9 @@ export function rustStoreSeamVisibility(
   if (options?.minHidden !== undefined) payload.minHidden = options.minHidden;
   if (options?.resolution !== undefined) payload.resolution = options.resolution;
 
-  const res = rustMeshSeamVisibility(store.rustMesh, JSON.stringify(payload));
-  if (!res.ok) return err(kernelErrorToModelingError(res.error));
-  if (!res.value.ok) return err(parseJsonErrorToModelingError(res.value.errorText));
-  return ok(JSON.parse(res.value.json) as SeamVisibilityReport);
+  return readJsonQuery<SeamVisibilityReport>(
+    rustMeshSeamVisibility(store.rustMesh, JSON.stringify(payload)),
+  );
 }
 
 // ---- 5 & 6. Core mesh validation ---------------------------------------------------

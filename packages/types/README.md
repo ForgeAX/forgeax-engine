@@ -628,8 +628,8 @@ Full interface source (SSOT): [`src/material/asset.ts`](./src/material/asset.ts)
 ## Related packages
 
 - [`@forgeax/engine-rhi`](../rhi) -- pure interface package, consumes POD types exported by this package.
-- [`@forgeax/engine-rhi-webgpu`](../rhi-webgpu) -- WebGPU thin shim implementation (M2 introduced).
-- [`@forgeax/engine-runtime`](../engine) -- async factory entry (M3 consumes this package indirectly via `@forgeax/engine-rhi-webgpu` injection).
+- [`@forgeax/engine-rhi-debug/webgpu-adapter`](../rhi-debug) -- RHI Debug's WebGPU adapter for replay and GPU test fixtures.
+- [`@forgeax/engine-runtime`](../engine) -- async factory entry (M3 consumes this package indirectly via `@forgeax/engine-rhi-debug/webgpu-adapter` injection).
 
 ### Name disambiguation (three layers)
 

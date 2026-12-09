@@ -2,88 +2,44 @@
 
 [Simplified Chinese](AGENTS.zh-CN.md)
 
-TypeScript game on `@forgeax/engine`. Read a reference only when its task applies.
+TypeScript game on `@forgeax/engine`. This project pins its `@forgeax/engine` version in `package.json`; run CLI commands with `pnpm exec forgeax`.
 
-This project pins the exact `@forgeax/engine` version in `package.json`. Run the project CLI with `pnpm exec forgeax`.
+## Quick references (on demand)
 
-## Before writing code: know the engine
+Look up only what the current task needs — no upfront plan or full read is required before writing code:
 
-Do this once per game, before the first edit under `assets/` (a page, minutes not tens of minutes):
+- **Engine map & defaults**: [Engine overview](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)
+- **Imports & signatures**: [API index](skills/forgeax-engine-authoring/references/api-index.md)
+- **CLI commands & flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`
+- **Topic guides** (open only when needed): `forgeax-engine-app` (loop/input), `forgeax-engine-ecs` / `forgeax-engine-state`, `forgeax-engine-render-pipeline` (camera/lights/sky/post), `forgeax-engine-material` / `forgeax-engine-shader`, `forgeax-engine-modeling`, `forgeax-engine-physics`, `forgeax-engine-ui`, `forgeax-engine-vfx`, `forgeax-engine-water`, `forgeax-engine-audio`, `forgeax-engine-assets`, `forgeax-engine-cli`.
 
-1. Read the [engine overview](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md) (capabilities, boundaries, gaps),
-   skim the [capability catalog](skills/forgeax-engine-authoring/references/feature-catalog.md) and the [API index](skills/forgeax-engine-authoring/references/api-index.md)
-   (both are generated for the installed Engine version), then the Quick contract of each skill the game touches (frame loop and input: `forgeax-engine-app`;
-   camera, lights, sky and post: `forgeax-engine-render-pipeline`; water: `forgeax-engine-water`; physics; vfx; audio; modeling).
-2. Write `docs/engine-plan.md`: one row per feature the game needs, as
-   need -> engine capability (skill or API) -> entry point -> limit or gap.
-3. Build every feature on the capability named in its row. Before writing a helper, mesh builder,
-   shader, camera rig, input handler, particle system, collision test or UI widget, look it up in
-   the API index and the catalog. Hand-written code is for confirmed gaps only: mark the row
-   "gap" with what the lookup found, keep the custom part minimal, and add it to `docs/feedback.md`.
+## Engine contracts
 
-## Rules
+- **Roots & realms**: `forge.json#roots` selects plugin roots (`engine` runs game logic in the Engine Worker; `frontend` owns DOM/UI and Web Audio). Stable GUIDs own asset identity.
+- **Assets**: Author source under `assets/` (`*.pack.ts`, `*.pack.json`, `<file>.meta.json`); `dist/`, `pack-index.json`, DDC and `.forgeax/` are generated outputs. Bind runtime-created assets with `ctx.assets.create(...)` and release them in `ctx.effect()`.
+- **Plugins**: Game logic is a native Cordis `Plugin`; register cleanup via `ctx.effect()`.
+- **Imports**: Import only `@forgeax/engine` or `@forgeax/engine/<package-directory>`.
+- **Pointer lock**: Clicking the canvas locks the pointer for mouse look by default; cursor-aimed games call `gameHost.setPointerLockAllowed(false)` once at startup.
+- **HDR**: Lighting, emissive and bloom stay in unclamped scene-linear HDR until final exposure and tone mapping.
+- **Starter templates**: `game-3d` includes starter player, camera, scene and UI packs (`assets/player`, `assets/camera`, `assets/ui`) that you can adapt, replace or delete freely.
 
-- `forge.json#roots` selects the plugin roots (`engine` runs the game, `frontend` owns DOM/UI);
-  stable GUIDs own asset identity. In a `game-3d` project start from its content: edit or
-  replace `assets/player`, `assets/ui` (HUD: `ui/player-hud.ts` shows engine state received over
-  `gameHost.port`) and the read projection (`gameHost.gameProjection.registerRead`) rather than
-  writing a game from scratch.
-- Author assets in `assets/` (`*.pack.ts`, `*.pack.json`, `<file>.meta.json`); `dist/`,
-  `pack-index.json`, DDC and `.forgeax/` are generated outputs. Content created during play is
-  bound with `ctx.assets.create(...)` and released from the effect.
-- Game logic is a native Cordis `Plugin`; cleanup belongs to `ctx.effect()`. DOM, Web Audio
-  and browser SDKs live in the frontend root; Engine Workers hold game logic.
-- The engine locks the pointer on canvas click for mouse look; a cursor-aimed game calls
-  `gameHost.setPointerLockAllowed(false)` once at startup.
-- Import only `@forgeax/engine` or `@forgeax/engine/<package-directory>`.
-- Imports and signatures: [the API index](skills/forgeax-engine-authoring/references/api-index.md)
-  (look APIs up there first); `pnpm exec forgeax help <command> --json` for commands.
-- Record confirmed Engine problems in `docs/feedback.md` (no secrets).
+## Run, test, build, and preview
 
-## HDR
+- **Open View**: `pnpm exec forgeax project view --json` (optional scene/asset inspector).
+- **Iterate locally**: `pnpm exec forgeax dev start` serves source directly; Vite/DevKit handles TypeScript and Pack assets without a prior build or manual `tsc`.
+- **Build & preview**: `pnpm exec forgeax project build` outputs `dist/`; `pnpm exec forgeax project preview` serves it with COOP/COEP headers. `pnpm typecheck` is a separate check, not a launch prerequisite.
 
-The frame stays HDR end to end: lights (point lights included), emissive and bloom are
-unclamped scene-linear values until exposure and tone mapping at the end. Brightness tuned
-where output is clamped earlier (an 8-bit target, per-draw tone mapping) does not carry over.
-
-## Run, test, build, and release
-
-- **Open View:** Run `pnpm exec forgeax project view --json` from the game root. Open the returned URL and verify the selected project and its readiness.
-- **Iterate locally:** `pnpm exec forgeax dev start` serves source; Vite/DevKit handles TypeScript and Pack assets as needed. No prior `project build`, separate asset build, or manual TypeScript compilation is required.
-- **Build and preview:** `pnpm exec forgeax project build` produces the production `dist/` through Vite and asset producers; `pnpm exec forgeax project preview` serves it. `pnpm typecheck` is a separate check, not a launch prerequisite.
-
-| User intent | Route |
-|:--|:--|
-| Create, change or locally play (default) | Run the project checks and playthrough below |
-| Publish, deploy or distribute | Build the production output and run the release playthrough below |
-| Engine changes or performance | Owning Engine package and the relevant performance skill |
+Common commands:
 
 ```bash
-pnpm exec forgeax project check --json          # project and dependency checks
-pnpm exec forgeax dev start --headless true     # once; keeps a warm page for dev look
-pnpm exec forgeax dev look --hide-ui true --json  # look-dev: scene PNG after each visual edit
-pnpm exec forgeax project play scripts/playthrough.mjs --json   # real input, state, screenshots
-pnpm exec forgeax project build --out-dir release --base ./    # static game: release/index.html + assets, any folder
-pnpm exec forgeax project play scripts/playthrough.mjs --release --dist release --json  # final: the built release
+pnpm exec forgeax project check --json                          # project and dependency check
+pnpm exec forgeax dev start --headless true                     # warm dev server (optional)
+pnpm exec forgeax dev look --hide-ui true --json                # capture scene PNG after visual edits
+pnpm exec forgeax project play scripts/playthrough.mjs --json   # scripted real-input browser run
+pnpm exec forgeax project build --out-dir release --base ./     # production static build
+pnpm exec forgeax project preview --dist release                # serve built release with COOP/COEP
 ```
 
-Look before you play. Once the scene builds, start `dev start` and run `dev look` after
-every light, material, fog, sky, post or camera edit. Open the PNG and answer the
-[visual self-review](skills/forgeax-engine-authoring/SKILL.md#visual-self-review) questions in one
-sentence each; fix every "no" and look again. Check-passing code is not a finished
-picture: look-dev comes before writing the playthrough, not after it.
+For visual changes, `dev look` captures a scene PNG quickly against a running `dev start --headless true`. For gameplay checks, adapt `scripts/playthrough.mjs` (`play.advance`, `play.state`, `play.waitFor`; see [playthrough API](skills/forgeax-engine-authoring/references/api/play.md)) or run your own browser check against the served build.
 
-`project play` is for gameplay acceptance: edit `scripts/playthrough.mjs` for the game's own
-journey (`play.advance(seconds)` for timers, `play.state()` / `play.waitFor()` for the
-projection; the API index's playthrough file lists every helper). Any other browser check
-against the built `release/` also counts. Done means: core input works in play, and you opened
-the final screenshots and they pass the visual self-review against the intended look.
-Serve `release/` with `forgeax project preview` (it sets the COOP/COEP headers and handles
-multiple connections).
-
-> [!IMPORTANT]
-> If the browser run is blocked, name the delivery target, the first failing command and error,
-> the recovery attempted, and the player-visible checks still open. Say whether startup,
-> rendering and the requested controls were observed. A successful build with a browser launch
-> failure leaves all three unverified, and the game may stop before its first playable frame.
-> Report the artifact as built with runtime acceptance blocked until the target passes.
+If browser execution is blocked in your environment, report what actually ran, the failing command/error, and which runtime checks remain unverified.

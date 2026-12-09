@@ -22,10 +22,9 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
   type Tape,
 } from '@forgeax/engine-rhi-debug';
-import type * as webgpuBackend from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { expect } from 'vitest';
@@ -607,9 +606,14 @@ export function layeredWrites(tape: Tape, model: ReturnType<typeof buildFrameMod
     });
   }
   const writes: LayerWrite[] = [];
-  for (const pass of model.passes) {
+  for (const [passIndex, pass] of model.passes.entries()) {
     const viewId = pass.colorAttachmentViewHandleIds[0];
-    const workIndex = pass.workIndices[pass.workIndices.length - 1];
+    // A pass that only clears has no work of its own: its write is complete at the first work
+    // of a later pass.
+    const workIndex =
+      pass.workIndices[pass.workIndices.length - 1] ??
+      model.passes.slice(passIndex + 1).find((later) => later.workIndices.length > 0)
+        ?.workIndices[0];
     if (viewId === undefined || workIndex === undefined) continue;
     const view = views.get(viewId);
     if (view === undefined) continue;
@@ -715,22 +719,15 @@ function layeredTexture(tape: Tape, shape: '3d' | '2d-array', layers: number): L
  * and prove the recorded depth slice is load-bearing by retargeting one volume
  * pass inside the tape.
  */
-export async function replayLayeredTapes(
-  webgpu: typeof webgpuBackend,
-  live: LayeredEvidence,
-): Promise<ReplayEvidence> {
+export async function replayLayeredTapes(live: LayeredEvidence): Promise<ReplayEvidence> {
   const volumeTape = decodeTape(live.volumeTape.bytes).unwrap();
   const arrayTape = decodeTape(live.arrayTape.bytes).unwrap();
   const volumeWrites = layeredTexture(volumeTape, '3d', VOLUME_SLICES);
   const arrayWrites = layeredTexture(arrayTape, '2d-array', ARRAY_LAYERS);
   const volumeTexture = volumeWrites[0]?.textureId ?? '';
   const arrayTexture = arrayWrites[0]?.textureId ?? '';
-  const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const device = (
-    await adapter.requestDevice(replayDeviceRequest(volumeTape, adapter.features, adapter.limits))
-  ).unwrap();
-  const open = (tape: Tape) =>
-    openReplay(tape, { device, createShaderModule: webgpu.createShaderModule });
+  const device = (await requestReplayBackend(volumeTape, navigator.gpu)).unwrap();
+  const open = (tape: Tape) => openReplay(tape, device);
   const readAll = async (tape: Tape, id: string, layers: number) => {
     const session = await open(tape);
     try {

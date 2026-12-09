@@ -1,6 +1,6 @@
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
+import * as webgpu from '../webgpu-adapter/index';
 
 export async function verifyCachedDepth() {
   let snapshotShaderCalls = 0;

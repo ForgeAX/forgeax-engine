@@ -5,14 +5,13 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Camera, perspective } from '../../components/camera';
 import { DirectionalLight } from '../../components/directional-light';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
+import { createOwnedHeadlessKernel } from '../../kernel/__tests__/owned-kernel.fixture';
 import { KernelRenderHost } from '../../kernel/kernel-render-host';
 import { worldRenderResources } from '../../publication/resource-scope';
 import { cloudMaterialInstanceKind, cloudMaterialKind } from '../authoring/assets';
@@ -60,14 +59,7 @@ function halves(pixels: Uint8Array): { left: number; right: number } {
 }
 
 async function createScene() {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',

@@ -100,7 +100,7 @@ const mockCanvas = {
         renderTarget ??= descriptor.device.createTexture({
           size: { width, height, depthOrArrayLayers: 1 },
           format: descriptor.format ?? 'rgba8unorm',
-          usage: 0x10 | 0x01,
+          usage: 0x10 | 0x01 | 0x02,
           viewFormats: ['rgba8unorm-srgb'],
         });
       },
@@ -111,7 +111,7 @@ const mockCanvas = {
           renderTarget = sharedDevice.createTexture({
             size: { width, height, depthOrArrayLayers: 1 },
             format: 'rgba8unorm',
-            usage: 0x10 | 0x01,
+            usage: 0x10 | 0x01 | 0x02,
             viewFormats: ['rgba8unorm-srgb'],
           });
         }

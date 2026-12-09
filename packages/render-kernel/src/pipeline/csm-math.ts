@@ -50,8 +50,8 @@ export function computePssmSplits(
   cascadeCount: number,
   outSplits: Float32Array,
 ): void {
-  const n = Math.max(0.01, near);
-  const f = Math.max(n + 0.1, far);
+  const n = Math.max(1e-5, near);
+  const f = Math.max(n * 1.01, far);
   const lam = Math.max(0, Math.min(1, lambda));
   const count = Math.max(1, Math.min(4, cascadeCount | 0));
   for (let i = 0; i < count; i++) {
@@ -201,6 +201,7 @@ function fitSnappedCascadeMatrix(
   c: number,
   ctx: CascadeFitContext,
   vpOut: Float32Array,
+  cullVpOut: Float32Array,
   camPos: [number, number, number],
 ): void {
   const { lv, dx, dy, dz, mapSize, pageTexels, usableTexels, sameLight, retained, scratch } = ctx;
@@ -238,8 +239,57 @@ function fitSnappedCascadeMatrix(
     vpOut.set(scratch.candidateVp, 0);
     retMat.set(scratch.candidateVp, 0);
     retained.worldUnitsPerTexel[c] = (2 * half) / mapSize;
-    retained.lightDepthSpan[c] = Math.max(1e-3, nearZ - minZ);
+    retained.lightDepthSpan[c] = Math.max(1e-5, nearZ - minZ);
   }
+
+  // Five-plane directional shadow cull matrix: shares exact L/R/T/B/Far planes with vpOut
+  // while extending the near plane far upstream so distant blockers are never frustum-culled
+  // (the caster vertex shader clamps z < 0 onto the shadow near plane).
+  const cullNearZ = nearZ + Math.max(1e5, 1000 * scratch.fullSphere.radius);
+  const retLeft = -(1 + readMat(vpOut, 12)) / Math.max(readMat(vpOut, 0), 1e-6);
+  const retHalfW = 1 / Math.max(readMat(vpOut, 0), 1e-6);
+  const retBottom = -(1 + readMat(vpOut, 13)) / Math.max(readMat(vpOut, 5), 1e-6);
+  const retHalfH = 1 / Math.max(readMat(vpOut, 5), 1e-6);
+  // Extract exact L/R/T/B from snapped center or retained matrix directly in light-view space:
+  const useRetained =
+    sameLight && retainedCascadeCovers(retMat, scratch.candidateVp, sp, mapSize, casterReach);
+  if (useRetained) {
+    // Recompute light-view bounds from retained matrix translation/scale:
+    const sx = Math.hypot(readMat(vpOut, 0), readMat(vpOut, 4), readMat(vpOut, 8));
+    const sy = Math.hypot(readMat(vpOut, 1), readMat(vpOut, 5), readMat(vpOut, 9));
+    const sz = Math.hypot(readMat(vpOut, 2), readMat(vpOut, 6), readMat(vpOut, 10));
+    const hW = sx > 1e-6 ? 1 / sx : half;
+    const hH = sy > 1e-6 ? 1 / sy : half;
+    const cX = -readMat(vpOut, 12) * hW;
+    const cY = -readMat(vpOut, 13) * hH;
+    const dSpan = sz > 1e-6 ? 1 / sz : Math.max(1e-5, nearZ - minZ);
+    const farV = (1 - readMat(vpOut, 14)) * dSpan; // = -minZ
+    const nearV = -readMat(vpOut, 14) * dSpan; // = -nearZ
+    kernelMat4Ortho(
+      cX - hW,
+      cX + hW,
+      cY - hH,
+      cY + hH,
+      nearV - Math.max(1e5, 1000 * scratch.fullSphere.radius),
+      farV,
+      scratch.ortho,
+    );
+  } else {
+    void retLeft;
+    void retHalfW;
+    void retBottom;
+    void retHalfH;
+    kernelMat4Ortho(
+      snappedX - half,
+      snappedX + half,
+      snappedY - half,
+      snappedY + half,
+      -cullNearZ,
+      -minZ,
+      scratch.ortho,
+    );
+  }
+  kernelMat4Multiply(scratch.ortho, lv, cullVpOut);
 
   camPos[0] = sp.cx - dx * (half + casterReach);
   camPos[1] = sp.cy - dy * (half + casterReach);
@@ -299,6 +349,7 @@ export function computeTexelSnappedCascades(
   tileDim: number,
   cascadeCount: number,
   cascadeVps: readonly Float32Array[],
+  cascadeCullVps: readonly Float32Array[],
   cascadeCamPositions: readonly [number, number, number][],
   cascadeLayerMasks: Uint32Array,
   cascadeViewUboF32: readonly Float32Array[],
@@ -308,10 +359,10 @@ export function computeTexelSnappedCascades(
   const basis = extractCameraBasis(camera, scratch.invView);
   if (basis === null) return false;
 
-  const camNear = Math.max(0.01, camera.near ?? 0.05);
-  const camFar = Math.max(camNear + 1, camera.far ?? 1000);
+  const camNear = Math.max(1e-5, camera.near ?? 0.05);
+  const camFar = Math.max(camNear * 1.01, camera.far ?? 1000);
   const sNear = Math.max(camNear, light.shadowNear ?? camNear);
-  const sFar = Math.min(Math.max(sNear + 1, light.shadowDistance ?? 40), camFar);
+  const sFar = Math.min(Math.max(sNear * 1.01, light.shadowDistance ?? 40), camFar);
   const splitLambda = light.splitLambda ?? 0.5;
   const cascadeBlend = Math.max(0, Math.min(0.5, light.cascadeBlend ?? 0.2));
 
@@ -358,8 +409,10 @@ export function computeTexelSnappedCascades(
   for (let c = 0; c < cascadeCount; c++) {
     cascadeLayerMasks[c] = layerMask;
     const vpOut = cascadeVps[c] as Float32Array;
+    const cullVpOut = cascadeCullVps[c] as Float32Array;
     if (c === 0 && light.shadowViewProj !== undefined) {
       vpOut.set(light.shadowViewProj.subarray(0, 16), 0);
+      cullVpOut.set(vpOut, 0);
     } else {
       const prevSplit = readMat(scratch.splits, c - 1, sNear);
       const cNear = c === 0 ? sNear : Math.max(sNear, prevSplit * (1 - cascadeBlend));
@@ -376,12 +429,26 @@ export function computeTexelSnappedCascades(
         cFar,
         scratch.sliceSphere,
       );
-      fitSnappedCascadeMatrix(c, fitCtx, vpOut, cascadeCamPositions[c] as [number, number, number]);
+      fitSnappedCascadeMatrix(
+        c,
+        fitCtx,
+        vpOut,
+        cullVpOut,
+        cascadeCamPositions[c] as [number, number, number],
+      );
     }
 
     const cUbo = cascadeViewUboF32[c] as Float32Array;
     cUbo.set(camera.viewProj, 0);
     cUbo.set(vpOut, 16);
+    cUbo[32] = retained.worldUnitsPerTexel[c] ?? 0;
+    cUbo[33] = retained.lightDepthSpan[c] ?? 1;
+    cUbo[34] = c === 0 && light.shadowViewProj !== undefined ? 0 : 1;
+    cUbo[35] = light.shadowBiasMode === 'constant' ? 1 : 0;
+    cUbo[36] = -dx;
+    cUbo[37] = -dy;
+    cUbo[38] = -dz;
+    cUbo[39] = 0;
   }
 
   retained.validCount = cascadeCount;

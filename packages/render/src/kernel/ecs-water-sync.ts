@@ -40,6 +40,7 @@ import {
   packWaterSlwUniforms,
   readWaterRegistryAsset,
   resolveBodyCookedWaves,
+  resolveWaterRegistryGuid,
   WATER_BATHYMETRY_LAYOUT,
   WATER_DEFAULT_BATHY_TEX_KEY,
   WATER_DEFAULT_FOAM_TEX_KEY,
@@ -307,16 +308,25 @@ function resolveZoneExtents(
   readonly innerSpanZ: number;
   readonly farSpanX: number;
   readonly farSpanZ: number;
+  readonly targetCellM: number;
   readonly revision: number;
 } {
   const qRes = world.query({ read: [WaterZoneInstance] });
   if (!qRes.ok) {
-    return { innerSpanX: 256, innerSpanZ: 256, farSpanX: 256, farSpanZ: 256, revision: 0 };
+    return {
+      innerSpanX: 256,
+      innerSpanZ: 256,
+      farSpanX: 256,
+      farSpanZ: 256,
+      targetCellM: 2.0,
+      revision: 0,
+    };
   }
   let innerSpanX = 256;
   let innerSpanZ = 256;
   let farSpanX = 256;
   let farSpanZ = 256;
+  let targetCellM = 2.0;
   let revision = 0;
   qRes.value.forEach((row) => {
     const handle = row.get(WaterZoneInstance).zone;
@@ -324,23 +334,27 @@ function resolveZoneExtents(
     if (revRes.ok) revision = (revision * 31 + revRes.value) | 0;
     const zoneAsset = readWaterRegistryAsset<WaterZoneAsset>(registry, handle);
     if (zoneAsset !== undefined) {
-      const zx = Math.min(8192, Math.max(16, zoneAsset.extentM.spanXM));
-      const zz = Math.min(8192, Math.max(16, zoneAsset.extentM.spanZM));
+      const zx = Math.min(32768, Math.max(16, zoneAsset.extentM.spanXM));
+      const zz = Math.min(32768, Math.max(16, zoneAsset.extentM.spanZM));
       innerSpanX = Math.max(innerSpanX, zx);
       innerSpanZ = Math.max(innerSpanZ, zz);
       const fx =
         zoneAsset.farExtentM !== undefined
-          ? Math.min(8192, Math.max(zx, zoneAsset.farExtentM.spanXM))
+          ? Math.min(131072, Math.max(zx, zoneAsset.farExtentM.spanXM))
           : zx;
       const fz =
         zoneAsset.farExtentM !== undefined
-          ? Math.min(8192, Math.max(zz, zoneAsset.farExtentM.spanZM))
+          ? Math.min(131072, Math.max(zz, zoneAsset.farExtentM.spanZM))
           : zz;
       farSpanX = Math.max(farSpanX, fx);
       farSpanZ = Math.max(farSpanZ, fz);
+      const tileM = Math.max(1, zoneAsset.tileSizeM || 16);
+      const tess = Math.max(1, zoneAsset.tessellationFactor || 8);
+      const lodScale = Math.max(0.25, zoneAsset.lodScale || 1);
+      targetCellM = Math.min(targetCellM, Math.max(0.5, (tileM / tess) * lodScale));
     }
   });
-  return { innerSpanX, innerSpanZ, farSpanX, farSpanZ, revision };
+  return { innerSpanX, innerSpanZ, farSpanX, farSpanZ, targetCellM, revision };
 }
 
 function buildWaterBodyMesh(
@@ -357,13 +371,15 @@ function buildWaterBodyMesh(
     if (custom !== undefined) return custom;
   }
   if (asset.type === 'ocean') {
-    const inX = Math.max(16, Math.min(4096, asset.oceanExtentM?.[0] ?? zone.innerSpanX));
-    const inZ = Math.max(16, Math.min(4096, asset.oceanExtentM?.[1] ?? zone.innerSpanZ));
+    const inX = Math.max(16, Math.min(16384, asset.oceanExtentM?.[0] ?? zone.innerSpanX));
+    const inZ = Math.max(16, Math.min(16384, asset.oceanExtentM?.[1] ?? zone.innerSpanZ));
     const outX = Math.max(inX, zone.farSpanX);
     const outZ = Math.max(inZ, zone.farSpanZ);
     const cx = asset.oceanCenterM?.[0] ?? 0;
     const cz = asset.oceanCenterM?.[1] ?? 0;
-    const grid = buildGradedOceanGridPositionsAndIndices(cx, cz, inX, inZ, outX, outZ, y, 96);
+    const desiredInnerCells = Math.ceil(Math.max(inX, inZ) / Math.max(0.5, zone.targetCellM));
+    const segs = Math.max(96, Math.min(256, Math.ceil(desiredInnerCells / 0.75)));
+    const grid = buildGradedOceanGridPositionsAndIndices(cx, cz, inX, inZ, outX, outZ, y, segs);
     return {
       vertices: packInterleavedWaterVertices(grid.positions, grid.normals, grid.uvs),
       indices: grid.indices,
@@ -535,12 +551,68 @@ export class EcsWaterSync {
     // content under its runtime reference.
     const owner = (world as { readonly assets?: Parameters<typeof runtimeAssetReference>[0] })
       .assets;
-    const handle =
-      registry.findByGuid?.(asset.surfaceMaterialGuid) ??
-      (owner === undefined ? undefined : runtimeAssetReference(owner, asset.surfaceMaterialGuid));
-    if (handle === undefined) return undefined;
-    const mat = readWaterRegistryAsset<MaterialAsset>(registry, handle);
-    return mat !== undefined && mat.kind === 'material' ? mat : undefined;
+    const resolveGuid = (guid: string) =>
+      resolveWaterRegistryGuid(registry, guid) ??
+      (owner === undefined ? undefined : runtimeAssetReference(owner, guid));
+    const leafHandle = resolveGuid(asset.surfaceMaterialGuid);
+    if (leafHandle === undefined) return undefined;
+    const chain: MaterialAsset[] = [];
+    const visited = new Set<number>();
+    let cursorHandle: number | undefined = Number(leafHandle);
+    while (cursorHandle !== undefined && !visited.has(cursorHandle) && chain.length < 16) {
+      visited.add(cursorHandle);
+      const mat = readWaterRegistryAsset<MaterialAsset>(registry, cursorHandle as never);
+      if (mat === undefined || mat.kind !== 'material') break;
+      chain.push(mat);
+      const parentRef = (mat as { readonly parent?: unknown }).parent;
+      if (typeof parentRef === 'string' && parentRef.length > 0) {
+        const next = resolveGuid(parentRef);
+        cursorHandle = next === undefined ? undefined : Number(next);
+      } else if (typeof parentRef === 'number' && parentRef > 0) {
+        cursorHandle = parentRef;
+      } else {
+        cursorHandle = undefined;
+      }
+    }
+    if (chain.length === 0) return undefined;
+    if (chain.length === 1) return chain[0];
+    // Merge from root ancestor down to leaf child so child overrides parent values.
+    const mergedValues: Record<string, NonNullable<MaterialAsset['values']>[string]> = {};
+    let mergedSwitches: Record<string, boolean> | undefined;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const mat = chain[i];
+      if (mat === undefined) continue;
+      const params = (
+        mat as {
+          readonly parameters?: readonly { readonly name: string; readonly default?: unknown }[];
+        }
+      ).parameters;
+      if (Array.isArray(params)) {
+        for (const p of params) {
+          if (p.default !== undefined && mergedValues[p.name] === undefined) {
+            mergedValues[p.name] = p.default as NonNullable<MaterialAsset['values']>[string];
+          }
+        }
+      }
+      if (mat.values !== undefined) {
+        for (const [k, val] of Object.entries(mat.values)) {
+          if (val !== undefined) mergedValues[k] = val;
+        }
+      }
+      if (mat.staticSwitches !== undefined) {
+        mergedSwitches ??= {};
+        for (const [k, val] of Object.entries(mat.staticSwitches)) {
+          if (val !== undefined) mergedSwitches[k] = val;
+        }
+      }
+    }
+    const leaf = chain[0];
+    if (leaf === undefined) return undefined;
+    return {
+      ...leaf,
+      values: mergedValues,
+      ...(mergedSwitches === undefined ? {} : { staticSwitches: mergedSwitches }),
+    };
   }
 
   /** The ocean patch outputs a surface material names, and how the surface uses them. */
@@ -669,6 +741,7 @@ export class EcsWaterSync {
       ior: 1.333,
       transparent: true,
       alphaMode: 'blend',
+      queue: 2550,
       doubleSided: true,
       baseColorTextureKey: foamTexKey,
       normalTextureKey: normalTexKey,

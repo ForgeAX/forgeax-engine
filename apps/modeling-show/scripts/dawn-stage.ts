@@ -72,14 +72,26 @@ export async function createDawnStage(width: number, height: number): Promise<Da
     removeEventListener() {},
   } as unknown as HTMLCanvasElement;
   const captureDirectory = process.env.FORGEAX_SHOW_CAPTURE_DIR;
-  const recorder = captureDirectory === undefined ? undefined : (await import('@forgeax/engine/rhi-debug')).attachRecorder(await import('@forgeax/engine/rhi-webgpu')).unwrap();
+  // With a capture directory the recorder attaches to the device the renderer's kernel creates.
+  let recorder: import('@forgeax/engine/rhi-debug').RecorderAttachment | undefined;
   let frameOrdinal = 0;
   let host: Awaited<ReturnType<typeof createKernelCompatRenderer>>;
   try {
     host = await createKernelCompatRenderer(canvas, {
       width,
       height,
-      ...(recorder === undefined ? {} : { rhi: recorder.backend.rhi }),
+      ...(captureDirectory === undefined
+        ? {}
+        : {
+            gpuDeviceObserver: {
+              async deviceCreated(created: GPUDevice) {
+                const { attachGpuDeviceRecorder } = await import('@forgeax/engine/rhi-debug');
+                recorder = (
+                  await attachGpuDeviceRecorder(created, { surface: canvas.getContext('webgpu') as GPUCanvasContext })
+                ).unwrap();
+              },
+            },
+          }),
     });
   } finally {
     gpu.requestAdapter = requestAdapter;

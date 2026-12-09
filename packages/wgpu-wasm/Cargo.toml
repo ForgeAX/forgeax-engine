@@ -3,7 +3,7 @@ name = "wgpu-wasm"
 version = "0.0.0"
 edition = "2021"
 publish = false
-description = "wgpu 30 + naga 30 + wasm-bindgen merged crate exposing RHI raw bindings (rhi.rs) + naga three-phase pipeline (naga.rs) to JS for @forgeax/engine-rhi-wgpu + @forgeax/engine-naga thin shells (feat-20260511-naga-rhi-wgpu-merge)."
+description = "wgpu 30 + naga 30 + wasm-bindgen merged crate exposing the render kernel (kernel.rs) and the naga three-phase pipeline (naga.rs) to JS for @forgeax/engine-render-kernel and @forgeax/engine-naga."
 license = "Apache-2.0"
 
 # One maintained wgpu/Naga 30 source serves native and WebGL hosts.
@@ -16,8 +16,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 forgeax-render-kernel-core = { path = "../render-kernel/rust/crates/kernel-core" }
-forgeax-render-kernel-wgpu = { path = "../render-kernel/rust/crates/kernel-wgpu" }
-wgpu = { version = "=30.0.1", path = "../../third_party/wgpu/wgpu", default-features = false, features = ["webgl", "wgsl", "serde"] }
+forgeax-render-kernel-wgpu = { path = "../render-kernel/rust/crates/kernel-wgpu", features = ["wasm-webgl", "wasm-webgpu"] }
+wgpu = { version = "=30.0.1", path = "../../third_party/wgpu/wgpu", default-features = false, features = ["webgl", "webgpu", "wgsl", "serde"] }
 # glsl-in serves translate_glsl_stage alone; composition and reflection stay WGSL.
 naga = { version = "=30.0.1", path = "../../third_party/wgpu/naga", features = ["wgsl-in", "wgsl-out", "glsl-in", "serialize"] }
 # Disable naga_oil's own GLSL composition and test-shader defaults in the merged WASM payload.
@@ -29,7 +29,7 @@ console_error_panic_hook = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-wasm-bindgen = "0.6"
-web-sys = { version = "0.3", features = ["HtmlCanvasElement", "HtmlImageElement", "HtmlVideoElement", "ImageBitmap", "ImageData", "OffscreenCanvas", "Event", "EventTarget", "console"] }
+web-sys = { version = "0.3", features = ["HtmlCanvasElement", "HtmlImageElement", "HtmlVideoElement", "ImageBitmap", "ImageData", "OffscreenCanvas", "VideoFrame", "Event", "EventTarget", "console"] }
 
 [patch.crates-io]
 naga = { path = "../../third_party/wgpu/naga" }

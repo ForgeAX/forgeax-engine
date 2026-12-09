@@ -16,15 +16,6 @@ export interface TerrainSectionLodPlan {
   readonly distanceToCamera: number;
 }
 
-export interface TerrainMaterialIdSummary {
-  readonly layerCount: number;
-  readonly sampleCount: number;
-  /** Dominant layer index `[0 .. layerCount-1]` for each heightfield sample. */
-  readonly dominantLayerIds: Uint8Array;
-  /** Distinct active layer indices referenced with non-trivial weight (> 0.01). */
-  readonly activeMaterialIds: readonly number[];
-}
-
 interface AssetSnapshotLike {
   read<T>(handle: number): { readonly ok: true; readonly value: T } | { readonly ok: false };
   dispose(): void;
@@ -126,44 +117,6 @@ export function computeTerrainSectionLodPlan(
     });
   }
   return plans;
-}
-
-/**
- * Extracts dominant per-sample material-ID indices and active material-ID roster from a
- * multi-layer `TerrainAsset`'s weight array.
- */
-export function buildTerrainMaterialIdSummary(asset: TerrainAsset): TerrainMaterialIdSummary {
-  const layerCount = Math.max(1, asset.layers.length);
-  const sampleCount = Math.max(0, (asset.columns | 0) * (asset.rows | 0));
-  const dominantLayerIds = new Uint8Array(sampleCount);
-  const activeSet = new Set<number>();
-
-  if (layerCount === 1 || asset.weights.length < sampleCount * layerCount) {
-    activeSet.add(0);
-    return { layerCount, sampleCount, dominantLayerIds, activeMaterialIds: [0] };
-  }
-
-  for (let i = 0; i < sampleCount; i++) {
-    const base = i * layerCount;
-    let bestLayer = 0;
-    let bestWeight = -1;
-    for (let l = 0; l < layerCount; l++) {
-      const w = asset.weights[base + l] ?? 0;
-      if (w > 0.01) activeSet.add(l);
-      if (w > bestWeight) {
-        bestWeight = w;
-        bestLayer = l;
-      }
-    }
-    dominantLayerIds[i] = bestLayer & 0xff;
-  }
-
-  return {
-    layerCount,
-    sampleCount,
-    dominantLayerIds,
-    activeMaterialIds: Array.from(activeSet).sort((a, b) => a - b),
-  };
 }
 
 /**

@@ -51,22 +51,12 @@ const createRenderer = (canvas) => createKernelCompatRenderer(canvas);
 
 const render = await import('@forgeax/engine-render');
 const scene = await import('@forgeax/engine-scene');
-const { _internal_getRawDevice: captureRawDevice, rhi } = await import('@forgeax/engine-rhi-webgpu');
 
 // World spawn: data-equivalent mirror of apps/hello/triangle/src/main.ts M0
 // SSOT lock values (charter proposition 5 co-source binding exemplar).
 
-// rhi.requestDevice was deprecated by feat-20260510-rhi-resource-creation
-// breaking point #2 (top-level single-step factory removed; spec-aligned
-// rhi.requestAdapter() -> adapter.requestDevice() two-step path is canonical).
-// Capture the raw GPUDevice via the wrapped gpu.requestAdapter chain inside
-// setupGpuShim: when the engine calls rhi.requestAdapter() -> adapter.requestDevice()
-// the wrapped adapter records the resolved device into shim.sharedDevice. The raw
-// device is identical to the rhi-shimmed device for native backends (D-S1
-// single-point exemption); _internal_getRawDevice and captureRawDevice imports
-// remain for symbol-stability with smoke-criteria.mjs but are no longer used.
-void captureRawDevice;
-void rhi;
+// The renderer's kernel requests its own device through navigator.gpu; setupGpuShim wraps that
+// request and records the resolved device as shim.sharedDevice.
 
 const { renderer, assets, errors } = await bootRenderer({
   createRenderer,

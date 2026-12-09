@@ -5,8 +5,6 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import {
   buildWaterPackOutputs,
@@ -18,6 +16,7 @@ import {
 import { describe, expect, it } from 'vitest';
 import { Camera, perspective } from '../../components/camera';
 import { KernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 
 const SIZE = 32;
 const ZONE_GENERATION = 3;
@@ -132,14 +131,7 @@ async function createScene() {
     .unwrap();
   water.observeZoneGroundInputs(zoneGuid, ZONE_GENERATION, []);
 
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',

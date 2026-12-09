@@ -5,25 +5,18 @@ const bootstrapSource = readFileSync(
   new URL('../tool-preview/bootstrap.ts', import.meta.url),
   'utf8',
 );
-const runtimeSource = readFileSync(
-  new URL('../internal/recordable-rhi.ts', import.meta.url),
-  'utf8',
-);
 
 describe('tool preview runtime contract', () => {
   it('captures one rendered frame after warmup and the live-resource snapshot', () => {
     const finalFrame = bootstrapSource.indexOf('if (frame === recipe.frames - 1)');
-    const armed = bootstrapSource.indexOf(
-      'encodedCapture = runtime.attachment.captureFrame()',
-      finalFrame,
-    );
-    const snapshot = bootstrapSource.indexOf('runtime.attachment.frameBoundary()', armed);
+    const armed = bootstrapSource.indexOf('encodedCapture = attachment.captureFrame()', finalFrame);
+    const snapshot = bootstrapSource.indexOf('attachment.frameBoundary()', armed);
     const rendered = bootstrapSource.indexOf(
       'stepToolPreviewFrame(app, recipe.deltaSeconds)',
       snapshot,
     );
     const finalized = bootstrapSource.indexOf(
-      'const finalized = await runtime.attachment.frameBoundary()',
+      'const finalized = await attachment.frameBoundary()',
       rendered,
     );
 
@@ -35,11 +28,9 @@ describe('tool preview runtime contract', () => {
   });
 
   it('requests replay features and limits from the recorded tape', () => {
-    expect(bootstrapSource).toContain('runtime.createReplayDevice(parsed.value)');
-    expect(runtimeSource).toContain('createReplayDevice: async (tape)');
-    expect(runtimeSource).toContain(
-      'replayDeviceRequest(tape, adapter.value.features, adapter.value.limits)',
-    );
+    // requestReplayBackend derives the device request from the tape; its own tests cover that.
+    expect(bootstrapSource).toContain('requestReplayBackend(parsed.value, gpu)');
+    expect(bootstrapSource).toContain('openReplay(parsed.value, backend.value)');
   });
 
   it('publishes owner identity only after the recorded tape proves a subject draw', () => {

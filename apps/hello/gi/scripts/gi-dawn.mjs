@@ -226,8 +226,8 @@ export function hdrToRgb(observation, width, height) {
 
 /**
  * One ordinary Renderer over a procedural or caller-spawned World. With
- * `capture`, the RHI Debug recorder wraps the backend exactly as App does for
- * FORGEAX_ENGINE_RHI_DEBUG=1, and `recorder` drives one-frame tapes. `onDevice` sees the
+ * `capture`, the RHI Debug recorder attaches to the renderer's own device and `recorder`
+ * drives one-frame tapes. `onDevice` sees the
  * native device at canvas configuration, before the Renderer allocates resources.
  */
 export async function createGiRenderer({
@@ -244,24 +244,19 @@ export async function createGiRenderer({
     device.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
     onDevice(device);
   });
-  let recorder;
-  const rhiOptions = {};
-  if (capture) {
-    const webgpu = await import('@forgeax/engine-rhi-webgpu');
-    const { attachRecorder } = await import('@forgeax/engine-rhi-debug');
-    recorder = attachRecorder({
-      rhi: webgpu.rhi,
-      createShaderModule: webgpu.createShaderModule,
-      createShaderModuleImmediate: webgpu.createShaderModuleImmediate,
-    }).unwrap();
-    rhiOptions.rhi = recorder.backend.rhi;
-    rhiOptions.rhiInstrumentation = {
-      resolveSurfaceDevice: (device) => recorder.backend.unwrapDeviceForSurface(device),
-      onFrameBoundary: () => void recorder.frameBoundary(),
-      onDeviceLost: () => recorder.deviceLost(),
-    };
-  }
-  const constructed = await createKernelCompatRenderer(canvas, { ...rhiOptions,
+  const recording = capture
+    ? (await import('@forgeax/engine-rhi-debug')).kernelDeviceRecorder()
+    : undefined;
+  const constructed = await createKernelCompatRenderer(canvas, {
+      ...(recording === undefined
+        ? {}
+        : {
+            gpuDeviceObserver: {
+              deviceCreated: recording.observer.deviceCreated,
+              frameSubmitted: () => void recording.recorder.frameBoundary(),
+              deviceRetired: () => recording.recorder.deviceLost(),
+            },
+          }),
       ...(timing ? { gpuPassTiming: { maxPassesPerFrame: maxPasses } } : {}), bundler: { shaderManifestUrl: await engineManifestUrl() } });
   if (!constructed.ok)
     throw new Error(`renderer bootstrap failed: ${JSON.stringify(constructed.error)}`);
@@ -269,7 +264,7 @@ export async function createGiRenderer({
   renderer.subscribe((event) => {
     if (event.kind === 'error') errors.push(event.error);
   });
-  return { renderer, assets, canvas, errors, recorder };
+  return { renderer, assets, canvas, errors, recorder: recording?.recorder };
 }
 
 /** Read the presentation texture the last frame wrote, tightly packed RGBA8. */

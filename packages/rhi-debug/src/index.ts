@@ -72,8 +72,17 @@ export {
 } from './protocol/types';
 export * from './protocol/upload';
 export { readbackTexturePixels } from './readback';
+export { attachGpuDeviceRecorder } from './recorder/gpu-device';
+export { kernelDeviceRecorder } from './recorder/kernel-device';
+export { createKernelJournalRecorder, type KernelJournalReader } from './recorder/kernel-journal';
 export * from './recorder/session';
 export { replayDeviceRequest, usesAccelerationStructures } from './replay/device-request';
+export {
+  type GpuReplay,
+  type GpuReplayBackend,
+  openReplayOnGpu,
+  requestReplayBackend,
+} from './replay/gpu';
 export {
   type BatchReadRequest,
   type BatchReadResults,

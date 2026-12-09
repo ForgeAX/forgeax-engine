@@ -7,6 +7,7 @@ import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { routeWorldError } from '@forgeax/engine-ecs/projection';
 import {
   type KernelStandardCameraInput,
+  type KernelStandardDepthOfFieldInput,
   type KernelStandardFogInput,
   type KernelStandardFrameInput,
   type KernelStandardLensEffectsInput,
@@ -18,11 +19,12 @@ import {
   type KernelTonemapMode,
   kernelMat4Invert,
   kernelMat4Multiply,
-  kernelMat4Ortho,
+  kernelMat4OrthoReverseZ,
   kernelMat4Perspective,
 } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
-import { BarrelDistortion } from '../components/barrel-distortion';
+import { createBarrelDistortionMapping } from '../barrel-distortion';
+import { BarrelDistortion, type BarrelDistortionData } from '../components/barrel-distortion';
 import {
   ANTIALIAS_FXAA,
   ANTIALIAS_MSAA_FXAA,
@@ -43,6 +45,7 @@ import {
 } from '../components/camera';
 import { CameraView } from '../components/camera-view';
 import { ClippingPlanes, extractClippingPlanes } from '../components/clipping-planes';
+import { DepthOfField, type DepthOfFieldData } from '../components/depth-of-field';
 import { DirectionalLight } from '../components/directional-light';
 import { Fog, FogModeValue } from '../components/fog';
 import { LensEffects, resolveLensEffects } from '../components/lens-effects';
@@ -59,6 +62,10 @@ import { Skylight } from '../components/skylight';
 import { SpotLight } from '../components/spot-light';
 import { readDirectLightFunction } from '../extract/light-function';
 import { resolveVisibility } from '../extract/visibility';
+import {
+  packDepthOfFieldParams,
+  resolveDepthOfFieldParams,
+} from '../features/depth-of-field/depth-of-field-params';
 import type { LightFunctionAtlasCandidate } from '../prepare/light-function-atlas/types';
 import { buildRectAreaWorldFrame } from '../render-system-extract';
 import { getActiveCamera } from '../systems/active-camera';
@@ -202,7 +209,8 @@ function mapCameraTonemap(code: number): KernelTonemapMode {
   if (code === TONEMAP_REINHARD) return 'reinhard';
   if (code === TONEMAP_NEUTRAL) return 'neutral';
   if (code === TONEMAP_CINEON) return 'cineon';
-  if (code === TONEMAP_NONE || code === TONEMAP_LINEAR) return 'none';
+  if (code === TONEMAP_NONE) return 'none';
+  if (code === TONEMAP_LINEAR) return 'linear';
   if (code === TONEMAP_ACES_FILMIC) return 'aces';
   return 'aces';
 }
@@ -273,7 +281,7 @@ function extractCameraOptics(
   const useAuthoredAspect = hasCameraView ? cam.autoAspect === false : true;
   const aspect = useAuthoredAspect && cam.aspect > 0 ? cam.aspect : fallbackAspect;
   if (isOrtho) {
-    kernelMat4Ortho(cam.left, cam.right, cam.bottom, cam.top, near, far, proj);
+    kernelMat4OrthoReverseZ(cam.left, cam.right, cam.bottom, cam.top, near, far, proj);
   } else {
     kernelMat4Perspective(fov, aspect, near, far, proj);
   }
@@ -297,7 +305,7 @@ function extractCameraClippingFields(
   clipData: Parameters<typeof extractClippingPlanes>[0],
 ): Pick<
   KernelStandardCameraInput,
-  'clippingPlane' | 'clippingPlane1' | 'clipIntersection' | 'clipCaps'
+  'clippingPlane' | 'clippingPlane1' | 'clipIntersection' | 'clipCaps' | 'clipShadows'
 > {
   const clip = extractClippingPlanes(clipData);
   if (clip === undefined || clip.planes.length === 0) return {};
@@ -306,6 +314,7 @@ function extractCameraClippingFields(
     ...(clip.planes[1] === undefined ? {} : { clippingPlane1: clip.planes[1] }),
     ...(clip.intersection ? { clipIntersection: true } : {}),
     ...(clip.caps ? { clipCaps: true } : {}),
+    ...(clip.clipShadows === false ? { clipShadows: false } : {}),
   };
 }
 
@@ -355,7 +364,7 @@ function extractLensFlareInput(
 function extractCameraLensFields(
   lensData: Parameters<typeof resolveLensEffects>[0],
   flareData: Parameters<typeof resolveLensFlare>[0],
-  barrelData: { readonly strength: number } | undefined,
+  barrelData: Partial<BarrelDistortionData> | undefined,
   motionBlurData:
     | {
         readonly shutterAngle: number;
@@ -364,17 +373,55 @@ function extractCameraLensFields(
         readonly targetFps: number;
       }
     | undefined,
-  cam: { readonly postProcessing?: boolean; readonly temperature: number; readonly tint: number },
+  cam: {
+    readonly postProcessing?: boolean;
+    readonly temperature: number;
+    readonly tint: number;
+    readonly projection: number;
+    readonly fov: number;
+    readonly near: number;
+    readonly far: number;
+  },
+  width: number,
+  height: number,
+  dofData?: Partial<DepthOfFieldData> | undefined,
 ): Pick<
   KernelStandardCameraInput,
-  'lensEffects' | 'lensFlare' | 'barrelDistortionStrength' | 'outputEffects' | 'motionBlur'
+  | 'lensEffects'
+  | 'lensFlare'
+  | 'barrelDistortionStrength'
+  | 'barrelDistortion'
+  | 'outputEffects'
+  | 'motionBlur'
+  | 'depthOfField'
 > {
   const lensEffects = extractLensEffectsInput(lensData);
   const lensFlare = extractLensFlareInput(flareData);
-  const barrel =
-    barrelData !== undefined && Math.abs(barrelData.strength) > 1e-6
-      ? barrelData.strength
-      : undefined;
+  let barrelStrength: number | undefined;
+  let barrelMapping:
+    | {
+        readonly strength: number;
+        readonly centerX: number;
+        readonly centerY: number;
+        readonly radiusSquared: number;
+      }
+    | undefined;
+  if (barrelData !== undefined) {
+    const mapped = createBarrelDistortionMapping(
+      Math.max(1, width),
+      Math.max(1, height),
+      barrelData,
+    );
+    if (mapped.ok && Math.abs(mapped.value.strength) > 1e-6) {
+      barrelStrength = mapped.value.strength;
+      barrelMapping = {
+        strength: mapped.value.strength,
+        centerX: mapped.value.centerX,
+        centerY: mapped.value.centerY,
+        radiusSquared: mapped.value.radiusSquared,
+      };
+    }
+  }
   const hasWb =
     (Number.isFinite(cam.temperature) && cam.temperature !== 6504) ||
     (Number.isFinite(cam.tint) && cam.tint !== 0);
@@ -391,11 +438,50 @@ function extractCameraLensFields(
           deltaSeconds: 1 / 60,
         }
       : undefined;
+  let depthOfField: KernelStandardDepthOfFieldInput | undefined;
+  if (cam.postProcessing !== false && dofData !== undefined) {
+    const dofRes = resolveDepthOfFieldParams(dofData, {
+      projection:
+        cam.projection === CAMERA_PROJECTION_ORTHOGRAPHIC ? 'orthographic' : 'perspective',
+      fov: cam.fov,
+      near: cam.near,
+      far: cam.far,
+    });
+    if (dofRes.ok && dofRes.value !== undefined && dofRes.value.maxRadiusPixels > 0) {
+      const p = dofRes.value;
+      const outW = Math.max(1, width | 0);
+      const outH = Math.max(1, height | 0);
+      try {
+        const uboBytes = packDepthOfFieldParams(p, {
+          outputWidth: outW,
+          outputHeight: outH,
+          near: cam.near,
+          far: cam.far,
+        });
+        depthOfField = {
+          blurSide: p.blurSide,
+          quality: p.quality,
+          focusDistance: p.focusDistance,
+          fStop: p.fStop,
+          sensorHeight: p.sensorHeight,
+          focalLength: p.focalLength,
+          maxRadiusPixels: p.maxRadiusPixels,
+          near: cam.near,
+          far: cam.far,
+          uboBytes,
+        };
+      } catch {
+        // Invalid f32 frame bounds; omit DoF cleanly rather than throwing during extraction.
+      }
+    }
+  }
   return {
     ...(lensEffects === undefined ? {} : { lensEffects }),
     ...(lensFlare === undefined ? {} : { lensFlare }),
-    ...(barrel === undefined ? {} : { barrelDistortionStrength: barrel }),
+    ...(barrelStrength === undefined ? {} : { barrelDistortionStrength: barrelStrength }),
+    ...(barrelMapping === undefined ? {} : { barrelDistortion: barrelMapping }),
     ...(motionBlur === undefined ? {} : { motionBlur }),
+    ...(depthOfField === undefined ? {} : { depthOfField }),
     ...(hasWb
       ? {
           outputEffects: {
@@ -503,8 +589,11 @@ function extractCamera(
   const poseGlobal = pose === undefined ? undefined : world.get(pose, GlobalTransform);
   const poseLocal = pose === undefined ? undefined : world.get(pose, Transform);
   const aspect = Math.max(width, 1) / Math.max(height, 1);
+  const activeSelection =
+    cameraEntity ?? (getActiveCamera(world)?.entity as EntityHandle | undefined);
   let selected: KernelStandardCameraInput | undefined;
   let fallback: KernelStandardCameraInput | undefined;
+  let sawDisabledDisplayCameraView = false;
   const q = world.query({
     read: [Camera],
     optional: [
@@ -516,13 +605,24 @@ function extractCamera(
       LensFlare,
       BarrelDistortion,
       MotionBlur,
+      DepthOfField,
     ],
   });
   if (q.ok) {
     q.value.forEach((row) => {
       if (selected !== undefined) return;
       const cam = row.get(Camera);
-      const isMatch = cameraMatchesSelection(row.entity, cam.target, cameraEntity);
+      const cv = row.get(CameraView);
+      if (
+        cameraEntity === undefined &&
+        (cam.target === undefined || cam.target === 0) &&
+        cv !== undefined &&
+        !cv.enabled
+      ) {
+        sawDisabledDisplayCameraView = true;
+        return;
+      }
+      const isMatch = cameraMatchesSelection(row.entity, cam.target, activeSelection);
       if (!isMatch && (cameraEntity !== undefined || fallback !== undefined)) return;
       const lensFields = extractCameraLensFields(
         row.get(LensEffects),
@@ -530,6 +630,9 @@ function extractCamera(
         row.get(BarrelDistortion),
         row.get(MotionBlur),
         cam,
+        width,
+        height,
+        row.get(DepthOfField),
       );
       const built = {
         ...buildExtractedCameraFromRow(
@@ -548,7 +651,7 @@ function extractCamera(
           lensFields,
           aspect,
           defaultClearColor,
-          row.get(CameraView) !== undefined,
+          cv !== undefined,
         ),
         viewHistoryKey: `camera:${Number(row.entity)}`,
         historyVersion: cam.historyVersion ?? 0,
@@ -572,8 +675,9 @@ function extractCamera(
     viewProj: fallbackViewProj,
     view: fallbackView,
     proj: fallbackProj,
+    ...(sawDisabledDisplayCameraView ? { cullMask: 0 } : {}),
     position: [0, 0, 5],
-    clearColor: defaultClearColor,
+    clearColor: sawDisabledDisplayCameraView ? ([0, 0, 0, 1] as const) : defaultClearColor,
     exposure: 1.0,
     tonemap: 'aces',
   };
@@ -646,6 +750,7 @@ function buildPointLightInput(
         readonly depthBias?: number | undefined;
         readonly normalBias?: number | undefined;
         readonly shadowBiasMode?: number | undefined;
+        readonly shadowFilter?: number | undefined;
       }
     | undefined,
   mat: Float32Array,
@@ -677,6 +782,7 @@ function buildPointLightInput(
           shadowNormalBias: Number.isFinite(ps.normalBias) ? ps.normalBias : 0.6,
           shadowBiasMode:
             ps.shadowBiasMode === 1 ? ('constant' as const) : ('receiverPlane' as const),
+          ...(Number.isFinite(ps.shadowFilter) ? { shadowFilter: ps.shadowFilter } : {}),
         }),
   };
 }
@@ -776,10 +882,12 @@ function extractLights(
   camPos: readonly [number, number, number],
 ): {
   readonly lights: readonly KernelStandardLightInput[];
+  readonly lightEntities: readonly (number | undefined)[];
   readonly lightFunctionCandidates: readonly LightFunctionAtlasCandidate[] | undefined;
   readonly lightModifiers: readonly KernelLightModifierCandidate[] | undefined;
 } {
   const lights: KernelStandardLightInput[] = [];
+  const entityByLightId = new Map<number, number>();
   let lightFunctionCandidates: LightFunctionAtlasCandidate[] | undefined;
   let lightModifiers: KernelLightModifierCandidate[] | undefined;
   let nextId = 1;
@@ -792,6 +900,7 @@ function extractLights(
     sources?: KernelLightModifierSources,
   ): void {
     lights.push(light);
+    entityByLightId.set(light.id, Number(entity));
     if (!(light.intensity > 0) || light.lightingChannels === 0) return;
     const lightFunction = readDirectLightFunction(world, entity);
     const hasModifiers = hasLightModifierSources(sources);
@@ -834,11 +943,21 @@ function extractLights(
           cascadeBlend: Number.isFinite(dl.cascadeBlend) ? dl.cascadeBlend : 0,
           splitLambda: Number.isFinite(dl.splitLambda) ? dl.splitLambda : undefined,
           shadowDistance: dl.shadowDistance > 0 ? dl.shadowDistance : 24,
+          shadowMapSize:
+            Number.isFinite(dl.mapSize) && dl.mapSize > 0 ? Math.round(dl.mapSize) : undefined,
           shadowIntensity: Number.isFinite(dl.shadowIntensity) ? dl.shadowIntensity : 1,
           shadowBias: Number.isFinite(dl.depthBias) ? dl.depthBias : undefined,
           shadowNormalBias: Number.isFinite(dl.normalBias) ? dl.normalBias : undefined,
           shadowFilter: Number.isFinite(dl.shadowFilter) ? dl.shadowFilter : undefined,
           shadowBiasMode: dl.shadowBiasMode === 1 ? 'constant' : 'receiverPlane',
+          shadowAngularRadius: Number.isFinite(dl.shadowAngularRadius)
+            ? dl.shadowAngularRadius
+            : undefined,
+          shadowMaxPenumbraTexels: Number.isFinite(dl.maxPenumbraTexels)
+            ? dl.maxPenumbraTexels
+            : undefined,
+          staticShadowCache: dl.staticShadowCache !== false,
+          staggerCascades: dl.staggerCascades === true,
           contactShadowLength:
             Number.isFinite(dl.contactShadowLength) && dl.contactShadowLength > 0
               ? dl.contactShadowLength
@@ -946,10 +1065,46 @@ function extractLights(
     });
   }
 
+  const prioritized = prioritizeExtractedLights(lights, camPos);
+  const lightEntities = prioritized.map((light) => entityByLightId.get(light.id));
   return {
-    lights: prioritizeExtractedLights(lights, camPos),
+    lights: prioritized,
+    lightEntities,
     lightFunctionCandidates,
     lightModifiers,
+  };
+}
+
+function hasPositiveLightChannel(color: ArrayLike<number> | undefined): color is ArrayLike<number> {
+  return color !== undefined && ((color[0] ?? 0) > 0 || (color[1] ?? 0) > 0 || (color[2] ?? 0) > 0);
+}
+
+function skylightWithAmbientIrradiance(
+  color: ArrayLike<number>,
+  groundColor: ArrayLike<number> | undefined,
+  ambient: ArrayLike<number>,
+  intensity: number,
+): KernelStandardSkylightInput {
+  const hasAuthoredLight = intensity > 0;
+  const effectiveIntensity = hasAuthoredLight ? intensity : 1;
+  // The kernel applies intensity to radiance. Preserve ambient irradiance even with no authored light.
+  const irradianceDivisor = Math.PI * effectiveIntensity;
+  const addR = (ambient[0] ?? 0) / irradianceDivisor;
+  const addG = (ambient[1] ?? 0) / irradianceDivisor;
+  const addB = (ambient[2] ?? 0) / irradianceDivisor;
+  const sky = hasAuthoredLight ? color : undefined;
+  const ground = hasAuthoredLight ? groundColor : undefined;
+  const baseR = sky?.[0] ?? 0;
+  const baseG = sky?.[1] ?? 0;
+  const baseB = sky?.[2] ?? 0;
+  return {
+    skyColor: [baseR + addR, baseG + addG, baseB + addB],
+    groundColor: [
+      (ground === undefined ? baseR : (ground[0] ?? 0)) + addR,
+      (ground === undefined ? baseG : (ground[1] ?? 0)) + addG,
+      (ground === undefined ? baseB : (ground[2] ?? 0)) + addB,
+    ],
+    intensity: effectiveIntensity,
   };
 }
 
@@ -964,12 +1119,16 @@ function extractSkylight(world: World): KernelStandardSkylightInput | undefined 
         out = { skyColor: [0, 0, 0], intensity: 0 };
         return;
       }
-      const gc = sky.groundColor;
-      const hasGround =
-        gc !== undefined && ((gc[0] ?? 0) > 0 || (gc[1] ?? 0) > 0 || (gc[2] ?? 0) > 0);
+      const groundColor = sky.groundColor;
+      const ground = hasPositiveLightChannel(groundColor) ? groundColor : undefined;
+      const ambient = sky.ambientIrradiance;
+      if (hasPositiveLightChannel(ambient)) {
+        out = skylightWithAmbientIrradiance(sky.color, ground, ambient, sky.intensity);
+        return;
+      }
       out = {
-        skyColor: [sky.color[0] ?? 1, sky.color[1] ?? 1, sky.color[2] ?? 1],
-        ...(hasGround ? { groundColor: [gc[0] ?? 0, gc[1] ?? 0, gc[2] ?? 0] as const } : {}),
+        skyColor: readVec3Or(sky.color, 1, 1, 1),
+        ...(ground === undefined ? {} : { groundColor: readVec3Or(ground, 0, 0, 0) }),
         intensity: sky.intensity,
       };
     });
@@ -998,6 +1157,7 @@ function extractFog(world: World): KernelStandardFogInput | undefined {
         near: fog.near,
         far: fog.far,
         maxOpacity: fog.maxOpacity,
+        skyOpacity: fog.skyOpacity,
       };
     });
   }
@@ -1047,6 +1207,7 @@ function extractRenderObjects(world: World): readonly KernelStandardRenderObject
 }
 
 export type ExtractedKernelWorldView = Omit<KernelStandardFrameInput, 'objects'> & {
+  readonly lightEntities?: readonly (number | undefined)[];
   readonly lightFunctionCandidates?: readonly LightFunctionAtlasCandidate[];
   readonly lightModifiers?: readonly KernelLightModifierCandidate[];
 };
@@ -1072,7 +1233,10 @@ export function extractWorldViewToKernel(
     options.contactShadows === undefined
       ? baseCamera
       : { ...baseCamera, contactShadows: options.contactShadows };
-  const { lights, lightFunctionCandidates, lightModifiers } = extractLights(world, camera.position);
+  const { lights, lightEntities, lightFunctionCandidates, lightModifiers } = extractLights(
+    world,
+    camera.position,
+  );
   const rawSkylight = extractSkylight(world);
   const skylight: KernelStandardSkylightInput = rawSkylight ?? {
     skyColor: [0, 0, 0],
@@ -1088,6 +1252,7 @@ export function extractWorldViewToKernel(
     ...(fog === undefined ? {} : { fog }),
     ...(options.skybox === undefined ? {} : { skybox: options.skybox }),
     lights,
+    lightEntities,
     ...(lightFunctionCandidates === undefined ? {} : { lightFunctionCandidates }),
     ...(lightModifiers === undefined ? {} : { lightModifiers }),
     ...(options.readbackTicketId === undefined

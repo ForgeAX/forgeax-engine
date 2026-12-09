@@ -5,8 +5,13 @@
 //   - Managed double-buffered RGBA16F history via `TemporalHistoryPool`
 // Executes identically across Dawn WebGPU and Native Rust wgpu (Metal/DX12/Vulkan).
 
+import { TAA_SCENE_VELOCITY_KERNEL_WGSL } from '@forgeax/engine-shader';
 import type { KernelOwnedAssetApi } from '../../contract.js';
-import { TEXTURE_FORMAT_RGBA16_FLOAT } from '../../dynamic-texture.js';
+import {
+  TEXTURE_FORMAT_R16_FLOAT,
+  TEXTURE_FORMAT_RGBA8_UNORM,
+  TEXTURE_FORMAT_RGBA16_FLOAT,
+} from '../../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
 import { TemporalHistoryPool, type TemporalHistorySlot } from '../../graph/temporal-history.js';
 import type {
@@ -14,9 +19,10 @@ import type {
   KernelRenderFeature,
   KernelRenderFeatureStage,
 } from '../../graph/types.js';
-import type { BindingSetId, SamplerId, ShaderProgramId } from '../../handles.js';
+import type { BindingSetId, SamplerId, ShaderProgramId, TextureId } from '../../handles.js';
 import { kernelMat4Invert } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
+import { SCENE_COVERAGE_EXTRA_KEY, SCENE_VELOCITY_EXTRA_KEY } from './scene-velocity-feature.js';
 
 /** Standard Halton radical-inverse sequence in `(0, 1)`. */
 export function haltonSequence(index: number, base: number): number {
@@ -32,8 +38,9 @@ export function haltonSequence(index: number, base: number): number {
 }
 
 /**
- * Computes Halton(2, 3) sub-pixel jitter offsets in NDC space (`[-1/w, +1/w]`, `[-1/h, +1/h]`)
- * suitable for adding to projection matrix elements `[8]` and `[9]`.
+ * Computes Halton(2, 3) sub-pixel jitter offsets in WebGPU NDC space (`[-1/w, +1/w]`, `[-1/h, +1/h]`,
+ * with `+Y` up inverse of pixel `+Y` down) for clip-space X/Y translation (`out[0] * wRow`, `out[1] * wRow`)
+ * or `camera.jitterNdc`.
  */
 export function haltonJitterNdc(
   frameIndex: number,
@@ -46,7 +53,8 @@ export function haltonJitterNdc(
   const jx = (haltonSequence(sample, 2) - 0.5) * 2;
   const jy = (haltonSequence(sample, 3) - 0.5) * 2;
   out[0] = width > 0 ? jx / width : 0;
-  out[1] = height > 0 ? jy / height : 0;
+  // WebGPU NDC is +Y up (inverse of pixel +Y down).
+  out[1] = height > 0 ? -jy / height : 0;
   return out;
 }
 
@@ -111,8 +119,8 @@ fn reinhard_inverse(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let dims = vec2<i32>(textureDimensions(t_curr, 0));
-  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
-  let curr_rgba = textureLoad(t_curr, px, 0);
+  let px = clamp(vec2<i32>(in.uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+  let curr_rgba = textureSampleLevel(t_curr, s_lin, in.uv, 0.0);
   let curr_rgb = max(curr_rgba.rgb, vec3<f32>(0.0));
 
   if (u_taa.params.z < 0.5) {
@@ -125,15 +133,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
     for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
       let sp = clamp(dp + vec2<i32>(dx, dy), vec2<i32>(0), d_dims - vec2<i32>(1));
-      closest_depth = min(closest_depth, textureLoad(t_depth, sp, 0));
+      closest_depth = max(closest_depth, textureLoad(t_depth, sp, 0));
     }
   }
 
   let ndc_curr = vec4<f32>(in.uv.x * 2.0 - 1.0, (1.0 - in.uv.y) * 2.0 - 1.0, closest_depth, 1.0);
   let wp_h = u_taa.inv_curr_vp * ndc_curr;
-  let wp = wp_h.xyz / max(abs(wp_h.w), 1e-5);
+  let wp = (wp_h.xyz / max(abs(wp_h.w), 1e-5)) * select(-1.0, 1.0, wp_h.w >= 0.0);
   let prev_clip = u_taa.prev_vp * vec4<f32>(wp, 1.0);
-  let prev_ndc = prev_clip.xy / max(abs(prev_clip.w), 1e-5);
+  if (prev_clip.w <= 1e-4) {
+    return vec4<f32>(curr_rgb, curr_rgba.a);
+  }
+  let prev_ndc = prev_clip.xy / prev_clip.w;
   let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
 
   if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
@@ -160,7 +171,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
   var hist_raw = vec3<f32>(0.0);
   if (u_taa.params.w > 0.5) {
-    hist_raw = max(textureLoad(t_hist, px, 0).rgb, vec3<f32>(0.0));
+    let h_dims = vec2<i32>(textureDimensions(t_hist, 0));
+    let h_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), h_dims - vec2<i32>(1));
+    hist_raw = max(textureLoad(t_hist, h_px, 0).rgb, vec3<f32>(0.0));
     if (all(abs(hist_raw - curr_rgb) < vec3<f32>(1e-5))) {
       return vec4<f32>(curr_rgb, curr_rgba.a);
     }
@@ -178,6 +191,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 `;
 }
 
+export interface TaaSceneVelocitySource {
+  getVelocityViewBytes(): Uint8Array;
+  isHistoryValid(): boolean;
+}
+
 export interface TaaKernelFeatureOptions {
   readonly name?: string | undefined;
   readonly stage?: KernelRenderFeatureStage | undefined;
@@ -188,6 +206,7 @@ export interface TaaKernelFeatureOptions {
   /** YCoCg neighborhood variance clipping factor (default `1.25`). */
   readonly varianceClipGamma?: number | undefined;
   readonly enabled?: boolean | undefined;
+  readonly sceneVelocityProvider?: (() => TaaSceneVelocitySource | undefined) | undefined;
 }
 
 export interface TaaKernelFeatureHandle {
@@ -195,6 +214,7 @@ export interface TaaKernelFeatureHandle {
   /** Invalidates accumulated temporal history (e.g., on camera cut). */
   resetHistory(): void;
   setBlendFactor(blend: number): void;
+  setSceneVelocityProvider(provider: (() => TaaSceneVelocitySource | undefined) | undefined): void;
   dispose(): void;
 }
 
@@ -242,10 +262,61 @@ export function createTaaKernelFeature(
     if (ownsPool) historyPool.dispose();
     return samplerRes;
   }
+  const nearestSamplerRes = assets.createSampler({
+    magFilter: 'nearest',
+    minFilter: 'nearest',
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+    label: `${prefix}.nearest-sampler`,
+  });
+  if (!nearestSamplerRes.ok) {
+    assets.destroySampler(samplerRes.value);
+    if (ownsPool) historyPool.dispose();
+    return nearestSamplerRes;
+  }
 
   const resolveShader: ShaderProgramId = shaderRes.value;
   const resolveMsaaShader: ShaderProgramId = msaaRes.ok ? msaaRes.value : resolveShader;
   const linearSampler: SamplerId = samplerRes.value;
+  const nearestSampler: SamplerId = nearestSamplerRes.value;
+  let velocityTaaShader: ShaderProgramId | undefined;
+  let dummyBlackTex: TextureId | undefined;
+  let sceneVelocityProvider = options.sceneVelocityProvider;
+  const ensureVelocityTaaResources = ():
+    | { shader: ShaderProgramId; black: TextureId }
+    | undefined => {
+    if (velocityTaaShader === undefined) {
+      const res = assets.registerShaderProgram({
+        code: TAA_SCENE_VELOCITY_KERNEL_WGSL,
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        colorFormats: [hdrFormat, 'rgba16float', 'r16float', 'rgba16float'],
+        label: `${prefix}.scene-velocity.resolve`,
+      });
+      if (!res.ok) return undefined;
+      velocityTaaShader = res.value;
+    }
+    if (dummyBlackTex === undefined) {
+      const tRes = assets.createTexture(
+        {
+          width: 1,
+          height: 1,
+          format: TEXTURE_FORMAT_RGBA8_UNORM,
+          usage: 0x04 | 0x02,
+          label: `${prefix}.black-1x1`,
+        },
+        new Uint8Array([0, 0, 0, 0]),
+      );
+      if (!tRes.ok) return undefined;
+      dummyBlackTex = tRes.value;
+    }
+    return { shader: velocityTaaShader, black: dummyBlackTex };
+  };
+  const velParamsU32 = new Uint32Array(12);
+  const velParamsF32 = new Float32Array(velParamsU32.buffer);
+  const velParamsBytes = new Uint8Array(velParamsU32.buffer);
+  let temporalFrameIndex = 0;
 
   const uboF32 = new Float32Array(40); // inv_curr_vp(16) + prev_vp(16) + params(4) + screen(4)
   const uboBytes = new Uint8Array(uboF32.buffer);
@@ -265,11 +336,221 @@ export function createTaaKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
     stage: options.stage ?? 'before-post',
+    after: ['kernel.gtao'],
+    before: [
+      'kernel.auto-exposure.half',
+      'kernel.auto-exposure',
+      'kernel.outline',
+      'kernel.camera-post-effects',
+    ],
     enabled: options.enabled ?? true,
     install(builder, targets) {
-      if (targets.sceneDepth === undefined) return ok(undefined);
+      const sourceDepth = targets.extras?.['opaque-depth'] ?? targets.sceneDepth;
+      if (sourceDepth === undefined) return ok(undefined);
       const srcColor = targets.currentColor ?? targets.sceneColor;
-      const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+      const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
+      const sceneVelTex = targets.extras?.[SCENE_VELOCITY_EXTRA_KEY];
+      const sceneCovTex = targets.extras?.[SCENE_COVERAGE_EXTRA_KEY];
+
+      if (sceneVelTex !== undefined && sceneVelocityProvider !== undefined) {
+        const velRes = ensureVelocityTaaResources();
+        if (velRes !== undefined) {
+          const ensureVelSlots = (frame: KernelStandardPipelineFrame) => {
+            const baseKey = slotKeyForFrame(frame);
+            let state = viewStates.get(baseKey);
+            if (state === undefined) {
+              state = {
+                prevVp: new Float32Array(16),
+                hasPrevVp: false,
+                historyVersion: frame.camera.historyVersion,
+              };
+              viewStates.set(baseKey, state);
+            } else if (
+              frame.camera.historyVersion !== undefined &&
+              state.historyVersion !== frame.camera.historyVersion
+            ) {
+              state.historyVersion = frame.camera.historyVersion;
+              state.hasPrevVp = false;
+              historyPool.invalidate(`${baseKey}:c`);
+              historyPool.invalidate(`${baseKey}:t`);
+              historyPool.invalidate(`${baseKey}:s`);
+              historyPool.invalidate(`${baseKey}:f`);
+            }
+            const c = historyPool.acquire(`${baseKey}:c`, {
+              width: frame.width,
+              height: frame.height,
+              format: hdrFormat === 'rgba16float' ? TEXTURE_FORMAT_RGBA16_FLOAT : hdrFormat,
+            });
+            const t = historyPool.acquire(`${baseKey}:t`, {
+              width: frame.width,
+              height: frame.height,
+              format: TEXTURE_FORMAT_RGBA16_FLOAT,
+              exactLabel: 'standard-scene-temporal',
+            });
+            const s = historyPool.acquire(`${baseKey}:s`, {
+              width: frame.width,
+              height: frame.height,
+              format: TEXTURE_FORMAT_R16_FLOAT,
+            });
+            const f = historyPool.acquire(`${baseKey}:f`, {
+              width: frame.width,
+              height: frame.height,
+              format: TEXTURE_FORMAT_RGBA16_FLOAT,
+            });
+            if (!c.ok || !t.ok || !s.ok || !f.ok) return undefined;
+            return { c: c.value, t: t.value, s: s.value, f: f.value };
+          };
+          const histCRead = builder.importTexture(
+            `${prefix}.vel.c-read`,
+            { format: hdrFormat },
+            (fr) => ensureVelSlots(fr)?.c.read ?? (0 as never),
+          );
+          const histCWrite = builder.importTexture(
+            `${prefix}.vel.c-write`,
+            { format: hdrFormat },
+            (fr) => ensureVelSlots(fr)?.c.write ?? (0 as never),
+          );
+          const histTRead = builder.importTexture(
+            `${prefix}.vel.t-read`,
+            { format: 'rgba16float' },
+            (fr) => ensureVelSlots(fr)?.t.read ?? (0 as never),
+          );
+          const histTWrite = builder.importTexture(
+            `${prefix}.vel.t-write`,
+            { format: 'rgba16float' },
+            (fr) => ensureVelSlots(fr)?.t.write ?? (0 as never),
+          );
+          const histSRead = builder.importTexture(
+            `${prefix}.vel.s-read`,
+            { format: 'r16float' },
+            (fr) => ensureVelSlots(fr)?.s.read ?? (0 as never),
+          );
+          const histSWrite = builder.importTexture(
+            `${prefix}.vel.s-write`,
+            { format: 'r16float' },
+            (fr) => ensureVelSlots(fr)?.s.write ?? (0 as never),
+          );
+          const histFRead = builder.importTexture(
+            `${prefix}.vel.f-read`,
+            { format: 'rgba16float' },
+            (fr) => ensureVelSlots(fr)?.f.read ?? (0 as never),
+          );
+          const histFWrite = builder.importTexture(
+            `${prefix}.vel.f-write`,
+            { format: 'rgba16float' },
+            (fr) => ensureVelSlots(fr)?.f.write ?? (0 as never),
+          );
+          if (
+            !histCRead.ok ||
+            !histCWrite.ok ||
+            !histTRead.ok ||
+            !histTWrite.ok ||
+            !histSRead.ok ||
+            !histSWrite.ok ||
+            !histFRead.ok ||
+            !histFWrite.ok
+          ) {
+            return ok(undefined);
+          }
+          let velBgId = 0;
+          const velPassRes = builder.addRasterPass('taa-resolve', {
+            reads: [
+              srcColor,
+              histCRead.value,
+              histTRead.value,
+              histSRead.value,
+              histFRead.value,
+              sceneVelTex,
+              depthView,
+              ...(sceneCovTex !== undefined ? [sceneCovTex] : []),
+            ],
+            colorAttachments: [
+              {
+                target: histCWrite.value,
+                loadOp: 'clear',
+                storeOp: 'store',
+                clearColor: [0, 0, 0, 1],
+              },
+              {
+                target: histTWrite.value,
+                loadOp: 'clear',
+                storeOp: 'store',
+                clearColor: [0, 0, -1, 1],
+              },
+              {
+                target: histSWrite.value,
+                loadOp: 'clear',
+                storeOp: 'store',
+                clearColor: [0, 0, 0, 0],
+              },
+              {
+                target: histFWrite.value,
+                loadOp: 'clear',
+                storeOp: 'store',
+                clearColor: [0, 0, 0, 0],
+              },
+            ],
+            prepare: (frame, res) => {
+              const slots = ensureVelSlots(frame);
+              const velSource = sceneVelocityProvider?.();
+              if (slots === undefined || velSource === undefined) return;
+              const jNdc = frame.camera.jitterNdc;
+              const jUvX = jNdc !== undefined ? jNdc[0] * 0.5 : 0;
+              const jUvY = jNdc !== undefined ? -jNdc[1] * 0.5 : 0;
+              const skipTemporal = frame.camera.skipTemporal === true;
+              const valid =
+                !skipTemporal &&
+                slots.c.historyValid === true &&
+                velSource.isHistoryValid() &&
+                frame.camera.hasLodTransition !== true
+                  ? 1
+                  : 0;
+              velParamsU32.fill(0);
+              velParamsF32[0] = jUvX;
+              velParamsF32[1] = jUvY;
+              velParamsU32[2] = valid;
+              velParamsU32[3] = skipTemporal ? temporalFrameIndex : temporalFrameIndex++;
+              velParamsU32[4] = 0; // hasSecondaryReactivity
+              velParamsU32[5] = sceneCovTex !== undefined ? 1 : 0; // hasOutputTemporal
+              velParamsU32[6] = 0; // hasSecondaryRows
+              velParamsU32[7] = 1; // flickerEnabled
+              const dt = frame.deltaSeconds ?? 1 / 60;
+              const refreshToCap = dt > 0 ? dt * 60 : 1;
+              const flickerPeriod = 2 / Math.max(refreshToCap, 1);
+              velParamsF32[8] = 1 - (1 - 0.05) ** flickerPeriod;
+              velParamsF32[9] = 1 / Math.max(1e-3, refreshToCap * 10 * (frame.width / 1920));
+              const paramsSlice = res.writeUniform(velParamsBytes);
+              const viewSlice = res.writeUniform(velSource.getVelocityViewBytes());
+              const b = res.beginBindingSet();
+              res.bindTexture(b, 0, srcColor);
+              res.bindTexture(b, 2, histCRead.value);
+              b.bindSampler(3, linearSampler);
+              res.bindTexture(b, 4, histTRead.value);
+              b.bindSampler(5, nearestSampler);
+              res.bindTexture(b, 6, sceneVelTex);
+              b.bindUniformSlice(8, paramsSlice.offset, paramsSlice.length);
+              res.bindTexture(b, 9, histSRead.value);
+              b.bindTexture(10, velRes.black);
+              if (sceneCovTex !== undefined) res.bindTexture(b, 11, sceneCovTex);
+              else b.bindTexture(11, velRes.black);
+              b.bindTexture(12, velRes.black);
+              res.bindTexture(b, 13, histFRead.value);
+              res.bindTexture(b, 14, depthView);
+              b.bindUniformSlice(15, viewSlice.offset, viewSlice.length);
+              velBgId = b.finish();
+            },
+            encode: (pass) => {
+              if (velBgId === 0) return;
+              pass.drawFullscreen(velRes.shader, velBgId as BindingSetId);
+              if (ownsPool) historyPool.advanceFrame();
+            },
+          });
+          if (!velPassRes.ok) return velPassRes;
+          targets.setCurrentColor?.(histCWrite.value);
+          targets.setExtra?.('taaTemporal', histTWrite.value);
+          return ok(undefined);
+        }
+      }
 
       let activeSlot: TemporalHistorySlot | undefined;
       const ensureSlot = (frame: KernelStandardPipelineFrame): TemporalHistorySlot | undefined => {
@@ -325,10 +606,13 @@ export function createTaaKernelFeature(
           const slot = ensureSlot(frame);
           const vState = viewStates.get(slotKeyForFrame(frame));
           if (vState === undefined) return;
-          kernelMat4Invert(frame.camera.viewProj, invCurrVp);
+          const currVp = frame.camera.unjitteredViewProj ?? frame.camera.viewProj;
+          kernelMat4Invert(currVp, invCurrVp);
           uboF32.set(invCurrVp, 0);
-          uboF32.set(vState.hasPrevVp ? vState.prevVp : frame.camera.viewProj, 16);
+          uboF32.set(vState.hasPrevVp ? vState.prevVp : currVp, 16);
+          const skipTemporal = frame.camera.skipTemporal === true;
           const valid =
+            !skipTemporal &&
             slot?.historyValid === true &&
             vState.hasPrevVp &&
             frame.camera.hasLodTransition !== true
@@ -337,7 +621,7 @@ export function createTaaKernelFeature(
           let stationary = vState.hasPrevVp ? 1.0 : 0.0;
           if (stationary > 0.5) {
             for (let i = 0; i < 16; i++) {
-              if (Math.abs((vState.prevVp[i] ?? 0) - (frame.camera.viewProj[i] ?? 0)) > 1e-6) {
+              if (Math.abs((vState.prevVp[i] ?? 0) - (currVp[i] ?? 0)) > 1e-6) {
                 stationary = 0.0;
                 break;
               }
@@ -351,7 +635,7 @@ export function createTaaKernelFeature(
           uboF32[37] = frame.height > 0 ? 1 / frame.height : 0;
           uboF32[38] = 0;
           uboF32[39] = 0;
-          vState.prevVp.set(frame.camera.viewProj, 0);
+          vState.prevVp.set(currVp, 0);
           vState.hasPrevVp = true;
           const slice = res.writeUniform(uboBytes);
           const b = res.beginBindingSet();
@@ -385,16 +669,27 @@ export function createTaaKernelFeature(
       for (const [k, st] of viewStates) {
         st.hasPrevVp = false;
         historyPool.invalidate(k);
+        historyPool.invalidate(`${k}:c`);
+        historyPool.invalidate(`${k}:t`);
+        historyPool.invalidate(`${k}:s`);
+        historyPool.invalidate(`${k}:f`);
       }
       historyPool.invalidate(historyKey);
+      temporalFrameIndex = 0;
     },
     setBlendFactor(alpha) {
       blendFactor = Math.max(0, Math.min(0.96, alpha));
     },
+    setSceneVelocityProvider(provider) {
+      sceneVelocityProvider = provider;
+    },
     dispose() {
       if (disposed) return;
       disposed = true;
+      if (velocityTaaShader !== undefined) assets.destroyShaderProgram(velocityTaaShader);
+      if (dummyBlackTex !== undefined) assets.destroyTexture(dummyBlackTex);
       assets.destroySampler(linearSampler);
+      assets.destroySampler(nearestSampler);
       if (ownsPool) historyPool.dispose();
     },
   });

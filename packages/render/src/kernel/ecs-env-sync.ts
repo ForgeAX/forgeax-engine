@@ -3,19 +3,15 @@
 
 import type { World } from '@forgeax/engine-ecs';
 import {
-  type BindingSetId,
+  float32ToHalf,
   halfToFloat32,
   type KernelAssetApi,
   type KernelError,
   type KernelOwnedAssetApi,
   type KernelRenderFeature,
   type KernelStandardPipelineFrame,
-  kernelMat4Invert,
-  ok,
   prefilterEnvironmentCubemapRgb32f,
   type Result,
-  type SamplerId,
-  type ShaderProgramId,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
@@ -40,6 +36,8 @@ interface AssetRegistryLike {
 interface CachedEnvCube {
   readonly revision: number;
   readonly textureId: TextureId;
+  readonly prefilter2dTextureId: TextureId | undefined;
+  readonly skySh: Float32Array;
   readonly mipCount: number;
   readonly faceSize: number;
 }
@@ -49,6 +47,15 @@ export interface EcsEnvFrameBinding {
   readonly envCubeIntensity?: number | undefined;
   readonly envCubeMipCount?: number | undefined;
   readonly envCubePrefiltered?: boolean | undefined;
+  readonly envCubeRotation?: readonly [number, number, number, number] | undefined;
+  readonly envPrefilter2dTextureId?: TextureId | undefined;
+  readonly envSkySh?: Float32Array | undefined;
+  readonly backgroundCubeTextureId?: TextureId | undefined;
+  readonly backgroundCubeMipCount?: number | undefined;
+  readonly backgroundCubePrefiltered?: boolean | undefined;
+  readonly backgroundRotationRows?:
+    | readonly [number, number, number, number, number, number, number, number, number]
+    | undefined;
 }
 
 export interface EcsEnvFeatureHostAdapter {
@@ -168,6 +175,277 @@ function decodeEquirectPixelsRgb32f(asset: EquirectAsset): Float32Array | undefi
   return out;
 }
 
+function pmremMipToRoughness(mip: number, maxMip: number): number {
+  if (mip >= maxMip) return 0;
+  if (mip <= -1) return Math.min(1, Math.max(0.8, 1 - (mip + 2) / 5));
+  if (mip <= 2) return 0.8 - (mip + 1) / 7.5;
+  if (mip <= 3) return 0.4 - (mip - 2) * 0.095;
+  if (mip <= 4) return 0.305 - (mip - 3) * 0.095;
+  return Math.max(0, Math.min(0.21, 2 ** (-mip * 0.5) / 1.16));
+}
+
+function samplePmremCubeLevel(
+  u16: Uint16Array,
+  mipOffset: number,
+  size: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  out: Float64Array,
+): void {
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  const az = Math.abs(dz);
+  let face = 0;
+  let sc = 0;
+  let tc = 0;
+  let ma = 1;
+  if (ax >= ay && ax >= az) {
+    ma = Math.max(ax, 1e-8);
+    if (dx > 0) {
+      face = 0;
+      sc = -dz;
+      tc = -dy;
+    } else {
+      face = 1;
+      sc = dz;
+      tc = -dy;
+    }
+  } else if (ay >= ax && ay >= az) {
+    ma = Math.max(ay, 1e-8);
+    if (dy > 0) {
+      face = 2;
+      sc = dx;
+      tc = dz;
+    } else {
+      face = 3;
+      sc = dx;
+      tc = -dz;
+    }
+  } else {
+    ma = Math.max(az, 1e-8);
+    if (dz > 0) {
+      face = 4;
+      sc = dx;
+      tc = -dy;
+    } else {
+      face = 5;
+      sc = -dx;
+      tc = -dy;
+    }
+  }
+  const u = Math.max(0, Math.min(1, 0.5 * (sc / ma + 1)));
+  const v = Math.max(0, Math.min(1, 0.5 * (tc / ma + 1)));
+  const fx = Math.max(0, Math.min(size - 1, u * size - 0.5));
+  const fy = Math.max(0, Math.min(size - 1, v * size - 0.5));
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  const x1 = Math.min(size - 1, x0 + 1);
+  const y1 = Math.min(size - 1, y0 + 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const faceBase = mipOffset + face * size * size * 4;
+  const i00 = faceBase + (y0 * size + x0) * 4;
+  const i10 = faceBase + (y0 * size + x1) * 4;
+  const i01 = faceBase + (y1 * size + x0) * 4;
+  const i11 = faceBase + (y1 * size + x1) * 4;
+  const w00 = (1 - tx) * (1 - ty);
+  const w10 = tx * (1 - ty);
+  const w01 = (1 - tx) * ty;
+  const w11 = tx * ty;
+  for (let c = 0; c < 3; c++) {
+    out[c] =
+      halfToFloat32(u16[i00 + c] as number) * w00 +
+      halfToFloat32(u16[i10 + c] as number) * w10 +
+      halfToFloat32(u16[i01 + c] as number) * w01 +
+      halfToFloat32(u16[i11 + c] as number) * w11;
+  }
+}
+
+function buildCubeUvPrefilterAndSkySh(
+  pmremData: Uint8Array,
+  faceSize: number,
+  mipCount: number,
+): {
+  readonly width: number;
+  readonly height: number;
+  readonly prefilter2dBytes: Uint8Array;
+  readonly skySh: Float32Array;
+} {
+  const u16 = new Uint16Array(pmremData.buffer, pmremData.byteOffset, pmremData.byteLength >>> 1);
+  const mipSizes: number[] = [];
+  const mipOffsets: number[] = [];
+  let off = 0;
+  for (let m = 0; m < mipCount; m++) {
+    const s = Math.max(1, faceSize >> m);
+    mipSizes.push(s);
+    mipOffsets.push(off);
+    off += 6 * s * s * 4;
+  }
+  const specMaxMip = Math.max(0, mipCount - 2);
+  const irrMip = Math.max(0, mipCount - 1);
+
+  // 1) Project cosine-irradiance cubemap (mip = irrMip) onto L2 SkyShPolynomial (28 floats).
+  const irrSize = mipSizes[irrMip] ?? 1;
+  const irrOffset = mipOffsets[irrMip] ?? 0;
+  const shL = new Float64Array(9 * 3);
+  const c0 = 0.28209479177387814;
+  const c1 = 0.4886025119029199;
+  const c2 = 1.0925484305920792;
+  const c3 = 0.31539156525252005;
+  const c4 = 0.5462742152960396;
+  const dir = new Float64Array(3);
+  const invIrr = 2 / irrSize;
+  let totalWeight = 0;
+  for (let face = 0; face < 6; face++) {
+    const faceBase = irrOffset + face * irrSize * irrSize * 4;
+    for (let y = 0; y < irrSize; y++) {
+      const v = (y + 0.5) * invIrr - 1;
+      for (let x = 0; x < irrSize; x++) {
+        const u = (x + 0.5) * invIrr - 1;
+        writeFaceDir(face, u, v, dir);
+        const dx = dir[0] as number;
+        const dy = dir[1] as number;
+        const dz = dir[2] as number;
+        const r2 = dx * dx + dy * dy + dz * dz;
+        const invLen = 1 / Math.sqrt(r2);
+        const nx = dx * invLen;
+        const ny = dy * invLen;
+        const nz = dz * invLen;
+        const dw = 4 / (r2 * Math.sqrt(r2) * irrSize * irrSize);
+        totalWeight += dw;
+        const idx = faceBase + (y * irrSize + x) * 4;
+        const r = halfToFloat32(u16[idx] as number) * dw;
+        const g = halfToFloat32(u16[idx + 1] as number) * dw;
+        const b = halfToFloat32(u16[idx + 2] as number) * dw;
+        const y0 = c0;
+        const y1 = c1 * ny;
+        const y2 = c1 * nz;
+        const y3 = c1 * nx;
+        const y4 = c2 * nx * ny;
+        const y5 = c2 * ny * nz;
+        const y6 = c3 * (3 * nz * nz - 1);
+        const y7 = c2 * nz * nx;
+        const y8 = c4 * (nx * nx - ny * ny);
+        const basis = [y0, y1, y2, y3, y4, y5, y6, y7, y8];
+        for (let k = 0; k < 9; k++) {
+          const bk = basis[k] as number;
+          shL[k * 3] = (shL[k * 3] as number) + r * bk;
+          shL[k * 3 + 1] = (shL[k * 3 + 1] as number) + g * bk;
+          shL[k * 3 + 2] = (shL[k * 3 + 2] as number) + b * bk;
+        }
+      }
+    }
+  }
+  const weightScale = totalWeight > 0 ? (4 * Math.PI) / totalWeight : 1;
+  const skySh = new Float32Array(28);
+  for (let ch = 0; ch < 3; ch++) {
+    const l0 = (shL[0 * 3 + ch] as number) * weightScale;
+    const l1 = (shL[1 * 3 + ch] as number) * weightScale;
+    const l2 = (shL[2 * 3 + ch] as number) * weightScale;
+    const l3 = (shL[3 * 3 + ch] as number) * weightScale;
+    const l4 = (shL[4 * 3 + ch] as number) * weightScale;
+    const l5 = (shL[5 * 3 + ch] as number) * weightScale;
+    const l6 = (shL[6 * 3 + ch] as number) * weightScale;
+    const l7 = (shL[7 * 3 + ch] as number) * weightScale;
+    const l8 = (shL[8 * 3 + ch] as number) * weightScale;
+    skySh[ch * 4] = c1 * l3;
+    skySh[ch * 4 + 1] = c1 * l1;
+    skySh[ch * 4 + 2] = c1 * l2;
+    skySh[ch * 4 + 3] = c0 * l0 - c3 * l6;
+    skySh[(3 + ch) * 4] = c2 * l4;
+    skySh[(3 + ch) * 4 + 1] = c2 * l5;
+    skySh[(3 + ch) * 4 + 2] = 3 * c3 * l6;
+    skySh[(3 + ch) * 4 + 3] = c2 * l7;
+    skySh[24 + ch] = c4 * l8;
+  }
+
+  // 2) Pack 2D CubeUV PMREM atlas (baseSize = 64 -> width = 384, height = 256) matching ibl-pmrem.wgsl.
+  const baseSize = 64;
+  const maxCubeUvMip = 6;
+  const width = 384;
+  const height = 4 * baseSize; // 256
+  const atlasU16 = new Uint16Array(width * height * 4);
+  const s0 = new Float64Array(3);
+  const s1 = new Float64Array(3);
+  for (let mip = maxCubeUvMip; mip >= -2; mip--) {
+    const tileSize = Math.round(2 ** Math.max(mip, 4));
+    const originX = Math.round(Math.max(4 - mip, 0) * 48);
+    const originY = Math.round(4 * (baseSize - tileSize));
+    const roughness = pmremMipToRoughness(mip, maxCubeUvMip);
+    const specMipF = Math.max(
+      0,
+      Math.min(specMaxMip, roughness * (1.7 - 0.7 * roughness) * specMaxMip),
+    );
+    const m0 = Math.floor(specMipF);
+    const m1 = Math.min(specMaxMip, m0 + 1);
+    const mf = specMipF - m0;
+    const m0Size = mipSizes[m0] ?? 1;
+    const m0Off = mipOffsets[m0] ?? 0;
+    const m1Size = mipSizes[m1] ?? 1;
+    const m1Off = mipOffsets[m1] ?? 0;
+    for (let face = 0; face < 6; face++) {
+      const tileX = originX + (face % 3) * tileSize;
+      const tileY = originY + Math.floor(face / 3) * tileSize;
+      for (let py = 0; py < tileSize; py++) {
+        const fy = Math.max(0, Math.min(1, (py - 0.5) / Math.max(1, tileSize - 2)));
+        const pY = fy * 2 - 1;
+        for (let px = 0; px < tileSize; px++) {
+          const fx = Math.max(0, Math.min(1, (px - 0.5) / Math.max(1, tileSize - 2)));
+          const pX = fx * 2 - 1;
+          let dx = 0;
+          let dy = 0;
+          let dz = 0;
+          if (face === 0) {
+            dx = 1;
+            dy = pY;
+            dz = pX;
+          } else if (face === 1) {
+            dx = -pX;
+            dy = 1;
+            dz = -pY;
+          } else if (face === 2) {
+            dx = -pX;
+            dy = pY;
+            dz = 1;
+          } else if (face === 3) {
+            dx = -1;
+            dy = pY;
+            dz = -pX;
+          } else if (face === 4) {
+            dx = -pX;
+            dy = -1;
+            dz = pY;
+          } else {
+            dx = pX;
+            dy = pY;
+            dz = -1;
+          }
+          // ibl-sampling.wgsl flips Y before calling samplePmrem; unflip back to cubemap convention.
+          samplePmremCubeLevel(u16, m0Off, m0Size, dx, -dy, dz, s0);
+          if (mf > 1e-4 && m1 !== m0) {
+            samplePmremCubeLevel(u16, m1Off, m1Size, dx, -dy, dz, s1);
+            s0[0] = (s0[0] as number) * (1 - mf) + (s1[0] as number) * mf;
+            s0[1] = (s0[1] as number) * (1 - mf) + (s1[1] as number) * mf;
+            s0[2] = (s0[2] as number) * (1 - mf) + (s1[2] as number) * mf;
+          }
+          const dst = ((tileY + py) * width + (tileX + px)) * 4;
+          atlasU16[dst] = float32ToHalf(s0[0] as number);
+          atlasU16[dst + 1] = float32ToHalf(s0[1] as number);
+          atlasU16[dst + 2] = float32ToHalf(s0[2] as number);
+          atlasU16[dst + 3] = 0x3c00;
+        }
+      }
+    }
+  }
+  return {
+    width,
+    height,
+    prefilter2dBytes: new Uint8Array(atlasU16.buffer, atlasU16.byteOffset, atlasU16.byteLength),
+    skySh,
+  };
+}
+
 function projectEquirectToCubemapRgb32f(
   srcRgb: Float32Array,
   srcW: number,
@@ -209,85 +487,14 @@ function projectEquirectToCubemapRgb32f(
   return out;
 }
 
-function buildCubemapSkyboxWgsl(msaaDepth: boolean): string {
-  const depthType = msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
-  const depthDims = msaaDepth
-    ? 'vec2<i32>(textureDimensions(t_depth))'
-    : 'vec2<i32>(textureDimensions(t_depth, 0))';
-  return /* wgsl */ `
-struct SkyCubeUniforms {
-  inv_vp: mat4x4<f32>,
-  cam_pos_int: vec4<f32>,
-  rotation: vec4<f32>,
-};
-
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
-}
-
-@group(0) @binding(0) var<uniform> u_sky: SkyCubeUniforms;
-@group(0) @binding(1) var t_color: texture_2d<f32>;
-@group(0) @binding(2) var t_depth: ${depthType};
-@group(0) @binding(3) var t_cube: texture_cube<f32>;
-@group(0) @binding(4) var s_cube: sampler;
-
-fn inverse_rotate_env(v: vec3<f32>, q: vec4<f32>) -> vec3<f32> {
-  let qinv = vec3<f32>(-q.x, -q.y, -q.z);
-  let t = 2.0 * cross(qinv, v);
-  return v + q.w * t + cross(qinv, t);
-}
-
-@fragment
-fn skybox_fs(in: VsOut) -> @location(0) vec4<f32> {
-  let c_dims = vec2<i32>(textureDimensions(t_color, 0));
-  let cp = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
-  let scene_col = textureLoad(t_color, cp, 0);
-
-  let d_dims = ${depthDims};
-  let dp = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
-  let depth = textureLoad(t_depth, dp, 0);
-  if (depth < 0.9999) {
-    return scene_col;
-  }
-
-  let ndc = vec4<f32>(in.uv.x * 2.0 - 1.0, (1.0 - in.uv.y) * 2.0 - 1.0, 1.0, 1.0);
-  let wp_h = u_sky.inv_vp * ndc;
-  let wp = wp_h.xyz / max(abs(wp_h.w), 1e-5);
-  let rd = normalize(wp - u_sky.cam_pos_int.xyz);
-  let sample_dir = inverse_rotate_env(rd, u_sky.rotation);
-  let sky = textureSampleLevel(t_cube, s_cube, sample_dir, 0.0).rgb * u_sky.cam_pos_int.w;
-  return vec4<f32>(max(sky, vec3<f32>(0.0)), 1.0);
-}
-`;
-}
-
 /**
  * Synchronizes ECS `Skylight.equirect` (GGX PMREM + cosine irradiance cubemap IBL) and
  * `SkyboxBackground.equirect` (cubemap skybox pass) onto `KernelRenderHost`.
  */
 export class EcsEnvSync {
   private readonly cubes = new Map<number, CachedEnvCube>();
-  private readonly hdrFormat: GPUTextureFormat;
   private skyboxFeatureInstalled = false;
   private skyboxFeatureEnabled = false;
-  private skyboxSamplerId: SamplerId | undefined;
-  private activeSkyboxCubeId: TextureId | undefined;
-  private readonly activeSkyboxRotation = new Float32Array([0, 0, 0, 1]);
-  private readonly uboF32 = new Float32Array(24);
-  private readonly uboBytes: Uint8Array;
-  private readonly invVpScratch = new Float32Array(16);
-
-  constructor(hdrFormat: GPUTextureFormat) {
-    this.hdrFormat = hdrFormat;
-    this.uboBytes = new Uint8Array(this.uboF32.buffer);
-  }
 
   sync(
     world: World,
@@ -296,8 +503,8 @@ export class EcsEnvSync {
   ): EcsEnvFrameBinding {
     const registry = getWorldAssetRegistry(world);
     const skylightEnv = this.syncSkylightEquirect(world, registry, assets);
-    this.syncSkyboxBackground(world, registry, assets, host);
-    return skylightEnv;
+    const skyboxBg = this.syncSkyboxBackground(world, registry, assets, host);
+    return skyboxBg === undefined ? skylightEnv : { ...skylightEnv, ...skyboxBg };
   }
 
   private syncSkylightEquirect(
@@ -308,6 +515,7 @@ export class EcsEnvSync {
     if (registry === undefined) return {};
     let handleVal = 0;
     let intensity = 1;
+    let rotation: readonly [number, number, number, number] | undefined;
     const q = world.query({ read: [Skylight] });
     if (q.ok) {
       q.value.forEach((row) => {
@@ -317,6 +525,10 @@ export class EcsEnvSync {
         if (h > 0) {
           handleVal = h;
           intensity = Number.isFinite(sky.intensity) ? Math.max(0, sky.intensity) : 1;
+          const rot = sky.rotation;
+          if (rot !== undefined && rot.length >= 4) {
+            rotation = [rot[0] ?? 0, rot[1] ?? 0, rot[2] ?? 0, rot[3] ?? 1];
+          }
         }
       });
     }
@@ -328,6 +540,11 @@ export class EcsEnvSync {
       envCubeIntensity: intensity,
       envCubeMipCount: cube.mipCount,
       envCubePrefiltered: true,
+      ...(rotation === undefined ? {} : { envCubeRotation: rotation }),
+      ...(cube.prefilter2dTextureId === undefined
+        ? {}
+        : { envPrefilter2dTextureId: cube.prefilter2dTextureId }),
+      envSkySh: cube.skySh,
     };
   }
 
@@ -336,7 +553,7 @@ export class EcsEnvSync {
     registry: AssetRegistryLike | undefined,
     assets: KernelAssetApi & KernelOwnedAssetApi,
     host: EcsEnvFeatureHostAdapter,
-  ): void {
+  ): Partial<EcsEnvFrameBinding> | undefined {
     let handleVal = 0;
     let rot: ArrayLike<number> | undefined;
     const q = world.query({ read: [SkyboxBackground] });
@@ -355,31 +572,34 @@ export class EcsEnvSync {
       handleVal > 0 && registry !== undefined
         ? this.ensureEquirectCube(registry, assets, handleVal as unknown as AssetHandle)
         : undefined;
-    const want = cube !== undefined;
-    this.activeSkyboxCubeId = cube?.textureId;
-    if (rot !== undefined && rot.length >= 4) {
-      this.activeSkyboxRotation[0] = rot[0] ?? 0;
-      this.activeSkyboxRotation[1] = rot[1] ?? 0;
-      this.activeSkyboxRotation[2] = rot[2] ?? 0;
-      this.activeSkyboxRotation[3] = rot[3] ?? 1;
-    } else {
-      this.activeSkyboxRotation[0] = 0;
-      this.activeSkyboxRotation[1] = 0;
-      this.activeSkyboxRotation[2] = 0;
-      this.activeSkyboxRotation[3] = 1;
+    if (this.skyboxFeatureInstalled && this.skyboxFeatureEnabled) {
+      host.setFeatureEnabled(FEATURE_CUBEMAP_SKYBOX, false);
+      this.skyboxFeatureEnabled = false;
     }
-
-    if (want && !this.skyboxFeatureInstalled) {
-      if (this.installSkyboxFeature(assets, host)) {
-        this.skyboxFeatureInstalled = true;
-        this.skyboxFeatureEnabled = true;
-      }
-      return;
-    }
-    if (this.skyboxFeatureInstalled && this.skyboxFeatureEnabled !== want) {
-      host.setFeatureEnabled(FEATURE_CUBEMAP_SKYBOX, want);
-      this.skyboxFeatureEnabled = want;
-    }
+    if (cube === undefined) return undefined;
+    const qx = rot !== undefined && rot.length >= 4 ? (rot[0] ?? 0) : 0;
+    const qy = rot !== undefined && rot.length >= 4 ? (rot[1] ?? 0) : 0;
+    const qz = rot !== undefined && rot.length >= 4 ? (rot[2] ?? 0) : 0;
+    const qw = rot !== undefined && rot.length >= 4 ? (rot[3] ?? 1) : 1;
+    // Rows of R^T for quaternion (qx, qy, qz, qw), matching inverse_rotate_env(rd, q).
+    const rows: readonly [number, number, number, number, number, number, number, number, number] =
+      [
+        1 - 2 * (qy * qy + qz * qz),
+        2 * (qx * qy + qz * qw),
+        2 * (qx * qz - qy * qw),
+        2 * (qx * qy - qz * qw),
+        1 - 2 * (qx * qx + qz * qz),
+        2 * (qy * qz + qx * qw),
+        2 * (qx * qz + qy * qw),
+        2 * (qy * qz - qx * qw),
+        1 - 2 * (qx * qx + qy * qy),
+      ];
+    return {
+      backgroundCubeTextureId: cube.textureId,
+      backgroundCubeMipCount: cube.mipCount,
+      backgroundCubePrefiltered: true,
+      backgroundRotationRows: rows,
+    };
   }
 
   private ensureEquirectCube(
@@ -416,12 +636,28 @@ export class EcsEnvSync {
       pmrem.data,
     );
     if (!texRes.ok) return existing;
+    const derived = buildCubeUvPrefilterAndSkySh(pmrem.data, pmrem.faceSize, pmrem.mipCount);
+    const pf2dRes = assets.createTexture(
+      {
+        width: derived.width,
+        height: derived.height,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+        usage: GPU_TEX_USAGE_SAMPLE_COPY_DST,
+        label: `ecs.env-pmrem-2d.${key}`,
+      },
+      derived.prefilter2dBytes,
+    );
     if (existing !== undefined) {
       assets.destroyTexture(existing.textureId);
+      if (existing.prefilter2dTextureId !== undefined) {
+        assets.destroyTexture(existing.prefilter2dTextureId);
+      }
     }
     const entry: CachedEnvCube = {
       revision: revRes.value,
       textureId: texRes.value,
+      prefilter2dTextureId: pf2dRes.ok ? pf2dRes.value : undefined,
+      skySh: derived.skySh,
       mipCount: pmrem.mipCount,
       faceSize: pmrem.faceSize,
     };
@@ -429,111 +665,14 @@ export class EcsEnvSync {
     return entry;
   }
 
-  private installSkyboxFeature(
-    assets: KernelAssetApi & KernelOwnedAssetApi,
-    host: EcsEnvFeatureHostAdapter,
-  ): boolean {
-    const shaderRes = assets.registerShaderProgram({
-      code: buildCubemapSkyboxWgsl(false),
-      vertexEntryPoint: 'vs_main',
-      fragmentEntryPoint: 'skybox_fs',
-      layoutFamilyId: 0,
-      colorFormats: [this.hdrFormat],
-      label: `${FEATURE_CUBEMAP_SKYBOX}.sky`,
-    });
-    if (!shaderRes.ok) return false;
-    const msaaRes = assets.registerShaderProgram({
-      code: buildCubemapSkyboxWgsl(true),
-      vertexEntryPoint: 'vs_main',
-      fragmentEntryPoint: 'skybox_fs',
-      layoutFamilyId: 0,
-      colorFormats: [this.hdrFormat],
-      label: `${FEATURE_CUBEMAP_SKYBOX}.sky.msaa`,
-    });
-    const samplerRes = assets.createSampler({
-      magFilter: 'linear',
-      minFilter: 'linear',
-      mipmapFilter: 'linear',
-      addressModeU: 'clamp-to-edge',
-      addressModeV: 'clamp-to-edge',
-      addressModeW: 'clamp-to-edge',
-      label: `${FEATURE_CUBEMAP_SKYBOX}.sampler`,
-    });
-    if (!samplerRes.ok) return false;
-    this.skyboxSamplerId = samplerRes.value;
-    const skyShader: ShaderProgramId = shaderRes.value;
-    const skyMsaaShader: ShaderProgramId = msaaRes.ok ? msaaRes.value : skyShader;
-
-    const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
-      name: FEATURE_CUBEMAP_SKYBOX,
-      stage: 'after-opaque',
-      enabled: true,
-      install: (builder, targets) => {
-        if (targets.sceneDepth === undefined) return ok(undefined);
-        const srcColor = targets.currentColor ?? targets.sceneColor;
-        const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
-        const outRes = builder.createTexture(`${FEATURE_CUBEMAP_SKYBOX}.output`, {
-          format: this.hdrFormat,
-        });
-        if (!outRes.ok) return outRes;
-
-        let bgId = 0;
-        const passRes = builder.addRasterPass('skybox', {
-          reads: [srcColor, depthView],
-          colorAttachments: [
-            { target: outRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-          ],
-          prepare: (frame, res) => {
-            const cubeId = this.activeSkyboxCubeId;
-            const samplerId = this.skyboxSamplerId;
-            if (cubeId === undefined || samplerId === undefined) {
-              bgId = 0;
-              return;
-            }
-            kernelMat4Invert(frame.camera.viewProj, this.invVpScratch);
-            this.uboF32.set(this.invVpScratch, 0);
-            this.uboF32[16] = frame.camera.position[0];
-            this.uboF32[17] = frame.camera.position[1];
-            this.uboF32[18] = frame.camera.position[2];
-            this.uboF32[19] = 1.0;
-            this.uboF32[20] = this.activeSkyboxRotation[0] ?? 0;
-            this.uboF32[21] = this.activeSkyboxRotation[1] ?? 0;
-            this.uboF32[22] = this.activeSkyboxRotation[2] ?? 0;
-            this.uboF32[23] = this.activeSkyboxRotation[3] ?? 1;
-            const slice = res.writeUniform(this.uboBytes);
-            const b = res.beginBindingSet();
-            b.bindUniformSlice(0, slice.offset, slice.length);
-            res.bindTexture(b, 1, srcColor);
-            res.bindTexture(b, 2, depthView);
-            b.bindTextureView(3, cubeId, { dimension: 'cube' });
-            b.bindSampler(4, samplerId);
-            bgId = b.finish();
-          },
-          encode: (pass, frame) => {
-            if (bgId === 0) return;
-            pass.drawFullscreen(
-              frame.sampleCount === 4 ? skyMsaaShader : skyShader,
-              bgId as BindingSetId,
-            );
-          },
-        });
-        if (!passRes.ok) return passRes;
-
-        targets.setCurrentColor?.(outRes.value);
-        return ok(undefined);
-      },
-    };
-    const reg = host.installKernelFeature(feature);
-    return reg.ok;
-  }
-
   dispose(assets: KernelAssetApi & KernelOwnedAssetApi): void {
     for (const entry of this.cubes.values()) {
       assets.destroyTexture(entry.textureId);
+      if (entry.prefilter2dTextureId !== undefined) {
+        assets.destroyTexture(entry.prefilter2dTextureId);
+      }
     }
     this.cubes.clear();
-    this.activeSkyboxCubeId = undefined;
-    this.skyboxSamplerId = undefined;
     this.skyboxFeatureInstalled = false;
     this.skyboxFeatureEnabled = false;
   }

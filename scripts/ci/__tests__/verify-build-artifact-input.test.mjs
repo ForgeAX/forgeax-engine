@@ -140,7 +140,6 @@ test('shared Browser source recovery needs no app Pack before its own executable
   const root = tmpExtraction(
     {
       'packages/runtime/dist/index.mjs': 'export {}',
-      'packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm': 'RenderKernel payload',
       'packages/preview/assets/canonical-kit/present': 'source kit',
       'packages/ui-blitz/pkg/ui_blitz_bg.wasm': 'UI payload',
       'packages/physics-rapier2d/pkg/rapier.wasm': '2D payload',
@@ -277,7 +276,6 @@ test('t3: consumer with no files produces error if required classes exist', asyn
 test('t3: consumer with only engine-dist but needs wasm-runtime fails', async () => {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
-    'packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm': 'RenderKernel payload',
     'packages/preview/assets/canonical-kit/example.json': '{}',
     'packages/ui-blitz/pkg/ui_blitz_bg.wasm': 'UI payload',
     'packages/physics-rapier2d/pkg/rapier.wasm': '2D payload',
@@ -838,13 +836,6 @@ test('real core admission rejects missing native and browser outputs even when p
     assert.match(JSON.parse(missing.stdout).expected, /physics-rapier3d\/pkg/);
     mkdirSync(join(root, 'packages/physics-rapier3d/pkg'), { recursive: true });
     writeFileSync(join(root, 'packages/physics-rapier3d/pkg/rapier.mjs'), 'WASM payload');
-    const missingKernel = runVerifier(args);
-    assert.notEqual(missingKernel.exitCode, 0);
-    assert.match(JSON.parse(missingKernel.stdout).expected, /forgeax_render_kernel_wasm_bg\.wasm/);
-    writeFileSync(
-      join(root, 'packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm'),
-      'WASM payload',
-    );
     const present = runVerifier(args);
     assert.equal(present.exitCode, 0, present.stdout || present.stderr);
     rmSync(join(root, 'packages/preview/assets/canonical-kit'), { recursive: true });

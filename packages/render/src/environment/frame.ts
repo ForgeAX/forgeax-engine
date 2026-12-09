@@ -12,7 +12,6 @@ import type {
   FogFrame,
 } from '../extract/environment';
 import {
-  fogIsActive,
   freezeAtmosphere,
   validateAtmosphereParameters,
   validateFogParameters,
@@ -122,33 +121,6 @@ export function selectFog(
   const selected = selectFogCandidate(fogs);
   if (!selected.ok) return selected;
   return ok(selected.value === undefined ? undefined : freezeFog(selected.value));
-}
-
-/** Media that can change a forward surface's camera-to-surface color. */
-export function viewFogIsActive(
-  fog: FogFrame | undefined,
-  environment: EnvironmentFrame | undefined,
-): boolean {
-  return (
-    (fog !== undefined && fogIsActive(fog)) ||
-    (environment?.source.kind === 'atmosphere' && !environment.source.atmosphere.backgroundOnly)
-  );
-}
-
-/** Ordinary Forward owns vertex fog; captures and full Atmosphere keep their transport. */
-export function forwardVertexFogIsActive(
-  fog: FogFrame | undefined,
-  environment: EnvironmentFrame | undefined,
-  renderPath: 'forward' | 'deferred' | undefined,
-  capture: boolean,
-): boolean {
-  return (
-    renderPath === 'forward' &&
-    !capture &&
-    fog !== undefined &&
-    fogIsActive(fog) &&
-    !(environment?.source.kind === 'atmosphere' && !environment.source.atmosphere.backgroundOnly)
-  );
 }
 
 /** Select one immutable frame fact set for every Standard lighting path. */

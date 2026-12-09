@@ -147,10 +147,12 @@ function providerFixture() {
   const assets = {
     identity: 'fixture',
     attach: () => ok(undefined),
-    read: (handle: AssetHandle<string, unknown>) =>
-      urls.has(handle as unknown as number)
-        ? ok({ kind: 'video', url: urls.get(handle as unknown as number) })
-        : err({ code: 'asset-not-found' }),
+    read: (handle: AssetHandle<string, unknown>) => {
+      const id = handle as unknown as number;
+      if (urls.has(id)) return ok({ kind: 'video', url: urls.get(id) });
+      if (id === 42) return ok({ kind: 'gpu-texture', shape: { width: 4, height: 4 } });
+      return err({ code: 'asset-not-found' });
+    },
     validate: () => ok(undefined),
     retain: () => ok(undefined),
     release: () => ok(undefined),
@@ -201,6 +203,8 @@ describe('installDomVideoSourceProvider', () => {
     expect(second).toMatchObject({ paused: false, loop: true });
 
     expect(provider.getSource(panel, 99 as unknown as AssetHandle<'video'>)).toBeUndefined();
+    expect(provider.getSource(panel, 42 as unknown as AssetHandle<'video'>)).toBeUndefined();
+    expect(created).toHaveLength(2);
     provider.release(panel);
     expect(second.src).toBe('');
     provider.dispose();

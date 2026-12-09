@@ -1,20 +1,19 @@
 /// <reference types="@webgpu/types" />
-import { readbackTexturePixels } from '@forgeax/engine-rhi-debug';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+
 import { describe, expect, it } from 'vitest';
 import {
-  createRenderKernel,
   DELTA_FLAG_BASELINE,
   DRAW_FLAG_INSTANCING,
   type MaterialId,
   type MeshId,
   OBJ_FLAG_VISIBLE,
   PASS_TAG_FORWARD_OPAQUE,
-  type RenderKernel,
   type RenderObjectId,
   SORT_MATERIAL_PSO,
   TEXTURE_FORMAT_RGBA8_UNORM,
 } from '../index.js';
+import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const SKIP_DAWN = process.env.FORGEAX_SKIP_DAWN === '1';
 
@@ -81,7 +80,7 @@ function quad(x0: number, x1: number): { vertices: Uint8Array; indices: Uint8Arr
   };
 }
 
-function createQuad(kernel: RenderKernel, x0: number, x1: number, label: string): MeshId {
+function createQuad(kernel: WasmWgpuRenderKernel, x0: number, x1: number, label: string): MeshId {
   const { vertices, indices } = quad(x0, x1);
   return kernel.assets
     .createMesh({ vertexLayoutId: 1, vertexCount: 4, indexCount: 6, label }, vertices, indices)
@@ -91,11 +90,7 @@ function createQuad(kernel: RenderKernel, x0: number, x1: number, label: string)
 describe('RenderKernel pooled mesh geometry on Dawn', () => {
   it('draws each pooled mesh from its own range through create, grow, destroy and reuse', async () => {
     if (!(await ensureDawnWebGpu())) return;
-    const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-    const device = (await adapter.requestDevice()).unwrap();
-    const kernel = (
-      await createRenderKernel({ device, createShaderModuleImmediate, backend: 'wasm' })
-    ).unwrap();
+    const kernel = await createOwnedHeadlessKernel();
     try {
       const program = (code: string, label: string) =>
         kernel.assets
@@ -125,7 +120,6 @@ describe('RenderKernel pooled mesh geometry on Dawn', () => {
       ];
       let revision = 0;
       let frame = 0;
-      let slot = 0;
       const render = async (materialId: MaterialId, live: readonly MeshId[]) => {
         const delta = kernel.beginSceneDelta();
         delta
@@ -164,12 +158,10 @@ describe('RenderKernel pooled mesh geometry on Dawn', () => {
           drawFlags: DRAW_FLAG_INSTANCING,
         });
         rec.endRenderPass();
+        rec.requestReadback(color, frame);
         const receipt = kernel.submitFrame(rec).unwrap();
         expect(receipt.submittedDrawCount).toBe(live.length);
-        slot = 1;
-        const texture = kernel.getPoolTexture(slot);
-        if (texture === undefined) throw new Error('expected the pooled color target');
-        const pixels = await readbackTexturePixels(device as never, texture, SIZE, SIZE);
+        const { pixels } = (await kernel.readbackTicket(frame)).unwrap();
         // Column centers at clip x = -0.7, 0 and 0.7, plus the two gaps between them.
         return [5, 10, 16, 21, 27].map((x) => {
           const o = (16 * SIZE + x) * 4;
@@ -198,6 +190,78 @@ describe('RenderKernel pooled mesh geometry on Dawn', () => {
       const live = [createQuad(kernel, -0.45, -0.3, 'gap'), meshes[1], meshes[2]] as MeshId[];
       expect(await render(green, live)).toEqual([CLEAR, GREEN, GREEN, CLEAR, GREEN]);
       expect(await render(indexed, live)).toEqual([CLEAR, IN_RANGE, IN_RANGE, CLEAR, IN_RANGE]);
+    } finally {
+      kernel.dispose();
+    }
+  }, 60_000);
+
+  // A handle carries a 12-bit generation; every bit of it must reach the pipeline lookup.
+  it('draws with a shader program whose handle slot has been reused many times', async () => {
+    if (!(await ensureDawnWebGpu())) return;
+    const kernel = await createOwnedHeadlessKernel();
+    try {
+      const register = () =>
+        kernel.assets
+          .registerShaderProgram({
+            code: WGSL_GREEN,
+            layoutFamilyId: 1,
+            colorFormats: ['rgba8unorm'],
+            vertexBufferLayouts: VERTEX_LAYOUT,
+            label: 'reused-slot',
+          })
+          .unwrap();
+      const mesh = createQuad(kernel, -0.8, 0.8, 'quad');
+      const drawn: string[] = [];
+      // Each round retires the previous program, so the next one reuses its slot.
+      for (let round = 1; round <= 40; round++) {
+        const shaderProgramId = register();
+        const materialId = kernel.assets
+          .createMaterial(
+            { shaderProgramId, layoutFamilyId: 1, renderStateBits: 1, queue: 1000 },
+            new Uint8Array(16),
+          )
+          .unwrap();
+        const delta = kernel.beginSceneDelta();
+        delta
+          .reset(1, round, round - 1, round === 1 ? DELTA_FLAG_BASELINE : 0)
+          .upsertObjects([
+            {
+              objectId: 1 as RenderObjectId,
+              meshId: mesh,
+              materialId,
+              queue: 1000,
+              objFlags: OBJ_FLAG_VISIBLE,
+              localBoundsMin: [-1, -1, -1] as const,
+              localBoundsMax: [1, 1, 1] as const,
+            },
+          ])
+          .setTransforms([1], new Float32Array(IDENTITY));
+        kernel.commitSceneDelta(delta).unwrap();
+        const rec = kernel.beginFrame(round, SIZE, SIZE).unwrap();
+        const cull = kernel.cull({ viewProj: IDENTITY, cameraPos: [0, 0, 0] }).unwrap();
+        const color = rec.acquireTempTexture(TEXTURE_FORMAT_RGBA8_UNORM, SIZE, SIZE, 1, 1, 1, 0x11);
+        rec.beginRenderPass({
+          labelId: 1,
+          colorAttachments: [{ texture: color, clearColor: [0, 0, 0, 1] }],
+        });
+        rec.drawRenderers({
+          cullId: cull.cullId,
+          passTag: PASS_TAG_FORWARD_OPAQUE,
+          queueMin: 0,
+          queueMax: 2499,
+          sortMode: SORT_MATERIAL_PSO,
+          drawFlags: DRAW_FLAG_INSTANCING,
+        });
+        rec.endRenderPass();
+        rec.requestReadback(color, round);
+        kernel.submitFrame(rec).unwrap();
+        const { pixels } = (await kernel.readbackTicket(round)).unwrap();
+        const o = (16 * SIZE + 16) * 4;
+        drawn.push([pixels[o], pixels[o + 1], pixels[o + 2]].join(','));
+        kernel.assets.destroyMaterial(materialId);
+        kernel.assets.destroyShaderProgram(shaderProgramId);
+      }
+      expect(drawn).toEqual(drawn.map(() => '0,255,0'));
     } finally {
       kernel.dispose();
     }

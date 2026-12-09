@@ -32,9 +32,6 @@ export type DevKitAppOptions = Pick<
   | 'textureMipSkip'
   | 'assetBudgetBytes'
   | 'standardProfile'
-  | 'pipelineLibrary'
-  | 'backgroundPipelineLibrary'
-  | 'backgroundPipelineLibraryConcurrency'
   | 'time'
 > & {
   /** Authored App placement; explicit CLI worker keys override these project defaults. */

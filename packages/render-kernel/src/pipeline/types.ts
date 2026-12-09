@@ -1,12 +1,12 @@
 // Device-agnostic Standard 3D PBR pipeline & scene renderer contract over RenderKernel + KernelRenderGraph.
-// Executes identically across Desktop Native (Metal/DX12/Vulkan), WebGPU/Dawn (RhiPhysicalExecutor),
+// Executes identically across Desktop Native (Metal/DX12/Vulkan), WebGPU/Dawn,
 // and Browser WebGL2 WASM closure (WasmWgpuRenderKernel) with zero TS RhiDevice dependency.
 
 import type { FrameRecorder } from '../command-stream.js';
 import type {
   KernelCustomMaterialLayoutEntry,
   KernelDepthStencilDesc,
-  KernelExternalTextureBindingResource,
+  KernelMeshVertexStreamDesc,
 } from '../contract.js';
 import type { TextureFormatCode } from '../dynamic-texture.js';
 import type {
@@ -21,6 +21,7 @@ import type {
   TextureOrTempId,
 } from '../handles.js';
 import type { KernelSceneObjectInput } from '../scene-objects.js';
+import type { KernelVisibleSurfaceData } from './deferred-visible-surface.js';
 
 export type KernelResourceKey = string | number;
 
@@ -32,6 +33,7 @@ export type KernelTonemapMode =
   | 'reinhard-extended'
   | 'neutral'
   | 'none'
+  | 'linear'
   | 'cineon'
   | 'ue-filmic';
 
@@ -70,6 +72,10 @@ export interface KernelStandardMeshInput {
   readonly skinned?: boolean | undefined;
   /** Optional custom float stride per vertex (defaults to 20 when skinned, 12 otherwise). */
   readonly vertexStrideFloats?: number | undefined;
+  /** Optional split static vertex buffer bytes (position/normal+tangent/uv[/color]) for 4-BGL split streams. */
+  readonly splitVertexData?: Float32Array | undefined;
+  /** Stream descriptors matching `splitVertexData` (contiguous ranges in a single dedicated buffer). */
+  readonly vertexStreams?: readonly KernelMeshVertexStreamDesc[] | undefined;
   readonly indices?: Uint16Array | Uint32Array | undefined;
   readonly topology?: KernelPrimitiveTopology | undefined;
   readonly submeshes?: readonly KernelStandardSubmeshInput[] | undefined;
@@ -102,6 +108,7 @@ export interface KernelStandardCustomShaderOptions {
   readonly vertexEntryPoint?: string | undefined;
   readonly fragmentEntryPoint?: string | undefined;
   readonly skinned?: boolean | undefined;
+  readonly sampleCount?: 1 | 4 | undefined;
   readonly blendMode?:
     | 'alpha'
     | 'premultiplied'
@@ -116,6 +123,9 @@ export interface KernelStandardCustomShaderOptions {
   readonly colorWrite?: boolean | undefined;
   readonly depthStencil?: KernelDepthStencilDesc | undefined;
   readonly primitiveTopology?: KernelPrimitiveTopology | undefined;
+  readonly layoutFamilyId?: number | undefined;
+  readonly vertexBufferLayouts?: readonly GPUVertexBufferLayout[] | undefined;
+  readonly prewarmDepthOnly?: boolean | undefined;
   /** Optional custom `@group(1)` layout entries (`binding >= 1`) replacing the fixed 5-texture PBR slots. */
   readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
   readonly label?: string | undefined;
@@ -132,7 +142,8 @@ export type KernelStandardMaterialCustomBinding =
   | {
       readonly binding: number;
       readonly kind: 'external-texture';
-      readonly resolve?: (() => KernelExternalTextureBindingResource | undefined) | undefined;
+      /** Id set through `setExternalTexture` on a kernel that owns its WebGPU device. */
+      readonly externalId?: number | undefined;
     }
   | {
       readonly binding: number;
@@ -157,18 +168,32 @@ export interface KernelSurfaceMaterialInput {
   readonly emissive?: readonly [number, number, number] | undefined;
   readonly normalScale?: number | undefined;
   readonly normalScaleY?: number | undefined;
+  readonly specularIntensity?: number | undefined;
+  readonly specularColor?: readonly [number, number, number] | undefined;
+  readonly bumpScale?: number | undefined;
+  readonly hasBumpMap?: boolean | undefined;
+  readonly hasAlphaTexture?: boolean | undefined;
+  readonly alphaTextureChannel?: number | undefined;
   readonly occlusionStrength?: number | undefined;
   readonly envMapIntensity?: number | undefined;
   readonly clearcoat?: number | undefined;
   readonly clearcoatRoughness?: number | undefined;
   readonly sheen?: number | undefined;
   readonly sheenColor?: readonly [number, number, number] | undefined;
+  /** Burley subsurface scattering RGB profile shape in millimetres `[0..12]`. */
+  readonly subsurfaceProfileMm?: readonly [number, number, number] | undefined;
+  /** Burley subsurface scattering per-material weight mask `[0..1]` (`<= 0.1` disables diffusion). */
+  readonly subsurfaceScatterMask?: number | undefined;
   readonly sheenRoughness?: number | undefined;
   readonly ior?: number | undefined;
   readonly transmission?: number | undefined;
+  readonly thickness?: number | undefined;
+  readonly attenuationColor?: readonly [number, number, number] | undefined;
+  readonly attenuationDistance?: number | undefined;
+  readonly transmissionTextureScale?: number | undefined;
+  readonly thicknessTextureScale?: number | undefined;
   readonly anisotropy?: number | undefined;
   readonly anisotropyRotation?: number | undefined;
-  readonly specularIntensity?: number | undefined;
   readonly alphaMode?: 'opaque' | 'mask' | 'blend' | undefined;
   readonly alphaCutoff?: number | undefined;
   readonly queue?: number | undefined;
@@ -183,16 +208,30 @@ export interface KernelSurfaceMaterialInput {
   readonly customShaderKey?: KernelResourceKey | undefined;
   /** Optional custom 4-BGL depth-only shadow shader key (e.g. TSL `positionNode` / `alphaTestNode`). */
   readonly customShadowShaderKey?: KernelResourceKey | undefined;
+  /** Optional custom 4-BGL G-Buffer MRT shader key so TSL materials emit true albedo/normal/MR. */
+  readonly customGBufferShaderKey?: KernelResourceKey | undefined;
+  readonly customDeferredGbufferShaderKey?: KernelResourceKey | undefined;
+  /** True when the material explicitly declares a forward pass with no deferred/GBuffer pass. */
+  readonly forwardOnlyInDeferred?: boolean | undefined;
+  /** Optional custom depth prepass shader key (Reverse-Z) for forward screen-shadow prepass. */
+  readonly customDepthPrepassShaderKey?: KernelResourceKey | undefined;
+  /** Optional custom forward screen-shadow receiver shader key (`fs_forward_sun_shadow`). */
+  readonly customScreenShadowShaderKey?: KernelResourceKey | undefined;
   readonly label?: string | undefined;
 }
 
 export interface KernelStandardMaterialInput extends KernelSurfaceMaterialInput {
+  /** Retain fragment discard for material bindings reused across externally selected clipping views. */
+  readonly preserveFragmentDiscard?: boolean | undefined;
   readonly additive?: boolean | undefined;
   readonly unlit?: boolean | undefined;
   readonly fog?: boolean | undefined;
   readonly vertexColors?: boolean | undefined;
   readonly flatShading?: boolean | undefined;
   readonly alphaHash?: boolean | undefined;
+  readonly clippingPlanes?: readonly (readonly [number, number, number, number])[] | undefined;
+  readonly clippingIntersection?: boolean | undefined;
+  readonly clipShadows?: boolean | undefined;
   readonly alphaToCoverage?: boolean | undefined;
   readonly premultipliedAlpha?: boolean | undefined;
   readonly noBlending?: boolean | undefined;
@@ -200,6 +239,10 @@ export interface KernelStandardMaterialInput extends KernelSurfaceMaterialInput 
   readonly mirroredFrontFace?: boolean | undefined;
   readonly depthWrite?: boolean | undefined;
   readonly depthTest?: boolean | undefined;
+  readonly depthCompare?: GPUCompareFunction | undefined;
+  readonly depthBias?: number | undefined;
+  readonly depthBiasSlopeScale?: number | undefined;
+  readonly depthBiasClamp?: number | undefined;
   readonly cullMode?: 'back' | 'front' | 'none' | undefined;
   /** 2D affine UV matrix `[m00, m10, m01, m11, m20, m21]` matching Three.js `Texture.matrix`. */
   readonly uvTransform?: readonly [number, number, number, number, number, number] | undefined;
@@ -214,6 +257,15 @@ export interface KernelStandardMaterialInput extends KernelSurfaceMaterialInput 
   readonly customShaderKey?: KernelResourceKey | undefined;
   /** Optional custom 4-BGL depth-only shadow shader key (e.g. TSL `positionNode` / `alphaTestNode`). */
   readonly customShadowShaderKey?: KernelResourceKey | undefined;
+  /** Optional custom 4-BGL G-Buffer MRT shader key so TSL materials emit true albedo/normal/MR. */
+  readonly customGBufferShaderKey?: KernelResourceKey | undefined;
+  readonly customDeferredGbufferShaderKey?: KernelResourceKey | undefined;
+  /** True when the material explicitly declares a forward pass with no deferred/GBuffer pass. */
+  readonly forwardOnlyInDeferred?: boolean | undefined;
+  /** Optional custom depth prepass shader key (Reverse-Z) for forward screen-shadow prepass. */
+  readonly customDepthPrepassShaderKey?: KernelResourceKey | undefined;
+  /** Optional custom forward screen-shadow receiver shader key (`fs_forward_sun_shadow`). */
+  readonly customScreenShadowShaderKey?: KernelResourceKey | undefined;
   /** Optional extra material uniform floats appended after the standard 24-float header (e.g. TSL NodeMaterial uniforms). */
   readonly extraParams?: Float32Array | undefined;
   /** Optional custom `@group(1)` resource bindings matching the custom shader's `customMaterialLayout`. */
@@ -231,6 +283,13 @@ export interface KernelStandardSkylightInput {
   readonly irradianceOnly?: boolean | undefined;
 }
 
+export interface KernelStandardLightProbeInput {
+  readonly position: readonly [number, number, number];
+  readonly radius: number;
+  /** 27 floats (9 RGB L2 SH bands of cosine-convolved diffuse irradiance). */
+  readonly irradiance: Float32Array | readonly number[];
+}
+
 export interface KernelStandardFogInput {
   readonly mode: 'none' | 'exp' | 'exp2' | 'linear';
   readonly color: readonly [number, number, number];
@@ -239,6 +298,29 @@ export interface KernelStandardFogInput {
   readonly near?: number | undefined;
   readonly far?: number | undefined;
   readonly maxOpacity?: number | undefined;
+  readonly skyOpacity?: number | undefined;
+}
+
+export interface KernelStandardAtmosphereAerialInput {
+  /** Unit direction pointing TOWARD the sun. */
+  readonly sunDirection: readonly [number, number, number];
+  readonly sunColor: readonly [number, number, number];
+  readonly sunIntensity: number;
+  readonly mieAnisotropy: number;
+  readonly planetRadius: number;
+  readonly atmosphereHeight: number;
+  readonly rayleighScattering: readonly [number, number, number];
+  readonly rayleighScaleHeight: number;
+  readonly mieScattering: number;
+  readonly mieAbsorption: number;
+  readonly mieScaleHeight: number;
+  readonly absorption: readonly [number, number, number];
+  readonly absorptionPeakHeight: number;
+  readonly absorptionHalfWidth: number;
+  readonly multipleScattering: number;
+  readonly exposureScale: number;
+  readonly aerialPerspectiveDistanceScale: number;
+  readonly fastMode?: boolean | undefined;
 }
 
 export interface KernelStandardSkyboxInput {
@@ -383,6 +465,8 @@ export interface KernelStandardCameraInput {
   readonly clipIntersection?: boolean | undefined;
   /** When true with active clipping planes, disables back-face culling on opaque closed meshes and shades interior back faces with the plane cap normal. */
   readonly clipCaps?: boolean | undefined;
+  /** When false, camera clipping planes do not clip directional shadow casters (default true). */
+  readonly clipShadows?: boolean | undefined;
   /** When true (planar reflection capture), analytic height fog starts at the clipping/mirror plane intersection instead of the mirrored camera eye. */
   readonly fogStartsAtMirror?: boolean | undefined;
   /** Render-profile veto for screen-space contact shadows (`false` disables contact shadows without mutating light components). */
@@ -400,6 +484,8 @@ export interface KernelStandardCameraInput {
   readonly transparentQueueCount?: number | undefined;
   /** When true, allocates a transmission backdrop copy texture for transmissive physical materials. */
   readonly hasTransmission?: boolean | undefined;
+  /** When true, generates scene-color backdrop mip levels for roughness-driven refraction blur. */
+  readonly hasRoughTransmission?: boolean | undefined;
   /** Count of transparent buckets rendered before the first transmission backdrop copy. */
   readonly transmissionPreEnd?: number | undefined;
   /** End bucket index (exclusive) of double-sided transmission back-face draws before the second backdrop copy. */
@@ -412,14 +498,41 @@ export interface KernelStandardCameraInput {
   readonly hasLodTransition?: boolean | undefined;
   /** When true, skips ambient occlusion modulation (e.g. unlit-only scenes). */
   readonly skipAmbientOcclusion?: boolean | undefined;
+  /** When true, skips temporal history accumulation/advancement (e.g. offscreen reflection captures). */
+  readonly skipTemporal?: boolean | undefined;
   /** Optional dedicated LensEffects passes (HDR chromatic aberration + linear-LDR vignette/grain). */
   readonly lensEffects?: KernelStandardLensEffectsInput | undefined;
   /** Optional barrel distortion warp strength (`0` = disabled). */
   readonly barrelDistortionStrength?: number | undefined;
+  /** Optional full barrel distortion mapping (`strength`, `centerX`, `centerY`, `radiusSquared`). */
+  readonly barrelDistortion?:
+    | {
+        readonly strength: number;
+        readonly centerX: number;
+        readonly centerY: number;
+        readonly radiusSquared: number;
+      }
+    | undefined;
   /** Optional image-based LensFlare glare chain (prefilter -> bokeh -> 8-ghost composite fused into tonemap). */
   readonly lensFlare?: KernelStandardLensFlareInput | undefined;
   /** Optional linear-HDR shutter Motion Blur configuration and per-frame reprojection/object velocity data. */
   readonly motionBlur?: KernelStandardMotionBlurInput | undefined;
+  /** Optional physical thin-lens Depth of Field parameters (packed 64-byte UBO + side/extent metadata). */
+  readonly depthOfField?: KernelStandardDepthOfFieldInput | undefined;
+}
+
+export interface KernelStandardDepthOfFieldInput {
+  readonly blurSide: 'both' | 'near' | 'far';
+  readonly quality: 'low' | 'medium' | 'high';
+  readonly focusDistance: number;
+  readonly fStop: number;
+  readonly sensorHeight: number;
+  readonly focalLength: number;
+  readonly maxRadiusPixels: number;
+  readonly near: number;
+  readonly far: number;
+  /** Pre-packed 64-byte DoF parameter UBO matching `DepthOfFieldParams` in `@forgeax/engine-shader`. */
+  readonly uboBytes: Uint8Array;
 }
 
 export interface KernelStandardLightInput {
@@ -471,6 +584,20 @@ export interface KernelStandardLightInput {
   readonly sourceHalfAxis?: readonly [number, number, number] | undefined;
   /** Optional sphere radius in metres for Point/Spot representative-point specular (Karis 2013; defaults to `0`). */
   readonly sourceRadius?: number | undefined;
+  /** Optional directional light angular radius in radians for soft penumbra / capsule shadows. */
+  readonly shadowAngularRadius?: number | undefined;
+  /** Optional directional PCSS maximum penumbra radius in shadow-map texels. */
+  readonly shadowMaxPenumbraTexels?: number | undefined;
+  /** When explicitly `false`, disables static shadow atlas caching across unchanged frames. */
+  readonly staticShadowCache?: boolean | undefined;
+  /** When `true`, updates far CSM cascades (`c > 0`) on a `2^c` staggered cadence when content changes without matrix movement. */
+  readonly staggerCascades?: boolean | undefined;
+}
+
+export interface KernelStandardSpotShadowState {
+  readonly lightIndex: number;
+  readonly localSlot: number;
+  readonly atlasSlot: number;
 }
 
 export interface KernelStandardPointShadowState {
@@ -490,6 +617,7 @@ export interface KernelStandardShadowAtlasState {
   readonly atlasCols: number;
   readonly atlasRows: number;
   readonly vps: readonly Float32Array[];
+  readonly spotShadows?: readonly KernelStandardSpotShadowState[] | undefined;
   readonly pointShadow?: KernelStandardPointShadowState | undefined;
   readonly pointShadows?: readonly KernelStandardPointShadowState[] | undefined;
 }
@@ -592,6 +720,31 @@ export interface KernelStandardPlanarCaptureInput {
   readonly hasTransparent?: boolean | undefined;
 }
 
+/**
+ * The cloud layer's Beer shadow map as surfaces read it: an orthographic projection from a plane
+ * above the layer, looking along the light. Bound through `setCloudShadowMap`.
+ */
+export interface KernelStandardCloudShadow {
+  readonly texture: TextureId;
+  /** A point of the light plane the map is centred on. */
+  readonly origin: readonly [number, number, number];
+  readonly right: readonly [number, number, number];
+  readonly up: readonly [number, number, number];
+  /** Unit direction from a surface toward the light the layer shadows. */
+  readonly directionToLight: readonly [number, number, number];
+  /** Lateral full width of the map in meters. */
+  readonly extentMeters: number;
+  /** Depth range below the light plane in meters. */
+  readonly depthMeters: number;
+  /** 0 leaves surfaces unshadowed, 1 applies the full Beer factor. */
+  readonly strength: number;
+}
+
+/** Gives the cloud shadow a view reads, for that view's camera position; undefined for none. */
+export type KernelStandardCloudShadowSource = (
+  cameraPosition: readonly [number, number, number],
+) => KernelStandardCloudShadow | undefined;
+
 export interface KernelStandardFrameInput {
   readonly width: number;
   readonly height: number;
@@ -629,11 +782,32 @@ export interface KernelStandardFrameInput {
    * cosine-weighted Lambertian diffuse irradiance `E(N)/pi` in mip `mipCount - 1`.
    */
   readonly envCubePrefiltered?: boolean | undefined;
+  /** Optional quaternion `[x, y, z, w]` rotating environment IBL sampling directions (`Skylight.rotation`). */
+  readonly envCubeRotation?: readonly [number, number, number, number] | undefined;
+  /** Optional 2D CubeUV PMREM atlas derived from the active equirect environment for `forgeax_pbr::pmrem` consumers. */
+  readonly envPrefilter2dTextureId?: TextureId | undefined;
+  /** Optional L2 `SkyShPolynomial` (28 floats) derived from the active equirect irradiance cubemap. */
+  readonly envSkySh?: Float32Array | undefined;
+  /** Optional physical atmosphere aerial-perspective parameters for transparent/blended surfaces. */
+  readonly atmosphereAerial?: KernelStandardAtmosphereAerialInput | undefined;
   /** When true, skips drawing retained 4-BGL scene objects (used for custom-draw-only passes like FullScreenQuad). */
   readonly skipScene4BglDraw?: boolean | undefined;
+  /** Skip scene/post passes and only run `after-post` composite/overlay passes (e.g. held multi-camera views). */
+  readonly compositeOnly?: boolean | undefined;
+  /** When true on Forward path, renders skybox, opaque, and transparent in one direct swapchain pass with inline tonemap/sRGB and depth/stencil discard. */
+  readonly directOutput?: boolean | undefined;
+  /** When true, the main opaque draw list's instance-row slots are this frame's occlusion candidates. */
+  readonly occlusionCandidates?: boolean | undefined;
+  /**
+   * With `occlusionCandidates`: asked when the main opaque list is recorded; true draws it
+   * indirectly from rows that an occlusion pass has compacted earlier in this frame.
+   */
+  readonly occlusionIndirect?: (() => boolean) | undefined;
   /** Optional stencil reference value; when defined, allocates a `depth24plus-stencil8` scene depth buffer. */
   readonly stencilRef?: number | undefined;
   readonly lights: readonly KernelStandardLightInput[];
+  /** Optional ECS local diffuse SH9 LightProbes blended with Skylight/IBL diffuse irradiance. */
+  readonly lightProbes?: readonly KernelStandardLightProbeInput[] | undefined;
   readonly objects: readonly KernelStandardRenderObjectInput[];
   /** Optional ticket ID to queue a GPU texture readback of the final presented image. */
   readonly readbackTicketId?: number | undefined;
@@ -641,6 +815,8 @@ export interface KernelStandardFrameInput {
   readonly hdrReadbackTicketId?: number | undefined;
   /** Optional ticket ID to queue a GPU readback of the post-tonemap `linear-ldr` (`rgba16float`) target. */
   readonly ldrReadbackTicketId?: number | undefined;
+  /** Optional ticket ID to queue a GPU readback of the deferred `visible-surface` (`rgba32uint`) target. */
+  readonly visibleSurfaceReadbackTicketId?: number | undefined;
   /** Optional pre-tonemap HDR region snapshot copies into caller-owned `rgba16float` targets. */
   readonly snapshotCopies?: readonly KernelStandardSnapshotCopy[] | undefined;
   /** Optional extra GPU texture readbacks (e.g. offscreen RenderTarget readback tickets). */
@@ -672,6 +848,73 @@ export interface KernelStandardFrameInput {
   readonly overrideMode?: 'normal' | 'depth' | undefined;
   /** When true, runs an optional 4-attachment MRT G-Buffer pass exposing normal, diffuseColor, metalness/roughness to post features. */
   readonly mrtGBuffer?: boolean | undefined;
+  /** When true, executes the packed Deferred GBuffer (`fs_gbuffer`) + Deferred Lighting (`fs_standard_deferred`) pipeline. */
+  readonly deferredPath?: boolean | undefined;
+  /** Optional deferred screen-space ambient occlusion parameters (runs HDRP SSAO or GTAO before deferred lighting). */
+  readonly deferredAo?:
+    | {
+        readonly enabled: boolean;
+        readonly method?: 'ssao' | 'gtao' | undefined;
+        readonly radius?: number | undefined;
+        readonly intensity?: number | undefined;
+        readonly power?: number | undefined;
+        readonly bias?: number | undefined;
+        readonly fadeDistance?: number | undefined;
+        readonly fadeRadius?: number | undefined;
+        readonly falloffEnd?: number | undefined;
+        readonly thicknessBlend?: number | undefined;
+        readonly numAngles?: number | undefined;
+        readonly filterWidth?: number | undefined;
+        readonly qualityPermutation?: number | undefined;
+        readonly spatialFilter?: boolean | undefined;
+        readonly temporalFilter?: boolean | undefined;
+        readonly temporalBlendWeight?: number | undefined;
+        readonly downsample?: boolean | undefined;
+        readonly useNormals?: boolean | undefined;
+        readonly execution?: 'compute' | 'fragment' | undefined;
+      }
+    | undefined;
+  /** Optional deferred screen-space reflection parameters (runs HZB `ssr-trace` -> `ssr-temporal` -> `ssr-reflection-mip` -> `ssr-compose`). */
+  readonly deferredSsr?:
+    | {
+        readonly enabled: boolean;
+        readonly maxDistance?: number | undefined;
+        readonly thickness?: number | undefined;
+        readonly maxRoughness?: number | undefined;
+        readonly resolutionScale?: number | undefined;
+      }
+    | undefined;
+  /** Geometry submission lane for deferred GBuffer (`'direct'` emits `drawIndexed`; default `'automatic'` emits `drawIndexedIndirect`). */
+  readonly geometryLane?: 'automatic' | 'direct' | undefined;
+  /**
+   * When true on compute+indirect capable devices (with `geometryLane !== 'direct'` and 1x depth),
+   * enables two-phase Reverse-Z HZB GPU occlusion + frustum culling on opaque/G-Buffer passes.
+   * Cleanly falls back to single-pass direct rendering on WebGL2 or compute-less backends.
+   */
+  readonly occlusionCulling?: boolean | undefined;
+  /** Optional deferred visible-surface (rgba32uint + temporal rgba16float) payload. */
+  readonly visibleSurface?: KernelVisibleSurfaceData | undefined;
+  /** When true on deferred `mrtGBuffer`, allocates the 16 B/px compact 4-target Default GBuffer (`rgb10a2unorm` + 3x `rgba8unorm`). */
+  readonly compactGbuffer?: boolean | undefined;
+  /** When true alongside `compactGbuffer`, retains auxiliary context/receiver targets for explicit 32-bit lighting channels. */
+  readonly compactGbufferChannels?: boolean | undefined;
+  /** When true, applies the UE5 projected directional shadow receiver (5x5 Gather PCF + overblur squaring). */
+  readonly projectedDirectionalShadow?: boolean | undefined;
+  /** Optional forward screen-space shadow projection configuration (depth prepass + screen mask + `fs_forward_sun_shadow`). */
+  readonly forwardScreenShadow?:
+    | {
+        readonly enabled: boolean;
+        readonly ambientOcclusion?: boolean | undefined;
+        readonly aoRadius?: number | undefined;
+        readonly aoBias?: number | undefined;
+        readonly aoIntensity?: number | undefined;
+        readonly aoStrength?: number | undefined;
+        readonly gatherSpot?: boolean | undefined;
+        readonly viewFade?: boolean | undefined;
+        readonly pointShadowsPublished?: boolean | undefined;
+        readonly lightEntities?: readonly (number | undefined)[] | undefined;
+      }
+    | undefined;
   /** Normal encoding written to the G-Buffer normal target (`'view'` default, `'view-packed'` `[0..1]`, or `'world'`). */
   readonly gbufferNormalMode?: 'view' | 'view-packed' | 'world' | undefined;
   /** Optional scene-domain render resolution scale in `[0.5, 1.0]` for temporal upscaling (TSR). */
@@ -686,6 +929,37 @@ export interface KernelStandardFrameInput {
   readonly needOpaqueDepthSnapshot?: boolean | undefined;
   /** When true, copies the opaque scene color buffer into a readable snapshot before transparent draws. */
   readonly needOpaqueColorSnapshot?: boolean | undefined;
+  /** When true, executes single-layer-medium paired MSAA resolve passes when MSAA is active. */
+  readonly hasSingleLayerMedium?: boolean | undefined;
+  /** When true, emits a dedicated `water-slw-inner-color` raster pass (queue 2550) sharing main depth. */
+  readonly hasWaterSlw?: boolean | undefined;
+  /** When true, the camera is submerged beneath a Single-Layer Water surface; transparents render before Water SLW. */
+  readonly waterUnderwater?: boolean | undefined;
+  /** Maximum local lights admitted into the clustered lighting grid (defaults to 1024). */
+  readonly maxLocalLights?: number | undefined;
+  /** Optional clustered lighting froxel grid dimensions (defaults to 16x9x24). */
+  readonly clusterGrid?: { readonly x: number; readonly y: number; readonly z: number } | undefined;
+  /** Optional per-frame override for Forward scene HDR format (`'rg11b10ufloat'` vs `'rgba16float'`). */
+  readonly sceneHdrFormat?: 'rgba16float' | 'rg11b10ufloat' | undefined;
+  /** Optional Forward inline-history SSR configuration (single-sample depth prepass + HZB + ping-pong history). */
+  readonly forwardInlineSsr?:
+    | {
+        readonly enabled: boolean;
+        readonly maxDistance: number;
+        readonly thickness: number;
+        readonly maxRoughness: number;
+        readonly historyVersion?: number | undefined;
+      }
+    | undefined;
+  /** Optional Forward full-depth SSAO configuration (`standard-scene-surface-center` -> `ssao-calc`). */
+  readonly forwardFullDepthSsao?:
+    | {
+        readonly enabled: boolean;
+        readonly radius: number;
+        readonly bias: number;
+        readonly intensity: number;
+      }
+    | undefined;
   /** Arbitrary user payload forwarded into installed `KernelRenderFeature` callbacks. */
   readonly userData?: unknown;
 }
@@ -748,6 +1022,14 @@ export interface KernelStandardRendererOptions {
   readonly uiOverlayAlphaMode?: 'premultiplied' | 'straight' | undefined;
   /** When true, retains CPU asset inputs for lossless `recover()` replay after GPU device loss. */
   readonly retainForRecovery?: boolean | undefined;
+  /** Optional WGSL override for the `forgeax_pbr::specular_aa` module in built-in PBR/G-Buffer shaders. */
+  readonly specularAaWgsl?: string | undefined;
+  /** Optional WGSL override for `environmentMultiScattering` in built-in PBR shaders. */
+  readonly environmentMultiScatteringWgsl?: string | undefined;
+  /** Controls whether the Forward opaque path runs a `vs_position_only` depth prepass (default `true`). */
+  readonly forwardPositionOnlyDepth?: boolean | undefined;
+  /** Maximum byte budget for the optional persistent static shadow depth atlas (defaults to 64 MiB). */
+  readonly staticShadowBudgetBytes?: number | undefined;
 }
 
 export interface KernelStandardSceneStats {
@@ -765,6 +1047,9 @@ export interface KernelStandardSceneStats {
   readonly sceneRevision: number;
   readonly shadowCacheHits: number;
   readonly shadowCacheMisses: number;
+  readonly shadowStaticLayerHits?: number;
+  readonly shadowStaticLayerRebuilds?: number;
+  readonly shadowSkippedSlots?: number;
   readonly lastDirtyTransformCount: number;
   readonly lastUpsertCount: number;
   readonly lastRemoveCount: number;
@@ -790,6 +1075,11 @@ export interface KernelUniformFallbackDraw {
   readonly cullMode?: 'back' | 'front' | 'none' | undefined;
   readonly depthWrite?: boolean | undefined;
   readonly depthTest?: boolean | undefined;
+  readonly depthCompare?: GPUCompareFunction | undefined;
+  readonly depthBias?: number | undefined;
+  readonly depthBiasSlopeScale?: number | undefined;
+  readonly depthBiasClamp?: number | undefined;
+  readonly depthBiasShaderId?: ShaderProgramId | undefined;
   readonly unlit?: boolean | undefined;
   readonly fog?: boolean | undefined;
   readonly vertexColors?: boolean | undefined;
@@ -803,6 +1093,12 @@ export interface KernelUniformFallbackDraw {
   readonly metallic: number;
   readonly normalScale?: number | undefined;
   readonly normalScaleY?: number | undefined;
+  readonly specularIntensity?: number | undefined;
+  readonly specularColor?: readonly [number, number, number] | undefined;
+  readonly bumpScale?: number | undefined;
+  readonly hasBumpMap?: boolean | undefined;
+  readonly hasAlphaTexture?: boolean | undefined;
+  readonly alphaTextureChannel?: number | undefined;
   readonly occlusionStrength?: number | undefined;
   readonly envMapIntensity?: number | undefined;
   readonly uvTransform?: readonly [number, number, number, number, number, number] | undefined;
@@ -826,9 +1122,12 @@ export interface KernelStandardPipelineFrame {
   readonly height: number;
   readonly camera: KernelStandardCameraInput;
   readonly skybox: KernelStandardSkyboxInput | undefined;
+  readonly fog?: KernelStandardFogInput | undefined;
   readonly clearColor: readonly [number, number, number, number];
   readonly viewUniformOffset: number;
   readonly viewUniformLength: number;
+  readonly unjitteredViewUniformOffset?: number | undefined;
+  readonly unjitteredViewUniformLength?: number | undefined;
   readonly mainCullId: CullId;
   readonly shadowCullIds: readonly CullId[];
   readonly cascadeCount: number;
@@ -836,20 +1135,52 @@ export interface KernelStandardPipelineFrame {
   readonly shadowAtlasCols: number;
   readonly shadowAtlasRows: number;
   readonly shadowTileDim: number;
+  readonly dirCascadeCount?: number | undefined;
+  readonly pointShadows?: readonly KernelStandardPointShadowState[] | undefined;
+  readonly spotShadowSlots?:
+    | readonly { readonly lightIndex: number; readonly slot: number }[]
+    | undefined;
   readonly hasShadowLight: boolean;
   /** True when the shadow depth pass must re-rasterize this frame; false when reusing the cached shadow atlas. */
   readonly renderShadowPass: boolean;
+  /** Bitmask of shadow atlas slots that require rasterization this frame (`0` = full cache hit). */
+  readonly shadowDirtySlotMask?: number | undefined;
+  /** Bitmask of shadow atlas slots whose static shadow layer must re-rasterize this frame. */
+  readonly shadowStaticDirtySlotMask?: number | undefined;
+  /** True when split static/dynamic shadow caching is active this frame. */
+  readonly shadowUseStaticLayer?: boolean | undefined;
+  /** True when all active shadow slots are dirty (`loadOp: 'clear'` fast path). */
+  readonly shadowClearFullAtlas?: boolean | undefined;
+  /** True when all active static shadow slots are dirty (`loadOp: 'clear'` fast path). */
+  readonly shadowClearFullStaticAtlas?: boolean | undefined;
   /** Persistent shadow depth texture ID bound across cached and fresh shadow passes. */
   readonly cachedShadowTextureId: TextureId | undefined;
+  /** Persistent static shadow depth texture ID when split static/dynamic caching is active. */
+  readonly cachedStaticShadowTextureId?: TextureId | undefined;
   /** Persistent single-tile primary directional shadow depth texture ID (tiled atlas tile 0). */
   readonly cachedPrimaryShadowTextureId: TextureId | undefined;
+  /** Persistent dummy r8unorm color target matched to `cachedPrimaryShadowTextureId`. */
+  readonly cachedPrimaryShadowDummyTextureId?: TextureId | undefined;
   /** Persistent readable opaque scene depth snapshot bound to transparent materials sampling viewport depth. */
   readonly cachedOpaqueDepthTextureId: TextureId | undefined;
   /** Persistent readable opaque scene color snapshot bound to transparent materials sampling viewport color. */
   readonly cachedOpaqueColorTextureId: TextureId | undefined;
+  /** Persistent labeled single-sample scene depth (`standard-scene-depth`) when depth-velocity temporal routing is active. */
+  readonly cachedSceneDepthTextureId?: TextureId | undefined;
+  /** Persistent non-aliased temporal scene-data target (`standard-scene-temporal`) for deferred + TAA/TSR. */
+  readonly deferredSceneDataTextureId?: TextureId | undefined;
+  /** Persistent labeled deferred visible-surface (`visible-surface`, rgba32uint) target. */
+  readonly deferredVisibleSurfaceTextureId?: TextureId | undefined;
+  /** Persistent labeled barrel-distortion output (`standard-barrel-distortion`) target. */
+  readonly barrelDistortionTextureId?: TextureId | undefined;
+  /** Whether temporal anti-aliasing (TAA/TSR) is active for this frame. */
+  readonly temporalActive?: boolean | undefined;
+  /** Monotonic per-frame counter for temporal kernel rotation when `temporalActive` is true. */
+  readonly temporalFrameIndex?: number | undefined;
   readonly hasTransparent: boolean;
   readonly skinnedObjectCount: number;
   readonly supportsScene4Bgl: boolean;
+  readonly forwardSunShadowActive?: boolean | undefined;
   readonly postSampler: SamplerId;
   readonly defaultMaterialSampler: SamplerId;
   readonly defaultShadowSampler: SamplerId;
@@ -859,12 +1190,21 @@ export interface KernelStandardPipelineFrame {
     readonly skinnedShadow: ShaderProgramId;
     readonly depthPrepass: ShaderProgramId;
     readonly depthPrepassSkinned: ShaderProgramId;
+    readonly depthPositionOnly: ShaderProgramId;
+    readonly depthPrepassMasked: ShaderProgramId;
+    readonly depthPrepassMaskedSkinned: ShaderProgramId;
+    readonly forwardScreenShadowReceiver: ShaderProgramId;
+    readonly forwardShadowDirR8: ShaderProgramId;
+    readonly forwardShadowDirRgba: ShaderProgramId;
     readonly fallbackShadowDepth: ShaderProgramId;
+    readonly fallbackShadowDepthInstanced: ShaderProgramId;
     readonly fallbackShadowDepthSkinned: ShaderProgramId;
     readonly fallbackDepthPrepass: ShaderProgramId;
+    readonly fallbackDepthPrepassInstanced: ShaderProgramId;
     readonly fallbackDepthPrepassSkinned: ShaderProgramId;
     readonly contactShadowMask: ShaderProgramId;
     readonly uniformPbrOpaque: ShaderProgramId;
+    readonly uniformPbrInstanced: ShaderProgramId;
     readonly uniformPbrTransparent: ShaderProgramId;
     readonly uniformPbrOpaqueSkinned: ShaderProgramId;
     readonly uniformPbrTransparentSkinned: ShaderProgramId;
@@ -876,20 +1216,66 @@ export interface KernelStandardPipelineFrame {
     readonly envBackgroundCube: ShaderProgramId;
     readonly normalOverride: ShaderProgramId;
     readonly depthOverride: ShaderProgramId;
+    readonly pbrForwardSunShadow: ShaderProgramId;
+    readonly pbrForwardOpaque: ShaderProgramId;
+    readonly sceneDataTemporal: ShaderProgramId;
     readonly gbuffer: ShaderProgramId;
     readonly gbufferSkinned: ShaderProgramId;
-    readonly ssao: ShaderProgramId;
-    readonly ssaoMsaa: ShaderProgramId;
+    readonly gbufferCompact: ShaderProgramId;
+    readonly gbufferCompactSkinned: ShaderProgramId;
+    readonly deferredGbuffer: ShaderProgramId;
+    readonly deferredGbufferSkinned: ShaderProgramId;
+    readonly deferredGbufferUntextured: ShaderProgramId;
+    readonly deferredGbufferUntexturedSkinned: ShaderProgramId;
+    readonly deferredGbufferSss?: ShaderProgramId | undefined;
+    readonly deferredGbufferSssSkinned?: ShaderProgramId | undefined;
+    readonly deferredGbufferSssUntextured?: ShaderProgramId | undefined;
+    readonly deferredGbufferSssUntexturedSkinned?: ShaderProgramId | undefined;
+    readonly deferredGbufferTemporal: ShaderProgramId;
+    readonly deferredGbufferTemporalSkinned: ShaderProgramId;
+    readonly deferredGbufferTemporalUntextured: ShaderProgramId;
+    readonly deferredGbufferTemporalUntexturedSkinned: ShaderProgramId;
+    readonly deferredGbufferTemporalSss?: ShaderProgramId | undefined;
+    readonly deferredGbufferTemporalSssSkinned?: ShaderProgramId | undefined;
+    readonly deferredGbufferTemporalSssUntextured?: ShaderProgramId | undefined;
+    readonly deferredGbufferTemporalSssUntexturedSkinned?: ShaderProgramId | undefined;
+    readonly deferredGbufferCompact: ShaderProgramId;
+    readonly deferredGbufferCompactSkinned: ShaderProgramId;
+    readonly deferredGbufferCompactUntextured: ShaderProgramId;
+    readonly deferredGbufferCompactUntexturedSkinned: ShaderProgramId;
+    readonly deferredGbufferCompactSss?: ShaderProgramId | undefined;
+    readonly deferredGbufferCompactSssSkinned?: ShaderProgramId | undefined;
+    readonly deferredGbufferCompactSssUntextured?: ShaderProgramId | undefined;
+    readonly deferredGbufferCompactSssUntexturedSkinned?: ShaderProgramId | undefined;
+    readonly deferredGbufferVisibleSurface?: ShaderProgramId | undefined;
+    readonly deferredGbufferVisibleSurfaceUntextured?: ShaderProgramId | undefined;
+    readonly deferredGbufferVisibleSurfaceSkinned?: ShaderProgramId | undefined;
+    readonly deferredGbufferVisibleSurfaceUntexturedSkinned?: ShaderProgramId | undefined;
+    readonly deferredLighting: ShaderProgramId;
+    readonly deferredLightingReflections: ShaderProgramId;
+    readonly deferredLightingSubsurface?: ShaderProgramId | undefined;
+    readonly deferredLightingReflectionsSubsurface?: ShaderProgramId | undefined;
+    readonly ssaoFullDepth: ShaderProgramId;
+    readonly hzbSeed: ShaderProgramId;
+    readonly hzbReduce: ShaderProgramId;
+    readonly ssrHistoryCopy: ShaderProgramId;
     readonly depthResolveMsaa: ShaderProgramId;
+    readonly mediumMsaaPairedResolve: ShaderProgramId;
+    readonly mediumMsaaPairedResolveWithDepth: ShaderProgramId;
     readonly shadowTileExtract: ShaderProgramId;
+    readonly shadowTileClear?: ShaderProgramId | undefined;
     readonly bloomExtractH: ShaderProgramId;
+    readonly bloomBlurH?: ShaderProgramId | undefined;
     readonly bloomBlurV: ShaderProgramId;
     readonly bloomComposite: ShaderProgramId;
+    readonly bloomDownsample4: ShaderProgramId;
+    readonly bloomDownsampleRaster?: ShaderProgramId | undefined;
     readonly tonemapLdr: ShaderProgramId;
     readonly tonemapLinearLdr: ShaderProgramId;
     readonly tonemapOutput: ShaderProgramId;
     readonly fxaaOutput: ShaderProgramId;
     readonly presentBlitOutput: ShaderProgramId;
+    readonly presentBlitHdr: ShaderProgramId;
     readonly debugLines: ShaderProgramId;
     readonly uiOverlayOutput: ShaderProgramId;
     readonly uiLayerOutput: ShaderProgramId;
@@ -897,18 +1283,51 @@ export interface KernelStandardPipelineFrame {
   readonly defaultWhiteTexture: TextureId;
   readonly defaultFlatNormalTexture: TextureId;
   readonly defaultShadowTexture: TextureId;
+  readonly defaultEnvCubeTexture: TextureId;
   readonly hasContactShadow: boolean;
+  readonly hasShadowClipping: boolean;
+  readonly hasMaterialClipping?: boolean | undefined;
+  readonly hasAlphaHash: boolean;
   readonly contactShadowUboBytes: Uint8Array;
   readonly colorLutTextureId: TextureId;
   readonly fallbackSceneUboBytes: Uint8Array;
   readonly fallbackSkinTexId: DynamicTextureId | undefined;
   readonly fallbackSkinOffsets: readonly number[];
+  readonly fallbackClusterTexId: DynamicTextureId | undefined;
+  readonly ssrHistoryReadId: TextureId | 0;
+  readonly ssrHistoryWriteId: TextureId | 0;
   readonly backgroundTextureId: TextureId | undefined;
   readonly backgroundUboBytes: Uint8Array;
   readonly backgroundCubeTextureId: TextureId | undefined;
   readonly backgroundCubeUboBytes: Uint8Array;
   readonly envCubeTextureId: TextureId | undefined;
+  readonly envCubeRotation?: readonly [number, number, number, number] | undefined;
+  readonly envPrefilter2dTextureId?: TextureId | undefined;
+  readonly envSkySh?: Float32Array | undefined;
   readonly skipScene4BglDraw: boolean;
+  readonly hasTexturedMaterial?: boolean | undefined;
+  readonly deferredAoConfig?: KernelStandardFrameInput['deferredAo'] | undefined;
+  readonly forwardAoConfig?:
+    | {
+        readonly radius?: number | undefined;
+        readonly intensity?: number | undefined;
+        readonly bias?: number | undefined;
+        readonly sampleCount?: number | undefined;
+        readonly method?: 'ssao' | 'gtao' | undefined;
+        readonly thickness?: number | undefined;
+      }
+    | undefined;
+  readonly deferredSsrConfig?: KernelStandardFrameInput['deferredSsr'] | undefined;
+  readonly compositeOnly: boolean;
+  readonly geometryLane?: 'automatic' | 'direct' | undefined;
+  readonly encodeDirectRowIndirectDraws?:
+    | ((
+        pass: import('../graph/types.js').KernelGraphRasterEncoder,
+        opts: import('./direct-row-indirect.js').DirectRowIndirectDrawOptions,
+      ) => boolean)
+    | undefined;
+  readonly occlusionCandidates: boolean;
+  readonly occlusionIndirect: (() => boolean) | undefined;
   readonly stencilRef: number | undefined;
   readonly sampleCount: 1 | 4;
   readonly uiOverlayTexId: DynamicTextureId | undefined;
@@ -918,6 +1337,7 @@ export interface KernelStandardPipelineFrame {
   readonly readbackTicketId: number | undefined;
   readonly hdrReadbackTicketId: number | undefined;
   readonly ldrReadbackTicketId: number | undefined;
+  readonly visibleSurfaceReadbackTicketId?: number | undefined;
   readonly snapshotCopies?: readonly KernelStandardSnapshotCopy[] | undefined;
   readonly extraReadbacks?: readonly KernelStandardExtraReadback[] | undefined;
   readonly outputTextureId: TextureOrTempId | undefined;
@@ -934,7 +1354,41 @@ export interface KernelStandardPipelineFrame {
   readonly customShadowQueues: readonly {
     readonly queue: number;
     readonly shaderId: ShaderProgramId;
+    readonly depthPrepassShaderId?: ShaderProgramId | undefined;
+    readonly screenShadowShaderId?: ShaderProgramId | undefined;
   }[];
+  readonly forwardScreenShadow?:
+    | import('./forward-screen-shadow.js').ForwardScreenShadowConfig
+    | undefined;
+  readonly forwardShadowProjUboBytes?: Uint8Array | undefined;
+  readonly forwardShadowSpotVps?: readonly Float32Array[] | undefined;
+  readonly forwardShadowCameraReflected?: boolean | undefined;
+  readonly getForwardShadowPunctualShader?:
+    | ((
+        vertexEntry: 'vs_punctual' | 'vs_point_volume' | 'vs_spot_volume',
+        fragmentEntry:
+          | 'fs_point'
+          | 'fs_point_basic'
+          | 'fs_spot'
+          | 'fs_spot_compact'
+          | 'fs_spot_gather',
+        writeMask: number,
+        cullMode: 'front' | 'back' | 'none',
+        depthCompare: 'always' | 'greater-equal',
+        depthFormat?: GPUTextureFormat,
+      ) => ShaderProgramId)
+    | undefined;
+  readonly customDeferredGbufferQueues: readonly {
+    readonly queue: number;
+    readonly shaderId: ShaderProgramId;
+  }[];
+  readonly customGBufferQueues?:
+    | readonly {
+        readonly queue: number;
+        readonly shaderId: ShaderProgramId;
+        readonly skinned?: boolean | undefined;
+      }[]
+    | undefined;
   readonly fallbackDraws: readonly KernelUniformFallbackDraw[];
   readonly fallbackLightDir: readonly [number, number, number];
   readonly fallbackLightColorIntensity: readonly [number, number, number, number];
@@ -947,6 +1401,9 @@ export interface KernelStandardPipelineFrame {
   readonly aoUboBytes: Uint8Array;
   readonly bloomUboBytes: Uint8Array;
   readonly bloomBlurUboBytes: readonly Uint8Array[];
+  readonly bloomBlurHorizUboBytes?: readonly Uint8Array[] | undefined;
+  readonly bloomBlurVertUboBytes?: readonly Uint8Array[] | undefined;
+  readonly bloomFormat?: GPUTextureFormat | undefined;
   readonly tonemapUboBytes: Uint8Array;
   readonly fxaaUboBytes: Uint8Array;
   readonly lensPost: import('./lens-post.js').LensPostFrameHandles;
@@ -954,6 +1411,7 @@ export interface KernelStandardPipelineFrame {
   /** Mutable scratch slot storing the shadow map binding set created after the shadow pass. */
   shadowBindSet: BindingSetId | 0;
   readonly lights?: readonly KernelStandardLightInput[] | undefined;
+  readonly skylight?: KernelStandardSkylightInput | undefined;
   readonly gbufferNormalMode?: 'view' | 'view-packed' | 'world' | undefined;
   readonly renderScale?: number | undefined;
   readonly deltaSeconds?: number | undefined;

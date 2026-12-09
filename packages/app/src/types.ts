@@ -27,12 +27,11 @@ import type {
   RendererOptions,
   RenderFeature,
   RenderProfile,
-  RhiBackendInstrumentation,
   SsrAdmissionIdentity,
   ViewportOutputExtension,
 } from '@forgeax/engine-render';
 import type { BundlerOptions as RenderBundlerOptions } from '@forgeax/engine-render/internal/host-contract';
-import type { RhiError, RhiInstance } from '@forgeax/engine-rhi';
+import type { RhiError } from '@forgeax/engine-rhi';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import type { EngineEnvironmentError } from '@forgeax/engine-runtime';
 import type {
@@ -173,7 +172,7 @@ export interface CreateAppOptions extends InputAttachOptions {
    * execution Worker realm. The Engine keeps its WebGPU path and the profile's
    * caps without GPU work, validation or readback contents; CPU diagnostics only.
    */
-  readonly gpuStub?: import('@forgeax/engine-rhi-webgpu').WebGpuStubProfile;
+  readonly gpuStub?: import('./execution/webgpu-stub').WebGpuStubProfile;
   /** One realm-owned Registry; omitted reuses the Registry created by createRenderer. */
   readonly assets?: AssetRegistry;
   /** Explicit catalog projection for this Registry. */
@@ -197,19 +196,6 @@ export interface CreateAppOptions extends InputAttachOptions {
   readonly outputColorSpace?: OutputColorSpace;
   /** Renderer backend preference; see `RendererOptions.renderBackend`. Crosses Worker realms. */
   readonly renderBackend?: import('@forgeax/engine-render').RendererOptions['renderBackend'];
-  /** Captured exact pipeline recipes, prepared before renderer initialization completes. */
-  readonly pipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /**
-   * Captured recipes compiled after first renderer readiness without blocking it, in a
-   * bounded window. Observe `renderer.inspect().pipelineLibrary.backgroundWarmup`;
-   * a failure never fails the App and affected pipelines compile on first use.
-   */
-  readonly backgroundPipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /**
-   * Outstanding native requests while `backgroundPipelineLibrary` compiles: integer 1..4.
-   * Omission keeps the hardware-based default; raise it only when the lane is too slow.
-   */
-  readonly backgroundPipelineLibraryConcurrency?: number;
   /** Warm visible GPU picking pipelines in this viewport after first presentation. Default off. */
   readonly viewportHitWarmup?: boolean;
   /** Optional opt-in viewport output / GBuffer visualizer extension. Default omitted (tree-shaken). */
@@ -268,15 +254,10 @@ export interface CreateAppOptions extends InputAttachOptions {
    * fan-out for hosts that prefer total silence (M4 default: false).
    */
   readonly silenceUnhandledErrors?: boolean;
-  /**
-   * RHI escape hatch -- forwarded verbatim to createRenderer. Same semantics
-   * as `RendererOptions.rhi` (the createRenderer third-party-RHI-instance
-   * injection point). Use only for testing / pinning a specific backend /
-   * advanced AI users that ship their own RhiInstance shim.
-   */
-  readonly rhi?: RhiInstance | undefined;
-  /** Optional host-owned RHI lifecycle instrumentation, such as recording. */
-  readonly rhiInstrumentation?: RhiBackendInstrumentation;
+  /** Observes the WebGPU device the renderer's kernel creates; see `RendererOptions`. */
+  readonly gpuDeviceObserver?: RendererOptions['gpuDeviceObserver'];
+  /** Fixture seam for deterministic device failure tests; see `RendererOptions`. */
+  readonly deviceFaults?: RendererOptions['deviceFaults'];
   /**
    * Action mapping configuration (M1: action semantic abstraction layer).
    *
@@ -318,8 +299,15 @@ export interface AppHostAdapter extends BundlerOptions {
   readonly createHostAudio?: (
     options?: import('@forgeax/engine-audio-webaudio').HostAudioConsumerOptions,
   ) => import('@forgeax/engine-audio-webaudio').HostAudioConsumer;
-  /** Create and attach the optional browser RHI recorder when the host enables it. */
-  readonly attachRhiRecorder?: (rendererOptions: RendererOptions) => Promise<RecorderAttachment>;
+  /**
+   * Attach the optional recorder to the WebGPU device a kernel created for itself. Called
+   * before the kernel creates a resource on `device`; `surface` is the canvas context the
+   * kernel presents to.
+   */
+  readonly attachGpuDeviceRecorder?: (
+    device: GPUDevice,
+    surface: GPUCanvasContext | undefined,
+  ) => Promise<RecorderAttachment>;
   /** Optional browser-to-relay bridge supplied by a development host. */
   readonly browserRemoteBridge?: BrowserRemoteBridgeAdapter;
   /** Host-selected Node remote server autostart for this browser App. */

@@ -67,7 +67,10 @@ export interface ExtendedLightingResourceCandidate {
 }
 
 export function deriveExtendedLightingCapability(
-  device: Pick<RhiDevice, 'caps' | 'limits'>,
+  device: {
+    readonly caps: Pick<RhiDevice['caps'], 'storageBuffer' | 'rgba16floatRenderable' | 'samplerAliasing'>;
+    readonly limits: Readonly<Record<string, number | undefined>>;
+  },
 ): ExtendedLightingCapabilityResult {
   const maxSampledTextures = device.limits.maxSampledTexturesPerShaderStage;
   if (

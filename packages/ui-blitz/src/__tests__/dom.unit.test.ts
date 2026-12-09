@@ -889,3 +889,57 @@ it('supports standard HTML IDL event handler properties including onsubmit, onin
   button.click();
   expect(log.slice(-2)).toEqual(['wheel', 'submit:replaced']);
 });
+
+it('invalidates cached select.options on detached option removal and optgroup mutations', async () => {
+  const ui = await create('<div></div>');
+  const select = ui.document.createElement('select');
+  const alpha = ui.document.createElement('option');
+  alpha.value = 'a';
+  alpha.textContent = 'Alpha';
+  const beta = ui.document.createElement('option');
+  beta.value = 'b';
+  beta.textContent = 'Beta';
+  const group = ui.document.createElement('optgroup');
+  const gamma = ui.document.createElement('option');
+  gamma.value = 'c';
+  gamma.textContent = 'Gamma';
+  group.append(gamma);
+  select.append(alpha, beta, group);
+
+  expect(Array.from(select.options, (opt) => opt.value)).toEqual(['a', 'b', 'c']);
+  beta.remove();
+  expect(Array.from(select.options, (opt) => opt.value)).toEqual(['a', 'c']);
+  gamma.remove();
+  expect(Array.from(select.options, (opt) => opt.value)).toEqual(['a']);
+});
+
+it('retires activeElement and input ownership immediately when ancestor becomes hidden or display:none', async () => {
+  const ui = await create(
+    '<style>.collapsed{display:none}</style><section id="panel"><button id="close" type="button">Close</button><input id="field"></section>',
+  );
+  const panel = required(ui.document.querySelector<HTMLElement>('#panel'));
+  const close = required(ui.document.querySelector<HTMLButtonElement>('#close'));
+  const field = required(ui.document.querySelector<HTMLInputElement>('#field'));
+
+  close.focus();
+  expect(ui.document.activeElement).toBe(close);
+  expect(ui.input.ownsInput()).toBe(true);
+  panel.hidden = true;
+  expect(ui.document.activeElement).toBe(ui.document.body);
+  expect(ui.input.ownsInput()).toBe(false);
+
+  panel.hidden = false;
+  field.focus();
+  expect(ui.document.activeElement).toBe(field);
+  expect(ui.input.ownsInput()).toBe(true);
+  panel.style.display = 'none';
+  expect(ui.document.activeElement).toBe(ui.document.body);
+  expect(ui.input.ownsInput()).toBe(false);
+
+  panel.style.removeProperty('display');
+  close.focus();
+  expect(ui.document.activeElement).toBe(close);
+  panel.classList.add('collapsed');
+  expect(ui.document.activeElement).toBe(ui.document.body);
+  expect(ui.input.ownsInput()).toBe(false);
+});

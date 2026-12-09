@@ -16,19 +16,24 @@ import type {
   KernelSceneSourceSyncMeta,
   KernelStandardCustomShaderOptions,
   KernelStandardLightInput,
+  KernelStandardMaterialCustomBinding,
   KernelStandardMaterialInput,
   KernelStandardMeshInput,
   KernelStandardRenderObjectInput,
   KernelStandardSceneRenderer,
   KernelStandardTextureInput,
+  MorphGeometryKernelFeatureHandle,
   Result,
   TextureId,
 } from '@forgeax/engine-render-kernel';
 import { kernelErr } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { type AssetHandle, type MaterialTextureValue, ok } from '@forgeax/engine-types';
+import type { CapsuleShadowFallbackReason } from '../capsule-shadow/world-capsules';
+import { CapsuleShadow } from '../components/capsule-shadow';
 import { Instances } from '../components/instances';
 import { Layer } from '../components/layer';
+import { Lines } from '../components/lines';
 import { MeshFilter } from '../components/mesh-filter';
 import { MeshRenderer } from '../components/mesh-renderer';
 import { Points } from '../components/points';
@@ -39,7 +44,11 @@ import { Visibility } from '../components/visibility';
 import { MaterialDomainMismatchError } from '../errors/render';
 import { resolveVisibility, type VisibilitySnapshot } from '../extract/visibility';
 import type { WaterFluidBed } from '../water/fluid-kernel-feature';
-import { EcsAssetSync } from './ecs-asset-sync';
+import {
+  type ActiveMediumSurfaceArtifact,
+  EcsAssetSync,
+  type PublishedCanvasFrameInput,
+} from './ecs-asset-sync';
 import type { ShaderSourceProviderLike } from './ecs-custom-surface-sync';
 import { EcsDeformationSync } from './ecs-deformation-sync';
 import { EcsDerivedGeometrySync } from './ecs-derived-geometry-sync';
@@ -55,6 +64,7 @@ import {
   writePoseMatrixAt,
 } from './ecs-extract';
 import { EcsGpuTextureSync } from './ecs-gpu-texture-sync';
+import { EcsGpuVertexSync, type GpuVertexBufferResolver } from './ecs-gpu-vertex-sync';
 import { EcsLodSync, type EcsLodSyncStats } from './ecs-lod-sync';
 import { EcsMorphSync } from './ecs-morph-sync';
 import { EcsPointsSync } from './ecs-points-sync';
@@ -89,6 +99,28 @@ export interface EcsSceneSourceSyncOptions {
   readonly deltaSeconds?: number | undefined;
   /** Optional entity handles suppressed from standard passes (e.g. claimed by WBOIT). */
   readonly excludedEntities?: ReadonlySet<EntityHandle> | undefined;
+  /** True when a shadow-casting directional light is active in the current frame. */
+  readonly hasDirectionalShadow?: boolean | undefined;
+  /** True when the active forward profile explicitly disabled depth prepass. */
+  readonly forwardPrepassDisabled?: boolean | undefined;
+  /** True to force CPU morph target evaluation (e.g. `'direct'` geometry lane parity). */
+  readonly forceCpuMorph?: boolean | undefined;
+  /** The camera this draw is for; mesh levels of detail are selected for it. */
+  readonly cameraEntity?: EntityHandle | undefined;
+  /**
+   * Leave mesh levels of detail as the last view selected them. For a submission that only
+   * composes already drawn views: it has no camera of its own to select for.
+   */
+  readonly keepMeshLevels?: boolean | undefined;
+}
+
+export interface EcsCapsuleShadowFrameState {
+  readonly requested: number;
+  readonly admitted: number;
+  readonly capsules: Float32Array;
+  readonly capsuleCount: number;
+  readonly fallbacks: Readonly<Partial<Record<CapsuleShadowFallbackReason, number>>>;
+  readonly hasShadowReceiver?: boolean | undefined;
 }
 
 export interface EcsSceneSourceSyncStats {
@@ -127,6 +159,8 @@ interface CompiledWorldQueries {
   >;
   /** Changed GlobalTransform rows as contiguous column ranges. */
   readonly globalTransformChanged: GlobalTransformQuery;
+  /** Cached CapsuleShadow query so steady-state sync avoids per-frame query compilation. */
+  readonly capsuleShadow: Query<readonly [typeof MeshFilter, typeof MeshRenderer]> | undefined;
 }
 
 const DEFAULT_KERNEL_MATERIAL_KEY = '__forgeax_ecs_default_standard__';
@@ -233,6 +267,7 @@ export class EcsSceneSource {
   private readonly lodSync = new EcsLodSync(this.objectIds);
   private readonly skinSync = new EcsSkinSync();
   private readonly morphSync = new EcsMorphSync();
+  private readonly gpuVertexSync = new EcsGpuVertexSync();
   private readonly deformationSync = new EcsDeformationSync();
 
   /** Cloth and flesh pose sync state, for inspection and diagnostics. */
@@ -256,6 +291,15 @@ export class EcsSceneSource {
     }
   >();
   private readonly hiddenEntities = new Set<EntityHandle>();
+  private readonly capsuleSuppressedEntities = new Set<EntityHandle>();
+  private capsuleBufferScratch = new Float32Array(64 * 8);
+  private lastCapsuleShadowState: EcsCapsuleShadowFrameState = {
+    requested: 0,
+    admitted: 0,
+    capsules: new Float32Array(0),
+    capsuleCount: 0,
+    fallbacks: {},
+  };
   private activeVisibility: VisibilitySnapshot | undefined;
   private activeExcludedEntities: ReadonlySet<EntityHandle> | undefined;
   private readonly trackedInstanceRanges = new Map<EntityHandle, TrackedInstanceRange>();
@@ -284,14 +328,25 @@ export class EcsSceneSource {
     this.resolveSkin = options?.resolveSkin;
     this.autoSyncAssets = options?.autoSyncAssets !== false;
     this.autoPropagateTransforms = options?.autoPropagateTransforms !== false;
-    const kernelAssets = (
-      renderer as { readonly kernel?: { readonly assets?: unknown } } | undefined
-    )?.kernel?.assets as (KernelAssetApi & KernelOwnedAssetApi) | undefined;
+    const rendererCaps = renderer as
+      | {
+          readonly kernel?: {
+            readonly assets?: unknown;
+            readonly capabilities?: { readonly compute?: boolean };
+          };
+          readonly height?: number;
+          readonly supportsScene4Bgl?: boolean;
+        }
+      | undefined;
+    const kernelObj = rendererCaps?.kernel;
+    const kernelAssets = kernelObj?.assets as (KernelAssetApi & KernelOwnedAssetApi) | undefined;
+    const supportsCompute = kernelObj?.capabilities?.compute;
     this.gpuTextureSync =
       kernelAssets === undefined
         ? undefined
         : new EcsGpuTextureSync({
             assets: kernelAssets,
+            supportsCompute,
             registerExternalTexture: (key, textureId) =>
               renderer.registerExternalTexture(key, textureId),
             unregisterExternalTexture: (key) => renderer.unregisterExternalTexture(key),
@@ -311,12 +366,22 @@ export class EcsSceneSource {
     );
     this.assetSync = new EcsAssetSync(source, this.gpuTextureSync, this.externalTextureSync);
     this.derivedGeometrySync = new EcsDerivedGeometrySync(source, this.assetSync);
-    this.pointsSync = new EcsPointsSync(
+    this.pointsSync = new EcsPointsSync(source, this.assetSync, () => rendererCaps?.height ?? 600);
+    this.terrainSync = new EcsTerrainSync(
       source,
-      this.assetSync,
-      () => (renderer as unknown as { readonly height?: number }).height ?? 600,
+      kernelAssets === undefined
+        ? undefined
+        : {
+            assets: kernelAssets,
+            supportsCompute,
+            registerExternalTexture: (key, textureId) =>
+              renderer.registerExternalTexture(key, textureId),
+            unregisterExternalTexture: (key) => renderer.unregisterExternalTexture(key),
+            installKernelFeature: (feature) => renderer.registerFeature(feature),
+            uninstallKernelFeature: (name) => renderer.unregisterFeature(name),
+          },
+      rendererCaps?.supportsScene4Bgl,
     );
-    this.terrainSync = new EcsTerrainSync(source);
     this.waterSync = new EcsWaterSync(source);
   }
 
@@ -331,14 +396,26 @@ export class EcsSceneSource {
 
   prepareTextureBakes(): void {
     this.gpuTextureSync?.prepareFrame();
+    this.terrainSync.prepareFrame();
   }
 
   notifyFrameReceipt(status: FrameSubmitReceipt['status']): void {
-    if (status === 'ready') this.gpuTextureSync?.notifyFrameSubmitted();
+    if (status === 'ready') {
+      this.gpuTextureSync?.notifyFrameSubmitted();
+      this.terrainSync.notifyFrameSubmitted();
+    }
   }
 
   setExternalTextureResolver(resolver: KernelExternalTextureResolver | undefined): void {
     this.externalTextureSync.setResolver(resolver);
+  }
+
+  setGpuVertexBufferResolver(resolver: GpuVertexBufferResolver | undefined): void {
+    this.gpuVertexSync.setResolver(resolver);
+  }
+
+  setMorphGeometryFeature(feature: MorphGeometryKernelFeatureHandle | undefined): void {
+    this.morphSync.setMorphFeature(feature);
   }
 
   get namespace(): string {
@@ -350,7 +427,32 @@ export class EcsSceneSource {
   }
 
   get hasTransmissiveMaterials(): boolean {
-    return this.assetSync.hasTransmissiveMaterials() || this.waterSync.hasActiveWater;
+    if (this.waterSync.hasActiveWater) return true;
+    for (const matKey of this.materialUse.materials()) {
+      if (this.assetSync.isTransmissiveMaterial(matKey)) return true;
+    }
+    return false;
+  }
+
+  get hasRoughTransmissiveMaterials(): boolean {
+    for (const matKey of this.materialUse.materials()) {
+      if (this.assetSync.isRoughTransmissiveMaterial(matKey)) return true;
+    }
+    return false;
+  }
+
+  get hasTransmissionBackMaterials(): boolean {
+    for (const matKey of this.materialUse.materials()) {
+      if (this.assetSync.isTransmissionBackMaterial(matKey)) return true;
+    }
+    return false;
+  }
+
+  get hasPreTransmissionTransparentMaterials(): boolean {
+    for (const matKey of this.materialUse.materials()) {
+      if (this.assetSync.isPreTransmissionTransparentMaterial(matKey)) return true;
+    }
+    return false;
   }
 
   get hasUnlitOnlyMaterials(): boolean {
@@ -403,6 +505,10 @@ export class EcsSceneSource {
     resolver: ((target: object) => KernelResourceKey | undefined) | undefined,
   ): void {
     this.assetSync.setRenderTargetTextureResolver(resolver);
+  }
+
+  syncPublishedCanvasFrames(frames: readonly PublishedCanvasFrameInput[] | undefined): void {
+    this.assetSync.syncPublishedCanvasFrames(frames);
   }
 
   /** Uploads a texture asset when needed and returns its kernel texture. */
@@ -474,8 +580,17 @@ export class EcsSceneSource {
     this.activeVisibility = resolveVisibility(world);
     this.activeExcludedEntities = options?.excludedEntities;
     const newlySkinned = this.skinSync.sync(world, this.source);
+    const capsuleChanged = this.syncCapsuleShadowState(
+      world,
+      queries.capsuleShadow,
+      options?.hasDirectionalShadow === true,
+      options?.forwardPrepassDisabled === true,
+    );
     const morphChanged = this.autoSyncAssets
-      ? this.morphSync.sync(world, this.assetSync)
+      ? this.morphSync.sync(world, this.source, this.assetSync, options?.forceCpuMorph === true)
+      : undefined;
+    const gpuVertexChanged = this.autoSyncAssets
+      ? this.gpuVertexSync.sync(world, this.source, this.assetSync)
       : undefined;
     const deformChanged = this.autoSyncAssets
       ? this.deformationSync.sync(world, this.assetSync)
@@ -486,11 +601,26 @@ export class EcsSceneSource {
       this.syncIncrementalDelta(world, queries);
       this.syncVisibilityInheritanceChanges(world, queries);
     }
-    this.upsertChangedGeometry(world, queries, newlySkinned, morphChanged, deformChanged);
+    this.upsertChangedGeometry(
+      world,
+      queries,
+      newlySkinned,
+      capsuleChanged,
+      morphChanged,
+      gpuVertexChanged,
+      deformChanged,
+    );
     if (this.autoSyncAssets) {
       this.republishReplacedAssets(world, queries);
       this.syncDerivedGeometry(world, options?.elapsedSeconds ?? 0);
-      this.lodSync.syncFrame(world, this.assetSync, this.upsertScratch, this.removedScratch);
+      if (options?.keepMeshLevels !== true)
+        this.lodSync.syncFrame(
+          world,
+          this.assetSync,
+          this.upsertScratch,
+          this.removedScratch,
+          options?.cameraEntity,
+        );
     }
 
     const res = this.source.syncIncremental({
@@ -542,19 +672,31 @@ export class EcsSceneSource {
     });
   }
 
-  /** Upserts again every row whose skin, morph or deformed mesh changed this frame. */
+  /** Upserts again every row whose skin, capsule shadow, morph, gpu vertex, or deformed mesh changed this frame. */
   private upsertChangedGeometry(
     world: World,
     queries: CompiledWorldQueries,
     newlySkinned: ReadonlySet<EntityHandle> | undefined,
+    capsuleChanged: ReadonlySet<EntityHandle> | undefined,
     morphChanged: ReadonlySet<EntityHandle> | undefined,
+    gpuVertexChanged: ReadonlySet<EntityHandle> | undefined,
     deformChanged: ReadonlySet<EntityHandle> | undefined,
   ): void {
-    if (!newlySkinned?.size && !morphChanged?.size && !deformChanged?.size) return;
+    if (
+      !newlySkinned?.size &&
+      !capsuleChanged?.size &&
+      !morphChanged?.size &&
+      !gpuVertexChanged?.size &&
+      !deformChanged?.size
+    ) {
+      return;
+    }
     queries.all.forEach((row) => {
       if (
         newlySkinned?.has(row.entity) ||
+        capsuleChanged?.has(row.entity) ||
         morphChanged?.has(row.entity) ||
+        gpuVertexChanged?.has(row.entity) ||
         deformChanged?.has(row.entity)
       ) {
         this.visitUpsertRow(world, row);
@@ -566,15 +708,18 @@ export class EcsSceneSource {
     const derived = this.derivedGeometrySync.sync(world);
     for (const obj of derived.upserts) this.upsertScratch.push(obj);
     for (const id of derived.removedIds) this.removedScratch.push(id);
-    this.pointsSync.sync(
-      world,
-      this.upsertScratch,
-      this.removedScratch,
-      this.activeVisibility,
-      this.activeExcludedEntities,
-    );
     this.terrainSync.sync(world, this.upsertScratch, this.removedScratch);
     this.waterSync.sync(world, elapsedSeconds, this.upsertScratch, this.removedScratch);
+  }
+
+  consumeUnresolvedVideoErrorCount(): number {
+    return this.assetSync.consumeUnresolvedVideoErrorCount();
+  }
+
+  hasPendingEncodedTextures(): boolean {
+    return (
+      this.assetSync.hasPendingEncodedTextures() || this.terrainSync.hasPendingEncodedTextures()
+    );
   }
 
   /** Lets water bodies sample the fluid simulation fields the host runs for them. */
@@ -635,7 +780,8 @@ export class EcsSceneSource {
     this.lodSync.clear();
     this.assetSync.clear();
     this.skinSync.clear();
-    this.morphSync.clear();
+    this.morphSync.clear(this.source, this.assetSync);
+    this.gpuVertexSync.clear(this.source, this.assetSync);
     this.deformationSync.clear();
     this.defaultMaterialRegistered = false;
     this.source.dispose();
@@ -699,6 +845,10 @@ export class EcsSceneSource {
       read: [MeshFilter, MeshRenderer, Transform, GlobalTransform],
       changed: [GlobalTransform],
     });
+    const capsuleRes = world.query({
+      with: [CapsuleShadow],
+      read: [MeshFilter, MeshRenderer],
+    });
     if (!allRes.ok || !globalRes.ok || !transformRes.ok) {
       this.compiled = undefined;
       return false;
@@ -709,6 +859,7 @@ export class EcsSceneSource {
       metaChanged,
       transformChanged: transformRes.value,
       globalTransformChanged: globalRes.value,
+      capsuleShadow: capsuleRes.ok ? capsuleRes.value : undefined,
     };
     return true;
   }
@@ -891,6 +1042,77 @@ export class EcsSceneSource {
     }
   }
 
+  get hasSingleLayerMediumMaterials(): boolean {
+    return this.assetSync.hasSingleLayerMediumMaterials;
+  }
+
+  get hasActiveWater(): boolean {
+    return this.waterSync.hasActiveWater;
+  }
+
+  get singleLayerMediumMaterialCount(): number {
+    return this.assetSync.singleLayerMediumMaterialCount;
+  }
+
+  getActiveMediumSurfaceArtifact(): ActiveMediumSurfaceArtifact | undefined {
+    return this.assetSync.getActiveMediumSurfaceArtifact();
+  }
+
+  setMediumCustomBindings(
+    bindings: readonly KernelStandardMaterialCustomBinding[] | undefined,
+  ): void {
+    this.assetSync.setMediumCustomBindings(bindings);
+  }
+
+  resolveMemberEntityId(
+    entity: EntityHandle,
+    drawItemIndex: number,
+    instanceOrdinal: number,
+  ): number | undefined {
+    const inst = this.trackedInstanceRanges.get(entity);
+    if (inst !== undefined) {
+      const subCount = Math.max(1, this.trackedSubmeshCounts.get(entity) ?? 1);
+      const offset = instanceOrdinal * subCount + drawItemIndex;
+      if (offset >= 0 && offset < inst.count) return inst.baseId + offset;
+      return inst.baseId;
+    }
+    const packed = this.meshIdRanges.get(entity);
+    if (packed !== undefined) {
+      const base = Math.floor(packed / MESH_RANGE_CLASS_RADIX);
+      return base + Math.max(0, drawItemIndex);
+    }
+    return undefined;
+  }
+
+  resolveMemberObjectSlot(
+    entity: EntityHandle,
+    drawItemIndex: number,
+    instanceOrdinal: number,
+  ): number | undefined {
+    const sceneEntityId = this.resolveMemberEntityId(entity, drawItemIndex, instanceOrdinal);
+    if (sceneEntityId === undefined) return undefined;
+    return this.source.getObjectId(sceneEntityId);
+  }
+
+  /** Resolves a RenderKernel `RenderObjectId` back to its owning ECS `EntityHandle` (for GPU Hit Proxy). */
+  resolveEntityForObjectId(objectId: number): EntityHandle | null {
+    const sceneEntityId = this.source.getEntityIdForObjectId(objectId);
+    if (sceneEntityId === undefined) return null;
+    for (const [entity, packed] of this.meshIdRanges) {
+      const base = Math.floor(packed / MESH_RANGE_CLASS_RADIX);
+      const span = this.trackedSubmeshCounts.get(entity) ?? 0;
+      if (sceneEntityId >= base && sceneEntityId < base + span) return entity;
+    }
+    for (const [entity, range] of this.trackedInstanceRanges) {
+      if (sceneEntityId >= range.baseId && sceneEntityId < range.baseId + range.count) {
+        return entity;
+      }
+    }
+    const lodEntity = this.lodSync.resolveEntityForSceneId(sceneEntityId);
+    if (lodEntity !== undefined) return lodEntity;
+    return null;
+  }
+
   /** Queue removal of every object of a mesh entity and return its id range. */
   private releaseMeshIds(entity: EntityHandle): void {
     this.slots.forgetPlain(entity);
@@ -967,12 +1189,16 @@ export class EcsSceneSource {
     }
   }
 
-  private removeTrackedEntity(entity: EntityHandle): void {
-    this.materialUse.remove(entity);
+  private releaseTrackedRenderObjects(entity: EntityHandle): void {
     this.releaseMeshIds(entity);
     this.trackedSpriteTransformMeta.delete(entity);
     this.releaseInstanceRange(entity);
     this.lodSync.removeEntity(entity, this.removedScratch);
+  }
+
+  private removeTrackedEntity(entity: EntityHandle): void {
+    this.materialUse.remove(entity);
+    this.releaseTrackedRenderObjects(entity);
   }
 
   private tryEmitLodOrInstanced(
@@ -1038,7 +1264,7 @@ export class EcsSceneSource {
 
   private admitStandardUpsert(world: World, entity: EntityHandle, meshKey: number): boolean {
     if (this.slots.isMarked(entity)) return false;
-    if (world.hasComponent(entity, Points) || meshKey === 0) {
+    if (world.hasComponent(entity, Points) || world.hasComponent(entity, Lines) || meshKey === 0) {
       this.removeTrackedEntity(entity);
       this.slots.mark(entity);
       return false;
@@ -1105,9 +1331,14 @@ export class EcsSceneSource {
       this.slots.mark(entity);
       return;
     }
+    const gpuVertexKey = this.gpuVertexSync.getMeshKey(entity);
     const effectiveMeshKey =
+      gpuVertexKey ??
       this.deformationSync.getDeformedMeshKey(entity) ??
       this.morphSync.getMorphedMeshKey(entity) ??
+      (this.autoSyncAssets
+        ? this.assetSync.resolveUv1MeshKey(world, filter.assetHandle, matHandles[0])
+        : undefined) ??
       meshKey;
     if (
       this.tryEmitLodOrInstanced(
@@ -1141,7 +1372,7 @@ export class EcsSceneSource {
       worldMatrix,
       castShadow,
       receiveShadow,
-      renderer.frustumCulled !== false,
+      renderer.frustumCulled !== false && skin === undefined && gpuVertexKey === undefined,
       layerMask,
       skin,
       regionOverride,
@@ -1149,6 +1380,186 @@ export class EcsSceneSource {
       lightingChannels,
     );
     this.slots.mark(entity);
+  }
+
+  getCapsuleShadowState(): EcsCapsuleShadowFrameState {
+    return this.lastCapsuleShadowState;
+  }
+
+  getEntityObjectMapping(entity: EntityHandle):
+    | {
+        readonly baseId: number;
+        readonly subCount: number;
+        readonly instanceCount: number;
+        readonly isInstanced: boolean;
+      }
+    | undefined {
+    const instRange = this.trackedInstanceRanges.get(entity);
+    if (instRange !== undefined && instRange.subCount > 0) {
+      return {
+        baseId: instRange.baseId,
+        subCount: instRange.subCount,
+        instanceCount: Math.floor(instRange.count / instRange.subCount),
+        isInstanced: true,
+      };
+    }
+    const packed = this.meshIdRanges.get(entity);
+    if (packed !== undefined) {
+      const subCount = this.trackedSubmeshCounts.get(entity) ?? 0;
+      if (subCount > 0) {
+        return {
+          baseId: Math.floor(packed / MESH_RANGE_CLASS_RADIX),
+          subCount,
+          instanceCount: 1,
+          isInstanced: false,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  getMeshSubmeshMeta(meshKey: number) {
+    return this.assetSync.getMeshSubmeshMeta(meshKey);
+  }
+
+  private syncCapsuleShadowState(
+    world: World,
+    capsuleQuery: Query<readonly [typeof MeshFilter, typeof MeshRenderer]> | undefined,
+    hasDirectionalShadow: boolean,
+    forwardPrepassDisabled: boolean,
+  ): ReadonlySet<EntityHandle> | undefined {
+    let nextSuppressed: Set<EntityHandle> | undefined;
+    let fallbacks: Partial<Record<CapsuleShadowFallbackReason, number>> | undefined;
+    const addFallback = (reason: CapsuleShadowFallbackReason): void => {
+      fallbacks ??= {};
+      fallbacks[reason] = (fallbacks[reason] ?? 0) + 1;
+    };
+    let requested = 0;
+    let admitted = 0;
+    let totalCapsules = 0;
+
+    if (capsuleQuery !== undefined) {
+      capsuleQuery.forEach((row) => {
+        const entity = row.entity;
+        if (this.activeExcludedEntities?.has(entity) === true) return;
+        if (this.activeVisibility?.effective(entity) === 'hidden') return;
+        const shadowPart = world.get(entity, ShadowParticipation);
+        if (shadowPart.ok && shadowPart.value.cast === false) return;
+        const renderer = row.get(MeshRenderer);
+        let hasCasterMat = renderer.materials.length === 0;
+        for (let i = 0; i < renderer.materials.length; i++) {
+          const handle = renderer.materials[i];
+          if (handle === undefined || Number(handle) <= 0) {
+            hasCasterMat = true;
+            continue;
+          }
+          if (this.autoSyncAssets) this.assetSync.ensureMaterial(world, handle);
+          if (this.assetSync.materialHasShadowCasterPass(Number(handle))) {
+            hasCasterMat = true;
+          }
+        }
+        requested += 1;
+        if (forwardPrepassDisabled) {
+          addFallback('forward-prepass-disabled');
+          return;
+        }
+        if (!hasCasterMat) {
+          addFallback('no-shadow-caster-pass');
+          return;
+        }
+        if (!hasDirectionalShadow) {
+          addFallback('no-directional-shadow');
+          return;
+        }
+        if (!this.skinSync.hasActiveSkin(entity)) {
+          addFallback('not-skinned');
+          return;
+        }
+        const caps = this.skinSync.getWorldCapsules(entity);
+        if (caps === undefined || caps.length < 8) {
+          addFallback('no-shadow-capsules');
+          return;
+        }
+        const count = Math.floor(caps.length / 8);
+        const needed = (totalCapsules + count) * 8;
+        if (this.capsuleBufferScratch.length < needed) {
+          const grown = new Float32Array(Math.max(needed, this.capsuleBufferScratch.length * 2));
+          grown.set(this.capsuleBufferScratch.subarray(0, totalCapsules * 8));
+          this.capsuleBufferScratch = grown;
+        }
+        this.capsuleBufferScratch.set(caps.subarray(0, count * 8), totalCapsules * 8);
+        totalCapsules += count;
+        admitted += 1;
+        nextSuppressed ??= new Set<EntityHandle>();
+        nextSuppressed.add(entity);
+      });
+    }
+
+    if (requested === 0 && this.capsuleSuppressedEntities.size === 0) {
+      if (
+        this.lastCapsuleShadowState.requested !== 0 ||
+        this.lastCapsuleShadowState.admitted !== 0
+      ) {
+        this.lastCapsuleShadowState = {
+          requested: 0,
+          admitted: 0,
+          capsules: this.capsuleBufferScratch.subarray(0, 0),
+          capsuleCount: 0,
+          fallbacks: {},
+        };
+      }
+      return undefined;
+    }
+
+    let changed: Set<EntityHandle> | undefined;
+    for (const prev of this.capsuleSuppressedEntities) {
+      if (nextSuppressed === undefined || !nextSuppressed.has(prev)) {
+        changed ??= new Set<EntityHandle>();
+        changed.add(prev);
+      }
+    }
+    if (nextSuppressed !== undefined) {
+      for (const curr of nextSuppressed) {
+        if (!this.capsuleSuppressedEntities.has(curr)) {
+          changed ??= new Set<EntityHandle>();
+          changed.add(curr);
+        }
+      }
+    }
+    this.capsuleSuppressedEntities.clear();
+    if (nextSuppressed !== undefined) {
+      for (const e of nextSuppressed) this.capsuleSuppressedEntities.add(e);
+    }
+
+    let hasShadowReceiver = true;
+    if (admitted > 0) {
+      hasShadowReceiver = false;
+      const recvQ = world.query({
+        read: [MeshFilter, MeshRenderer],
+        optional: [ShadowParticipation],
+      });
+      if (recvQ.ok) {
+        recvQ.value.forEach((row) => {
+          if (hasShadowReceiver) return;
+          if (this.activeExcludedEntities?.has(row.entity) === true) return;
+          if (this.activeVisibility?.effective(row.entity) === 'hidden') return;
+          const sp = row.get(ShadowParticipation);
+          if (sp === undefined || sp.receive !== false) {
+            hasShadowReceiver = true;
+          }
+        });
+      }
+    }
+
+    this.lastCapsuleShadowState = {
+      requested,
+      admitted,
+      capsules: this.capsuleBufferScratch.subarray(0, totalCapsules * 8),
+      capsuleCount: totalCapsules,
+      fallbacks: fallbacks ?? {},
+      hasShadowReceiver,
+    };
+    return changed;
   }
 
   private resolveSubmeshMaterials(
@@ -1163,9 +1574,10 @@ export class EcsSceneSource {
     readonly rawMatKey: number;
   }[] {
     const meshDefaults = this.assetSync.getMeshDefaultMaterials(meshKey);
+    const subMeta = this.assetSync.getMeshSubmeshMeta(meshKey);
     const subCount = Math.max(
       1,
-      matHandles.length,
+      subMeta !== undefined && subMeta.length > 0 ? subMeta.length : matHandles.length,
       this.assetSync.getMeshSubmeshCount(meshKey),
       meshDefaults?.length ?? 0,
     );
@@ -1175,7 +1587,8 @@ export class EcsSceneSource {
       readonly rawMatKey: number;
     }[] = [];
     for (let subIdx = 0; subIdx < subCount; subIdx++) {
-      const explicitHandle = matHandles[subIdx];
+      const slotIdx = subMeta?.[subIdx]?.materialSlot ?? subIdx;
+      const explicitHandle = matHandles[slotIdx];
       const explicitKey = explicitHandle === undefined ? 0 : Number(explicitHandle);
       const fallbackHandle = explicitKey > 0 ? explicitHandle : meshDefaults?.[subIdx];
       const rawKey = fallbackHandle === undefined ? 0 : Number(fallbackHandle);
@@ -1223,7 +1636,7 @@ export class EcsSceneSource {
     layerMask: number,
     lightingChannels: number,
   ): void {
-    this.removeTrackedEntity(entity);
+    this.releaseTrackedRenderObjects(entity);
     const resolved = this.resolveSubmeshMaterials(world, entity, meshKey, matHandles);
     if (resolved.length === 0) return;
     this.lodSync.upsertEntity(
@@ -1295,7 +1708,74 @@ export class EcsSceneSource {
       this.trackedSpriteTransformMeta.delete(entity);
     }
     const isSprite = spritePivot !== undefined;
-    const span = resolved.length === 0 ? 0 : (resolved[resolved.length - 1]?.subIdx ?? 0) + 1;
+    const drawEntries: {
+      readonly slotOffset: number;
+      readonly subIdx: number;
+      readonly matKey: KernelResourceKey;
+      readonly rawMatKey: number;
+      readonly isPrimaryPass: boolean;
+    }[] = [];
+    let hasExtraPasses = false;
+    for (let i = 0; i < resolved.length; i++) {
+      const entry = resolved[i] as { readonly rawMatKey: number };
+      const extraKeys =
+        entry.rawMatKey > 0 ? this.assetSync.getExtraPassMaterialKeys(entry.rawMatKey) : undefined;
+      if (extraKeys !== undefined && extraKeys.length > 0) {
+        hasExtraPasses = true;
+        break;
+      }
+    }
+    if (!hasExtraPasses) {
+      for (let i = 0; i < resolved.length; i++) {
+        const entry = resolved[i] as {
+          readonly subIdx: number;
+          readonly matKey: KernelResourceKey;
+          readonly rawMatKey: number;
+        };
+        drawEntries.push({
+          slotOffset: entry.subIdx,
+          subIdx: entry.subIdx,
+          matKey: entry.matKey,
+          rawMatKey: entry.rawMatKey,
+          isPrimaryPass: true,
+        });
+      }
+    } else {
+      let slotOffset = 0;
+      for (let i = 0; i < resolved.length; i++) {
+        const entry = resolved[i] as {
+          readonly subIdx: number;
+          readonly matKey: KernelResourceKey;
+          readonly rawMatKey: number;
+        };
+        drawEntries.push({
+          slotOffset: slotOffset++,
+          subIdx: entry.subIdx,
+          matKey: entry.matKey,
+          rawMatKey: entry.rawMatKey,
+          isPrimaryPass: true,
+        });
+        const extraKeys =
+          entry.rawMatKey > 0
+            ? this.assetSync.getExtraPassMaterialKeys(entry.rawMatKey)
+            : undefined;
+        if (extraKeys !== undefined) {
+          for (let p = 0; p < extraKeys.length; p++) {
+            const extraKey = extraKeys[p];
+            if (extraKey === undefined) continue;
+            drawEntries.push({
+              slotOffset: slotOffset++,
+              subIdx: entry.subIdx,
+              matKey: extraKey,
+              rawMatKey: entry.rawMatKey,
+              isPrimaryPass: false,
+            });
+          }
+        }
+      }
+    }
+    const span =
+      drawEntries.length === 0 ? 0 : (drawEntries[drawEntries.length - 1]?.slotOffset ?? 0) + 1;
     if (span === 0) {
       this.releaseMeshIds(entity);
       return;
@@ -1307,24 +1787,38 @@ export class EcsSceneSource {
     if (previousPacked !== undefined && this.meshIdRanges.get(entity) === previousPacked) {
       let next = 0;
       for (let i = 0; i < prevCount; i++) {
-        if (resolved[next]?.subIdx === i) next += 1;
+        if (drawEntries[next]?.slotOffset === i) next += 1;
         else this.removedScratch.push(baseId + i);
       }
     }
     this.trackedSubmeshCounts.set(entity, span);
-    for (let i = 0; i < resolved.length; i++) {
-      const entry = resolved[i] as {
+    const suppressedByCapsule = this.capsuleSuppressedEntities.has(entity);
+    for (let i = 0; i < drawEntries.length; i++) {
+      const entry = drawEntries[i] as {
+        readonly slotOffset: number;
         readonly subIdx: number;
         readonly matKey: KernelResourceKey;
+        readonly rawMatKey: number;
+        readonly isPrimaryPass: boolean;
       };
+      const matCastsShadow =
+        entry.rawMatKey === 0 || this.assetSync.materialHasShadowCasterPass(entry.rawMatKey);
+      const nonSurfaceMesh = this.assetSync.isNonSurfaceMeshTopology(meshKey);
       this.upsertScratch.push({
-        entityId: baseId + entry.subIdx,
+        entityId: baseId + entry.slotOffset,
         meshKey: effectiveMeshKey,
         submeshIndex: entry.subIdx,
         materialKey: entry.matKey,
         worldMatrix,
         visible: true,
-        castShadow: isSprite ? false : castShadow,
+        castShadow:
+          !entry.isPrimaryPass ||
+          isSprite ||
+          !matCastsShadow ||
+          suppressedByCapsule ||
+          nonSurfaceMesh
+            ? false
+            : castShadow,
         receiveShadow: isSprite ? false : receiveShadow,
         frustumCulled,
         layerMask,
@@ -1347,7 +1841,7 @@ export class EcsSceneSource {
     layerMask: number,
     lightingChannels: number,
   ): void {
-    this.removeTrackedEntity(entity);
+    this.releaseTrackedRenderObjects(entity);
     const tCount = Math.floor(transforms.length / 16);
     const rCount = Math.floor(regions.length / 4);
     const instanceCount = Math.min(tCount, rCount);
@@ -1425,7 +1919,7 @@ export class EcsSceneSource {
     layerMask: number,
     lightingChannels: number,
   ): void {
-    this.removeTrackedEntity(entity);
+    this.releaseTrackedRenderObjects(entity);
     const instanceCount = Math.floor(transforms.length / 16);
     if (instanceCount <= 0) return;
     const validMats = this.resolveSubmeshMaterials(world, entity, meshKey, matHandles);

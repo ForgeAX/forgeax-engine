@@ -1,5 +1,4 @@
 import type { Buffer } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { ok } from '@forgeax/engine-types';
 import { expect, vi } from 'vitest';
 import {
@@ -10,6 +9,7 @@ import {
   readbackTexturePixels,
 } from '../index';
 import { wrap } from '../recorder';
+import * as webgpu from '../webgpu-adapter/index';
 
 /** Real GPU regression: array/mip seeds exceed one staging batch. */
 export async function verifySnapshotMemory() {

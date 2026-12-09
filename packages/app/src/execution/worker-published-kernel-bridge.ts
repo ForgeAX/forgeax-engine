@@ -12,9 +12,11 @@ import { createWorldReplica } from '@forgeax/engine-ecs/replica';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import {
   Camera,
+  CubeCamera,
   DynamicGeometryError,
   type FrameReceipt,
   MeshFilter,
+  PlanarReflection,
   type PreparedPublishedMeshResidency,
   type PublishedMeshPreparation,
   type PublishedMeshPreparationOptions,
@@ -24,6 +26,7 @@ import {
   type Renderer,
   type RenderFeature,
   type RenderFrameInput,
+  type RenderInspection,
   RenderPublicationError,
   type RenderPublicationIdentity,
   type RenderSceneBounds,
@@ -34,6 +37,7 @@ import {
   setLightFunctionAtlasSettings,
   type ViewportHitRequest,
 } from '@forgeax/engine-render';
+import { TransparentSort } from '@forgeax/engine-render/authoring';
 import {
   applyReceivedActiveCamera,
   applyReceivedAssetPatch,
@@ -123,6 +127,15 @@ function targetSourceKey(token: unknown): string | undefined {
 
 /** Hooks of the kernel compat renderer that take received frames for this side's World. */
 interface PublishedRendererHooks {
+  syncPublishedCanvasFrames?: (frames: RenderPublication['canvasFrames']) => void;
+  setPublishedFeatures?: (rows: RenderPublication['features']) => ReadonlySet<string>;
+  collectFeatureSourceFeedback?: () => readonly {
+    readonly identity: string;
+    readonly feedback: unknown;
+    readonly submission?: Parameters<
+      NonNullable<PublishedRenderFrameInput['onFeatureSourceSubmitted']>
+    >[2];
+  }[];
   syncPublishedVideoFrames?: (
     world: World,
     frames: readonly { readonly clip: number; readonly frame: unknown }[],
@@ -352,6 +365,8 @@ export function createKernelPublishedRendererAdapter(
   const receivedTargets = new Map<number, ReceivedTarget>();
   const receivedTargetSources = new Map<string, RenderTargetTextureSource>();
   const cameraTargets = new Map<number, RenderTarget>();
+  const planarReflectionTargets = new Map<number, RenderTarget>();
+  const cubeCameraTargets = new Map<number, RenderTarget>();
   /** Received materials that sample a target, as published, to bind again when a target changes. */
   const targetMaterials = new Map<number, Asset>();
   const localTargetSource = (key: string): unknown => receivedTargetSources.get(key);
@@ -359,7 +374,13 @@ export function createKernelPublishedRendererAdapter(
   const replica = createWorldReplica(replicaWorld, RENDER_WORLD_COMPONENTS, {
     remapAsset: (handle) => (localAssetOf(handle) as number | undefined) ?? 0,
     bindLocal: (component, source) => {
-      const target = component === (Camera as unknown) ? cameraTargets.get(source) : undefined;
+      let target: RenderTarget | undefined;
+      if (component === (Camera as unknown)) target = cameraTargets.get(source);
+      else if (component === (PlanarReflection as unknown)) {
+        target = planarReflectionTargets.get(source);
+      } else if (component === (CubeCamera as unknown)) {
+        target = cubeCameraTargets.get(source);
+      }
       return target === undefined
         ? undefined
         : { target: replicaWorld.internSharedRef('RenderTarget', target) };
@@ -442,7 +463,14 @@ export function createKernelPublishedRendererAdapter(
     else sourceMaterialProjections.set(row.handle, projection);
   };
 
+  /** Rows this registry refused, by source handle; bounded by the live published handles. */
+  const refusedAssets = new Map<
+    number,
+    NonNullable<RenderInspection['receivedAssets']>['refused'][number]
+  >();
+
   const releaseSourceAsset = (sourceHandle: number): void => {
+    refusedAssets.delete(sourceHandle);
     sourceMaterialProjections.delete(sourceHandle);
     gpuHit?.invalidateMesh(sourceHandle);
     const local = sourceAssetHandles.get(sourceHandle);
@@ -454,11 +482,62 @@ export function createKernelPublishedRendererAdapter(
     forgetSourceGuid(sourceHandle, local);
     targetMaterials.delete(sourceHandle);
     sourceAssetValues.delete(sourceHandle);
+    waitingMaterials.delete(sourceHandle);
     sourceAssetAabbs.delete(sourceHandle);
   };
 
+  /** Create a received value in this registry; a refusal is recorded for inspection. */
+  const createReceivedAsset = (
+    sourceHandle: number,
+    value: Asset,
+    guid: string | undefined,
+  ): AssetHandle | undefined => {
+    // A kind contributed by a decoder is created through its kind token.
+    const kind = (value as { readonly kind?: unknown }).kind;
+    const created =
+      typeof kind === 'string' && !isBuiltinAssetKind(kind)
+        ? assets.create(defineAssetKind(kind), value)
+        : assets.create(value as never);
+    if (created.ok) return created.value;
+    const refusedGuid = guid ?? sourceAssetGuids.get(sourceHandle);
+    refusedAssets.set(sourceHandle, {
+      sourceHandle,
+      kind: String(kind),
+      ...(refusedGuid === undefined ? {} : { guid: refusedGuid }),
+      code: String((created.error as { readonly code?: unknown }).code),
+    });
+    return undefined;
+  };
+
+  /**
+   * Materials admitted while a reference of theirs was not held here, as published, with the
+   * source handles they wait for. One is admitted again when such a handle becomes held.
+   */
+  const waitingMaterials = new Map<
+    number,
+    { readonly raw: Asset; readonly missing: Set<number> }
+  >();
+  const admitWaitingMaterials = (arrived: number): void => {
+    if (waitingMaterials.size === 0) return;
+    for (const [handle, waiting] of [...waitingMaterials])
+      if (waiting.missing.has(arrived) && waitingMaterials.get(handle) === waiting)
+        upsertSourceAsset(handle, waiting.raw);
+  };
+
   const upsertSourceAsset = (sourceHandle: number, rawValue: Asset, guid?: string): void => {
-    const value = remapReceivedAsset(assets, rawValue, sourceAssetHandles, localTargetSource);
+    let missing: Set<number> | undefined;
+    const value = remapReceivedAsset(
+      assets,
+      rawValue,
+      sourceAssetHandles,
+      localTargetSource,
+      (absent) => {
+        missing ??= new Set();
+        missing.add(absent);
+      },
+    );
+    if (missing === undefined) waitingMaterials.delete(sourceHandle);
+    else waitingMaterials.set(sourceHandle, { raw: rawValue, missing });
     if (samplesReceivedTarget(rawValue)) targetMaterials.set(sourceHandle, rawValue);
     else targetMaterials.delete(sourceHandle);
     gpuHit?.invalidateMesh(sourceHandle);
@@ -477,19 +556,15 @@ export function createKernelPublishedRendererAdapter(
       else releaseSourceAsset(sourceHandle);
     }
     if (local === undefined) {
-      // A kind contributed by a decoder is created through its kind token.
-      const kind = (value as { readonly kind?: unknown }).kind;
-      const created =
-        typeof kind === 'string' && !isBuiltinAssetKind(kind)
-          ? assets.create(defineAssetKind(kind), value)
-          : assets.create(value as never);
-      local = created.ok ? created.value : undefined;
+      local = createReceivedAsset(sourceHandle, value, guid);
       if (local !== undefined) {
         sourceAssetHandles.set(sourceHandle, local);
         sourceAssetOfLocal.set(local as number, sourceHandle);
         assetMappingChanged = true;
+        admitWaitingMaterials(sourceHandle);
       }
     }
+    if (local !== undefined) refusedAssets.delete(sourceHandle);
     sourceAssetValues.set(sourceHandle, value);
     const effectiveGuid = guid ?? sourceAssetGuids.get(sourceHandle);
     if (effectiveGuid !== undefined) {
@@ -535,6 +610,7 @@ export function createKernelPublishedRendererAdapter(
     registerLevelAsset(sourceHandle);
     return sourceAssetHandles.get(sourceHandle);
   };
+  const heldOrLocal = { get: localAssetOf };
 
   /** A prepared mesh revision that took over its handle retires the older prepared revisions. */
   const retireSupersededPreparedMeshes = (meshHandle: number, revision: number): void => {
@@ -671,20 +747,34 @@ export function createKernelPublishedRendererAdapter(
     return changed;
   };
 
-  /** A camera names its output by the publisher's target; rows carrying targets say which is which. */
+  /** A camera, planar reflection, or cube camera names its output by the publisher's target. */
   const bindCameraTargets = (
     packet: RenderPublication,
     byToken: ReadonlyMap<RenderTarget, ReceivedTarget>,
   ): void => {
+    const authoritativeTargets = packet.targets.length > 0 || packet.baseline;
+    if (authoritativeTargets) {
+      cameraTargets.clear();
+      planarReflectionTargets.clear();
+      cubeCameraTargets.clear();
+    }
     for (const camera of [
       ...packet.metadata.cameras,
       ...(packet.metadata.auxiliaryCameras ?? []),
     ]) {
       const key = camera.entityKey;
       if (key === undefined) continue;
+      const targetMap =
+        camera.planarReflection !== undefined ? planarReflectionTargets : cameraTargets;
       const target = camera.target === undefined ? undefined : byToken.get(camera.target)?.target;
-      if (camera.target === undefined) cameraTargets.delete(key);
-      else if (target !== undefined) cameraTargets.set(key, target);
+      if (camera.target === undefined) targetMap.delete(key);
+      else if (target !== undefined) targetMap.set(key, target);
+    }
+    for (const cube of packet.metadata.cubeCameras ?? []) {
+      const key = cube.entityKey;
+      if (key === undefined) continue;
+      const target = byToken.get(cube.target)?.target;
+      if (target !== undefined) cubeCameraTargets.set(key, target);
     }
   };
 
@@ -696,6 +786,8 @@ export function createKernelPublishedRendererAdapter(
       receivedTargets.size === 0
     ) {
       cameraTargets.clear();
+      planarReflectionTargets.clear();
+      cubeCameraTargets.clear();
       return;
     }
     const byToken = new Map<RenderTarget, ReceivedTarget>();
@@ -709,14 +801,12 @@ export function createKernelPublishedRendererAdapter(
     }
   };
 
-  /** The view layout a Level preparation was made for; a changed layout makes it obsolete. */
-  const currentViewSignature = (): string =>
-    (acceptedMetadata?.cameras ?? [])
-      .map((camera, index) => {
-        const viewport = (camera as unknown as { readonly viewport?: readonly number[] }).viewport;
-        return `${index}:${viewport === undefined ? 'full' : viewport.join(',')}`;
-      })
-      .join('|');
+  /**
+   * The views a Level preparation was made for: how many cameras the accepted frame has. A view
+   * added or removed makes the preparation obsolete. A view's rectangle is not part of it:
+   * nothing a preparation holds depends on where a view is drawn.
+   */
+  const currentViewSignature = (): number => acceptedMetadata?.cameras.length ?? 0;
 
   const syncPacketVideoFrames = (packet: RenderPublication): void => {
     if (packet.videoFrames.length === 0) return;
@@ -741,6 +831,33 @@ export function createKernelPublishedRendererAdapter(
     );
   };
 
+  /**
+   * A material admitted again later (a reference it lacked arrives, or a render target it
+   * samples changes) is admitted from the value the source published, in the source's handles.
+   * A patch replaces that value: the patched values on the value this side holds. Without it
+   * the later admission would restore the values the material first arrived with.
+   */
+  const followPatchedMaterial = (
+    patch: RenderPublication['assetPatches'][number],
+    missing: Set<number> | undefined,
+  ): void => {
+    const published = waitingMaterials.get(patch.handle)?.raw ?? targetMaterials.get(patch.handle);
+    const values =
+      (patch.fields as { readonly values?: unknown }).values ??
+      (published as { readonly values?: unknown } | undefined)?.values;
+    const local = sourceAssetHandles.get(patch.handle);
+    const current = local === undefined ? undefined : assets.read(local);
+    if (values === undefined || current === undefined || !current.ok) return;
+    const raw = {
+      ...(current.value as object),
+      values: structuredClone(values),
+    } as unknown as Asset;
+    if (missing === undefined) waitingMaterials.delete(patch.handle);
+    else waitingMaterials.set(patch.handle, { raw, missing });
+    if (samplesReceivedTarget(raw)) targetMaterials.set(patch.handle, raw);
+    else targetMaterials.delete(patch.handle);
+  };
+
   const syncPacketAssets = (packet: RenderPublication): Result<void, RenderError> => {
     if (packet.programs.length > 0) installPublicationPrograms(assets, packet.programs);
     for (const retired of packet.retiredAssets) releaseSourceAsset(retired);
@@ -749,8 +866,21 @@ export function createKernelPublishedRendererAdapter(
     }
     syncPacketSourceRows(packet);
     for (const patch of packet.assetPatches) {
-      const patched = applyReceivedAssetPatch(assets, patch, sourceAssetHandles, localTargetSource);
+      // A patch can be the first to name an asset a closed Level holds: register it on use,
+      // as a row's reference does.
+      let missing: Set<number> | undefined;
+      const patched = applyReceivedAssetPatch(
+        assets,
+        patch,
+        heldOrLocal,
+        localTargetSource,
+        (absent) => {
+          missing ??= new Set();
+          missing.add(absent);
+        },
+      );
       if (!patched.ok) return err(patched.error as unknown as RenderError);
+      followPatchedMaterial(patch, missing);
     }
     return ok(undefined);
   };
@@ -768,6 +898,9 @@ export function createKernelPublishedRendererAdapter(
     }
     if (packet.metadata.lightFunctionAtlasSettings !== undefined) {
       setLightFunctionAtlasSettings(replicaWorld, packet.metadata.lightFunctionAtlasSettings);
+    }
+    if (packet.transparentSort !== undefined) {
+      TransparentSort.configure(replicaWorld, packet.transparentSort);
     }
     applyReceivedActiveCamera(replicaWorld, packet.metadata.activeCamera, (source) =>
       replica.entity(source),
@@ -812,24 +945,37 @@ export function createKernelPublishedRendererAdapter(
     syncPacketTargets(packet);
     const assetsSynced = syncPacketAssets(packet);
     if (!assetsSynced.ok) return assetsSynced;
+    if (packet.canvasFrames !== undefined && packet.canvasFrames.length > 0) {
+      hooks.syncPublishedCanvasFrames?.(packet.canvasFrames);
+    }
     syncPacketVideoFrames(packet);
     const synced = syncPacketScene(packet);
     if (!synced.ok) return synced;
     syncPacketEditorAssistance(packet);
+    const adaptedIdentities = hooks.setPublishedFeatures?.(packet.features) ?? new Set<string>();
     input.onPublicationAccepted?.({
       source: packet.source,
       epoch: packet.epoch,
       revision: packet.revision,
     });
+    const nonAdaptedPacket: RenderPublication =
+      adaptedIdentities.size === 0
+        ? packet
+        : {
+            ...packet,
+            features: packet.features.filter((row) => !adaptedIdentities.has(row.identity)),
+          };
     const featureFeedback = evaluatePublishedFeatureFeedback(
-      packet,
+      nonAdaptedPacket,
       activeFeatures,
       lastDrawnFrameId + 1,
     );
+    const observeReq = (input as { readonly observe?: unknown }).observe;
     const drawn = rawBaseDraw({
       source: replicaLease,
       sampleTimeSeconds: packet.sampleTimeSeconds,
       ...(packet.temporalReset ? { temporalReset: true } : {}),
+      ...(observeReq === undefined ? {} : { observe: observeReq as never }),
     });
     if (drawn.ok) {
       const receipt = drawn.value;
@@ -837,15 +983,22 @@ export function createKernelPublishedRendererAdapter(
       lastDrawnFrameId = displayFrameId;
       recordDrawnMeshes(receipt.frameId);
       gpuHit?.notifyFrameDrawn(displayFrameId);
-      // Every accepted feature row is acknowledged, with its feedback when it planned any.
+      // Every accepted feature row is acknowledged, preferring live adapted feature feedback.
+      const adaptedFeedback = hooks.collectFeatureSourceFeedback?.() ?? [];
+      const adaptedByIdentity = new Map(adaptedFeedback.map((row) => [row.identity, row] as const));
       const feedbackByIdentity = new Map(
         featureFeedback.map((row) => [row.identity, row.feedback] as const),
       );
       for (const row of packet.features) {
         if (row.failure !== undefined) continue;
-        input.onFeatureSourceSubmitted?.(row.identity, feedbackByIdentity.get(row.identity), {
-          works: [],
-        });
+        const adapted = adaptedByIdentity.get(row.identity);
+        if (adapted !== undefined) {
+          input.onFeatureSourceSubmitted?.(row.identity, adapted.feedback, adapted.submission);
+        } else {
+          input.onFeatureSourceSubmitted?.(row.identity, feedbackByIdentity.get(row.identity), {
+            works: [],
+          });
+        }
       }
       input.onFeatureSourceCompleted?.(
         {
@@ -893,6 +1046,12 @@ export function createKernelPublishedRendererAdapter(
         if (entry?.registered === true) releaseSourceAsset(asset.handle);
         entry = { value, revision: asset.revision, holds: 0, registered: false };
         levelAssets.set(asset.handle, entry);
+        // Only a material that samples it names a texture: register it for one that waits.
+        for (const waiting of waitingMaterials.values())
+          if (waiting.missing.has(asset.handle)) {
+            registerLevelAsset(asset.handle);
+            break;
+          }
         // Member rows that arrived before their assets resolve on the next publication.
         assetMappingChanged = true;
       }
@@ -920,7 +1079,7 @@ export function createKernelPublishedRendererAdapter(
       // Level members are entities of the source World: the replica carries them, disabled until
       // their group is selected, and their assets arrive through `retainAsset`.
       let retired = false;
-      let preparedViews: string | undefined;
+      let preparedViews: number | undefined;
       const viewsMatch = (): boolean =>
         preparedViews === undefined || preparedViews === currentViewSignature();
       return {
@@ -938,8 +1097,9 @@ export function createKernelPublishedRendererAdapter(
           retired = true;
           return true;
         },
-        select(_active: boolean) {
-          if (retired || !input.isCurrent() || !viewsMatch()) {
+        select(active: boolean) {
+          // Hiding needs no preparation; only showing requires one made for the current views.
+          if (retired || !input.isCurrent() || (active && !viewsMatch())) {
             throw new StagedMeshSourceError({ reason: 'view-obsolete' });
           }
           return () => {};
@@ -1111,7 +1271,13 @@ export function createKernelPublishedRendererAdapter(
       if (prop === 'preparePublishedMeshResidency') return preparePublishedMeshResidency;
       if (prop === 'inspect') {
         return (options?: Parameters<Renderer['inspect']>[0]) => {
-          const snapshot = target.inspect(options);
+          const fields = options?.fields as readonly string[] | undefined;
+          const snapshot = {
+            ...target.inspect(options),
+            ...(fields === undefined || fields.includes('receivedAssets')
+              ? { receivedAssets: { refused: [...refusedAssets.values()] } }
+              : {}),
+          };
           const caps = snapshot.capabilities as
             | { readonly backendKind?: string; readonly compute?: boolean }
             | undefined;
@@ -1147,6 +1313,8 @@ export function createKernelPublishedRendererAdapter(
             receivedTargets.clear();
             receivedTargetSources.clear();
             cameraTargets.clear();
+            planarReflectionTargets.clear();
+            cubeCameraTargets.clear();
             targetMaterials.clear();
             guidToLocalHandle.clear();
             sourceAssetGuids.clear();

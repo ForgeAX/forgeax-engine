@@ -1,12 +1,18 @@
 import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
 import { routeWorldError } from '@forgeax/engine-ecs/projection';
-import type {
-  KernelSceneLightFunctions,
-  KernelStandardLightInput,
+import {
+  type BufferId,
+  type KernelOwnedAssetApi,
+  type KernelSceneLighting,
+  type KernelStandardLightInput,
+  type KernelStandardSceneRenderer,
+  type SamplerId,
+  TEXTURE_FORMAT_R16_FLOAT,
+  TEXTURE_FORMAT_RGBA8_UNORM,
+  type TextureId,
 } from '@forgeax/engine-render-kernel';
-import type { Buffer, RhiDevice, Sampler, Texture, TextureView } from '@forgeax/engine-rhi';
-import type { IesProfileAsset, TextureAsset } from '@forgeax/engine-types';
+import { type IesProfileAsset, mipDimension, type TextureAsset } from '@forgeax/engine-types';
 import { createLightResourceUnavailable } from '../errors/render';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
@@ -21,10 +27,9 @@ import {
   IES_SLICE_CAPACITY,
   IES_SLICE_HEIGHT,
   IES_SLICE_WIDTH,
-  writeCookieSliceMipChain,
 } from '../prepare/extended-lighting/resources';
 import { prepareCookieProjection } from '../prepare/extended-lighting/spot-modifiers';
-import { KernelLightCookieResampler } from './light-cookie-resample';
+import { KernelIdLightCookieResampler } from './light-cookie-resample-ids';
 
 const MODIFIER_STRIDE_WORDS = 16;
 const MODIFIER_INITIAL_ROWS = 64;
@@ -44,42 +49,194 @@ export interface KernelLightModifierCandidate {
   readonly rectRange?: number | undefined;
 }
 
-interface LightTextureArray {
-  readonly texture: Texture;
-  readonly view: TextureView;
-}
-
 type AssetRecords = ReturnType<typeof runtimeAssets>;
 
-function createArray(
-  device: RhiDevice,
-  format: 'r16float' | 'rgba8unorm',
-  width: number,
-  height: number,
-  layers: number,
-  mipLevelCount: number,
-): LightTextureArray | undefined {
-  const texture = device.createTexture({
-    label: format === 'r16float' ? 'light-ies-profiles' : 'light-cookie-textures',
-    size: { width, height, depthOrArrayLayers: layers },
-    format,
-    textureBindingViewDimension: '2d-array',
-    mipLevelCount,
-    usage:
-      GPU_TEXTURE_USAGE_COPY_DST |
-      GPU_TEXTURE_USAGE_TEXTURE_BINDING |
-      (format === 'rgba8unorm' ? GPU_TEXTURE_USAGE_RENDER_ATTACHMENT : 0),
-  });
-  if (!texture.ok) return undefined;
-  const view = device.createTextureView(texture.value, { dimension: '2d-array' });
-  if (!view.ok) {
-    device.destroyTexture(texture.value);
-    return undefined;
-  }
-  return { texture: texture.value, view: view.value };
+/** Device texture arrays shared by lights that refer to the same authored modifier. */
+/**
+ * GPU storage behind the modifier rows: two layered textures, one row buffer and one sampler.
+ * Slices are uploaded as their source assets change; `publish` binds the rows for the frame.
+ */
+export interface LightModifierGpu {
+  /** Completes work the uploads below depend on. */
+  flush(): void;
+  uploadIes(slice: number, data: Uint8Array): boolean;
+  uploadCookieMipChain(slice: number, data: Uint8Array): boolean;
+  /** Resamples a texture asset that has no cooked cookie mip chain into `slice`. */
+  resampleCookie(source: () => TextureId | undefined, asset: TextureAsset, slice: number): boolean;
+  /** The frame prepared last was submitted. */
+  submitted(): void;
+  /** Binds `rows` with the uploaded arrays, or the identity modifiers for `undefined`. */
+  publish(rows: Uint8Array | undefined): void;
+  /** Live GPU objects this storage holds. */
+  readonly resourceCount: number;
+  /** Releases the storage; a later upload creates it again. */
+  dispose(): void;
 }
 
-/** Device texture arrays shared by lights that refer to the same authored modifier. */
+/** Modifier storage as kernel resources, for an executor that binds them by id. */
+class KernelLightModifierGpu implements LightModifierGpu {
+  private ies: TextureId | undefined;
+  private cookies: TextureId | undefined;
+  private info: BufferId | undefined;
+  private sampler: SamplerId | undefined;
+  private readonly resampler: KernelIdLightCookieResampler;
+
+  constructor(
+    private readonly assets: KernelOwnedAssetApi,
+    private readonly lighting: KernelSceneLighting,
+    renderer: KernelStandardSceneRenderer,
+    private rowBytes: number,
+  ) {
+    this.resampler = new KernelIdLightCookieResampler(assets, renderer);
+  }
+
+  flush(): void {}
+
+  private array(
+    label: string,
+    format: typeof TEXTURE_FORMAT_R16_FLOAT | typeof TEXTURE_FORMAT_RGBA8_UNORM,
+    width: number,
+    height: number,
+    arrayLayerCount: number,
+    mipLevelCount: number,
+    usage = GPU_TEXTURE_USAGE_COPY_DST | GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+  ): TextureId | undefined {
+    const texture = this.assets.createTexture({
+      label,
+      width,
+      height,
+      format,
+      arrayLayerCount,
+      mipLevelCount,
+      usage,
+    });
+    return texture.ok ? texture.value : undefined;
+  }
+
+  uploadIes(slice: number, data: Uint8Array): boolean {
+    this.ies ??= this.array(
+      'light-modifier-ies',
+      TEXTURE_FORMAT_R16_FLOAT,
+      IES_SLICE_WIDTH,
+      IES_SLICE_HEIGHT,
+      IES_SLICE_CAPACITY,
+      1,
+    );
+    return this.ies !== undefined && this.lighting.writeTextureLayer(this.ies, 0, slice, data).ok;
+  }
+
+  private cookieArray(): TextureId | undefined {
+    // Resampled slices are rendered; cooked chains are copied.
+    this.cookies ??= this.array(
+      'light-modifier-cookies',
+      TEXTURE_FORMAT_RGBA8_UNORM,
+      COOKIE_SLICE_SIZE,
+      COOKIE_SLICE_SIZE,
+      COOKIE_SLICE_CAPACITY,
+      COOKIE_MIP_LEVEL_COUNT,
+      GPU_TEXTURE_USAGE_COPY_DST |
+        GPU_TEXTURE_USAGE_TEXTURE_BINDING |
+        GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
+    );
+    return this.cookies;
+  }
+
+  uploadCookieMipChain(slice: number, data: Uint8Array): boolean {
+    if (this.cookieArray() === undefined || this.cookies === undefined) return false;
+    let offset = 0;
+    for (let level = 0; level < COOKIE_MIP_LEVEL_COUNT; level += 1) {
+      const size = mipDimension(COOKIE_SLICE_SIZE, level);
+      const bytes = size * size * 4;
+      const texels = data.subarray(offset, offset + bytes);
+      if (!this.lighting.writeTextureLayer(this.cookies, level, slice, texels).ok) return false;
+      offset += bytes;
+    }
+    return true;
+  }
+
+  resampleCookie(source: () => TextureId | undefined, asset: TextureAsset, slice: number): boolean {
+    const id = source();
+    return (
+      id !== undefined && this.cookieArray() !== undefined && this.resampler.queue(id, asset, slice)
+    );
+  }
+
+  submitted(): void {
+    this.resampler.submitted();
+  }
+
+  publish(rows: Uint8Array | undefined): void {
+    if (this.cookies !== undefined) this.resampler.prepareFrame(this.cookies);
+    if (rows !== undefined) this.reserveRows(rows.byteLength);
+    if (rows === undefined || !this.ensureBuffers()) {
+      this.lighting.setLightModifiers(undefined);
+      return;
+    }
+    if (this.info === undefined || this.sampler === undefined) return;
+    this.lighting.setLightModifiers(
+      this.assets.writeBuffer(this.info, 0, rows).ok
+        ? { ies: this.ies, cookie: this.cookies, sampler: this.sampler, info: this.info }
+        : undefined,
+    );
+  }
+
+  /** Replaces the row buffer when the light table outgrows it. */
+  private reserveRows(bytes: number): void {
+    if (bytes <= this.rowBytes) return;
+    while (this.rowBytes < bytes) this.rowBytes *= 2;
+    if (this.info === undefined) return;
+    this.lighting.setLightModifiers(undefined);
+    this.assets.destroyBuffer(this.info);
+    this.info = undefined;
+  }
+
+  private ensureBuffers(): boolean {
+    if (this.info === undefined) {
+      const buffer = this.assets.createBuffer({
+        label: 'light-modifier-info',
+        size: this.rowBytes,
+        usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_STORAGE,
+      });
+      if (!buffer.ok) return false;
+      this.info = buffer.value;
+    }
+    if (this.sampler === undefined) {
+      const sampler = this.assets.createSampler({
+        addressModeU: 'repeat',
+        addressModeV: 'clamp-to-edge',
+        minFilter: 'linear',
+        magFilter: 'linear',
+        mipmapFilter: 'linear',
+      });
+      if (!sampler.ok) return false;
+      this.sampler = sampler.value;
+    }
+    return true;
+  }
+
+  get resourceCount(): number {
+    return (
+      (this.ies !== undefined ? 1 : 0) +
+      (this.cookies !== undefined ? 1 : 0) +
+      (this.info !== undefined ? 1 : 0) +
+      (this.sampler !== undefined ? 1 : 0)
+    );
+  }
+
+  dispose(): void {
+    this.resampler.dispose();
+    this.lighting.setLightModifiers(undefined);
+    if (this.ies !== undefined) this.assets.destroyTexture(this.ies);
+    if (this.cookies !== undefined) this.assets.destroyTexture(this.cookies);
+    if (this.info !== undefined) this.assets.destroyBuffer(this.info);
+    if (this.sampler !== undefined) this.assets.destroySampler(this.sampler);
+    this.ies = undefined;
+    this.cookies = undefined;
+    this.info = undefined;
+    this.sampler = undefined;
+  }
+}
+
 export class KernelLightModifiers {
   /** One row per light plus the leading identity row; grows by doubling with the light table. */
   private payload = new Float32Array(MODIFIER_INITIAL_ROWS * MODIFIER_STRIDE_WORDS);
@@ -90,25 +247,33 @@ export class KernelLightModifiers {
   private readonly uploadedProfiles: (IesProfileAsset | undefined)[] = [];
   private readonly uploadedCookies: (TextureAsset | undefined)[] = [];
   private readonly invalidProfiles = new Set<number>();
-  private ies: LightTextureArray | undefined;
-  private cookies: LightTextureArray | undefined;
-  private info: Buffer | undefined;
-  private sampler: Sampler | undefined;
-  private resampler: KernelLightCookieResampler | undefined;
+  private rowBytes = new Uint8Array(this.payload.buffer);
+  private readonly gpu: LightModifierGpu;
 
-  constructor(private readonly rhi: KernelSceneLightFunctions) {}
+  constructor(source: {
+    readonly assets: KernelOwnedAssetApi;
+    readonly lighting: KernelSceneLighting;
+    readonly renderer: KernelStandardSceneRenderer;
+  }) {
+    this.gpu = new KernelLightModifierGpu(
+      source.assets,
+      source.lighting,
+      source.renderer,
+      this.payload.byteLength,
+    );
+  }
 
   prepare(
     world: World,
     lights: readonly KernelStandardLightInput[],
     candidates: readonly KernelLightModifierCandidate[] | undefined,
-    resolveTexture: (handle: number) => TextureView | undefined,
+    resolveTexture: (handle: number) => TextureId | undefined,
   ): void {
     if (world.assets === undefined || candidates === undefined) {
-      this.rhi.setModifiers(undefined);
+      this.gpu.publish(undefined);
       return;
     }
-    this.rhi.flush();
+    this.gpu.flush();
     const records = runtimeAssets(world.assets);
     const count = lights.length;
     const end = (count + 1) * MODIFIER_STRIDE_WORDS;
@@ -117,11 +282,7 @@ export class KernelLightModifiers {
       while (rows < count + 1) rows *= 2;
       this.payload = new Float32Array(rows * MODIFIER_STRIDE_WORDS);
       this.words = new Uint32Array(this.payload.buffer);
-      if (this.info !== undefined) {
-        this.rhi.setModifiers(undefined);
-        this.rhi.device.destroyBuffer(this.info);
-        this.info = undefined;
-      }
+      this.rowBytes = new Uint8Array(this.payload.buffer);
     }
     this.payload.fill(0, 0, end);
     this.byLight.clear();
@@ -140,24 +301,7 @@ export class KernelLightModifiers {
       hasSources = true;
       this.writeModifier(i + 1, modifier, range, iesSlice, cookie);
     }
-    if (!hasSources || !this.ensureBuffers()) {
-      this.rhi.setModifiers(undefined);
-      return;
-    }
-    if (this.info === undefined || this.sampler === undefined) return;
-    const bytes = this.payload.subarray(0, end);
-    const write = this.rhi.device.queue.writeBuffer(this.info, 0, bytes);
-    this.rhi.setModifiers(
-      write.ok
-        ? {
-            iesView: this.ies?.view,
-            cookieView: this.cookies?.view,
-            sampler: this.sampler,
-            infoBuffer: this.info,
-            infoBufferByteSize: bytes.byteLength,
-          }
-        : undefined,
-    );
+    this.gpu.publish(hasSources ? this.rowBytes.subarray(0, end * 4) : undefined);
   }
 
   private writeModifier(
@@ -183,30 +327,6 @@ export class KernelLightModifiers {
     this.payload[start + 10] = range > 0 ? 1 / (range * range) : 0;
     this.words[start + 12] = iesSlice === undefined ? 0 : iesSlice + 1;
     this.words[start + 13] = cookie === undefined ? 0 : cookie.slice + 1;
-  }
-
-  private ensureBuffers(): boolean {
-    if (this.info === undefined) {
-      const buffer = this.rhi.device.createBuffer({
-        label: 'light-modifier-info',
-        size: this.payload.byteLength,
-        usage: GPU_BUFFER_USAGE_COPY_DST | GPU_BUFFER_USAGE_STORAGE,
-      });
-      if (!buffer.ok) return false;
-      this.info = buffer.value;
-    }
-    if (this.sampler === undefined) {
-      const sampler = this.rhi.device.createSampler({
-        addressModeU: 'repeat',
-        addressModeV: 'clamp-to-edge',
-        minFilter: 'linear',
-        magFilter: 'linear',
-        mipmapFilter: 'linear',
-      });
-      if (!sampler.ok) return false;
-      this.sampler = sampler.value;
-    }
-    return true;
   }
 
   private iesSlice(
@@ -249,24 +369,8 @@ export class KernelLightModifiers {
     }
     const profile = asset.value;
     this.invalidProfiles.delete(handle);
-    const device = this.rhi.device;
-    this.ies ??= createArray(
-      device,
-      'r16float',
-      IES_SLICE_WIDTH,
-      IES_SLICE_HEIGHT,
-      IES_SLICE_CAPACITY,
-      1,
-    );
-    if (this.ies === undefined) return undefined;
     if (this.uploadedProfiles[slice] !== profile) {
-      const result = device.queue.writeTexture(
-        { texture: this.ies.texture, origin: { x: 0, y: 0, z: slice } },
-        profile.data,
-        { offset: 0, bytesPerRow: IES_SLICE_WIDTH * 2, rowsPerImage: IES_SLICE_HEIGHT },
-        { width: IES_SLICE_WIDTH, height: IES_SLICE_HEIGHT, depthOrArrayLayers: 1 },
-      );
-      if (!result.ok) return undefined;
+      if (!this.gpu.uploadIes(slice, profile.data)) return undefined;
       this.uploadedProfiles[slice] = profile;
     }
     this.iesSlices.set(handle, slice);
@@ -276,7 +380,7 @@ export class KernelLightModifiers {
   private cookieSlice(
     records: AssetRecords,
     handle: number | undefined,
-    resolveTexture: (handle: number) => TextureView | undefined,
+    resolveTexture: (handle: number) => TextureId | undefined,
   ): { readonly slice: number; readonly aspectCorrection: number } | undefined {
     if (handle === undefined || !Number.isFinite(handle) || handle <= 0) return undefined;
     const known = this.cookieSlices.get(handle);
@@ -287,59 +391,29 @@ export class KernelLightModifiers {
     const asset = resolved.value;
     const projection = prepareCookieProjection(asset);
     if (projection === undefined) return undefined;
-    const device = this.rhi.device;
-    this.cookies ??= createArray(
-      device,
-      'rgba8unorm',
-      COOKIE_SLICE_SIZE,
-      COOKIE_SLICE_SIZE,
-      COOKIE_SLICE_CAPACITY,
-      COOKIE_MIP_LEVEL_COUNT,
-    );
-    if (this.cookies === undefined) return undefined;
     if (this.uploadedCookies[slice] !== asset) {
-      if (projection.source.kind === 'mip-chain') {
-        if (
-          !writeCookieSliceMipChain(device, this.cookies.texture, slice, projection.source.data).ok
-        )
-          return undefined;
-      } else {
-        const source = resolveTexture(handle);
-        if (source === undefined) return undefined;
-        this.resampler ??= KernelLightCookieResampler.create(this.rhi);
-        if (
-          this.resampler === undefined ||
-          !this.resampler.upload(source, asset, this.cookies.texture, slice)
-        )
-          return undefined;
-      }
+      const uploaded =
+        projection.source.kind === 'mip-chain'
+          ? this.gpu.uploadCookieMipChain(slice, projection.source.data)
+          : this.gpu.resampleCookie(() => resolveTexture(handle), asset, slice);
+      if (!uploaded) return undefined;
       this.uploadedCookies[slice] = asset;
     }
     this.cookieSlices.set(handle, slice);
     return { slice, aspectCorrection: projection.matrix[0] ?? 1 };
   }
 
+  /** The frame prepared last was submitted. */
+  submitted(): void {
+    this.gpu.submitted();
+  }
+
   get resourceCount(): number {
-    return (
-      (this.ies !== undefined ? 1 : 0) +
-      (this.cookies !== undefined ? 1 : 0) +
-      (this.info !== undefined ? 1 : 0) +
-      (this.sampler !== undefined ? 1 : 0)
-    );
+    return this.gpu.resourceCount;
   }
 
   dispose(): void {
-    this.rhi.setModifiers(undefined);
-    const device = this.rhi.device;
-    if (this.ies !== undefined) device.destroyTexture(this.ies.texture);
-    if (this.cookies !== undefined) device.destroyTexture(this.cookies.texture);
-    if (this.info !== undefined) device.destroyBuffer(this.info);
-    this.resampler?.dispose();
-    this.ies = undefined;
-    this.cookies = undefined;
-    this.info = undefined;
-    this.sampler = undefined;
-    this.resampler = undefined;
+    this.gpu.dispose();
     this.uploadedProfiles.length = 0;
     this.uploadedCookies.length = 0;
   }

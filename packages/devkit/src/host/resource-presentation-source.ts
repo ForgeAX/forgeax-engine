@@ -45,11 +45,11 @@ export const previewKeyLight = {
 } as const;
 
 export const resourcePresentationSource = `async function prepareResourcePreview(app, resource, previewCanvas = canvas, presentation = {}) {
-const [appPreview, geometry, render, scene, vfx, preview] = await Promise.all([import('@forgeax/engine/app'), import('@forgeax/engine/geometry'), import('@forgeax/engine/render'), import('@forgeax/engine/scene'), import('@forgeax/engine/vfx'), import('@forgeax/engine/preview')]);
+const [appPreview, ecs, geometry, graphicsExtras, render, scene, vfx, preview] = await Promise.all([import('@forgeax/engine/app'), import('@forgeax/engine/ecs'), import('@forgeax/engine/geometry'), import('@forgeax/engine/graphics-extras'), import('@forgeax/engine/render'), import('@forgeax/engine/scene'), import('@forgeax/engine/vfx'), import('@forgeax/engine/preview')]);
 const { captureEngineWorkspaceAssetBinding, createTextureWorkspacePreview, createWorkspaceMeshDisplay, createWorkspaceMaterialPreview, fitToolPreviewCameraToAabb, loadEngineWorkspaceMaterialSlots } = appPreview;
-const { createPrimitiveMesh } = geometry, { Camera, DirectionalLight, MeshFilter, MeshRenderer, Skylight, SkyboxBackground, TONEMAP_REINHARD_EXTENDED, materialSampledTextureBudget } = render, { Transform } = scene, { ParticleEffectPlayer } = vfx, { textureViewSource } = preview;
+const { Update, defineSystem } = ecs, { createBoxGeometry, createPlaneGeometry, createPrimitiveMesh } = geometry, { VIDEO_SOURCE_PROVIDER_KEY, installDomVideoSourceProvider } = graphicsExtras, { Camera, DirectionalLight, LIGHT_FUNCTION_UV_MODE_VALUE, LightFunction, Materials, MeshFilter, MeshRenderer, Skylight, SkyboxBackground, TONEMAP_REINHARD_EXTENDED, materialSampledTextureBudget, setLightFunctionAtlasSettings } = render, { Transform } = scene, { ParticleEffectPlayer } = vfx, { textureViewSource } = preview;
 const resourceVfx = previewVfxHosts.get(app) ?? (resource?.kind === 'vfx' ? await ensureVfxRuntimeHost() : undefined);
-let preparedResourceBinding, meshDisplay, materialPreview, canonicalEnvironment, cleanupPromise, resourceVfxAttached = false;
+let preparedResourceBinding, meshDisplay, materialPreview, videoSourceProvider, twoPassSyncSystem, canonicalEnvironment, cleanupPromise, resourceVfxAttached = false;
 await prepareAssetRegistry(app.assets);
 const assets = app.assets, ownedEntities = [], ownedHandles = [];
 const createOwned = (payload) => { const h = assets.create(payload).unwrap(); ownedHandles.push(h); return h; };
@@ -59,8 +59,10 @@ const cleanup = async () => {
   if (cleanupPromise !== undefined) return cleanupPromise;
   return (cleanupPromise = (async () => {
     let failure;
-    try { await meshDisplay?.close(); meshDisplay = undefined; } catch (c) { failure = c; }
+    if (twoPassSyncSystem !== undefined) { try { app.world.removeSystem?.(Update, twoPassSyncSystem); } catch (c) { failure = c; } twoPassSyncSystem = undefined; }
+    try { await meshDisplay?.close(); meshDisplay = undefined; } catch (c) { failure ??= c; }
     try { await materialPreview?.close(); materialPreview = undefined; } catch (c) { failure ??= c; }
+    try { videoSourceProvider?.dispose(); videoSourceProvider = undefined; } catch (c) { failure ??= c; }
     previewCameraEntities.delete(app.world); previewCameraTargets.delete(app.world);
     for (let i = ownedEntities.length - 1; i >= 0; i -= 1) { const d = app.world.despawn(ownedEntities[i]); if (d.ok || d.error?.code === 'stale-entity') ownedEntities.splice(i, 1); else failure ??= d.error; }
     if (resourceVfxAttached) { const d = await resourceVfx.detachWorld({ world: app.world }); if (d.ok) resourceVfxAttached = false; else failure ??= d.error; }
@@ -88,15 +90,121 @@ if (resource !== undefined) {
     if (env.width <= 0 || env.height <= 0 || env.data.byteLength === 0) throw new Error('canonical preview environment must provide decoded equirect pixels');
   }
   if (resource.kind === 'vfx') { const attached = await resourceVfx.attachWorld({ world: app.world, assets }); if (!attached.ok) throw attached.error; resourceVfxAttached = attached.value.state === 'attached'; }
-  const resourceHandle = await loadOwned(resource.guid, resource.kind === 'vfx' ? 'particle-effect' : resource.kind), payload = assets.read(resourceHandle).unwrap(), assetBinding = captureEngineWorkspaceAssetBinding(assets, resourceHandle);
+  if ((resource.kind === 'material' || resource.kind === 'mesh') && !app.world.hasResource?.(VIDEO_SOURCE_PROVIDER_KEY)) {
+    const installed = installDomVideoSourceProvider?.(app.world);
+    if (installed?.ok) videoSourceProvider = installed.value;
+  }
+  const resourceHandle = await loadOwned(resource.guid, resource.kind === 'vfx' ? 'particle-effect' : resource.kind), payload = assets.read(resourceHandle).unwrap();
   if (resource.kind === 'vfx' && payload.kind !== 'particle-effect') throw new Error(\`VFX preview expected ParticleEffectAsset, received \${payload.kind}\`);
   const vfxBounds = resource.kind === 'vfx' ? previewVfxBounds(payload) : undefined;
   if (resource.kind === 'vfx' && vfxBounds === undefined) throw new Error('VFX preview owner did not publish finite emitter bounds');
+  const resolveMaterialPreviewMeta = async (materialPayload) => {
+    let current = materialPayload;
+    let domain;
+    let rootPayload = materialPayload;
+    const chainHandles = [resourceHandle];
+    const chainPayloads = [];
+    for (let depth = 0; depth < 16 && current && typeof current === 'object'; depth += 1) {
+      rootPayload = current;
+      chainPayloads.push(current);
+      if (domain === undefined) {
+        if (typeof current.domain === 'string') domain = current.domain;
+        else if (current.lightFunction !== undefined) domain = 'light-function';
+        else if (typeof current.cooked?.resolved?.domain === 'string') domain = current.cooked.resolved.domain;
+      }
+      if (current.parent === undefined) break;
+      const parentHandle = typeof current.parent === 'number' ? current.parent : await loadOwned(current.parent, 'material');
+      chainHandles.push(parentHandle);
+      current = assets.read(parentHandle).unwrap();
+    }
+    const resolvedDomain = domain ?? 'surface';
+    const isLightFunction = resolvedDomain === 'light-function';
+    const params = Array.isArray(rootPayload?.parameters) ? rootPayload.parameters : [];
+    const hasCubeParam = params.some((p) => p && typeof p === 'object' && p.type === 'texture_cube');
+    const has3dParam = params.some((p) => p && typeof p === 'object' && p.type === 'texture_3d');
+    const lightFunctionMesh = hasCubeParam ? 'cube' : has3dParam ? 'sphere' : 'plane';
+    const lightFunctionSampling = hasCubeParam || has3dParam ? 'spherical' : 'uv';
+    const mergeMaterialChain = () => {
+      const livePayloads = [];
+      for (const h of chainHandles) { const r = assets.read(h); if (!r.ok) return undefined; livePayloads.push(r.value); }
+      const root = livePayloads[livePayloads.length - 1];
+      if (!root || typeof root !== 'object' || !Array.isArray(root.passes) || root.passes.length === 0) return undefined;
+      const mergedValues = {};
+      for (let i = livePayloads.length - 1; i >= 0; i -= 1) {
+        const vals = livePayloads[i]?.values;
+        if (vals && typeof vals === 'object') Object.assign(mergedValues, vals);
+      }
+      return { ...root, values: mergedValues };
+    };
+    const pass0 = Array.isArray(rootPayload?.passes) ? rootPayload.passes[0] : undefined;
+    const rs = pass0?.renderState;
+    const passQueue = typeof pass0?.queue === 'number' ? pass0.queue : typeof rs?.queue === 'number' ? rs.queue : 2000;
+    let transmissionValue = 0;
+    for (let i = chainPayloads.length - 1; i >= 0; i -= 1) {
+      if (typeof chainPayloads[i]?.values?.transmission === 'number') transmissionValue = chainPayloads[i].values.transmission;
+    }
+    const isDoubleSidedTransparent =
+      !isLightFunction &&
+      pass0 !== undefined &&
+      rs?.cullMode === 'none' &&
+      rs?.depthWriteEnabled === false &&
+      (rs?.blend != null || passQueue >= 3000 || transmissionValue > 0);
+    return { domain: resolvedDomain, isLightFunction, lightFunctionMesh, lightFunctionSampling, isDoubleSidedTransparent, mergeMaterialChain };
+  };
+  const cloneMaterialWithCullMode = (resolvedMaterial, cullMode) => {
+    const pass0 = resolvedMaterial.passes[0];
+    return {
+      ...resolvedMaterial,
+      passes: [
+        { ...pass0, renderState: { ...(pass0.renderState ?? {}), cullMode } },
+        ...resolvedMaterial.passes.slice(1),
+      ],
+    };
+  };
+  const materialMeta = resource.kind === 'material' && payload.kind === 'material' ? await resolveMaterialPreviewMeta(payload) : undefined;
+  const isLightFunction = materialMeta?.isLightFunction === true;
+  const assetBinding = captureEngineWorkspaceAssetBinding(assets, resourceHandle, materialMeta === undefined ? undefined : { materialDomain: materialMeta.domain });
   const meshMaterialHandles = resource.kind === 'mesh' && payload.kind === 'mesh' ? await loadEngineWorkspaceMaterialSlots(assets, payload.materialSlots) : undefined;
   if (meshMaterialHandles) for (const h of meshMaterialHandles) if (h !== 0) ownedHandles.push(h);
-  const meshHandle = resource.kind === 'mesh' && payload.kind === 'mesh' ? resourceHandle : createOwned(createPrimitiveMesh('sphere').unwrap());
+  const initialLfMesh = isLightFunction ? (materialMeta?.lightFunctionMesh ?? 'plane') : 'sphere';
+  const createLfInitialMesh = () => initialLfMesh === 'cube' ? createBoxGeometry(2 / Math.sqrt(3), 2 / Math.sqrt(3), 2 / Math.sqrt(3)).unwrap() : initialLfMesh === 'plane' ? createPlaneGeometry(Math.SQRT2, Math.SQRT2).unwrap() : createPrimitiveMesh('sphere').unwrap();
+  const meshHandle = resource.kind === 'mesh' && payload.kind === 'mesh' ? resourceHandle : isLightFunction ? createOwned(createLfInitialMesh()) : createOwned(createPrimitiveMesh('sphere').unwrap());
   const materialHandle = resource.kind === 'material' && payload.kind === 'material' ? resourceHandle : undefined;
-  const materialBindings = resource.kind === 'mesh' ? meshMaterialHandles : materialHandle === undefined ? undefined : [materialHandle];
+  let backPassMaterialHandle, frontPassMaterialHandle, syncTwoPassMaterials;
+  if (isLightFunction) {
+    const mode = materialMeta?.lightFunctionSampling ?? 'uv';
+    backPassMaterialHandle = createOwned(Materials.lightFunctionPreview({ mode, cullMode: 'front' }));
+    frontPassMaterialHandle = createOwned(Materials.lightFunctionPreview({ mode, cullMode: 'back' }));
+  } else if (materialMeta?.isDoubleSidedTransparent && materialHandle !== undefined) {
+    const resolved = materialMeta.mergeMaterialChain();
+    if (resolved !== undefined) {
+      const backRes = assets.create(cloneMaterialWithCullMode(resolved, 'front'));
+      const frontRes = backRes.ok ? assets.create(cloneMaterialWithCullMode(resolved, 'back')) : undefined;
+      if (backRes.ok && frontRes?.ok) {
+        backPassMaterialHandle = backRes.value;
+        frontPassMaterialHandle = frontRes.value;
+        ownedHandles.push(backPassMaterialHandle, frontPassMaterialHandle);
+        let lastRevision = assets.revision?.(materialHandle)?.ok ? assets.revision(materialHandle).value : undefined;
+        syncTwoPassMaterials = () => {
+          const rev = assets.revision?.(materialHandle);
+          if (rev?.ok && rev.value === lastRevision) return;
+          const next = materialMeta.mergeMaterialChain();
+          if (next === undefined) return;
+          assets.replace?.(backPassMaterialHandle, cloneMaterialWithCullMode(next, 'front'));
+          assets.replace?.(frontPassMaterialHandle, cloneMaterialWithCullMode(next, 'back'));
+          if (rev?.ok) lastRevision = rev.value;
+        };
+        if (typeof defineSystem === 'function' && Update !== undefined && typeof app.world.addSystem === 'function') {
+          twoPassSyncSystem = defineSystem({ name: 'forgeax:material-preview-two-pass-sync', queries: [], commands: 'none', fn: () => syncTwoPassMaterials() });
+          const added = app.world.addSystem(Update, twoPassSyncSystem);
+          if (added && added.ok === false) twoPassSyncSystem = undefined;
+        }
+      } else if (backRes.ok) {
+        assets.release(backRes.value);
+      }
+    }
+  }
+  const materialBindings = resource.kind === 'mesh' ? meshMaterialHandles : frontPassMaterialHandle !== undefined ? [frontPassMaterialHandle] : materialHandle === undefined ? undefined : [materialHandle];
   const neutralMeshBackdrop = meshMaterialHandles !== undefined && meshMaterialHandles.every((h) => h === 0), rawAabb = payload.kind === 'mesh' ? payload.aabb : undefined;
   const aabb = rawAabb !== undefined && (Array.isArray(rawAabb) || ArrayBuffer.isView(rawAabb)) && rawAabb.length === 6 ? Array.from(rawAabb) : resource.kind === 'mesh' && payload.kind === 'mesh' ? (() => { throw new Error('mesh owner did not publish a finite AABB'); })() : [-1, -1, -1, 1, 1, 1];
   const meshFrame = resource.kind === 'mesh' || resource.kind === 'material' ? fitToolPreviewCameraToAabb(aabb, { aspect: 1, fov: Math.PI / 4 }) : undefined;
@@ -104,24 +212,40 @@ if (resource !== undefined) {
   const radius = meshFrame?.radius ?? vfxBounds?.radius ?? Math.max(1, Math.hypot(aabb[3] - aabb[0], aabb[4] - aabb[1], aabb[5] - aabb[2]));
   if (resource.kind === 'vfx') spawnOwned({ component: Transform, data: { pos: center } }, { component: ParticleEffectPlayer, data: { effect: resourceHandle, playing: true, seed: 0, timeScale: 1 } });
   else {
+    const companionPreviewEntities = [];
+    if (backPassMaterialHandle !== undefined) {
+      companionPreviewEntities.push(spawnOwned({ component: Transform, data: { pos: center } }, { component: MeshFilter, data: { assetHandle: meshHandle } }, { component: MeshRenderer, data: { materials: [backPassMaterialHandle] } }));
+    }
     const previewMeshEntity = spawnOwned({ component: Transform, data: { pos: center } }, { component: MeshFilter, data: { assetHandle: meshHandle } }, { component: MeshRenderer, data: materialBindings === undefined ? {} : { materials: materialBindings } });
     preparedResourceBinding = { entityKey: previewMeshEntity, worldIdentity: app.world.identity, materialHandle };
     if (resource.kind === 'mesh' && payload.kind === 'mesh') meshDisplay = await createWorkspaceMeshDisplay(app, payload, previewMeshEntity);
-    if (resource.kind === 'material' && presentation.background !== 'transparent') materialPreview = await createWorkspaceMaterialPreview(app, previewMeshEntity);
+    if (resource.kind === 'material' && presentation.background !== 'transparent') materialPreview = await createWorkspaceMaterialPreview(app, previewMeshEntity, initialLfMesh, companionPreviewEntities);
   }
   const cameraEntity = spawnOwned({ component: Camera, data: { fov: Math.PI / 4, aspect: 1, near: meshFrame?.near ?? 0.01, far: meshFrame?.far ?? radius * 8, tonemap: TONEMAP_REINHARD_EXTENDED, ...(presentation.background === 'transparent' ? { clearColor: [0, 0, 0, 0] } : neutralMeshBackdrop ? { clearColor: [0.02, 0.02, 0.02, 1] } : {}), ...(presentation.antialias === undefined ? {} : { antialias: presentation.antialias }), ...(presentation.bloom === undefined ? {} : { bloom: presentation.bloom }) } }, { component: Transform, data: { pos: [center[0], center[1], center[2] + (meshFrame?.distance ?? radius * 2.5)] } });
   previewCameraEntities.set(app.world, cameraEntity); previewCameraTargets.set(app.world, center);
-  spawnOwned({ component: DirectionalLight, data: ${JSON.stringify(previewKeyLight)} });
-  if (presentation.lighting === 'neutral') spawnOwned({ component: Skylight, data: { color: [1, 1, 1], intensity: 1 } });
-  else {
-    if (canonicalEnvironment === undefined) throw new Error('canonical preview environment was not loaded');
-    spawnOwned({ component: Skylight, data: { equirect: canonicalEnvironment } });
-    if (presentation.background !== 'transparent' && !neutralMeshBackdrop) spawnOwned({ component: SkyboxBackground, data: { equirect: canonicalEnvironment } });
+  if (isLightFunction && materialHandle !== undefined) {
+    setLightFunctionAtlasSettings?.(app.world, { edgeSize: 2, slotResolution: 256 });
+    spawnOwned(
+      { component: DirectionalLight, data: { direction: [0, 0, -1], intensity: Math.PI, color: [1, 1, 1] } },
+      { component: LightFunction, data: { material: materialHandle, scale: [2, 2, 2], anchor: center, uvMode: LIGHT_FUNCTION_UV_MODE_VALUE.clamp, fadeDistance: 0, disabledBrightness: 0 } },
+    );
+    if (presentation.lighting !== 'neutral') {
+      if (canonicalEnvironment === undefined) throw new Error('canonical preview environment was not loaded');
+      if (presentation.background !== 'transparent') spawnOwned({ component: SkyboxBackground, data: { equirect: canonicalEnvironment } });
+    }
+  } else {
+    spawnOwned({ component: DirectionalLight, data: ${JSON.stringify(previewKeyLight)} });
+    if (presentation.lighting === 'neutral') spawnOwned({ component: Skylight, data: { color: [1, 1, 1], intensity: 1 } });
+    else {
+      if (canonicalEnvironment === undefined) throw new Error('canonical preview environment was not loaded');
+      spawnOwned({ component: Skylight, data: { equirect: canonicalEnvironment } });
+      if (presentation.background !== 'transparent' && !neutralMeshBackdrop) spawnOwned({ component: SkyboxBackground, data: { equirect: canonicalEnvironment } });
+    }
   }
-  const textureBudget = resource.kind === 'material' && materialHandle !== undefined ? materialSampledTextureBudget(app.world, assets, materialHandle) : undefined;
+  const textureBudget = resource.kind === 'material' && materialHandle !== undefined && !isLightFunction ? materialSampledTextureBudget(app.world, assets, materialHandle) : undefined;
   const ownerFacts = presentation.evidence === false ? undefined : await previewOwnerFacts(assets, resource, payload, textureBudget);
   const publishedAsset = resource.kind === 'mesh' && payload.kind === 'mesh' && payload.aabb !== undefined ? { ...payload, aabb: Array.from(payload.aabb) } : payload;
-  return { facts: { kind: resource.kind, guid: resource.guid, asset: publishedAsset, ...(ownerFacts === undefined ? {} : { ownerFacts }) }, app, binding: preparedResourceBinding, assetBinding, display: meshDisplay?.display, material: materialPreview?.material, close: cleanup };
+  return { facts: { kind: resource.kind, guid: resource.guid, asset: publishedAsset, ...(ownerFacts === undefined ? {} : { ownerFacts }) }, app, binding: preparedResourceBinding, assetBinding, display: meshDisplay?.display, material: materialPreview?.material, ...(syncTwoPassMaterials === undefined ? {} : { refreshContent: syncTwoPassMaterials }), close: cleanup };
 }
 } catch (cause) { await cleanup(); throw cause; }
 }

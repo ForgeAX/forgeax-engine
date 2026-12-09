@@ -282,7 +282,9 @@ describe('built-in standard-PBR single-UV + multi-UV pathway regression (F-3 + F
     );
     // The authored material now carries one UV transform per texture slot;
     // the composed shader resolves each slot through that shared helper.
-    expect(fragmentBody).toMatch(/evaluateStandardSurface\s*\(\s*in\s*,\s*frontFacing\s*,\s*geometricNormal\s*\)/);
+    expect(fragmentBody).toMatch(
+      /evaluateStandardSurface\s*\(\s*in\s*,\s*(?:frontFacing|effFront)\s*,\s*geometricNormal\s*\)/,
+    );
     const surfaceMaps = readFileSync(
       join(import.meta.dirname, '..', '..', 'shader', 'src', 'material/standard-surface-maps.wgsl'),
       'utf8',

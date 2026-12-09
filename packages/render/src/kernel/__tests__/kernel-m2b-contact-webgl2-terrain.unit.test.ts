@@ -117,10 +117,15 @@ describe('Kernel parity unit checks: contact shadow extraction and terrain layer
 
     const materials = new Map<KernelResourceKey, KernelStandardMaterialInput>();
     const meshes = new Map<KernelResourceKey, Float32Array>();
+    const textures = new Map<KernelResourceKey, Uint8Array>();
+    const shaders = new Map<KernelResourceKey, string>();
     const mockSource = {
       ensureMaterial(input: KernelStandardMaterialInput) {
         materials.set(input.key, input);
         return ok(1);
+      },
+      removeMaterial(key: KernelResourceKey) {
+        materials.delete(key);
       },
       ensureMesh(input: { readonly key: KernelResourceKey; readonly vertices: Float32Array }) {
         meshes.set(input.key, input.vertices);
@@ -129,22 +134,80 @@ describe('Kernel parity unit checks: contact shadow extraction and terrain layer
       removeMesh(key: KernelResourceKey) {
         meshes.delete(key);
       },
+      ensureTexture(input: { readonly key: KernelResourceKey; readonly data: Uint8Array }) {
+        textures.set(input.key, new Uint8Array(input.data));
+        return ok(1);
+      },
+      removeTexture(key: KernelResourceKey) {
+        textures.delete(key);
+      },
+      registerCustomShader(key: KernelResourceKey, wgsl: string) {
+        shaders.set(key, wgsl);
+        return ok(1);
+      },
     } as unknown as KernelSceneSource;
 
-    const sync = new EcsTerrainSync(mockSource);
+    let nextTexId = 10;
+    const stagingUploads: Uint8Array[] = [];
+    const registeredExternal = new Map<KernelResourceKey, number>();
+    let installedFeatures = 0;
+    const bakeHost = {
+      assets: {
+        createTexture(_desc: unknown, initialBytes?: Uint8Array) {
+          if (initialBytes !== undefined) stagingUploads.push(new Uint8Array(initialBytes));
+          return ok(++nextTexId);
+        },
+        destroyTexture() {},
+        createSampler() {
+          return ok(1);
+        },
+        destroySampler() {},
+        registerShaderProgram() {
+          return ok(1);
+        },
+        destroyShaderProgram() {},
+      },
+      registerExternalTexture(key: KernelResourceKey, id: number) {
+        registeredExternal.set(key, id);
+      },
+      unregisterExternalTexture(key: KernelResourceKey) {
+        return registeredExternal.delete(key);
+      },
+      installKernelFeature() {
+        installedFeatures += 1;
+        return ok(undefined);
+      },
+      uninstallKernelFeature() {
+        return true;
+      },
+    };
+
+    const sync = new EcsTerrainSync(mockSource, bakeHost as never);
     const upserts: KernelStandardRenderObjectInput[] = [];
     const removed: number[] = [];
 
     sync.sync(world, upserts, removed);
+    sync.prepareFrame();
     expect(upserts).toHaveLength(1);
-    const matKey = upserts[0]?.materialKey as KernelResourceKey;
-    expect(materials.get(matKey)?.emissive).toEqual([1, 0, 0]);
+    const mat0Sync = materials.get(upserts[0]?.materialKey as KernelResourceKey);
+    expect(mat0Sync?.customShaderKey).toBe('ecs.terrain:baked-ids-4bgl');
+    expect(installedFeatures).toBe(1);
+    expect(stagingUploads).toHaveLength(1);
+    const upload0 = stagingUploads[0];
+    expect(upload0).toBeDefined();
+    // Staging 1x1 texture with 1px wrapped border -> 3x3 RGBA8, center texel (1,1) is white [255,255,255,255].
+    expect(Array.from(upload0?.subarray((1 * 3 + 1) * 4, (1 * 3 + 1) * 4 + 4) ?? [])).toEqual([
+      255, 255, 255, 255,
+    ]);
+    sync.notifyFrameSubmitted();
 
     assets.update(mat0, { values: { baseColor: [0, 0, 1, 1], emissive: [0, 0, 1] } }).unwrap();
     upserts.length = 0;
     sync.sync(world, upserts, removed);
-    expect(upserts).toHaveLength(1);
-    expect(materials.get(matKey)?.emissive).toEqual([0, 0, 1]);
+    sync.prepareFrame();
+    // In-place dirty rebake reuses the baked 2d-array TextureIds and schedules a new bake pass.
+    expect(installedFeatures).toBe(2);
+    sync.notifyFrameSubmitted();
 
     assets
       .writeRange(tex, {
@@ -155,7 +218,14 @@ describe('Kernel parity unit checks: contact shadow extraction and terrain layer
       .unwrap();
     upserts.length = 0;
     sync.sync(world, upserts, removed);
-    expect(upserts).toHaveLength(1);
-    expect(materials.get(matKey)?.emissive).toEqual([0, 0, 0]);
+    sync.prepareFrame();
+    expect(installedFeatures).toBe(3);
+    expect(stagingUploads).toHaveLength(3);
+    const upload2 = stagingUploads[2];
+    expect(upload2).toBeDefined();
+    expect(Array.from(upload2?.subarray((1 * 3 + 1) * 4, (1 * 3 + 1) * 4 + 4) ?? [])).toEqual([
+      0, 0, 0, 255,
+    ]);
+    sync.notifyFrameSubmitted();
   });
 });

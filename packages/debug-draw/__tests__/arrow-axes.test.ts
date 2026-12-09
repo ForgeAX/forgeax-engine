@@ -14,19 +14,10 @@
 
 import { color as colorMath, mat4, quat, vec3 } from '@forgeax/engine-math';
 import { describe, expect, it, vi } from 'vitest';
-import { DebugDraw, INITIAL_VERTEX_CAPACITY, MAX_VERTEX_CAPACITY } from '../src';
+import { DebugDrawSource, INITIAL_VERTEX_CAPACITY, MAX_VERTEX_CAPACITY } from '../src';
 
 function makeDd() {
-  const device = { destroyBuffer: vi.fn(), queue: { writeBuffer: vi.fn() } } as any;
-  return new DebugDraw(
-    device,
-    {} as any,
-    {} as any,
-    {} as any,
-    {} as any,
-    INITIAL_VERTEX_CAPACITY,
-    MAX_VERTEX_CAPACITY,
-  );
+  return new DebugDrawSource(INITIAL_VERTEX_CAPACITY, MAX_VERTEX_CAPACITY);
 }
 
 function unpackColor(packed: number): [number, number, number, number] {

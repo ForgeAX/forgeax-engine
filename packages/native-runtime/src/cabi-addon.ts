@@ -13,6 +13,22 @@ export const FORGEAX_NATIVE_HANDLE = Symbol.for('forgeax.native.handle');
 
 const EMPTY_BYTES = new Uint8Array(0);
 const textDecoder = new TextDecoder();
+/** Window events that never mutate drawable dimensions, DPI scale, visibility, focus, or safe-area facts. */
+const BENIGN_WINDOW_FACT_EVENTS = new Set<string>([
+  'redraw',
+  'key-down',
+  'key-up',
+  'pointer-move',
+  'pointer-down',
+  'pointer-up',
+  'pointer-wheel',
+  'pointer-pinch',
+  'pointer-leave',
+  'pointer-relative',
+  'ime-preedit',
+  'ime-commit',
+  'ime-cancel',
+]);
 
 function viewAsBytes(view: ArrayBufferView | Uint8Array | null | undefined): Uint8Array {
   if (!view) return EMPTY_BYTES;
@@ -89,6 +105,7 @@ export interface ForgeaxNativeCAbiHostWithAsync extends ForgeaxNativeCAbiHost {
     mode: string,
     filter?: string,
   ): Promise<Uint8Array>;
+  codecDecodeImageRgbaAsync?(bytes: Uint8Array): Promise<Uint8Array>;
   codecDecodeDracoAsync?(bytes: Uint8Array, configJson?: string): Promise<Uint8Array>;
 }
 
@@ -253,6 +270,11 @@ export interface CabiNativeAddonModule {
     readonly height: number;
     readonly data: Uint8Array;
   };
+  decodeImageRgbaAsync(bytes: Uint8Array): Promise<{
+    readonly width: number;
+    readonly height: number;
+    readonly data: Uint8Array;
+  }>;
   transcodeKtx2NativeAsync(bytes: Uint8Array, targetFormat: string): Promise<CabiKtx2Output>;
   unpackNativeKtx2Async(bytes: Uint8Array): Promise<CabiKtx2Output>;
   decompressZstdNativeSync(bytes: Uint8Array): Uint8Array;
@@ -489,7 +511,10 @@ export interface CabiUiDocumentHandle {
   sync_canvas_node(id: bigint, canvas: CabiCanvas2DHandle): boolean;
   set_canvas_layer_promoted(id: bigint, promoted: boolean): void;
   element_layer_rect(id: bigint): Float64Array;
+  batch_geometry?(ids: BigUint64Array): Float64Array;
   layout_version(): number;
+  needs_clock_tick(): boolean;
+  next_animation_wake_ms(): number;
   resize_box_metrics(id: bigint): Float64Array;
   set_canvas_texture(id: bigint, texture: number, width: number, height: number): void;
   resource_requests(): Uint32Array;
@@ -582,6 +607,8 @@ export interface CabiUiDocumentHandle {
   paint(): Uint8Array;
   paint_into_kernel(kernel: unknown, texId: number, revision: number, backdrop?: boolean): boolean;
   paint_backend(): string;
+  is_compositor_active?(): boolean;
+  set_compositor_enabled?(enabled: boolean): void;
   paint_profile(): Float64Array;
   reset_gpu_image_cache(): void;
 }
@@ -613,7 +640,9 @@ export interface CabiVideoDecoderHandle {
  * ForgeAX native addon facade with automatic FXC2 (Canvas2D) and FXU1 (UiDocument)
  * binary command batching and zero `node:*` dependencies.
  */
-export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): CabiNativeAddonModule {
+export function createCabiNativeAddon(
+  hostOverride?: ForgeaxNativeCAbiHostWithAsync,
+): CabiNativeAddonModule {
   const resolvedHost = (hostOverride ?? getGlobalForgeaxNative()) as
     | ForgeaxNativeCAbiHostWithAsync
     | undefined;
@@ -657,30 +686,65 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
       );
     }
 
+    private cachedWindowFacts: Record<string, unknown> | null = null;
+    private cachedWindowSize: [number, number] | null = null;
+
+    private invalidateWindowFactsCache(): void {
+      this.cachedWindowFacts = null;
+      this.cachedWindowSize = null;
+    }
+
     pollWindowEvents(): unknown[] {
-      return decodeWindowEventBatch(
+      const events = decodeWindowEventBatch(
         requireFn(host, 'kernelPollWindowEvents')(this[FORGEAX_NATIVE_HANDLE]),
       );
+      if (this.cachedWindowFacts !== null && events.length > 0) {
+        for (let i = 0; i < events.length; i++) {
+          const ev = events[i];
+          if (ev !== undefined && !BENIGN_WINDOW_FACT_EVENTS.has(ev.kind)) {
+            this.invalidateWindowFactsCache();
+            break;
+          }
+        }
+      }
+      return events;
     }
 
     resizeWindow(width: number, height: number): void {
+      this.invalidateWindowFactsCache();
       requireFn(host, 'kernelResizeWindow')(this[FORGEAX_NATIVE_HANDLE], width, height);
     }
 
     windowSize(): number[] {
+      if (this.cachedWindowSize !== null) {
+        return this.cachedWindowSize;
+      }
       const facts = this.windowFacts();
-      return [
-        Number(facts.width ?? facts.physicalWidth ?? 0),
-        Number(facts.height ?? facts.physicalHeight ?? 0),
-      ];
+      const w = Number(facts.width ?? facts.physicalWidth ?? 0);
+      const h = Number(facts.height ?? facts.physicalHeight ?? 0);
+      const size: [number, number] = [w, h];
+      if (this.cachedWindowFacts !== null && w > 0 && h > 0) {
+        this.cachedWindowSize = size;
+      }
+      return size;
     }
 
     windowFacts(): Record<string, unknown> {
+      if (this.cachedWindowFacts !== null) {
+        return this.cachedWindowFacts;
+      }
       const raw = requireFn(host, 'kernelWindowFactsJson')(this[FORGEAX_NATIVE_HANDLE]);
-      return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      const facts = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      const w = Number(facts.width ?? facts.physicalWidth ?? 0);
+      const h = Number(facts.height ?? facts.physicalHeight ?? 0);
+      if (w > 0 && h > 0 && facts.visible !== false) {
+        this.cachedWindowFacts = facts;
+      }
+      return facts;
     }
 
     setWindowFullscreen(enabled: boolean): boolean {
+      this.invalidateWindowFactsCache();
       return requireFn(host, 'kernelSetWindowFullscreen')(this[FORGEAX_NATIVE_HANDLE], enabled);
     }
 
@@ -984,6 +1048,7 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     dispose(): void {
       if (this.disposed) return;
       this.disposed = true;
+      this.invalidateWindowFactsCache();
       requireFn(host, 'kernelDispose')(this[FORGEAX_NATIVE_HANDLE]);
     }
   }
@@ -1004,6 +1069,11 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     private canvasWidth: number;
     private canvasHeight: number;
     private lastRevision = 0;
+    private localMutationEpoch = 1;
+    private lastUploadedEpoch = -1;
+    private lastUploadedKernelHandle = 0n;
+    private lastUploadedTexId = -1;
+    private lastUploadedRevOut = -1;
     private disposed = false;
     private readonly batch = new Canvas2DBatchEncoder(4096);
 
@@ -1028,6 +1098,7 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
       const rev = host.canvas2dFlushCommands(this[FORGEAX_NATIVE_HANDLE], bytes);
       this.batch.reset();
       this.lastRevision = Number(rev);
+      this.localMutationEpoch++;
       return this.lastRevision;
     }
 
@@ -1300,6 +1371,7 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     putImageData(rgba: Uint8Array, w: number, h: number, dx: number, dy: number): void {
       this.flush();
       host.canvas2dPutImageData(this[FORGEAX_NATIVE_HANDLE], viewAsBytes(rgba), w, h, dx, dy);
+      this.localMutationEpoch++;
     }
     uploadToKernel(
       kernel: unknown,
@@ -1308,15 +1380,29 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
       lastUploadedRev: number,
     ): number {
       this.flush();
-      return Number(
+      const kernelHandle = extractHandle(kernel, 'render kernel');
+      if (
+        this.lastUploadedEpoch === this.localMutationEpoch &&
+        this.lastUploadedKernelHandle === kernelHandle &&
+        this.lastUploadedTexId === texId &&
+        this.lastUploadedRevOut === lastUploadedRev
+      ) {
+        return lastUploadedRev;
+      }
+      const nextRev = Number(
         requireFn(host, 'canvas2dUploadToKernel')(
           this[FORGEAX_NATIVE_HANDLE],
-          extractHandle(kernel, 'render kernel'),
+          kernelHandle,
           texId,
           revision,
           BigInt(Math.max(0, Math.trunc(lastUploadedRev))),
         ),
       );
+      this.lastUploadedEpoch = this.localMutationEpoch;
+      this.lastUploadedKernelHandle = kernelHandle;
+      this.lastUploadedTexId = texId;
+      this.lastUploadedRevOut = nextRev;
+      return nextRev;
     }
     dispose(): void {
       if (this.disposed) return;
@@ -1362,6 +1448,24 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
         fontFamily,
         baseUrl,
       );
+    }
+
+    private readonly singleIdScratch = new BigUint64Array(1);
+
+    private decodeFloat64Bytes(raw: Uint8Array): Float64Array {
+      if (raw.byteOffset % 8 === 0) {
+        return new Float64Array(raw.buffer, raw.byteOffset, raw.byteLength / 8);
+      }
+      const aligned = raw.slice();
+      return new Float64Array(aligned.buffer, 0, aligned.byteLength / 8);
+    }
+
+    private decodeBigUint64Bytes(raw: Uint8Array): BigUint64Array {
+      if (raw.byteOffset % 8 === 0) {
+        return new BigUint64Array(raw.buffer, raw.byteOffset, raw.byteLength / 8);
+      }
+      const aligned = raw.slice();
+      return new BigUint64Array(aligned.buffer, 0, aligned.byteLength / 8);
     }
 
     flushMutations(): number {
@@ -1411,16 +1515,75 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     }
 
     element_layer_rect(id: bigint): Float64Array {
+      if (typeof host.uiBatchGeometry === 'function') {
+        this.flushMutations();
+        this.singleIdScratch[0] = id;
+        const raw = host.uiBatchGeometry(
+          this[FORGEAX_NATIVE_HANDLE],
+          new Uint8Array(this.singleIdScratch.buffer),
+        );
+        return this.decodeFloat64Bytes(raw).subarray(7, 14);
+      }
       return new Float64Array(
         this.queryJson<number[]>('element_layer_rect', { id: id.toString() }),
       );
     }
 
+    batch_geometry(ids: BigUint64Array): Float64Array {
+      if (ids.length === 0) return new Float64Array(0);
+      this.flushMutations();
+      if (typeof host.uiBatchGeometry === 'function') {
+        const raw = host.uiBatchGeometry(
+          this[FORGEAX_NATIVE_HANDLE],
+          new Uint8Array(ids.buffer, ids.byteOffset, ids.byteLength),
+        );
+        return this.decodeFloat64Bytes(raw);
+      }
+      const out = new Float64Array(ids.length * 14);
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i] ?? 0n;
+        const r = this.resize_box_metrics(id);
+        const l = this.element_layer_rect(id);
+        out.set(r.subarray(0, 7), i * 14);
+        out.set(l.subarray(0, 7), i * 14 + 7);
+      }
+      return out;
+    }
+
     layout_version(): number {
+      if (typeof host.uiLayoutVersion === 'function') {
+        this.flushMutations();
+        return host.uiLayoutVersion(this[FORGEAX_NATIVE_HANDLE]);
+      }
       return this.queryJson<number>('layout_version');
     }
 
+    needs_clock_tick(): boolean {
+      if (typeof host.uiNeedsClockTick === 'function') {
+        this.flushMutations();
+        return host.uiNeedsClockTick(this[FORGEAX_NATIVE_HANDLE]);
+      }
+      return true;
+    }
+
+    next_animation_wake_ms(): number {
+      if (typeof host.uiNextAnimationWakeMs === 'function') {
+        this.flushMutations();
+        return host.uiNextAnimationWakeMs(this[FORGEAX_NATIVE_HANDLE]);
+      }
+      return Number.NEGATIVE_INFINITY;
+    }
+
     resize_box_metrics(id: bigint): Float64Array {
+      if (typeof host.uiBatchGeometry === 'function') {
+        this.flushMutations();
+        this.singleIdScratch[0] = id;
+        const raw = host.uiBatchGeometry(
+          this[FORGEAX_NATIVE_HANDLE],
+          new Uint8Array(this.singleIdScratch.buffer),
+        );
+        return this.decodeFloat64Bytes(raw).subarray(0, 7);
+      }
       return new Float64Array(
         this.queryJson<number[]>('resize_box_metrics', { id: id.toString() }),
       );
@@ -1495,12 +1658,22 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     }
 
     query(scope: bigint, selector: string): BigUint64Array {
+      if (typeof host.uiQuerySelectorAll === 'function') {
+        this.flushMutations();
+        return this.decodeBigUint64Bytes(
+          host.uiQuerySelectorAll(this[FORGEAX_NATIVE_HANDLE], scope, selector),
+        );
+      }
       return toBigUint64Array(
         this.queryJson<string[]>('query', { scope: scope.toString(), selector }),
       );
     }
 
     matches(id: bigint, selector: string): boolean {
+      if (typeof host.uiMatchesSelector === 'function') {
+        this.flushMutations();
+        return host.uiMatchesSelector(this[FORGEAX_NATIVE_HANDLE], id, selector);
+      }
       return this.queryJson<boolean>('matches', { id: id.toString(), selector });
     }
 
@@ -1581,6 +1754,10 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     }
 
     rect(id: bigint): Float64Array {
+      if (typeof host.uiRect === 'function') {
+        this.flushMutations();
+        return this.decodeFloat64Bytes(host.uiRect(this[FORGEAX_NATIVE_HANDLE], id));
+      }
       return new Float64Array(this.queryJson<number[]>('rect', { id: id.toString() }));
     }
 
@@ -1609,10 +1786,18 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     }
 
     active_modal(): bigint {
+      if (typeof host.uiActiveModal === 'function') {
+        this.flushMutations();
+        return host.uiActiveModal(this[FORGEAX_NATIVE_HANDLE]);
+      }
       return BigInt(this.queryJson<string>('active_modal'));
     }
 
     can_focus(id: bigint): boolean {
+      if (typeof host.uiCanFocus === 'function') {
+        this.flushMutations();
+        return host.uiCanFocus(this[FORGEAX_NATIVE_HANDLE], id);
+      }
       return this.queryJson<boolean>('can_focus', { id: id.toString() });
     }
 
@@ -1645,6 +1830,10 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     }
 
     scroll_metrics(id: bigint): Float64Array {
+      if (typeof host.uiScrollMetrics === 'function') {
+        this.flushMutations();
+        return this.decodeFloat64Bytes(host.uiScrollMetrics(this[FORGEAX_NATIVE_HANDLE], id));
+      }
       return new Float64Array(this.queryJson<number[]>('scroll_metrics', { id: id.toString() }));
     }
 
@@ -1670,14 +1859,26 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     }
 
     touch_pan_axes(id: bigint): number {
+      if (typeof host.uiTouchPanAxes === 'function') {
+        this.flushMutations();
+        return host.uiTouchPanAxes(this[FORGEAX_NATIVE_HANDLE], id);
+      }
       return this.queryJson<number>('touch_pan_axes', { id: id.toString() });
     }
 
     focused(): bigint {
+      if (typeof host.uiFocused === 'function') {
+        this.flushMutations();
+        return host.uiFocused(this[FORGEAX_NATIVE_HANDLE]);
+      }
       return BigInt(this.queryJson<string>('focused'));
     }
 
     hit(x: number, y: number): bigint {
+      if (typeof host.uiHit === 'function') {
+        this.flushMutations();
+        return host.uiHit(this[FORGEAX_NATIVE_HANDLE], x, y);
+      }
       return BigInt(this.queryJson<string>('hit', { x, y }));
     }
 
@@ -1782,10 +1983,21 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     }
 
     has_detached_candidates(): boolean {
+      if (typeof host.uiHasDetachedCandidates === 'function') {
+        this.flushMutations();
+        return host.uiHasDetachedCandidates(this[FORGEAX_NATIVE_HANDLE]);
+      }
       return this.queryJson<boolean>('has_detached_candidates');
     }
 
     collect_detached(retained: BigUint64Array): number {
+      if (typeof host.uiCollectDetached === 'function') {
+        this.flushMutations();
+        return host.uiCollectDetached(
+          this[FORGEAX_NATIVE_HANDLE],
+          new Uint8Array(retained.buffer, retained.byteOffset, retained.byteLength),
+        );
+      }
       const ids: string[] = [];
       for (let i = 0; i < retained.length; i++) {
         ids.push((retained[i] ?? 0n).toString());
@@ -1819,6 +2031,14 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
 
     paint_backend(): string {
       return this.queryJson<string>('paint_backend');
+    }
+
+    is_compositor_active(): boolean {
+      return Boolean(this.queryJson<boolean>('is_compositor_active'));
+    }
+
+    set_compositor_enabled(enabled: boolean): void {
+      this.queryJson('set_compositor_enabled', { enabled: Boolean(enabled) });
     }
 
     paint_profile(): Float64Array {
@@ -1925,6 +2145,20 @@ export function createCabiNativeAddon(hostOverride?: ForgeaxNativeCAbiHost): Cab
     NativeVideoDecoder: CabiVideoDecoder,
     decodeImageRgba(bytes: Uint8Array) {
       const raw = host.codecDecodeImageRgba(viewAsBytes(bytes));
+      if (raw.byteLength < 8) {
+        throw new Error(`Invalid codecDecodeImageRgba payload (${raw.byteLength} bytes)`);
+      }
+      const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      const width = dv.getUint32(0, true);
+      const height = dv.getUint32(4, true);
+      return { width, height, data: raw.subarray(8) };
+    },
+    async decodeImageRgbaAsync(bytes: Uint8Array) {
+      const input = viewAsBytes(bytes);
+      const raw =
+        typeof host.codecDecodeImageRgbaAsync === 'function'
+          ? await host.codecDecodeImageRgbaAsync(input)
+          : host.codecDecodeImageRgba(input);
       if (raw.byteLength < 8) {
         throw new Error(`Invalid codecDecodeImageRgba payload (${raw.byteLength} bytes)`);
       }

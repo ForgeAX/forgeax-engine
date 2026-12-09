@@ -384,31 +384,3 @@ class FrameSetKeyCursor extends ReusableIterator<number> {
     return this.finish();
   }
 }
-
-/** Fixed intersection derived from two membership roots; only their changed keys are reconsidered. */
-export class FrameIntersection {
-  private before:
-    | { readonly left: FrameSet; readonly right: FrameSet; readonly value: FrameSet }
-    | undefined;
-
-  sync(left: FrameSet, right: FrameSet): FrameSet {
-    const before = this.before;
-    if (before?.left === left && before.right === right) return before.value;
-    let value: FrameSet;
-    if (before === undefined) {
-      const smaller = left.size <= right.size ? left : right;
-      const other = smaller === left ? right : left;
-      value = FrameSet.collect((add) => {
-        for (const key of smaller.borrowKeys()) if (other.has(key)) add(key);
-      });
-    } else {
-      const edits = new Map<number, boolean>();
-      const changed = (key: number) => edits.set(key, left.has(key) && right.has(key));
-      left.changesSince(before.left, changed);
-      right.changesSince(before.right, changed);
-      value = before.value.edit(edits);
-    }
-    this.before = { left, right, value };
-    return value;
-  }
-}

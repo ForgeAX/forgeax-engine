@@ -1,7 +1,7 @@
 import type { TextureDescriptor } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
+import * as webgpu from '../webgpu-adapter/index';
 
 /** Snapshot and readback must agree with the GPU's omitted-height default. */
 export async function verifyTextureExtent(size: TextureDescriptor['size']) {

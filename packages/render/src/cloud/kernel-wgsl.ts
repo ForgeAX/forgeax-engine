@@ -12,6 +12,11 @@ import {
  */
 export type CloudKernelMedium = 'procedural' | 'analytic' | 'sampled' | 'program';
 
+export interface CloudKernelProgramTextureBinding {
+  readonly name: string;
+  readonly dimension: '2d' | '3d';
+}
+
 /** `vec4f` slots of `CloudFrame.material`; the cooked medium module unpacks the same count. */
 export const CLOUD_FRAME_MATERIAL_VEC4S = 8;
 
@@ -221,6 +226,22 @@ function mediumBindingsWgsl(medium: CloudKernelMedium, first: number): string {
 `;
 }
 
+function programBindingsWgsl(
+  first: number,
+  textures?: readonly CloudKernelProgramTextureBinding[],
+  samplerName?: string,
+): string {
+  if (textures === undefined || textures.length === 0) return '';
+  const decls = textures.map(
+    (tex, index) =>
+      `@group(0) @binding(${first + index}) var ${tex.name}: ${tex.dimension === '3d' ? 'texture_3d<f32>' : 'texture_2d<f32>'};`,
+  );
+  decls.push(
+    `@group(0) @binding(${first + textures.length}) var ${samplerName ?? 'cloudSampler'}: sampler;`,
+  );
+  return `${decls.join('\n')}\n`;
+}
+
 /** Shared program text: frame uniform, the selected medium and the production kernels. */
 function cloudProgramWgsl(medium: CloudKernelMedium, programWgsl: string | undefined): string {
   const mediumWgsl =
@@ -252,7 +273,7 @@ fn cloud_scene_meters(uv: vec2f) -> f32 {
   let size = cloud_depth_size();
   let pixel = clamp(vec2i(uv * vec2f(size)), vec2i(0), size - vec2i(1));
   let depth = textureLoad(t_depth, pixel, 0);
-  if depth >= 0.9999 { return CLOUD_UNTRACED_DEPTH_METERS; }
+  if depth <= 0.0 { return CLOUD_UNTRACED_DEPTH_METERS; }
   let h = cloud.inv_view_proj * vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
   return distance(h.xyz / h.w, cloud.camera.xyz);
 }
@@ -292,11 +313,14 @@ export function cloudTraceWgsl(
   msaaDepth: boolean,
   /** The cooked medium module; required by the `program` medium. */
   programWgsl?: string,
+  programTextures?: readonly CloudKernelProgramTextureBinding[],
+  programSamplerName?: string,
 ): string {
   return /* wgsl */ `${cloudProgramWgsl(medium, programWgsl)}
 ${depthWgsl(1, msaaDepth)}
 ${mediumBindingsWgsl(medium, 2)}
 ${TRACE_RAY_WGSL}
+${programBindingsWgsl(8, programTextures, programSamplerName)}
 
 struct TraceOutput {
   @location(0) far: vec4f,
@@ -348,11 +372,14 @@ export function cloudProbeWgsl(
   medium: CloudKernelMedium,
   msaaDepth: boolean,
   programWgsl?: string,
+  programTextures?: readonly CloudKernelProgramTextureBinding[],
+  programSamplerName?: string,
 ): string {
   return /* wgsl */ `${cloudProgramWgsl(medium, programWgsl)}
 ${depthWgsl(1, msaaDepth)}
 ${mediumBindingsWgsl(medium, 2)}
 ${TRACE_RAY_WGSL}
+${programBindingsWgsl(8, programTextures, programSamplerName)}
 
 @fragment
 fn fs_main(input: CloudVertex) -> @location(0) vec4f {
@@ -480,9 +507,15 @@ fn fs_main(input: CloudVertex) -> @location(0) vec4f {
 }
 
 /** Beer shadow map column: front depth in km, mean extinction, total optical depth. */
-export function cloudShadowWgsl(medium: CloudKernelMedium, programWgsl?: string): string {
+export function cloudShadowWgsl(
+  medium: CloudKernelMedium,
+  programWgsl?: string,
+  programTextures?: readonly CloudKernelProgramTextureBinding[],
+  programSamplerName?: string,
+): string {
   return /* wgsl */ `${cloudProgramWgsl(medium, programWgsl)}
 ${mediumBindingsWgsl(medium, 1)}
+${programBindingsWgsl(6, programTextures, programSamplerName)}
 
 @fragment
 fn fs_main(input: CloudVertex) -> @location(0) vec4f {

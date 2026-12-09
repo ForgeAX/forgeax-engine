@@ -63,9 +63,8 @@ const STATIC_FORBIDDEN_PATTERNS = [
   '@forgeax/engine-input',
   '@forgeax/engine-plugin',
   '@forgeax/engine-debug-draw',
-  '@forgeax/engine-rhi-webgpu',
-  '@forgeax/engine-rhi-wgpu',
-  '@forgeax/engine-rhi-null',
+  '@forgeax/engine-rhi-debug/webgpu-adapter',
+  '@forgeax/engine-rhi-debug/null-adapter',
   'expect(true).toBe(true)',
   'describe.skipIf',
   'passWithNoTests',
@@ -76,9 +75,8 @@ const HOST_BACKEND_PACKAGES = new Set([
   '@forgeax/engine-debug-draw',
   '@forgeax/engine-input',
   '@forgeax/engine-plugin',
-  '@forgeax/engine-rhi-null',
-  '@forgeax/engine-rhi-webgpu',
-  '@forgeax/engine-rhi-wgpu',
+  '@forgeax/engine-rhi-debug/null-adapter',
+  '@forgeax/engine-rhi-debug/webgpu-adapter',
 ]);
 
 const LEDGER_KINDS = ['deleted', 'derived', 'migrated', 'added'];
@@ -101,11 +99,6 @@ export const RENDER_CORE_LEDGER = {
     },
   ],
   migrated: [
-    {
-      id: 'dynamic-texture-device-adapter',
-      source: 'packages/render/src/assembly/factory.ts',
-      destination: 'packages/assets-runtime/src/dynamic-texture-store.ts',
-    },
     {
       id: 'glyph-pick-residency-owner',
       source: 'packages/render/src/record/render-resource-table.ts',

@@ -1,7 +1,7 @@
 //! GPU memory reclamation, transient target trimming, VRAM accounting, shader module budget
 //! enforcement, staging flush drainage, and pipeline prewarm helpers for `WgpuKernelExecutor`.
 
-use super::executor_types::{NativeTex, PsoEntry};
+use super::executor_types::{NativeTex, PsoEntry, PsoLayoutKind};
 use super::{
     apple_autoreleasepool, purge_native_allocator, FrameExecBreakdown, GpuResourceCounts,
     WgpuKernelExecutor,
@@ -10,12 +10,14 @@ use super::{
 use super::MAX_GPU_SUBMISSIONS_IN_FLIGHT;
 use crate::types::{bytes_per_pixel, decode_format_code, NativeKernelError};
 use forgeax_render_kernel_core::planner::{
-    PHYS_BEGIN_RENDER_PASS, PHYS_DISPATCH, PHYS_DISPATCH_INDIRECT, PHYS_DRAW_FULLSCREEN,
-    PHYS_END_RENDER_PASS, PHYS_ENSURE_POOL_TEX, PHYS_RETIRE_POOL_TEX, PHYS_SET_PSO,
+    PHYS_BEGIN_RENDER_PASS, PHYS_DISPATCH, PHYS_DISPATCH_INDIRECT, PHYS_DRAW, PHYS_DRAW_FULLSCREEN,
+    PHYS_DRAW_INDEXED, PHYS_DRAW_INDIRECT, PHYS_DRAW_OCCLUDED, PHYS_END_RENDER_PASS,
+    PHYS_ENSURE_POOL_TEX, PHYS_RETIRE_POOL_TEX, PHYS_SET_BIND_GROUP, PHYS_SET_PSO, PHYS_SET_VB,
     TEMP_TEXTURE_TAG_BIT,
 };
 use forgeax_render_kernel_core::pso::{
-    PASS_TAG_FORWARD_OPAQUE, PASS_TAG_FORWARD_TRANSPARENT, SURFACE_SWAPCHAIN_HANDLE,
+    BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, PsoKey, PASS_TAG_FORWARD_OPAQUE,
+    PASS_TAG_FORWARD_TRANSPARENT, SURFACE_SWAPCHAIN_HANDLE,
 };
 use std::collections::HashMap;
 
@@ -209,6 +211,8 @@ impl WgpuKernelExecutor {
             .map(|s| {
                 usize::from(s.fullscreen_pipeline.is_some())
                     + usize::from(s.fullscreen_pipeline_msaa.is_some())
+                    + s.fullscreen_pipelines_fmt.len()
+                    + s.split_pso_variants.len()
                     + usize::from(s.compute_pipeline.is_some())
             })
             .sum();
@@ -238,11 +242,11 @@ impl WgpuKernelExecutor {
         let shaders = &self.shaders;
         if !is_mobile {
             self.pso_by_key
-                .retain(|k, _| shaders.contains_key(&((k[1] >> 8) & 0x00FF_FFFF)));
+                .retain(|k, _| shaders.contains_key(&Self::shader_map_key(PsoKey::shader_program_id(*k))));
             self.pso_by_key_msaa
-                .retain(|k, _| shaders.contains_key(&((k[1] >> 8) & 0x00FF_FFFF)));
+                .retain(|k, _| shaders.contains_key(&Self::shader_map_key(PsoKey::shader_program_id(*k))));
             self.pso_by_key_fmt
-                .retain(|(k, _, _), _| shaders.contains_key(&((k[1] >> 8) & 0x00FF_FFFF)));
+                .retain(|(k, _, _, _), _| shaders.contains_key(&Self::shader_map_key(PsoKey::shader_program_id(*k))));
         } else {
             const MOBILE_PSO_IDLE_EVICT_FRAMES: u64 = 60;
             let live_mat_shaders: std::collections::HashSet<u32> = self
@@ -253,7 +257,7 @@ impl WgpuKernelExecutor {
             let scene_empty = live_mat_shaders.is_empty();
             let now = self.executed_frame_count;
             let keep = |k: &[u32; 4], entry: &PsoEntry| -> bool {
-                let shader_key = (k[1] >> 8) & 0x00FF_FFFF;
+                let shader_key = Self::shader_map_key(PsoKey::shader_program_id(*k));
                 if !shaders.contains_key(&shader_key) {
                     return false;
                 }
@@ -265,7 +269,7 @@ impl WgpuKernelExecutor {
             };
             self.pso_by_key.retain(|k, e| keep(k, e));
             self.pso_by_key_msaa.retain(|k, e| keep(k, e));
-            self.pso_by_key_fmt.retain(|(k, _, _), e| keep(k, e));
+            self.pso_by_key_fmt.retain(|(k, _, _, _), e| keep(k, e));
             if scene_empty {
                 self.pso_by_key.shrink_to_fit();
                 self.pso_by_key_msaa.shrink_to_fit();
@@ -312,8 +316,9 @@ impl WgpuKernelExecutor {
 
     #[cfg(feature = "vello-gpu")]
     pub(crate) fn vello_gpu_memory_bytes(&self) -> u64 {
+        let comp_bytes = self.ui_compositor.total_vram_bytes();
         let Some(host) = self.vello_gpu_host.as_ref() else {
-            return 0;
+            return comp_bytes;
         };
         let mut total = host.renderer.gpu_memory_bytes();
         total = total.saturating_add(
@@ -336,7 +341,7 @@ impl WgpuKernelExecutor {
                     .saturating_mul(4),
             );
         }
-        total
+        total.saturating_add(comp_bytes)
     }
 
     #[cfg(not(feature = "vello-gpu"))]
@@ -351,18 +356,28 @@ impl WgpuKernelExecutor {
             .values()
             .map(|m| m.vb.size() + m.ib.as_ref().map_or(0, |b| b.size()))
             .sum();
-        let tex_bytes: u64 = self.textures.values().map(Self::tex_bytes).sum();
+        let tex_bytes: u64 = self
+            .textures
+            .iter()
+            .filter(|(id, _)| !self.borrowed_textures.contains(id))
+            .map(|(_, tex)| Self::tex_bytes(tex))
+            .sum();
         let dyn_tex_bytes: u64 = self.dynamic_textures.values().map(Self::tex_bytes).sum();
         let buf_bytes: u64 = self.buffers.values().map(|b| b.size()).sum();
         let mat_bytes: u64 = self.materials.values().map(|m| m.uniform_size).sum();
         let accel_stats = self.scene_accel.stats();
         let accel_bytes = accel_stats.instance_buffer_bytes + accel_stats.triangle_buffer_bytes;
+        let hzb_bytes = self
+            .hzb_occlusion
+            .as_ref()
+            .map_or(0, |h| h.gpu_memory_bytes());
         mesh_bytes
             + tex_bytes
             + dyn_tex_bytes
             + buf_bytes
             + mat_bytes
             + accel_bytes
+            + hzb_bytes
             + self.pool_memory_bytes()
             + self.vello_gpu_memory_bytes()
     }
@@ -373,12 +388,16 @@ impl WgpuKernelExecutor {
     pub fn trim_pool_textures(&mut self) -> u64 {
         apple_autoreleasepool(|| {
             self.poll_device_sync();
-            let freed = self.pool_memory_bytes();
+            let mut freed = self.pool_memory_bytes();
             let vello_before = self.vello_gpu_memory_bytes();
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {
                 s4.trim_transient_caches();
             }
+            if let Some(ref mut hzb) = self.hzb_occlusion {
+                freed = freed.saturating_add(hzb.trim());
+            }
+            self.hzb_two_phase_pending = None;
             for tex in self.pool_textures.values() {
                 tex.texture.destroy();
             }
@@ -390,6 +409,8 @@ impl WgpuKernelExecutor {
             self.pass_fullscreen_bgs.shrink_to_fit();
             self.pass_shadow_bgs.clear();
             self.pass_shadow_bgs.shrink_to_fit();
+            self.pass_fss_view_bgs.clear();
+            self.pass_fss_view_bgs.shrink_to_fit();
             self.pass_custom_bgs.clear();
             self.pass_custom_bgs.shrink_to_fit();
             self.pass_compute_bgs.clear();
@@ -401,6 +422,7 @@ impl WgpuKernelExecutor {
             #[cfg(feature = "vello-gpu")]
             {
                 self.ui_backdrop_blur.clear_and_destroy();
+                freed_vello_transient = freed_vello_transient.saturating_add(self.ui_compositor.trim_transient());
                 if let Some(host) = self.vello_gpu_host.as_mut() {
                     if let Some(old_backdrop) = host.backdrop.take() {
                         old_backdrop.destroy();
@@ -410,7 +432,7 @@ impl WgpuKernelExecutor {
                     for (_, (tex, ..)) in host.ext_textures.drain() {
                         tex.destroy();
                     }
-                    freed_vello_transient = host.renderer.trim_transient_textures(&self.device);
+                    freed_vello_transient = freed_vello_transient.saturating_add(host.renderer.trim_transient_textures(&self.device));
                 }
                 if let Some(retained) = self.retained_vello_ui.as_mut() {
                     for (_, _, _, _, bytes) in &mut retained.ext_images {
@@ -752,6 +774,18 @@ impl WgpuKernelExecutor {
                     let height = phys_cmds[cursor + 4].max(1);
                     let layers = (phys_cmds[cursor + 5] & 0xFFFF).max(1);
                     let mips = ((phys_cmds[cursor + 5] >> 16) & 0xFFFF).max(1);
+                    let usage = if is_3d {
+                        wgpu::TextureUsages::from_bits_truncate(phys_cmds[cursor + 6])
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::TEXTURE_BINDING
+                    } else if samples > 1 {
+                        wgpu::TextureUsages::from_bits_truncate(phys_cmds[cursor + 6])
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    } else {
+                        wgpu::TextureUsages::from_bits_truncate(phys_cmds[cursor + 6])
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    };
                     if existing.width != width
                         || existing.height != height
                         || existing.format != format
@@ -759,6 +793,7 @@ impl WgpuKernelExecutor {
                         || existing.mip_level_count != mips
                         || existing.array_layer_count != layers
                         || existing.is_3d != is_3d
+                        || !existing.texture.usage().contains(usage)
                     {
                         stale_slots.push(slot_id);
                     }
@@ -800,6 +835,18 @@ impl WgpuKernelExecutor {
             self.pending_destroy_bytes = 0;
             self.pending_purge_bytes = 0;
             purge_native_allocator();
+            if is_mobile {
+                // Drain the resize frame once on mobile so unified-memory GPUs do not overlap
+                // two full TBDR frames while freshly warming the new-resolution render targets.
+                self.mobile_post_trim_sync_frames = self.mobile_post_trim_sync_frames.max(1);
+            }
+            if freed_bytes >= SYNC_DRAIN_RESIZE_BYTES {
+                eprintln!(
+                    "[kernel-wgpu] pre_reclaim_resizing_pool_textures reclaimed={} freed={:.1}MiB",
+                    reclaimed_count,
+                    freed_bytes as f64 / (1024.0 * 1024.0),
+                );
+            }
         } else if freed_bytes > 0 {
             self.note_destroyed_gpu_bytes(freed_bytes);
         }
@@ -819,7 +866,11 @@ impl WgpuKernelExecutor {
     /// Scans `phys_cmds[start..]` and counts how many pipeline-using commands reference each
     /// 24-bit `shader_key`. Invoked lazily ONLY on cold/first frames when a mobile PSO burst
     /// actually compiles a new pipeline so steady frames do zero allocations.
-    fn count_remaining_stream_shader_uses(phys_cmds: &[u32], start: usize) -> HashMap<u32, u32> {
+    fn count_remaining_stream_shader_uses(
+        phys_cmds: &[u32],
+        start: usize,
+        mut active_sk: Option<u32>,
+    ) -> HashMap<u32, u32> {
         let mut counts: HashMap<u32, u32> = HashMap::new();
         let mut c = start;
         while c < phys_cmds.len() {
@@ -830,8 +881,22 @@ impl WgpuKernelExecutor {
                 break;
             }
             let shader_key = match op {
-                PHYS_SET_PSO if wl >= 6 => Some((phys_cmds[c + 2] >> 8) & 0x00FF_FFFF),
-                PHYS_DRAW_FULLSCREEN if wl >= 3 => Some(Self::shader_map_key(phys_cmds[c + 1])),
+                PHYS_BEGIN_RENDER_PASS | PHYS_END_RENDER_PASS => {
+                    active_sk = None;
+                    None
+                }
+                PHYS_SET_PSO if wl >= 6 => {
+                    active_sk = Some(Self::shader_map_key(phys_cmds[c + 2]));
+                    None
+                }
+                PHYS_SET_BIND_GROUP if wl >= 3 => active_sk,
+                PHYS_DRAW | PHYS_DRAW_INDEXED | PHYS_DRAW_INDIRECT | PHYS_DRAW_OCCLUDED => {
+                    active_sk
+                }
+                PHYS_DRAW_FULLSCREEN if wl >= 3 => {
+                    active_sk = None;
+                    Some(Self::shader_map_key(phys_cmds[c + 1]))
+                }
                 PHYS_DISPATCH | PHYS_DISPATCH_INDIRECT if wl >= 3 => {
                     Some(Self::shader_map_key(phys_cmds[c + 1]))
                 }
@@ -853,6 +918,9 @@ impl WgpuKernelExecutor {
         let mut cursor = 0usize;
         let mut active_sample_count: u32 = 1;
         let mut active_color_formats: Vec<wgpu::TextureFormat> = Vec::new();
+        let mut active_depth_format: Option<wgpu::TextureFormat> = None;
+        let mut active_pso_cmd: Option<[u32; 5]> = None;
+        let mut active_vb0_split_mesh: Option<u32> = None;
         let mut pool_samples: HashMap<u32, u32> = HashMap::new();
         let mut pool_formats: HashMap<u32, wgpu::TextureFormat> = HashMap::new();
         let mut remaining_shader_uses: Option<HashMap<u32, u32>> = None;
@@ -913,12 +981,7 @@ impl WgpuKernelExecutor {
                         }
                         let h = phys_cmds[base];
                         let fmt = if h == SURFACE_SWAPCHAIN_HANDLE {
-                            Some(
-                                self.surface
-                                    .as_ref()
-                                    .map(|s| s.format)
-                                    .unwrap_or(wgpu::TextureFormat::Rgba8Unorm),
-                            )
+                            Some(self.swapchain_format())
                         } else if (h & TEMP_TEXTURE_TAG_BIT) != 0 {
                             let slot = h & !TEMP_TEXTURE_TAG_BIT;
                             pool_formats
@@ -937,10 +1000,34 @@ impl WgpuKernelExecutor {
                     if !all_resolved {
                         active_color_formats.clear();
                     }
+                    active_depth_format = if has_depth {
+                        let d_base = cursor + 3 + color_count * 8;
+                        if d_base < phys_cmds.len() {
+                            let dh = phys_cmds[d_base];
+                            if (dh & TEMP_TEXTURE_TAG_BIT) != 0 {
+                                let slot = dh & !TEMP_TEXTURE_TAG_BIT;
+                                pool_formats
+                                    .get(&slot)
+                                    .copied()
+                                    .or_else(|| self.pool_textures.get(&slot).map(|t| t.format))
+                            } else {
+                                self.resolve_tex(dh).map(|t| t.format)
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    active_pso_cmd = None;
+                    active_vb0_split_mesh = None;
                 }
                 PHYS_END_RENDER_PASS => {
                     active_sample_count = 1;
                     active_color_formats.clear();
+                    active_depth_format = None;
+                    active_pso_cmd = None;
+                    active_vb0_split_mesh = None;
                 }
                 PHYS_SET_PSO if word_len >= 6 => {
                     if !active_color_formats.is_empty() {
@@ -956,41 +1043,129 @@ impl WgpuKernelExecutor {
                         };
                         if let Some(slot) = slot_opt {
                             let changed = match slot.as_ref() {
-                                Some((id, s, fmts)) => {
+                                Some((id, s, fmts, depth_fmt)) => {
                                     *id != pass_att_id
                                         || *s != target_samples
                                         || fmts.as_slice() != active_color_formats.as_slice()
+                                        || *depth_fmt != active_depth_format
                                 }
                                 None => true,
                             };
                             if changed {
-                                *slot =
-                                    Some((pass_att_id, target_samples, active_color_formats.clone()));
+                                *slot = Some((
+                                    pass_att_id,
+                                    target_samples,
+                                    active_color_formats.clone(),
+                                    active_depth_format,
+                                ));
                                 self.last_prewarmed_resource_gen = 0;
                             }
                         }
                     }
-                    let sk = (phys_cmds[cursor + 2] >> 8) & 0x00FF_FFFF;
-                    visited_shader_key = Some(sk);
-                    let before = self.compiled_psos_this_frame;
-                    self.ensure_render_pipeline(
+                    active_pso_cmd = Some([
                         phys_cmds[cursor + 1],
                         phys_cmds[cursor + 2],
                         phys_cmds[cursor + 3],
                         phys_cmds[cursor + 4],
                         phys_cmds[cursor + 5],
-                        active_sample_count,
-                        &active_color_formats,
-                    );
-                    if self.compiled_psos_this_frame > before {
-                        compiled_shader_key = Some(sk);
+                    ]);
+                }
+                PHYS_SET_BIND_GROUP if word_len >= 3 => {
+                    if let Some([w0, w1, w2, w3, pso_slot]) = active_pso_cmd {
+                        let sk = Self::shader_map_key(w1);
+                        visited_shader_key = Some(sk);
+                        let slot = phys_cmds[cursor + 1];
+                        let set_id = phys_cmds[cursor + 2];
+                        let is_4bgl_draw_list_view_bind =
+                            slot == BGL_SLOT_VIEW && word_len == 6 && phys_cmds[cursor + 3] == 2;
+                        if set_id != 0 && !is_4bgl_draw_list_view_bind {
+                            let layout_kind = self.resolve_pso_layout_kind(w0, w1, w2, w3);
+                            if layout_kind == PsoLayoutKind::Custom
+                                || (layout_kind == PsoLayoutKind::DeferredLighting
+                                    && slot == BGL_SLOT_MATERIAL)
+                            {
+                                let before = self.compiled_psos_this_frame;
+                                self.ensure_render_pipeline(
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    pso_slot,
+                                    active_sample_count,
+                                    &active_color_formats,
+                                    active_depth_format,
+                                );
+                                if self.compiled_psos_this_frame > before {
+                                    compiled_shader_key = Some(sk);
+                                }
+                            }
+                        }
+                    }
+                }
+                PHYS_SET_VB if word_len >= 4 => {
+                    let raw_slot = phys_cmds[cursor + 1];
+                    let is_buf = (raw_slot & 0x8000_0000) != 0;
+                    let vb_slot = raw_slot & 0x7fff_ffff;
+                    let mesh_id = phys_cmds[cursor + 2];
+                    let off = phys_cmds[cursor + 3];
+                    if vb_slot == 0 {
+                        active_vb0_split_mesh = if !is_buf
+                            && off == 0
+                            && !self.meshes.external_vb.contains_key(&mesh_id)
+                            && self.meshes.vertex_streams.contains_key(&mesh_id)
+                        {
+                            Some(mesh_id)
+                        } else {
+                            None
+                        };
+                    }
+                }
+                PHYS_DRAW | PHYS_DRAW_INDEXED | PHYS_DRAW_INDIRECT | PHYS_DRAW_OCCLUDED => {
+                    if let Some([w0, w1, w2, w3, pso_slot]) = active_pso_cmd {
+                        let sk = Self::shader_map_key(w1);
+                        visited_shader_key = Some(sk);
+                        let before = self.compiled_psos_this_frame;
+                        let used_split = active_vb0_split_mesh.is_some_and(|mesh_id| {
+                            self.ensure_split_stream_render_pipeline_for_mesh(
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                pso_slot,
+                                active_sample_count,
+                                &active_color_formats,
+                                active_depth_format,
+                                mesh_id,
+                            )
+                        });
+                        if !used_split {
+                            self.ensure_render_pipeline(
+                                w0,
+                                w1,
+                                w2,
+                                w3,
+                                pso_slot,
+                                active_sample_count,
+                                &active_color_formats,
+                                active_depth_format,
+                            );
+                        }
+                        if self.compiled_psos_this_frame > before {
+                            compiled_shader_key = Some(sk);
+                        }
                     }
                 }
                 PHYS_DRAW_FULLSCREEN if word_len >= 3 => {
+                    active_pso_cmd = None;
                     let sk = Self::shader_map_key(phys_cmds[cursor + 1]);
                     visited_shader_key = Some(sk);
                     let before = self.compiled_psos_this_frame;
-                    self.ensure_fullscreen_pipeline(phys_cmds[cursor + 1], active_sample_count);
+                    self.ensure_fullscreen_pipeline_for_pass(
+                        phys_cmds[cursor + 1],
+                        active_sample_count,
+                        &active_color_formats,
+                        active_depth_format,
+                    );
                     if self.compiled_psos_this_frame > before {
                         compiled_shader_key = Some(sk);
                     }
@@ -1020,8 +1195,13 @@ impl WgpuKernelExecutor {
                 if let Some(sk) = compiled_shader_key {
                     compiled_in_stream = compiled_in_stream.saturating_add(1);
                     if remaining_shader_uses.is_none() {
-                        let counts =
-                            Self::count_remaining_stream_shader_uses(phys_cmds, cursor + word_len);
+                        let active_sk =
+                            active_pso_cmd.map(|[_, w1, ..]| Self::shader_map_key(w1));
+                        let counts = Self::count_remaining_stream_shader_uses(
+                            phys_cmds,
+                            cursor + word_len,
+                            active_sk,
+                        );
                         if counts.get(&sk).copied().unwrap_or(0) == 0 {
                             let _ = self.reclaim_shader_module_now(sk);
                         }

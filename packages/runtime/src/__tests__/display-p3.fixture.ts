@@ -17,10 +17,9 @@ import {
   decodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
   type WorkInspection,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { TONEMAP_PARAMS_LAYOUT } from '@forgeax/engine-shader';
 import { expect } from 'vitest';
@@ -401,17 +400,12 @@ export async function captureDisplayP3(
       .canvasColorSpace;
     expect(canvasColorSpace).toBe('display-p3');
     const model = buildFrameModel(tape);
-    const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const device = (
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-    ).unwrap();
-    const rawReplayDevice = webgpu._internal_getRawDevice(device);
+    const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+    const rawReplayDevice = device.gpuDevice;
     if (rawReplayDevice === undefined) throw new Error('replay WebGPU device unavailable');
     // The caller releases this borrowed device after the live Renderer is done.
     replayDevices.push(rawReplayDevice);
-    const replay = (
-      await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-    ).unwrap();
+    const replay = (await openReplay(tape, device)).unwrap();
     try {
       let output: { workIndex: number; colorId: string; inspected: WorkInspection } | undefined;
       for (const work of [...model.works].reverse()) {

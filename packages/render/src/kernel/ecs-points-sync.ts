@@ -549,7 +549,7 @@ export class EcsPointsSync {
     });
     const depthStencil: KernelDepthStencilDesc | undefined = depthWrite
       ? undefined
-      : { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'less-equal' };
+      : { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater-equal' };
     const options: KernelStandardCustomShaderOptions = {
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'fs_main',

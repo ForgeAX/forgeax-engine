@@ -13,11 +13,10 @@ use std::cell::Cell;
 use std::ops::Range;
 use thin_vec::ThinVec;
 
-use crate::layout::damage::ALL_DAMAGE;
+use crate::layout::damage::{ALL_DAMAGE, damage_rebuilds_paint_tree};
 use crate::tree::NodeTree;
 use crate::{BaseDocument, Node};
 use style::properties::generated::longhands::position::computed_value::T as Position;
-use style::selector_parser::RestyleDamage;
 use style::values::computed::Float;
 use style::values::specified::box_::DisplayInside;
 use taffy::Point;
@@ -61,9 +60,9 @@ pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: Nod
 pub struct HoistedPaintChild {
     pub node_id: NodeId,
     pub z_index: i32,
-    /// `(geometry generation, offset from the stacking-context root)`, see
-    /// [`Self::position`]. Generation `0` is never current.
-    position: Cell<(u64, Point<f32>)>,
+    /// `((global geometry gen, sc_root geometry version), offset from stacking-context root)`,
+    /// see [`Self::position`]. Stamp `(0, 0)` is never current.
+    position: Cell<((u64, u64), Point<f32>)>,
 }
 
 impl HoistedPaintChild {
@@ -71,27 +70,27 @@ impl HoistedPaintChild {
         Self {
             node_id,
             z_index,
-            position: Cell::new((0, Point::ZERO)),
+            position: Cell::new(((0, 0), Point::ZERO)),
         }
     }
 
     /// The child's offset from the border box of its stacking-context root
     /// (`sc_root_id`), excluding the child's own `final_layout().location`.
-    /// Computed at most once per geometry generation.
+    /// Computed at most once per geometry generation/version of `sc_root_id`.
     pub fn position(&self, tree: &NodeTree, sc_root_id: NodeId) -> Point<f32> {
-        let generation = tree.geometry_generation();
-        let (stamp, cached) = self.position.get();
-        if stamp == generation {
+        let stamp = (tree.geometry_generation(), tree[sc_root_id].geometry_version);
+        let (cached_stamp, cached) = self.position.get();
+        if cached_stamp == stamp {
             return cached;
         }
         let position = hoisted_child_position(tree, sc_root_id, self.node_id);
-        self.position.set((generation, position));
+        self.position.set((stamp, position));
         position
     }
 
     /// Whether [`Self::position`] is memoised for the current geometry generation.
     pub fn position_is_cached(&self, tree: &NodeTree) -> bool {
-        self.position.get().0 == tree.geometry_generation()
+        self.position.get().0 .0 == tree.geometry_generation()
     }
 }
 
@@ -145,9 +144,9 @@ impl Node {
     /// retain layout ownership. A fixed descendant can remain visible when its
     /// stacking ancestor has scrolled outside the viewport.
     pub fn paint_bounds(&self, scale: f64) -> kurbo::Rect {
-        let generation = self.tree().geometry_generation();
-        let (stamp, cached) = self.paint_bounds.get();
-        if stamp == generation {
+        let stamp = (self.tree().geometry_generation(), self.geometry_version);
+        let (cached_stamp, cached) = self.paint_bounds.get();
+        if cached_stamp == stamp {
             return cached;
         }
         let mut bounds = *self.scrollable_overflow();
@@ -178,7 +177,7 @@ impl Node {
                 include(child.node_id, child.position(self.tree(), self.id));
             }
         }
-        self.paint_bounds.set((generation, bounds));
+        self.paint_bounds.set((stamp, bounds));
         bounds
     }
 }
@@ -223,11 +222,10 @@ impl BaseDocument {
             // node itself, so the role the caller resolved must match the one
             // this node was last built with.
             let role_unchanged = node.stacking_context.is_some() == stacking_context.is_none();
-            let clean = role_unchanged
-                && !node
-                    .damage()
-                    .unwrap_or(ALL_DAMAGE)
-                    .contains(RestyleDamage::REBUILD_STACKING_CONTEXT)
+            let clean = self.initial_layout_done
+                && self.incremental_layout
+                && role_unchanged
+                && !damage_rebuilds_paint_tree(node.damage().unwrap_or(ALL_DAMAGE))
                 && !node.is_anonymous();
             if clean {
                 if let Some(stacking_context) = stacking_context {
@@ -236,6 +234,7 @@ impl BaseDocument {
                 return;
             }
         }
+        self.nodes[node_id].geometry_version = self.geometry_version_gen;
 
         let Some(display) = self.nodes[node_id].display_style() else {
             return;

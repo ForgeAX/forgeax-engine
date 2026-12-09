@@ -19,7 +19,7 @@ describe('physical atmosphere background ray and disc', () => {
     expect(source('atmosphere-sampling')).toContain('atmosphere_view_ray');
   });
 
-  it('adds finite-solid-angle Sun radiance only in the background, excluding cubemap integration', () => {
+  it('adds finite-solid-angle Sun radiance only in the background, excluding cube and IBL integration', () => {
     const background = source('atmosphere-background');
     expect(background).toContain('let radius=view.atmosphereControl.y;');
     expect(background).toContain('if radius>0.0');
@@ -27,8 +27,10 @@ describe('physical atmosphere background ray and disc', () => {
     // The disc radiance is bounded so bloom and temporal filters stay finite.
     expect(background).toContain('const SUN_DISC_PEAK : f32 = 100.0;');
     expect(background).toContain('min(1.0/max(solidAngle,1e-12),SUN_DISC_PEAK)');
-    const integration = source('atmosphere-cubemap');
-    expect(integration).not.toContain('solidAngle');
-    expect(integration).not.toContain('atmosphereControl.y');
+    for (const file of ['atmosphere-cubemap', 'atmosphere-ibl']) {
+      const integration = source(file);
+      expect(integration).not.toContain('solidAngle');
+      expect(integration).not.toContain('atmosphereControl.y');
+    }
   });
 });

@@ -102,7 +102,6 @@ export function createDefaultEnginePackageAliases(
       'packages/runtime/dist/internal-backend-selection.mjs',
     ),
     '@forgeax/engine-codec': resolve(engineRoot, 'packages/codec/dist/index.mjs'),
-    '@forgeax/engine-rhi-webgpu': resolve(engineRoot, 'packages/rhi-webgpu/dist/index.mjs'),
     '@forgeax/engine-rhi': resolve(engineRoot, 'packages/rhi/dist/index.mjs'),
     '@forgeax/engine-types': resolve(engineRoot, 'packages/types/dist/index.mjs'),
     '@forgeax/engine-platform': resolve(engineRoot, 'packages/platform/dist/index.mjs'),
@@ -151,7 +150,10 @@ export function createNativeV8ZeroNodePlugin(
       }
       if (
         source === 'three/addons/libs/meshopt_decoder.module.js' ||
-        source === 'three/examples/jsm/libs/meshopt_decoder.module.js'
+        source === 'three/examples/jsm/libs/meshopt_decoder.module.js' ||
+        source === 'meshoptimizer/decoder' ||
+        source === 'meshoptimizer/meshopt_decoder.mjs' ||
+        source === 'meshoptimizer/meshopt_decoder.module.js'
       ) {
         return meshoptPath;
       }

@@ -55,6 +55,34 @@ export const MULTI_UV_LM_BINDINGS: Record<string, DirectCustomAttrBinding> = {
   uv3: { group1Binding: 9, slots: [{ name: 'uv3', wgslType: 'vec2<f32>' }] },
 };
 
+export const EXTRA_TANGENT_BINDING: DirectCustomAttrBinding = {
+  group1Binding: 7,
+  slots: [{ name: 'tangent', wgslType: 'vec4<f32>' }],
+};
+
+export function needsExtraTangentBinding(m: ThreeMaterialLike, geometry?: BufferGeometry): boolean {
+  if (geometry === undefined || m.normalMap == null) return false;
+  return (
+    geometry.getAttribute('color') !== undefined && geometry.getAttribute('tangent') !== undefined
+  );
+}
+
+const tmpUvCheck = new Float32Array(6);
+
+export function hasDistinctTextureUvTransform(
+  tex: Texture | null | undefined,
+  primaryUvTransform: readonly number[],
+): boolean {
+  if (tex == null) return false;
+  packTextureUvTransform(tex, tmpUvCheck, 0);
+  for (let i = 0; i < 6; i++) {
+    if (Math.abs((tmpUvCheck[i] as number) - (primaryUvTransform[i] as number)) > 1e-5) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveMeshPrimaryUvChannel(m: ThreeMaterialLike): number {
   const readCh = (t: Texture | null | undefined): number | undefined =>
     t != null ? (t as { readonly channel?: number }).channel : undefined;
@@ -90,7 +118,9 @@ export function resolveMultiUvSecondaryAttrName(
   const primaryCh = resolveMeshPrimaryUvChannel(m);
   return (
     resolveTextureSecUvAttr(m.aoMap, primaryCh, geometry) ??
-    resolveTextureSecUvAttr(m.lightMap, primaryCh, geometry)
+    resolveTextureSecUvAttr(m.lightMap, primaryCh, geometry) ??
+    resolveTextureSecUvAttr(m.roughnessMap, primaryCh, geometry) ??
+    resolveTextureSecUvAttr(m.metalnessMap, primaryCh, geometry)
   );
 }
 
@@ -113,10 +143,16 @@ export function buildMultiUvMapShaderKey(
   useSecLightMap: boolean,
   skinned: boolean,
   props: ExtractedMaterialProps,
+  useSecMr = false,
+  useExtraTangent = false,
+  useCustomAoUv0 = false,
 ): string {
   const pipeSuffix = pipelineStateShaderSuffix(props);
   const lmTag = hasLightMap ? (useSecLightMap ? 'lmS' : 'lm0') : 'no';
-  return `three-mat-muv:${secAttrName ?? 'uv0'}:${useSecAo ? 'ao' : 'no'}:${lmTag}:${skinned ? 's' : 'r'}${pipeSuffix}`;
+  const mrTag = useSecMr ? ':mrS' : '';
+  const tanTag = useExtraTangent ? ':tanS' : '';
+  const ao0Tag = useCustomAoUv0 ? ':ao0' : '';
+  return `three-mat-muv:${secAttrName ?? 'uv0'}:${useSecAo ? 'ao' : 'no'}:${lmTag}${mrTag}${tanTag}${ao0Tag}:${skinned ? 's' : 'r'}${pipeSuffix}`;
 }
 
 function buildLightMapIndirectWgsl(useSecLightMap: boolean): string {
@@ -145,50 +181,114 @@ const MULTI_UV_SEC_AO_SURFACE_WGSL = `  let ao_uv_xform = vec2<f32>(
   let ao_uv_tex = textureSample(t_occlusion, s_albedo, ao_uv_xform).r;
   ao = mix(1.0, ao_uv_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));`;
 
+const MULTI_UV_SEC_MR_SURFACE_WGSL = `  let mr_uv_xform = vec2<f32>(
+    u_mat.extra[4].x * in.sec_uv.x + u_mat.extra[4].z * in.sec_uv.y + u_mat.extra[5].x,
+    u_mat.extra[4].y * in.sec_uv.x + u_mat.extra[4].w * in.sec_uv.y + u_mat.extra[5].y,
+  );
+  let mr_sec_tex = textureSample(t_metallic_roughness, s_albedo, mr_uv_xform);
+  roughness = clamp(min(max(u_mat.pbr_params.x * mr_sec_tex.g, 0.045) + normal_spread, 1.0), 0.045, 1.0);
+  metallic = clamp(u_mat.pbr_params.y * mr_sec_tex.b, 0.0, 1.0);`;
+
+const MULTI_UV_AO0_SURFACE_WGSL = `  let ao_uv_xform = vec2<f32>(
+    u_mat.extra[0].x * in.uv.x + u_mat.extra[0].z * in.uv.y + u_mat.extra[1].x,
+    u_mat.extra[0].y * in.uv.x + u_mat.extra[0].w * in.uv.y + u_mat.extra[1].y,
+  );
+  let ao_uv_tex = textureSample(t_occlusion, s_albedo, ao_uv_xform).r;
+  ao = mix(1.0, ao_uv_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));`;
+
 export function buildMultiUvMapShaderSpec(
   hasSec: boolean,
   useSecAo: boolean,
   hasLightMap: boolean,
   useSecLightMap: boolean,
   skinned: boolean,
+  useSecMr = false,
+  useExtraTangent = false,
+  useCustomAoUv0 = false,
 ): {
   readonly wgsl: string;
   readonly customMaterialLayout: readonly KernelCustomMaterialLayoutEntry[];
 } {
   const extraBindings: string[] = [];
+  const customMaterialLayout: KernelCustomMaterialLayoutEntry[] = [
+    { binding: 1, kind: 'texture-2d', visibility: 'fragment' },
+    { binding: 2, kind: 'sampler-filtering', visibility: 'fragment' },
+    { binding: 3, kind: 'texture-2d', visibility: 'fragment' },
+    { binding: 4, kind: 'texture-2d', visibility: 'fragment' },
+    { binding: 5, kind: 'texture-2d', visibility: 'fragment' },
+    { binding: 6, kind: 'texture-2d', visibility: 'fragment' },
+  ];
+  let nextBinding = 7;
   if (hasLightMap) {
-    extraBindings.push('@group(1) @binding(7) var t_lightmap: texture_2d<f32>;');
-    extraBindings.push('@group(1) @binding(8) var s_lightmap: sampler;');
+    extraBindings.push(`@group(1) @binding(${nextBinding}) var t_lightmap: texture_2d<f32>;`);
+    customMaterialLayout.push({
+      binding: nextBinding++,
+      kind: 'texture-2d',
+      visibility: 'fragment',
+    });
+    extraBindings.push(`@group(1) @binding(${nextBinding}) var s_lightmap: sampler;`);
+    customMaterialLayout.push({
+      binding: nextBinding++,
+      kind: 'sampler-filtering',
+      visibility: 'fragment',
+    });
   }
   if (hasSec) {
-    const secBinding = hasLightMap ? 9 : 7;
     extraBindings.push(
-      `@group(1) @binding(${secBinding}) var<storage, read> s_sec_uv: array<vec4<f32>>;`,
+      `@group(1) @binding(${nextBinding}) var<storage, read> s_sec_uv: array<vec4<f32>>;`,
     );
+    customMaterialLayout.push({
+      binding: nextBinding++,
+      kind: 'read-only-storage-buffer',
+      visibility: 'vertex',
+    });
+  }
+  if (useExtraTangent) {
+    extraBindings.push(
+      `@group(1) @binding(${nextBinding}) var<storage, read> s_extra_tan: array<vec4<f32>>;`,
+    );
+    customMaterialLayout.push({
+      binding: nextBinding++,
+      kind: 'read-only-storage-buffer',
+      visibility: 'vertex',
+    });
   }
   const fsIndirectLightingWgsl = hasLightMap
     ? buildLightMapIndirectWgsl(useSecLightMap)
     : undefined;
+  const surfaceParts: string[] = [];
+  if (useSecAo) surfaceParts.push(MULTI_UV_SEC_AO_SURFACE_WGSL);
+  else if (useCustomAoUv0) surfaceParts.push(MULTI_UV_AO0_SURFACE_WGSL);
+  if (useSecMr) surfaceParts.push(MULTI_UV_SEC_MR_SURFACE_WGSL);
+  const vsAssigns: string[] = [];
+  if (hasSec) {
+    vsAssigns.push(
+      '  out.sec_uv = s_sec_uv[min(vertex_idx, max(arrayLength(&s_sec_uv), 1u) - 1u)].xy;',
+    );
+  }
+  if (useExtraTangent) {
+    const transform = skinned ? 'skin_mat' : 'obj.world';
+    vsAssigns.push(`  let _et = s_extra_tan[min(vertex_idx, max(arrayLength(&s_extra_tan), 1u) - 1u)];
+  if (abs(_et.w) > 0.5) {
+    let _ewt = (${transform} * vec4<f32>(_et.xyz, 0.0)).xyz;
+    let _et_len = length(_ewt);
+    let _et_norm = select(vec3<f32>(1.0, 0.0, 0.0), _ewt / _et_len, _et_len > 1e-6);
+    out.world_t = vec4<f32>(_et_norm, _et.w * det_sign);
+    out.world_b = cross(out.world_n, _et_norm) * (_et.w * det_sign);
+  }`);
+  }
+  const needsVertexIdx = hasSec || useExtraTangent;
+  const extraVec4Count = useSecMr ? 6 : hasLightMap ? 4 : useSecAo || useCustomAoUv0 ? 2 : 0;
   const wgsl = buildKernel4BglCustomSurfaceWgsl({
     skinned,
-    extraVec4Count: hasLightMap ? 4 : 2,
-    ...(hasSec ? { passVertexIndex: true } : {}),
+    extraVec4Count,
+    ...(needsVertexIdx ? { passVertexIndex: true } : {}),
     extraGroup1BindingsWgsl: extraBindings.join('\n'),
-    ...(hasSec
-      ? {
-          extraVaryings: [{ name: 'sec_uv', type: 'vec2<f32>' }],
-          vsExtraVaryingsWgsl:
-            '  out.sec_uv = s_sec_uv[min(vertex_idx, max(arrayLength(&s_sec_uv), 1u) - 1u)].xy;',
-        }
-      : {}),
-    fsSurfaceWgsl: useSecAo ? MULTI_UV_SEC_AO_SURFACE_WGSL : '',
+    ...(hasSec ? { extraVaryings: [{ name: 'sec_uv', type: 'vec2<f32>' }] } : {}),
+    ...(vsAssigns.length > 0 ? { vsExtraVaryingsWgsl: vsAssigns.join('\n') } : {}),
+    fsSurfaceWgsl: surfaceParts.join('\n'),
     ...(fsIndirectLightingWgsl === undefined ? {} : { fsIndirectLightingWgsl }),
   });
-  const customMaterialLayout = hasLightMap
-    ? hasSec
-      ? MAT_LIGHTMAP_SEC_UV_CUSTOM_LAYOUT
-      : MAT_LIGHTMAP_CUSTOM_LAYOUT
-    : MAT_MULTI_UV_AO_CUSTOM_LAYOUT;
   return { wgsl, customMaterialLayout };
 }
 
@@ -197,15 +297,21 @@ export function packMultiUvMapExtraParams(
   useSecAo: boolean,
   hasLightMap: boolean,
   lmTex: Texture | undefined,
+  useSecMr = false,
+  useCustomAoUv0 = false,
 ): { readonly extraParams: Float32Array; readonly lightMapIntensity: number } {
-  const extraParams = new Float32Array(hasLightMap ? 16 : 8);
-  if (useSecAo) {
+  const count = useSecMr ? 24 : hasLightMap ? 16 : useSecAo || useCustomAoUv0 ? 8 : 0;
+  const extraParams = new Float32Array(count);
+  if (useSecAo || useCustomAoUv0) {
     packTextureUvTransform(m.aoMap, extraParams, 0);
   }
   const lightMapIntensity = m.lightMapIntensity ?? 1.0;
   if (hasLightMap && lmTex !== undefined) {
     packTextureUvTransform(lmTex, extraParams, 8);
     extraParams[14] = Number.isFinite(lightMapIntensity) ? Math.max(0, lightMapIntensity) : 1.0;
+  }
+  if (useSecMr) {
+    packTextureUvTransform(m.roughnessMap ?? m.metalnessMap, extraParams, 16);
   }
   return { extraParams, lightMapIntensity };
 }
@@ -216,6 +322,7 @@ export function buildMultiUvMapCustomBindings(
   lmTextureKey: string | undefined,
   lmSamplerKey: string | undefined,
   secBufferId: BufferId | undefined,
+  tanBufferId?: BufferId | undefined,
 ): KernelStandardMaterialCustomBinding[] {
   const hasLightMap = lmTextureKey !== undefined;
   const customBindings: KernelStandardMaterialCustomBinding[] = [
@@ -226,15 +333,27 @@ export function buildMultiUvMapCustomBindings(
     { binding: 5, kind: 'texture', textureKey: effectiveTextures.emTex?.key },
     { binding: 6, kind: 'texture', textureKey: effectiveTextures.aoTex?.key },
   ];
+  let nextBinding = 7;
   if (hasLightMap) {
-    customBindings.push({ binding: 7, kind: 'texture', textureKey: lmTextureKey });
-    customBindings.push({ binding: 8, kind: 'sampler', samplerKey: lmSamplerKey ?? samplerKey });
+    customBindings.push({ binding: nextBinding++, kind: 'texture', textureKey: lmTextureKey });
+    customBindings.push({
+      binding: nextBinding++,
+      kind: 'sampler',
+      samplerKey: lmSamplerKey ?? samplerKey,
+    });
   }
   if (secBufferId !== undefined) {
     customBindings.push({
-      binding: hasLightMap ? 9 : 7,
+      binding: nextBinding++,
       kind: 'buffer',
       bufferId: secBufferId,
+    });
+  }
+  if (tanBufferId !== undefined) {
+    customBindings.push({
+      binding: nextBinding++,
+      kind: 'buffer',
+      bufferId: tanBufferId,
     });
   }
   return customBindings;
@@ -359,6 +478,12 @@ struct MaterialUniform {
   physical0: vec4<f32>,
   physical1: vec4<f32>,
   physical2: vec4<f32>,
+  physical3: vec4<f32>,
+  clip_control: vec4<f32>,
+  clip_planes: array<vec4<f32>, 6>,
+  transmission0: vec4<f32>,
+  transmission1: vec4<f32>,
+  subsurface: vec4<f32>,
 };
 struct SceneObjectGpu {
   world: mat4x4<f32>,
@@ -418,6 +543,12 @@ struct MaterialUniform {
   physical0: vec4<f32>,
   physical1: vec4<f32>,
   physical2: vec4<f32>,
+  physical3: vec4<f32>,
+  clip_control: vec4<f32>,
+  clip_planes: array<vec4<f32>, 6>,
+  transmission0: vec4<f32>,
+  transmission1: vec4<f32>,
+  subsurface: vec4<f32>,
   extra: array<vec4<f32>, 2>,
 };
 struct SceneObjectGpu {

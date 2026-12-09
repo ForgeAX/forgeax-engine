@@ -1,8 +1,5 @@
 import type { RenderFeatureWorkPlan } from '@forgeax/engine-render';
-import { rhi } from '@forgeax/engine-rhi-null';
-import { ok } from '@forgeax/engine-types';
-import { expect, it, vi } from 'vitest';
-import { createRenderFeatureGpuWorkOwner } from '../../../render/src/features/prepared-gpu-work';
+import { expect, it } from 'vitest';
 import {
   projectVfxEntryPointLayouts,
   registerVfxEntryPointBindings,
@@ -120,55 +117,4 @@ it('keeps legacy programs without exact entry reflection on the existing union c
   const passes: Pass[] = [];
   projectVfxEntryPointLayouts([{ resources, passes }]);
   expect(resources[0]).toBe(original);
-});
-
-it('uses the original native eight-storage admission on actual projected layouts', async () => {
-  const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-  vi.spyOn(device, 'limits', 'get').mockReturnValue({
-    ...device.limits,
-    maxStorageBuffersPerShaderStage: 8,
-  });
-  const shader = (await rhi.createShaderModule(device, { code: 'synthetic' })).unwrap();
-  const owner = createRenderFeatureGpuWorkOwner({
-    getDevice: () => device,
-    getShaderModuleFactory: () => ({ createShaderModule: () => ok(shader) }),
-  });
-  const program = {
-    wgsl: 'same module',
-    entryPoints: ['a', 'b'],
-    bindings: [
-      {
-        label: '@group(0)',
-        entries: Array.from({ length: 9 }, (_, binding) => ({
-          binding,
-          visibility: 4,
-          buffer: { type: 'storage' as const },
-        })),
-      },
-    ],
-  };
-  const resources: Resource[] = [{ kind: 'compute-program', name: 'program', program }];
-  const passes: Pass[] = [];
-  registerVfxEntryPointBindings(program, [
-    { name: 'a', stage: 'compute', bindings: [0, 1, 8].map((binding) => ({ group: 0, binding })) },
-    { name: 'b', stage: 'compute', bindings: [2, 3].map((binding) => ({ group: 0, binding })) },
-  ]);
-  try {
-    expect(owner.beginFeature('union', 0).prepareProgram('bad', program).ok).toBe(false);
-    projectVfxEntryPointLayouts([{ resources, passes }]);
-    const layouts = vi.spyOn(device, 'createBindGroupLayout');
-    const session = owner.beginFeature('entries', 0);
-    for (const resource of resources)
-      if (resource.kind === 'compute-program')
-        expect(session.prepareProgram(resource.name, resource.program).ok).toBe(true);
-    expect(
-      layouts.mock.calls.map(
-        ([descriptor]) =>
-          Array.from(descriptor.entries ?? []).filter((row) => row.buffer?.type === 'storage')
-            .length,
-      ),
-    ).toEqual([3, 2]);
-  } finally {
-    owner.dispose();
-  }
 });

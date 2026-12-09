@@ -1,5 +1,5 @@
 import { openReplay, type ReplaySession, type V7Tape } from '@forgeax/engine-rhi-debug';
-import { disposeDevice, rhi } from '@forgeax/engine-rhi-webgpu';
+import { disposeDevice, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { err, ok } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openViewerReplay } from '../viewer-context';
@@ -9,7 +9,7 @@ vi.mock('@forgeax/engine-rhi-debug', () => ({
   replayDeviceRequest: vi.fn(() => ({})),
   createRhiDebugError: vi.fn(),
 }));
-vi.mock('@forgeax/engine-rhi-webgpu', () => ({
+vi.mock('@forgeax/engine-rhi-debug/webgpu-adapter', () => ({
   rhi: { requestAdapter: vi.fn() },
   createShaderModule: vi.fn(),
   disposeDevice: vi.fn(),

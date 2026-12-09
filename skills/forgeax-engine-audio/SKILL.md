@@ -9,48 +9,11 @@ description: >-
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-> **Gameplay owns `AudioSource`; the Host owns `AudioContext`.** `@forgeax/engine-audio` produces the same closed audio intents in every execution tier. `@forgeax/engine-audio-webaudio` consumes them in the Host realm.
+> **Gameplay owns `AudioSource`; the Host owns `AudioContext`.** `@forgeax/engine/audio` produces the same closed audio intents in every execution tier. `@forgeax/engine/audio-webaudio` consumes them in the Host realm.
 
 ## Takeoff
 
-```ts
-import { createApp } from '@forgeax/engine-app/browser';
-import { createHostAudioConsumer } from '@forgeax/engine-audio-webaudio';
-import {
-  AUDIO_ENGINE_RESOURCE_KEY,
-  AudioListener,
-  AudioSource,
-  audioPlugin,
-  type AudioBackend,
-  type AudioClipAsset,
-} from '@forgeax/engine-audio';
-
-const created = await createApp(canvas, { plugins: [audioPlugin()] }, {
-  createHostAudio: options => createHostAudioConsumer(undefined, options),
-});
-if (!created.ok) throw created.error;
-const app = created.value;
-
-const loaded = await app.renderer.assets.load(clipGuid, 'audio');
-if (!loaded.ok) throw loaded.error;
-const clip = loaded.value;
-
-app.world.spawn({
-  component: AudioSource,
-  data: {
-    clip,
-    playing: true,
-    loop: true,
-    volume: 0.8,
-    spatialBlend: 0,
-    bus: 'music',
-  },
-}).unwrap();
-
-const backend = app.world.getResource(AUDIO_ENGINE_RESOURCE_KEY);
-backend.setBusVolume('music', 0.3);
-app.start().unwrap();
-```
+Pass `plugins: [audioPlugin()]` and `AppHostAdapter.createHostAudio: (options) => createHostAudioConsumer(undefined, options)` to browser `createApp`, load a clip with `assets.load(clipGuid, 'audio')`, spawn an entity with `AudioSource` (`clip`, `playing`, `loop`, `volume`, `spatialBlend`, `bus`), and control buses through `world.getResource(AUDIO_ENGINE_RESOURCE_KEY)`. See the compiled example in [`audio-playback.ts`](../../packages/engine/examples/audio-playback.ts).
 
 Attach `Transform` to spatial `AudioSource` entities and `AudioListener` to the camera entity. Scene propagation supplies the emitter position and normalized local -Z direction; changed poses reach pending decode and paused panners through the same POD path. Configure `coneInnerAngle`, `coneOuterAngle` and `coneOuterGain` on the source for directional gain. Without a source transform, spatial playback uses the origin and -Z. The plugin runs listener sync after transform propagation and sends position, forward, and up as nine numeric scalars.
 
@@ -83,7 +46,7 @@ Attach `Transform` to spatial `AudioSource` entities and `AudioListener` to the 
 
 `AudioClipAsset` is POD: buffered bytes or a validated PCM16 stream descriptor. Playback takes the asset owner and handle; the owner supplies its revision. The Host caches by owner/handle/revision, keeping `sourceKey` as provenance. Each play and music preparation uses fixed content; edits affect subsequent plays without invalidating existing voices. Stop, entity replacement and disposal fence pending decode. Preserve Host publication rejection feedback when implementing a custom transport so replay can republish rejected bytes.
 
-Set Host cache budgets with `createHostAudioConsumer(engine, options)` when the defaults do not fit the project; units and rejection behavior are defined in `packages/audio-webaudio/README.md`. Bus settings apply even before the first context is created.
+Set Host cache budgets with `createHostAudioConsumer(engine, options)` when the defaults do not fit the project; units and rejection behavior are defined in [`packages/audio-webaudio/README.md`](../../packages/audio-webaudio/README.md). Bus settings apply even before the first context is created.
 
 Inspect decode or context-resume failure through `backend.getState().lastError` or `app.execution.report().audio.lastError`. Consume `.code`, `.expected`, `.hint`, and `.detail`; do not parse the message.
 

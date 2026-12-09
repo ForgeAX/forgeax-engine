@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
+import { create, globals } from '@forgeax/engine-dawn-node';
 import { Camera } from '@forgeax/engine-render';
-import { rhi } from '@forgeax/engine-rhi-null';
 import { Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { publishShaderManifest } from '@forgeax/engine-vite-plugin-shader';
@@ -20,13 +20,28 @@ if (process.argv[2] === 'errors') {
   assert.equal(isAppError(result.error), true);
   assert.ok(result.error instanceof AppError);
 } else {
-  // The real Null Renderer and App submit a frame. Only native input/display
-  // facts are supplied; no private frame state or publication is fabricated.
+  // The real Renderer and App submit a frame on a device the kernel creates. Only native
+  // input/display facts are supplied; no private frame state or publication is fabricated.
+  Object.assign(globalThis, globals);
+  Object.defineProperty(globalThis.navigator, 'gpu', { value: create([]), configurable: true });
+  let target;
   const canvas = Object.assign(new EventTarget(), {
     isConnected: true,
     width: 64,
     height: 64,
-    getContext: () => null,
+    getContext: () => ({
+      configure(options) {
+        target?.destroy();
+        target = options.device.createTexture({
+          size: [64, 64],
+          format: options.format,
+          usage: options.usage,
+          viewFormats: [...(options.viewFormats ?? [])],
+        });
+      },
+      unconfigure() {},
+      getCurrentTexture: () => target,
+    }),
     ownerDocument: { documentElement: { dataset: {} } },
   });
   let submittedFrameId;
@@ -65,7 +80,7 @@ if (process.argv[2] === 'errors') {
     JSON.stringify(publishShaderManifest([], [])),
   )}`;
   const app = (
-    await createApp(canvas, { rhi, platform, input }, { shaderManifestUrl: manifest })
+    await createApp(canvas, { platform, input }, { shaderManifestUrl: manifest })
   ).unwrap();
   try {
     app.world
@@ -101,4 +116,6 @@ if (process.argv[2] === 'errors') {
   } finally {
     (await app.dispose()).unwrap();
   }
+  // Dawn's instance keeps the process alive; the checks above have all run.
+  process.exit(0);
 }

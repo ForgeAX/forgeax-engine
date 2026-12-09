@@ -1,6 +1,4 @@
 import type { OutputColorSpace, Renderer } from '@forgeax/engine-render';
-import { attachRecorder, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -11,6 +9,7 @@ import {
   runDisplayP3Journey,
   switchOutputColorSpace,
 } from './display-p3.fixture';
+import { type KernelDeviceRecording, recordKernelDevice } from './helpers/kernel-device-recording';
 
 const root = 'artifacts/pr-evidence/display-p3/browser';
 
@@ -43,33 +42,36 @@ const save = (dir: string) => async (name: string, bytes: Uint8Array) => {
 
 async function withCanvasRenderer(
   outputColorSpace: OutputColorSpace | undefined,
-  body: (renderer: Renderer, canvas: HTMLCanvasElement) => Promise<void>,
-  recorder?: RecorderAttachment,
+  body: (
+    renderer: Renderer,
+    canvas: HTMLCanvasElement,
+    recording: KernelDeviceRecording | undefined,
+  ) => Promise<void>,
+  record = false,
 ) {
-  const created = await createOnCanvas(outputColorSpace, recorder);
+  const created = await createOnCanvas(outputColorSpace, record);
   try {
-    await body(created.renderer, created.canvas);
+    await body(created.renderer, created.canvas, created.recording);
   } finally {
     await created.renderer.dispose();
+    await created.recording?.dispose();
     created.canvas.remove();
   }
 }
 
-async function createOnCanvas(
-  outputColorSpace: OutputColorSpace | undefined,
-  recorder?: RecorderAttachment,
-) {
+async function createOnCanvas(outputColorSpace: OutputColorSpace | undefined, record: boolean) {
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = DISPLAY_P3_SIZE;
   document.body.append(canvas);
+  const recording = record ? recordKernelDevice(canvas) : undefined;
   const result = await createKernelCompatRenderer(canvas, {
     width: DISPLAY_P3_SIZE,
     height: DISPLAY_P3_SIZE,
-    ...(recorder === undefined ? {} : { rhi: recorder.backend.rhi }),
+    ...recording?.options,
     ...(outputColorSpace === undefined ? {} : { outputColorSpace }),
   });
   if (!result.ok) throw result.error;
-  return { renderer: result.value.renderer, canvas };
+  return { renderer: result.value.renderer, canvas, recording };
 }
 
 function canvasConfiguration(canvas: HTMLCanvasElement) {
@@ -124,7 +126,9 @@ it('presents a real display-p3 WebGPU canvas for 60 frames with P3-encoded bytes
   });
 });
 
-it('keeps the default sRGB canvas byte-exact', { timeout: 180_000 }, async () => {
+it('keeps the default sRGB canvas byte-exact', {
+  timeout: 180_000,
+}, async () => {
   await withCanvasRenderer(undefined, async (renderer, canvas) => {
     const journey = await runDisplayP3Journey(
       renderer,
@@ -140,28 +144,24 @@ it('keeps the default sRGB canvas byte-exact', { timeout: 180_000 }, async () =>
 it('records the browser surface colour space in an RHI Debug tape and replays it', {
   timeout: 240_000,
 }, async () => {
-  const recorder = attachRecorder(webgpu).unwrap();
   const replayDevices: GPUDevice[] = [];
   try {
     await withCanvasRenderer(
       'display-p3',
-      async (renderer) => {
+      async (renderer, _canvas, recording) => {
+        if (recording === undefined) throw new Error('the renderer was created without recording');
         const { report } = await captureDisplayP3(
           renderer,
-          recorder,
+          recording.recorder,
           save(`${root}/rhi-debug`),
           replayDevices,
         );
         expect(report.canvasColorSpace).toBe('display-p3');
         expect(report.maxPixelError).toBeLessThanOrEqual(1);
       },
-      recorder,
+      true,
     );
   } finally {
-    try {
-      (await recorder.dispose()).unwrap();
-    } finally {
-      for (const device of replayDevices) device.destroy();
-    }
+    for (const device of replayDevices) device.destroy();
   }
 });

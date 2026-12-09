@@ -4,7 +4,9 @@ import {
   registerNativeBasisTranscoder,
 } from '@forgeax/engine-codec';
 import {
+  NoColorSpace,
   RGBA_ASTC_4x4_Format,
+  RGBA_ASTC_6x6_Format,
   RGBA_BPTC_Format,
   RGBA_ETC2_EAC_Format,
   SRGBColorSpace,
@@ -175,5 +177,66 @@ describe('KTX2Loader Three.js plugin compatibility', () => {
     );
     expect(tex.isCompressedTexture).toBe(true);
     expect(tex.format).toBe(RGBA_BPTC_Format);
+  });
+
+  it('loads precompressed ASTC 6x6 unorm (vkFormat 165) and sRGB (vkFormat 166) KTX2 textures', async () => {
+    const buildAstc6x6Ktx2 = (vkFormat: number): ArrayBuffer => {
+      // 16x16 -> 3x3 blocks * 16 = 144 bytes; 8x8 -> 2x2 * 16 = 64 bytes.
+      const lvl0 = new Uint8Array(144).fill(0x5a);
+      const lvl1 = new Uint8Array(64).fill(0x3c);
+      const dataOff = 80 + 2 * 24;
+      const buf = new ArrayBuffer(dataOff + lvl0.byteLength + lvl1.byteLength);
+      const u8 = new Uint8Array(buf);
+      const dv = new DataView(buf);
+      u8.set([0xab, 0x4b, 0x54, 0x58, 0x20, 0x32, 0x30, 0xbb, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+      dv.setUint32(12, vkFormat, true);
+      dv.setUint32(16, 1, true);
+      dv.setUint32(20, 16, true);
+      dv.setUint32(24, 16, true);
+      dv.setUint32(36, 1, true);
+      dv.setUint32(40, 2, true);
+      dv.setBigUint64(80, BigInt(dataOff), true);
+      dv.setBigUint64(88, BigInt(lvl0.byteLength), true);
+      dv.setBigUint64(96, BigInt(lvl0.byteLength), true);
+      dv.setBigUint64(104, BigInt(dataOff + lvl0.byteLength), true);
+      dv.setBigUint64(112, BigInt(lvl1.byteLength), true);
+      dv.setBigUint64(120, BigInt(lvl1.byteLength), true);
+      u8.set(lvl0, dataOff);
+      u8.set(lvl1, dataOff + lvl0.byteLength);
+      return buf;
+    };
+
+    const astcLoader = new KTX2Loader().detectSupport({
+      hasFeature: (f) => f === 'texture-compression-astc',
+    });
+    const srgbTex = await new Promise<Awaited<ReturnType<KTX2Loader['loadAsync']>>>(
+      (resolve, reject) => {
+        void astcLoader.parse(buildAstc6x6Ktx2(166), resolve, reject);
+      },
+    );
+    expect(srgbTex.isCompressedTexture).toBe(true);
+    expect(srgbTex.format).toBe(RGBA_ASTC_6x6_Format);
+    expect(srgbTex.colorSpace).toBe(SRGBColorSpace);
+    expect(srgbTex.mipmaps).toHaveLength(2);
+    expect(srgbTex.mipmaps[0]?.data.byteLength).toBe(144);
+    expect(srgbTex.mipmaps[1]?.data.byteLength).toBe(64);
+
+    const unormTex = await new Promise<Awaited<ReturnType<KTX2Loader['loadAsync']>>>(
+      (resolve, reject) => {
+        void astcLoader.parse(buildAstc6x6Ktx2(165), resolve, reject);
+      },
+    );
+    expect(unormTex.isCompressedTexture).toBe(true);
+    expect(unormTex.format).toBe(RGBA_ASTC_6x6_Format);
+    expect(unormTex.colorSpace).toBe(NoColorSpace);
+
+    const bcOnlyLoader = new KTX2Loader().detectSupport({
+      hasFeature: (f) => f === 'texture-compression-bc',
+    });
+    await expect(
+      new Promise((resolve, reject) => {
+        void bcOnlyLoader.parse(buildAstc6x6Ktx2(166), resolve, reject);
+      }),
+    ).rejects.toThrow(/does not support precompressed format astc-6x6-unorm-srgb/);
   });
 });

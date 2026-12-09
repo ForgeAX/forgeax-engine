@@ -324,6 +324,8 @@ interface TslPlanTemplate {
   readonly shadowShaderKey?: string | undefined;
   readonly shadowWgsl?: string | undefined;
   readonly shadowHasFragment?: boolean | undefined;
+  readonly gbufferShaderKey?: string | undefined;
+  readonly gbufferWgsl?: string | undefined;
   readonly extraVec4Count: number;
   readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
   readonly maxTextureSlot: number;
@@ -1292,6 +1294,8 @@ function compileTemplateFromPlan(
     shadowShaderKey: plan.shadowShaderKey,
     shadowWgsl: plan.shadowWgsl,
     shadowHasFragment: plan.shadowHasFragment,
+    gbufferShaderKey: plan.gbufferShaderKey,
+    gbufferWgsl: plan.gbufferWgsl,
     extraVec4Count: plan.extraVec4Count,
     customMaterialLayout: plan.customMaterialLayout,
     maxTextureSlot: plan.maxTextureSlot,
@@ -1425,6 +1429,8 @@ function instantiatePlanFromTemplate(
     ...(tmpl.shadowWgsl === undefined
       ? {}
       : { shadowWgsl: tmpl.shadowWgsl, shadowHasFragment: tmpl.shadowHasFragment }),
+    ...(tmpl.gbufferShaderKey === undefined ? {} : { gbufferShaderKey: tmpl.gbufferShaderKey }),
+    ...(tmpl.gbufferWgsl === undefined ? {} : { gbufferWgsl: tmpl.gbufferWgsl }),
     extraVec4Count: tmpl.extraVec4Count,
     ...(tmpl.customMaterialLayout === undefined
       ? {}

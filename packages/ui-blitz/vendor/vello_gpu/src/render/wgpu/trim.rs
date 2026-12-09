@@ -64,11 +64,6 @@ impl Renderer {
         self.encoded_paints.shrink_to_fit();
         self.paint_idxs.clear();
         self.paint_idxs.shrink_to_fit();
-        #[cfg(feature = "text")]
-        {
-            self.atlas_clear_scratch.clear();
-            self.atlas_clear_scratch.shrink_to_fit();
-        }
         freed
     }
 }

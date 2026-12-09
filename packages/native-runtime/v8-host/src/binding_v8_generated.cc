@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x715a2ef0f2885d66
+// ABI_HASH: 0x525fe279cb5cf3b6
 
 #include "binding_v8_generated.h"
 #include "forgeax_native.h"
@@ -33,40 +33,103 @@ void ThrowLastNativeError(v8::Isolate* isolate, const char* fn_name) {
       v8::String::NewFromUtf8(isolate, msg.data(), v8::NewStringType::kNormal, static_cast<int>(msg.size())).ToLocalChecked()));
 }
 
-bool ExtractByteSlice(v8::Isolate* isolate, v8::Local<v8::Value> val, ForgeaxByteSlice* out) {
-  if (val->IsNullOrUndefined()) {
-    out->ptr = nullptr;
-    out->len = 0;
+struct ByteSliceArg {
+  static constexpr size_t kStackCap = 256;
+  uint8_t stack_buf[kStackCap];
+  ForgeaxByteSlice slice{nullptr, 0};
+
+  bool Extract(v8::Isolate* isolate, v8::Local<v8::Value> val) {
+    if (val.IsEmpty() || val->IsNullOrUndefined()) {
+      slice = {nullptr, 0};
+      return true;
+    }
+    if (val->IsArrayBufferView()) {
+      auto view = val.As<v8::ArrayBufferView>();
+      const size_t len = view->ByteLength();
+      if (len == 0) {
+        slice = {nullptr, 0};
+        return true;
+      }
+      if (!view->HasBuffer() && len <= kStackCap) {
+        const size_t copied = view->CopyContents(stack_buf, len);
+        slice = {stack_buf, copied};
+        return true;
+      }
+      const auto* base = static_cast<const uint8_t*>(view->Buffer()->Data());
+      slice = {base ? base + view->ByteOffset() : nullptr, base ? len : 0};
+      return true;
+    }
+    if (val->IsArrayBuffer()) {
+      auto ab = val.As<v8::ArrayBuffer>();
+      const size_t len = ab->ByteLength();
+      const auto* base = static_cast<const uint8_t*>(ab->Data());
+      slice = {base, base ? len : 0};
+      return true;
+    }
+    isolate->ThrowException(v8::Exception::TypeError(
+        v8::String::NewFromUtf8Literal(isolate, "Expected Uint8Array or ArrayBuffer")));
+    return false;
+  }
+};
+
+struct Utf8SliceArg {
+  static constexpr size_t kStackCap = 512;
+  char stack_buf[kStackCap];
+  std::string heap_buf;
+  ForgeaxByteSlice slice{nullptr, 0};
+
+  bool Extract(v8::Isolate* isolate, v8::Local<v8::Context> ctx, v8::Local<v8::Value> val) {
+    if (val.IsEmpty() || val->IsNullOrUndefined()) {
+      slice = {nullptr, 0};
+      return true;
+    }
+    v8::Local<v8::String> str;
+    if (val->IsString()) {
+      str = val.As<v8::String>();
+    } else if (!val->ToString(ctx).ToLocal(&str)) {
+      return false;
+    }
+    const size_t len = str->Utf8LengthV2(isolate);
+    if (len == 0) {
+      slice = {nullptr, 0};
+      return true;
+    }
+    char* dst = nullptr;
+    if (len <= kStackCap) {
+      dst = stack_buf;
+    } else {
+      heap_buf.resize(len);
+      dst = heap_buf.data();
+    }
+    str->WriteUtf8V2(isolate, dst, len, v8::String::WriteFlags::kReplaceInvalidUtf8);
+    slice = {reinterpret_cast<const uint8_t*>(dst), len};
     return true;
   }
-  if (val->IsArrayBufferView()) {
-    auto view = val.As<v8::ArrayBufferView>();
-    auto backing = view->Buffer()->GetBackingStore();
-    const auto* base = static_cast<const uint8_t*>(backing->Data());
-    out->ptr = base ? base + view->ByteOffset() : nullptr;
-    out->len = view->ByteLength();
-    return true;
-  }
-  if (val->IsArrayBuffer()) {
-    auto ab = val.As<v8::ArrayBuffer>();
-    auto backing = ab->GetBackingStore();
-    out->ptr = static_cast<const uint8_t*>(backing->Data());
-    out->len = ab->ByteLength();
-    return true;
-  }
-  isolate->ThrowException(v8::Exception::TypeError(
-      v8::String::NewFromUtf8Literal(isolate, "Expected Uint8Array or ArrayBuffer")));
-  return false;
+};
+
+inline uint32_t FastToU32(v8::Local<v8::Context> ctx, v8::Local<v8::Value> val) {
+  if (val->IsUint32()) return val.As<v8::Uint32>()->Value();
+  return val->Uint32Value(ctx).FromMaybe(0);
 }
 
-bool ExtractU64(v8::Isolate* isolate, v8::Local<v8::Context> ctx, v8::Local<v8::Value> val, uint64_t* out) {
+inline int32_t FastToI32(v8::Local<v8::Context> ctx, v8::Local<v8::Value> val) {
+  if (val->IsInt32()) return val.As<v8::Int32>()->Value();
+  return val->Int32Value(ctx).FromMaybe(0);
+}
+
+inline double FastToF64(v8::Local<v8::Context> ctx, v8::Local<v8::Value> val) {
+  if (val->IsNumber()) return val.As<v8::Number>()->Value();
+  return val->NumberValue(ctx).FromMaybe(0.0);
+}
+
+bool ExtractU64(v8::Isolate* isolate, v8::Local<v8::Context> /*ctx*/, v8::Local<v8::Value> val, uint64_t* out) {
   if (val->IsBigInt()) {
     bool lossless = false;
     *out = val.As<v8::BigInt>()->Uint64Value(&lossless);
     return true;
   }
   if (val->IsNumber()) {
-    double d = val->NumberValue(ctx).FromMaybe(0.0);
+    double d = val.As<v8::Number>()->Value();
     *out = d >= 0.0 ? static_cast<uint64_t>(d) : 0;
     return true;
   }
@@ -145,13 +208,9 @@ void V8_runtime_configure(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_config_json;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_config_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_config_json{reinterpret_cast<const uint8_t*>(s_config_json.data()), s_config_json.size()};
-  int32_t rc = forgeax_runtime_configure(a_config_json);
+  Utf8SliceArg s_config_json;
+  if (!s_config_json.Extract(isolate, ctx, args[0])) return;
+  int32_t rc = forgeax_runtime_configure(s_config_json.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "runtime_configure"); return; }
 }
 
@@ -160,15 +219,11 @@ void V8_kernel_create(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  uint32_t a_max_in_flight = args[0]->Uint32Value(ctx).FromMaybe(0);
-  std::string s_window_options_json;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_window_options_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_window_options_json{reinterpret_cast<const uint8_t*>(s_window_options_json.data()), s_window_options_json.size()};
+  uint32_t a_max_in_flight = FastToU32(ctx, args[0]);
+  Utf8SliceArg s_window_options_json;
+  if (!s_window_options_json.Extract(isolate, ctx, args[1])) return;
   uint64_t out_val = 0;
-  int32_t rc = forgeax_kernel_create(a_max_in_flight, a_window_options_json, &out_val);
+  int32_t rc = forgeax_kernel_create(a_max_in_flight, s_window_options_json.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_create"); return; }
   args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
 }
@@ -195,7 +250,7 @@ void V8_kernel_import_offscreen_texture(const v8::FunctionCallbackInfo<v8::Value
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
   uint64_t a_source = 0;
   if (!ExtractU64(isolate, ctx, args[1], &a_source)) return;
-  uint32_t a_texture = args[2]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_texture = FastToU32(ctx, args[2]);
   uint32_t out_val = 0;
   int32_t rc = forgeax_kernel_import_offscreen_texture(a_kernel, a_source, a_texture, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_import_offscreen_texture"); return; }
@@ -233,8 +288,8 @@ void V8_kernel_resize_window(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_width = args[1]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_height = args[2]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_width = FastToU32(ctx, args[1]);
+  uint32_t a_height = FastToU32(ctx, args[2]);
   int32_t rc = forgeax_kernel_resize_window(a_kernel, a_width, a_height);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_resize_window"); return; }
 }
@@ -304,10 +359,10 @@ void V8_kernel_set_ime_area(const v8::FunctionCallbackInfo<v8::Value>& args) {
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
   uint8_t a_has_area = args[1]->BooleanValue(isolate) ? 1u : 0u;
-  double a_x = args[2]->NumberValue(ctx).FromMaybe(0.0);
-  double a_y = args[3]->NumberValue(ctx).FromMaybe(0.0);
-  double a_w = args[4]->NumberValue(ctx).FromMaybe(0.0);
-  double a_h = args[5]->NumberValue(ctx).FromMaybe(0.0);
+  double a_x = FastToF64(ctx, args[2]);
+  double a_y = FastToF64(ctx, args[3]);
+  double a_w = FastToF64(ctx, args[4]);
+  double a_h = FastToF64(ctx, args[5]);
   uint32_t out_val = 0;
   int32_t rc = forgeax_kernel_set_ime_area(a_kernel, a_has_area, a_x, a_y, a_w, a_h, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_set_ime_area"); return; }
@@ -321,18 +376,14 @@ void V8_kernel_create_mesh(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  std::string s_desc_json;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_desc_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_desc_json{reinterpret_cast<const uint8_t*>(s_desc_json.data()), s_desc_json.size()};
-  ForgeaxByteSlice a_vertex_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_vertex_bytes)) return;
-  ForgeaxByteSlice a_index_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[3], &a_index_bytes)) return;
+  Utf8SliceArg s_desc_json;
+  if (!s_desc_json.Extract(isolate, ctx, args[1])) return;
+  ByteSliceArg b_vertex_bytes;
+  if (!b_vertex_bytes.Extract(isolate, args[2])) return;
+  ByteSliceArg b_index_bytes;
+  if (!b_index_bytes.Extract(isolate, args[3])) return;
   uint32_t out_val = 0;
-  int32_t rc = forgeax_kernel_create_mesh(a_kernel, a_desc_json, a_vertex_bytes, a_index_bytes, &out_val);
+  int32_t rc = forgeax_kernel_create_mesh(a_kernel, s_desc_json.slice, b_vertex_bytes.slice, b_index_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_create_mesh"); return; }
   args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
 }
@@ -344,10 +395,10 @@ void V8_kernel_update_mesh_vertices(const v8::FunctionCallbackInfo<v8::Value>& a
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_bytes)) return;
-  int32_t rc = forgeax_kernel_update_mesh_vertices(a_kernel, a_id, a_bytes);
+  uint32_t a_id = FastToU32(ctx, args[1]);
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[2])) return;
+  int32_t rc = forgeax_kernel_update_mesh_vertices(a_kernel, a_id, b_bytes.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_update_mesh_vertices"); return; }
 }
 
@@ -358,11 +409,11 @@ void V8_kernel_update_mesh_indices(const v8::FunctionCallbackInfo<v8::Value>& ar
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_bytes)) return;
-  uint32_t a_byte_offset = args[3]->Uint32Value(ctx).FromMaybe(0);
-  int32_t rc = forgeax_kernel_update_mesh_indices(a_kernel, a_id, a_bytes, a_byte_offset);
+  uint32_t a_id = FastToU32(ctx, args[1]);
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[2])) return;
+  uint32_t a_byte_offset = FastToU32(ctx, args[3]);
+  int32_t rc = forgeax_kernel_update_mesh_indices(a_kernel, a_id, b_bytes.slice, a_byte_offset);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_update_mesh_indices"); return; }
 }
 
@@ -373,14 +424,10 @@ void V8_kernel_update_mesh_submeshes(const v8::FunctionCallbackInfo<v8::Value>& 
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
-  std::string s_submeshes_json;
-  if (!args[2]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[2]);
-    if (*utf8) s_submeshes_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_submeshes_json{reinterpret_cast<const uint8_t*>(s_submeshes_json.data()), s_submeshes_json.size()};
-  int32_t rc = forgeax_kernel_update_mesh_submeshes(a_kernel, a_id, a_submeshes_json);
+  uint32_t a_id = FastToU32(ctx, args[1]);
+  Utf8SliceArg s_submeshes_json;
+  if (!s_submeshes_json.Extract(isolate, ctx, args[2])) return;
+  int32_t rc = forgeax_kernel_update_mesh_submeshes(a_kernel, a_id, s_submeshes_json.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_update_mesh_submeshes"); return; }
 }
 
@@ -391,7 +438,7 @@ void V8_kernel_destroy_mesh(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_id = FastToU32(ctx, args[1]);
   int32_t rc = forgeax_kernel_destroy_mesh(a_kernel, a_id);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_destroy_mesh"); return; }
 }
@@ -403,16 +450,12 @@ void V8_kernel_create_texture(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  std::string s_desc_json;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_desc_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_desc_json{reinterpret_cast<const uint8_t*>(s_desc_json.data()), s_desc_json.size()};
-  ForgeaxByteSlice a_initial_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_initial_bytes)) return;
+  Utf8SliceArg s_desc_json;
+  if (!s_desc_json.Extract(isolate, ctx, args[1])) return;
+  ByteSliceArg b_initial_bytes;
+  if (!b_initial_bytes.Extract(isolate, args[2])) return;
   uint32_t out_val = 0;
-  int32_t rc = forgeax_kernel_create_texture(a_kernel, a_desc_json, a_initial_bytes, &out_val);
+  int32_t rc = forgeax_kernel_create_texture(a_kernel, s_desc_json.slice, b_initial_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_create_texture"); return; }
   args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
 }
@@ -424,7 +467,7 @@ void V8_kernel_destroy_texture(const v8::FunctionCallbackInfo<v8::Value>& args) 
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_id = FastToU32(ctx, args[1]);
   int32_t rc = forgeax_kernel_destroy_texture(a_kernel, a_id);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_destroy_texture"); return; }
 }
@@ -436,9 +479,9 @@ void V8_kernel_create_dynamic_texture(const v8::FunctionCallbackInfo<v8::Value>&
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_width = args[1]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_height = args[2]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_format_code = args[3]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_width = FastToU32(ctx, args[1]);
+  uint32_t a_height = FastToU32(ctx, args[2]);
+  uint32_t a_format_code = FastToU32(ctx, args[3]);
   uint32_t out_val = 0;
   int32_t rc = forgeax_kernel_create_dynamic_texture(a_kernel, a_width, a_height, a_format_code, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_create_dynamic_texture"); return; }
@@ -452,15 +495,15 @@ void V8_kernel_upload_dynamic_texture(const v8::FunctionCallbackInfo<v8::Value>&
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_revision = args[2]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_width = args[3]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_height = args[4]->Uint32Value(ctx).FromMaybe(0);
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[5], &a_bytes)) return;
+  uint32_t a_id = FastToU32(ctx, args[1]);
+  uint32_t a_revision = FastToU32(ctx, args[2]);
+  uint32_t a_width = FastToU32(ctx, args[3]);
+  uint32_t a_height = FastToU32(ctx, args[4]);
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[5])) return;
   uint8_t a_async_upload = args[6]->BooleanValue(isolate) ? 1u : 0u;
   uint8_t out_val = 0;
-  int32_t rc = forgeax_kernel_upload_dynamic_texture(a_kernel, a_id, a_revision, a_width, a_height, a_bytes, a_async_upload, &out_val);
+  int32_t rc = forgeax_kernel_upload_dynamic_texture(a_kernel, a_id, a_revision, a_width, a_height, b_bytes.slice, a_async_upload, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_upload_dynamic_texture"); return; }
   args.GetReturnValue().Set(v8::Boolean::New(isolate, out_val != 0));
 }
@@ -472,7 +515,7 @@ void V8_kernel_destroy_dynamic_texture(const v8::FunctionCallbackInfo<v8::Value>
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_id = FastToU32(ctx, args[1]);
   int32_t rc = forgeax_kernel_destroy_dynamic_texture(a_kernel, a_id);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_destroy_dynamic_texture"); return; }
 }
@@ -484,16 +527,12 @@ void V8_kernel_create_buffer(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  std::string s_desc_json;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_desc_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_desc_json{reinterpret_cast<const uint8_t*>(s_desc_json.data()), s_desc_json.size()};
-  ForgeaxByteSlice a_initial_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_initial_bytes)) return;
+  Utf8SliceArg s_desc_json;
+  if (!s_desc_json.Extract(isolate, ctx, args[1])) return;
+  ByteSliceArg b_initial_bytes;
+  if (!b_initial_bytes.Extract(isolate, args[2])) return;
   uint32_t out_val = 0;
-  int32_t rc = forgeax_kernel_create_buffer(a_kernel, a_desc_json, a_initial_bytes, &out_val);
+  int32_t rc = forgeax_kernel_create_buffer(a_kernel, s_desc_json.slice, b_initial_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_create_buffer"); return; }
   args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
 }
@@ -505,11 +544,11 @@ void V8_kernel_write_buffer(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_offset = args[2]->Uint32Value(ctx).FromMaybe(0);
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[3], &a_bytes)) return;
-  int32_t rc = forgeax_kernel_write_buffer(a_kernel, a_id, a_offset, a_bytes);
+  uint32_t a_id = FastToU32(ctx, args[1]);
+  uint32_t a_offset = FastToU32(ctx, args[2]);
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[3])) return;
+  int32_t rc = forgeax_kernel_write_buffer(a_kernel, a_id, a_offset, b_bytes.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_write_buffer"); return; }
 }
 
@@ -520,7 +559,7 @@ void V8_kernel_destroy_buffer(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_id = FastToU32(ctx, args[1]);
   int32_t rc = forgeax_kernel_destroy_buffer(a_kernel, a_id);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_destroy_buffer"); return; }
 }
@@ -532,14 +571,10 @@ void V8_kernel_create_sampler(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  std::string s_desc_json;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_desc_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_desc_json{reinterpret_cast<const uint8_t*>(s_desc_json.data()), s_desc_json.size()};
+  Utf8SliceArg s_desc_json;
+  if (!s_desc_json.Extract(isolate, ctx, args[1])) return;
   uint32_t out_val = 0;
-  int32_t rc = forgeax_kernel_create_sampler(a_kernel, a_desc_json, &out_val);
+  int32_t rc = forgeax_kernel_create_sampler(a_kernel, s_desc_json.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_create_sampler"); return; }
   args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
 }
@@ -551,7 +586,7 @@ void V8_kernel_destroy_sampler(const v8::FunctionCallbackInfo<v8::Value>& args) 
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_id = FastToU32(ctx, args[1]);
   int32_t rc = forgeax_kernel_destroy_sampler(a_kernel, a_id);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_destroy_sampler"); return; }
 }
@@ -563,14 +598,10 @@ void V8_kernel_register_shader_program(const v8::FunctionCallbackInfo<v8::Value>
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  std::string s_desc_json;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_desc_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_desc_json{reinterpret_cast<const uint8_t*>(s_desc_json.data()), s_desc_json.size()};
+  Utf8SliceArg s_desc_json;
+  if (!s_desc_json.Extract(isolate, ctx, args[1])) return;
   uint32_t out_val = 0;
-  int32_t rc = forgeax_kernel_register_shader_program(a_kernel, a_desc_json, &out_val);
+  int32_t rc = forgeax_kernel_register_shader_program(a_kernel, s_desc_json.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_register_shader_program"); return; }
   args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
 }
@@ -582,7 +613,7 @@ void V8_kernel_destroy_shader_program(const v8::FunctionCallbackInfo<v8::Value>&
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_id = FastToU32(ctx, args[1]);
   int32_t rc = forgeax_kernel_destroy_shader_program(a_kernel, a_id);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_destroy_shader_program"); return; }
 }
@@ -594,16 +625,12 @@ void V8_kernel_create_material(const v8::FunctionCallbackInfo<v8::Value>& args) 
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  std::string s_desc_json;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_desc_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_desc_json{reinterpret_cast<const uint8_t*>(s_desc_json.data()), s_desc_json.size()};
-  ForgeaxByteSlice a_param_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_param_bytes)) return;
+  Utf8SliceArg s_desc_json;
+  if (!s_desc_json.Extract(isolate, ctx, args[1])) return;
+  ByteSliceArg b_param_bytes;
+  if (!b_param_bytes.Extract(isolate, args[2])) return;
   uint32_t out_val = 0;
-  int32_t rc = forgeax_kernel_create_material(a_kernel, a_desc_json, a_param_bytes, &out_val);
+  int32_t rc = forgeax_kernel_create_material(a_kernel, s_desc_json.slice, b_param_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_create_material"); return; }
   args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
 }
@@ -615,10 +642,10 @@ void V8_kernel_update_material_params(const v8::FunctionCallbackInfo<v8::Value>&
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
-  ForgeaxByteSlice a_param_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_param_bytes)) return;
-  int32_t rc = forgeax_kernel_update_material_params(a_kernel, a_id, a_param_bytes);
+  uint32_t a_id = FastToU32(ctx, args[1]);
+  ByteSliceArg b_param_bytes;
+  if (!b_param_bytes.Extract(isolate, args[2])) return;
+  int32_t rc = forgeax_kernel_update_material_params(a_kernel, a_id, b_param_bytes.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_update_material_params"); return; }
 }
 
@@ -629,7 +656,7 @@ void V8_kernel_destroy_material(const v8::FunctionCallbackInfo<v8::Value>& args)
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_id = FastToU32(ctx, args[1]);
   int32_t rc = forgeax_kernel_destroy_material(a_kernel, a_id);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_destroy_material"); return; }
 }
@@ -641,10 +668,10 @@ void V8_kernel_set_skin_joints(const v8::FunctionCallbackInfo<v8::Value>& args) 
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_slot_offset = args[1]->Uint32Value(ctx).FromMaybe(0);
-  ForgeaxByteSlice a_joint_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_joint_bytes)) return;
-  int32_t rc = forgeax_kernel_set_skin_joints(a_kernel, a_slot_offset, a_joint_bytes);
+  uint32_t a_slot_offset = FastToU32(ctx, args[1]);
+  ByteSliceArg b_joint_bytes;
+  if (!b_joint_bytes.Extract(isolate, args[2])) return;
+  int32_t rc = forgeax_kernel_set_skin_joints(a_kernel, a_slot_offset, b_joint_bytes.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_set_skin_joints"); return; }
 }
 
@@ -668,10 +695,10 @@ void V8_kernel_commit_scene_delta(const v8::FunctionCallbackInfo<v8::Value>& arg
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[1], &a_bytes)) return;
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[1])) return;
   uint32_t out_val = 0;
-  int32_t rc = forgeax_kernel_commit_scene_delta(a_kernel, a_bytes, &out_val);
+  int32_t rc = forgeax_kernel_commit_scene_delta(a_kernel, b_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_commit_scene_delta"); return; }
   args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
 }
@@ -685,8 +712,8 @@ void V8_kernel_begin_frame(const v8::FunctionCallbackInfo<v8::Value>& args) {
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
   uint64_t a_frame_id = 0;
   if (!ExtractU64(isolate, ctx, args[1], &a_frame_id)) return;
-  uint32_t a_width = args[2]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_height = args[3]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_width = FastToU32(ctx, args[2]);
+  uint32_t a_height = FastToU32(ctx, args[3]);
   int32_t rc = forgeax_kernel_begin_frame(a_kernel, a_frame_id, a_width, a_height);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_begin_frame"); return; }
 }
@@ -698,16 +725,16 @@ void V8_kernel_cull_json(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  ForgeaxByteSlice a_view_proj_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[1], &a_view_proj_bytes)) return;
-  double a_cam_x = args[2]->NumberValue(ctx).FromMaybe(0.0);
-  double a_cam_y = args[3]->NumberValue(ctx).FromMaybe(0.0);
-  double a_cam_z = args[4]->NumberValue(ctx).FromMaybe(0.0);
-  uint32_t a_layer_mask = args[5]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_flags = args[6]->Uint32Value(ctx).FromMaybe(0);
-  double a_lod_bias = args[7]->NumberValue(ctx).FromMaybe(0.0);
+  ByteSliceArg b_view_proj_bytes;
+  if (!b_view_proj_bytes.Extract(isolate, args[1])) return;
+  double a_cam_x = FastToF64(ctx, args[2]);
+  double a_cam_y = FastToF64(ctx, args[3]);
+  double a_cam_z = FastToF64(ctx, args[4]);
+  uint32_t a_layer_mask = FastToU32(ctx, args[5]);
+  uint32_t a_flags = FastToU32(ctx, args[6]);
+  double a_lod_bias = FastToF64(ctx, args[7]);
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_kernel_cull_json(a_kernel, a_view_proj_bytes, a_cam_x, a_cam_y, a_cam_z, a_layer_mask, a_flags, a_lod_bias, &out_val);
+  int32_t rc = forgeax_kernel_cull_json(a_kernel, b_view_proj_bytes.slice, a_cam_x, a_cam_y, a_cam_z, a_layer_mask, a_flags, a_lod_bias, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_cull_json"); return; }
   v8::Local<v8::String> js_str = v8::String::Empty(isolate);
   if (out_val.ptr && out_val.len > 0) {
@@ -724,12 +751,12 @@ void V8_kernel_submit_frame_sync_json(const v8::FunctionCallbackInfo<v8::Value>&
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  ForgeaxByteSlice a_cmd_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[1], &a_cmd_bytes)) return;
-  ForgeaxByteSlice a_uniform_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_uniform_bytes)) return;
+  ByteSliceArg b_cmd_bytes;
+  if (!b_cmd_bytes.Extract(isolate, args[1])) return;
+  ByteSliceArg b_uniform_bytes;
+  if (!b_uniform_bytes.Extract(isolate, args[2])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_kernel_submit_frame_sync_json(a_kernel, a_cmd_bytes, a_uniform_bytes, &out_val);
+  int32_t rc = forgeax_kernel_submit_frame_sync_json(a_kernel, b_cmd_bytes.slice, b_uniform_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_submit_frame_sync_json"); return; }
   v8::Local<v8::String> js_str = v8::String::Empty(isolate);
   if (out_val.ptr && out_val.len > 0) {
@@ -748,22 +775,18 @@ void V8_kernel_submit_pipelined_frame_async(const v8::FunctionCallbackInfo<v8::V
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
   uint64_t a_frame_id = 0;
   if (!ExtractU64(isolate, ctx, args[1], &a_frame_id)) return;
-  uint32_t a_width = args[2]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_height = args[3]->Uint32Value(ctx).FromMaybe(0);
-  ForgeaxByteSlice a_delta_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[4], &a_delta_bytes)) return;
-  std::string s_culls_json;
-  if (!args[5]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[5]);
-    if (*utf8) s_culls_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_culls_json{reinterpret_cast<const uint8_t*>(s_culls_json.data()), s_culls_json.size()};
-  ForgeaxByteSlice a_cmd_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[6], &a_cmd_bytes)) return;
-  ForgeaxByteSlice a_uniform_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[7], &a_uniform_bytes)) return;
+  uint32_t a_width = FastToU32(ctx, args[2]);
+  uint32_t a_height = FastToU32(ctx, args[3]);
+  ByteSliceArg b_delta_bytes;
+  if (!b_delta_bytes.Extract(isolate, args[4])) return;
+  Utf8SliceArg s_culls_json;
+  if (!s_culls_json.Extract(isolate, ctx, args[5])) return;
+  ByteSliceArg b_cmd_bytes;
+  if (!b_cmd_bytes.Extract(isolate, args[6])) return;
+  ByteSliceArg b_uniform_bytes;
+  if (!b_uniform_bytes.Extract(isolate, args[7])) return;
   uint64_t out_val = 0;
-  int32_t rc = forgeax_kernel_submit_pipelined_frame_async(a_kernel, a_frame_id, a_width, a_height, a_delta_bytes, a_culls_json, a_cmd_bytes, a_uniform_bytes, &out_val);
+  int32_t rc = forgeax_kernel_submit_pipelined_frame_async(a_kernel, a_frame_id, a_width, a_height, b_delta_bytes.slice, s_culls_json.slice, b_cmd_bytes.slice, b_uniform_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_submit_pipelined_frame_async"); return; }
   args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
 }
@@ -775,7 +798,7 @@ void V8_kernel_readback_pool_texture(const v8::FunctionCallbackInfo<v8::Value>& 
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_slot_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_slot_id = FastToU32(ctx, args[1]);
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
   int32_t rc = forgeax_kernel_readback_pool_texture(a_kernel, a_slot_id, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_readback_pool_texture"); return; }
@@ -789,9 +812,9 @@ void V8_kernel_readback_buffer(const v8::FunctionCallbackInfo<v8::Value>& args) 
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_buf_id = args[1]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_offset = args[2]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_size = args[3]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_buf_id = FastToU32(ctx, args[1]);
+  uint32_t a_offset = FastToU32(ctx, args[2]);
+  uint32_t a_size = FastToU32(ctx, args[3]);
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
   int32_t rc = forgeax_kernel_readback_buffer(a_kernel, a_buf_id, a_offset, a_size, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_readback_buffer"); return; }
@@ -805,7 +828,7 @@ void V8_kernel_readback_ticket(const v8::FunctionCallbackInfo<v8::Value>& args) 
   (void)ctx;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_kernel)) return;
-  uint32_t a_ticket_id = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_ticket_id = FastToU32(ctx, args[1]);
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
   int32_t rc = forgeax_kernel_readback_ticket(a_kernel, a_ticket_id, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "kernel_readback_ticket"); return; }
@@ -872,8 +895,8 @@ void V8_canvas2d_create(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  uint32_t a_width = args[0]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_height = args[1]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_width = FastToU32(ctx, args[0]);
+  uint32_t a_height = FastToU32(ctx, args[1]);
   uint64_t out_val = 0;
   int32_t rc = forgeax_canvas2d_create(a_width, a_height, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "canvas2d_create"); return; }
@@ -898,10 +921,10 @@ void V8_canvas2d_flush_commands(const v8::FunctionCallbackInfo<v8::Value>& args)
   (void)ctx;
   uint64_t a_canvas = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_canvas)) return;
-  ForgeaxByteSlice a_cmd_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[1], &a_cmd_bytes)) return;
+  ByteSliceArg b_cmd_bytes;
+  if (!b_cmd_bytes.Extract(isolate, args[1])) return;
   uint64_t out_val = 0;
-  int32_t rc = forgeax_canvas2d_flush_commands(a_canvas, a_cmd_bytes, &out_val);
+  int32_t rc = forgeax_canvas2d_flush_commands(a_canvas, b_cmd_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "canvas2d_flush_commands"); return; }
   args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
 }
@@ -913,14 +936,10 @@ void V8_canvas2d_measure_text(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_canvas = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_canvas)) return;
-  std::string s_text;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_text.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_text{reinterpret_cast<const uint8_t*>(s_text.data()), s_text.size()};
+  Utf8SliceArg s_text;
+  if (!s_text.Extract(isolate, ctx, args[1])) return;
   double out_val = 0.0;
-  int32_t rc = forgeax_canvas2d_measure_text(a_canvas, a_text, &out_val);
+  int32_t rc = forgeax_canvas2d_measure_text(a_canvas, s_text.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "canvas2d_measure_text"); return; }
   args.GetReturnValue().Set(v8::Number::New(isolate, out_val));
 }
@@ -932,10 +951,10 @@ void V8_canvas2d_get_image_data(const v8::FunctionCallbackInfo<v8::Value>& args)
   (void)ctx;
   uint64_t a_canvas = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_canvas)) return;
-  int32_t a_sx = args[1]->Int32Value(ctx).FromMaybe(0);
-  int32_t a_sy = args[2]->Int32Value(ctx).FromMaybe(0);
-  uint32_t a_sw = args[3]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_sh = args[4]->Uint32Value(ctx).FromMaybe(0);
+  int32_t a_sx = FastToI32(ctx, args[1]);
+  int32_t a_sy = FastToI32(ctx, args[2]);
+  uint32_t a_sw = FastToU32(ctx, args[3]);
+  uint32_t a_sh = FastToU32(ctx, args[4]);
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
   int32_t rc = forgeax_canvas2d_get_image_data(a_canvas, a_sx, a_sy, a_sw, a_sh, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "canvas2d_get_image_data"); return; }
@@ -949,13 +968,13 @@ void V8_canvas2d_put_image_data(const v8::FunctionCallbackInfo<v8::Value>& args)
   (void)ctx;
   uint64_t a_canvas = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_canvas)) return;
-  ForgeaxByteSlice a_rgba{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[1], &a_rgba)) return;
-  uint32_t a_w = args[2]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_h = args[3]->Uint32Value(ctx).FromMaybe(0);
-  int32_t a_dx = args[4]->Int32Value(ctx).FromMaybe(0);
-  int32_t a_dy = args[5]->Int32Value(ctx).FromMaybe(0);
-  int32_t rc = forgeax_canvas2d_put_image_data(a_canvas, a_rgba, a_w, a_h, a_dx, a_dy);
+  ByteSliceArg b_rgba;
+  if (!b_rgba.Extract(isolate, args[1])) return;
+  uint32_t a_w = FastToU32(ctx, args[2]);
+  uint32_t a_h = FastToU32(ctx, args[3]);
+  int32_t a_dx = FastToI32(ctx, args[4]);
+  int32_t a_dy = FastToI32(ctx, args[5]);
+  int32_t rc = forgeax_canvas2d_put_image_data(a_canvas, b_rgba.slice, a_w, a_h, a_dx, a_dy);
   if (rc != 0) { ThrowLastNativeError(isolate, "canvas2d_put_image_data"); return; }
 }
 
@@ -986,8 +1005,8 @@ void V8_canvas2d_upload_to_kernel(const v8::FunctionCallbackInfo<v8::Value>& arg
   if (!ExtractU64(isolate, ctx, args[0], &a_canvas)) return;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[1], &a_kernel)) return;
-  uint32_t a_tex_id = args[2]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_revision = args[3]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_tex_id = FastToU32(ctx, args[2]);
+  uint32_t a_revision = FastToU32(ctx, args[3]);
   uint64_t a_last_uploaded_rev = 0;
   if (!ExtractU64(isolate, ctx, args[4], &a_last_uploaded_rev)) return;
   uint64_t out_val = 0;
@@ -1001,31 +1020,19 @@ void V8_ui_create(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_html;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_html.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_html{reinterpret_cast<const uint8_t*>(s_html.data()), s_html.size()};
-  uint32_t a_width = args[1]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_height = args[2]->Uint32Value(ctx).FromMaybe(0);
-  double a_scale = args[3]->NumberValue(ctx).FromMaybe(0.0);
-  ForgeaxByteSlice a_font_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[4], &a_font_bytes)) return;
-  std::string s_font_family;
-  if (!args[5]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[5]);
-    if (*utf8) s_font_family.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_font_family{reinterpret_cast<const uint8_t*>(s_font_family.data()), s_font_family.size()};
-  std::string s_base_url;
-  if (!args[6]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[6]);
-    if (*utf8) s_base_url.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_base_url{reinterpret_cast<const uint8_t*>(s_base_url.data()), s_base_url.size()};
+  Utf8SliceArg s_html;
+  if (!s_html.Extract(isolate, ctx, args[0])) return;
+  uint32_t a_width = FastToU32(ctx, args[1]);
+  uint32_t a_height = FastToU32(ctx, args[2]);
+  double a_scale = FastToF64(ctx, args[3]);
+  ByteSliceArg b_font_bytes;
+  if (!b_font_bytes.Extract(isolate, args[4])) return;
+  Utf8SliceArg s_font_family;
+  if (!s_font_family.Extract(isolate, ctx, args[5])) return;
+  Utf8SliceArg s_base_url;
+  if (!s_base_url.Extract(isolate, ctx, args[6])) return;
   uint64_t out_val = 0;
-  int32_t rc = forgeax_ui_create(a_html, a_width, a_height, a_scale, a_font_bytes, a_font_family, a_base_url, &out_val);
+  int32_t rc = forgeax_ui_create(s_html.slice, a_width, a_height, a_scale, b_font_bytes.slice, s_font_family.slice, s_base_url.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "ui_create"); return; }
   args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
 }
@@ -1048,15 +1055,11 @@ void V8_ui_add_font(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_doc = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
-  ForgeaxByteSlice a_font_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[1], &a_font_bytes)) return;
-  std::string s_family_name;
-  if (!args[2]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[2]);
-    if (*utf8) s_family_name.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_family_name{reinterpret_cast<const uint8_t*>(s_family_name.data()), s_family_name.size()};
-  int32_t rc = forgeax_ui_add_font(a_doc, a_font_bytes, a_family_name);
+  ByteSliceArg b_font_bytes;
+  if (!b_font_bytes.Extract(isolate, args[1])) return;
+  Utf8SliceArg s_family_name;
+  if (!s_family_name.Extract(isolate, ctx, args[2])) return;
+  int32_t rc = forgeax_ui_add_font(a_doc, b_font_bytes.slice, s_family_name.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "ui_add_font"); return; }
 }
 
@@ -1067,11 +1070,228 @@ void V8_ui_resource_response(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_doc = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
-  uint32_t a_id = args[1]->Uint32Value(ctx).FromMaybe(0);
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_bytes)) return;
-  int32_t rc = forgeax_ui_resource_response(a_doc, a_id, a_bytes);
+  uint32_t a_id = FastToU32(ctx, args[1]);
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[2])) return;
+  int32_t rc = forgeax_ui_resource_response(a_doc, a_id, b_bytes.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "ui_resource_response"); return; }
+}
+
+void V8_ui_batch_geometry(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  ByteSliceArg b_node_ids_bytes;
+  if (!b_node_ids_bytes.Extract(isolate, args[1])) return;
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_ui_batch_geometry(a_doc, b_node_ids_bytes.slice, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_batch_geometry"); return; }
+  args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
+}
+
+void V8_ui_layout_version(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  double out_val = 0.0;
+  int32_t rc = forgeax_ui_layout_version(a_doc, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_layout_version"); return; }
+  args.GetReturnValue().Set(v8::Number::New(isolate, out_val));
+}
+
+void V8_ui_rect(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint64_t a_id = 0;
+  if (!ExtractU64(isolate, ctx, args[1], &a_id)) return;
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_ui_rect(a_doc, a_id, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_rect"); return; }
+  args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
+}
+
+void V8_ui_scroll_metrics(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint64_t a_id = 0;
+  if (!ExtractU64(isolate, ctx, args[1], &a_id)) return;
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_ui_scroll_metrics(a_doc, a_id, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_scroll_metrics"); return; }
+  args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
+}
+
+void V8_ui_hit(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  double a_x = FastToF64(ctx, args[1]);
+  double a_y = FastToF64(ctx, args[2]);
+  uint64_t out_val = 0;
+  int32_t rc = forgeax_ui_hit(a_doc, a_x, a_y, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_hit"); return; }
+  args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_ui_focused(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint64_t out_val = 0;
+  int32_t rc = forgeax_ui_focused(a_doc, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_focused"); return; }
+  args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_ui_active_modal(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint64_t out_val = 0;
+  int32_t rc = forgeax_ui_active_modal(a_doc, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_active_modal"); return; }
+  args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_ui_can_focus(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint64_t a_id = 0;
+  if (!ExtractU64(isolate, ctx, args[1], &a_id)) return;
+  uint8_t out_val = 0;
+  int32_t rc = forgeax_ui_can_focus(a_doc, a_id, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_can_focus"); return; }
+  args.GetReturnValue().Set(v8::Boolean::New(isolate, out_val != 0));
+}
+
+void V8_ui_touch_pan_axes(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint64_t a_id = 0;
+  if (!ExtractU64(isolate, ctx, args[1], &a_id)) return;
+  uint32_t out_val = 0;
+  int32_t rc = forgeax_ui_touch_pan_axes(a_doc, a_id, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_touch_pan_axes"); return; }
+  args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_ui_has_detached_candidates(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint8_t out_val = 0;
+  int32_t rc = forgeax_ui_has_detached_candidates(a_doc, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_has_detached_candidates"); return; }
+  args.GetReturnValue().Set(v8::Boolean::New(isolate, out_val != 0));
+}
+
+void V8_ui_collect_detached(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  ByteSliceArg b_retained_ids_bytes;
+  if (!b_retained_ids_bytes.Extract(isolate, args[1])) return;
+  uint32_t out_val = 0;
+  int32_t rc = forgeax_ui_collect_detached(a_doc, b_retained_ids_bytes.slice, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_collect_detached"); return; }
+  args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_ui_query_selector_all(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint64_t a_scope = 0;
+  if (!ExtractU64(isolate, ctx, args[1], &a_scope)) return;
+  Utf8SliceArg s_selector;
+  if (!s_selector.Extract(isolate, ctx, args[2])) return;
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_ui_query_selector_all(a_doc, a_scope, s_selector.slice, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_query_selector_all"); return; }
+  args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
+}
+
+void V8_ui_matches_selector(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint64_t a_id = 0;
+  if (!ExtractU64(isolate, ctx, args[1], &a_id)) return;
+  Utf8SliceArg s_selector;
+  if (!s_selector.Extract(isolate, ctx, args[2])) return;
+  uint8_t out_val = 0;
+  int32_t rc = forgeax_ui_matches_selector(a_doc, a_id, s_selector.slice, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_matches_selector"); return; }
+  args.GetReturnValue().Set(v8::Boolean::New(isolate, out_val != 0));
+}
+
+void V8_ui_needs_clock_tick(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  uint8_t out_val = 0;
+  int32_t rc = forgeax_ui_needs_clock_tick(a_doc, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_needs_clock_tick"); return; }
+  args.GetReturnValue().Set(v8::Boolean::New(isolate, out_val != 0));
+}
+
+void V8_ui_next_animation_wake_ms(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_doc = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
+  double out_val = 0.0;
+  int32_t rc = forgeax_ui_next_animation_wake_ms(a_doc, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "ui_next_animation_wake_ms"); return; }
+  args.GetReturnValue().Set(v8::Number::New(isolate, out_val));
 }
 
 void V8_ui_apply_mutations(const v8::FunctionCallbackInfo<v8::Value>& args) {
@@ -1081,10 +1301,10 @@ void V8_ui_apply_mutations(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_doc = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
-  ForgeaxByteSlice a_mutation_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[1], &a_mutation_bytes)) return;
+  ByteSliceArg b_mutation_bytes;
+  if (!b_mutation_bytes.Extract(isolate, args[1])) return;
   uint32_t out_val = 0;
-  int32_t rc = forgeax_ui_apply_mutations(a_doc, a_mutation_bytes, &out_val);
+  int32_t rc = forgeax_ui_apply_mutations(a_doc, b_mutation_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "ui_apply_mutations"); return; }
   args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
 }
@@ -1096,20 +1316,12 @@ void V8_ui_query_json(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_doc = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
-  std::string s_op;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_op.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_op{reinterpret_cast<const uint8_t*>(s_op.data()), s_op.size()};
-  std::string s_args_json;
-  if (!args[2]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[2]);
-    if (*utf8) s_args_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_args_json{reinterpret_cast<const uint8_t*>(s_args_json.data()), s_args_json.size()};
+  Utf8SliceArg s_op;
+  if (!s_op.Extract(isolate, ctx, args[1])) return;
+  Utf8SliceArg s_args_json;
+  if (!s_args_json.Extract(isolate, ctx, args[2])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_ui_query_json(a_doc, a_op, a_args_json, &out_val);
+  int32_t rc = forgeax_ui_query_json(a_doc, s_op.slice, s_args_json.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "ui_query_json"); return; }
   v8::Local<v8::String> js_str = v8::String::Empty(isolate);
   if (out_val.ptr && out_val.len > 0) {
@@ -1141,8 +1353,8 @@ void V8_ui_paint_into_kernel(const v8::FunctionCallbackInfo<v8::Value>& args) {
   if (!ExtractU64(isolate, ctx, args[0], &a_doc)) return;
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[1], &a_kernel)) return;
-  uint32_t a_tex_id = args[2]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_revision = args[3]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_tex_id = FastToU32(ctx, args[2]);
+  uint32_t a_revision = FastToU32(ctx, args[3]);
   uint8_t a_backdrop = args[4]->BooleanValue(isolate) ? 1u : 0u;
   uint8_t out_val = 0;
   int32_t rc = forgeax_ui_paint_into_kernel(a_doc, a_kernel, a_tex_id, a_revision, a_backdrop, &out_val);
@@ -1184,10 +1396,10 @@ void V8_codec_decode_image_rgba(const v8::FunctionCallbackInfo<v8::Value>& args)
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[0], &a_bytes)) return;
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[0])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_codec_decode_image_rgba(a_bytes, &out_val);
+  int32_t rc = forgeax_codec_decode_image_rgba(b_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "codec_decode_image_rgba"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1197,16 +1409,12 @@ void V8_codec_transcode_ktx2_sync(const v8::FunctionCallbackInfo<v8::Value>& arg
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[0], &a_bytes)) return;
-  std::string s_target_format;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_target_format.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_target_format{reinterpret_cast<const uint8_t*>(s_target_format.data()), s_target_format.size()};
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[0])) return;
+  Utf8SliceArg s_target_format;
+  if (!s_target_format.Extract(isolate, ctx, args[1])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_codec_transcode_ktx2_sync(a_bytes, a_target_format, &out_val);
+  int32_t rc = forgeax_codec_transcode_ktx2_sync(b_bytes.slice, s_target_format.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "codec_transcode_ktx2_sync"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1216,10 +1424,10 @@ void V8_codec_unpack_native_ktx2_sync(const v8::FunctionCallbackInfo<v8::Value>&
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[0], &a_bytes)) return;
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[0])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_codec_unpack_native_ktx2_sync(a_bytes, &out_val);
+  int32_t rc = forgeax_codec_unpack_native_ktx2_sync(b_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "codec_unpack_native_ktx2_sync"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1229,10 +1437,10 @@ void V8_codec_zstd_decompress_sync(const v8::FunctionCallbackInfo<v8::Value>& ar
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[0], &a_bytes)) return;
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[0])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_codec_zstd_decompress_sync(a_bytes, &out_val);
+  int32_t rc = forgeax_codec_zstd_decompress_sync(b_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "codec_zstd_decompress_sync"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1242,24 +1450,16 @@ void V8_codec_decode_meshopt_sync(const v8::FunctionCallbackInfo<v8::Value>& arg
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  uint32_t a_count = args[0]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_stride = args[1]->Uint32Value(ctx).FromMaybe(0);
-  ForgeaxByteSlice a_source{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_source)) return;
-  std::string s_mode;
-  if (!args[3]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[3]);
-    if (*utf8) s_mode.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_mode{reinterpret_cast<const uint8_t*>(s_mode.data()), s_mode.size()};
-  std::string s_filter;
-  if (!args[4]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[4]);
-    if (*utf8) s_filter.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_filter{reinterpret_cast<const uint8_t*>(s_filter.data()), s_filter.size()};
+  uint32_t a_count = FastToU32(ctx, args[0]);
+  uint32_t a_stride = FastToU32(ctx, args[1]);
+  ByteSliceArg b_source;
+  if (!b_source.Extract(isolate, args[2])) return;
+  Utf8SliceArg s_mode;
+  if (!s_mode.Extract(isolate, ctx, args[3])) return;
+  Utf8SliceArg s_filter;
+  if (!s_filter.Extract(isolate, ctx, args[4])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_codec_decode_meshopt_sync(a_count, a_stride, a_source, a_mode, a_filter, &out_val);
+  int32_t rc = forgeax_codec_decode_meshopt_sync(a_count, a_stride, b_source.slice, s_mode.slice, s_filter.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "codec_decode_meshopt_sync"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1269,16 +1469,12 @@ void V8_codec_decode_draco_sync(const v8::FunctionCallbackInfo<v8::Value>& args)
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[0], &a_bytes)) return;
-  std::string s_config_json;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_config_json.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_config_json{reinterpret_cast<const uint8_t*>(s_config_json.data()), s_config_json.size()};
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[0])) return;
+  Utf8SliceArg s_config_json;
+  if (!s_config_json.Extract(isolate, ctx, args[1])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_codec_decode_draco_sync(a_bytes, a_config_json, &out_val);
+  int32_t rc = forgeax_codec_decode_draco_sync(b_bytes.slice, s_config_json.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "codec_decode_draco_sync"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1288,15 +1484,11 @@ void V8_video_open(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_path;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_path.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_path{reinterpret_cast<const uint8_t*>(s_path.data()), s_path.size()};
+  Utf8SliceArg s_path;
+  if (!s_path.Extract(isolate, ctx, args[0])) return;
   uint8_t a_looping = args[1]->BooleanValue(isolate) ? 1u : 0u;
   uint64_t out_val = 0;
-  int32_t rc = forgeax_video_open(a_path, a_looping, &out_val);
+  int32_t rc = forgeax_video_open(s_path.slice, a_looping, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "video_open"); return; }
   args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
 }
@@ -1308,7 +1500,7 @@ void V8_video_poll(const v8::FunctionCallbackInfo<v8::Value>& args) {
   (void)ctx;
   uint64_t a_video = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_video)) return;
-  double a_time_ms = args[1]->NumberValue(ctx).FromMaybe(0.0);
+  double a_time_ms = FastToF64(ctx, args[1]);
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
   int32_t rc = forgeax_video_poll(a_video, a_time_ms, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "video_poll"); return; }
@@ -1322,11 +1514,11 @@ void V8_video_poll_into_texture(const v8::FunctionCallbackInfo<v8::Value>& args)
   (void)ctx;
   uint64_t a_video = 0;
   if (!ExtractU64(isolate, ctx, args[0], &a_video)) return;
-  double a_time_ms = args[1]->NumberValue(ctx).FromMaybe(0.0);
+  double a_time_ms = FastToF64(ctx, args[1]);
   uint64_t a_kernel = 0;
   if (!ExtractU64(isolate, ctx, args[2], &a_kernel)) return;
-  uint32_t a_tex_id = args[3]->Uint32Value(ctx).FromMaybe(0);
-  uint32_t a_revision = args[4]->Uint32Value(ctx).FromMaybe(0);
+  uint32_t a_tex_id = FastToU32(ctx, args[3]);
+  uint32_t a_revision = FastToU32(ctx, args[4]);
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
   int32_t rc = forgeax_video_poll_into_texture(a_video, a_time_ms, a_kernel, a_tex_id, a_revision, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "video_poll_into_texture"); return; }
@@ -1349,13 +1541,9 @@ void V8_io_mount_asset_root(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_path;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_path.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_path{reinterpret_cast<const uint8_t*>(s_path.data()), s_path.size()};
-  int32_t rc = forgeax_io_mount_asset_root(a_path);
+  Utf8SliceArg s_path;
+  if (!s_path.Extract(isolate, ctx, args[0])) return;
+  int32_t rc = forgeax_io_mount_asset_root(s_path.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_mount_asset_root"); return; }
 }
 
@@ -1364,13 +1552,9 @@ void V8_io_mount_data_root(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_path;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_path.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_path{reinterpret_cast<const uint8_t*>(s_path.data()), s_path.size()};
-  int32_t rc = forgeax_io_mount_data_root(a_path);
+  Utf8SliceArg s_path;
+  if (!s_path.Extract(isolate, ctx, args[0])) return;
+  int32_t rc = forgeax_io_mount_data_root(s_path.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_mount_data_root"); return; }
 }
 
@@ -1379,14 +1563,10 @@ void V8_io_read_asset(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_rel_path;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_rel_path.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_rel_path{reinterpret_cast<const uint8_t*>(s_rel_path.data()), s_rel_path.size()};
+  Utf8SliceArg s_rel_path;
+  if (!s_rel_path.Extract(isolate, ctx, args[0])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_io_read_asset(a_rel_path, &out_val);
+  int32_t rc = forgeax_io_read_asset(s_rel_path.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_read_asset"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1396,14 +1576,10 @@ void V8_io_asset_exists(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_rel_path;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_rel_path.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_rel_path{reinterpret_cast<const uint8_t*>(s_rel_path.data()), s_rel_path.size()};
+  Utf8SliceArg s_rel_path;
+  if (!s_rel_path.Extract(isolate, ctx, args[0])) return;
   uint8_t out_val = 0;
-  int32_t rc = forgeax_io_asset_exists(a_rel_path, &out_val);
+  int32_t rc = forgeax_io_asset_exists(s_rel_path.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_asset_exists"); return; }
   args.GetReturnValue().Set(v8::Boolean::New(isolate, out_val != 0));
 }
@@ -1413,14 +1589,10 @@ void V8_io_read_data(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_rel_path;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_rel_path.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_rel_path{reinterpret_cast<const uint8_t*>(s_rel_path.data()), s_rel_path.size()};
+  Utf8SliceArg s_rel_path;
+  if (!s_rel_path.Extract(isolate, ctx, args[0])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_io_read_data(a_rel_path, &out_val);
+  int32_t rc = forgeax_io_read_data(s_rel_path.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_read_data"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1430,15 +1602,11 @@ void V8_io_write_data_atomic(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_rel_path;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_rel_path.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_rel_path{reinterpret_cast<const uint8_t*>(s_rel_path.data()), s_rel_path.size()};
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[1], &a_bytes)) return;
-  int32_t rc = forgeax_io_write_data_atomic(a_rel_path, a_bytes);
+  Utf8SliceArg s_rel_path;
+  if (!s_rel_path.Extract(isolate, ctx, args[0])) return;
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[1])) return;
+  int32_t rc = forgeax_io_write_data_atomic(s_rel_path.slice, b_bytes.slice);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_write_data_atomic"); return; }
 }
 
@@ -1447,14 +1615,10 @@ void V8_io_delete_data(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_rel_path;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_rel_path.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_rel_path{reinterpret_cast<const uint8_t*>(s_rel_path.data()), s_rel_path.size()};
+  Utf8SliceArg s_rel_path;
+  if (!s_rel_path.Extract(isolate, ctx, args[0])) return;
   uint8_t out_val = 0;
-  int32_t rc = forgeax_io_delete_data(a_rel_path, &out_val);
+  int32_t rc = forgeax_io_delete_data(s_rel_path.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_delete_data"); return; }
   args.GetReturnValue().Set(v8::Boolean::New(isolate, out_val != 0));
 }
@@ -1464,14 +1628,10 @@ void V8_io_list_data_json(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_rel_dir;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_rel_dir.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_rel_dir{reinterpret_cast<const uint8_t*>(s_rel_dir.data()), s_rel_dir.size()};
+  Utf8SliceArg s_rel_dir;
+  if (!s_rel_dir.Extract(isolate, ctx, args[0])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_io_list_data_json(a_rel_dir, &out_val);
+  int32_t rc = forgeax_io_list_data_json(s_rel_dir.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_list_data_json"); return; }
   v8::Local<v8::String> js_str = v8::String::Empty(isolate);
   if (out_val.ptr && out_val.len > 0) {
@@ -1486,10 +1646,10 @@ void V8_io_gzip_compress(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[0], &a_bytes)) return;
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[0])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_io_gzip_compress(a_bytes, &out_val);
+  int32_t rc = forgeax_io_gzip_compress(b_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_gzip_compress"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1499,10 +1659,10 @@ void V8_io_gzip_decompress(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  ForgeaxByteSlice a_bytes{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[0], &a_bytes)) return;
+  ByteSliceArg b_bytes;
+  if (!b_bytes.Extract(isolate, args[0])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_io_gzip_decompress(a_bytes, &out_val);
+  int32_t rc = forgeax_io_gzip_decompress(b_bytes.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "io_gzip_decompress"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1512,14 +1672,10 @@ void V8_ext_load_library(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_path;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_path.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_path{reinterpret_cast<const uint8_t*>(s_path.data()), s_path.size()};
+  Utf8SliceArg s_path;
+  if (!s_path.Extract(isolate, ctx, args[0])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_ext_load_library(a_path, &out_val);
+  int32_t rc = forgeax_ext_load_library(s_path.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "ext_load_library"); return; }
   v8::Local<v8::String> js_str = v8::String::Empty(isolate);
   if (out_val.ptr && out_val.len > 0) {
@@ -1550,14 +1706,10 @@ void V8_ext_has(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_name;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_name.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_name{reinterpret_cast<const uint8_t*>(s_name.data()), s_name.size()};
+  Utf8SliceArg s_name;
+  if (!s_name.Extract(isolate, ctx, args[0])) return;
   uint8_t out_val = 0;
-  int32_t rc = forgeax_ext_has(a_name, &out_val);
+  int32_t rc = forgeax_ext_has(s_name.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "ext_has"); return; }
   args.GetReturnValue().Set(v8::Boolean::New(isolate, out_val != 0));
 }
@@ -1567,22 +1719,14 @@ void V8_ext_invoke(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_name;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_name.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_name{reinterpret_cast<const uint8_t*>(s_name.data()), s_name.size()};
-  std::string s_method;
-  if (!args[1]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[1]);
-    if (*utf8) s_method.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_method{reinterpret_cast<const uint8_t*>(s_method.data()), s_method.size()};
-  ForgeaxByteSlice a_payload{nullptr, 0};
-  if (!ExtractByteSlice(isolate, args[2], &a_payload)) return;
+  Utf8SliceArg s_name;
+  if (!s_name.Extract(isolate, ctx, args[0])) return;
+  Utf8SliceArg s_method;
+  if (!s_method.Extract(isolate, ctx, args[1])) return;
+  ByteSliceArg b_payload;
+  if (!b_payload.Extract(isolate, args[2])) return;
   ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
-  int32_t rc = forgeax_ext_invoke(a_name, a_method, a_payload, &out_val);
+  int32_t rc = forgeax_ext_invoke(s_name.slice, s_method.slice, b_payload.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "ext_invoke"); return; }
   args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
 }
@@ -1592,16 +1736,154 @@ void V8_ext_unregister(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::HandleScope scope(isolate);
   v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
   (void)ctx;
-  std::string s_name;
-  if (!args[0]->IsNullOrUndefined()) {
-    v8::String::Utf8Value utf8(isolate, args[0]);
-    if (*utf8) s_name.assign(*utf8, static_cast<size_t>(utf8.length()));
-  }
-  ForgeaxByteSlice a_name{reinterpret_cast<const uint8_t*>(s_name.data()), s_name.size()};
+  Utf8SliceArg s_name;
+  if (!s_name.Extract(isolate, ctx, args[0])) return;
   uint8_t out_val = 0;
-  int32_t rc = forgeax_ext_unregister(a_name, &out_val);
+  int32_t rc = forgeax_ext_unregister(s_name.slice, &out_val);
   if (rc != 0) { ThrowLastNativeError(isolate, "ext_unregister"); return; }
   args.GetReturnValue().Set(v8::Boolean::New(isolate, out_val != 0));
+}
+
+void V8_xr_probe_capabilities_json(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_xr_probe_capabilities_json(&out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_probe_capabilities_json"); return; }
+  v8::Local<v8::String> js_str = v8::String::Empty(isolate);
+  if (out_val.ptr && out_val.len > 0) {
+    js_str = v8::String::NewFromUtf8(isolate, reinterpret_cast<const char*>(out_val.ptr), v8::NewStringType::kNormal, static_cast<int>(out_val.len)).ToLocalChecked();
+  }
+  if (out_val.release_ctx) forgeax_native_bytes_release(out_val.release_ctx);
+  args.GetReturnValue().Set(js_str);
+}
+
+void V8_xr_session_create(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  Utf8SliceArg s_config_json;
+  if (!s_config_json.Extract(isolate, ctx, args[0])) return;
+  uint64_t out_val = 0;
+  int32_t rc = forgeax_xr_session_create(s_config_json.slice, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_session_create"); return; }
+  args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_xr_session_dispose(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_session = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_session)) return;
+  int32_t rc = forgeax_xr_session_dispose(a_session);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_session_dispose"); return; }
+}
+
+void V8_xr_wait_and_poll_frame_fxr1(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_session = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_session)) return;
+  ForgeaxOwnedBytes out_val{nullptr, 0, nullptr};
+  int32_t rc = forgeax_xr_wait_and_poll_frame_fxr1(a_session, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_wait_and_poll_frame_fxr1"); return; }
+  args.GetReturnValue().Set(WrapOwnedBytesZeroCopy(isolate, out_val));
+}
+
+void V8_xr_submit_frame_fxs1(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_session = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_session)) return;
+  ByteSliceArg b_submit_bytes;
+  if (!b_submit_bytes.Extract(isolate, args[1])) return;
+  uint32_t out_val = 0;
+  int32_t rc = forgeax_xr_submit_frame_fxs1(a_session, b_submit_bytes.slice, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_submit_frame_fxs1"); return; }
+  args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_xr_set_reference_space(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_session = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_session)) return;
+  uint32_t a_space_kind = FastToU32(ctx, args[1]);
+  uint32_t out_val = 0;
+  int32_t rc = forgeax_xr_set_reference_space(a_session, a_space_kind, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_set_reference_space"); return; }
+  args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_xr_set_passthrough(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_session = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_session)) return;
+  uint8_t a_enabled = args[1]->BooleanValue(isolate) ? 1u : 0u;
+  uint32_t out_val = 0;
+  int32_t rc = forgeax_xr_set_passthrough(a_session, a_enabled, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_set_passthrough"); return; }
+  args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_xr_trigger_haptics(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_session = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_session)) return;
+  uint32_t a_hand = FastToU32(ctx, args[1]);
+  double a_amplitude = FastToF64(ctx, args[2]);
+  uint64_t a_duration_ns = 0;
+  if (!ExtractU64(isolate, ctx, args[3], &a_duration_ns)) return;
+  double a_frequency_hz = FastToF64(ctx, args[4]);
+  uint32_t out_val = 0;
+  int32_t rc = forgeax_xr_trigger_haptics(a_session, a_hand, a_amplitude, a_duration_ns, a_frequency_hz, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_trigger_haptics"); return; }
+  args.GetReturnValue().Set(v8::Integer::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_xr_ui_layer_create(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_session = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_session)) return;
+  uint32_t a_width = FastToU32(ctx, args[1]);
+  uint32_t a_height = FastToU32(ctx, args[2]);
+  uint64_t out_val = 0;
+  int32_t rc = forgeax_xr_ui_layer_create(a_session, a_width, a_height, &out_val);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_ui_layer_create"); return; }
+  args.GetReturnValue().Set(v8::BigInt::NewFromUnsigned(isolate, out_val));
+}
+
+void V8_xr_ui_layer_destroy(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  (void)ctx;
+  uint64_t a_session = 0;
+  if (!ExtractU64(isolate, ctx, args[0], &a_session)) return;
+  uint64_t a_layer = 0;
+  if (!ExtractU64(isolate, ctx, args[1], &a_layer)) return;
+  int32_t rc = forgeax_xr_ui_layer_destroy(a_session, a_layer);
+  if (rc != 0) { ThrowLastNativeError(isolate, "xr_ui_layer_destroy"); return; }
 }
 
 }  // namespace
@@ -1679,6 +1961,21 @@ bool InstallGeneratedBindings(v8::Isolate* isolate, v8::Local<v8::Context> conte
   if (!is_worker && !bind("uiDispose", V8_ui_dispose)) return false;
   if (!is_worker && !bind("uiAddFont", V8_ui_add_font)) return false;
   if (!is_worker && !bind("uiResourceResponse", V8_ui_resource_response)) return false;
+  if (!is_worker && !bind("uiBatchGeometry", V8_ui_batch_geometry)) return false;
+  if (!is_worker && !bind("uiLayoutVersion", V8_ui_layout_version)) return false;
+  if (!is_worker && !bind("uiRect", V8_ui_rect)) return false;
+  if (!is_worker && !bind("uiScrollMetrics", V8_ui_scroll_metrics)) return false;
+  if (!is_worker && !bind("uiHit", V8_ui_hit)) return false;
+  if (!is_worker && !bind("uiFocused", V8_ui_focused)) return false;
+  if (!is_worker && !bind("uiActiveModal", V8_ui_active_modal)) return false;
+  if (!is_worker && !bind("uiCanFocus", V8_ui_can_focus)) return false;
+  if (!is_worker && !bind("uiTouchPanAxes", V8_ui_touch_pan_axes)) return false;
+  if (!is_worker && !bind("uiHasDetachedCandidates", V8_ui_has_detached_candidates)) return false;
+  if (!is_worker && !bind("uiCollectDetached", V8_ui_collect_detached)) return false;
+  if (!is_worker && !bind("uiQuerySelectorAll", V8_ui_query_selector_all)) return false;
+  if (!is_worker && !bind("uiMatchesSelector", V8_ui_matches_selector)) return false;
+  if (!is_worker && !bind("uiNeedsClockTick", V8_ui_needs_clock_tick)) return false;
+  if (!is_worker && !bind("uiNextAnimationWakeMs", V8_ui_next_animation_wake_ms)) return false;
   if (!is_worker && !bind("uiApplyMutations", V8_ui_apply_mutations)) return false;
   if (!is_worker && !bind("uiQueryJson", V8_ui_query_json)) return false;
   if (!is_worker && !bind("uiPaintRgba", V8_ui_paint_rgba)) return false;
@@ -1710,6 +2007,16 @@ bool InstallGeneratedBindings(v8::Isolate* isolate, v8::Local<v8::Context> conte
   if (!bind("extHas", V8_ext_has)) return false;
   if (!bind("extInvoke", V8_ext_invoke)) return false;
   if (!is_worker && !bind("extUnregister", V8_ext_unregister)) return false;
+  if (!is_worker && !bind("xrProbeCapabilitiesJson", V8_xr_probe_capabilities_json)) return false;
+  if (!is_worker && !bind("xrSessionCreate", V8_xr_session_create)) return false;
+  if (!is_worker && !bind("xrSessionDispose", V8_xr_session_dispose)) return false;
+  if (!is_worker && !bind("xrWaitAndPollFrameFxr1", V8_xr_wait_and_poll_frame_fxr1)) return false;
+  if (!is_worker && !bind("xrSubmitFrameFxs1", V8_xr_submit_frame_fxs1)) return false;
+  if (!is_worker && !bind("xrSetReferenceSpace", V8_xr_set_reference_space)) return false;
+  if (!is_worker && !bind("xrSetPassthrough", V8_xr_set_passthrough)) return false;
+  if (!is_worker && !bind("xrTriggerHaptics", V8_xr_trigger_haptics)) return false;
+  if (!is_worker && !bind("xrUiLayerCreate", V8_xr_ui_layer_create)) return false;
+  if (!is_worker && !bind("xrUiLayerDestroy", V8_xr_ui_layer_destroy)) return false;
   return true;
 }
 

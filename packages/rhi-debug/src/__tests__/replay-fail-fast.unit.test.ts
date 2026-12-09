@@ -1,7 +1,7 @@
 import { type RhiDevice, RhiError, type RhiQueue } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { err } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import type { Tape } from '../protocol/types';
 import type { ReplayBackend } from '../replay/session';
 import { openReplay } from '../replay/session';

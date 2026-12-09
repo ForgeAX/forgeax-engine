@@ -144,8 +144,9 @@ function resolveVignetteParams(camera: KernelStandardCameraInput): {
 function writeBarrelAndLutParams(
   out: Float32Array,
   fx: KernelStandardCameraInput['outputEffects'],
+  hasDedicatedBarrelPass: boolean,
 ): void {
-  const bd = fx?.barrelDistortion;
+  const bd = hasDedicatedBarrelPass ? undefined : fx?.barrelDistortion;
   out[28] = bd !== undefined ? bd.strength : 0;
   out[29] = bd !== undefined ? bd.centerX : 0.5;
   out[30] = bd !== undefined ? bd.centerY : 0.5;
@@ -163,6 +164,7 @@ function writeVignetteGrainAndGrade(
   outputColorSpace?: 'srgb' | 'display-p3' | undefined,
   propagateAlpha = false,
   whitePoint?: number | undefined,
+  hasDedicatedBarrelPass = false,
 ): void {
   const vc = fx?.vignetteColor;
   out[16] = vc !== undefined ? vc[0] : 0;
@@ -183,9 +185,43 @@ function writeVignetteGrainAndGrade(
   out[24] = st !== undefined ? st[0] : 0;
   out[25] = st !== undefined ? st[1] : 0;
   out[26] = st !== undefined ? st[2] : 0;
-  out[27] = wp * wp;
+  // Pass whitePoint directly into `@forgeax/engine-shader` `tone-mapping.wgsl` `mapTone` (#5709).
+  out[27] = wp;
 
-  writeBarrelAndLutParams(out, fx);
+  writeBarrelAndLutParams(out, fx, hasDedicatedBarrelPass);
+  if (hasDedicatedBarrelPass && propagateAlpha) {
+    out[35] = 1;
+  }
+}
+
+export function cameraPropagatesSceneAlpha(camera: KernelStandardCameraInput): boolean {
+  const fx = camera.outputEffects;
+  const clearAlpha = camera.clearColor?.[3] ?? 1.0;
+  const hasDedicatedBarrelPass =
+    Math.abs(camera.barrelDistortion?.strength ?? camera.barrelDistortionStrength ?? 0) > 1e-6;
+  // Preserve alpha when the caller explicitly requests straight-alpha output (ECS post chain),
+  // routes through the linear-LDR barrel chain, or clears with alpha < 1.0.
+  return (
+    hasDedicatedBarrelPass ||
+    fx?.propagateAlpha === true ||
+    fx?.straightAlphaOutput === true ||
+    (Number.isFinite(clearAlpha) && clearAlpha < 0.999)
+  );
+}
+
+/**
+ * Packed `rg11b10ufloat` carries no alpha channel (sampling `.a` always yields `1.0`) and is
+ * unsigned (cannot represent out-of-sRGB Display P3 values). Require `rgba16float` whenever
+ * the scene clears with alpha < 1.0, explicitly requests scene alpha propagation, or targets
+ * Display P3 output. Opaque `straightAlphaOutput` ECS cameras still have scene alpha = 1.0 and
+ * keep packed `rg11b10ufloat`.
+ */
+export function supportsPackedSceneHdrFormat(camera: KernelStandardCameraInput): boolean {
+  const clearAlpha = camera.clearColor?.[3] ?? 1.0;
+  const needsSceneAlpha =
+    camera.outputEffects?.propagateAlpha === true ||
+    (Number.isFinite(clearAlpha) && clearAlpha < 0.999);
+  return !needsSceneAlpha && camera.outputColorSpace !== 'display-p3';
 }
 
 export function packTonemapOutputUbo(
@@ -196,13 +232,9 @@ export function packTonemapOutputUbo(
 ): void {
   const fx = camera.outputEffects;
   const vig = resolveVignetteParams(camera);
-  const clearAlpha = camera.clearColor?.[3] ?? 1.0;
-  // Preserve alpha when the caller explicitly requests straight-alpha output (ECS post chain)
-  // or clears with alpha < 1.0; otherwise force opaque backbuffer alpha = 1.0 (UE FLAG_ALPHA_CHANNEL).
-  const propagateAlpha =
-    fx?.propagateAlpha === true ||
-    fx?.straightAlphaOutput === true ||
-    (Number.isFinite(clearAlpha) && clearAlpha < 0.999);
+  const hasDedicatedBarrelPass =
+    Math.abs(camera.barrelDistortion?.strength ?? camera.barrelDistortionStrength ?? 0) > 1e-6;
+  const propagateAlpha = cameraPropagatesSceneAlpha(camera);
 
   out[0] = tonemapCode;
   out[1] = vig.intensity;
@@ -213,5 +245,12 @@ export function packTonemapOutputUbo(
   out[7] = vig.radius;
   out[11] = fx?.saturation ?? 1.0;
   out[15] = fx?.contrast ?? 0.0;
-  writeVignetteGrainAndGrade(out, fx, camera.outputColorSpace, propagateAlpha, camera.whitePoint);
+  writeVignetteGrainAndGrade(
+    out,
+    fx,
+    camera.outputColorSpace,
+    propagateAlpha,
+    camera.whitePoint,
+    hasDedicatedBarrelPass,
+  );
 }

@@ -24,6 +24,7 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "examples",
     "README.md",
     "RELEASING.md",
     "LICENSE"
@@ -81,9 +82,6 @@
     "@forgeax/engine-render-kernel": "workspace:*",
     "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-null": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
-    "@forgeax/engine-rhi-wgpu": "workspace:*",
     "@forgeax/engine-rhi-wgpu-native": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
@@ -104,7 +102,8 @@
     "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@forgeax/engine-water": "workspace:*",
-    "@forgeax/engine-wgpu-wasm": "workspace:*"
+    "@forgeax/engine-wgpu-wasm": "workspace:*",
+    "@forgeax/engine-xr": "workspace:*"
   },
   "forgeax": {
     "metrics": {

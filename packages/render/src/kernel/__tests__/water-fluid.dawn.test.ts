@@ -7,8 +7,6 @@ import { World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { Collider } from '@forgeax/engine-physics';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import {
   propagateTransforms,
   Transform,
@@ -34,6 +32,7 @@ import { DirectionalLight } from '../../components/directional-light';
 import { samplerContribution } from '../../index';
 import { Materials } from '../../materials';
 import { KernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 
 const GRID = 64;
 const EXTENT_M = 24;
@@ -193,6 +192,8 @@ async function zoneWater() {
     asset: zone,
     worldMatrixM: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
   };
+  /** The Zones in the rendered view; emptied to retire the Zone's capture. */
+  const zones = [liveZone];
   const outputByGuid = new Map(
     Object.entries(packed).map(([key, asset]) => [
       AssetGuid.format(AssetGuid.derive(packageId, key)).toLowerCase(),
@@ -200,7 +201,7 @@ async function zoneWater() {
     ]),
   );
   const water = new WaterSystem(
-    (guid) => (guid === zoneGuid ? liveZone : undefined),
+    (guid) => zones.find((zone) => zone.guid === guid),
     (asset) =>
       ['waterInfoMeshGuid', 'dilatedWaterInfoMeshGuid', 'visibleMeshGuid'].flatMap((field) => {
         const guid = asset[field as keyof typeof asset] as string | undefined;
@@ -217,7 +218,7 @@ async function zoneWater() {
               },
             ];
       }),
-    () => [liveZone],
+    () => zones,
   );
   const lake = water.mountBody('lake', '1', packed.body as WaterBodyAsset).unwrap();
   water
@@ -226,7 +227,7 @@ async function zoneWater() {
       digest: 'water-fluid-zone-geometry',
     })
     .unwrap();
-  return { water, zoneGuid };
+  return { water, zoneGuid, zones };
 }
 
 function oceanAsset(): WaterBodyAsset {
@@ -312,14 +313,7 @@ function measure(pixels: Uint8Array) {
 }
 
 async function createScene(options: { slopingBed?: boolean; zone?: boolean } = {}) {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',
@@ -443,6 +437,10 @@ async function createScene(options: { slopingBed?: boolean; zone?: boolean } = {
     water,
     instance,
     body: Number(body),
+    /** Takes the Zone out of the rendered view, which retires its WaterInfo capture. */
+    retireZone() {
+      zoned?.zones.splice(0);
+    },
     /** Renders up to the frame before `count`, so the next frame is at the same time as its peer's. */
     async catchUp(count: number) {
       while (frames < count - 1) await this.frame();
@@ -764,6 +762,64 @@ describe('water fluid shallow solver [dawn]', () => {
     }
   }, 120_000);
 
+  it('carries a wave over a sloping bed the same whether or not its grid moves', async () => {
+    const still = await createScene({ slopingBed: true });
+    const moving = await createScene({ slopingBed: true });
+    const heights = (pixels: Uint8Array | undefined) => {
+      const halves = new Uint16Array(
+        (pixels as Uint8Array).buffer,
+        (pixels as Uint8Array).byteOffset,
+        (pixels as Uint8Array).byteLength >> 1,
+      );
+      return (x: number, y: number) => halfToFloat(halves[(y * GRID + x) * 4] ?? 0);
+    };
+    const SHIFT = 8;
+    try {
+      const shallowRecipe = shallow({ terrainMode: 'water-info' });
+      for (const scene of [still, moving]) {
+        scene.water.fluid.reconcile([scene.instance({ recipe: shallowRecipe })]).unwrap();
+        for (let index = 0; index < 200; index++) await scene.frame();
+        // In the deep end, 7 m from the shoreline.
+        scene.water.fluid.enqueueImpulse('fluid', { ...drop, positionM: [-3, 0, 0] }).unwrap();
+      }
+      // 0.1 m per frame towards the shore: 30 frames carry the grid 3 m, 8 texels.
+      for (let index = 1; index <= 30; index++) {
+        moving.water.fluid
+          .reconcile([moving.instance({ recipe: shallowRecipe, centerM: [index * 0.1, 0, 0] })])
+          .unwrap();
+        await moving.frame();
+        await still.frame();
+      }
+      const a = heights((await still.frame(true))?.fieldPixels);
+      const b = heights((await moving.frame(true))?.fieldPixels);
+      expect(moving.host.waterFluidField(moving.body)?.centerXZ).toEqual([3, 0]);
+      let wave = 0;
+      let moved = 0;
+      let differ = 0;
+      let dry = 0;
+      for (let y = 0; y < GRID; y++)
+        for (let x = 0; x < GRID - SHIFT; x++) {
+          // The moved grid's column x is the still grid's column x + SHIFT in the world.
+          wave = Math.max(wave, Math.abs(a(x + SHIFT, y)));
+          moved = Math.max(moved, Math.abs(b(x, y)));
+          differ = Math.max(differ, Math.abs(b(x, y) - a(x + SHIFT, y)));
+          if (x + SHIFT >= RIGHT_FROM) dry = Math.max(dry, Math.abs(b(x, y)));
+        }
+      const report = JSON.stringify({ wave, moved, differ, dry });
+      // The wave is in both fields, at the same place in the world and the same height.
+      expect(wave, report).toBeGreaterThan(0.04);
+      expect(moved, report).toBeGreaterThan(0.04);
+      expect(differ, report).toBeLessThan(1e-3);
+      // Bed more than 0.5 m above the level stays dry under the moved grid.
+      expect(dry, report).toBe(0);
+      for (const scene of [still, moving])
+        expect(scene.host.inspectWaterFluid().issues).toEqual([]);
+    } finally {
+      still.dispose();
+      moving.dispose();
+    }
+  }, 120_000);
+
   it("takes the bed from the captured WaterInfo of the body's Zone", async () => {
     const baked = await createScene({ slopingBed: true });
     const captured = await createScene({ slopingBed: true, zone: true });
@@ -812,6 +868,56 @@ describe('water fluid shallow solver [dawn]', () => {
     } finally {
       baked.dispose();
       captured.dispose();
+    }
+  }, 120_000);
+
+  it('keeps the shore dry through the frame a Zone capture is retired', async () => {
+    const scene = await createScene({ slopingBed: true, zone: true });
+    // Largest height in columns from `from` on, read from the half-float field.
+    const beyond = (pixels: Uint8Array | undefined, from: number): number => {
+      if (pixels === undefined) return Number.NaN;
+      const halves = new Uint16Array(pixels.buffer, pixels.byteOffset, pixels.byteLength >> 1);
+      let max = 0;
+      for (let y = 0; y < GRID; y++)
+        for (let x = from; x < GRID; x++)
+          max = Math.max(max, Math.abs(halfToFloat(halves[(y * GRID + x) * 4] ?? 0)));
+      return max;
+    };
+    try {
+      scene.water.fluid
+        .reconcile([scene.instance({ recipe: shallow({ terrainMode: 'water-info' }) })])
+        .unwrap();
+      for (let index = 0; index < 200; index++) await scene.frame();
+      expect(scene.host.inspectWaterInfo()).toMatchObject({ active: true, bedReaders: 2 });
+      // A drop 2 m from the shoreline (the bed meets the level at x = 4 m, column 43).
+      scene.water.fluid.enqueueImpulse('fluid', { ...drop, positionM: [2, 0, 0] }).unwrap();
+      const restarts = scene.host.inspectWaterFluid().feature?.restarts;
+      let wave = 0;
+      for (let index = 0; index < 30; index++) {
+        const read = await scene.frame(true);
+        wave = beyond(read?.fieldPixels, 40);
+        expect(beyond(read?.fieldPixels, 44)).toBe(0);
+      }
+      // The wave stands at the shoreline when the capture goes.
+      expect(wave).toBeGreaterThan(0.04);
+
+      // The Zone leaves the view: its capture is retired and the body's own bake takes over.
+      // The solver has no bed in the frame between; the dry shore must stay dry through it
+      // and the wave must carry on without a jump or a restart.
+      scene.retireZone();
+      for (let index = 0; index < 12; index++) {
+        const read = await scene.frame(true);
+        const now = beyond(read?.fieldPixels, 40);
+        expect(beyond(read?.fieldPixels, 44), `frame ${index}`).toBe(0);
+        expect(Math.abs(now - wave), `frame ${index}`).toBeLessThan(0.005);
+        wave = now;
+      }
+      expect(scene.host.inspectWaterInfo()).toMatchObject({ active: false, bedReaders: 0 });
+      const fluid = scene.host.inspectWaterFluid();
+      expect(fluid.issues).toEqual([]);
+      expect(fluid.feature?.restarts).toBe(restarts);
+    } finally {
+      scene.dispose();
     }
   }, 120_000);
 });

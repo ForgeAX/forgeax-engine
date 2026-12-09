@@ -1,5 +1,5 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import { attachRecorder } from '../recorder/session';
 
 describe('capture-owned pipeline reference', () => {

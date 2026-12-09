@@ -1,6 +1,46 @@
 import { deriveVertexCount, deriveVertexLayoutProjection } from '@forgeax/engine-geometry';
 import { textureViewSource } from '@forgeax/engine-preview';
-import { type Asset, isMaterialTextureParameterType, type MeshAsset } from '@forgeax/engine-types';
+import {
+  type Asset,
+  isMaterialTextureParameterType,
+  type MaterialDomain,
+  type MeshAsset,
+} from '@forgeax/engine-types';
+
+const MATERIAL_DOMAINS: ReadonlySet<MaterialDomain> = new Set([
+  'surface',
+  'decal',
+  'light-function',
+  'volume',
+  'post-process',
+]);
+
+function isMaterialDomainValue(value: unknown): value is MaterialDomain {
+  return typeof value === 'string' && MATERIAL_DOMAINS.has(value as MaterialDomain);
+}
+
+/** Resolve the effective MaterialDomain from a material payload (walking parent chain when readable). */
+export function resolveMaterialDomainFromPayload(
+  payload: unknown,
+  readParent?: (parent: string | number) => unknown,
+): MaterialDomain {
+  let current = payload;
+  for (let depth = 0; depth < 16 && current && typeof current === 'object'; depth += 1) {
+    const record = current as Record<string, unknown>;
+    if (isMaterialDomainValue(record.domain)) return record.domain;
+    if (record.lightFunction !== undefined) return 'light-function';
+    const cooked = record.cooked as { resolved?: { domain?: unknown } } | undefined;
+    if (isMaterialDomainValue(cooked?.resolved?.domain)) return cooked.resolved.domain;
+    if (record.parent === undefined) return 'surface';
+    if (
+      readParent === undefined ||
+      (typeof record.parent !== 'number' && typeof record.parent !== 'string')
+    )
+      return 'surface';
+    current = readParent(record.parent);
+  }
+  return 'surface';
+}
 
 export interface WorkspaceMeshFacts extends Readonly<Record<string, unknown>> {
   readonly kind: 'mesh';
@@ -36,6 +76,7 @@ export interface WorkspaceTextureFacts extends Readonly<Record<string, unknown>>
 
 export interface WorkspaceMaterialFacts extends Readonly<Record<string, unknown>> {
   readonly kind: 'material';
+  readonly materialDomain: MaterialDomain;
   readonly passCount: number | null;
   readonly parameterCount: number | null;
   readonly textureParameterCount: number | null;
@@ -114,7 +155,10 @@ export function workspaceMeshTriangles(mesh: MeshAsset, visit?: TriangleVisitor)
 }
 
 /** Detached, bounded facts from the payload retained by the preview owner. */
-export function workspaceAssetFacts(payload: Asset): EngineWorkspaceAssetFacts | undefined {
+export function workspaceAssetFacts(
+  payload: Asset,
+  options?: { readonly materialDomain?: MaterialDomain },
+): EngineWorkspaceAssetFacts | undefined {
   if (payload.kind === 'mesh') return workspaceMeshFacts(payload);
   if (payload.kind === 'texture-generator')
     return {
@@ -139,6 +183,7 @@ export function workspaceAssetFacts(payload: Asset): EngineWorkspaceAssetFacts |
   if (payload.kind === 'material')
     return {
       kind: 'material',
+      materialDomain: options?.materialDomain ?? resolveMaterialDomainFromPayload(payload),
       passCount: payload.passes?.length ?? null,
       parameterCount: payload.parameters?.length ?? null,
       textureParameterCount:

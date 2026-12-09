@@ -1,7 +1,6 @@
 //! ForgeAX RenderKernel Core (backend-agnostic Rust core compiled to both wasm32 and native).
 
 pub mod arena;
-pub mod batch_accel;
 pub mod cull;
 pub mod draw_list;
 pub mod handles;
@@ -79,6 +78,10 @@ pub struct RenderKernelCore {
     pub resolved_phys_cmds: Vec<u32>,
     pub submitted_bitmap: Vec<u32>,
     pub draw_instance_rows: Vec<u32>,
+    /// Instance-row slots of the last planned frame's occlusion candidates: base, count.
+    pub occlusion_slots: [u32; 2],
+    /// Indirect arguments and slot-to-draw table of the last planned frame's occluded draws.
+    pub occlusion_draws: draw_list::OcclusionDraws,
     pub(crate) draw_items_scratch: Vec<DrawItem>,
     pub active_frame_id: Option<u64>,
     pub surface_width: u32,
@@ -103,6 +106,8 @@ impl RenderKernelCore {
             resolved_phys_cmds: Vec::with_capacity(8192),
             submitted_bitmap: Vec::with_capacity(128),
             draw_instance_rows: Vec::with_capacity(4096),
+            occlusion_slots: [0, 0],
+            occlusion_draws: draw_list::OcclusionDraws::default(),
             draw_items_scratch: Vec::with_capacity(2048),
             active_frame_id: None,
             surface_width: 1,
@@ -305,6 +310,12 @@ impl RenderKernelCore {
         Ok(())
     }
 
+    /// Closes the active frame without planning or submitting it. The next `begin_frame`
+    /// starts clean; a host uses this when it rejects a frame before its submit.
+    pub fn abandon_frame(&mut self) {
+        self.active_frame_id = None;
+    }
+
     pub fn cull(&mut self, params: &CullParams) -> Result<&CullRecord, KernelCoreError> {
         if self.active_frame_id.is_none() {
             return Err(KernelCoreError::FrameNotActive);
@@ -335,7 +346,9 @@ impl RenderKernelCore {
             &mut self.resolved_phys_cmds,
             &mut self.submitted_bitmap,
             &mut self.draw_instance_rows,
+            &mut self.occlusion_draws,
         )?;
+        self.occlusion_slots = stats.occlusion_slots;
         Ok(stats)
     }
 
@@ -568,6 +581,182 @@ mod tests {
         assert_eq!(stats.pool_allocations, 1);
         assert!(core.resolved_phys_cmds.iter().any(|&w| (w & 0xFFFF) as u16 == PHYS_ENSURE_POOL_TEX));
         assert!(core.resolved_phys_cmds.iter().any(|&w| (w & 0xFFFF) as u16 == PHYS_DRAW_INDEXED));
+    }
+
+    #[test]
+    fn transient_pool_recycles_swapchain_slots_on_resize_and_preserves_offscreen_isolation() {
+        use crate::planner::{CMD_DEF_BINDING_SET, PHYS_RETIRE_POOL_TEX, TEMP_TEXTURE_TAG_BIT};
+
+        let mut core = RenderKernelCore::new();
+        let build_frame = |width: u32, height: u32, temp_count: u32, to_swapchain: bool| -> Vec<u32> {
+            let mut cmds = Vec::new();
+            for i in 0..temp_count {
+                let tid = TEMP_TEXTURE_TAG_BIT | (i + 1);
+                cmds.extend_from_slice(&[
+                    cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
+                    tid,
+                    5 | (1 << 8), // rgba16float, 1x
+                    width,
+                    height,
+                    1 | (1 << 16),
+                    0x14, // RENDER_ATTACHMENT | TEXTURE_BINDING
+                ]);
+            }
+            for i in 0..temp_count {
+                let tid = TEMP_TEXTURE_TAG_BIT | (i + 1);
+                // Keep all temps overlapping in pass 0 (separate attachments) so each gets its own slot.
+                cmds.extend_from_slice(&[
+                    cmd_header(CMD_BEGIN_RENDER_PASS, 11),
+                    i,
+                    1,
+                    tid,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
+                // Reference temp 0 in later passes so temp 0 stays live across all passes.
+                if i > 0 {
+                    cmds.extend_from_slice(&[
+                        cmd_header(CMD_DEF_BINDING_SET, 6),
+                        i,
+                        1,
+                        0, // kind=0 texture, binding=0
+                        TEMP_TEXTURE_TAG_BIT | 1,
+                        0,
+                    ]);
+                }
+                cmds.push(cmd_header(CMD_END_RENDER_PASS, 1));
+            }
+            if to_swapchain {
+                cmds.extend_from_slice(&[
+                    cmd_header(CMD_BEGIN_RENDER_PASS, 11),
+                    99,
+                    1,
+                    crate::pso::SURFACE_SWAPCHAIN_HANDLE,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]);
+                for i in 0..temp_count {
+                    cmds.extend_from_slice(&[
+                        cmd_header(CMD_DEF_BINDING_SET, 6),
+                        100 + i,
+                        1,
+                        0,
+                        TEMP_TEXTURE_TAG_BIT | (i + 1),
+                        0,
+                    ]);
+                }
+                cmds.push(cmd_header(CMD_END_RENDER_PASS, 1));
+            }
+            cmds
+        };
+
+        let extract_pool_ops = |phys: &[u32]| -> (Vec<(u32, u32, u32)>, Vec<u32>) {
+            let mut ensures = Vec::new();
+            let mut retires = Vec::new();
+            let mut c = 0usize;
+            while c < phys.len() {
+                let hdr = phys[c];
+                let op = (hdr & 0xFFFF) as u16;
+                let len = (hdr >> 16) as usize;
+                if op == PHYS_ENSURE_POOL_TEX && len >= 7 {
+                    ensures.push((phys[c + 1], phys[c + 3], phys[c + 4]));
+                } else if op == PHYS_RETIRE_POOL_TEX && len >= 2 {
+                    retires.push(phys[c + 1]);
+                }
+                c += len;
+            }
+            (ensures, retires)
+        };
+
+        // Frame 1: swapchain at 0.90 (1440x660) with 3 overlapping transient RTs -> slots [1, 2, 3].
+        core.begin_frame(1, 1440, 660).unwrap();
+        let s1 = core.submit_frame(&build_frame(1440, 660, 3, true)).unwrap();
+        assert_eq!(s1.pool_allocations, 3);
+        let (e1, r1) = extract_pool_ops(&core.resolved_phys_cmds);
+        assert_eq!(e1, vec![(1, 1440, 660), (2, 1440, 660), (3, 1440, 660)]);
+        assert!(r1.is_empty());
+
+        // Frame 2: offscreen reflector at 512x256 -> gets slot [4], leaving swapchain [1,2,3] intact.
+        core.begin_frame(2, 512, 256).unwrap();
+        let s2 = core.submit_frame(&build_frame(512, 256, 1, false)).unwrap();
+        assert_eq!(s2.pool_allocations, 1);
+        let (e2, r2) = extract_pool_ops(&core.resolved_phys_cmds);
+        assert_eq!(e2, vec![(4, 512, 256)]);
+        assert!(r2.is_empty());
+
+        // Frame 3: steady swapchain at 1440x660 -> exact hit on [1, 2, 3], zero allocs.
+        core.begin_frame(3, 1440, 660).unwrap();
+        let s3 = core.submit_frame(&build_frame(1440, 660, 3, true)).unwrap();
+        assert_eq!(s3.pool_allocations, 0);
+        assert_eq!(s3.pool_reuses, 3);
+
+        // Frame 4: dynamic renderScale 0.90 -> 0.80 (1280x586) with 2 RTs:
+        // must recycle 2 of [1,2,3] IN PLACE (NOT allocate slots 5,6!), immediately retire the
+        // leftover 3rd swapchain slot, and NOT touch offscreen slot 4!
+        core.begin_frame(4, 1280, 586).unwrap();
+        let s4 = core.submit_frame(&build_frame(1280, 586, 2, true)).unwrap();
+        assert_eq!(s4.pool_allocations, 2);
+        let (e4, r4) = extract_pool_ops(&core.resolved_phys_cmds);
+        assert_eq!(e4.len(), 2);
+        assert!(e4.iter().all(|&(slot, w, h)| slot <= 3 && w == 1280 && h == 586));
+        assert_eq!(r4.len(), 1);
+        assert!(r4[0] <= 3 && !e4.iter().any(|&(slot, _, _)| slot == r4[0]));
+
+        // Frame 5: offscreen reflector at 512x256 -> STILL hits exact slot [4] with zero thrash!
+        core.begin_frame(5, 512, 256).unwrap();
+        let s5 = core.submit_frame(&build_frame(512, 256, 1, false)).unwrap();
+        assert_eq!(s5.pool_allocations, 0);
+        assert_eq!(s5.pool_reuses, 1);
+        let (e5, _) = extract_pool_ops(&core.resolved_phys_cmds);
+        assert_eq!(e5, vec![(4, 512, 256)]);
+
+        // Frame 6 & 7: heterogeneous offscreen passes (128x128 + 64x64) must allocate their own
+        // persistent slots instead of cannibalizing & shrinking the 512x256 offscreen slot [4]
+        // (which would trigger pre_reclaim_resizing_pool_textures + poll_device_sync() thrash).
+        core.begin_frame(6, 128, 128).unwrap();
+        let s6 = core.submit_frame(&build_frame(128, 128, 1, false)).unwrap();
+        assert_eq!(s6.pool_allocations, 1);
+        let (e6, r6) = extract_pool_ops(&core.resolved_phys_cmds);
+        assert_eq!(e6.len(), 1);
+        assert_ne!(e6[0].0, 4, "128x128 offscreen pass must not recycle 512x256 offscreen slot 4");
+        assert!(r6.is_empty());
+        let slot_128 = e6[0].0;
+
+        core.begin_frame(7, 64, 64).unwrap();
+        let s7 = core.submit_frame(&build_frame(64, 64, 1, false)).unwrap();
+        assert_eq!(s7.pool_allocations, 1);
+        let (e7, r7) = extract_pool_ops(&core.resolved_phys_cmds);
+        assert_eq!(e7.len(), 1);
+        assert_ne!(e7[0].0, 4);
+        assert_ne!(e7[0].0, slot_128);
+        assert!(r7.is_empty());
+        let slot_64 = e7[0].0;
+
+        // Frame 8..10: returning to 512x256, 128x128, and 64x64 hits exact slots with zero allocs.
+        core.begin_frame(8, 512, 256).unwrap();
+        let s8 = core.submit_frame(&build_frame(512, 256, 1, false)).unwrap();
+        assert_eq!(s8.pool_allocations, 0);
+        assert_eq!(extract_pool_ops(&core.resolved_phys_cmds).0, vec![(4, 512, 256)]);
+
+        core.begin_frame(9, 128, 128).unwrap();
+        let s9 = core.submit_frame(&build_frame(128, 128, 1, false)).unwrap();
+        assert_eq!(s9.pool_allocations, 0);
+        assert_eq!(extract_pool_ops(&core.resolved_phys_cmds).0, vec![(slot_128, 128, 128)]);
+
+        core.begin_frame(10, 64, 64).unwrap();
+        let s10 = core.submit_frame(&build_frame(64, 64, 1, false)).unwrap();
+        assert_eq!(s10.pool_allocations, 0);
+        assert_eq!(extract_pool_ops(&core.resolved_phys_cmds).0, vec![(slot_64, 64, 64)]);
     }
 
     #[test]
@@ -1196,6 +1385,104 @@ mod tests {
         }
         assert!(found_batch_draw, "expected 500-instance batch draw with BATCH_INSTANCE_BIT");
 
+        // An unflagged list publishes no occlusion candidates; flagged, its instance-row slots.
+        assert_eq!(core.occlusion_slots, [0, 0]);
+        core.begin_frame(2, 640, 360).unwrap();
+        let cull = core
+            .cull(&CullParams {
+                view_proj: identity_vp,
+                camera_pos: [0.0, 0.0, 5.0],
+                layer_mask: 1,
+                flags: 0,
+                lod_bias: 0.0,
+            })
+            .unwrap();
+        cmds[12] = cull.cull_id;
+        cmds[13] = (((DRAW_FLAG_INSTANCING | crate::draw_list::DRAW_FLAG_OCCLUSION_CANDIDATES)
+            as u32)
+            << 16)
+            | 1;
+        core.submit_frame(&cmds).unwrap();
+        assert_eq!(core.occlusion_slots, [0, 1]);
+        assert!(core.occlusion_draws.args.is_empty());
+
+        // Asked to draw them indirectly: the single-object draw becomes an occluded draw with
+        // its own argument record, and the instance batch stays a direct draw.
+        core.begin_frame(3, 640, 360).unwrap();
+        let cull = core
+            .cull(&CullParams {
+                view_proj: identity_vp,
+                camera_pos: [0.0, 0.0, 5.0],
+                layer_mask: 1,
+                flags: 0,
+                lod_bias: 0.0,
+            })
+            .unwrap();
+        cmds[12] = cull.cull_id;
+        cmds[13] = (((DRAW_FLAG_INSTANCING
+            | crate::draw_list::DRAW_FLAG_OCCLUSION_CANDIDATES
+            | crate::draw_list::DRAW_FLAG_OCCLUSION_INDIRECT) as u32)
+            << 16)
+            | 1;
+        core.submit_frame(&cmds).unwrap();
+        assert_eq!(core.occlusion_slots, [0, 1]);
+        assert_eq!(core.occlusion_draws.slot_draw, vec![0]);
+        // One draw's record and the rejected-row counter's.
+        assert_eq!(core.occlusion_draws.args.len(), 10);
+        assert_eq!(&core.occlusion_draws.args[5..], &[0; 5]);
+        assert_eq!(core.occlusion_draws.args[1], 0, "instance count starts at 0");
+        assert_eq!(core.occlusion_draws.args[4], 0, "first instance is the slot base");
+        let ops = |core: &RenderKernelCore| {
+            let mut found = Vec::new();
+            let mut c = 0usize;
+            while c < core.resolved_phys_cmds.len() {
+                let hdr = core.resolved_phys_cmds[c];
+                found.push((hdr & 0xFFFF) as u16);
+                c += (hdr >> 16) as usize;
+            }
+            found
+        };
+        let found = ops(&core);
+        let count = |op: u16| found.iter().filter(|&&o| o == op).count();
+        assert_eq!(count(crate::planner::PHYS_DRAW_OCCLUDED), 1);
+        assert_eq!(count(PHYS_DRAW_INDEXED), 1, "the batch draw stays direct");
+        // Source 1 before the occluded draw, 0 before the batch draw or at the list's end.
+        assert!(count(crate::planner::PHYS_SET_ROWS_SOURCE) >= 2);
+
+        // A retest replays the occluded draw (phase 1) and none of the direct draws.
+        core.begin_frame(4, 640, 360).unwrap();
+        let cull = core
+            .cull(&CullParams {
+                view_proj: identity_vp,
+                camera_pos: [0.0, 0.0, 5.0],
+                layer_mask: 1,
+                flags: 0,
+                lod_bias: 0.0,
+            })
+            .unwrap();
+        cmds[12] = cull.cull_id;
+        let end = cmds.pop().unwrap();
+        cmds.push(cmd_header(crate::planner::CMD_DRAW_OCCLUSION_RETEST, 1));
+        cmds.push(end);
+        core.submit_frame(&cmds).unwrap();
+        let found = ops(&core);
+        let count = |op: u16| found.iter().filter(|&&o| o == op).count();
+        assert_eq!(count(crate::planner::PHYS_DRAW_OCCLUDED), 2);
+        assert_eq!(count(PHYS_DRAW_INDEXED), 1);
+        let phases: Vec<u32> = {
+            let mut phases = Vec::new();
+            let mut c = 0usize;
+            while c < core.resolved_phys_cmds.len() {
+                let hdr = core.resolved_phys_cmds[c];
+                if (hdr & 0xFFFF) as u16 == crate::planner::PHYS_DRAW_OCCLUDED {
+                    phases.push(core.resolved_phys_cmds[c + 2]);
+                }
+                c += (hdr >> 16) as usize;
+            }
+            phases
+        };
+        assert_eq!(phases, vec![0, 1]);
+
         // Removing parent object 100 frees its instance batch and resets total_batch_instances.
         let mut rm_payload = Vec::new();
         push_u32(&mut rm_payload, OP_REMOVE_OBJECTS as u32);
@@ -1362,5 +1649,200 @@ mod tests {
 
         assert!(core.scene.instance_batches.is_empty());
         assert_eq!(core.scene.total_batch_instances, 0);
+    }
+
+    #[test]
+    fn transient_pool_reuses_exact_swapchain_slot_for_offscreen_readback_without_thrashing_mismatched_sizes() {
+        let mut pool = planner::TransientTexturePool::new();
+        let hdr_1350 = planner::PoolTextureDesc {
+            width: 1350,
+            height: 624,
+            format_samples_domain: 2 | (1 << 16),
+            layers_mips: 1 | (1 << 16),
+            usage_flags: 0x14,
+        };
+        let reflector_512 = planner::PoolTextureDesc {
+            width: 512,
+            height: 512,
+            format_samples_domain: 2 | (1 << 16),
+            layers_mips: 1 | (1 << 16),
+            usage_flags: 0x14,
+        };
+
+        // Frame 1 (swapchain): allocate main 1350x624 HDR target.
+        pool.begin_frame();
+        let (swap_slot, alloc1, _) = pool.acquire_or_recycle(hdr_1350, 0, 1, 1, true);
+        assert!(alloc1);
+
+        // Frame 2 (offscreen readback at identical 1350x624): must reuse swap_slot with 0 new allocs!
+        pool.begin_frame();
+        let (rb_slot, alloc2, recycled2) = pool.acquire_or_recycle(hdr_1350, 0, 1, 2, false);
+        assert_eq!(rb_slot, swap_slot);
+        assert!(!alloc2);
+        assert!(!recycled2);
+
+        // Frame 3 (offscreen planar reflector at 512x512): must NOT recycle/thrash swap_slot!
+        pool.begin_frame();
+        let (ref_slot, alloc3, recycled3) = pool.acquire_or_recycle(reflector_512, 0, 1, 3, false);
+        assert_ne!(ref_slot, swap_slot);
+        assert!(alloc3);
+        assert!(!recycled3);
+
+        // Frame 4 (swapchain resize 1350x624 -> 1200x554): swap_slot must STILL belong to swapchain
+        // domain and recycle in-place without disturbing the 512x512 offscreen reflector slot.
+        let hdr_1200 = planner::PoolTextureDesc {
+            width: 1200,
+            height: 554,
+            ..hdr_1350
+        };
+        pool.begin_frame();
+        let (resized_slot, alloc4, recycled4) = pool.acquire_or_recycle(hdr_1200, 0, 1, 4, true);
+        assert_eq!(resized_slot, swap_slot);
+        assert!(alloc4);
+        assert!(recycled4);
+    }
+
+    #[test]
+    fn forward_opaque_draws_premask_then_opaque_then_masked() {
+        use crate::draw_list::{DRAW_FLAG_INSTANCING, SORT_MATERIAL_PSO};
+        use crate::planner::{
+            cmd_header, CMD_BEGIN_RENDER_PASS, CMD_DRAW_RENDERERS, CMD_END_RENDER_PASS,
+            PHYS_DRAW_INDEXED,
+        };
+        use crate::pso::PASS_TAG_FORWARD_OPAQUE;
+        use crate::scene::{
+            DELTA_FLAG_BASELINE, OBJ_FLAG_MASKED, OBJ_FLAG_VISIBLE, OP_UPSERT_OBJECTS,
+            SCENE_DELTA_HEADER_BYTES, SCENE_DELTA_MAGIC, SCENE_DELTA_VERSION,
+        };
+
+        let mut core = RenderKernelCore::new();
+        let make_mesh = |core: &mut RenderKernelCore, index_count: u32| {
+            core.register_mesh(MeshMeta {
+                vertex_layout_id: 1,
+                index_count,
+                vertex_count: index_count,
+                is_uint32_index: false,
+                topology: 0,
+                submeshes: Vec::new(),
+            })
+            .unwrap()
+        };
+        let make_mat = |core: &mut RenderKernelCore, shader_program_id: u32, queue: u16| {
+            core.register_material(MaterialMeta {
+                shader_program_id,
+                layout_family_id: LAYOUT_FAMILY_SCENE_4BGL,
+                queue,
+                render_state_bits: 0,
+                variant_flags: 0,
+                param_bytes: Vec::new(),
+                param_dirty: false,
+                dynamic_tex_refs: Vec::new(),
+                bind_group_generation: 0,
+            })
+            .unwrap()
+        };
+
+        // Give masked the lowest shader/material/PSO ID so SORT_MATERIAL_PSO alone would draw it first.
+        let mesh_masked = make_mesh(&mut core, 12);
+        let mesh_opaque = make_mesh(&mut core, 24);
+        let mesh_premask = make_mesh(&mut core, 36);
+        let mat_masked = make_mat(&mut core, 1, 2000);
+        let mat_opaque = make_mat(&mut core, 2, 2000);
+        let mat_premask = make_mat(&mut core, 3, 1900);
+
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+        let push_f32 = |buf: &mut Vec<u8>, v: f32| buf.extend_from_slice(&v.to_le_bytes());
+        let mut payload = Vec::new();
+        push_u32(&mut payload, OP_UPSERT_OBJECTS as u32);
+        push_u32(&mut payload, 3);
+        for (obj_id, mesh_id, mat_id, flags, queue) in [
+            (
+                10u32,
+                mesh_masked,
+                mat_masked,
+                OBJ_FLAG_VISIBLE | OBJ_FLAG_MASKED,
+                2000u32,
+            ),
+            (20u32, mesh_opaque, mat_opaque, OBJ_FLAG_VISIBLE, 2000u32),
+            (30u32, mesh_premask, mat_premask, OBJ_FLAG_VISIBLE, 1900u32),
+        ] {
+            push_u32(&mut payload, obj_id);
+            push_u32(&mut payload, mesh_id);
+            push_u32(&mut payload, 1u32 << 16);
+            push_u32(&mut payload, mat_id);
+            push_u32(&mut payload, 1);
+            push_u32(&mut payload, flags);
+            push_u32(&mut payload, 0);
+            push_u32(&mut payload, queue << 16);
+            for v in [-1.0f32, -1.0, -1.0, 1.0, 1.0, 1.0] {
+                push_f32(&mut payload, v);
+            }
+        }
+        let mut delta = Vec::with_capacity(SCENE_DELTA_HEADER_BYTES + payload.len());
+        push_u32(&mut delta, SCENE_DELTA_MAGIC);
+        push_u32(&mut delta, SCENE_DELTA_VERSION);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 0);
+        push_u32(&mut delta, DELTA_FLAG_BASELINE);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, payload.len() as u32);
+        delta.extend_from_slice(&[0u8; 32]);
+        delta.extend_from_slice(&payload);
+        core.commit_scene_delta(&delta).unwrap();
+
+        core.begin_frame(1, 640, 360).unwrap();
+        let identity_vp = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let cull = core
+            .cull(&CullParams {
+                view_proj: identity_vp,
+                camera_pos: [0.0, 0.0, 5.0],
+                layer_mask: 1,
+                flags: 0,
+                lod_bias: 0.0,
+            })
+            .unwrap();
+        let mut cmds = Vec::new();
+        cmds.push(cmd_header(CMD_BEGIN_RENDER_PASS, 11));
+        cmds.push(1);
+        cmds.push(1);
+        cmds.extend_from_slice(&[crate::pso::SURFACE_SWAPCHAIN_HANDLE, 0, 0, 0, 0, 0, 0, 0]);
+        cmds.push(cmd_header(CMD_DRAW_RENDERERS, 11));
+        cmds.push(cull.cull_id);
+        let p_meta = (PASS_TAG_FORWARD_OPAQUE as u32)
+            | ((SORT_MATERIAL_PSO as u32) << 8)
+            | ((DRAW_FLAG_INSTANCING as u32) << 16);
+        cmds.push(p_meta);
+        cmds.push((2500u32 << 16) | 0u32);
+        cmds.push(1); // layer_mask
+        cmds.push(0);
+        cmds.push(256);
+        cmds.push(0);
+        cmds.push(0);
+        cmds.push(0);
+        cmds.push(1);
+        cmds.push(cmd_header(CMD_END_RENDER_PASS, 1));
+
+        let stats = core.submit_frame(&cmds).unwrap();
+        assert_eq!(stats.submitted_draw_count, 3);
+
+        let mut draw_index_counts = Vec::new();
+        let mut c = 0usize;
+        while c < core.resolved_phys_cmds.len() {
+            let hdr = core.resolved_phys_cmds[c];
+            let op = (hdr & 0xFFFF) as u16;
+            let len = (hdr >> 16) as usize;
+            if op == PHYS_DRAW_INDEXED {
+                draw_index_counts.push(core.resolved_phys_cmds[c + 1]);
+            }
+            c += len;
+        }
+        assert_eq!(
+            draw_index_counts,
+            vec![36, 24, 12],
+            "PASS_TAG_FORWARD_OPAQUE must emit pre-mask (<2000), then opaque, then masked"
+        );
     }
 }

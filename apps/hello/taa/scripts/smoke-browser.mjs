@@ -1073,6 +1073,11 @@ try {
         temporal: resumedOnState.temporal,
         passes: resumedOnState.passes,
       },
+      motionBlurOnState: {
+        frame: frameIdOf(motionBlurOnState),
+        motionBlur: motionBlurOnState.motionBlur,
+        passes: motionBlurOnState.passes,
+      },
       offState: {
         frame: frameIdOf(offState),
         motionBlur: offState.motionBlur,

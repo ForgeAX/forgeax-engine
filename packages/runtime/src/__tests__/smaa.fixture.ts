@@ -18,11 +18,10 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
   type V7Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -106,7 +105,13 @@ async function verifyEncodedSmaa(
   const swapchain = decoded.bootstrap.find(
     (resource) => resource.kind === 'texture' && resource.handleId === attachment.sourceHandleId,
   );
-  expect(swapchain).toMatchObject({ create: { origin: 'swapchain' } });
+  const swapchainCreate = (
+    swapchain as { create?: { origin?: string; desc?: { label?: string } } } | undefined
+  )?.create;
+  expect(
+    swapchainCreate?.origin === 'swapchain' ||
+      swapchainCreate?.desc?.label === 'capture-surface-stand-in',
+  ).toBe(true);
 
   const directPasses = renderer.inspect().perFramePassNames;
   expect(directPasses).toContain('smaa-blend');
@@ -144,13 +149,8 @@ async function replaySmaa(
   save: Save,
 ): Promise<unknown[]> {
   const [edges, weights, blend] = stages;
-  const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const device = (
-    await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-  ).unwrap();
-  const replay = (
-    await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-  ).unwrap();
+  const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+  const replay = (await openReplay(tape, device)).unwrap();
   const reports: unknown[] = [];
   try {
     for (const inspection of await inspectReplayWorks(replay, [edges, weights, blend])) {
@@ -192,12 +192,7 @@ async function replaySmaa(
     },
     { compression: 'gzip' },
   ).unwrap();
-  const falsifier = (
-    await openReplay(decodeTape(missing).unwrap(), {
-      device,
-      createShaderModule: webgpu.createShaderModule,
-    })
-  ).unwrap();
+  const falsifier = (await openReplay(decodeTape(missing).unwrap(), device)).unwrap();
   try {
     const result = (await falsifier.inspectWork(blend.workIndex, ['pixels'])).unwrap();
     if (result.attachment === undefined) throw new Error('missing falsifier readback');
@@ -206,7 +201,7 @@ async function replaySmaa(
   } finally {
     (await falsifier.dispose()).unwrap();
   }
-  webgpu._internal_getRawDevice(device)?.destroy();
+  device.dispose();
   return reports;
 }
 

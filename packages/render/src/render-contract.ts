@@ -13,7 +13,6 @@ import type {
   RhiCommandEncoder,
   RhiDevice,
   RhiError,
-  RhiInstance,
   RenderPipeline as RhiRenderPipeline,
   Sampler,
   Texture,
@@ -22,7 +21,6 @@ import type {
 } from '@forgeax/engine-rhi';
 import type { SkinError } from '@forgeax/engine-skinning';
 import type { AssetHandle, ImageError } from '@forgeax/engine-types';
-import type { RhiBackendInstrumentation } from './assembly/backend-contract.js';
 import type { CloudLayerInspection } from './cloud/inspection.js';
 import type { AmbientOcclusionData } from './components/ambient-occlusion.js';
 import type { BarrelDistortionData } from './components/barrel-distortion.js';
@@ -258,6 +256,13 @@ export interface CameraSnapshot {
   readonly far: number;
   /** Camera projection variant used by view and shadow matrix builders. */
   readonly projection: CameraProjection;
+  /** Optional OpenXR-style asymmetric frustum tangents used when `projection === 'asymmetric-fov'`. */
+  readonly asymmetricFov?: {
+    readonly tanLeft: number;
+    readonly tanRight: number;
+    readonly tanUp: number;
+    readonly tanDown: number;
+  };
   readonly orthoLeft: number;
   readonly orthoRight: number;
   readonly orthoBottom: number;
@@ -683,13 +688,6 @@ export interface RenderPreparationSchedule {
 export interface RenderInspectionOptions<
   K extends keyof RenderInspection = keyof RenderInspection,
 > {
-  readonly pipelineLibrary?: boolean;
-  /** Start/stop an explicit diagnostic route retention scope. */
-  readonly pipelineLibraryCollection?: boolean;
-  readonly pipelineLibraryLimits?: import('@forgeax/engine-rhi').PipelineLibraryLimits;
-  /** Export only recipes a renderer asked for; recipes compiled solely by an imported library are left out. */
-  readonly pipelineLibraryRequestedOnly?: boolean;
-  readonly runtimeRequests?: boolean;
   /** Select fields before producing scene inventories; omission returns the full snapshot. */
   readonly fields?: readonly K[];
 }
@@ -1282,6 +1280,16 @@ export interface RenderObservationInspection {
  * or recreate the Renderer; this projection is not a proof of Browser/Dawn
  * execution.
  */
+/** One published asset the receiving registry refused to create or replace. */
+export interface ReceivedAssetRefusal {
+  /** The asset's handle in the publishing World. */
+  readonly sourceHandle: number;
+  readonly kind: string;
+  readonly guid?: string;
+  /** The registry's error code for the refusal. */
+  readonly code: string;
+}
+
 export interface RenderInspection {
   /** Explicit field selection reads this Renderer's built-in program template cache. */
   readonly shaderTemplates?: ReturnType<
@@ -1297,14 +1305,6 @@ export interface RenderInspection {
   readonly debugOverlay?: DebugOverlayInspection;
   /** Detached viewport debug output inspection; present when requested or when the debug-view extension is installed. */
   readonly viewportOutput?: import('./viewport-output-contract').ViewportOutputInspection;
-  readonly pipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryInspection;
-  /** Complete optional Renderer preparation, including native work and CPU source analysis. */
-  readonly backgroundPipelineLibraryState?: 'running' | 'done' | 'failed';
-  /** Included only by an explicit inspect({pipelineLibrary:true}) export request. */
-  readonly pipelineLibraryManifest?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /** Finite action policy used by the accompanying complete export. */
-  readonly pipelineLibraryCollecting?: boolean;
-  readonly pipelineLibraryPolicy?: Required<import('@forgeax/engine-rhi').PipelineLibraryLimits>;
   readonly views?: readonly import('./inspection-types').CameraViewInspection[];
   readonly state: RendererState;
   /** Bounded detached facts for the current or last recovery attempt. */
@@ -1388,6 +1388,18 @@ export interface RenderInspection {
   readonly instanceCollections: readonly InstanceCollectionInspection[];
   /** Standard MeshAsset dynamic-candidate lifecycle facts. */
   readonly dynamicGeometry?: DynamicGeometryInspection;
+  /**
+   * Published assets this receiver's registry refused. A refusal stays listed until a later row
+   * for the same source handle is accepted or the handle is retired. Absent on a renderer that
+   * reads its World directly.
+   */
+  readonly receivedAssets?: { readonly refused: readonly ReceivedAssetRefusal[] };
+  /**
+   * Device memory the kernel accounts to its own meshes, textures, buffers, material uniforms and
+   * acceleration structures. Borrowed textures and graph transients are not counted. Absent when
+   * the kernel does not report it.
+   */
+  readonly deviceMemory?: { readonly kernelBytes: number };
   readonly meshResidency?: {
     /** Publication Mesh storage charged to this receiver's byte budget, including metadata. */
     readonly publication?: {
@@ -1778,16 +1790,6 @@ export interface RendererOptions {
    */
   readonly ui?: import('@forgeax/engine-types').UiPaintSource;
 
-  /** Captured exact pipeline recipes, prepared before renderer initialization completes. */
-  readonly pipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /**
-   * Captured recipes prepared after first readiness without blocking it, with a
-   * bounded compilation window. Observe progress through
-   * `inspect().pipelineLibrary.backgroundWarmup`; failures never fail the renderer.
-   */
-  readonly backgroundPipelineLibrary?: import('@forgeax/engine-rhi').PipelineLibraryManifest;
-  /** Outstanding native requests for `backgroundPipelineLibrary`: integer 1..4; omission keeps the hardware default. */
-  readonly backgroundPipelineLibraryConcurrency?: number;
   /** Prepare the first visible viewport's Hit Proxy pipelines after its color submission. Default off. */
   readonly viewportHitWarmup?: boolean;
   /** Optional tree-shakeable viewport debug-visualization extension from `@forgeax/engine-render/debug-view`. */
@@ -1840,10 +1842,9 @@ export interface RendererOptions {
    */
   readonly surfaceAlphaMode?: SurfaceAlphaMode | undefined;
   /**
-   * Serializable backend preference for hosts that cannot pass an `rhi` object
-   * across realms. `'auto'` (default) assembles native WebGPU and makes one
-   * wgpu/WebGL2 attempt after an environment failure; `'webgpu'` never falls
-   * back; `'webgl2'` assembles wgpu/WebGL2 directly. An injected `rhi` wins.
+   * Which host API the renderer's kernel creates its device on. `'auto'` (default)
+   * uses WebGPU and makes one WebGL2 attempt after an environment failure;
+   * `'webgpu'` never falls back; `'webgl2'` uses WebGL2 directly.
    */
   readonly renderBackend?: 'auto' | 'webgpu' | 'webgl2' | undefined;
   /**
@@ -1863,8 +1864,41 @@ export interface RendererOptions {
    * requests abandoned by the original recovery deadline.
    */
   readonly resolveRecoveryCanvas?: (signal: AbortSignal) => Promise<RhiCanvasTarget>;
-  /** Optional host-owned RHI lifecycle instrumentation, such as recording. */
-  readonly rhiInstrumentation?: RhiBackendInstrumentation | undefined;
+  /**
+   * Fixture seam for deterministic failure tests on the device the kernel owns.
+   * `beforeSubmit` runs before each frame's commands are submitted; a returned fault rejects
+   * that frame and nothing is submitted. `deviceLost` is asked once per device and its
+   * promise is treated as that device's loss, beside the real one. Production code omits it.
+   */
+  readonly deviceFaults?:
+    | {
+        beforeSubmit?(): { readonly code?: string; readonly hint?: string } | undefined;
+        deviceLost?(): Promise<{ readonly reason: string; readonly message: string }>;
+      }
+    | undefined;
+  /**
+   * Observes the WebGPU device the renderer's kernel creates for itself. `deviceCreated` runs
+   * before the kernel creates a resource on the device, and again for the device that replaces
+   * a lost one; `frameSubmitted` runs after each frame's commands. A recorder attaches here.
+   * A WebGL2 renderer on a host that also has WebGPU reports the device of a headless WebGPU
+   * twin that draws the same frames; an observer therefore doubles the GPU work there. On
+   * WebGL2 without WebGPU no device exists: with `journalBudgetBytes` the kernel keeps a journal
+   * of its calls instead and `journalCreated` hands over its reader.
+   */
+  readonly gpuDeviceObserver?:
+    | {
+        deviceCreated(device: GPUDevice): void | Promise<void>;
+        frameSubmitted?(): void;
+        /** The WebGPU twin stopped matching the WebGL2 renderer; its device is no longer valid evidence. */
+        deviceRetired?(reason: string): void;
+        readonly journalBudgetBytes?: number | undefined;
+        journalCreated?(
+          read: () =>
+            | { readonly ok: true; readonly bytes: Uint8Array }
+            | { readonly ok: false; readonly reason: string },
+        ): void;
+      }
+    | undefined;
   /** Optional bounded GPU pass timing facts; this is not frame latency. */
   readonly gpuPassTiming?: GpuPassTimingOptions | undefined;
   /**
@@ -1892,26 +1926,6 @@ export interface RendererOptions {
   // excess-property error at compile time pointing them to the third
   // arg (charter P1 progressive disclosure -- the message names
   // BundlerOptions, not a free-form string).
-  /**
-   * M3 D-P4 escape hatch (feat-20260511-rhi-wgpu-impl): explicit
-   * `RhiInstance` injection bypasses the dynamic-import auto-select
-   * facade. When set, `createRenderer` uses this instance verbatim and
-   * neither concrete backend adapter is imported dynamically (charter
-   * proposition 5 discoverable opt-in /
-   * plan-strategy §6 M3 + §7.4 escape hatch + Bevy
-   * `RenderCreation::Manual` partial equivalent).
-   *
-   * Typical use cases:
-   *   - Testing / debugging — inject a deterministic stub.
-   *   - Pinning a specific backend even when the browser adapter is present,
-   *     for cross-shim regression tests.
-   *   - Advanced AI users implementing their own `RhiInstance` shim.
-   *
-   * AI users who want the default behaviour leave this field omitted;
-   * `navigator.gpu` presence/absence drives the dynamic import (see the
-   * `createRenderer` JSDoc for the full auto-select decision tree).
-   */
-  readonly rhi?: RhiInstance | undefined;
 }
 
 // ────────────────────────────────────────────────────────────────────────────

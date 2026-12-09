@@ -13,32 +13,7 @@ description: >-
 
 ## One-screen takeoff
 
-```ts
-import { defineSystem, FixedUpdate, Time, Update, World, defineComponent } from '@forgeax/engine-ecs';
-
-const Position = defineComponent('Position', { x: 'f32' });
-const Velocity = defineComponent('Velocity', { x: 'f32' });
-const world = new World({ time: { fixedDeltaSeconds: 1 / 60, maxStepsPerUpdate: 4 } });
-
-world.addSystem(Update, defineSystem({
-  name: 'integrate-variable',
-  queries: [{ write: [Position], read: [Velocity] }],
-  fn: (current, [moving]) => {
-    const delta = current.getResource(Time).delta;
-    for (const row of moving) {
-      row.mut(Position).x += row.get(Velocity).x * delta;
-    }
-  },
-})).unwrap();
-
-world.addSystem(FixedUpdate, defineSystem({
-  name: 'simulate-fixed',
-  queries: [],
-  fn: () => { /* deterministic fixed-rate work */ },
-})).unwrap();
-
-world.update(1 / 60).unwrap();
-```
+Define components with `defineComponent`, create `new World({ time: { fixedDeltaSeconds, maxStepsPerUpdate, maxDeltaSeconds } })`, register systems on `Update` and `FixedUpdate` via `defineSystem` (`row.mut(Component)` for writes, `row.get(Component)` for reads), and advance both schedules with `world.update(deltaSeconds)`. See the compiled example in [`ecs-basics.ts`](../../packages/engine/examples/ecs-basics.ts).
 
 A retained Query also supports synchronous `query.forEach(row => { ... })`.
 It reuses that Query's borrowed cursor instead of allocating another iterator.
@@ -50,7 +25,7 @@ iterator when traversal must be suspended or exited early.
 `Time` and `FixedTime` are World-owned resources. Systems read them; hosts never write time resources directly.
 
 For owner-package numeric reads into existing scratch, use
-`world[worldRead].copyArray` from `@forgeax/engine-ecs/world-read`. It resolves the
+`world[worldRead].copyArray` from `@forgeax/engine/ecs/world-read`. It resolves the
 live row and returns the current count, or `undefined` without writing for a
 missing field or insufficient target. Inline fields avoid transient row views;
 variable fields retain live pool lookup. Keep ordinary gameplay on World/Query.
@@ -66,27 +41,8 @@ for owner-only inactive preparation and bounded retirement.
 
 `createWorldContext(world, plugins?)` creates a native DeepSeek Cordis realm and
 `worldPlugin(world)` supplies its single World service. Plugins use `ctx.effect` to install/remove systems, resources,
-simulation participants, resource descriptors, or transform publishers. Context does not copy components,
-query rows, or frame data.
-
-```ts
-import { Update, createWorldContext } from '@forgeax/engine-ecs';
-import type { Plugin } from '@forgeax/engine-plugin';
-
-const movementPlugin: Plugin = {
-  name: 'movement',
-  inject: ['world'],
-  apply(ctx) {
-    ctx.effect(() => {
-      ctx.world.addSystem(Update, Movement).unwrap();
-      return () => ctx.world.removeSystem(Update, Movement).unwrap();
-    });
-  },
-};
-
-const context = await createWorldContext(world, [movementPlugin]);
-await context.fiber.restart();
-```
+simulation participants, resource descriptors, or transform publishers; dispose via `await ctx.fiber.dispose()` (or `await ctx.fiber.restart()`). Context does not copy components,
+query rows, or frame data. See `runWithCordisPlugin` in [`ecs-basics.ts`](../../packages/engine/examples/ecs-basics.ts).
 
 Fiber determines whether an ECS contribution exists; `world.update(deltaSeconds)` still runs schedules, queries, SoA
 access, and Commands directly. Do not query Context inside systems or register per-entity/per-frame data as services.
@@ -95,36 +51,15 @@ access, and Commands directly. Do not query Context inside systems or register p
 
 Install `pathPlugin()` from `@forgeax/engine/path` in the World realm. Author `Path` and `PathFollower` in an ordinary keyed SceneAsset and deliver it through Pack/GUID. `FixedUpdate` advances signed world-unit distance before Scene propagation. For physics entities choose desired motion, add `DesiredPathPose`, and consume it in the existing motor.
 
-Use [`packages/path/README.md`](../../packages/path/README.md) for axes, scale, reimport and closed error recovery. Validate with its independent accuracy and World performance gates; use [`apps/perf/path-follow`](../../apps/perf/path-follow) for actual Pack/browser and RHI evidence.
+Use [`packages/path/README.md`](../../packages/path/README.md) for axes, scale, reimport and closed error recovery.
 
 ## Curve-driven joint chains
 
-Use `@forgeax/engine/animation/spline-ik` for an explicit root-to-tip chain driven by an ordinary saved `Path`. Install `splineIKPlugin()` beside Scene and Animation; saved `SplineIK` entity references remain instance-local. Author base-pose systems between `SplineIKRestore` and `SplineIKSolve`; Scene and Skin consume the committed Transform pose. Use [the Animation contract](../../packages/animation/README.md#spline-ik) for length, axes, twist, scale and stale-binding failures, and [the frozen qualification](../../scripts/dev-verify/roi-24-spline-ik/README.md) for actual acceptance status. Keep rig composition with its owner; unqualified same-joint spring/physical ordering is not an implicit engine service.
+Use `@forgeax/engine/animation/spline-ik` for an explicit root-to-tip chain driven by an ordinary saved `Path`. Install `splineIKPlugin()` beside Scene and Animation; saved `SplineIK` entity references remain instance-local. Author base-pose systems between `SplineIKRestore` and `SplineIKSolve`; Scene and Skin consume the committed Transform pose. Use [the Animation contract](../../packages/animation/README.md#spline-ik) for length, axes, twist, scale and stale-binding failures.
 
 ## Shared Kernel
 
-The independently loadable module owns both its queries and named function:
-
-```ts
-import { defineComponent, type QuerySpan } from '@forgeax/engine/ecs';
-export const Position = defineComponent('Position', { x: 'f32' });
-function integrate(spans: readonly QuerySpan[]): void {
-  for (const span of spans) span.mut(Position).x.fill(1);
-}
-export default { queries: [{ write: [Position] }], run: integrate } as const;
-```
-
-The producer imports that module and reuses its declarations:
-
-```ts
-import { Update } from '@forgeax/engine/ecs';
-import { defineSharedKernel } from '@forgeax/engine/ecs/shared';
-import kernelModule from './movement-kernel';
-world.addSystem(Update, defineSharedKernel(kernelModuleUrl, {
-  ...kernelModule,
-  name: 'integrate-shared',
-})).unwrap();
-```
+An independently loadable kernel module default-exports `{ queries, run }` operating on `readonly QuerySpan[]` (`span.mut(Component)` / `span.get(Component)`). The producer imports that module and registers `defineSharedKernel(kernelModuleUrl, { ...kernelModule, name })` from `@forgeax/engine/ecs/shared` onto `Update` (see [`packages/ecs/README.md`](../../packages/ecs/README.md)).
 
 Worker bindings carry query and component slots, not component names. A different
 component with the same label has no access to a declared component's columns.
@@ -133,28 +68,7 @@ Use `World({ storage: 'shared' })` only inside a selected shared Engine realm. A
 
 ## Schedule-scoped registration
 
-Scheduling mutations take the schedule token as their first argument. `Update` and `FixedUpdate` are nominal tokens, not strings.
-
-```ts
-import {
-  FixedUpdate,
-  Update,
-  defineSystem,
-  defineSystemSet,
-} from '@forgeax/engine-ecs';
-
-const Gameplay = defineSystemSet({ name: 'gameplay' });
-const Movement = defineSystem({ name: 'movement', queries: [], fn: () => {} });
-const Cleanup = defineSystem({ name: 'cleanup', queries: [], fn: () => {} });
-
-world.addSystem(Update, Movement).unwrap();
-world.addSystems(Update, Gameplay, [Movement, Cleanup]).unwrap();
-world.removeSystem(Update, Cleanup).unwrap();
-world.replaceSystem(Update, Movement, {
-  queries: [],
-  fn: () => {},
-}).unwrap();
-```
+Scheduling mutations (`world.addSystem`, `world.addSystems`, `world.removeSystem`, `world.replaceSystem`) take the nominal schedule token (`Update`, `FixedUpdate`, or a custom `defineSchedule(name)` token — never strings) as their first argument, with optional `defineSystemSet({ name })` grouping.
 
 A system belongs to the schedule selected at registration. Use `after: [FixedUpdate]` or `before: [FixedUpdate]` only as the intrinsic fixed-anchor edge inside `Update`; pick the schedule at registration to place a system.
 
@@ -164,25 +78,7 @@ A non-simulation owner (the renderer's Render World) declares phases with `defin
 
 ## Time policy and resources
 
-```ts
-import { FixedTime, Time, World } from '@forgeax/engine-ecs';
-
-const world = new World({
-  time: {
-    fixedDeltaSeconds: 1 / 60,
-    maxStepsPerUpdate: 4,
-    maxDeltaSeconds: 0.1,
-  },
-});
-
-world.update(0.2).unwrap();
-const variable = world.getResource(Time);
-const fixed = world.getResource(FixedTime);
-
-console.log(variable.delta, variable.elapsed, variable.maxDeltaSeconds);
-console.log(fixed.delta, fixed.tick, fixed.maxStepsPerUpdate);
-console.log(fixed.droppedSeconds, fixed.droppedUpdates);
-```
+Configure `new World({ time: { fixedDeltaSeconds, maxStepsPerUpdate, maxDeltaSeconds } })` and read `world.getResource(Time)` (`delta`, `elapsed`, `maxDeltaSeconds`) and `world.getResource(FixedTime)` (`delta`, `tick`, `maxStepsPerUpdate`, `droppedSeconds`, `droppedUpdates`). See [`ecs-basics.ts`](../../packages/engine/examples/ecs-basics.ts).
 
 `world.update(deltaSeconds)` validates a finite non-negative delta, clamps it by `maxDeltaSeconds`, runs `Update` once, and drains `FixedUpdate` in fixed increments. If the cap prevents full catch-up, `FixedTime.droppedSeconds` and `FixedTime.droppedUpdates` report the discarded work. They are observable metrics, not errors and not an app-level clamp.
 
@@ -198,18 +94,7 @@ catch-up do not support deferral. See [the ECS scheduling contract](../../packag
 
 ## Scope failures and Result handling
 
-Every schedule mutation, `world.update` and `world.run(token)` returns `Result`. Handle errors by their closed `code` union:
-
-```ts
-const result = world.addSystem(Update, fixedOnlySystem);
-if (!result.ok) {
-  switch (result.error.code) {
-    case 'schedule-scope-mismatch':
-      console.error(result.error.hint);
-      break;
-  }
-}
-```
+Every schedule mutation, `world.update` and `world.run(token)` returns `Result`. Switch on `result.error.code` (for example `'schedule-scope-mismatch'`) and read `result.error.hint` / `result.error.detail`.
 
 `'schedule-scope-mismatch'` means a referenced system, set, or fixed anchor belongs to another schedule. Keep dependent systems and sets in the same scope. Running a valid empty domain succeeds without work.
 
@@ -243,12 +128,7 @@ for budgets, trim, borrowed-view limits and observation coverage.
 | `with` / `without` | presence-only filter | no data access |
 | `changed` / `added` | query-owned observation filter | no extra data permission |
 
-`for...of query` is canonical. A yielded `QueryRow` is transient; consume it in the loop and retain `row.entity` when later work needs identity. Structural mutation invalidates active iteration with a structured ECS error.
-
-```ts
-const query = world.query({ read: [Health], with: [Enemy] }).unwrap();
-for (const row of query) console.log(row.entity, row.get(Health).value);
-```
+`for...of query` is canonical (`world.query({ read: [...], with: [...] }).unwrap()` — see [`ecs-basics.ts`](../../packages/engine/examples/ecs-basics.ts)). A yielded `QueryRow` is transient; consume it in the loop and retain `row.entity` when later work needs identity. Structural mutation invalidates active iteration with a structured ECS error.
 
 Use `query.spans()` only for dense, table-only descriptors. It rejects optional
 data and sparse components with `query-span-unavailable`; `changed` and `added`
@@ -275,28 +155,14 @@ fields that appear in the descriptor's write set; a relationship input listed
 only in `read` remains eligible (Scene reads `ChildOf` while writing
 `GlobalTransform`). Use a row or World source write for relationship changes.
 Liveness, cycle, capacity, version, and epoch failures are reported at the
-owner boundary before relationship facts are committed.
-
-```ts
-const query = world.query({ write: [Position], read: [Velocity] }).unwrap();
-for (const span of query.spans().unwrap()) {
-  const position = span.mut(Position).x;
-  const velocity = span.get(Velocity).x;
-  for (let i = 0; i < span.length; i++) position[i] = (position[i] as number) + (velocity[i] as number);
-}
-```
+owner boundary before relationship facts are committed. For dense numeric loops over contiguous TypedArray columns, iterate `query.spans().unwrap()` and index `span.mut(Component).<field>` / `span.get(Component).<field>` up to `span.length`.
 
 For pairwise work, collect handles with `Array.from(query, (row) => row.entity)`
 and traverse pairs with indices `i < j` in the owning system.
 
 ## Storage choice
 
-`defineComponent` uses table storage unless the token explicitly declares a zero-field sparse tag.
-
-```ts
-const Enemy = defineComponent('Enemy', {});
-const Selected = defineComponent('Selected', {}, { storage: 'sparse' });
-```
+`defineComponent` uses table storage unless the token explicitly declares a zero-field sparse tag via `{ storage: 'sparse' }` (e.g. `defineComponent('Selected', {}, { storage: 'sparse' })`).
 
 Use table storage for every data component and for stable identity tags. Use sparse only for frequently flipped membership. Sparse tags still participate in Archetype identity, hooks, cardinality, scene round-trip, inspection, and ordinary row queries, but Archetypes that differ only by sparse membership share the same physical Table.
 
@@ -304,26 +170,15 @@ Sparse tags have no fields, so they belong in `with`, `without`, `changed`, or `
 
 ### Array fields: replace or write a range
 
-`World.set` replaces an `array<T>` field as one value (O(length)). To change a few elements of a large array, such as moving one row of `Instances.transforms`, write the window in place:
+`World.set` replaces an `array<T>` field as one value (O(length)). To change a few elements of a large array, such as moving one row of `Instances.transforms`, write the window in place with `world.setArrayRange(entity, Instances, 'transforms', row * 16, matrix).unwrap()`.
 
-```ts
-world.setArrayRange(entity, Instances, 'transforms', row * 16, matrix).unwrap();
-```
-
-The length never changes (resize with `set`). An out-of-range window or a non-array field returns `array-range-out-of-bounds` with no mutation. Consumers read `readArrayRangesChangedSince(world, entity, component, field, since)` from `@forgeax/engine-ecs/projection`: merged element ranges after an epoch, or `'whole'` when the history cannot prove them. The renderer uses it so a moved instance row costs O(1) instead of O(N). A write covering the whole field reports `'whole'` and keeps no range history.
+The length never changes (resize with `set`). An out-of-range window or a non-array field returns `array-range-out-of-bounds` with no mutation. Consumers read `readArrayRangesChangedSince(world, entity, component, field, since)` from `@forgeax/engine/ecs/projection`: merged element ranges after an epoch, or `'whole'` when the history cannot prove them. The renderer uses it so a moved instance row costs O(1) instead of O(N). A write covering the whole field reports `'whole'` and keeps no range history.
 
 For O(changes) loops over many entities, prefer `setArrayRange` or a scalar `set` for hot writes, and use a sparse tag, not a table tag, for membership that flips every frame.
 
 ## Required components
 
-Declare intrinsic structural dependencies once on the component schema:
-
-```ts
-const GlobalTransform = defineComponent('GlobalTransform', { world: 'array<f32, 16>' });
-const Transform = defineComponent('Transform', { x: 'f32' }, {
-  requires: [GlobalTransform],
-});
-```
+Declare intrinsic structural dependencies once on the component schema via `{ requires: [GlobalTransform] }` in `defineComponent(name, schema, { requires })`.
 
 `World.spawn`, `World.addComponent`, and deferred `Commands` materialization
 expand `requires` transitively at the structural boundary. Explicit data for a
@@ -334,34 +189,7 @@ error on the next use.
 
 ## Systems and structural mutation
 
-Systems receive the owning `World`, a tuple of persistent Query objects, and deferred `Commands`. Use `commands` for structural changes; the schedule flushes them at defined boundaries.
-
-```ts
-import { Update, defineComponent, defineSystem } from '@forgeax/engine-ecs';
-
-const Health = defineComponent('Health', { value: 'f32' });
-world.addSystem(Update, defineSystem({
-  name: 'remove-dead',
-  queries: [{ read: [Health] }],
-  fn: (_world, [health], commands) => {
-    for (const row of health) {
-      if (row.get(Health).value <= 0) commands.despawn(row.entity);
-    }
-  },
-})).unwrap();
-```
-
-`Commands.spawn` takes the same component-data entries as `World.spawn` and
-returns a pending handle; each entry is `{ component, data }`. The batch is
-validated before flush, then the pending row is materialized once:
-
-```ts
-const pending = commands.spawn(
-  { component: Transform, data: { pos: [0, 0, 0] } },
-  { component: ChildOf, data: { parent } },
-);
-void pending;
-```
+Systems receive the owning `World`, a tuple of persistent Query objects, and deferred `Commands`. Use `commands` (`commands.despawn(row.entity)`, `commands.spawn({ component, data }, ...)`) for structural changes; the schedule validates the batch and flushes commands at defined boundaries. See [`ecs-basics.ts`](../../packages/engine/examples/ecs-basics.ts).
 
 For a generic exclusive relationship, the direct convenience signature passes
 the relationship component and its declared source-field data explicitly:
@@ -377,16 +205,11 @@ derived range may have been written poisons the World; stop using that World
 and let `app.execution.rebuild()` create the replacement rather than retrying
 the old identity.
 
-For component schema, storage, relationship, reflection, and errors, read `packages/ecs/README.md` and `packages/ecs/src/`. Scheduling is token-first and query construction has one entry; no compatibility overload exists.
+For component schema, storage, relationship, reflection, and errors, read [`packages/ecs/README.md`](../../packages/ecs/README.md). Scheduling is token-first and query construction has one entry; no compatibility overload exists.
 
 ## Visibility inspection quick start
 
-```ts
-const render = await _import('@forgeax/engine/render');
-const query = world.query({ read: [render.Visibility] }).unwrap();
-for (const row of query) console.log(row.get(render.Visibility).state);
-const effective = render.resolveVisibility(world).effective(entity);
-```
+Query `Visibility` (`row.get(Visibility).state`) and compute effective hierarchy visibility with `resolveVisibility(world).effective(entity)` from `@forgeax/engine/render` (see [`ecs-basics.ts`](../../packages/engine/examples/ecs-basics.ts)).
 
 | Observation | Read from | Do not infer |
 |:--|:--|:--|
@@ -404,17 +227,9 @@ shadow policy. Route each question to its owning package skill.
 
 ## Mobility declaration
 
-`Mobility { kind }` (from `@forgeax/engine/scene`) declares whether an entity
+`Mobility { kind }` (`MobilityKindValue.static` / `stationary` / `movable` from `@forgeax/engine/scene`) declares whether an entity
 moves; absent means movable. Write `static` for placed level geometry that
-never moves, and leave runtime spawns movable.
-
-```ts
-world.spawn(
-  { component: Transform, data: {} },
-  { component: Mobility, data: { kind: MobilityKindValue.static } },
-);
-const stop = subscribeMobilityDiagnostics((w, d) => console.log(d.code, d.detail.entity));
-```
+never moves, leave runtime spawns movable, and observe violations with `subscribeMobilityDiagnostics((world, diagnostic) => ...)` (see [`ecs-basics.ts`](../../packages/engine/examples/ecs-basics.ts)).
 
 | Code | Cause | Repair |
 |:--|:--|:--|

@@ -27,7 +27,7 @@ declare module 'vitest/browser' {
 
 // Holds one detail cell of the fixture and not two; the test checks that against the weights the
 // Levels report.
-const DETAIL_CONTENT_BYTE_BUDGET = 20_000;
+const DETAIL_CONTENT_BYTE_BUDGET = 50_000;
 
 async function picture(canvas: HTMLCanvasElement) {
   const screenshot = await page.elementLocator(canvas).screenshot({ base64: true });
@@ -63,6 +63,8 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
       cellGuids: fixture.cellGuids,
       cellOrigins: fixture.cellOrigins,
       detailContentByteBudget: DETAIL_CONTENT_BYTE_BUDGET,
+      // So that an unloaded cell gives back the device memory of assets nothing else uses.
+      releaseCache: true,
     };
     const channel = new MessageChannel();
     let nextId = 0;
@@ -160,7 +162,27 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
           return status;
         };
 
+        // Device memory the kernel accounts to its own resources, read where the renderer runs.
+        const deviceBytes = async (): Promise<number> => {
+          if ('renderer' in app && app.renderer !== undefined) {
+            const bytes = app.renderer.inspect().deviceMemory?.kernelBytes;
+            if (bytes === undefined) throw Error('Missing device memory in the inspection');
+            return bytes;
+          }
+          const identity = app.execution.report().world.identity;
+          if (!identity || app.remoteEval === undefined) throw Error('Missing eval owner');
+          const result = (await app.remoteEval(
+            'return await execution.inspectRenderer({ fields: ["deviceMemory"] });',
+            identity,
+          )) as { value?: { deviceMemory?: { kernelBytes?: number } } };
+          const bytes = result.value?.deviceMemory?.kernelBytes;
+          if (bytes === undefined) throw Error('Missing device memory in the inspection');
+          return bytes;
+        };
+        const memory: Record<string, number> = {};
+
         // No anchor: nothing is requested and frames keep completing.
+        memory.idle = await deviceBytes();
         const idle = await request('inspect');
         expect(idle.streaming).toMatchObject({ cells: 4, live: 0, active: 0, prepared: 0 });
         expect(idle.hits).toEqual({ 'detail-0': false, 'detail-1': false, proxy: false, far: false });
@@ -236,6 +258,7 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
           },
         ]);
         expect(status.streaming.evictions).toBe(0);
+        memory.bothDetail = await deviceBytes();
 
         // Inside the prepared radius only: the proxy takes over at one boundary, then the budget
         // keeps the nearer detail cell prepared and unloads the other.
@@ -265,6 +288,7 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
         // A cell that does not fit is not loaded again.
         expect(status.cells['detail-1']).toMatchObject({ requested: 'unloaded', busy: false });
         expect(status.streaming.evictions).toBe(1);
+        memory.afterEviction = await deviceBytes();
 
         // Leaving detail range: the remaining detail cell unloads.
         await request('anchor', -100);
@@ -274,6 +298,14 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
             timeout: 60_000,
           })
           .toBe('unloaded');
+        // Each detail cell has assets of its own, so the eviction gave device memory back and
+        // the unload of the other one gives back more. The two amounts are not compared: on a
+        // Linux split Worker one cell has been seen to hold one texture's bytes less.
+        expect(memory.afterEviction, JSON.stringify(memory)).toBeLessThan(memory.bothDetail ?? 0);
+        await expect
+          .poll(deviceBytes, { timeout: 30_000, message: JSON.stringify(memory) })
+          .toBeLessThan(memory.afterEviction ?? 0);
+        memory.afterSecondUnload = await deviceBytes();
         status = await request('inspect');
         expect(status.streaming.exchanges).toBe(2);
         expect(status.streaming.overlapExchanges).toBe(0);
@@ -303,6 +335,11 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
         status = await request('inspect');
         expect(status.hits).toEqual({ 'detail-0': false, 'detail-1': false, proxy: false, far: false });
         expect(status.streaming.failed).toBe(0);
+        // The cells' assets took device memory, and with every cell gone it is given back.
+        expect(memory.bothDetail).toBeGreaterThan(memory.idle ?? 0);
+        await expect
+          .poll(deviceBytes, { timeout: 30_000, message: JSON.stringify(memory) })
+          .toBe(memory.idle);
         expect(errors).toEqual([]);
       } finally {
         removeErrors();
@@ -317,3 +354,142 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
   },
   240_000,
 );
+
+it('falls back to overlap when the render Worker refuses an exchange as obsolete', async () => {
+    const fixture = await commands.openWorldStreamingFixture();
+    const input = {
+      cellGuids: fixture.cellGuids,
+      cellOrigins: fixture.cellOrigins,
+      detailContentByteBudget: DETAIL_CONTENT_BYTE_BUDGET,
+    };
+    const channel = new MessageChannel();
+    let nextId = 0;
+    let completed = 0;
+    let dispose: (() => Promise<void>) | undefined;
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 128;
+    canvas.style.width = canvas.style.height = '128px';
+    canvas.setAttribute('data-forgeax-render-width-limit', '128');
+    canvas.setAttribute('data-forgeax-render-height-limit', '128');
+    canvas.addEventListener(FORGEAX_FRAME_COMPLETED_EVENT, (event) => {
+      if ((event as CustomEvent<BrowserFrameCompleted>).detail.presentation === 'ready') completed++;
+    });
+    document.body.append(canvas);
+    channel.port1.start();
+    const request = (kind: string, x?: number): Promise<Status> => {
+      const id = ++nextId;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          channel.port1.removeEventListener('message', receive);
+          reject(Error(`Streaming probe timed out waiting for ${kind}`));
+        }, 30_000);
+        const receive = ({ data }: MessageEvent<Status & { id: number }>) => {
+          if (data.id !== id) return;
+          clearTimeout(timer);
+          channel.port1.removeEventListener('message', receive);
+          if (data.error !== undefined) reject(Error(`${kind}: ${data.error}`));
+          else resolve(data);
+        };
+        channel.port1.addEventListener('message', receive);
+        channel.port1.postMessage({ id, kind, x });
+      });
+    };
+    try {
+      const bundler = { shaderManifestUrl: new URL('/shaders/manifest.json', location.href).href };
+      const assetCatalog = { url: fixture.catalog, expectedScope: fixture.scope };
+      const app =
+        false
+          ? (
+              await createApp(
+                canvas,
+                {
+                  plugins: [physics3d, ...worldStreamingFixturePlugins(input, channel.port2)],
+                  assetCatalog: createCatalogSource(assetCatalog),
+                },
+                bundler,
+              )
+            ).unwrap()
+          : (
+              await createApp(
+                canvas,
+                {
+                  execution: {
+                    workers: { engine: true, render: true, kernels: false },
+                    bootstrap: new URL('./world-streaming-bootstrap.ts', import.meta.url),
+                    bootstrapPort: channel.port2,
+                    bootstrapData: input,
+                    assetCatalog,
+                    startupTimeoutMs: 90_000,
+                  },
+                },
+                bundler,
+              )
+            ).unwrap();
+      dispose = async () => {
+        try {
+          (await app.dispose()).unwrap();
+        } finally {
+          app.canvas?.remove();
+        }
+      };
+      const errors: unknown[] = [];
+      const removeErrors = app.onError((cause) => errors.push(cause));
+      try {
+        app.start().unwrap();
+        await expect.poll(() => completed, { timeout: 45_000 }).toBeGreaterThanOrEqual(60);
+        let last: Status | undefined;
+        const settle = async (expected: Record<string, string | undefined>) => {
+          await expect
+            .poll(
+              async () => {
+                last = await request('inspect');
+                return Object.fromEntries(
+                  Object.keys(expected).map((id) => {
+                    const cell = last?.cells[id];
+                    return [id, cell?.current === true && !cell.busy ? cell.phase : undefined];
+                  }),
+                );
+              },
+              { timeout: 60_000, interval: 50 },
+            )
+            .toEqual(expected);
+          const status = last as Status;
+          for (const cell of Object.values(status.cells)) expect(cell.failure).toBeUndefined();
+          return status;
+        };
+
+        // Inside the prepared radius only: the proxy is shown and a detail cell is prepared, both
+        // for the single view.
+        await request('anchor', -30);
+        await settle({ proxy: 'active', 'detail-0': 'prepared' });
+        await request('cover');
+        // A second camera view opens, then the anchor enters detail range. The render Worker
+        // refuses to show a Level prepared for one view under two, and the exchange with it.
+        await request('second-view', 1);
+        await request('anchor', 0);
+        const status = await settle({
+          'detail-0': 'active',
+          'detail-1': 'active',
+          proxy: 'prepared',
+        });
+        expect(status.streaming.exchangeFailure).toContain(
+          'The current Renderer Views require Level preparation',
+        );
+        // The refused boundary restored the proxy, the detail cells were prepared again for the
+        // new views and shown by overlap, and the proxy was then hidden: hiding needs no views.
+        expect(status.streaming.overlapExchanges).toBe(1);
+        expect(status.streaming.failed).toBe(0);
+        expect(status.holes).toBe(0);
+        expect(status.hits).toMatchObject({ 'detail-0': true, 'detail-1': true, proxy: false });
+        expect(errors).toEqual([]);
+      } finally {
+        removeErrors();
+      }
+    } finally {
+      await dispose?.();
+      channel.port1.close();
+      channel.port2.close();
+      canvas.remove();
+      await commands.closeWorldStreamingFixture(fixture.origin);
+    }
+  }, 240_000);

@@ -1,8 +1,5 @@
 import {
   compileKernelRenderPipeline,
-  createRenderKernel,
-  DELTA_FLAG_BASELINE,
-  DRAW_FLAG_INSTANCING,
   type KernelRenderFeature,
   type KernelRenderPipeline,
   type KernelStandardPipelineFrame,
@@ -12,61 +9,14 @@ import {
   kernelMat4Multiply,
   kernelMat4Perspective,
   type MeshId,
-  OBJ_FLAG_FRUSTUM_CULLED,
-  OBJ_FLAG_VISIBLE,
-  PASS_TAG_FORWARD_OPAQUE,
   packKernelMeshVertices,
-  type RenderObjectId,
   type SamplerId,
   type ShaderProgramId,
-  SORT_MATERIAL_PSO,
-  SURFACE_SWAPCHAIN_HANDLE,
-  TEXTURE_FORMAT_RGBA8_UNORM,
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
-import {
-  createShaderModule,
-  disposeDevice,
-  ensureReady,
-  requestAdapter,
-  rhi,
-} from '@forgeax/engine-rhi-wgpu';
+import { ensureReady } from '@forgeax/engine-wgpu-wasm';
 import { expect, it } from 'vitest';
-
-const TRI_WGSL = `
-@vertex
-fn vs_main(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
-  return vec4<f32>(pos, 1.0);
-}
-
-@fragment
-fn fs_main() -> @location(0) vec4<f32> {
-  return vec4<f32>(0.2, 0.8, 0.4, 1.0);
-}
-`;
-
-const POST_SWIZZLE_WGSL = `
-@group(0) @binding(0) var t_in: texture_2d<f32>;
-@group(0) @binding(1) var s_in: sampler;
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
-  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
-  var out: VsOut;
-  out.pos = vec4<f32>(p[vid], 0.0, 1.0);
-  out.uv = p[vid] * 0.5 + vec2<f32>(0.5, 0.5);
-  return out;
-}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let c = textureSample(t_in, s_in, in.uv);
-  return vec4<f32>(c.b, c.g, c.r, 1.0);
-}
-`;
 
 const IDENTITY_VP = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
@@ -95,400 +45,13 @@ function readCanvasCenterPixel(canvas: HTMLCanvasElement): [number, number, numb
   return [px[0] ?? 0, px[1] ?? 0, px[2] ?? 0, px[3] ?? 0];
 }
 
-it('renders identical pixels on WebGL2 via WasmWgpuRenderKernel and beats JS rhi-wgpu CPU time', async () => {
-  const wgpuWasmMod = (await ensureReady()) as unknown as WasmWgpuKernelModule;
-  const w = 64;
-  const h = 64;
-  const FRAMES = 60;
-  const DRAWS = 25;
-  // Both paths stay alive until the end so their timings can interleave.
-  const cleanups: Array<() => void> = [];
-  let runClosed: ((frameId: number) => unknown) | undefined;
-  let runDirect: (() => void) | undefined;
-  let drainClosed: () => Promise<undefined>;
-  let drainDirect: () => Promise<undefined>;
-  try {
-    // -------------------------------------------------------------------------
-    // 1. In-WASM closure (single crossing per frame)
-    // -------------------------------------------------------------------------
-    let pxA: [number, number, number, number];
-    let closedMs = 0;
-    {
-      const canvasA = createCanvas(w, h);
-      const adapterA = (await requestAdapter(undefined, canvasA)).unwrap();
-      const deviceA = (await adapterA.requestDevice()).unwrap();
-      drainClosed = () => deviceA.queue.onSubmittedWorkDone();
-      const ctxA = rhi.acquireCanvasContext(canvasA).unwrap();
-      ctxA
-        .configure({ device: deviceA, format: 'rgba8unorm', usage: 0x10, alphaMode: 'opaque' })
-        .unwrap();
-
-      const kernelClosed = (
-        await createRenderKernel({
-          device: deviceA,
-          wgpuWasmModule: wgpuWasmMod,
-          captureResolved: true,
-        })
-      ).unwrap();
-      expect(kernelClosed).toBeInstanceOf(WasmWgpuRenderKernel);
-      expect(kernelClosed.backendKind).toBe('rust-wgpu-wasm');
-
-      try {
-        const verts = new Float32Array([-1, -1, 0.5, 3, -1, 0.5, -1, 3, 0.5]);
-        const indices = new Uint16Array([0, 1, 2]);
-        const mesh = kernelClosed.assets
-          .createMesh(
-            {
-              vertexLayoutId: 1,
-              vertexCount: 3,
-              indexCount: 3,
-              isUint32Index: false,
-              topology: 0,
-              label: 'tri',
-            },
-            new Uint8Array(verts.buffer),
-            new Uint8Array(indices.buffer),
-          )
-          .unwrap();
-
-        const triShader = kernelClosed.assets
-          .registerShaderProgram({
-            code: TRI_WGSL,
-            vertexEntryPoint: 'vs_main',
-            fragmentEntryPoint: 'fs_main',
-            layoutFamilyId: 1,
-            vertexBufferLayouts: [
-              {
-                arrayStride: 12,
-                stepMode: 'vertex',
-                attributes: [{ format: 'float32x3', offset: 0, shaderLocation: 0 }],
-              },
-            ],
-            colorFormats: ['rgba8unorm'],
-            sampleCount: 1,
-            label: 'tri-closed',
-          })
-          .unwrap();
-
-        const postShader = kernelClosed.assets
-          .registerShaderProgram({
-            code: POST_SWIZZLE_WGSL,
-            vertexEntryPoint: 'vs_main',
-            fragmentEntryPoint: 'fs_main',
-            layoutFamilyId: 0,
-            colorFormats: ['rgba8unorm'],
-            sampleCount: 1,
-            label: 'post-closed',
-          })
-          .unwrap();
-
-        const sampler = kernelClosed.assets
-          .createSampler({ magFilter: 'nearest', minFilter: 'nearest' })
-          .unwrap();
-
-        const mat = kernelClosed.assets
-          .createMaterial(
-            {
-              shaderProgramId: triShader,
-              layoutFamilyId: 1,
-              renderStateBits: 0,
-              queue: 1000,
-            },
-            new Uint8Array(16),
-          )
-          .unwrap();
-
-        const delta = kernelClosed.beginSceneDelta();
-        const objs = [];
-        const ids: number[] = [];
-        const transforms = new Float32Array(DRAWS * 16);
-        for (let i = 0; i < DRAWS; i++) {
-          const oid = i + 1;
-          ids.push(oid);
-          objs.push({
-            objectId: oid as RenderObjectId,
-            meshId: mesh,
-            materialId: mat,
-            queue: 1000,
-            objFlags: OBJ_FLAG_VISIBLE | OBJ_FLAG_FRUSTUM_CULLED,
-            localBoundsMin: [-1, -1, -1] as [number, number, number],
-            localBoundsMax: [1, 1, 1] as [number, number, number],
-          });
-          transforms.set([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0.5, 1], i * 16);
-        }
-        delta
-          .reset(1, 1, 0, DELTA_FLAG_BASELINE)
-          .upsertObjects(objs)
-          .setTransforms(ids, transforms);
-        kernelClosed.commitSceneDelta(delta).unwrap();
-
-        const runClosedTwoPass = (frameId: number) => {
-          const tex = ctxA.getCurrentTexture().unwrap();
-          const view = deviceA.createTextureView(tex, {}).unwrap();
-          kernelClosed.assets.registerExternalSurface(tex, view, w, h);
-
-          const rec = kernelClosed.beginFrame(frameId, w, h).unwrap();
-          const cull = kernelClosed.cull({ viewProj: IDENTITY_VP, cameraPos: [0, 0, 0] }).unwrap();
-          const sceneColor = rec.acquireTempTexture(
-            TEXTURE_FORMAT_RGBA8_UNORM,
-            w,
-            h,
-            1,
-            1,
-            1,
-            0x15,
-          );
-
-          rec.beginRenderPass({
-            labelId: 1,
-            colorAttachments: [{ texture: sceneColor, clearColor: [0, 0, 0, 1] }],
-          });
-          rec.drawRenderers({
-            cullId: cull.cullId,
-            passTag: PASS_TAG_FORWARD_OPAQUE,
-            queueMin: 0,
-            queueMax: 2499,
-            sortMode: SORT_MATERIAL_PSO,
-            drawFlags: DRAW_FLAG_INSTANCING,
-          });
-          rec.endRenderPass();
-
-          const postBindings = rec
-            .beginBindingSet()
-            .bindTexture(0, sceneColor)
-            .bindSampler(1, sampler)
-            .finish();
-          rec.beginRenderPass({
-            labelId: 2,
-            colorAttachments: [{ texture: SURFACE_SWAPCHAIN_HANDLE, clearColor: [0, 0, 0, 1] }],
-          });
-          rec.drawFullscreen(postShader, postBindings);
-          rec.endRenderPass();
-
-          return kernelClosed.submitFrame(rec).unwrap();
-        };
-
-        const receiptA = runClosedTwoPass(1);
-        expect(receiptA.submittedPassCount).toBe(2);
-        expect(receiptA.resolvedPhysicalCommands.length).toBeGreaterThan(0);
-
-        (kernelClosed as WasmWgpuRenderKernel).setCaptureResolved(false);
-        const receiptA2 = runClosedTwoPass(2);
-        expect(receiptA2.resolvedPhysicalCommands.length).toBe(0);
-
-        await Promise.resolve();
-        pxA = readCanvasCenterPixel(canvasA);
-        // Swizzled (0.4, 0.8, 0.2, 1.0) => [102, 204, 51, 255]
-        expect(pxA).toEqual([102, 204, 51, 255]);
-
-        runClosed = runClosedTwoPass;
-      } finally {
-        cleanups.push(() => {
-          kernelClosed.dispose();
-          ctxA.unconfigure();
-          disposeDevice(deviceA);
-          canvasA.remove();
-        });
-      }
-    }
-
-    // -------------------------------------------------------------------------
-    // 2. Reference JS rhi-wgpu 2-pass (multi-crossing JS <-> wgpu-wasm)
-    // -------------------------------------------------------------------------
-    let pxB: [number, number, number, number];
-    let directMs = 0;
-    {
-      const canvasB = createCanvas(w, h);
-      const adapterB = (await requestAdapter(undefined, canvasB)).unwrap();
-      const deviceB = (await adapterB.requestDevice()).unwrap();
-      drainDirect = () => deviceB.queue.onSubmittedWorkDone();
-      const ctxB = rhi.acquireCanvasContext(canvasB).unwrap();
-      ctxB
-        .configure({ device: deviceB, format: 'rgba8unorm', usage: 0x10, alphaMode: 'opaque' })
-        .unwrap();
-
-      try {
-        const verts = new Float32Array([-1, -1, 0.5, 3, -1, 0.5, -1, 3, 0.5]);
-        const vbB = deviceB.createBuffer({ size: verts.byteLength, usage: 0x20 | 0x08 }).unwrap();
-        deviceB.queue.writeBuffer(vbB, 0, verts);
-        const ibB = deviceB.createBuffer({ size: 8, usage: 0x10 | 0x08 }).unwrap();
-        deviceB.queue.writeBuffer(ibB, 0, new Uint16Array([0, 1, 2, 0]));
-        const modTriB = (await createShaderModule(deviceB, { code: TRI_WGSL })).unwrap();
-        const psoTriB = deviceB
-          .createRenderPipeline({
-            layout: deviceB.createPipelineLayout({ bindGroupLayouts: [] }).unwrap(),
-            primitive: { topology: 'triangle-list' },
-            vertex: {
-              module: modTriB,
-              entryPoint: 'vs_main',
-              buffers: [
-                {
-                  arrayStride: 12,
-                  stepMode: 'vertex',
-                  attributes: [{ format: 'float32x3', offset: 0, shaderLocation: 0 }],
-                },
-              ],
-            },
-            fragment: {
-              module: modTriB,
-              entryPoint: 'fs_main',
-              targets: [{ format: 'rgba8unorm' }],
-            },
-          })
-          .unwrap();
-
-        const bglPostB = deviceB
-          .createBindGroupLayout({
-            entries: [
-              { binding: 0, visibility: 2, texture: { sampleType: 'float' } },
-              { binding: 1, visibility: 2, sampler: { type: 'filtering' } },
-            ],
-          })
-          .unwrap();
-        const modPostB = (await createShaderModule(deviceB, { code: POST_SWIZZLE_WGSL })).unwrap();
-        const psoPostB = deviceB
-          .createRenderPipeline({
-            layout: deviceB.createPipelineLayout({ bindGroupLayouts: [bglPostB] }).unwrap(),
-            primitive: { topology: 'triangle-list' },
-            vertex: { module: modPostB, entryPoint: 'vs_main', buffers: [] },
-            fragment: {
-              module: modPostB,
-              entryPoint: 'fs_main',
-              targets: [{ format: 'rgba8unorm' }],
-            },
-          })
-          .unwrap();
-
-        const rtB = deviceB
-          .createTexture({ size: [w, h], format: 'rgba8unorm', usage: 0x10 | 0x04 })
-          .unwrap();
-        const rtViewB = deviceB.createTextureView(rtB, {}).unwrap();
-        const sampB = deviceB
-          .createSampler({ magFilter: 'nearest', minFilter: 'nearest' })
-          .unwrap();
-        const bgPostB = deviceB
-          .createBindGroup({
-            layout: bglPostB,
-            entries: [
-              { binding: 0, resource: { kind: 'textureView', value: rtViewB } },
-              { binding: 1, resource: { kind: 'sampler', value: sampB } },
-            ],
-          })
-          .unwrap();
-
-        const runDirectRhiTwoPass = () => {
-          const tex = ctxB.getCurrentTexture().unwrap();
-          const view = deviceB.createTextureView(tex, {}).unwrap();
-          const enc = deviceB.createCommandEncoder().unwrap();
-
-          const p1 = enc.beginRenderPass({
-            colorAttachments: [
-              {
-                view: rtViewB,
-                loadOp: 'clear',
-                storeOp: 'store',
-                clearValue: { r: 0, g: 0, b: 0, a: 1 },
-              },
-            ],
-          });
-          p1.setPipeline(psoTriB);
-          p1.setVertexBuffer(0, vbB);
-          p1.setIndexBuffer(ibB, 'uint16');
-          for (let d = 0; d < DRAWS; d++) {
-            p1.drawIndexed(3);
-          }
-          p1.end();
-
-          const p2 = enc.beginRenderPass({
-            colorAttachments: [
-              { view, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } },
-            ],
-          });
-          p2.setPipeline(psoPostB);
-          p2.setBindGroup(0, bgPostB);
-          p2.draw(3);
-          p2.end();
-
-          deviceB.queue.submit([enc.finish().unwrap()]).unwrap();
-        };
-
-        runDirectRhiTwoPass();
-        await Promise.resolve();
-        pxB = readCanvasCenterPixel(canvasB);
-
-        runDirect = runDirectRhiTwoPass;
-      } finally {
-        cleanups.push(() => {
-          ctxB.unconfigure();
-          disposeDevice(deviceB);
-          canvasB.remove();
-        });
-      }
-    }
-
-    // Warm both paths, then time alternating batches of FRAMES frames so neither path pays the
-    // first-measured cost; compare the median batch of each.
-    const closed = runClosed as (frameId: number) => unknown;
-    const direct = runDirect as () => void;
-    const ROUNDS = 9;
-    const BATCH = FRAMES;
-    let frameId = 10;
-    for (let i = 0; i < BATCH; i++) {
-      closed(frameId++);
-      direct();
-    }
-    // A later CPU batch must not inherit unfinished GPU work from either path.
-    await Promise.all([drainClosed(), drainDirect()]);
-    const closedSamples: number[] = [];
-    const directSamples: number[] = [];
-    const timeClosed = async () => {
-      const start = performance.now();
-      for (let i = 0; i < BATCH; i++) closed(frameId++);
-      closedSamples.push(performance.now() - start);
-      await drainClosed();
-    };
-    const timeDirect = async () => {
-      const start = performance.now();
-      for (let i = 0; i < BATCH; i++) direct();
-      directSamples.push(performance.now() - start);
-      await drainDirect();
-    };
-    for (let round = 0; round < ROUNDS; round++) {
-      if (round % 2 === 0) {
-        await timeClosed();
-        await timeDirect();
-      } else {
-        await timeDirect();
-        await timeClosed();
-      }
-    }
-    const median = (values: number[]) => [...values].sort((a, b) => a - b)[values.length >> 1] ?? 0;
-    closedMs = median(closedSamples);
-    directMs = median(directSamples);
-
-    expect(pxA).toEqual(pxB);
-    expect(closedMs, JSON.stringify({ closedSamples, directSamples })).toBeLessThan(directMs);
-  } finally {
-    for (const cleanup of cleanups.reverse()) cleanup();
-  }
-});
-
 it('executes declarative KernelRenderGraph (2-MRT + MipGen + Custom KernelRenderFeature + bindUniformSlice) in single WebGL2 WASM closure', async () => {
   const wgpuWasmMod = (await ensureReady()) as unknown as WasmWgpuKernelModule;
   const w = 64;
   const h = 64;
   const canvas = createCanvas(w, h);
-  const adapter = (await requestAdapter(undefined, canvas)).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const ctx = rhi.acquireCanvasContext(canvas).unwrap();
-  ctx.configure({ device, format: 'rgba8unorm', usage: 0x10, alphaMode: 'opaque' }).unwrap();
 
-  const kernel = (
-    await createRenderKernel({
-      device,
-      wgpuWasmModule: wgpuWasmMod,
-    })
-  ).unwrap();
+  const kernel = await WasmWgpuRenderKernel.createForCanvas(wgpuWasmMod, canvas, 'webgl2');
   expect(kernel.backendKind).toBe('rust-wgpu-wasm');
 
   const MRT_WGSL = /* wgsl */ `
@@ -670,10 +233,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
       surfaceSize: { width: w, height: h },
     }).unwrap();
 
-    const tex = ctx.getCurrentTexture().unwrap();
-    const view = device.createTextureView(tex, {}).unwrap();
-    kernel.assets.registerExternalSurface(tex, view, w, h);
-
     const receipt = compiled
       .execute(kernel, {
         quadMesh,
@@ -697,8 +256,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     expect(px[3]).toBe(255);
   } finally {
     kernel.dispose();
-    ctx.unconfigure();
-    disposeDevice(device);
     canvas.remove();
   }
 });
@@ -708,17 +265,8 @@ it('executes full KernelStandardSceneRenderer (Skybox + 3D PBR + Bloom + Tonemap
   const w = 96;
   const h = 96;
   const canvas = createCanvas(w, h);
-  const adapter = (await requestAdapter(undefined, canvas)).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const ctx = rhi.acquireCanvasContext(canvas).unwrap();
-  ctx.configure({ device, format: 'rgba8unorm', usage: 0x10, alphaMode: 'opaque' }).unwrap();
 
-  const kernel = (
-    await createRenderKernel({
-      device,
-      wgpuWasmModule: wgpuWasmMod,
-    })
-  ).unwrap();
+  const kernel = await WasmWgpuRenderKernel.createForCanvas(wgpuWasmMod, canvas, 'webgl2');
   expect(kernel.backendKind).toBe('rust-wgpu-wasm');
   const renderer = KernelStandardSceneRenderer.create(kernel, {
     headless: false,
@@ -802,10 +350,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     const view = kernelMat4LookAt([0, 0, 3.8], [0, 0, 0], [0, 1, 0], new Float32Array(16));
     const viewProj = kernelMat4Multiply(proj, view, new Float32Array(16));
 
-    const tex = ctx.getCurrentTexture().unwrap();
-    const viewTex = device.createTextureView(tex, {}).unwrap();
-    kernel.assets.registerExternalSurface(tex, viewTex, w, h);
-
     const receipt = renderer
       .renderFrame({
         width: w,
@@ -846,8 +390,6 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
   } finally {
     renderer.dispose();
     kernel.dispose();
-    ctx.unconfigure();
-    disposeDevice(device);
     canvas.remove();
   }
 });
@@ -855,11 +397,7 @@ struct VsOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 it('filters camera layers and blends transparent draws back to front on WebGL2', async () => {
   const wasm = (await ensureReady()) as unknown as WasmWgpuKernelModule;
   const canvas = createCanvas(64, 64);
-  const adapter = (await requestAdapter(undefined, canvas)).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const ctx = rhi.acquireCanvasContext(canvas).unwrap();
-  ctx.configure({ device, format: 'rgba8unorm', usage: 0x10, alphaMode: 'opaque' }).unwrap();
-  const kernel = (await createRenderKernel({ device, wgpuWasmModule: wasm })).unwrap();
+  const kernel = await WasmWgpuRenderKernel.createForCanvas(wasm, canvas, 'webgl2');
   const renderer = KernelStandardSceneRenderer.create(kernel, {
     outputFormat: 'rgba8unorm',
   }).unwrap();
@@ -886,13 +424,6 @@ it('filters camera layers and blends transparent draws back to front on WebGL2',
       return { entityId, materialKey, meshKey: 'tri', worldMatrix, layerMask: 1 };
     }
     async function pixel(objects: readonly KernelStandardRenderObjectInput[], cullMask: number) {
-      const tex = ctx.getCurrentTexture().unwrap();
-      kernel.assets.registerExternalSurface(
-        tex,
-        device.createTextureView(tex, {}).unwrap(),
-        64,
-        64,
-      );
       renderer
         .renderFrame({
           width: 64,
@@ -923,8 +454,6 @@ it('filters camera layers and blends transparent draws back to front on WebGL2',
   } finally {
     renderer.dispose();
     kernel.dispose();
-    ctx.unconfigure();
-    disposeDevice(device);
     canvas.remove();
   }
 });

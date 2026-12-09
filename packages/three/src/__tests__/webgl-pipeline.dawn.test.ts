@@ -19,6 +19,9 @@ async function surface() {
     shared: {
       canvas: offscreen.canvas as unknown as OffscreenCanvas,
       forgeax: {
+        headless: true,
+        // The host takes each display frame, so the renderer keeps one to read back.
+        presentCanvas: () => {},
         bundler: {
           shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()),
         },

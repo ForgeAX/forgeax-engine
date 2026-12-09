@@ -46,7 +46,6 @@ The SDK 0.4.19 capability additions use these examples and owner gates:
 | Engine Content library | `packages/content/src/__tests__/content.test.ts`, `packages/devkit/src/__tests__/asset-libraries.integration.test.ts` | Real library sources, stable GUIDs, project mount and read-only authoring; registered in `GATE_PROVED_ROWS`. |
 | Load progress and timeline | `?f=app-execution/load-progress-and-timeline` | One headless example covers public work/byte progress and local timestamp marks. Cross-realm collection and page isolation stay with `packages/types/src/__tests__/load-progress.unit.test.ts` and `load-timeline.unit.test.ts`; generated startup and actual Engine producers retain their integration gates. |
 | Scripted gameplay verification | `packages/devkit/src/__tests__/project-play.e2e.test.ts`, `play.unit.test.ts`, `play-layout.e2e.test.ts` | A nested project/browser journey belongs to the DevKit gates, registered in `GATE_PROVED_ROWS`; unit summaries alone do not prove input, rendering or final runtime health. |
-| WebGPU CPU diagnostics | `src/node-features/rhi-backends/webgpu-cpu-diagnostics.ts` | An isolated Node Worker installs the stub before using the ordinary WebGPU RHI, submits commands and reads zero-filled bytes. App realm propagation remains an integration boundary; no Lab GPU is replaced and no pixels or GPU performance are claimed. |
 
 ## Feature kinds
 

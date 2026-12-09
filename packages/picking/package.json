@@ -40,7 +40,6 @@
   },
   "devDependencies": {
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-shader": "workspace:*"
   },

@@ -7,7 +7,6 @@ export default defineConfig({
   platform: 'node',
   external: [
     '@forgeax/engine-rhi',
-    '@forgeax/engine-rhi-webgpu',
     '@forgeax/engine-types',
     '@webgpu/types',
   ],

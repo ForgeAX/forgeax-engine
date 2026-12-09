@@ -65,6 +65,22 @@ export function appendCompatShadowPassNames(
       prefix.push(`point-shadow-${layer}-${face}`);
     }
   }
+  const shadowIdx = basePasses.indexOf('standard-shadow-depth');
+  if (shadowIdx >= 0) {
+    const out: string[] = [];
+    for (let i = 0; i < shadowIdx; i++) {
+      const name = basePasses[i] as string;
+      if (!out.includes(name)) out.push(name);
+    }
+    for (const name of prefix) {
+      if (!out.includes(name)) out.push(name);
+    }
+    for (let i = shadowIdx; i < basePasses.length; i++) {
+      const name = basePasses[i] as string;
+      if (!out.includes(name)) out.push(name);
+    }
+    return out;
+  }
   const out = [...prefix];
   for (const name of basePasses) {
     if (!out.includes(name)) out.push(name);

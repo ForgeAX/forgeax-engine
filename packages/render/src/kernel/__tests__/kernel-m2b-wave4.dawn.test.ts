@@ -8,8 +8,6 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import {
@@ -29,17 +27,7 @@ import { pickSubmittedEditorAssistance } from '../../features/editor-assistance/
 import { editorAssistance } from '../../features/editor-assistance/state';
 import { Materials } from '../../materials';
 import { KernelRenderHost } from '../kernel-render-host';
-
-async function createDawnKernel() {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  return (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
-}
+import { createOwnedHeadlessKernel as createDawnKernel } from './owned-kernel.fixture';
 
 function meanRectDiff(
   a: Uint8Array,

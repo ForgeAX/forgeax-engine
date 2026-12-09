@@ -72,9 +72,14 @@ export function createBlitzUiOverlayController(
     0.05, 0.055, 0.07, 1.0,
   ];
   const prefix = options.passPrefix ?? 'forgeax-blitz';
+  const isVelloGpuCompositor =
+    typeof blitzUi.paintBackend === 'function' && blitzUi.paintBackend() === 'vello_gpu';
+  const useNativeUiCompositor = (): boolean =>
+    isVelloGpuCompositor &&
+    (typeof blitzUi.isCompositorActive === 'function' ? blitzUi.isCompositorActive() : true);
   const dynTexRes = kernel.assets.createDynamicTexture({
-    width: initialTexWidth,
-    height: initialTexHeight,
+    width: isVelloGpuCompositor ? 1 : initialTexWidth,
+    height: isVelloGpuCompositor ? 1 : initialTexHeight,
     format: TEXTURE_FORMAT_RGBA8_UNORM,
   });
   if (!dynTexRes.ok) throw dynTexRes.error;
@@ -174,6 +179,7 @@ export function createBlitzUiOverlayController(
         kernel.rawNativeHandle,
         allocCanvasLayerTex,
         destroyCanvasLayerTex,
+        nowMs,
       );
     }
     blitzUi.paintIntoKernel(
@@ -200,15 +206,19 @@ export function createBlitzUiOverlayController(
       const target = targets.currentColor ?? targets.outputTarget;
       const colorAttachments = [{ target, loadOp: 'load', storeOp: 'store' }] as const;
       const layerBgs: number[] = [];
+      const externalCanvasLayers = (): readonly BlitzCanvasLayer[] =>
+        useNativeUiCompositor()
+          ? activeCanvasLayers.filter((layer) => !layer.compositedInNativeUi)
+          : activeCanvasLayers;
       const promoted = builder.addRasterPass(`${prefix}-promoted-canvases`, {
         colorAttachments,
         when: () => {
           syncIfPendingForRender();
-          return activeCanvasLayers.length > 0;
+          return externalCanvasLayers().length > 0;
         },
         prepare(frame, r) {
           layerBgs.length = 0;
-          for (const layer of activeCanvasLayers) {
+          for (const layer of externalCanvasLayers()) {
             layerUboF32.set(layer.viewportRect);
             layerUboF32[4] = layer.width;
             layerUboF32[5] = layer.height;
@@ -238,7 +248,7 @@ export function createBlitzUiOverlayController(
         () => uiDynTexId,
       );
       if (!uiTexture.ok) return uiTexture;
-      if (backdropSupported) {
+      if (backdropSupported || isVelloGpuCompositor) {
         const uiPass = builder.addNativeUiPass(`${prefix}-ui-raster`, {
           backdrop: target,
           output: uiTexture.value,
@@ -249,6 +259,17 @@ export function createBlitzUiOverlayController(
       return builder.addRasterPass(`${prefix}-ui-composite`, {
         colorAttachments,
         reads: [uiTexture.value],
+        ...(isVelloGpuCompositor
+          ? {
+              when: () => {
+                if (useNativeUiCompositor()) {
+                  presentedFrames++;
+                  return false;
+                }
+                return true;
+              },
+            }
+          : {}),
         prepare(frame, r) {
           presentedFrames++;
           bg = r
@@ -304,9 +325,12 @@ export function createBlitzUiOverlayController(
       const rec = recRes.value;
       const swapchainTarget = SURFACE_SWAPCHAIN_HANDLE as TextureOrTempId;
 
+      const fallbackCanvasLayers = useNativeUiCompositor()
+        ? activeCanvasLayers.filter((layer) => !layer.compositedInNativeUi)
+        : activeCanvasLayers;
       const layerBgs: number[] = [];
-      if (uiOnlyLayerShaderId !== undefined && activeCanvasLayers.length > 0) {
-        for (const layer of activeCanvasLayers) {
+      if (uiOnlyLayerShaderId !== undefined && fallbackCanvasLayers.length > 0) {
+        for (const layer of fallbackCanvasLayers) {
           layerUboF32.set(layer.viewportRect);
           layerUboF32[4] = layer.width;
           layerUboF32[5] = layer.height;
@@ -342,27 +366,29 @@ export function createBlitzUiOverlayController(
       }
       rec.endRenderPass();
 
-      if (backdropSupported) {
+      if (backdropSupported || isVelloGpuCompositor) {
         rec.rasterNativeUi(swapchainTarget, uiDynTexId);
       }
 
-      const uiBg = rec
-        .beginBindingSet()
-        .bindDynamicTexture(0, uiDynTexId)
-        .bindSampler(1, uiOnlySamplerId)
-        .finish();
-      rec.beginRenderPass({
-        colorAttachments: [
-          {
-            texture: swapchainTarget,
-            loadOp: 'load',
-            storeOp: 'store',
-            isSurface: true,
-          },
-        ],
-      });
-      rec.drawFullscreen(uiOnlyOverlayShaderId, uiBg as never);
-      rec.endRenderPass();
+      if (!useNativeUiCompositor()) {
+        const uiBg = rec
+          .beginBindingSet()
+          .bindDynamicTexture(0, uiDynTexId)
+          .bindSampler(1, uiOnlySamplerId)
+          .finish();
+        rec.beginRenderPass({
+          colorAttachments: [
+            {
+              texture: swapchainTarget,
+              loadOp: 'load',
+              storeOp: 'store',
+              isSurface: true,
+            },
+          ],
+        });
+        rec.drawFullscreen(uiOnlyOverlayShaderId, uiBg as never);
+        rec.endRenderPass();
+      }
 
       const submitRes = kernel.submitFrame(rec);
       if (!submitRes.ok) return false;

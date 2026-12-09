@@ -7,8 +7,8 @@ import {
   type RenderPipelineDescriptor,
   RhiError,
 } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { expect, it, vi } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import { wrap } from '../recorder';
 
 it('preserves the optional pipeline library owner and its outcomes', async () => {

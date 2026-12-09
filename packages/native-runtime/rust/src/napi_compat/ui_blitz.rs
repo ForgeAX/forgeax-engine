@@ -178,8 +178,8 @@ impl NativeUiDocument {
     }
 
     #[napi(js_name = "layout_version")]
-    pub fn layout_version(&self) -> Result<f64> {
-        Ok(self.doc()?.layout_version())
+    pub fn layout_version(&mut self) -> Result<f64> {
+        Ok(self.doc_mut()?.layout_version())
     }
 
     #[napi(js_name = "resize_box_metrics")]
@@ -588,8 +588,8 @@ impl NativeUiDocument {
     }
 
     #[napi(js_name = "focused")]
-    pub fn focused(&self) -> Result<BigInt> {
-        Ok(from_u64(self.doc()?.focused()))
+    pub fn focused(&mut self) -> Result<BigInt> {
+        Ok(from_u64(self.doc_mut()?.focused()))
     }
 
     #[napi(js_name = "hit")]
@@ -798,11 +798,11 @@ impl NativeUiDocument {
             |node_id, canvas_handle, revs, d| {
                 let c_arc = crate::registry::registry().canvases.get(canvas_handle)?;
                 let mut c = c_arc.lock();
-                let rev = c.inner.revision();
+                let rev = c.ensure().revision();
                 crate::batch::ui_batch::sync_canvas_snapshot_into_doc(
                     node_id,
                     rev,
-                    || c.inner.snapshot_straight_rgba_arc(),
+                    || c.ensure().snapshot_straight_rgba_arc(),
                     revs,
                     d,
                 )?;
@@ -837,32 +837,76 @@ impl NativeUiDocument {
 
         if !self.use_cpu_fallback {
             if !self.vello_initialized {
-                let pool = kernel.init_vello_gpu_pool(width, height, VELLO_POOL_SLOTS)?;
+                let pool = kernel.init_vello_gpu_pool(512, 512, VELLO_POOL_SLOTS)?;
                 self.vello_pool = pool;
                 self.vello_initialized = true;
             }
             self.drain_recycled();
-            let (mut scene, mut resources) = match self.vello_pool.pop() {
-                Some(pair) => pair,
-                None => {
-                    // All 3 pool slots are still queued on the render thread; skip this UI tick
-                    // non-blockingly so JS frame pipelining never stalls on the GPU.
-                    return Ok(false);
-                }
-            };
-            let painted = self
+            let frame = self
                 .doc_mut()?
-                .paint_vello_gpu(&mut scene, &mut resources, backdrop.unwrap_or(false))
-                .map_err(ui_err);
-            match painted {
-                Ok(Some(images)) => {
+                .record_compositor_frame(backdrop.unwrap_or(false))
+                .map_err(ui_err)?;
+            match frame {
+                forgeax_ui_blitz::compositor::CompositorFrameOutput::Clean => return Ok(false),
+                forgeax_ui_blitz::compositor::CompositorFrameOutput::CompositorOnly(plan) => {
                     self.sync_window_cursor(kernel)?;
-                    let ext_images: Vec<(u32, u64, u32, u32, Vec<u8>)> = images.bitmaps
+                    let wgpu_plan = crate::ui_raster_worker::convert_comp_plan_to_wgpu(&plan);
+                    kernel.queue_ui_compositor_only(tex_id, revision, wgpu_plan)?;
+                    return Ok(true);
+                }
+                forgeax_ui_blitz::compositor::CompositorFrameOutput::RasterBatches(batches) => {
+                    self.sync_window_cursor(kernel)?;
+                    for batch in batches {
+                        self.drain_recycled();
+                        let Some((mut scene, mut resources)) = self.vello_pool.pop().or_else(|| {
+                            self.recycle_rx
+                                .recv_timeout(std::time::Duration::from_millis(32))
+                                .ok()
+                        }) else {
+                            return Ok(false);
+                        };
+                        batch.replay_into(&mut scene, &mut resources);
+                        let ext_images: Vec<(u32, u64, u32, u32, Vec<u8>)> = batch
+                            .bitmaps
+                            .into_iter()
+                            .map(|im| (im.id, im.blob_id, im.width, im.height, im.rgba))
+                            .collect();
+                        let wgpu_plan =
+                            crate::ui_raster_worker::convert_comp_plan_to_wgpu(&batch.plan);
+                        let wgpu_raster =
+                            crate::ui_raster_worker::convert_comp_raster_plan_to_wgpu(
+                                &batch.raster_plan,
+                            );
+                        kernel.queue_ui_compositor_raster(
+                            revision,
+                            forgeax_render_kernel_wgpu::PendingUiCompositorRaster {
+                                tex_id,
+                                plan: wgpu_plan,
+                                raster: wgpu_raster,
+                                scene,
+                                resources,
+                                ext_images,
+                                canvas_textures: batch.inline_canvas_textures,
+                                recycle_tx: self.recycle_tx.clone(),
+                            },
+                        )?;
+                    }
+                    return Ok(true);
+                }
+                forgeax_ui_blitz::compositor::CompositorFrameOutput::FallbackFullScene(dl) => {
+                    let Some((mut scene, mut resources)) = self.vello_pool.pop() else {
+                        return Ok(false);
+                    };
+                    dl.replay_into(&mut scene, &mut resources);
+                    self.sync_window_cursor(kernel)?;
+                    let ext_images: Vec<(u32, u64, u32, u32, Vec<u8>)> = dl
+                        .images
+                        .bitmaps
                         .into_iter()
                         .map(|im| (im.id, im.blob_id, im.width, im.height, im.rgba))
                         .collect();
                     let backdrop_blur_rects: Vec<forgeax_render_kernel_wgpu::UiBackdropBlurRect> =
-                        images
+                        dl.images
                             .backdrop_blur_rects
                             .into_iter()
                             .map(|r| forgeax_render_kernel_wgpu::UiBackdropBlurRect {
@@ -883,24 +927,16 @@ impl NativeUiDocument {
                     kernel.queue_ui_vello_gpu(
                         tex_id,
                         revision,
-                        width,
-                        height,
+                        dl.width,
+                        dl.height,
                         scene,
                         resources,
                         ext_images,
-                        images.canvas_textures,
+                        dl.images.canvas_textures,
                         backdrop_blur_rects,
                         self.recycle_tx.clone(),
                     )?;
                     return Ok(true);
-                }
-                Ok(None) => {
-                    self.vello_pool.push((scene, resources));
-                    return Ok(false);
-                }
-                Err(e) => {
-                    self.vello_pool.push((scene, resources));
-                    return Err(e);
                 }
             }
         }
@@ -913,6 +949,26 @@ impl NativeUiDocument {
         }
         kernel.upload_ui_rgba_async(tex_id, revision, width, height, bytes)?;
         Ok(true)
+    }
+
+    #[napi(js_name = "is_compositor_active")]
+    pub fn is_compositor_active(&self) -> bool {
+        if self.use_cpu_fallback {
+            return false;
+        }
+        self.doc().map(|d| d.is_l2b_compositor_active()).unwrap_or(false)
+    }
+
+    #[napi(js_name = "set_compositor_enabled")]
+    pub fn set_compositor_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.doc_mut()?.set_l2b_compositor_enabled(enabled);
+        Ok(())
+    }
+
+    #[napi(js_name = "set_compositor_layer_budget")]
+    pub fn set_compositor_layer_budget(&mut self, max_layers: u32, max_vram_bytes: u32) -> Result<()> {
+        self.doc_mut()?.set_compositor_layer_budget(max_layers as usize, max_vram_bytes as usize);
+        Ok(())
     }
 
     #[napi(js_name = "paint_backend")]
@@ -937,6 +993,16 @@ impl NativeUiDocument {
             p.dirty_paints as f64,
             p.paint_attempts as f64,
         ]))
+    }
+
+    #[napi(js_name = "needs_clock_tick")]
+    pub fn needs_clock_tick(&self) -> Result<bool> {
+        Ok(self.doc()?.needs_clock_tick())
+    }
+
+    #[napi(js_name = "next_animation_wake_ms")]
+    pub fn next_animation_wake_ms(&self) -> Result<f64> {
+        Ok(self.doc()?.next_animation_wake_ms())
     }
 
     #[napi(js_name = "reset_gpu_image_cache")]

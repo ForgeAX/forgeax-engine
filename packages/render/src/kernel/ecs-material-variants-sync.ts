@@ -6,13 +6,21 @@
 //   - Energy-conserving thin-walled diffuse transmission (foliage)
 
 import {
+  buildForwardDepthPrepassCustomWgsl,
+  buildForwardScreenShadowReceiverWgsl,
+  buildKernel4BglCustomDeferredGbufferWgsl,
+  buildKernel4BglCustomShadowCasterWgsl,
   buildKernel4BglCustomSurfaceWgsl,
+  FORWARD_SHADOW_COLOR_ENTRY,
+  type KernelCustomMaterialLayoutEntry,
   type KernelDepthStencilDesc,
   type KernelResourceKey,
   type KernelSceneSource,
   type KernelStencilFaceState,
   kernelLightWalkOpen,
+  LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
 } from '@forgeax/engine-render-kernel';
+import { VERTEX_DISPLACEMENT_WGSL } from '@forgeax/engine-shader';
 import { type MaterialAsset, type MaterialValue, RenderQueue } from '@forgeax/engine-types';
 import type { CustomSurfaceResolution } from './ecs-custom-surface-sync';
 
@@ -36,7 +44,43 @@ interface RawMaterialRenderState {
     | undefined;
   readonly depthWriteEnabled?: boolean | undefined;
   readonly depthCompare?: GPUCompareFunction | undefined;
+  readonly depthBias?: number | undefined;
+  readonly depthBiasSlopeScale?: number | undefined;
+  readonly depthBiasClamp?: number | undefined;
   readonly queue?: number | undefined;
+}
+
+function flipStandardDepthCompareToReverseZ(
+  compare: GPUCompareFunction | undefined,
+): GPUCompareFunction {
+  if (compare === 'less') return 'greater';
+  if (compare === 'less-equal') return 'greater-equal';
+  if (compare === 'greater') return 'less';
+  if (compare === 'greater-equal') return 'less-equal';
+  return compare ?? 'greater-equal';
+}
+
+function extractMaterialDepthBiasDesc(asset: MaterialAsset): KernelDepthStencilDesc | undefined {
+  const passes = 'passes' in asset ? asset.passes : undefined;
+  const rs = passes?.[0]?.renderState as RawMaterialRenderState | undefined;
+  if (rs === undefined) return undefined;
+  const hasBias =
+    (typeof rs.depthBias === 'number' && rs.depthBias !== 0) ||
+    (typeof rs.depthBiasSlopeScale === 'number' && rs.depthBiasSlopeScale !== 0) ||
+    (typeof rs.depthBiasClamp === 'number' && rs.depthBiasClamp !== 0);
+  if (!hasBias) return undefined;
+  return {
+    format: 'depth32float',
+    depthWriteEnabled: rs.depthWriteEnabled ?? true,
+    depthCompare: flipStandardDepthCompareToReverseZ(rs.depthCompare),
+    // Authored material depthBias follows Standard-Z (negative pulls toward camera).
+    // Reverse-Z reverses the depth axis, so hardware depthBias & slope scale negate.
+    ...(typeof rs.depthBias === 'number' ? { depthBias: -rs.depthBias } : {}),
+    ...(typeof rs.depthBiasSlopeScale === 'number'
+      ? { depthBiasSlopeScale: -rs.depthBiasSlopeScale }
+      : {}),
+    ...(typeof rs.depthBiasClamp === 'number' ? { depthBiasClamp: -rs.depthBiasClamp } : {}),
+  };
 }
 
 function hasAuthoredStencilState(rs: RawMaterialRenderState): boolean {
@@ -73,7 +117,12 @@ export function extractMaterialStencilMeta(asset: MaterialAsset): MaterialStenci
     depthStencil: {
       format: 'depth24plus-stencil8',
       depthWriteEnabled,
-      depthCompare: rs.depthCompare ?? 'less-equal',
+      depthCompare:
+        rs.depthCompare === 'less'
+          ? 'greater'
+          : rs.depthCompare === 'less-equal'
+            ? 'greater-equal'
+            : (rs.depthCompare ?? 'greater-equal'),
       stencilFront: face,
       stencilBack: face,
       stencilReadMask: rs.stencilReadMask ?? 0xff,
@@ -84,11 +133,61 @@ export function extractMaterialStencilMeta(asset: MaterialAsset): MaterialStenci
 
 const SHADER_MATCAP = 'ecs.variant:matcap';
 const SHADER_VIEW_NORMAL = 'ecs.variant:view-normal';
+const SHADER_LIGHT_FUNCTION_PREVIEW = 'ecs.variant:light-function-preview';
+const SHADER_LIGHT_FUNCTION_SPHERICAL_PREVIEW = 'ecs.variant:light-function-spherical-preview';
 const SHADER_TRIPLANAR = 'ecs.variant:triplanar';
 const SHADER_OBJECT_NORMAL = 'ecs.variant:object-normal';
 const SHADER_DIFFUSE_TRANSMISSION = 'ecs.variant:diffuse-transmission';
 const SHADER_PARALLAX = 'ecs.variant:parallax';
 const SHADER_PARALLAX_SKINNED = 'ecs.variant:parallax-skinned';
+const SHADER_VERTEX_DISP = 'ecs.variant:vertex-disp';
+const SHADER_VERTEX_DISP_SKINNED = 'ecs.variant:vertex-disp-skinned';
+const SHADER_VERTEX_DISP_SHADOW = 'ecs.variant:vertex-disp-shadow';
+const SHADER_VERTEX_DISP_SHADOW_SKINNED = 'ecs.variant:vertex-disp-shadow-skinned';
+const SHADER_VERTEX_DISP_DEPTH_PREPASS = 'ecs.variant:vertex-disp-depth-prepass';
+const SHADER_VERTEX_DISP_DEPTH_PREPASS_SKINNED = 'ecs.variant:vertex-disp-depth-prepass-skinned';
+const SHADER_VERTEX_DISP_SCREEN_SHADOW = 'ecs.variant:vertex-disp-screen-shadow';
+const SHADER_VERTEX_DISP_GBUFFER = 'ecs.variant:vertex-disp-gbuffer';
+const SHADER_VERTEX_DISP_GBUFFER_SKINNED = 'ecs.variant:vertex-disp-gbuffer-skinned';
+
+const VERTEX_DISP_EXTRA_BINDINGS_WGSL = /* wgsl */ `@group(1) @binding(7) var t_displacement: texture_2d<f32>;
+@group(1) @binding(8) var s_displacement: sampler;`;
+
+const VERTEX_DISP_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
+  { binding: 1, visibility: 'fragment', kind: 'texture-2d' },
+  { binding: 2, visibility: 'fragment', kind: 'sampler-filtering' },
+  { binding: 3, visibility: 'fragment', kind: 'texture-2d' },
+  { binding: 4, visibility: 'fragment', kind: 'texture-2d' },
+  { binding: 5, visibility: 'fragment', kind: 'texture-2d' },
+  { binding: 6, visibility: 'fragment', kind: 'texture-2d' },
+  { binding: 7, visibility: 'vertex', kind: 'texture-2d' },
+  { binding: 8, visibility: 'vertex', kind: 'sampler-filtering' },
+];
+
+const VERTEX_DISP_VS_DEFORM_WGSL = /* wgsl */ `  var _vd_coords: array<vec2<f32>, 8>;
+  _vd_coords[0] = uv;
+  local_pos = displaceVertex(
+    local_pos,
+    local_n,
+    t_displacement,
+    s_displacement,
+    u_mat.extra[0].x,
+    u_mat.extra[0].y,
+    u_mat.extra[1],
+    vec4<f32>(0.0, 0.0, 1.0, 1.0),
+    u_mat.extra[2],
+    _vd_coords,
+  );`;
+
+const VERTEX_DISP_FS_WGSL = /* wgsl */ `  if (u_mat.extra[0].x != 0.0 || u_mat.extra[0].y != 0.0) {
+    let _vd_tri_n = displacedNormal(in.world_pos, geom_n);
+    if ((mat_flags & 4u) == 0u && (mat_flags & 16384u) == 0u) {
+      n = _vd_tri_n;
+    }
+  }
+  if (u_mat.extra[0].z < 0.5) {
+    ao = 1.0;
+  }`;
 
 function readScalar(val: MaterialValue | null | undefined, fallback: number): number {
   return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
@@ -114,6 +213,32 @@ const MATCAP_FS_WGSL = /* wgsl */ `
   let _mv_mc = textureSample(t_albedo, s_albedo, _mv_mc_uv);
   base = _mv_mc.rgb * u_mat.albedo.rgb * in.tint.rgb;
   alpha = clamp(_mv_mc.a * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
+`;
+
+const LIGHT_FUNCTION_PREVIEW_FS_WGSL = /* wgsl */ `
+  let _mv_lf = kernel_light_function_uv(0u, in.uv);
+  let _mv_lf_peak = max(_mv_lf.r, max(_mv_lf.g, _mv_lf.b));
+  let _mv_lf_luma = sqrt(max(_mv_lf_peak, 0.0));
+  let _mv_lf_alpha = smoothstep(0.015, 0.45, _mv_lf_luma);
+  let _mv_lf_hue = select(vec3<f32>(0.0), _mv_lf / max(_mv_lf_peak, 1e-4), _mv_lf_peak > 1e-4);
+  base = _mv_lf_hue * max(_mv_lf_peak, _mv_lf_luma * 1.25) * u_mat.albedo.rgb * in.tint.rgb;
+  alpha = clamp(_mv_lf_alpha * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
+`;
+
+const LIGHT_FUNCTION_SPHERICAL_PREVIEW_FS_WGSL = /* wgsl */ `
+  let _mv_lf_len = length(in.local_pos);
+  let _mv_lf_d = select(vec3<f32>(0.0, 1.0, 0.0), in.local_pos / _mv_lf_len, _mv_lf_len > 1e-6);
+  let _mv_lf_uv = vec2<f32>(
+    (atan2(_mv_lf_d.z, _mv_lf_d.x) + PI) / (2.0 * PI),
+    acos(clamp(_mv_lf_d.y, -1.0, 1.0)) / PI,
+  );
+  let _mv_lf = kernel_light_function_uv(0u, _mv_lf_uv);
+  let _mv_lf_peak = max(_mv_lf.r, max(_mv_lf.g, _mv_lf.b));
+  let _mv_lf_luma = sqrt(max(_mv_lf_peak, 0.0));
+  let _mv_lf_alpha = smoothstep(0.015, 0.45, _mv_lf_luma);
+  let _mv_lf_hue = select(vec3<f32>(0.0), _mv_lf / max(_mv_lf_peak, 1e-4), _mv_lf_peak > 1e-4);
+  base = _mv_lf_hue * max(_mv_lf_peak, _mv_lf_luma * 1.25) * u_mat.albedo.rgb * in.tint.rgb;
+  alpha = clamp(_mv_lf_alpha * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
 `;
 
 const VIEW_NORMAL_HELPERS_WGSL = /* wgsl */ `
@@ -357,7 +482,7 @@ const PARALLAX_FS_WGSL = /* wgsl */ `
   alpha = clamp(_px_tex.a * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
   if ((mat_flags & 4u) != 0u) {
     let _px_ns = textureSampleGrad(t_normal, s_albedo, mat_uv + _px_delta, duv_dx, duv_dy).xyz;
-    n = decode_tangent_normal(_px_ns, u_mat.normal_extra.xy, geom_n, in.world_t, dpos_dx, dpos_dy, duv_dx, duv_dy);
+    n = decode_tangent_normal(_px_ns, u_mat.normal_extra.xy, geom_n, in.world_t, in.world_b, dpos_dx, dpos_dy, duv_dx, duv_dy, eff_front);
   }
   if (u_mat.extra[2].x < 0.5) {
     ao = 1.0;
@@ -380,6 +505,10 @@ export class EcsMaterialVariantsSync {
     if (stencilMeta !== undefined) {
       return this.resolveStencilVariant(source, isUnlit, stencilMeta);
     }
+    const depthBiasDesc = extractMaterialDepthBiasDesc(asset);
+    if (depthBiasDesc !== undefined) {
+      return this.resolveDepthBiasVariant(source, isUnlit, depthBiasDesc);
+    }
     const values = asset.values ?? {};
     if (isUnlit) {
       return this.resolveUnlitVariant(source, values);
@@ -397,6 +526,9 @@ export class EcsMaterialVariantsSync {
     if (readScalar(values.displacementMode, 0) === 1 && values.displacementTexture !== undefined) {
       return this.resolveParallax(source, asset, values);
     }
+    if (readScalar(values.displacementMode, 0) === 0 && values.displacementTexture !== undefined) {
+      return this.resolveVertexDisplacement(source, asset, values);
+    }
     return undefined;
   }
 
@@ -408,6 +540,30 @@ export class EcsMaterialVariantsSync {
     const ds = meta.depthStencil;
     const f = ds.stencilFront;
     const key = `ecs.variant:stencil:${isUnlit ? 'unlit' : 'pbr'}:${ds.depthWriteEnabled ? 1 : 0}:${ds.depthCompare}:${f?.compare}:${f?.failOp}:${f?.depthFailOp}:${f?.passOp}:${ds.stencilReadMask}:${ds.stencilWriteMask}`;
+    if (!this.registered.has(key)) {
+      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+        skinned: false,
+        extraVec4Count: 0,
+        unlit: isUnlit,
+        fsSurfaceWgsl: '',
+      });
+      const res = source.registerCustomShader(key, wgsl, {
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        depthStencil: ds,
+      });
+      if (!res.ok) return undefined;
+      this.registered.add(key);
+    }
+    return { customShaderKey: key, extraParams: new Float32Array(0) };
+  }
+
+  private resolveDepthBiasVariant(
+    source: KernelSceneSource,
+    isUnlit: boolean,
+    ds: KernelDepthStencilDesc,
+  ): CustomSurfaceResolution | undefined {
+    const key = `ecs.variant:depthbias:${isUnlit ? 'unlit' : 'pbr'}:${ds.depthWriteEnabled ? 1 : 0}:${ds.depthCompare}:${ds.depthBias ?? 0}:${ds.depthBiasSlopeScale ?? 0}:${ds.depthBiasClamp ?? 0}`;
     if (!this.registered.has(key)) {
       const wgsl = buildKernel4BglCustomSurfaceWgsl({
         skinned: false,
@@ -471,6 +627,25 @@ export class EcsMaterialVariantsSync {
       return {
         customShaderKey: SHADER_VIEW_NORMAL,
         extraParams: new Float32Array([shading, 0, 0, 0]),
+      };
+    }
+    if (shading === 4 || shading === 5) {
+      const spherical = shading === 5;
+      const key = spherical
+        ? SHADER_LIGHT_FUNCTION_SPHERICAL_PREVIEW
+        : SHADER_LIGHT_FUNCTION_PREVIEW;
+      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+        skinned: false,
+        extraVec4Count: 0,
+        unlit: false,
+        fsSurfaceWgsl: spherical
+          ? LIGHT_FUNCTION_SPHERICAL_PREVIEW_FS_WGSL
+          : LIGHT_FUNCTION_PREVIEW_FS_WGSL,
+      });
+      if (!this.ensureRegistered(source, key, wgsl)) return undefined;
+      return {
+        customShaderKey: key,
+        extraParams: new Float32Array(0),
       };
     }
     return undefined;
@@ -598,6 +773,174 @@ export class EcsMaterialVariantsSync {
         sy,
         hasExplicitOcc,
         0,
+        0,
+        0,
+      ]),
+    };
+  }
+
+  private resolveVertexDisplacement(
+    source: KernelSceneSource,
+    asset: MaterialAsset,
+    values: Readonly<Record<string, MaterialValue | null | undefined>>,
+  ): CustomSurfaceResolution | undefined {
+    const scale = readScalar(values.displacementScale, 1);
+    const bias = readScalar(values.displacementBias, 0);
+    const dispVal = values.displacementTexture as
+      | {
+          readonly coordinates?: {
+            readonly transform?: {
+              readonly offset?: readonly [number, number];
+              readonly scale?: readonly [number, number];
+              readonly rotation?: number;
+            };
+          };
+        }
+      | undefined;
+    const xf = dispVal?.coordinates?.transform;
+    const ox = xf?.offset?.[0] ?? 0;
+    const oy = xf?.offset?.[1] ?? 0;
+    const sx = xf?.scale?.[0] ?? 1;
+    const sy = xf?.scale?.[1] ?? 1;
+    const rot = xf?.rotation ?? 0;
+    const passes = 'passes' in asset ? asset.passes : undefined;
+    const modName = passes?.[0]?.program?.module ?? '';
+    const isSkinned = modName.includes('skin');
+    const key = isSkinned ? SHADER_VERTEX_DISP_SKINNED : SHADER_VERTEX_DISP;
+    const shadowKey = isSkinned ? SHADER_VERTEX_DISP_SHADOW_SKINNED : SHADER_VERTEX_DISP_SHADOW;
+    const gbufKey = isSkinned ? SHADER_VERTEX_DISP_GBUFFER_SKINNED : SHADER_VERTEX_DISP_GBUFFER;
+    if (!this.registered.has(key)) {
+      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+        skinned: isSkinned,
+        extraVec4Count: 3,
+        extraGroup1BindingsWgsl: VERTEX_DISP_EXTRA_BINDINGS_WGSL,
+        helperWgsl: VERTEX_DISPLACEMENT_WGSL,
+        vsDeformWgsl: VERTEX_DISP_VS_DEFORM_WGSL,
+        fsSurfaceWgsl: VERTEX_DISP_FS_WGSL,
+        fragmentEntryPoint: 'fs_opaque',
+      });
+      const res = source.registerCustomShader(key, wgsl, {
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_opaque',
+        ...(isSkinned ? { skinned: true } : {}),
+        customMaterialLayout: VERTEX_DISP_LAYOUT,
+      });
+      if (!res.ok) return undefined;
+      this.registered.add(key);
+    }
+    if (!this.registered.has(shadowKey)) {
+      const shadowWgsl = buildKernel4BglCustomShadowCasterWgsl({
+        skinned: isSkinned,
+        extraVec4Count: 3,
+        extraGroup1BindingsWgsl: VERTEX_DISP_EXTRA_BINDINGS_WGSL,
+        helperWgsl: VERTEX_DISPLACEMENT_WGSL,
+        vsDeformWgsl: VERTEX_DISP_VS_DEFORM_WGSL,
+      });
+      const res = source.registerCustomShader(shadowKey, shadowWgsl, {
+        vertexEntryPoint: 'vs_shadow',
+        fragmentEntryPoint: 'fs_shadow',
+        ...(isSkinned ? { skinned: true } : {}),
+        colorFormats: [],
+        customMaterialLayout: VERTEX_DISP_LAYOUT,
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'less-equal',
+          depthBias: 0,
+          depthBiasSlopeScale: 0,
+          depthBiasClamp: 0,
+        },
+      });
+      if (!res.ok) return undefined;
+      this.registered.add(shadowKey);
+    }
+    const depthPrepassKey = isSkinned
+      ? SHADER_VERTEX_DISP_DEPTH_PREPASS_SKINNED
+      : SHADER_VERTEX_DISP_DEPTH_PREPASS;
+    if (!this.registered.has(depthPrepassKey)) {
+      const prepassWgsl = buildForwardDepthPrepassCustomWgsl({
+        skinned: isSkinned,
+        extraVec4Count: 3,
+        extraGroup1BindingsWgsl: VERTEX_DISP_EXTRA_BINDINGS_WGSL,
+        helperWgsl: VERTEX_DISPLACEMENT_WGSL,
+        vsDeformWgsl: VERTEX_DISP_VS_DEFORM_WGSL,
+      });
+      const res = source.registerCustomShader(depthPrepassKey, prepassWgsl, {
+        vertexEntryPoint: 'vs_depth_masked',
+        fragmentEntryPoint: 'fs_depth_masked',
+        ...(isSkinned ? { skinned: true } : {}),
+        colorFormats: [],
+        customMaterialLayout: VERTEX_DISP_LAYOUT,
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'greater',
+        },
+      });
+      if (res.ok) this.registered.add(depthPrepassKey);
+    }
+    const screenShadowKey = isSkinned ? undefined : SHADER_VERTEX_DISP_SCREEN_SHADOW;
+    if (screenShadowKey !== undefined && !this.registered.has(screenShadowKey)) {
+      const screenWgsl = buildForwardScreenShadowReceiverWgsl({
+        extraVec4Count: 3,
+        extraGroup1BindingsWgsl: VERTEX_DISP_EXTRA_BINDINGS_WGSL,
+        helperWgsl: VERTEX_DISPLACEMENT_WGSL,
+        vsDeformWgsl: VERTEX_DISP_VS_DEFORM_WGSL,
+        fsSurfaceWgsl: VERTEX_DISP_FS_WGSL,
+      });
+      const res = source.registerCustomShader(screenShadowKey, screenWgsl, {
+        vertexEntryPoint: 'vs_scene_index',
+        fragmentEntryPoint: FORWARD_SHADOW_COLOR_ENTRY,
+        layoutFamilyId: LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
+        customMaterialLayout: VERTEX_DISP_LAYOUT,
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'greater-equal',
+        },
+      });
+      if (res.ok) this.registered.add(screenShadowKey);
+    }
+    if (!this.registered.has(gbufKey)) {
+      const gbufWgsl = buildKernel4BglCustomDeferredGbufferWgsl({
+        skinned: isSkinned,
+        extraVec4Count: 3,
+        extraGroup1BindingsWgsl: VERTEX_DISP_EXTRA_BINDINGS_WGSL,
+        helperWgsl: VERTEX_DISPLACEMENT_WGSL,
+        vsDeformWgsl: VERTEX_DISP_VS_DEFORM_WGSL,
+        fsSurfaceWgsl: VERTEX_DISP_FS_WGSL,
+      });
+      const res = source.registerCustomShader(gbufKey, gbufWgsl, {
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_gbuffer',
+        ...(isSkinned ? { skinned: true } : {}),
+        colorFormats: ['rgba16float', 'rg32uint', 'r32uint', 'r32uint', 'r32uint', 'rg32uint'],
+        customMaterialLayout: VERTEX_DISP_LAYOUT,
+      });
+      if (!res.ok) return undefined;
+      this.registered.add(gbufKey);
+    }
+    const hasExplicitOcc = values.occlusionTexture !== undefined ? 1 : 0;
+    return {
+      customShaderKey: key,
+      customShadowShaderKey: shadowKey,
+      ...(depthPrepassKey !== undefined ? { customDepthPrepassShaderKey: depthPrepassKey } : {}),
+      ...(screenShadowKey !== undefined ? { customScreenShadowShaderKey: screenShadowKey } : {}),
+      customDeferredGbufferShaderKey: gbufKey,
+      skinned: isSkinned,
+      customTextureParams: [{ binding: 7, name: 'displacementTexture' }],
+      customSamplerParams: [{ binding: 8, name: 'displacementTexture' }],
+      extraParams: new Float32Array([
+        scale,
+        bias,
+        hasExplicitOcc,
+        0,
+        ox,
+        oy,
+        sx,
+        sy,
+        Math.cos(rot),
+        Math.sin(rot),
         0,
         0,
       ]),

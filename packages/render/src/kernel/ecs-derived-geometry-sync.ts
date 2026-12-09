@@ -378,6 +378,7 @@ export class EcsDerivedGeometrySync {
     fontSize: number,
     layoutSig: string,
     atlasKey: KernelResourceKey,
+    atlasRev: number,
     color: readonly [number, number, number, number],
   ): boolean {
     if (entry.layoutSig !== layoutSig) {
@@ -389,8 +390,9 @@ export class EcsDerivedGeometrySync {
     const distRange = font.common.distanceRange || font.common.pxRange || 4;
     const atlasW = font.common.atlasWidth || 256;
     const atlasH = font.common.atlasHeight || 256;
-    const materialSig = `${atlasKey}:${distRange}:${atlasW}x${atlasH}:${color[0]},${color[1]},${color[2]},${color[3]}`;
+    const materialSig = `${atlasKey}:${atlasRev}:${distRange}:${atlasW}x${atlasH}:${color[0]},${color[1]},${color[2]},${color[3]}`;
     if (entry.materialSig !== materialSig) {
+      if (entry.materialSig.length > 0) this.source.removeMaterial(entry.materialKey);
       this.source.ensureMaterial({
         key: entry.materialKey,
         baseColor: color,
@@ -438,11 +440,11 @@ export class EcsDerivedGeometrySync {
     if (!Number.isFinite(glyph.fontSize) || glyph.fontSize <= 0) return;
     const font = readAssetSnapshot<FontAsset>(registry, glyph.fontHandle);
     if (font === undefined || font.kind !== 'font' || typeof font.atlas !== 'number') return;
-    const atlasKey = this.assetSync.ensureTextureHandle(
-      world,
-      font.atlas as unknown as AssetHandle,
-    );
+    const atlasHandle = font.atlas as unknown as AssetHandle;
+    const atlasKey = this.assetSync.ensureTextureHandle(world, atlasHandle);
     if (atlasKey === undefined || !this.ensureMsdfShader()) return;
+    const atlasRevRes = registry.revision(atlasHandle);
+    const atlasRev = atlasRevRes.ok ? atlasRevRes.value : 0;
 
     seen.add(entity);
     const derivedId = GLYPH_ENTITY_BASE + entity;
@@ -468,6 +470,7 @@ export class EcsDerivedGeometrySync {
         glyph.fontSize,
         layoutSig,
         atlasKey,
+        atlasRev,
         color,
       )
     ) {
@@ -527,12 +530,14 @@ export class EcsDerivedGeometrySync {
           atlasHandle as unknown as AssetHandle,
         );
         if (atlasKey === undefined) continue;
+        const atlasRevRes = registry.revision(atlasHandle as unknown as AssetHandle);
+        const atlasRev = atlasRevRes.ok ? atlasRevRes.value : 0;
 
         const entryKey = entity * 64 + atlasIdx;
         const derivedId = TILEMAP_ENTITY_BASE + entryKey;
         const meshKey = `tilemap_mesh:${entity}:${atlasIdx}`;
         const materialKey = `tilemap_mat:${entity}:${atlasIdx}`;
-        const contentSig = `${computeTilemapSig(src, revNum, atlasKey)}:${atlasIdx}:${cells.length}`;
+        const contentSig = `${computeTilemapSig(src, revNum, atlasKey)}:${atlasRev}:${atlasIdx}:${cells.length}`;
 
         let entry = this.tilemapEntries.get(entryKey);
         if (entry === undefined) {
@@ -540,7 +545,10 @@ export class EcsDerivedGeometrySync {
           this.tilemapEntries.set(entryKey, entry);
         }
         if (entry.contentSig !== contentSig) {
-          if (entry.contentSig.length > 0) this.source.removeMesh(meshKey);
+          if (entry.contentSig.length > 0) {
+            this.source.removeMesh(meshKey);
+            this.source.removeMaterial(materialKey);
+          }
           const meshAsset = tilemapMesh(tileset, cells);
           if (!this.assetSync.ensureSyntheticMesh(meshKey, meshAsset)) continue;
           this.source.ensureMaterial({

@@ -398,20 +398,15 @@ const faultInstrumentation = SSR_REFLECTION_EVIDENCE
         if (!submitFailureArmed) return undefined;
         submitFailureArmed = false;
         expectError('queue-submit-failed');
-        const failure = new Error('fixture-injected reflection fallback submit failure');
-        Object.assign(failure, {
+        return {
           code: 'queue-submit-failed',
-          expected: 'the reflection fallback fixture submit fault to be handled as a failed transaction',
           hint: 'fixture-injected reflection fallback submit failure',
-        });
-        return failure;
+        };
       },
-      deviceLost: (currentDevice) => {
-        const injected = new Promise((resolve) => {
+      deviceLost: () =>
+        new Promise((resolve) => {
           resolveInjectedDeviceLoss = resolve;
-        });
-        return Promise.race([currentDevice.lost, injected]);
-      },
+        }),
     }
   : undefined;
 const appResult = await createApp(
@@ -426,7 +421,7 @@ const appResult = await createApp(
       ? { standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: 'deferred' } }
       : {}),
     ...(cpuProfiler === undefined ? {} : { profiler: cpuProfiler }),
-    ...(faultInstrumentation === undefined ? {} : { rhiInstrumentation: faultInstrumentation }),
+    ...(faultInstrumentation === undefined ? {} : { deviceFaults: faultInstrumentation }),
   },
   { shaderManifestUrl },
 );

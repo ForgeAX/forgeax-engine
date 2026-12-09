@@ -1,7 +1,8 @@
 //! Internal resource state types, dense slot table, and wgpu state/view parsers for `WgpuKernelExecutor`.
 
 use crate::types::{
-    NativeBlendComponent, NativeBlendState, NativeCustomMaterialBinding, NativeShaderProgramDesc,
+    NativeBlendComponent, NativeBlendState, NativeCustomMaterialBinding,
+    NativeMeshVertexStreamDesc, NativeShaderProgramDesc,
 };
 use forgeax_render_kernel_core::planner::{
     PHYS_BEGIN_COMPUTE_PASS, PHYS_BEGIN_RENDER_PASS, PHYS_COPY_BUFFER, PHYS_COPY_TEXTURE,
@@ -20,7 +21,15 @@ pub(super) const BINDING_KIND_UNIFORM_SLICE: u32 = 5;
 pub(super) const BINDING_KIND_SCENE_TLAS: u32 = 6;
 pub(super) const BINDING_KIND_SCENE_RT_INSTANCES: u32 = 7;
 pub(super) const BINDING_KIND_SCENE_RT_TRIANGLES: u32 = 8;
+pub(super) const BINDING_KIND_SCENE_BOUNDS: u32 = 9;
+pub(super) const BINDING_KIND_SCENE_INSTANCE_ROWS: u32 = 10;
+pub(super) const BINDING_KIND_SCENE_OCCLUSION_ARGS: u32 = 11;
+pub(super) const BINDING_KIND_SCENE_SLOT_DRAW: u32 = 12;
+pub(super) const BINDING_KIND_SCENE_VISIBLE_ROWS: u32 = 13;
+pub(super) const BINDING_KIND_SCENE_RETEST_ARGS: u32 = 14;
+pub(super) const BINDING_KIND_SCENE_RETEST_ROWS: u32 = 15;
 pub(super) const BINDING_TEX_SUBRESOURCE_FLAG: u32 = 1 << 30;
+pub(super) const COPY_TEX_TO_BUFFER_FLAG: u32 = 0x8000_0000;
 pub(super) const LOAD_OP_LOAD: u32 = 1;
 pub(super) const STORE_OP_DISCARD: u32 = 1;
 
@@ -46,13 +55,120 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-pub(super) struct PendingReadback {
-    pub(super) staging: wgpu::Buffer,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) unpadded_row: u32,
-    pub(super) padded_row: u32,
-    pub(super) format: wgpu::TextureFormat,
+pub(super) const CUBE_MIPGEN_WGSL: &str = r#"
+@group(0) @binding(0) var t_src: texture_cube<f32>;
+@group(0) @binding(1) var s_src: sampler;
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) dir: vec3<f32>,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) face: u32) -> VsOut {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  let u = p.x * 2.0 - 1.0;
+  let v = (1.0 - p.y) * 2.0 - 1.0;
+  var dir = vec3<f32>(0.0, 0.0, 1.0);
+  switch face {
+    case 0u: { dir = vec3<f32>(1.0, -v, -u); }
+    case 1u: { dir = vec3<f32>(-1.0, -v, u); }
+    case 2u: { dir = vec3<f32>(u, 1.0, v); }
+    case 3u: { dir = vec3<f32>(u, -1.0, -v); }
+    case 4u: { dir = vec3<f32>(u, -v, 1.0); }
+    default: { dir = vec3<f32>(-u, -v, -1.0); }
+  }
+  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), dir);
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  return textureSampleLevel(t_src, s_src, normalize(in.dir), 0.0);
+}
+"#;
+
+pub(super) const VOLUME_MIPGEN_WGSL: &str = r#"
+@group(0) @binding(0) var t_src: texture_3d<f32>;
+@group(0) @binding(1) var s_src: sampler;
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) @interpolate(flat) slice: u32,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32, @builtin(instance_index) slice: u32) -> VsOut {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y), slice);
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+  let src_dims = textureDimensions(t_src, 0);
+  let dst_depth = max(1u, src_dims.z >> 1u);
+  let w = (f32(in.slice) + 0.5) / f32(dst_depth);
+  return textureSampleLevel(t_src, s_src, vec3<f32>(in.uv, w), 0.0);
+}
+"#;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum MipgenKind {
+    D2,
+    Cube,
+    Volume,
+}
+
+#[derive(Default)]
+pub(super) struct MipgenShaders {
+    pub(super) d2: Option<wgpu::ShaderModule>,
+    pub(super) cube: Option<wgpu::ShaderModule>,
+    pub(super) volume: Option<wgpu::ShaderModule>,
+}
+
+pub(super) enum PendingReadback {
+    Texture {
+        staging: wgpu::Buffer,
+        width: u32,
+        height: u32,
+        unpadded_row: u32,
+        padded_row: u32,
+        format: wgpu::TextureFormat,
+        /// Set once the staging buffer's map has been requested; holds the map's outcome.
+        map_status: Option<ReadbackMapStatus>,
+    },
+    Buffer {
+        staging: wgpu::Buffer,
+        read_len: usize,
+        map_status: ReadbackMapStatus,
+    },
+}
+
+impl PendingReadback {
+    pub(super) fn destroy_staging(&self) {
+        match self {
+            Self::Texture { staging, .. } | Self::Buffer { staging, .. } => staging.destroy(),
+        }
+    }
+}
+
+pub(super) type ReadbackMapStatus =
+    std::sync::Arc<std::sync::Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>;
+
+pub(super) fn split_vertex_stream_layout_key(streams: &[NativeMeshVertexStreamDesc]) -> String {
+    let mut key = String::with_capacity(streams.len() * 32);
+    for (s, st) in streams.iter().enumerate() {
+        if s > 0 {
+            key.push('|');
+        }
+        key.push_str(&st.array_stride.to_string());
+        key.push(':');
+        for (a, at) in st.attributes.iter().enumerate() {
+            if a > 0 {
+                key.push(',');
+            }
+            key.push_str(&at.shader_location.to_string());
+            key.push('@');
+            key.push_str(&at.offset.to_string());
+            key.push(':');
+            key.push_str(&at.format);
+        }
+    }
+    key
 }
 
 pub(super) fn align4_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
@@ -84,8 +200,8 @@ pub(crate) struct NativeMesh {
 
 #[derive(Clone)]
 pub(crate) struct NativeTex {
-    pub(super) texture: wgpu::Texture,
-    pub(super) view: wgpu::TextureView,
+    pub(crate) texture: wgpu::Texture,
+    pub(crate) view: wgpu::TextureView,
     pub(super) cube_view: Option<wgpu::TextureView>,
     pub(super) array_view: Option<wgpu::TextureView>,
     pub(super) width: u32,
@@ -112,9 +228,59 @@ pub(super) struct NativeShader {
     pub(super) last_module_use_frame: u64,
     pub(super) has_compiled_pso: bool,
     pub(super) desc: NativeShaderProgramDesc,
+    pub(super) max_vertex_stream_count: Option<u32>,
+    pub(super) dynamic_uniform_sizes: HashMap<(u32, u32), u64>,
     pub(super) fullscreen_pipeline: Option<wgpu::RenderPipeline>,
     pub(super) fullscreen_pipeline_msaa: Option<wgpu::RenderPipeline>,
+    pub(super) fullscreen_pipelines_fmt:
+        HashMap<(u32, Vec<wgpu::TextureFormat>, Option<wgpu::TextureFormat>), wgpu::RenderPipeline>,
+    pub(super) split_pso_variants: HashMap<
+        (
+            [u32; 4],
+            u32,
+            Vec<wgpu::TextureFormat>,
+            Option<wgpu::TextureFormat>,
+            String,
+        ),
+        PsoEntry,
+    >,
     pub(super) compute_pipeline: Option<wgpu::ComputePipeline>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum PsoLayoutKind {
+    Custom,
+    Scene4Bgl,
+    DeferredLighting,
+    ForwardScreenShadow,
+    DepthPositionOnly,
+    ForwardShadowProject,
+    DeferredVisibleSurface,
+}
+
+impl PsoLayoutKind {
+    #[inline]
+    pub(super) fn uses_4bgl_material_slot(self) -> bool {
+        matches!(
+            self,
+            Self::Scene4Bgl
+                | Self::ForwardScreenShadow
+                | Self::DepthPositionOnly
+                | Self::DeferredVisibleSurface
+        )
+    }
+
+    #[inline]
+    pub(super) fn uses_4bgl_pass_groups(self) -> bool {
+        matches!(
+            self,
+            Self::Scene4Bgl
+                | Self::DeferredLighting
+                | Self::ForwardScreenShadow
+                | Self::DepthPositionOnly
+                | Self::DeferredVisibleSurface
+        )
+    }
 }
 
 pub(crate) struct NativeMaterial {
@@ -131,14 +297,21 @@ pub(crate) struct NativeMaterial {
     pub(super) custom_bindings: Vec<NativeCustomMaterialBinding>,
     pub(super) bind_group: Option<wgpu::BindGroup>,
     pub(super) custom_bind_group: Option<wgpu::BindGroup>,
+    /// Lazily populated per-`custom_mat_layout_idx` bind groups when a pass overrides the
+    /// material's base shader with a shader declaring a distinct `custom_material_layout`
+    /// (e.g. untextured deferred G-buffer override).
+    pub(super) override_custom_bind_groups: HashMap<usize, wgpu::BindGroup>,
 }
 
 #[derive(Clone)]
 pub(super) struct PsoEntry {
     pub(super) pipeline: wgpu::RenderPipeline,
+    #[allow(dead_code)]
     pub(super) is_4bgl: bool,
     pub(super) has_custom_mat_layout: bool,
+    pub(super) custom_mat_layout_idx: Option<usize>,
     pub(super) color_formats: Vec<wgpu::TextureFormat>,
+    pub(super) depth_format: Option<wgpu::TextureFormat>,
     pub(super) last_used_frame: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -271,16 +444,39 @@ pub(super) fn parse_front_face(name: Option<&str>) -> wgpu::FrontFace {
 
 pub(super) fn decode_binding_subresource_view(tex: &NativeTex, packed: u32) -> Option<wgpu::TextureView> {
     const BINDING_TEX_CUBE_VIEW_FLAG: u32 = 1 << 31;
+    let raw_aspect_code = (packed >> 28) & 0x3;
+    let depth_aspect_if_stencil = if tex.format.has_stencil_aspect() {
+        wgpu::TextureAspect::DepthOnly
+    } else {
+        wgpu::TextureAspect::All
+    };
     if (packed & BINDING_TEX_CUBE_VIEW_FLAG) != 0
         && tex.array_layer_count >= 6
         && tex.width == tex.height
     {
+        if raw_aspect_code == 3 {
+            let cube_layers = tex
+                .array_layer_count
+                .saturating_sub(tex.array_layer_count % 6)
+                .max(6);
+            return Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("kernel.cube-array-view"),
+                format: None,
+                dimension: Some(wgpu::TextureViewDimension::CubeArray),
+                usage: None,
+                aspect: depth_aspect_if_stencil,
+                base_mip_level: 0,
+                mip_level_count: Some(tex.mip_level_count),
+                base_array_layer: 0,
+                array_layer_count: Some(cube_layers),
+            }));
+        }
         return Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("kernel.cube-view"),
             format: None,
             dimension: Some(wgpu::TextureViewDimension::Cube),
             usage: None,
-            aspect: wgpu::TextureAspect::All,
+            aspect: depth_aspect_if_stencil,
             base_mip_level: 0,
             mip_level_count: Some(tex.mip_level_count),
             base_array_layer: 0,
@@ -297,11 +493,24 @@ pub(super) fn decode_binding_subresource_view(tex: &NativeTex, packed: u32) -> O
     } else {
         Some(raw_mip_count.min(tex.mip_level_count.saturating_sub(base_mip).max(1)))
     };
+    if raw_aspect_code == 3 {
+        return Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("kernel.array-subresource-view"),
+            format: None,
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            usage: None,
+            aspect: depth_aspect_if_stencil,
+            base_mip_level: base_mip,
+            mip_level_count,
+            base_array_layer: 0,
+            array_layer_count: Some(tex.array_layer_count.max(1)),
+        }));
+    }
     let base_layer = ((packed >> 16) & 0xFFF).min(tex.array_layer_count.saturating_sub(1));
-    let aspect = match (packed >> 28) & 0x3 {
+    let aspect = match raw_aspect_code {
         1 => wgpu::TextureAspect::DepthOnly,
         2 => wgpu::TextureAspect::StencilOnly,
-        _ => wgpu::TextureAspect::All,
+        _ => depth_aspect_if_stencil,
     };
     let dimension = if tex.array_layer_count > 1 {
         Some(wgpu::TextureViewDimension::D2)
@@ -331,6 +540,24 @@ pub(super) fn create_attachment_subresource_view(
     mip_level: u32,
     array_layer: u32,
 ) -> Option<wgpu::TextureView> {
+    if tex.is_3d {
+        // A 3D texture is attached through a 3D view of one mip; the slice is selected by the
+        // attachment's depth_slice, not by the view.
+        if mip_level == 0 && tex.mip_level_count <= 1 {
+            return None;
+        }
+        return Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("kernel.attachment-view"),
+            format: None,
+            dimension: Some(wgpu::TextureViewDimension::D3),
+            usage: None,
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: mip_level.min(tex.mip_level_count.saturating_sub(1)),
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: None,
+        }));
+    }
     if mip_level == 0
         && array_layer == 0
         && tex.mip_level_count <= 1
@@ -399,8 +626,10 @@ pub(super) fn stream_uses_swapchain(phys_cmds: &[u32]) -> bool {
                     return true;
                 }
             }
-            PHYS_COPY_TEXTURE if word_len >= 4 => {
-                if phys_cmds[cursor + 3] == SURFACE_SWAPCHAIN_HANDLE {
+            PHYS_COPY_TEXTURE if word_len >= 5 => {
+                if (phys_cmds[cursor + 4] & COPY_TEX_TO_BUFFER_FLAG) == 0
+                    && phys_cmds[cursor + 3] == SURFACE_SWAPCHAIN_HANDLE
+                {
                     return true;
                 }
             }
@@ -433,8 +662,10 @@ pub(super) fn stream_has_persistent_side_effects(phys_cmds: &[u32]) -> bool {
             | PHYS_REQUEST_READBACK => {
                 return true;
             }
-            PHYS_COPY_TEXTURE if word_len >= 4 => {
-                if is_persistent_tex(phys_cmds[cursor + 3]) {
+            PHYS_COPY_TEXTURE if word_len >= 5 => {
+                if (phys_cmds[cursor + 4] & COPY_TEX_TO_BUFFER_FLAG) != 0
+                    || is_persistent_tex(phys_cmds[cursor + 3])
+                {
                     return true;
                 }
             }
@@ -517,6 +748,8 @@ pub(super) const HANDLE_SLOT_MASK: u32 = 0x000F_FFFF;
 pub(crate) struct SlotVec<T> {
     pub(crate) dense: Vec<Option<(u32, T)>>,
     pub(crate) overflow: HashMap<u32, T>,
+    pub(crate) vertex_streams: HashMap<u32, Vec<NativeMeshVertexStreamDesc>>,
+    pub(crate) external_vb: HashMap<u32, u32>,
 }
 
 impl<T> SlotVec<T> {
@@ -524,6 +757,8 @@ impl<T> SlotVec<T> {
         Self {
             dense: Vec::new(),
             overflow: HashMap::new(),
+            vertex_streams: HashMap::new(),
+            external_vb: HashMap::new(),
         }
     }
 
@@ -578,6 +813,8 @@ impl<T> SlotVec<T> {
     #[inline]
     pub(super) fn remove(&mut self, id: &u32) -> Option<T> {
         let id = *id;
+        self.vertex_streams.remove(&id);
+        self.external_vb.remove(&id);
         let slot = (id & HANDLE_SLOT_MASK) as usize;
         if slot < MAX_DENSE_SLOT {
             if let Some(cell) = self.dense.get_mut(slot) {
@@ -594,6 +831,8 @@ impl<T> SlotVec<T> {
     pub(super) fn clear(&mut self) {
         self.dense.clear();
         self.overflow.clear();
+        self.vertex_streams.clear();
+        self.external_vb.clear();
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &T> {

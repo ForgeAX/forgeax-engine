@@ -5,8 +5,7 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
-import { createRenderKernel, type WaterAdvancedRuntimeParams } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+import type { WaterAdvancedRuntimeParams } from '@forgeax/engine-render-kernel';
 import { Transform, WaterBodyInstance } from '@forgeax/engine-scene';
 import type { WaterBodyAsset } from '@forgeax/engine-water';
 import { describe, expect, it } from 'vitest';
@@ -17,6 +16,7 @@ import { MeshRenderer } from '../../components/mesh-renderer';
 import { Materials } from '../../materials';
 import { resolveBodyCookedWaves } from '../ecs-water-slw';
 import { KernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 
 const SIZE = 256;
 
@@ -30,14 +30,7 @@ function halfToFloat(bits: number): number {
 }
 
 async function createHost() {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',
@@ -315,9 +308,12 @@ describe('advanced water waves [dawn]', () => {
         let best = -1;
         let bestBump = 0;
         // The band is about 18 rows wide; the horizon at the middle row is left out.
+        // Require a true local peak brighter than both sides so the sky-to-water step near the
+        // horizon cannot masquerade as a band.
         for (let y = 24; y < SIZE - 24; y++) {
           if (Math.abs(y - SIZE / 2) < 20) continue;
-          const bump = (rows[y] ?? 0) - ((rows[y - 18] ?? 0) + (rows[y + 18] ?? 0)) / 2;
+          const center = rows[y] ?? 0;
+          const bump = Math.min(center - (rows[y - 18] ?? 0), center - (rows[y + 18] ?? 0));
           if (bump > bestBump) {
             bestBump = bump;
             best = y;

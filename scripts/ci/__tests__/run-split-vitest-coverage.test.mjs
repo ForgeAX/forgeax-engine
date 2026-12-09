@@ -932,6 +932,7 @@ import {
   projectGroups,
   rerootCoverage,
   retiredCoverageProjects,
+  runnableProjects,
   scheduledGroupOrder,
   validateShardManifests,
 } from '../run-split-vitest-coverage.mjs';
@@ -1254,7 +1255,7 @@ test('large-source pipeline identity has one exclusive owner with unchanged cove
     '@forgeax/engine-render-graph',
     '@forgeax/engine-rhi',
     '@forgeax/engine-rhi-debug',
-    '@forgeax/engine-rhi-null',
+    '@forgeax/engine-rhi-debug/null-adapter',
     '@forgeax/engine-rhi-webgpu',
   ];
   const groups = coverageGroups(projects, 8);
@@ -2421,7 +2422,7 @@ test('isolates heavy projects while preserving bounded project order', () => {
     [
       '@forgeax/engine-before',
       '@forgeax/engine-devkit',
-      '@forgeax/engine-rhi-wgpu',
+      '@forgeax/engine-vite-plugin-pack',
       '@forgeax/engine-runtime',
       '@forgeax/engine-scene',
       '@forgeax/engine-shader',
@@ -2434,19 +2435,23 @@ test('isolates heavy projects while preserving bounded project order', () => {
   assert.deepEqual(groups, [
     ['@forgeax/engine-before'],
     ['@forgeax/engine-devkit'],
-    ['@forgeax/engine-rhi-wgpu'],
+    ['@forgeax/engine-vite-plugin-pack'],
     ['@forgeax/engine-runtime'],
     ['@forgeax/engine-scene'],
     ['@forgeax/engine-shader', '@forgeax/engine-after', '@forgeax/engine-last'],
   ]);
   assert.ok(groups.every((group) => group.length <= 5));
-  assert.equal(groups.filter((group) => group.includes('@forgeax/engine-rhi-wgpu')).length, 1);
+  assert.equal(
+    groups.filter((group) => group.includes('@forgeax/engine-vite-plugin-pack')).length,
+    1,
+  );
   assert.equal(groups.filter((group) => group.includes('@forgeax/engine-runtime')).length, 1);
   assert.equal(groups.filter((group) => group.includes('@forgeax/engine-devkit')).length, 1);
   assert.equal(
     groups.some(
       (group) =>
-        group.includes('@forgeax/engine-rhi-wgpu') && group.includes('@forgeax/engine-runtime'),
+        group.includes('@forgeax/engine-vite-plugin-pack') &&
+        group.includes('@forgeax/engine-runtime'),
     ),
     false,
   );
@@ -2454,7 +2459,8 @@ test('isolates heavy projects while preserving bounded project order', () => {
     groups.some(
       (group) =>
         group.includes('@forgeax/engine-devkit') &&
-        (group.includes('@forgeax/engine-rhi-wgpu') || group.includes('@forgeax/engine-runtime')),
+        (group.includes('@forgeax/engine-vite-plugin-pack') ||
+          group.includes('@forgeax/engine-runtime')),
     ),
     false,
   );
@@ -3831,4 +3837,18 @@ test('all 62 completed 708d children retain source costs while daily Play moves 
   }));
   const finishes = coverageAssignmentLaneFinishes(observed, assignment, 4, false, true, 0);
   assert.ok(Math.max(...finishes) <= 1680, String(finishes));
+});
+
+test('never forms a group whose every project is retired', () => {
+  // A child with no runnable project would get no --project selector and run the whole
+  // workspace until the job bound.
+  for (const size of [1, 4, 5]) {
+    const groups = projectGroups(allProjectNames(), size);
+    for (const group of groups)
+      assert.notEqual(runnableProjects(group).length, 0, `retired-only group: ${group.join(',')}`);
+    assert.deepEqual(
+      groups.flat().filter((project) => !retiredCoverageProjects.includes(project)),
+      runnableProjects(allProjectNames()),
+    );
+  }
 });

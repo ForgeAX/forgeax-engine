@@ -5,11 +5,12 @@ const source = (name: string) =>
   readFileSync(new URL(`../material/physical/${name}`, import.meta.url), 'utf8');
 
 describe('clearcoat physical shader layer', () => {
-  it('owns the top-layer Fresnel attenuation and coat normal inputs', () => {
+  it('owns UE 5.8.1 Kelemen direct visibility and DFG IBL attenuation', () => {
     const clearcoat = source('clearcoat.wgsl');
-    expect(clearcoat).toContain('clearcoatRoughness');
-    expect(clearcoat).toContain('clearcoatNormalScale');
-    expect(clearcoat).toContain('fresnel');
+    expect(clearcoat).toContain('struct ClearcoatLayer');
+    expect(clearcoat).toContain('fn visKelemen(');
+    expect(clearcoat).toContain('1.0 / (4.0 * vDotH * vDotH + 1e-5)');
+    expect(clearcoat).toContain('fn clearcoatIblFresnel(');
     expect(clearcoat).toMatch(/base.*attenuat|attenuat.*base/i);
   });
 
@@ -21,10 +22,10 @@ describe('clearcoat physical shader layer', () => {
     expect(standard).not.toMatch(/clearcoat[A-Za-z]*Shadow/);
   });
 
-  it('routes clearcoat direct and IBL through complete lighting facts', () => {
+  it('routes clearcoat direct through all lights and IBL through complete lighting facts', () => {
     const root = readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8');
 
-    expect(root).toMatch(/let clearcoatDirect = directionalShadow \* evalDirectionalNoShadow\(/);
+    expect(root).toContain('let clearcoatLayer = ClearcoatLayer(');
     expect(root).toContain('clearcoatRoughnessValue * clearcoatRoughnessValue');
     expect(root).toContain('evaluateStandardClearcoatReflection(');
     expect(root).toContain(
@@ -33,12 +34,12 @@ describe('clearcoat physical shader layer', () => {
     expect(root).not.toContain('clearcoatIbl * skylight.colorR');
   });
 
-  it('uses the sampled coat coverage and normal for all environment outputs', () => {
+  it('uses roughness-integrated DFG coat coverage and normal for all environment outputs', () => {
     const root = readFileSync(new URL('../default-standard-pbr.wgsl', import.meta.url), 'utf8');
     // Sampling and layer composition own the factor. A raw scalar read in
     // the root darkens even a texel whose sampled coverage is zero.
     expect(root).not.toMatch(/material\.clearcoat\b/);
-    expect(root).toContain('evaluateClearcoatFresnel(clearcoatNoV, clearcoatFactor)');
+    expect(root).toContain('clearcoatIblFresnel(clearcoatDfg, clearcoatFactor)');
     expect(root).toContain('reflectionFallback * baseAttenuation');
     expect(root).toContain('reflectionResponse * baseAttenuation');
   });
@@ -56,7 +57,7 @@ describe('clearcoat physical shader layer', () => {
     expect(root).toContain('color += directRadiance;');
     expect(root).toContain('let safeIor = max(finiteScalar(material.ior, 1.5), 1.0);');
     expect(root).toContain('transmissionBackdropTexture');
-    expect(root).toContain('safeIor, dielectricF0, transmission.factor, metallic)');
+    expect(root).toContain('safeIor, dielectricF0, iblRoughness, transmission.factor, metallic');
     expect(root).toContain('diffuseAlbedo = albedo * (1.0 - ray.energy)');
     const lighting = readFileSync(new URL('../standard-lighting.wgsl', import.meta.url), 'utf8');
     expect(lighting).toContain(

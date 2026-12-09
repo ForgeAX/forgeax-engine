@@ -78,36 +78,54 @@ fn evaluate_reference_conservative(
     // Subtract_6 removes SkyTexScale's half-period offset for Pattern/Mask only.
     // Time affects the noise coordinates, not the frozen layout transform.
     let layoutUv = coord.xy - vec2f(0.5);
-    let layoutTexel = textureSampleLevel(pattern, wrapSampler, layoutUv, 0.0);
-    // Sample_25.R / Sample_20.G / Sample_26.B coincide in UV for the frozen scales.
-    // A is the separate storm branch and does not participate in this default.
-    let layoutValues = mix(vec3f(0.58), layoutTexel.rgb, controls.layoutWeight);
+    // With zero weights, the corresponding texture cannot change the medium.
+    var layoutValues = vec3f(0.58);
+    if controls.layoutWeight != 0.0 {
+        let layoutTexel = textureSampleLevel(pattern, wrapSampler, layoutUv, 0.0);
+        layoutValues = mix(layoutValues, layoutTexel.rgb, controls.layoutWeight);
+    }
     let carrier = cloud_max3(layoutValues);
-    let maskTexel = textureSampleLevel(mask, wrapSampler, coord.xy, 0.0);
-    // AppendVector_8/7/4 put normalized height first, then the respective pattern value.
-    let profiled = vec3f(
-        cloud_profile_lookup(profile, wrapSampler, h, layoutValues.x).r,
-        cloud_profile_lookup(profile, wrapSampler, h, layoutValues.y).g,
-        cloud_profile_lookup(profile, wrapSampler, h, layoutValues.z).b,
-    );
-    let vertical = mix(0.8, cloud_max3(profiled), controls.profileWeight) - 0.5;
-    // The XY mask adds density only within the local profile's vertical support.
-    let maskSupport = smoothstep(0.0, REFERENCE_MASK_STRENGTH, vertical);
-    let maskContribution = REFERENCE_MASK_STRENGTH * controls.maskWeight * maskSupport
-        * dot(maskTexel.rgb, vec3f(0.40, 0.35, 0.25));
+    var profileValue = 0.8;
+    if controls.profileWeight != 0.0 {
+        var profiled: vec3f;
+        if layoutValues.x == layoutValues.y && layoutValues.y == layoutValues.z {
+            profiled = cloud_profile_lookup(profile, wrapSampler, h, layoutValues.x).rgb;
+        } else {
+            profiled = vec3f(
+                cloud_profile_lookup(profile, wrapSampler, h, layoutValues.x).r,
+                cloud_profile_lookup(profile, wrapSampler, h, layoutValues.y).g,
+                cloud_profile_lookup(profile, wrapSampler, h, layoutValues.z).b,
+            );
+        }
+        profileValue = mix(profileValue, cloud_max3(profiled), controls.profileWeight);
+    }
+    let vertical = profileValue - 0.5;
+    var maskContribution = 0.0;
+    if controls.maskWeight != 0.0 && vertical > 0.0 {
+        let maskTexel = textureSampleLevel(mask, wrapSampler, coord.xy, 0.0);
+        let maskSupport = smoothstep(0.0, REFERENCE_MASK_STRENGTH, vertical);
+        maskContribution = REFERENCE_MASK_STRENGTH * controls.maskWeight * maskSupport
+            * dot(maskTexel.rgb, vec3f(0.40, 0.35, 0.25));
+    }
 
     // Add_13 / Sample_12.R warp Add_24 / Sample_9.G. Wind displacement is already
     // integrated by the owner, so this evaluation applies each graph multiplier once.
-    let noise2Uv = coord * vec3f(60.0, 60.0, 75.0) - 6.0 * wind;
-    let distortion = (textureSampleLevel(body, wrapSampler, noise2Uv, 0.0).r - 0.8)
-        * 0.08 * controls.erosionWeight;
-    let heightScale = 0.05 + h * 0.95;
-    let hWarp = 2.0 * abs(heightScale - 0.5);
-    let noise1Uv = coord * vec3f(4.167, 4.444, 9.091) + 7.0 * wind
-        + distortion * vec3f(heightScale, heightScale, hWarp * hWarp);
-    let bodyG = textureSampleLevel(body, wrapSampler, noise1Uv, 0.0).g;
-    var detail = 0.8 * ((bodyG - 0.5) * controls.bodyWeight + controls.coverageBias);
-    if useDetail {
+    var detail = 0.8 * controls.coverageBias;
+    if controls.bodyWeight != 0.0 {
+        var distortion = 0.0;
+        if controls.erosionWeight != 0.0 {
+            let noise2Uv = coord * vec3f(60.0, 60.0, 75.0) - 6.0 * wind;
+            distortion = (textureSampleLevel(body, wrapSampler, noise2Uv, 0.0).r - 0.8)
+                * 0.08 * controls.erosionWeight;
+        }
+        let heightScale = 0.05 + h * 0.95;
+        let hWarp = 2.0 * abs(heightScale - 0.5);
+        let noise1Uv = coord * vec3f(4.167, 4.444, 9.091) + 7.0 * wind
+            + distortion * vec3f(heightScale, heightScale, hWarp * hWarp);
+        let bodyG = textureSampleLevel(body, wrapSampler, noise1Uv, 0.0).g;
+        detail = 0.8 * ((bodyG - 0.5) * controls.bodyWeight + controls.coverageBias);
+    }
+    if useDetail && controls.erosionWeight != 0.0 {
         let noise3Uv = coord * vec3f(30.0, 40.0, 25.0) + 8.0 * wind;
         let noise3 = textureSampleLevel(body, wrapSampler, noise3Uv, 0.0).b;
         // StaticSwitchParameter_0 / Add_19, with independently switchable erosion.

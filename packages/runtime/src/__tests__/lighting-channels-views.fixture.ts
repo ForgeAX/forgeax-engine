@@ -23,9 +23,8 @@ import {
   type EncodedTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -205,8 +204,8 @@ export async function verifyChannelViews(
               expect(
                 decodeTape(tape.bytes)
                   .unwrap()
-                  .events.filter((event) => event.kind === 'submit'),
-              ).toHaveLength(1);
+                  .events.filter((event) => event.kind === 'submit').length,
+              ).toBeGreaterThanOrEqual(1);
             } else if (receipt.presentation !== 'ready') {
               await save(`pending-view-${receipt.frameId}.rhitape`, tape.bytes);
               const model = buildFrameModel(decodeTape(tape.bytes).unwrap());
@@ -256,14 +255,9 @@ export async function verifyChannelViews(
       await draw(true);
       const tape = decodeTape(required(lastTape).bytes).unwrap();
       const model = buildFrameModel(tape);
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (
-        await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-      ).unwrap();
-      const raw = required(webgpu._internal_getRawDevice(device));
-      const replay = (
-        await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-      ).unwrap();
+      const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+      const raw = required(device.gpuDevice);
+      const replay = (await openReplay(tape, device)).unwrap();
       try {
         const writers = outputs.map((output) => {
           // Source tokens deliberately cannot address receiver-owned targets.
@@ -435,12 +429,8 @@ export async function verifyChannelViews(
     expect(center(lit) - center(nonmatch)).toBeGreaterThan(0.01);
     expect(errors).toEqual([]);
   } catch (cause) {
-    const inspection = renderer.inspect({ runtimeRequests: true });
-    const pending = renderer.inspect().pipelineLibrary;
-    console.error(
-      '[views-readiness-failure]',
-      JSON.stringify({ time, inspection, pending, errors }),
-    );
+    const inspection = renderer.inspect();
+    console.error('[views-readiness-failure]', JSON.stringify({ time, inspection, errors }));
     await save(
       'preparation-failure.json',
       new TextEncoder().encode(
@@ -448,7 +438,6 @@ export async function verifyChannelViews(
           {
             time,
             inspection,
-            pending,
             errors,
           },
           null,

@@ -61,7 +61,7 @@ attenuates. Particles never need an effect-side fog term.
 > [!IMPORTANT]
 > Behavior belongs in WGSL code, not a node/operator graph. Do not add CPU mirrors, runtime compilation, backend-name checks, direct RHI access, particle readback, or demo-side render workarounds.
 
-Switch on structured error codes and use `detail` plus `hint`. Unknown source fields fail closed. Batch B accepts executable billboard advanced fields and independent ribbon, trail, and beam topologies. It does not add CPU fallback, runtime compilation, raw author bindings, CPU particle mirrors, gameplay readback, graph authoring, or VFX RPC.
+Switch on structured error codes and use `detail` plus `hint`. Unknown source fields fail closed. Supported GPU topologies include billboard, mesh, ribbon, trail, and beam.
 
 For static-scene collision, import `forgeax_vfx::data::scene_sdf` and supply
 `createVfxRuntimeHost({ camera, sceneSdf: { read(world) } })` with a fixed World
@@ -82,26 +82,9 @@ For Water-driven GPU particles, declare `waterGridEmission` and import
 `forgeax_vfx::data::water_surface`. `scanCellCapacity` bounds cells examined;
 `maximumEmissionPerCell` and `maxParticlesPerFrame` bound the grid append
 path; zero `maxParticlesPerFrame` leaves explicit schedule bursts intact.
-Keep the source, WGSL module, material and textures in the ordinary Pack (R8
-[`coast.pack.ts`](../../apps/water/r8-integration-acceptance/assets/coast.pack.ts)).
-Render binds a matching generation-qualified grid/solver-normal pair and owns
-its graph and fence lifetime; see the
-[`water-surface` contract](../../packages/vfx-render/README.md#water-surface-grid-emission).
-
-For the R8 translucent-water-sphere billboard, use
-`shading: { kind: 'translucent-water-sphere' }` and match the current four
-`materialInputs`: `subsurfaceGainOpacity`, `waterSphereShading`,
-`waterSphereFlattenSphere`, and `waterSphereProjection`. Noise offsets the
-SphereMask coordinates; alpha is `Mask * 0.25 * ParticleAlpha`, and the normal
-detail shares the TexCoord4 noise UV. Engine UV projections and stable id/seed
-randomness are adaptations, not Niagara-identical mappings or sequences. The
-selected material instance has no overrides and inherits scale 1 and strength
-0.5. The four custom lanes are `subsurfaceGainOpacity`, `waterSphereShading`,
-`waterSphereFlattenSphere`, and `waterSphereProjection`; its `.x/.y/.z/.w`
-encode shared random offset, padding, hardness 50, and radius 0.5. UE's 128x128
-repeat is the VF PseudoRandom math cycle, not a pseudo-random texture. See the
-[full author contract](../../packages/vfx/README.md#water-grid-emission-and-translucent-sphere-billboards);
-source declarations alone do not prove material cooking or runtime output.
+See the [`water-surface` contract](../../packages/vfx-render/README.md#water-surface-grid-emission)
+and [water grid / translucent-water-sphere contract](../../packages/vfx/README.md#water-grid-emission-and-translucent-sphere-billboards)
+for shader inputs and material setup.
 
 When an Engine Worker requests feature texture readbacks, explicitly configure
 `featureTextureReadbackBudgetBytes`; a non-empty readback roster without the
@@ -112,33 +95,12 @@ For wind, attraction or vortex motion, declare emitter `forceFields` and import
 integration. Produce saved constant/radial/vortex textures with build-time
 `createVfxVectorFieldTexture` from `@forgeax/engine/vfx-compiler`, publish ordinary
 texture GUIDs, and load the effect GUID. The owning [field contract](../../packages/vfx/README.md#managed-force-fields)
-defines transforms, units, sampling and limits. Diagnose a failed field through
-its structured plan cause and the ordinary asset producer. Run
-`smoke:fields` for the bounded independent trajectory/capture probe and
-`scripts/smoke-fields-browser.mjs` against the prepared DEV/build server for
-transport and paired pixels; use the maintained per-owner GPU lease entry.
+defines transforms, units, sampling and limits.
 
-Inspect runtime state with `host.inspect(world)`. The aggregate is keyed by host
-generation, player handle, asset GUID and emitter ID; do not collapse it back to
-one latest intent or treat a realm-local handle as cross-World identity. Recover
-through the owning generation/LKG path. For asset changes, run
-`node scripts/asset-cook-contract.mjs`; a package-local scripts path is invalid.
-For a live, same-generation preview control, acquire `host.acquireControl(world)`
-and use its typed `patchPlayerParameters` or `submitChannel` methods. Their
-generation and structured errors are the evidence boundary; do not reach
-through `VFX_GPU_RUNTIME_RESOURCE_KEY` to mutate an instance directly.
-Verify with:
-
-```sh
-pnpm --filter @forgeax/hello-boss-lightning smoke:browser
-pnpm --filter @forgeax/hello-boss-lightning smoke
-pnpm --filter @forgeax/hello-boss-lightning smoke:falsify
-node apps/hello/boss-lightning/scripts/smoke-public-only.mjs
-pnpm metrics:check
-pnpm metrics:run
-```
-
-Browser and Dawn are required because Null structural success cannot prove compute validation, topology draws, or pixels. Visual evidence records `advanced-renderers-visible`, `live-patch-continuity`, `event-sub-emitter-visible`, and `hmr-last-known-good-visible` with a PNG and falsifier result. Program v3 custom billboard sorting is executable only when the source declares one typed `VfxCustom` sort field; the compiler and managed GPU pass reject ambiguity instead of silently falling back to emitter order.
+Inspect runtime state with `host.inspect(world)`. For live preview parameter updates,
+acquire `host.acquireControl(world)` and call `patchPlayerParameters` or `submitChannel`
+rather than mutating `VFX_GPU_RUNTIME_RESOURCE_KEY` directly. Custom billboard sorting
+requires declaring one typed `VfxCustom` sort field on the effect source.
 
 ## Time, parameters and a textured custom billboard
 

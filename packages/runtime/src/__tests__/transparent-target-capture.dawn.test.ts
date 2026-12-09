@@ -10,13 +10,11 @@ import {
   TONEMAP_REINHARD,
 } from '@forgeax/engine-render';
 import { TransparentSort } from '@forgeax/engine-render/authoring';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
-import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { observeNativeDeviceRequests } from './native-device-work.fixture';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';
@@ -26,22 +24,21 @@ import { unwrap } from './specular-aa.fixture';
 // own World, lease and render target, all released before the next sample.
 const nativeDevices = observeNativeDeviceRequests();
 async function createCompositionHost() {
-  const surface = offscreenCanvas(32);
   const host = unwrap(
-    await createKernelCompatRenderer(surface.canvas as unknown as HTMLCanvasElement, {
-      rhi: webgpu.rhi,
+    await createKernelCompatRenderer(null, {
+      width: 32,
+      height: 32,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     }),
   );
-  return { surface, host };
+  return { host };
 }
 let sharedHost: ReturnType<typeof createCompositionHost> | undefined;
 afterAll(async () => {
   try {
     if (sharedHost === undefined) return;
-    const { surface, host } = await sharedHost;
+    const { host } = await sharedHost;
     unwrap(await host.renderer.dispose());
-    surface.destroy();
     nativeDevices.assertMaximum(1);
   } finally {
     nativeDevices.restore();

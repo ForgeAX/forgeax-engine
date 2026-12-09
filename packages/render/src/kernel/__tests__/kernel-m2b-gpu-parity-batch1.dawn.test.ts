@@ -14,11 +14,8 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import { createRenderKernel, type RenderKernel } from '@forgeax/engine-render-kernel';
-import type { RhiDevice, RhiRenderPassEncoder } from '@forgeax/engine-rhi';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { ChildOf, GlobalTransform, scenePlugin, Transform } from '@forgeax/engine-scene';
-import { type MaterialAsset, ok, type TextureAsset } from '@forgeax/engine-types';
+import type { MaterialAsset, TextureAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
   Camera,
@@ -38,6 +35,7 @@ import { SpriteRegionOverride } from '../../components/sprite-region-override';
 import { Visibility, VisibilityStateValue } from '../../components/visibility';
 import { Materials } from '../../materials';
 import { createKernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernelWithDevice } from './owned-kernel.fixture';
 
 function linearToSrgb(c: number): number {
   const v = Math.min(Math.max(c, 0), 1);
@@ -58,61 +56,34 @@ function expectedNeutralLinear(x: number): number {
   return 1 - (d * d) / (adjusted + d - startCompression);
 }
 
-async function createDawnKernelWithRecorder(options?: {
+function createDawnKernelWithRecorder(options?: {
   readonly onDrawIndexed?: (instanceCount: number) => void;
-}): Promise<{ readonly kernel: RenderKernel; readonly native: GPUDevice }> {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const baseDevice = (await adapter.requestDevice()).unwrap();
-  const native = baseDevice.nativeDevice().unwrap();
-  native.pushErrorScope('validation');
-  const device =
-    options?.onDrawIndexed === undefined
-      ? baseDevice
-      : (new Proxy(baseDevice, {
-          get(target, key) {
-            if (key === 'createCommandEncoder') {
-              return (...args: Parameters<typeof target.createCommandEncoder>) => {
-                const res = target.createCommandEncoder(...args);
-                if (!res.ok) return res;
-                const encoder = res.value;
-                return ok(
-                  new Proxy(encoder, {
-                    get(encTarget, encKey) {
-                      if (encKey === 'beginRenderPass') {
-                        return (...passArgs: Parameters<typeof encTarget.beginRenderPass>) => {
-                          const pass = encTarget.beginRenderPass(...passArgs);
-                          return new Proxy(pass, {
-                            get(pTarget, pKey) {
-                              if (pKey === 'drawIndexed') {
-                                return (...drawArgs: Parameters<typeof pTarget.drawIndexed>) => {
-                                  options.onDrawIndexed?.(drawArgs[1] ?? 1);
-                                  return pTarget.drawIndexed(...drawArgs);
-                                };
-                              }
-                              const pv = Reflect.get(pTarget, pKey);
-                              return typeof pv === 'function' ? pv.bind(pTarget) : pv;
-                            },
-                          }) as RhiRenderPassEncoder;
-                        };
-                      }
-                      const ev = Reflect.get(encTarget, encKey);
-                      return typeof ev === 'function' ? ev.bind(encTarget) : ev;
-                    },
-                  }),
-                );
+}) {
+  const onDrawIndexed = options?.onDrawIndexed;
+  return createOwnedHeadlessKernelWithDevice({
+    validation: true,
+    ...(onDrawIndexed === undefined
+      ? {}
+      : {
+          deviceCreated(device: GPUDevice) {
+            const createCommandEncoder = device.createCommandEncoder.bind(device);
+            device.createCommandEncoder = (descriptor) => {
+              const encoder = createCommandEncoder(descriptor);
+              const beginRenderPass = encoder.beginRenderPass.bind(encoder);
+              encoder.beginRenderPass = (passDescriptor) => {
+                const pass = beginRenderPass(passDescriptor);
+                const drawIndexed = pass.drawIndexed.bind(pass);
+                pass.drawIndexed = (indexCount, instanceCount, ...rest) => {
+                  onDrawIndexed(instanceCount ?? 1);
+                  drawIndexed(indexCount, instanceCount, ...rest);
+                };
+                return pass;
               };
-            }
-            const v = Reflect.get(target, key);
-            return typeof v === 'function' ? v.bind(target) : v;
+              return encoder;
+            };
           },
-        }) as RhiDevice);
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (_dev, desc) => createShaderModuleImmediate(baseDevice, desc),
-    })
-  ).unwrap();
-  return { kernel, native };
+        }),
+  });
 }
 
 function samplePixel(

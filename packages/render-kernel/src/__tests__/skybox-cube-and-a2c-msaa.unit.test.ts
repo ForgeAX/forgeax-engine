@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { packTonemapOutputUbo, TONEMAP_OUTPUT_UBO_FLOATS } from '../pipeline/output-effects.js';
+import {
+  cameraPropagatesSceneAlpha,
+  packTonemapOutputUbo,
+  supportsPackedSceneHdrFormat,
+  TONEMAP_OUTPUT_UBO_FLOATS,
+} from '../pipeline/output-effects.js';
 import {
   WGSL_KERNEL_4BGL_PBR,
   WGSL_KERNEL_4BGL_PBR_SKINNED,
@@ -60,7 +65,7 @@ describe('3D cubemap background skybox & non-MSAA alphaToCoverage gating', () =>
     expect(out[28]).toBe(1);
     expect(out[29]).toBe(0);
 
-    // Explicit rotation + PMREM blur (mipCount=6 -> maxSpecMip=4; UE curve 0.5*(1.7-0.7*0.5)*4 = 2.7)
+    // Explicit rotation + PMREM blur (mipCount=6 -> maxSpecMip=4; UE quadratic 0.5*(1.7-0.35)*4 = 2.70)
     packBackgroundCubeUniform(out, invVp, {
       backgroundRotationRows: [0, 0, -1, 0, 1, 0, 1, 0, 0],
       backgroundIntensity: 1.5,
@@ -161,5 +166,68 @@ describe('3D cubemap background skybox & non-MSAA alphaToCoverage gating', () =>
       expect(wgsl).toContain('let alpha = select(1.0, clamp(hdr.a, 0.0, 1.0), propagate_alpha);');
       expect(wgsl).toContain('let straight_alpha = !propagate_alpha || u_out.barrel_meta.w > 0.5;');
     }
+  });
+
+  it('disallows packed rg11b10ufloat scene HDR whenever tonemap propagates alpha or targets Display P3', () => {
+    const vp = new Float32Array(16);
+
+    expect(supportsPackedSceneHdrFormat({ position: [0, 0, 5], viewProj: vp })).toBe(true);
+    expect(
+      supportsPackedSceneHdrFormat({
+        position: [0, 0, 5],
+        viewProj: vp,
+        clearColor: [0.1, 0.2, 0.3, 1.0],
+        outputColorSpace: 'srgb',
+      }),
+    ).toBe(true);
+
+    // Transparent clearColor (default Camera.clearColor = [0, 0, 0, 0]) propagates alpha.
+    expect(
+      cameraPropagatesSceneAlpha({ position: [0, 0, 5], viewProj: vp, clearColor: [0, 0, 0, 0] }),
+    ).toBe(true);
+    expect(
+      supportsPackedSceneHdrFormat({ position: [0, 0, 5], viewProj: vp, clearColor: [0, 0, 0, 0] }),
+    ).toBe(false);
+    expect(
+      supportsPackedSceneHdrFormat({
+        position: [0, 0, 5],
+        viewProj: vp,
+        clearColor: [0, 0, 0, 0.5],
+      }),
+    ).toBe(false);
+    expect(
+      supportsPackedSceneHdrFormat({
+        position: [0, 0, 5],
+        viewProj: vp,
+        clearColor: [0, 0, 0, 1.0],
+        outputEffects: { propagateAlpha: true },
+      }),
+    ).toBe(false);
+    // Opaque ECS cameras set `straightAlphaOutput: true` while clearing to alpha=1.0;
+    // packed `rg11b10ufloat` remains valid because sampling `.a` returns 1.0.
+    expect(
+      supportsPackedSceneHdrFormat({
+        position: [0, 0, 5],
+        viewProj: vp,
+        clearColor: [0, 0, 0, 1.0],
+        outputEffects: { straightAlphaOutput: true },
+      }),
+    ).toBe(true);
+    expect(
+      supportsPackedSceneHdrFormat({
+        position: [0, 0, 5],
+        viewProj: vp,
+        clearColor: [0, 0, 0, 1.0],
+        barrelDistortionStrength: 0.15,
+      }),
+    ).toBe(true);
+    expect(
+      supportsPackedSceneHdrFormat({
+        position: [0, 0, 5],
+        viewProj: vp,
+        clearColor: [0, 0, 0, 1.0],
+        outputColorSpace: 'display-p3',
+      }),
+    ).toBe(false);
   });
 });

@@ -19,12 +19,6 @@ import {
   type RenderInspection,
   type RenderWorldLease,
 } from '@forgeax/engine-render';
-import { ok, type RhiDevice, type RhiInstance } from '@forgeax/engine-rhi';
-import {
-  _internal_getRawDevice,
-  rhi as webgpuRhi,
-  translateErrorEventToRhiError,
-} from '@forgeax/engine-rhi-webgpu';
 import {
   createKernelCompatRenderer,
   type CreateKernelCompatRendererOptions,
@@ -84,7 +78,6 @@ export interface ExtendedLightingRuntimeAssets {
 export interface ExtendedLightingRuntimeSession {
   readonly renderer: Renderer;
   readonly observationHost: KernelCompatDebugDrawHost;
-  readonly device: RhiDevice;
   readonly world: World;
   readonly lease: RenderWorldLease;
   readonly frameCount: number;
@@ -105,7 +98,10 @@ type RuntimeBundler = CreateKernelCompatRendererOptions['bundler'];
 
 interface ControlledDeviceLoss {
   readonly force: () => void;
-  readonly rhi: RhiInstance;
+  readonly deviceLost: () => Promise<{
+    readonly reason: 'destroyed' | 'unknown';
+    readonly message: string;
+  }>;
 }
 
 function linearMaterialColor(
@@ -116,58 +112,22 @@ function linearMaterialColor(
 }
 
 /**
- * Wrap the browser RHI only for the recovery carrier. The raw GPU device is
- * still destroyed by the caller, but its loss promise is projected as an
- * unknown loss so the production recovery state machine is exercised instead
- * of the intentional `destroyed` teardown branch. The RhiDevice object is
- * kept intact (rather than cloned) so the WebGPU shim's opaque-handle maps
- * continue to resolve shader modules and canvas configuration.
+ * Loss control for the recovery carrier. The caller still destroys the raw GPU device, but
+ * the renderer is told of an unknown loss first, so the production recovery state machine is
+ * exercised instead of the intentional `destroyed` teardown branch. The renderer asks for one
+ * loss promise per device it creates.
  */
-function createControlledDeviceLoss(
-  destroyCurrentDevice: () => void,
-): ControlledDeviceLoss {
+function createControlledDeviceLoss(destroyCurrentDevice: () => void): ControlledDeviceLoss {
   let triggerCurrent: (() => void) | undefined;
-  const controlledRhi = Object.assign({}, webgpuRhi, {
-    _internal_getRawDevice,
-    translateErrorEventToRhiError,
-    async requestAdapter(...args: Parameters<RhiInstance['requestAdapter']>) {
-      const adapterResult = await webgpuRhi.requestAdapter(...args);
-      if (!adapterResult.ok) return adapterResult;
-      const adapter = adapterResult.value;
-      return ok({
-        features: adapter.features,
-        limits: adapter.limits,
-        async requestDevice(...deviceArgs: Parameters<typeof adapter.requestDevice>) {
-          const deviceResult = await adapter.requestDevice(...deviceArgs);
-          if (!deviceResult.ok) return deviceResult;
-          let settled = false;
-          let resolveLoss: (
-            info: { readonly reason: 'destroyed' | 'unknown'; readonly message: string },
-          ) => void;
-          const lost = new Promise<{
-            readonly reason: 'destroyed' | 'unknown';
-            readonly message: string;
-          }>((resolve) => {
-            resolveLoss = resolve;
-          });
-          Object.defineProperty(deviceResult.value, 'lost', {
-            configurable: true,
-            value: lost,
-          });
-          triggerCurrent = () => {
-            if (settled) return;
-            settled = true;
-            triggerCurrent = undefined;
-            resolveLoss({ reason: 'unknown', message: 'controlled comparison loss' });
-            destroyCurrentDevice();
-          };
-          return deviceResult;
-        },
-      });
-    },
-  }) as RhiInstance;
   return {
-    rhi: controlledRhi,
+    deviceLost: () =>
+      new Promise((resolve) => {
+        triggerCurrent = () => {
+          triggerCurrent = undefined;
+          resolve({ reason: 'unknown', message: 'controlled comparison loss' });
+          destroyCurrentDevice();
+        };
+      }),
     force: () => {
       if (triggerCurrent === undefined) {
         throw new Error('controlled device-loss trigger is not armed');
@@ -410,7 +370,9 @@ export async function createExtendedLightingRuntime(input: {
   const constructed = await createKernelCompatRenderer(input.canvas, {
     surfaceAlphaMode: 'premultiplied',
     standardProfile: DEFAULT_STANDARD_PROFILE,
-    ...(controlledLoss === undefined ? {} : { rhi: controlledLoss.rhi }),
+    ...(controlledLoss === undefined
+      ? {}
+      : { deviceFaults: { deviceLost: controlledLoss.deviceLost } }),
     bundler: input.bundler,
   });
   if (!constructed.ok) throw constructed.error;
@@ -474,9 +436,6 @@ export async function createExtendedLightingRuntime(input: {
   return {
     renderer,
     observationHost,
-    get device() {
-      return constructed.value.debugDrawHost.device!;
-    },
     world,
     lease,
     frameCount,

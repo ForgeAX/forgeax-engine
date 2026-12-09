@@ -60,6 +60,7 @@ export function bindSmokeCanvasWindow(canvas, view, document) {
     },
   });
   Object.assign(view, {
+    navigator: globalThis.navigator,
     performance: globalThis.performance,
     requestAnimationFrame: globalThis.requestAnimationFrame,
     cancelAnimationFrame: globalThis.cancelAnimationFrame,

@@ -1,5 +1,4 @@
 import type { MaterialRenderState } from '@forgeax/engine-types';
-import { derivedRenderState } from '../material-render-state';
 
 /**
  * Why a transparent draw under a `weighted-blended` view stays in the sorted
@@ -31,10 +30,6 @@ const UNSUPPORTED_BLEND = Object.freeze({ eligible: false, reason: 'blend-not-el
 const DEPTH_WRITES = Object.freeze({ eligible: false, reason: 'depth-write-enabled' } as const);
 const STRAIGHT_OVER = Object.freeze({ eligible: true, premultiplied: false } as const);
 const PREMULTIPLIED_OVER = Object.freeze({ eligible: true, premultiplied: true } as const);
-
-/** The OIT accumulation fragment entries on Standard PBR and Unlit. */
-export const OIT_FRAGMENT_ENTRY = 'fs_oit';
-export const OIT_PREMULTIPLIED_FRAGMENT_ENTRY = 'fs_oit_premultiplied';
 
 /**
  * Both WBOIT targets (accum rgba16float, weight r16float) share this blend:
@@ -106,26 +101,4 @@ export function classifyOitDraw(input: {
     return DEPTH_WRITES;
   }
   return premultiplied ? PREMULTIPLIED_OVER : STRAIGHT_OVER;
-}
-
-/**
- * The render state an eligible draw records with in `oit-accumulate`. Culling,
- * depth compare, depth bias and stencil stay authored; blend, write mask and
- * alpha-to-coverage are owned by the accumulation contract.
- */
-export function oitAccumulateRenderState(
-  state: MaterialRenderState | undefined,
-): MaterialRenderState {
-  return derivedRenderState(state, 'oit-accumulate', accumulateState);
-}
-
-function accumulateState(state: MaterialRenderState | undefined): MaterialRenderState {
-  const {
-    blend: _blend,
-    colorWriteMask: _mask,
-    alphaToCoverageEnabled: _a2c,
-    outputs: _outputs,
-    ...rest
-  } = state ?? {};
-  return { ...rest, blend: OIT_ACCUMULATE_BLEND, depthWriteEnabled: false };
 }

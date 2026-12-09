@@ -1,4 +1,5 @@
 import { encodePng } from '@forgeax/engine-image/png';
+import { isKernelJournal } from '@forgeax/engine-render-kernel';
 import {
   type AtlasTile,
   type BatchReadRequest,
@@ -236,6 +237,11 @@ export interface RhiDebugOperationContext extends RhiTimingHostHooks {
     input?: RhiCaptureInput,
   ) => Promise<Result<CapturedRhiTape, RhiDebugError>>;
   readonly readArtifact: (artifact: ArtifactRef) => Promise<CommandResult<Uint8Array>>;
+  /**
+   * Re-executes a kernel journal (a capture from a host without WebGPU) into the tape of its
+   * last frame. Hosts that cannot run a WebGPU kernel omit it.
+   */
+  readonly tapeFromKernelJournal?: (journal: Uint8Array) => Promise<CommandResult<Uint8Array>>;
   readonly createReplayBackend?: (tape: V7Tape) => Promise<CommandResult<ReplayBackendLease>>;
   /** Writes `rhi.read` PNG previews; hosts without a filesystem omit it. */
   readonly writeFile?: (path: string, bytes: Uint8Array) => Promise<CommandResult<string>>;
@@ -626,7 +632,20 @@ async function readTape(
       'Use the original captured file or open this file by path to obtain its current digest.',
       { expected: artifact.digest, actual, path: artifact.path ?? null },
     );
-  const decoded = decodeTape(bytes.value);
+  let tapeBytes = bytes.value;
+  if (isKernelJournal(tapeBytes)) {
+    if (context.tapeFromKernelJournal === undefined)
+      return failCommand(
+        'kernel-journal-unreplayable',
+        'a host that can re-execute a kernel journal on a WebGPU kernel',
+        'Open the journal with the forgeax rhi CLI, which re-executes it on the Node WebGPU provider.',
+        { stage: 'kernel-journal', cause: 'this host has no kernel journal re-executor' },
+      );
+    const tape = await context.tapeFromKernelJournal(tapeBytes);
+    if (!tape.ok) return tape;
+    tapeBytes = tape.value;
+  }
+  const decoded = decodeTape(tapeBytes);
   return decoded.ok
     ? completeCommand({ artifact, tape: decoded.value, byteLength: bytes.value.byteLength })
     : rejectCommand(coreError(decoded.error));

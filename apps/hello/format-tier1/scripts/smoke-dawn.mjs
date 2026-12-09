@@ -25,7 +25,6 @@ const { copyMeshAttribute } = await import('@forgeax/engine-geometry');
 const { ImporterRegistry, projectImportPack, runImport } = await import('@forgeax/engine-import');
 const { createCatalogSource } = await import('@forgeax/engine-assets-runtime');
 const { createRuntimePackPublication } = await import('@forgeax/engine-pack/runtime');
-const { rhi } = await import('@forgeax/engine-rhi-webgpu');
 
 const requiredFrames = 60;
 const featureId = 'feat-20260812-format-classification-tier1';
@@ -221,7 +220,6 @@ let currentFrame = 0;
 const constructed = await createKernelCompatRenderer(mockCanvas, {
   width: testQuality.viewport.width,
   height: testQuality.viewport.height,
-  rhi,
 });
 if (!constructed.ok) {
   await writeEvidence({ verdict: 'blocked', capabilityRefusal: constructed.error, requiredFrames, framesObserved: 0 });

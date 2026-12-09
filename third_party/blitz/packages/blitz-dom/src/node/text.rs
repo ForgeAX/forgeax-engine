@@ -29,6 +29,9 @@ pub struct TextLayout {
     /// Block-axis offset (in CSS px) of the line boxes from the top of the container's content
     /// box, as applied by `align-content`.
     pub block_offset: f32,
+    /// Cached root `parley::TextStyle` keyed by `(Arc::as_ptr(ComputedValues), inline_root_id)`
+    /// to avoid re-allocating font family lists on in-place text updates with unchanged style.
+    pub(crate) cached_root_style: Option<(usize, NodeId, parley::TextStyle<'static, 'static, TextBrush>)>,
 }
 
 impl TextLayout {

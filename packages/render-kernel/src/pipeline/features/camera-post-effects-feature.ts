@@ -98,14 +98,22 @@ export function createCameraPostEffectsKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
     stage: options.stage ?? 'before-post',
+    after: [
+      'kernel.gtao',
+      'kernel.taa',
+      'kernel.tsr',
+      'kernel.auto-exposure.half',
+      'kernel.auto-exposure',
+      'kernel.outline',
+    ],
     enabled: options.enabled ?? true,
     install(builder, targets) {
       if (activeEffects.length === 0) return ok(undefined);
       const srcColor = targets.currentColor ?? targets.sceneColor;
+      const depthSource =
+        targets.resolvedDepth ?? targets.extras?.resolvedDepth ?? targets.sceneDepth;
       const depthView =
-        targets.sceneDepth !== undefined
-          ? builder.view(targets.sceneDepth, { aspect: 'depth-only' })
-          : undefined;
+        depthSource !== undefined ? builder.view(depthSource, { aspect: 'depth-only' }) : undefined;
 
       const pingRes = builder.createTexture(`${prefix}.ping`, { format: hdrFormat });
       if (!pingRes.ok) return pingRes;

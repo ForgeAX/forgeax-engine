@@ -464,20 +464,6 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
         usage: promotedUsage,
         resource: bufResource,
       });
-      if (realDevice.caps.backendKind === 'wgpu-webgl2' && (promotedUsage & 0x10) !== 0) {
-        // wgpu's GLES copy path returns zero bytes for INDEX buffers even
-        // while the same buffers draw correctly. Keep only this debug-owned
-        // seed shadow; unknown mapped or GPU-written contents stay unseeded.
-        let shadow: Uint8Array | null = null;
-        if (!desc.mappedAtCreation) {
-          try {
-            shadow = new Uint8Array(desc.size ?? 0);
-          } catch {
-            // A very large buffer may have no available CPU shadow memory.
-          }
-        }
-        s.indexBufferShadow.set(bufHandleId, shadow);
-      }
       pushEvent(s, event);
       return res;
     },
@@ -487,18 +473,12 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
       // and COPY_DST for queue.writeTexture bootstrap seeding. Promote the
       // live resource's usage as well as the recorded event's so replay can
       // restore the captured color bytes on a fresh device.
-      // MSAA textures are never snapshotted, and on WebGL2 any usage beyond
-      // RENDER_ATTACHMENT moves them off the multisampled renderbuffer path
-      // onto a glow texStorage2DMultisample panic.
-      const webgl2Multisampled =
-        realDevice.caps.backendKind === 'wgpu-webgl2' && (desc.sampleCount ?? 1) > 1;
-      const promotedUsage = webgl2Multisampled
-        ? (desc.usage ?? 0)
-        : (desc.usage ?? 0) |
-          TEXTURE_USAGE_COPY_SRC |
-          TEXTURE_USAGE_COPY_DST |
-          (isDepthOrStencilFormat(desc.format) ? TEXTURE_USAGE_BINDING : 0) |
-          (desc.format === 'depth32float' ? 0x10 : 0);
+      const promotedUsage =
+        (desc.usage ?? 0) |
+        TEXTURE_USAGE_COPY_SRC |
+        TEXTURE_USAGE_COPY_DST |
+        (isDepthOrStencilFormat(desc.format) ? TEXTURE_USAGE_BINDING : 0) |
+        (desc.format === 'depth32float' ? 0x10 : 0);
       const res = realDevice.createTexture({ ...desc, usage: promotedUsage });
       if (!res.ok) return res;
       const event: RhiCallEvent = {
@@ -736,7 +716,6 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
         'destroyBuffer',
         (hId) => {
           s.descriptorTable.delete(hId);
-          s.indexBufferShadow.delete(hId);
         },
       );
     },
@@ -779,9 +758,9 @@ export function createDeviceProxy(s: RecorderInternal, realDevice: RhiDevice): R
       // so an idle-created encoder's whole frame is consistently un-recorded,
       // matching the now-gated queue.submit which skips its handle lookup.
       if (!shouldRecord(s)) {
-        // Ray Query builds and WebGL2 INDEX writes change a later capture's
-        // starting state; other idle encoders keep the direct fast path.
-        return realDevice.caps.rayQuery.supported || s.indexBufferShadow.size > 0
+        // Ray Query builds change a later capture's starting state; other idle
+        // encoders keep the direct fast path.
+        return realDevice.caps.rayQuery.supported
           ? makeOk(observeIdleResourceMutations(s, res.value))
           : res;
       }
@@ -881,10 +860,7 @@ function createQueueProxy(s: RecorderInternal, realQueue: RhiQueue): RhiQueue {
       size?: number,
     ) {
       const recording = shouldRecord(s);
-      const shadowId = s.handleMap.get(buffer as object)?.handleId;
-      const shadow = shadowId === undefined ? undefined : s.indexBufferShadow.get(shadowId);
-      if (!recording && shadow === undefined)
-        return realQueue.writeBuffer(buffer, bufferOffset, data, dataOffset, size);
+      if (!recording) return realQueue.writeBuffer(buffer, bufferOffset, data, dataOffset, size);
       const raw = rawBytes(data);
       const range = bufferWriteRange(data, dataOffset, size);
       if (!range.ok) return range;
@@ -892,13 +868,6 @@ function createQueueProxy(s: RecorderInternal, realQueue: RhiQueue): RhiQueue {
       const slice = raw.slice(range.value.byteOffset, range.value.byteOffset + sz);
       const result = realQueue.writeBuffer(buffer, bufferOffset, data, dataOffset, size);
       if (!result.ok) return result;
-      if (shadowId !== undefined && s.indexBufferShadow.has(shadowId)) {
-        if (shadow !== null && shadow !== undefined && bufferOffset + sz <= shadow.byteLength)
-          shadow.set(slice, bufferOffset);
-        else if (bufferOffset === 0 && sz === s.descriptorTable.get(shadowId)?.size)
-          s.indexBufferShadow.set(shadowId, slice);
-        else s.indexBufferShadow.set(shadowId, null);
-      }
       if (recording) {
         const hId = getHandleId(s, buffer as object, 'buffer');
         const dataHash = storeOwnedBlob(s, slice.buffer as ArrayBuffer);

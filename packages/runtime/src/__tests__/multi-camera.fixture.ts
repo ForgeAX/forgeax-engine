@@ -25,9 +25,8 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -394,13 +393,8 @@ export async function verifyMultiCamera(
         const work = required(
           model.works.filter((work) => work.eventIndex > start && work.eventIndex < end).at(-1),
         );
-        const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-        const device = (
-          await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-        ).unwrap();
-        const replay = (
-          await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-        ).unwrap();
+        const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+        const replay = (await openReplay(tape, device)).unwrap();
         try {
           const inspection = (await replay.inspectWork(work.workIndex, ['pixels'])).unwrap();
           const pixels = required(inspection.attachment).bytes;
@@ -526,13 +520,8 @@ export async function verifyMultiCamera(
     expect(depthAttachments.size).toBeGreaterThanOrEqual(2);
     const submitCount = tape.events.filter((event) => event.kind === 'submit').length;
     expect(submitCount).toBe(1);
-    const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const device = (
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-    ).unwrap();
-    const replay = (
-      await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-    ).unwrap();
+    const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+    const replay = (await openReplay(tape, device)).unwrap();
     try {
       const result = (
         await replay.inspectWork(required(composites.at(-1)).workIndex, [
@@ -601,18 +590,8 @@ export async function verifyMultiCamera(
       { compression: 'gzip' },
     ).unwrap();
     await save('missing-composite.falsifier.rhitape', falsified);
-    const falsifierAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const falsifierDevice = (
-      await falsifierAdapter.requestDevice(
-        replayDeviceRequest(tape, falsifierAdapter.features, falsifierAdapter.limits),
-      )
-    ).unwrap();
-    const falsifier = (
-      await openReplay(decodeTape(falsified).unwrap(), {
-        device: falsifierDevice,
-        createShaderModule: webgpu.createShaderModule,
-      })
-    ).unwrap();
+    const falsifierDevice = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+    const falsifier = (await openReplay(decodeTape(falsified).unwrap(), falsifierDevice)).unwrap();
     try {
       const result = (await falsifier.inspectWork(last.workIndex, ['pixels'])).unwrap();
       const pixels = required(result.attachment).bytes;
@@ -866,18 +845,8 @@ export async function verifyMultiCamera(
         ),
       ),
     );
-    const monitorAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const monitorDevice = (
-      await monitorAdapter.requestDevice(
-        replayDeviceRequest(monitorTape, monitorAdapter.features, monitorAdapter.limits),
-      )
-    ).unwrap();
-    const monitorReplay = (
-      await openReplay(monitorTape, {
-        device: monitorDevice,
-        createShaderModule: webgpu.createShaderModule,
-      })
-    ).unwrap();
+    const monitorDevice = (await requestReplayBackend(monitorTape, navigator.gpu)).unwrap();
+    const monitorReplay = (await openReplay(monitorTape, monitorDevice)).unwrap();
     try {
       const replayPixels = required(
         (await monitorReplay.inspectWork(monitorWork.workIndex, ['pixels', 'bindings'])).unwrap()
@@ -1016,10 +985,7 @@ async function saveMultiCameraFailure(
       observedAtMs: performance.now(),
       ...evidence,
       cause: multiCameraFailureCause(evidence.cause),
-      inspection: renderer.inspect({
-        runtimeRequests: true,
-        fields: ['state', 'profile', 'views', 'pipelineLibrary', 'frame'],
-      }),
+      inspection: renderer.inspect({ fields: ['state', 'profile', 'views', 'frame'] }),
     };
     // Preserve the original failed receipt in the CI log before artifact transport.
     console.error(JSON.stringify(data));

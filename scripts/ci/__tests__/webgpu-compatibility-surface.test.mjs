@@ -23,10 +23,10 @@ test('classifies changed owner packages, native bypasses, WGSL, @webgpu/types an
   };
   try {
     execFileSync('git', ['init', '-q', root]);
-    write('packages/rhi-webgpu/src/device.ts', 'device.createTexture({usage: 2})');
+    write('packages/rhi-debug/src/webgpu-adapter/device.ts', 'device.createTexture({usage: 2})');
     write('apps/new/src/raw.ts', 'navigator.gpu.requestAdapter()');
     write('packages/shader/src/a.wgsl', '@compute @workgroup_size(1) fn main() {}');
-    write('packages/rhi-webgpu/src/__tests__/a.test.ts', 'navigator.gpu');
+    write('packages/rhi-debug/src/webgpu-adapter/__tests__/a.test.ts', 'navigator.gpu');
     write(
       'apps/hello/sprite/scripts/smoke-dawn.mjs',
       "// webgpu backend smoke\nconst mode = 'webgpu';",
@@ -34,10 +34,10 @@ test('classifies changed owner packages, native bypasses, WGSL, @webgpu/types an
     write('packages/plain/src/plain.ts', 'const unrelated = 1;');
 
     const entries = [
-      { file: 'packages/rhi-webgpu/src/device.ts', status: 'modified' },
+      { file: 'packages/rhi-debug/src/webgpu-adapter/device.ts', status: 'modified' },
       { file: 'apps/new/src/raw.ts', status: 'added' },
       { file: 'packages/shader/src/a.wgsl', status: 'added' },
-      { file: 'packages/rhi-webgpu/src/__tests__/a.test.ts', status: 'modified' },
+      { file: 'packages/rhi-debug/src/webgpu-adapter/__tests__/a.test.ts', status: 'modified' },
       { file: 'apps/hello/sprite/scripts/smoke-dawn.mjs', status: 'modified' },
       { file: 'packages/plain/src/plain.ts', status: 'modified' },
       { file: 'packages/rhi/src/index.ts', status: 'removed' },
@@ -59,7 +59,7 @@ test('classifies changed owner packages, native bypasses, WGSL, @webgpu/types an
       { file: '@webgpu/types', change: 'changed' },
       { file: 'apps/new/src/raw.ts', change: 'added' },
       { file: 'apps/old/src/bypass.ts', change: 'removed' },
-      { file: 'packages/rhi-webgpu/src/device.ts', change: 'changed' },
+      { file: 'packages/rhi-debug/src/webgpu-adapter/device.ts', change: 'changed' },
       { file: 'packages/rhi/src/index.ts', change: 'removed' },
       { file: 'packages/shader/src/a.wgsl', change: 'added' },
       { file: 'third_party/wgpu', change: 'changed' },
@@ -145,7 +145,7 @@ test('PR evaluation passes without review line when no compatibility inputs chan
   try {
     execFileSync('git', ['init', '-q', root]);
     write('packages/modeling-kernel/src/index.ts', 'export const ok = true;\n');
-    write('packages/rhi-webgpu/src/device.ts', 'export const gpu = 1;\n');
+    write('packages/rhi-debug/src/webgpu-adapter/device.ts', 'export const gpu = 1;\n');
 
     const unaffected = await evaluatePullRequestCompatibility({
       repository: 'ForgeAX/forgeax-engine',
@@ -167,7 +167,9 @@ test('PR evaluation passes without review line when no compatibility inputs chan
       directory: root,
       api: async (endpoint) => {
         if (endpoint.includes('/files')) {
-          return [{ filename: 'packages/rhi-webgpu/src/device.ts', status: 'modified' }];
+          return [
+            { filename: 'packages/rhi-debug/src/webgpu-adapter/device.ts', status: 'modified' },
+          ];
         }
         if (endpoint.endsWith('/pulls/11')) {
           return { body: 'Changes RHI without review line' };
@@ -179,7 +181,7 @@ test('PR evaluation passes without review line when no compatibility inputs chan
       },
     });
     assert.equal(missingReview.ok, false);
-    assert.match(missingReview.error, /packages\/rhi-webgpu\/src\/device\.ts/);
+    assert.match(missingReview.error, /packages\/rhi-debug\/src\/webgpu-adapter\/device\.ts/);
     assert.match(missingReview.error, /WebGPU-Compatibility-Review:/);
 
     const liveBodyReviewed = await evaluatePullRequestCompatibility({
@@ -188,7 +190,9 @@ test('PR evaluation passes without review line when no compatibility inputs chan
       directory: root,
       api: async (endpoint) => {
         if (endpoint.includes('/files')) {
-          return [{ filename: 'packages/rhi-webgpu/src/device.ts', status: 'modified' }];
+          return [
+            { filename: 'packages/rhi-debug/src/webgpu-adapter/device.ts', status: 'modified' },
+          ];
         }
         if (endpoint.endsWith('/pulls/12')) {
           return {
@@ -207,7 +211,9 @@ test('PR evaluation passes without review line when no compatibility inputs chan
       directory: root,
       api: async (endpoint) => {
         if (endpoint.includes('/files')) {
-          return [{ filename: 'packages/rhi-webgpu/src/device.ts', status: 'modified' }];
+          return [
+            { filename: 'packages/rhi-debug/src/webgpu-adapter/device.ts', status: 'modified' },
+          ];
         }
         if (endpoint.endsWith('/pulls/13')) {
           return { body: 'PR body without line' };

@@ -107,11 +107,16 @@ async function discoverProjectSkills(root: string): Promise<readonly EngineSkill
  * the installed Engine. The package build's `packageSkillLinks` is the inverse.
  */
 export function projectSkillLinks(source: string): string {
-  return source.replace(
-    /\]\(((?:\.\.\/)*)\.\.\/node_modules\/(@forgeax\/engine-[^)\s]*)\)/g,
-    (_link, ups: string, target: string) =>
-      `](${ups}node_modules/@forgeax/engine/node_modules/${target})`,
-  );
+  return source
+    .replace(
+      /\]\(((?:\.\.\/)*)\.\.\/node_modules\/(@forgeax\/engine-[^)\s]*)\)/g,
+      (_link, ups: string, target: string) =>
+        `](${ups}node_modules/@forgeax/engine/node_modules/${target})`,
+    )
+    .replace(
+      /\]\(((?:\.\.\/)*)\.\.\/(examples\/[^)\s]*)\)/g,
+      (_link, ups: string, target: string) => `](${ups}node_modules/@forgeax/engine/${target})`,
+    );
 }
 
 /** The bytes a project holds for one file of an Engine skill. */

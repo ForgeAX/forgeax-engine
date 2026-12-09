@@ -373,26 +373,3 @@ for (const mutation of ['none', 'revision', 'source', 'wasm', 'glue', 'fingerpri
     }
   });
 }
-
-test('restoreCoreCompiler restores RenderKernel WASM into wasm/ and dist/ from core-build', async () => {
-  const f = fixture();
-  try {
-    const producer = join(f.extracted, 'packages/wgpu-wasm/pkg');
-    await nativeBundle(f, producer, 'Core');
-    const kernelWasmRel = 'packages/render-kernel/dist/forgeax_render_kernel_wasm_bg.wasm';
-    const kernelSourceWasmRel = 'packages/render-kernel/wasm/forgeax_render_kernel_wasm_bg.wasm';
-    assert.throws(
-      () => coreInputs.restoreCoreRenderKernelWasm(f.root, f.extracted, { required: true }),
-      /forgeax_render_kernel_wasm_bg\.wasm/,
-    );
-    f.write(join(f.extracted, kernelWasmRel), 'verified-kernel-wasm-bytes');
-    await coreInputs.restoreCoreCompiler(f.root, f.extracted);
-    assert.equal(
-      readFileSync(join(f.root, kernelSourceWasmRel), 'utf8'),
-      'verified-kernel-wasm-bytes',
-    );
-    assert.equal(readFileSync(join(f.root, kernelWasmRel), 'utf8'), 'verified-kernel-wasm-bytes');
-  } finally {
-    rmSync(f.directory, { recursive: true, force: true });
-  }
-});

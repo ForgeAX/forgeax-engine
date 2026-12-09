@@ -45,7 +45,6 @@ export function wrap(
     snapshotGeneration: 0,
     snapshotProgress: undefined,
     descriptorTable: new Map(),
-    indexBufferShadow: new Map(),
     tinyTextureShadow: new Map(),
     _skipRecord: false,
     frameIdx: 0,
@@ -98,7 +97,6 @@ export function wrap(
       s.pendingExternalBindings = new WeakMap();
       s.bootstrapCreates = new RecorderBootstrap();
       s.descriptorTable = new Map();
-      s.indexBufferShadow = new Map();
       s.tinyTextureShadow = new Map();
       s.snapshotSeededHandles = new Set();
       s.omittedSeeds = new Set();

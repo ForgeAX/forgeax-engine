@@ -69,7 +69,18 @@ interface Live {
 function createScene() {
   const assets = new AssetRegistry();
   const world = new World({ assets });
-  const mesh = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+  const box = createBoxGeometry(1, 1, 1).unwrap();
+  const mesh = assets.create(box).unwrap();
+  const twoSubmeshMesh = assets
+    .create({
+      ...box,
+      submeshes: [
+        { indexOffset: 0, indexCount: 18, topology: 'triangle-list' as const, materialSlot: 0 },
+        { indexOffset: 18, indexCount: 18, topology: 'triangle-list' as const, materialSlot: 1 },
+      ],
+      materialSlots: [{ slotName: 'A' }, { slotName: 'B' }],
+    })
+    .unwrap();
   const material = assets.create(Materials.standard({ baseColor: [1, 1, 1, 1] })).unwrap();
   const spawn = (kind: Kind, x: number): EntityHandle => {
     const instances = new Float32Array(32);
@@ -78,7 +89,10 @@ function createScene() {
     return world
       .spawn(
         { component: Transform, data: { pos: [x, 0, 0] } },
-        { component: MeshFilter, data: { assetHandle: mesh } },
+        {
+          component: MeshFilter,
+          data: { assetHandle: kind === 'two-submesh' ? twoSubmeshMesh : mesh },
+        },
         {
           component: MeshRenderer,
           data: { materials: kind === 'two-submesh' ? [material, material] : [material] },
@@ -92,6 +106,7 @@ function createScene() {
   };
   /** Changes how many kernel objects a live mesh entity owns. */
   const setSubmeshes = (entity: EntityHandle, count: 1 | 2): void => {
+    world.set(entity, MeshFilter, { assetHandle: count === 2 ? twoSubmeshMesh : mesh }).unwrap();
     world
       .set(entity, MeshRenderer, { materials: count === 2 ? [material, material] : [material] })
       .unwrap();

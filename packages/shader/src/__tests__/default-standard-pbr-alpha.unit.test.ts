@@ -39,6 +39,6 @@ describe('standard PBR MASK alpha contract', () => {
     expect(shader).toContain('lighting_directional');
     expect(shader.match(/evalDirectionalShadowFactorAtPixel\(/g)).toHaveLength(1);
     expect(shader).toContain('evaluateStandardDirect(');
-    expect(shader).toContain('directionalClearcoat');
+    expect(shader).toContain('clearcoatLayer');
   });
 });

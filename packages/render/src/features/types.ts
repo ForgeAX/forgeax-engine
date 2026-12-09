@@ -111,7 +111,17 @@ export interface RenderFeatureViewContext {
 
 /** Normal frame projection consumed by feature owners at extract time. */
 export interface RenderFeatureFrameContext {
+  readonly cloudLayer?: import('../cloud/extract').ExtractedCloudLayer;
+  /** Selected sun facts from the same View owner that writes the cloud View binding. */
+  readonly cloudSun?: {
+    readonly direction: ArrayLike<number>;
+    readonly intensity: number;
+    readonly color?: ArrayLike<number>;
+  };
   readonly view?: RenderFeatureViewContext;
+  /** Captured selected atmosphere parameters; excludes continuous camera/sun motion. */
+  readonly aerialPerspectiveIdentity?: string;
+  readonly waterFoamMaterials?: readonly import('../water/fluid-foam').WaterFluidFoamMaterial[];
 }
 
 /** A producer's structured report for one hidden render candidate. */
@@ -324,11 +334,6 @@ export interface RenderFeature<FrameData> {
    * rejected.  This is the symmetric recovery path for onFrameSubmitted.
    */
   onFrameAborted?(data: FrameData): void;
-}
-
-export interface RenderFeatureRecoverInput {
-  readonly caps: Readonly<RhiCaps>;
-  readonly frameNumber: number;
 }
 
 /** Read-only, machine-readable lifecycle state for one registered feature. */

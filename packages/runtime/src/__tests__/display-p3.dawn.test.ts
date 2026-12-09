@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import type { OutputColorSpace, Renderer } from '@forgeax/engine-render';
-import { attachRecorder, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
+import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { describe, expect, it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -69,15 +69,24 @@ async function withRenderer<T>(
   options: {
     readonly outputColorSpace?: OutputColorSpace;
     readonly reportsConfiguration: boolean;
-    readonly recorder?: RecorderAttachment;
+    /** Attach RHI Debug to the kernel's device and the surface it presents to. */
+    readonly record?: boolean;
   },
-  body: (renderer: Renderer, surface: ReturnType<typeof fakeCanvas>) => Promise<T>,
+  body: (
+    renderer: Renderer,
+    surface: ReturnType<typeof fakeCanvas>,
+    recorder: RecorderAttachment | undefined,
+  ) => Promise<T>,
 ): Promise<T> {
   const surface = fakeCanvas(DISPLAY_P3_SIZE, options.reportsConfiguration);
+  const recording =
+    options.record === true
+      ? kernelDeviceRecorder(surface.canvas.getContext() as unknown as GPUCanvasContext)
+      : undefined;
   const result = await createKernelCompatRenderer(surface.canvas as never, {
     width: DISPLAY_P3_SIZE,
     height: DISPLAY_P3_SIZE,
-    ...(options.recorder === undefined ? {} : { rhi: options.recorder.backend.rhi }),
+    ...(recording === undefined ? {} : { gpuDeviceObserver: recording.observer }),
     ...(options.outputColorSpace === undefined
       ? {}
       : { outputColorSpace: options.outputColorSpace }),
@@ -85,9 +94,10 @@ async function withRenderer<T>(
   });
   if (!result.ok) throw result.error;
   try {
-    return await body(result.value.renderer, surface);
+    return await body(result.value.renderer, surface, recording?.recorder);
   } finally {
     await result.value.renderer.dispose();
+    await recording?.dispose();
     surface.destroy();
   }
 }
@@ -166,12 +176,12 @@ describe('Display-P3 output (dawn)', () => {
   it('captures a P3 frame whose tape carries the surface colour space and replays exactly', {
     timeout: 180_000,
   }, async () => {
-    const recorder = attachRecorder(webgpu).unwrap();
     const replayDevices: GPUDevice[] = [];
     try {
       await withRenderer(
-        { outputColorSpace: 'display-p3', reportsConfiguration: true, recorder },
-        async (renderer) => {
+        { outputColorSpace: 'display-p3', reportsConfiguration: true, record: true },
+        async (renderer, _surface, recorder) => {
+          if (recorder === undefined) throw new Error('missing recorder');
           const { report } = await captureDisplayP3(
             renderer,
             recorder,
@@ -182,11 +192,7 @@ describe('Display-P3 output (dawn)', () => {
         },
       );
     } finally {
-      try {
-        (await recorder.dispose()).unwrap();
-      } finally {
-        for (const device of replayDevices) device.destroy();
-      }
+      for (const device of replayDevices) device.destroy();
     }
   });
 });

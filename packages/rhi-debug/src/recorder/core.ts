@@ -276,8 +276,6 @@ interface RecorderInternal {
    * one delete on destroy — shape and object share the same lifecycle (SSOT).
    */
   descriptorTable: Map<HandleId, SnapshotResourceDescriptor & { readonly resource: object }>;
-  /** WebGL2 INDEX buffers can render while GPU copy readback returns zeros. */
-  indexBufferShadow: Map<HandleId, Uint8Array | null>;
   /** Complete queue uploads for tiny sampled textures; WebGL2 copy readback can return zero texels. */
   tinyTextureShadow: Map<HandleId, Uint8Array>;
   /** @internal */
@@ -414,12 +412,6 @@ function pushSnapshotEvent(s: RecorderInternal, event: RhiCallEvent): void {
   }
   s.bootstrapCreates.retainEvent(event);
   s.events.push(event);
-}
-
-function invalidateIndexBufferShadow(s: RecorderInternal, buffer: object): void {
-  const handleId = s.handleMap.get(buffer)?.handleId;
-  if (handleId !== undefined && s.indexBufferShadow.has(handleId))
-    s.indexBufferShadow.set(handleId, null);
 }
 
 function invalidateTinyTextureShadow(s: RecorderInternal, texture: object): void {
@@ -678,7 +670,6 @@ export {
   allocHandleId,
   ensureTextureCreateEvent,
   getHandleId,
-  invalidateIndexBufferShadow,
   invalidateTinyTextureShadow,
   isDepthOrStencilFormat,
   isMappableBuffer,

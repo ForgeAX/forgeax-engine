@@ -262,7 +262,7 @@ test('closed Browser optimizer cache cleanup retires a late asynchronous publica
 test('Browser optimizer discovery uses explicit CLI files and conserves broad selection', () => {
   const owner = 'packages/runtime/src/__tests__/vfx-mesh-lighting.browser.test.ts';
   const nativeOwner =
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
+    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
   const program = `
     import { createVitest } from 'vitest/node';
     import { relative, sep } from 'node:path';
@@ -299,7 +299,7 @@ test('Browser optimizer discovery uses explicit CLI files and conserves broad se
 
 test('actual Vitest discovery matches every Engine browser owner and excludes external experiments', () => {
   const target =
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
+    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
   const discovery = spawnSync(
     process.execPath,
     [
@@ -374,7 +374,7 @@ test('file-only discovery does not consume renderer input publications', () => {
       relative(process.cwd(), file).split(sep).join('/'),
     );
     const target =
-      'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts';
+      'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
     assert.deepEqual(files.sort(), [...browserTestFiles(), target].sort());
   } finally {
     rmSync(directory, { recursive: true, force: true });

@@ -1,42 +1,48 @@
 // Synchronizes caller-imported `ExternalTextureSource` references (`gpu-texture` and live
 // `HTMLVideoElement` / `VideoFrame`) onto `KernelSceneSource` for both `texture_external`
-// custom slots (zero-copy `GPUExternalTexture` or 2D `TextureView`) and ordinary 2D material
-// slots (borrowed `GPUTexture` or `copyExternalImageToTexture` video copy).
+// custom slots (a `GPUExternalTexture` the kernel's device imports) and ordinary 2D material
+// slots (an imported `GPUTexture` or a `copyExternalImageToTexture` video copy).
 
-import type {
-  KernelAssetApi,
-  KernelExternalTextureBindingResource,
-  KernelResourceKey,
-  KernelSceneSource,
-  KernelStandardMaterialCustomBinding,
-  TextureId,
+import {
+  type KernelAssetApi,
+  type KernelExternalImageSource,
+  type KernelResourceKey,
+  type KernelSceneSource,
+  type KernelStandardMaterialCustomBinding,
+  TEXTURE_FORMAT_RGBA8_UNORM,
+  type TextureId,
 } from '@forgeax/engine-render-kernel';
-import type {
-  ExternalTexture as RhiExternalTexture,
-  Texture,
-  TextureView,
-} from '@forgeax/engine-rhi';
 import type { MaterialAsset, MaterialValue } from '@forgeax/engine-types';
 import { type ExternalTextureSource, isExternalTextureSource } from '../textures/external-texture';
 
-export interface KernelExternalTextureResolvedView {
-  readonly kind: 'textureView';
-  readonly texture: Texture;
-  readonly view: TextureView;
+/** A browser image the sync copies into a texture the kernel owns; no caller GPU object exists. */
+export interface KernelExternalTextureResolvedImage {
+  readonly kind: 'imageSource';
+  readonly source: KernelExternalImageSource;
   readonly width: number;
   readonly height: number;
-  readonly format: GPUTextureFormat;
+}
+
+/** A texture id the resolver already bound in the kernel and keeps ownership of. */
+export interface KernelExternalTextureResolvedKernelTexture {
+  readonly kind: 'kernelTexture';
+  readonly textureId: TextureId;
   readonly version: number;
 }
 
-export interface KernelExternalTextureResolvedExternal {
-  readonly kind: 'externalTexture';
-  readonly value: RhiExternalTexture;
+/** An external texture the resolver imported and set on the owning kernel for this frame. */
+export interface KernelExternalTextureResolvedKernelExternal {
+  readonly kind: 'kernelExternal';
+  readonly externalId: number;
 }
 
 export type KernelExternalTextureResolved =
-  | KernelExternalTextureResolvedView
-  | KernelExternalTextureResolvedExternal;
+  | KernelExternalTextureResolvedKernelExternal
+  | KernelExternalTextureResolvedImage
+  | KernelExternalTextureResolvedKernelTexture;
+
+// TEXTURE_BINDING (0x04) | COPY_DST (0x02) | RENDER_ATTACHMENT (0x10)
+const IMAGE_COPY_TEXTURE_USAGE = 0x04 | 0x02 | 0x10;
 
 export interface KernelExternalTextureResolver {
   resolve(
@@ -44,6 +50,11 @@ export interface KernelExternalTextureResolver {
     slotExternal: boolean,
   ): KernelExternalTextureResolved | undefined;
   beginFrame(): void;
+  /**
+   * Whether `source` is a browser image that the kernel's own WebGPU device imports as a
+   * `GPUExternalTexture` each frame. False for caller GPU textures and on WebGL2.
+   */
+  bindsKernelExternal?(source: ExternalTextureSource): boolean;
 }
 
 export interface ExternalTextureSyncHostAdapter {
@@ -102,8 +113,11 @@ interface TrackedOrdinaryExternalTexture {
   readonly key: string;
   readonly source: ExternalTextureSource;
   textureId: TextureId | undefined;
-  view: TextureView | undefined;
   version: number;
+  /** Set while `textureId` names a kernel texture this sync created for an image source. */
+  imageCopy: { readonly width: number; readonly height: number } | undefined;
+  /** Set while `textureId` names a texture the resolver bound and releases itself. */
+  resolverOwned: boolean;
   readonly materialKeys: Set<number>;
 }
 
@@ -141,14 +155,19 @@ export function findExternalTextureParamSource(
 
 /**
  * Manages `ExternalTextureSource` bindings for `EcsAssetSync`:
- * - Zero-copy `texture_external` custom shader slots resolved per frame on `RhiPhysicalExecutor`.
- * - Ordinary 2D texture slots backed by borrowed RHI `TextureId`s (never destroying caller textures).
+ * - Zero-copy `texture_external` custom shader slots resolved per frame by the kernel.
+ * - Ordinary 2D texture slots backed by texture ids the resolver imported or by image copies.
  */
 export class EcsExternalTextureSync {
   private readonly source: KernelSceneSource;
   private readonly host: ExternalTextureSyncHostAdapter | undefined;
   private resolver: KernelExternalTextureResolver | undefined;
   private externalShaderRegistered = false;
+  /** `texture_external` slots whose frames an owning kernel binds by the source's id. */
+  private readonly kernelExternalSlots = new Map<
+    string,
+    { readonly source: ExternalTextureSource; bound: boolean }
+  >();
   private readonly ordinaryEntries = new Map<string, TrackedOrdinaryExternalTexture>();
 
   constructor(source: KernelSceneSource, host?: ExternalTextureSyncHostAdapter) {
@@ -177,15 +196,25 @@ export class EcsExternalTextureSync {
     return EXTERNAL_UNLIT_SHADER_KEY;
   }
 
-  private resolveForExternalSlot(
-    extSource: ExternalTextureSource,
-  ): KernelExternalTextureBindingResource | undefined {
-    const resolved = this.resolver?.resolve(extSource, true);
-    if (resolved === undefined) return undefined;
-    if (resolved.kind === 'externalTexture') {
-      return { kind: 'externalTexture', value: resolved.value };
-    }
-    return { kind: 'textureView', value: resolved.view };
+  /** Whether the kernel's own WebGPU device binds `source` as an imported external texture. */
+  private kernelBindsExternal(source: ExternalTextureSource): boolean {
+    return (
+      this.host?.assets.setExternalTexture !== undefined &&
+      this.resolver?.bindsKernelExternal?.(source) === true
+    );
+  }
+
+  /**
+   * Whether `texture_external` slots sample the kernel's own copy of the source as an ordinary
+   * 2D texture. True on a kernel that owns its device, except for a browser image its WebGPU
+   * device imports as an external texture.
+   */
+  externalSlotSamplesCopy(source: ExternalTextureSource): boolean {
+    if (this.kernelBindsExternal(source)) return false;
+    const assets = this.host?.assets;
+    return (
+      assets?.copyExternalImageToTexture !== undefined || assets?.importGpuTexture !== undefined
+    );
   }
 
   ensureExternalSlotBinding(
@@ -193,65 +222,111 @@ export class EcsExternalTextureSync {
   ): ExternalSlotShaderBinding | undefined {
     const customShaderKey = this.ensureExternalUnlitShader();
     if (customShaderKey === undefined) return undefined;
+    if (!this.kernelBindsExternal(extSource)) return undefined;
+    const key = externalSourceCacheKey(extSource);
+    if (!this.kernelExternalSlots.has(key)) {
+      this.kernelExternalSlots.set(key, { source: extSource, bound: false });
+    }
     return {
       customShaderKey,
-      customBindings: [
-        {
-          binding: 1,
-          kind: 'external-texture',
-          resolve: () => this.resolveForExternalSlot(extSource),
-        },
-      ],
+      customBindings: [{ binding: 1, kind: 'external-texture', externalId: extSource.id }],
     };
   }
 
-  private applyResolvedOrdinary(
+  /**
+   * Imports this frame's image for every `texture_external` slot on a kernel that binds
+   * external textures by id. The browser expires an import after the task, so this runs on
+   * every frame before submission.
+   */
+  private syncKernelExternalSlots(): void {
+    const assets = this.host?.assets;
+    if (this.kernelExternalSlots.size === 0 || assets?.setExternalTexture === undefined) return;
+    for (const slot of this.kernelExternalSlots.values()) {
+      const resolved = this.resolver?.resolve(slot.source, true);
+      if (resolved?.kind === 'kernelExternal') {
+        slot.bound = true;
+      } else if (slot.bound) {
+        assets.setExternalTexture(slot.source.id, undefined);
+        slot.bound = false;
+      }
+    }
+  }
+
+  /**
+   * Copies a browser image into a kernel texture of its size, replacing the texture when the
+   * size changes. Returns whether the entry's texture id changed.
+   */
+  private applyResolvedImage(
     entry: TrackedOrdinaryExternalTexture,
-    resolved: KernelExternalTextureResolvedView,
+    resolved: KernelExternalTextureResolvedImage,
   ): boolean {
+    const assets = this.host?.assets;
     const host = this.host;
+    if (host === undefined || assets?.copyExternalImageToTexture === undefined) return false;
+    let changed = false;
+    const copy = entry.imageCopy;
     if (
-      host === undefined ||
-      host.assets.registerBorrowedTexture === undefined ||
-      host.assets.updateBorrowedTexture === undefined
+      entry.textureId === undefined ||
+      copy === undefined ||
+      copy.width !== resolved.width ||
+      copy.height !== resolved.height
     ) {
-      return false;
+      this.releaseOrdinaryEntry(entry);
+      const created = assets.createTexture({
+        width: resolved.width,
+        height: resolved.height,
+        format: TEXTURE_FORMAT_RGBA8_UNORM,
+        usage: IMAGE_COPY_TEXTURE_USAGE,
+        label: 'ecs.external-image-copy',
+      });
+      if (!created.ok) return false;
+      host.registerExternalTexture(entry.key, created.value);
+      entry.textureId = created.value;
+      entry.imageCopy = { width: resolved.width, height: resolved.height };
+      changed = true;
     }
-    if (entry.textureId === undefined) {
-      const id = host.assets.registerBorrowedTexture(
-        resolved.texture,
-        resolved.view,
-        resolved.width,
-        resolved.height,
-        resolved.format,
-      );
-      host.registerExternalTexture(entry.key, id);
-      entry.textureId = id;
-      entry.view = resolved.view;
-      entry.version = resolved.version;
-      return true;
-    }
-    if (entry.version !== resolved.version || entry.view !== resolved.view) {
-      host.assets.updateBorrowedTexture(
-        entry.textureId,
-        resolved.texture,
-        resolved.view,
-        resolved.width,
-        resolved.height,
-        resolved.format,
-      );
-      entry.view = resolved.view;
-      entry.version = resolved.version;
-    }
-    return false;
+    assets.copyExternalImageToTexture(
+      entry.textureId,
+      resolved.source,
+      resolved.width,
+      resolved.height,
+    );
+    return changed;
+  }
+
+  /** Publishes a texture id the resolver owns. Returns whether the entry's id changed. */
+  private applyResolvedKernelTexture(
+    entry: TrackedOrdinaryExternalTexture,
+    resolved: KernelExternalTextureResolvedKernelTexture,
+  ): boolean {
+    if (entry.resolverOwned && entry.textureId === resolved.textureId) return false;
+    this.releaseOrdinaryEntry(entry);
+    this.host?.registerExternalTexture(entry.key, resolved.textureId);
+    entry.textureId = resolved.textureId;
+    entry.version = resolved.version;
+    entry.resolverOwned = true;
+    return true;
+  }
+
+  private applyResolved(
+    entry: TrackedOrdinaryExternalTexture,
+    resolved: KernelExternalTextureResolvedImage | KernelExternalTextureResolvedKernelTexture,
+  ): boolean {
+    if (resolved.kind === 'kernelTexture') return this.applyResolvedKernelTexture(entry, resolved);
+    if (entry.resolverOwned) this.releaseOrdinaryEntry(entry);
+    return this.applyResolvedImage(entry, resolved);
   }
 
   private releaseOrdinaryEntry(entry: TrackedOrdinaryExternalTexture): boolean {
     if (entry.textureId === undefined) return false;
     this.host?.unregisterExternalTexture(entry.key);
-    this.host?.assets.unregisterBorrowedTexture?.(entry.textureId);
+    if (entry.resolverOwned) {
+      entry.resolverOwned = false;
+    } else {
+      this.host?.assets.destroyTexture(entry.textureId);
+      entry.imageCopy = undefined;
+    }
     entry.textureId = undefined;
-    entry.view = undefined;
     entry.version = -1;
     return true;
   }
@@ -267,33 +342,35 @@ export class EcsExternalTextureSync {
         key,
         source: extSource,
         textureId: undefined,
-        view: undefined,
         version: -1,
+        imageCopy: undefined,
+        resolverOwned: false,
         materialKeys: new Set(),
       };
       this.ordinaryEntries.set(key, entry);
     }
     entry.materialKeys.add(materialKey);
     const resolved = this.resolver?.resolve(extSource, false);
-    if (resolved === undefined || resolved.kind !== 'textureView') {
+    if (resolved === undefined || resolved.kind === 'kernelExternal') {
       this.releaseOrdinaryEntry(entry);
       return undefined;
     }
-    this.applyResolvedOrdinary(entry, resolved);
+    this.applyResolved(entry, resolved);
     return entry.textureId === undefined ? undefined : entry.key;
   }
 
   syncOrdinaryTextures(invalidateMaterial: (materialKey: number) => void): void {
+    this.syncKernelExternalSlots();
     if (this.ordinaryEntries.size === 0 || this.resolver === undefined) return;
     for (const entry of this.ordinaryEntries.values()) {
       const resolved = this.resolver.resolve(entry.source, false);
-      if (resolved === undefined || resolved.kind !== 'textureView') {
+      if (resolved === undefined || resolved.kind === 'kernelExternal') {
         if (this.releaseOrdinaryEntry(entry)) {
           for (const matKey of entry.materialKeys) invalidateMaterial(matKey);
         }
         continue;
       }
-      if (this.applyResolvedOrdinary(entry, resolved)) {
+      if (this.applyResolved(entry, resolved)) {
         for (const matKey of entry.materialKeys) invalidateMaterial(matKey);
       }
     }
@@ -304,6 +381,10 @@ export class EcsExternalTextureSync {
       this.releaseOrdinaryEntry(entry);
     }
     this.ordinaryEntries.clear();
+    for (const slot of this.kernelExternalSlots.values()) {
+      if (slot.bound) this.host?.assets.setExternalTexture?.(slot.source.id, undefined);
+    }
+    this.kernelExternalSlots.clear();
     this.externalShaderRegistered = false;
   }
 }

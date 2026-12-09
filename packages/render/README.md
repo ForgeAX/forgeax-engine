@@ -1257,30 +1257,6 @@ all capture/scene encoding and the surface compositor, including Surface UI,
 until every required view pipeline is ready. The frame still submits its
 preparation fence; a ready sibling cannot publish a partial picture.
 
-For a specific pending variant, inspect `pipelineLibrary.pending` through the
-existing Renderer inspection (or `execution.inspectRenderer` across Workers).
-It exposes every recorded live native request with semantic identity, shader
-digests, entry points, attachment/vertex formats, specialization constants and
-complete recipe state. `preload` distinguishes a missing exact recipe from an
-in-progress library index or an entry already declared for startup/background
-warmup. The frame's `presentationPendingReason` remains the first
-producer blocker, not a complete compilation roster. Hidden preparation retains
-its admitted materials until its final preparation membership retires.
-An explicit `inspect({runtimeRequests:true})` includes supported bounded
-runtime-request history, omitting the legacy full pending list to avoid uncached source
-hashing. Default Renderer inspection never materializes that history.
-Keep request outcomes/library-local timestamps separate from current pending state;
-historical compilation does not establish the cause of a later stalled frame.
-
-When the backend exposes `RhiDevice.createRenderPipelineAsync`, explicit
-preparation waits for native pipeline compilation completion. WebGPU forwards
-`GPUDevice.createRenderPipelineAsync`; a pending or failed result never becomes
-a ready PSO, and the visible draw reuses the completed handle. Ordinary pipelines
-without preparation intent retain their existing creation path. Backends without
-this optional operation retain synchronous creation semantics; they do not provide
-the stronger compilation-completion guarantee. Device retirement and source or
-layout replacement reject stale completions.
-
 Readiness follows the actual view, attachment formats, authored state and device
 cache; it is not a fixed frame delay. Keep the intent while these inputs may
 change, or clear it after a matching ready receipt when the application owns
@@ -1288,25 +1264,6 @@ that transition. This flag does not provide a Source Worker acknowledgment for
 switching a new mid-session loadout; retaining the previous selection until
 such acknowledgment is a separate game transition responsibility. It does not
 prepare an asset library that has not been requested.
-
-App options and recovery data retain immutable source owners. Received WGSL stays
-whole, without runtime fragmentation or eager source hashing. Current startup/background rosters retain their device records; replacing or
-disposing their generation releases that holding. A new local material/feature owner
-consumes completed device work without expanding its admitted source. Source or full
-state changes still create a distinct recipe; diagnostic labels are not identity.
-
-`inspect({pipelineLibrary:true, pipelineLibraryLimits})` applies an optional policy
-to that single export and returns the actual `pipelineLibraryPolicy` alongside its
-complete manifest. A failed export does not alter readiness or recovery.
-`pipelineLibraryRequestedOnly: true` limits that export to recipes a renderer asked
-the device for; recipes compiled solely because the installed library was prepared
-are left out. The mark is kept after compilation settles and lasts for the device.
-
-An imported pipeline library also prepares CPU material-program facts for the
-shader sources referenced by its graphics recipes, after native preparation
-succeeds. The existing ShaderRegistry owns those source analyses across passes
-and device recovery. Compute-only sources remain outside material analysis;
-uncaptured graphics sources still prepare on their first ordinary use.
 
 Boot material pipelines read the admitted program's UV count, with the existing
 manifest reflection as fallback. Geometry's existing vertex layout derivation aliases
@@ -2661,13 +2618,6 @@ an immutable `FramePlan`, records one frame, and returns a `FrameReceipt`.
 `FrameReceipt` is the only successful synchronous proof that the host submit
 reached the queue. Use `Renderer.inspect()` for detached lifecycle and
 capability facts, then `observe(receipt, request)` for receipt-bound evidence.
-
-When optional `backgroundPipelineLibrary` preparation starts,
-`inspect().backgroundPipelineLibraryState` remains `running` until both native
-preparation and CPU material analysis settle. It reports `done` only for the
-current device and `failed` on preparation failure or retirement. The nested
-`pipelineLibrary.backgroundWarmup` counters describe the native RHI lane only;
-its completion alone does not establish whole-Renderer preparation completion.
 
 Request per-view GPU LOD facts explicitly with
 `observe(receipt, { include: ['lod-occlusion'] })`. The returned
@@ -5238,6 +5188,7 @@ advance `windOffsetMeters` from simulation time.
 | `viewSampleCountScale` | Scales the upper bound on samples per view ray. Mode 0 keeps its trace, history and composition dimensions. |
 | `windOffsetMeters` | Explicit material sampling offset; advance it through game simulation |
 | `shadowMode`, `shadowExtentMeters`, `shadowResolution` | Secondary raymarch or Beer shadow-map policy |
+| `castCloudShadows`, `surfaceShadowStrength` | The Beer shadow map darkens surfaces: the direct light of the directional light the layer is lit by is multiplied by the map's Beer factor at each surface point, scaled by the strength (0 leaves surfaces unshadowed). Other lights and ambient light are not attenuated. Needs a device with the extended lighting bindings (at least 28 sampled textures per stage; not WebGL2). |
 | `initializationRevision` | Explicit discontinuity; continuous changes retain ordinary history admission |
 | `requestRevision` | Optional nonzero application stamp; does not change rendering or invalidate history |
 
@@ -7342,8 +7293,7 @@ result contains only those fields; Scene, instance, material-binding and LOD
 inventories are not produced unless selected. `execution.inspectRenderer` passes
 the same selection to the Render owner before cloning across Workers. An omitted
 selection retains the complete detached snapshot of the staged view;
-an empty selection returns an empty object. Explicit pipeline-library collection
-and export options keep their existing effects independently of selection.
+an empty selection returns an empty object.
 
 ### World-owned Instances and CPU bounds
 
@@ -12721,7 +12671,7 @@ status, accepted/candidate generation, error and reserved bytes on request.
 texture bindings when float32 filtering is unavailable. The generator uses a
 256 MiB reservation budget per Renderer; unsupported graphs fail explicitly without CPU generation.
 
-GPU normal/roughness mip filtering uses the [assets-runtime filter contract](../assets-runtime/README.md#gpu-mip-generation). Its temporary GPU images join the same 256 MiB old/candidate/setup reservation and retire at the submission fence; admission requires two MRTs, 12 bytes/sample and renderable half-float. It adds no recurring scene pass.
+Generated-texture mip filters other than `box` are declared but not admitted by the executor; see [GPU mip generation](../assets-runtime/README.md#gpu-mip-generation).
 
 ## Source-template feature readiness
 

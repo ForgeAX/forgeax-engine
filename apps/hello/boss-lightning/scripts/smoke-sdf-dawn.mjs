@@ -13,17 +13,16 @@ import { mat4, quat, vec3 } from '@forgeax/engine-math';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { Camera, CameraView, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
+  kernelDeviceRecorder,
   imageStats,
   openReplay,
   readbackImage,
-  replayDeviceRequest,
+  requestReplayBackend,
   tapeDigest,
   toRgba8,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { defaultAssetDecoderContributions } from '@forgeax/engine-runtime';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { GlobalTransform, scenePlugin, Transform } from '@forgeax/engine-scene';
@@ -233,23 +232,12 @@ function effectGuidFor(label, depthOnly) {
   );
 }
 
-function recorderRhi(recorder) {
-  if (recorder === undefined) return webgpu.rhi;
-  return Object.assign(Object.create(recorder.backend.rhi), {
-    createShaderModule: recorder.backend.createShaderModule,
-    createShaderModuleImmediate: recorder.backend.createShaderModuleImmediate,
-  });
-}
-
-function rendererHostOptions(host, recorder) {
+function rendererHostOptions(host, recording) {
   return {
     features: [host.feature],
-    rhi: recorderRhi(recorder),
-    ...(recorder === undefined
+    ...(recording === undefined
       ? { gpuPassTiming: {} }
-      : {
-          rhiInstrumentation: { resolveSurfaceDevice: recorder.backend.unwrapDeviceForSurface },
-        }),
+      : { gpuDeviceObserver: recording.observer }),
   };
 }
 
@@ -407,14 +395,11 @@ async function readInitialWorldCore(label, phase, bytes) {
   assert(initialUpdate);
   const initialParticle = initialUpdate.bindings.find((binding) => binding.binding === 0)?.resourceId;
   assert(initialParticle);
-  const adapter = unwrap(await webgpu.rhi.requestAdapter());
-  const device = unwrap(
-    await adapter.requestDevice(replayDeviceRequest(initialTape, adapter.features, adapter.limits)),
-  );
+  const device = unwrap(await requestReplayBackend(initialTape, navigator.gpu));
   let replay;
   try {
     replay = unwrap(
-      await openReplay(initialTape, { device, createShaderModule: webgpu.createShaderModule }),
+      await openReplay(initialTape, device),
     );
     const read = unwrap(await replay.readResourceAtWork(initialParticle, initialUpdate.workIndex));
     assert.equal(read.bytes.byteLength, 1024 * VFX_PARTICLE_CORE_LAYOUT.stride);
@@ -432,7 +417,7 @@ async function readInitialWorldCore(label, phase, bytes) {
     };
   } finally {
     if (replay !== undefined) unwrap(await replay.dispose());
-    webgpu._internal_getRawDevice(device)?.destroy();
+    device.dispose();
   }
 }
 
@@ -696,7 +681,7 @@ async function run(collision, depthOnly = false) {
   });
   const ownedGpu = navigator.gpu;
   try {
-    const recorder = benchmarkCapacity === undefined ? unwrap(attachRecorder(webgpu)) : undefined;
+    const recording = benchmarkCapacity === undefined ? kernelDeviceRecorder() : undefined;
     const host = createVfxRuntimeHost({
       camera: {
         read(currentWorld) {
@@ -725,11 +710,12 @@ async function run(collision, depthOnly = false) {
       },
     });
     const assembly = unwrap(
-      await createKernelCompatRenderer(shim.mockCanvas, { ...(rendererHostOptions(host, recorder)), bundler: {
+      await createKernelCompatRenderer(shim.mockCanvas, { ...(rendererHostOptions(host, recording)), bundler: {
         shaderManifestUrl: processShaderManifestUrl(resolve(dist, 'shaders/manifest.json')),
       } }),
     );
     const { renderer } = assembly;
+    const recorder = recording?.recorder;
     let assets = assembly.assets;
     let world = new World({ assets });
     let context = await createWorldContext(world, [scenePlugin()]);
@@ -1257,7 +1243,7 @@ async function run(collision, depthOnly = false) {
       await context.fiber.dispose();
       assetAssembly?.dispose();
       assets.dispose();
-      if (recorder !== undefined) unwrap(await recorder.dispose());
+      if (recording !== undefined) await recording.dispose();
       if (instrumentAllocations) raw.createBuffer = createBuffer;
       shim.sharedDevice?.destroy();
     }
@@ -1324,14 +1310,9 @@ async function run(collision, depthOnly = false) {
     async function analyzeFinalTape() {
       const located = locateCapturedUpdates(tapeBytes, captures, collision, depthOnly);
       const { tape, model, update, particle, sdf, changedModel, changedUpdate, changedSdf, fieldWriter, producer } = located;
-      const replayAdapter = unwrap(await webgpu.rhi.requestAdapter());
-      const replayDevice = unwrap(
-        await replayAdapter.requestDevice(
-          replayDeviceRequest(tape, replayAdapter.features, replayAdapter.limits),
-        ),
-      );
+      const replayDevice = unwrap(await requestReplayBackend(tape, navigator.gpu));
       const replay = unwrap(
-        await openReplay(tape, { device: replayDevice, createShaderModule: webgpu.createShaderModule }),
+        await openReplay(tape, replayDevice),
       );
       try {
         const read = unwrap(await replay.readResourceAtWork(particle, update.workIndex));
@@ -1396,7 +1377,7 @@ async function run(collision, depthOnly = false) {
         return { report, records, rgba, core: read.bytes };
       } finally {
         unwrap(await replay.dispose());
-        webgpu._internal_getRawDevice(replayDevice)?.destroy();
+        replayDevice.dispose();
       }
     }
 

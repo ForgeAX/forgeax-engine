@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Dual-impl RHI spike (feat-20260511-asset-system-v1 M6 / w17). Uploads a 4x4 RGBA8unorm texture via queue.writeTexture through both @forgeax/engine-rhi-webgpu and @forgeax/engine-rhi-wgpu, round-trips the pixels through a 256-byte-row-stride padded readback buffer, and asserts byte-exact (ε=0) equality vs the source Uint8Array. Independent of hello-room smoke (ε=0.05) per D-P6. Backs the spike-report metric kind (M6 / w18).",
+  "description": "Dual-impl RHI spike (feat-20260511-asset-system-v1 M6 / w17). Uploads a 4x4 RGBA8unorm texture via queue.writeTexture through @forgeax/engine-rhi-webgpu, round-trips the pixels through a 256-byte-row-stride padded readback buffer, and asserts byte-exact (ε=0) equality vs the source Uint8Array. Independent of hello-room smoke (ε=0.05) per D-P6. Backs the spike-report metric kind (M6 / w18).",
   "scripts": {
     "smoke": "node scripts/texture-4x4.mjs",
     "test": "vitest run"
@@ -39,8 +39,7 @@
   },
   "dependencies": {
     "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
-    "@forgeax/engine-rhi-wgpu": "workspace:*"
+    "@forgeax/engine-rhi-debug": "workspace:*"
   },
   "devDependencies": {
     "@webgpu/types": "^0.1.74",

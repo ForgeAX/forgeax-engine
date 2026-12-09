@@ -20,6 +20,11 @@ http://127.0.0.1:5207/?cubes=1000&pointLights=8&spotLights=8
 
 `movingLights=1` (`PERF_MOVING_LIGHTS=1` for the comparison script) moves every punctual light each frame, in both engines, with the same motion. It is not part of the fingerprint; the comparison output records it in `config`.
 
+The comparison reports two completion figures besides the rAF frame time. Headless Chromium paces rAF in steps of the display refresh that vary from run to run, so the frame time alone says little about either engine.
+
+- `completionMs`: per frame, from the start of its update to the device finishing everything submitted by then. Frames may overlap in the rAF-driven run, so a sample can include waiting behind an earlier frame. ForgeaX keeps a sample only when exactly one render call was made since the update began and no renderer error was reported; the rest are counted in `completionUnqualified`.
+- `serialMs` with `serial=1` (`PERF_SERIAL=1`): no rAF, the same fixed step, one submission outstanding at a time in both engines. ForgeaX is driven through `KernelBrowserApp.step` and keeps a sample only for a `ready` receipt with at least one submitted pass (`serialUnqualified` counts the rest). This measures update-to-completion latency of one frame; it is a different workload from the rAF-driven run.
+
 `smoke` drives the same built app contract through Dawn-node and records the post-spawn query oracle, frame progress, processed-cube count, renderer errors, raw frame samples, and a complete CPU `ProfileCapture`. `smoke:browser` drives the Vite dev-server front door and records screenshot/readback plus browser errors. Neither smoke is an optimization claim.
 
 ## Physical benchmark entry and manifest

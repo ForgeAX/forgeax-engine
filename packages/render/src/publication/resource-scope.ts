@@ -8,7 +8,6 @@ import {
 } from '@forgeax/engine-assets-runtime/internal';
 import { type EntityHandle, Time, type TimeResource, type World } from '@forgeax/engine-ecs';
 import { VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-graphics-extras';
-import { AssetGuid } from '@forgeax/engine-pack/guid';
 import {
   type Asset,
   AssetError,
@@ -116,24 +115,4 @@ export function renderAssetRevision(
   handle: number,
 ): number | undefined {
   return source.assetRevision(handle);
-}
-
-export function renderTime(source: RenderResourceScope): TimeResource {
-  return source.time;
-}
-
-/** Runtime references and source GUIDs resolve within the same accepted namespace. */
-export function renderAsset<T extends Asset>(
-  source: RenderResourceScope,
-  reference: number | string | Parameters<typeof AssetGuid.format>[0],
-): T | undefined {
-  const handle =
-    typeof reference === 'number'
-      ? reference
-      : source.handleForGuid(
-          typeof reference === 'string' ? reference : AssetGuid.format(reference),
-        );
-  if (handle === undefined) return undefined;
-  const payload = source.resolveAsset<T>(handle);
-  return payload.ok ? payload.value : undefined;
 }

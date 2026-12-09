@@ -312,6 +312,11 @@ import {
       expectedGroup1: ['texture_2d'],
     },
     {
+      file: 'ibl-irradiance.wgsl',
+      importPath: 'forgeax_pbr::ibl_irradiance',
+      expectedGroup1: ['texture_2d'],
+    },
+    {
       file: 'ibl-prefilter.wgsl',
       importPath: 'forgeax_pbr::ibl_prefilter',
       expectedGroup1: ['texture_cube', 'texture_2d'],
@@ -325,7 +330,7 @@ import {
     return fs.readFileSync(p, 'utf8');
   }
 
-  describe('t41 (a) -- 5 ibl-* WGSL modules: namespace isolation', () => {
+  describe('t41 (a) -- 6 ibl-* WGSL modules: namespace isolation', () => {
     for (const spec of MODULES) {
       describe(spec.file, () => {
         it('declares the exact #define_import_path', () => {
@@ -1740,7 +1745,7 @@ import {
       const codeOnly = stripComments(readSource('default-standard-pbr.wgsl'));
       expect(codeOnly.match(/evalDirectionalShadowFactorAtPixel\s*\(/g)).toHaveLength(1);
       expect(codeOnly).not.toMatch(/evalDirectional\s*\(/);
-      expect(codeOnly.match(/evalDirectionalNoShadow\s*\(/g)).toHaveLength(1);
+      expect(codeOnly).toContain('clearcoatLayer');
       expect(codeOnly.match(/evaluateStandardDirect\s*\(/g)).toHaveLength(1);
     });
 

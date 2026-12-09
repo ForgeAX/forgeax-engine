@@ -1,8 +1,14 @@
-import { defineSystem, FixedTime, Update, type World } from '@forgeax/engine-ecs';
+import {
+  defineSystem,
+  type EntityHandle,
+  FixedTime,
+  Update,
+  type World,
+} from '@forgeax/engine-ecs';
 import { vec3 } from '@forgeax/engine-math';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { RapierPhysicsWorld3D } from '@forgeax/engine-physics-rapier3d';
-import { Camera, DirectionalLight, perspective } from '@forgeax/engine-render';
+import { Camera, CameraView, DirectionalLight, perspective } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import {
   StreamingAnchor,
@@ -17,6 +23,8 @@ export interface WorldStreamingFixtureInput {
   readonly cellOrigins: readonly (readonly number[])[];
   /** Content budget of the detail layer, in bytes. */
   readonly detailContentByteBudget: number;
+  /** Retire a cell's unused cached assets when it unloads. */
+  readonly releaseCache?: boolean;
 }
 
 export const STREAMING_CELL_IDS = ['detail-0', 'detail-1', 'proxy', 'far'] as const;
@@ -109,7 +117,7 @@ export function worldStreamingFixturePlugins(
       for (const component of LEVEL_STREAMING_SOURCE_COMPONENTS)
         if (world.components.resolve(component.name) === undefined)
           world.components.register(component).unwrap();
-      world.spawn(
+      const camera = world.spawn(
         {
           component: Transform,
           data: { pos: [1.5, 2.5, 9], quat: [-Math.sin(0.1), 0, 0, Math.cos(0.1)] },
@@ -130,6 +138,28 @@ export function worldStreamingFixturePlugins(
       let holes = 0;
       let overlaps = 0;
       let updates = 0;
+      // A second camera view on request: a Level prepared for one view layout and selected under
+      // another is refused by the renderer as obsolete.
+      let second: EntityHandle | undefined;
+      const setSecondView = (present: boolean) => {
+        if (present === (second !== undefined)) return;
+        if (second !== undefined) {
+          world.despawn(second).unwrap();
+          world.removeComponent(camera, CameraView).unwrap();
+          second = undefined;
+          return;
+        }
+        world
+          .addComponent(camera, { component: CameraView, data: { viewport: [0, 0, 0.5, 1] } })
+          .unwrap();
+        second = world
+          .spawn(
+            { component: Transform, data: { pos: [1.5, 2.5, 9] } },
+            { component: Camera, data: perspective({ fov: 1, aspect: 1 }) },
+            { component: CameraView, data: { viewport: [0.5, 0, 0.5, 1], order: 1 } },
+          )
+          .unwrap();
+      };
       // The participation phase itself: a Level is not `current` while its exchange is pending,
       // yet it keeps participating as before until the boundary commits both sides.
       const phase = (id: string) => streaming.cell(id)?.level?.phase;
@@ -198,6 +228,8 @@ export function worldStreamingFixturePlugins(
           } else if (data.kind === 'release-anchor' && anchored) {
             world.removeComponent(anchor, StreamingAnchor).unwrap();
             anchored = false;
+          } else if (data.kind === 'second-view') {
+            setSecondView(data.x === 1);
           } else if (data.kind === 'cover') {
             covered = true;
             holes = 0;
@@ -217,5 +249,11 @@ export function worldStreamingFixturePlugins(
       };
     },
   };
-  return [worldStreamingPlugin({ partition: streamingFixturePartition(input) }), probe];
+  return [
+    worldStreamingPlugin({
+      partition: streamingFixturePartition(input),
+      releaseCache: input.releaseCache === true,
+    }),
+    probe,
+  ];
 }

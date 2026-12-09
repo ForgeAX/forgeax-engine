@@ -6,14 +6,16 @@ use crate::arena::FrameBumpArena;
 use crate::cull::CullRecord;
 use crate::handles::INVALID_HANDLE;
 use crate::planner::{
-    cmd_header, PHYS_DRAW, PHYS_DRAW_INDEXED, PHYS_SET_BIND_GROUP, PHYS_SET_IB, PHYS_SET_PSO,
+    cmd_header, PHYS_DRAW, PHYS_DRAW_INDEXED, PHYS_DRAW_OCCLUDED, PHYS_SET_ROWS_SOURCE, PHYS_SET_BIND_GROUP, PHYS_SET_IB, PHYS_SET_PSO,
     PHYS_SET_VB,
 };
 use crate::pso::{
     PsoKey, PsoStatus, PsoTable, BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL,
+    PASS_TAG_FORWARD_OPAQUE,
 };
 use crate::scene::{
     RetainedRenderScene, BATCH_INSTANCE_BIT, OBJ_FLAG_CAST_SHADOW, OBJ_FLAG_GPU_DRIVEN,
+    OBJ_FLAG_MASKED, OBJ_FLAG_STATIC,
 };
 
 pub const SORT_NONE: u8 = 0;
@@ -25,6 +27,38 @@ pub const DRAW_FLAG_INSTANCING: u16 = 1 << 0;
 pub const DRAW_FLAG_GPU_DRIVEN: u16 = 1 << 1;
 pub const DRAW_FLAG_SHADOW_CASTER_ONLY: u16 = 1 << 2;
 pub const DRAW_FLAG_SORT_BY_QUEUE: u16 = 1 << 3;
+pub const DRAW_FLAG_STATIC_ONLY: u16 = 1 << 4;
+pub const DRAW_FLAG_DYNAMIC_ONLY: u16 = 1 << 5;
+/// The list's instance-row slots are published as the frame's occlusion candidates.
+pub const DRAW_FLAG_OCCLUSION_CANDIDATES: u16 = 1 << 6;
+/// With `DRAW_FLAG_OCCLUSION_CANDIDATES`: the list's indexed single-object draws are emitted as
+/// `PHYS_DRAW_OCCLUDED`, whose instance counts a GPU pass fills in.
+pub const DRAW_FLAG_OCCLUSION_INDIRECT: u16 = 1 << 7;
+
+/// Sentinel in `OcclusionDraws::slot_draw`: the slot belongs to no occluded draw.
+pub const OCCLUSION_SLOT_NO_DRAW: u32 = u32::MAX;
+/// Words of one indirect argument record: index count, instance count, first index, base
+/// vertex, first instance.
+pub const OCCLUSION_ARG_WORDS: usize = 5;
+
+/// What a frame's occluded draws need on the device besides the instance rows.
+#[derive(Default)]
+pub struct OcclusionDraws {
+    /// `OCCLUSION_ARG_WORDS` per draw, instance count 0: a GPU pass counts the visible rows.
+    /// One more record follows the draws and is never drawn: its instance count takes the
+    /// number of rows a test rejected.
+    pub args: Vec<u32>,
+    /// For each candidate slot, in slot order from the list's base: its draw, or
+    /// `OCCLUSION_SLOT_NO_DRAW`.
+    pub slot_draw: Vec<u32>,
+}
+
+impl OcclusionDraws {
+    pub fn clear(&mut self) {
+        self.args.clear();
+        self.slot_draw.clear();
+    }
+}
 
 pub struct DrawRenderersArgs {
     pub pass_tag: u8,
@@ -71,11 +105,56 @@ pub(crate) struct DrawItem {
 }
 
 #[inline]
-fn quantize_dist_sq_u16(dx: f32, dy: f32, dz: f32) -> u16 {
-    let d2 = dx * dx + dy * dy + dz * dz;
+fn quantize_dist_sq_u16(d2: f32) -> u16 {
     // Monotonic IEEE-754 positive float top 16 bits (fast log-precision depth key)
-    let bits = d2.to_bits();
+    let bits = if d2.is_finite() && d2 > 0.0 {
+        d2.to_bits()
+    } else {
+        0
+    };
     ((bits >> 15) & 0xFFFF) as u16
+}
+
+/// 6-bit monotonic coarse log-depth bucket (`0..=63`) from squared distance.
+/// Each bucket spans ~1.19x distance (half a binary exponent of `d^2`), covering
+/// `~0.35m` to `~23km` so front-to-back Early-Z / TBDR HSR stays effective across
+/// materials while identical `(pso, material, mesh)` draws in the same depth band
+/// remain contiguous for GPU instancing.
+#[inline]
+pub(crate) fn quantize_coarse_depth_bucket(d2: f32) -> u8 {
+    if !d2.is_finite() || d2 <= 0.0 {
+        return 0;
+    }
+    let half_exp = d2.to_bits() >> 22;
+    half_exp.saturating_sub(248).min(63) as u8
+}
+
+#[inline]
+fn object_sort_dist_sq(scene: &RetainedRenderScene, row: usize, camera_pos: [f32; 3], use_aabb: bool) -> f32 {
+    if use_aabb {
+        let wmin = scene.world_aabb_min[row];
+        let wmax = scene.world_aabb_max[row];
+        if wmin[0].is_finite()
+            && wmin[1].is_finite()
+            && wmin[2].is_finite()
+            && wmax[0].is_finite()
+            && wmax[1].is_finite()
+            && wmax[2].is_finite()
+            && wmax[0] >= wmin[0]
+            && wmax[1] >= wmin[1]
+            && wmax[2] >= wmin[2]
+        {
+            let cx = 0.5 * (wmin[0] + wmax[0]) - camera_pos[0];
+            let cy = 0.5 * (wmin[1] + wmax[1]) - camera_pos[1];
+            let cz = 0.5 * (wmin[2] + wmax[2]) - camera_pos[2];
+            return cx * cx + cy * cy + cz * cz;
+        }
+    }
+    let t = &scene.transforms[row];
+    let dx = t[12] - camera_pos[0];
+    let dy = t[13] - camera_pos[1];
+    let dz = t[14] - camera_pos[2];
+    dx * dx + dy * dy + dz * dz
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -89,6 +168,7 @@ pub(crate) fn emit_draw_renderers(
     out_phys_cmds: &mut Vec<u32>,
     out_submitted_bitmap: &mut [u32],
     out_instance_rows: &mut Vec<u32>,
+    mut occlusion: Option<&mut OcclusionDraws>,
     stats: &mut DrawListStats,
 ) {
     let visible_start = cull.visible_rows_start;
@@ -102,6 +182,8 @@ pub(crate) fn emit_draw_renderers(
     }
     let enable_instancing = (args.draw_flags & DRAW_FLAG_INSTANCING) != 0;
     let sort_by_queue = (args.draw_flags & DRAW_FLAG_SORT_BY_QUEUE) != 0;
+    let static_only = (args.draw_flags & DRAW_FLAG_STATIC_ONLY) != 0;
+    let dynamic_only = (args.draw_flags & DRAW_FLAG_DYNAMIC_ONLY) != 0;
     let needs_depth_key =
         args.sort_mode == SORT_BACK_TO_FRONT || args.sort_mode == SORT_FRONT_TO_BACK;
 
@@ -134,6 +216,12 @@ pub(crate) fn emit_draw_renderers(
         }
         let flags = scene.obj_flags[row];
         if shadow_only && (flags & OBJ_FLAG_CAST_SHADOW) == 0 {
+            continue;
+        }
+        if static_only && (flags & OBJ_FLAG_STATIC) == 0 {
+            continue;
+        }
+        if dynamic_only && (flags & OBJ_FLAG_STATIC) != 0 {
             continue;
         }
 
@@ -233,12 +321,21 @@ pub(crate) fn emit_draw_renderers(
                 (pso.slot_id, pso_key, mat.layout_family_id, fi, ic, bv, fv, vc, mesh.is_uint32_index)
             };
 
-        let depth_q = if needs_depth_key {
-            let t = &scene.transforms[row];
-            let dx = t[12] - cull.camera_pos[0];
-            let dy = t[13] - cull.camera_pos[1];
-            let dz = t[14] - cull.camera_pos[2];
-            quantize_dist_sq_u16(dx, dy, dz)
+        let (depth_q, coarse_bucket) = if needs_depth_key {
+            let d2 = object_sort_dist_sq(
+                scene,
+                row,
+                cull.camera_pos,
+                args.sort_mode == SORT_FRONT_TO_BACK,
+            );
+            (quantize_dist_sq_u16(d2), quantize_coarse_depth_bucket(d2))
+        } else {
+            (0u16, 0u8)
+        };
+        // Bit 63 enforces solid opaque (0) strictly before masked / alpha-test / alpha-hash (1)
+        // so Apple Silicon TBDR HSR and hardware Early-Z are never interrupted by `discard` shaders.
+        let is_masked: u64 = if (flags & OBJ_FLAG_MASKED) != 0 || queue == 2450 {
+            1
         } else {
             0
         };
@@ -254,22 +351,27 @@ pub(crate) fn emit_draw_renderers(
             }
             SORT_FRONT_TO_BACK => {
                 if enable_instancing {
-                    // Keep (pso, material, mesh) contiguous so shared-material meshes never
-                    // shatter GPU instanced batching while preserving front-to-back order per batch.
-                    (((pso_slot & 0xFFF) as u64) << 52)
-                        | (((material_id & 0xFFF) as u64) << 40)
-                        | (((mesh_id & 0xFFF) as u64) << 28)
-                        | ((depth_q as u64) << 12)
-                        | (row as u64 & 0xFFF)
+                    // Solid opaque strictly before masked, then 6-bit coarse log-depth bucket
+                    // front-to-back, then (pso, material, mesh) contiguous for GPU instancing.
+                    (is_masked << 63)
+                        | ((coarse_bucket as u64) << 57)
+                        | (((pso_slot & 0xFFF) as u64) << 45)
+                        | (((material_id & 0xFFF) as u64) << 33)
+                        | (((mesh_id & 0xFFF) as u64) << 21)
+                        | (((depth_q >> 4) as u64) << 9)
+                        | (row as u64 & 0x1FF)
                 } else {
-                    (((pso_slot & 0xFFFF) as u64) << 48)
-                        | (((material_id & 0xFFFF) as u64) << 32)
-                        | ((depth_q as u64) << 16)
-                        | (row as u64 & 0xFFFF)
+                    (is_masked << 63)
+                        | ((coarse_bucket as u64) << 57)
+                        | (((pso_slot & 0xFFF) as u64) << 45)
+                        | (((material_id & 0xFFF) as u64) << 33)
+                        | ((depth_q as u64) << 17)
+                        | (row as u64 & 0x1_FFFF)
                 }
             }
             SORT_MATERIAL_PSO => {
-                (((pso_slot & 0xFFFF) as u64) << 48)
+                (is_masked << 63)
+                    | (((pso_slot & 0x7FFF) as u64) << 48)
                     | ((layout_family_id as u64) << 32)
                     | (((material_id & 0xFFFF) as u64) << 16)
                     | ((mesh_id & 0xFFFF) as u64)
@@ -277,8 +379,19 @@ pub(crate) fn emit_draw_renderers(
             _ => row as u64,
         };
 
+        // In opaque forward passes, strictly draw pre-mask queues (< 2000) first, then all
+        // opaque-no-discard geometry (uninterrupted TBDR HSR + full Z-buffer population), then
+        // discard-capable masked geometry (maximizing hardware Early-Z rejection for cutout foliage).
         let sort_queue = if args.sort_mode == SORT_BACK_TO_FRONT && sort_by_queue {
             queue
+        } else if args.pass_tag == PASS_TAG_FORWARD_OPAQUE {
+            if queue < 2000 {
+                0
+            } else if (flags & OBJ_FLAG_MASKED) != 0 {
+                2
+            } else {
+                1
+            }
         } else {
             0
         };
@@ -343,6 +456,9 @@ pub(crate) fn emit_draw_renderers(
     let mut cur_mat = u32::MAX;
     let mut cur_mesh = u32::MAX;
     let mut cur_ib_mesh = u32::MAX;
+    // Which row buffer group 3 names: 0 the frame's instance rows, 1 the compacted visible
+    // rows. Unknown after a pipeline change, which may rebind the scene groups.
+    let mut cur_rows_source = 0u32;
 
     let mut i = 0usize;
     while i < items.len() {
@@ -380,6 +496,16 @@ pub(crate) fn emit_draw_renderers(
                 for k in 0..folded as usize {
                     out_instance_rows.push(items[i + k].row);
                 }
+                if let Some(occlusion) = occlusion.as_deref_mut() {
+                    let draw = if item.index_count > 0 {
+                        (occlusion.args.len() / OCCLUSION_ARG_WORDS) as u32
+                    } else {
+                        OCCLUSION_SLOT_NO_DRAW
+                    };
+                    for _ in 0..folded {
+                        occlusion.slot_draw.push(draw);
+                    }
+                }
                 base
             } else {
                 item.row
@@ -393,6 +519,9 @@ pub(crate) fn emit_draw_renderers(
             out_phys_cmds.push(cmd_header(PHYS_SET_PSO, 6));
             out_phys_cmds.extend_from_slice(&w);
             out_phys_cmds.push(item.pso_slot);
+            if occlusion.is_some() {
+                cur_rows_source = u32::MAX;
+            }
         }
 
         if item.material_id != cur_mat {
@@ -419,6 +548,33 @@ pub(crate) fn emit_draw_renderers(
             out_phys_cmds.push(0);
         }
 
+        let occluded = item.batch_count == 0
+            && item.index_count > 0
+            && item.layout_family_id == LAYOUT_FAMILY_SCENE_4BGL;
+        if let Some(occlusion) = occlusion.as_deref_mut() {
+            let source = u32::from(occluded);
+            if cur_rows_source != source {
+                cur_rows_source = source;
+                out_phys_cmds.push(cmd_header(PHYS_SET_ROWS_SOURCE, 2));
+                out_phys_cmds.push(source);
+            }
+            if occluded {
+                out_phys_cmds.push(cmd_header(PHYS_DRAW_OCCLUDED, 3));
+                out_phys_cmds.push((occlusion.args.len() / OCCLUSION_ARG_WORDS) as u32);
+                out_phys_cmds.push(0);
+                occlusion.args.extend_from_slice(&[
+                    item.index_count,
+                    0,
+                    item.first_index,
+                    item.base_vertex as u32,
+                    first_instance,
+                ]);
+                stats.submitted_draws += 1;
+                i += items_consumed;
+                continue;
+            }
+        }
+
         if item.index_count > 0 {
             out_phys_cmds.push(cmd_header(PHYS_DRAW_INDEXED, 6));
             out_phys_cmds.push(item.index_count);
@@ -435,5 +591,250 @@ pub(crate) fn emit_draw_renderers(
         }
         stats.submitted_draws += 1;
         i += items_consumed;
+    }
+    if let Some(occlusion) = occlusion {
+        occlusion.args.extend_from_slice(&[0; OCCLUSION_ARG_WORDS]);
+        // Later lists of the pass expect the frame's instance rows.
+        if cur_rows_source != 0 {
+            out_phys_cmds.push(cmd_header(PHYS_SET_ROWS_SOURCE, 2));
+            out_phys_cmds.push(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::FrameBumpArena;
+    use crate::cull::CullRecord;
+    use crate::pso::{PsoTable, LAYOUT_FAMILY_SCENE_4BGL};
+    use crate::scene::{
+        MaterialMeta, MeshMeta, RetainedRenderScene, OBJ_FLAG_CAST_SHADOW, OBJ_FLAG_MASKED,
+        OBJ_FLAG_STATIC, OBJ_FLAG_VISIBLE,
+    };
+
+    fn make_mat(shader_id: u32, queue: u16) -> MaterialMeta {
+        MaterialMeta {
+            shader_program_id: shader_id,
+            layout_family_id: LAYOUT_FAMILY_SCENE_4BGL,
+            render_state_bits: 0,
+            variant_flags: 0,
+            queue,
+            param_bytes: Vec::new(),
+            param_dirty: false,
+            dynamic_tex_refs: Vec::new(),
+            bind_group_generation: 1,
+        }
+    }
+
+    fn make_mesh() -> MeshMeta {
+        MeshMeta {
+            vertex_layout_id: 1,
+            index_count: 36,
+            vertex_count: 24,
+            is_uint32_index: false,
+            topology: 0,
+            submeshes: Vec::new(),
+        }
+    }
+
+    fn push_obj(
+        scene: &mut RetainedRenderScene,
+        object_id: u32,
+        mesh_id: u32,
+        material_id: u32,
+        flags: u32,
+        queue: u16,
+        z: f32,
+    ) -> u32 {
+        let row = scene.object_ids.len() as u32;
+        scene.object_ids.push(object_id);
+        scene.mesh_ids.push(mesh_id);
+        scene.submesh_start.push(0);
+        scene.submesh_count.push(1);
+        scene.material_ids.push(material_id);
+        scene.layer_masks.push(0xFFFF_FFFF);
+        scene.obj_flags.push(flags);
+        scene.skin_slots.push(0);
+        scene.queues.push(queue);
+        scene.entity_orders.push(object_id as u16);
+        scene.local_aabb_min.push([-0.5, -0.5, -0.5]);
+        scene.local_aabb_max.push([0.5, 0.5, 0.5]);
+        scene.transforms.push([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, z, 1.0,
+        ]);
+        scene.world_aabb_min.push([-0.5, -0.5, z - 0.5]);
+        scene.world_aabb_max.push([0.5, 0.5, z + 0.5]);
+        scene.draw_params.push([0.0; 8]);
+        scene.object_to_row.insert(object_id, row as usize);
+        row
+    }
+
+    fn run_draw_list(
+        scene: &RetainedRenderScene,
+        rows: &[u32],
+        sort_mode: u8,
+        draw_flags: u16,
+    ) -> (Vec<u32>, DrawListStats) {
+        let mut arena = FrameBumpArena::with_capacity(64, 16, 16, 64);
+        let visible_start = arena.u32_words.len();
+        arena.u32_words.extend_from_slice(rows);
+        let cull = CullRecord {
+            cull_id: 1,
+            camera_pos: [0.0, 0.0, 0.0],
+            candidate_count: rows.len() as u32,
+            visible_opaque_count: rows.len() as u32,
+            visible_masked_count: 0,
+            visible_transparent_count: 0,
+            visible_shadow_caster_count: rows.len() as u32,
+            visible_bounds_min: [-100.0, -100.0, -100.0],
+            visible_bounds_max: [100.0, 100.0, 100.0],
+            visible_rows_start: visible_start,
+            visible_rows_len: rows.len(),
+            visible_lights: Vec::new(),
+        };
+        let args = DrawRenderersArgs {
+            pass_tag: 0,
+            sort_mode,
+            draw_flags,
+            queue_min: 0,
+            queue_max: 2500,
+            layer_mask: 0xFFFF_FFFF,
+            view_uniform_off: 0,
+            view_uniform_len: 256,
+            extra_bindings: 0,
+            override_shader: INVALID_HANDLE,
+            view_slot_mode: 0,
+            pass_attachment_id: 1,
+        };
+        let mut pso_table = PsoTable::new();
+        let mut items = Vec::new();
+        let mut phys_cmds = Vec::new();
+        let mut bitmap = vec![0u32; 4];
+        let mut instance_rows = Vec::new();
+        let mut stats = DrawListStats::default();
+        emit_draw_renderers(
+            scene,
+            &cull,
+            &args,
+            &mut pso_table,
+            &mut arena,
+            &mut items,
+            &mut phys_cmds,
+            &mut bitmap,
+            &mut instance_rows,
+            None,
+            &mut stats,
+        );
+        (instance_rows, stats)
+    }
+
+    #[test]
+    fn coarse_depth_bucket_is_monotonic_and_bounded() {
+        let distances = [0.0f32, 0.1, 0.5, 1.0, 2.0, 5.0, 16.0, 64.0, 256.0, 1024.0, 30000.0];
+        let mut prev = 0u8;
+        for &d in &distances {
+            let b = quantize_coarse_depth_bucket(d * d);
+            assert!(b <= 63);
+            assert!(b >= prev, "bucket decreased at d={d}: {b} < {prev}");
+            prev = b;
+        }
+        assert!(quantize_coarse_depth_bucket(4.0) < quantize_coarse_depth_bucket(100.0));
+        assert_eq!(quantize_coarse_depth_bucket(f32::NAN), 0);
+        assert_eq!(quantize_coarse_depth_bucket(f32::INFINITY), 0);
+    }
+
+    #[test]
+    fn opaque_always_renders_before_masked_in_front_to_back_and_material_pso() {
+        let mut scene = RetainedRenderScene::new();
+        let mesh = scene.meshes.insert(make_mesh()).unwrap();
+        let mat_masked_low = scene.materials.insert(make_mat(1, 2450)).unwrap();
+        let mat_solid_high = scene.materials.insert(make_mat(2, 2000)).unwrap();
+        let mat_masked_flag = scene.materials.insert(make_mat(1, 2000)).unwrap();
+
+        // Masked objects are much closer to camera (z=1, z=2) than solid opaque (z=50),
+        // AND use lower shader/material IDs. Solid MUST still render strictly first!
+        let r_masked_q = push_obj(&mut scene, 1, mesh, mat_masked_low, OBJ_FLAG_VISIBLE, 2450, 1.0);
+        let r_masked_f = push_obj(
+            &mut scene,
+            2,
+            mesh,
+            mat_masked_flag,
+            OBJ_FLAG_VISIBLE | OBJ_FLAG_MASKED,
+            2000,
+            2.0,
+        );
+        let r_solid = push_obj(&mut scene, 3, mesh, mat_solid_high, OBJ_FLAG_VISIBLE, 2000, 50.0);
+
+        for mode in [SORT_FRONT_TO_BACK, SORT_MATERIAL_PSO] {
+            let (rows, _) = run_draw_list(&scene, &[r_masked_q, r_masked_f, r_solid], mode, DRAW_FLAG_INSTANCING);
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0], r_solid, "mode={mode}: solid opaque must precede masked");
+        }
+    }
+
+    #[test]
+    fn front_to_back_orders_coarse_buckets_across_materials_and_preserves_instancing() {
+        let mut scene = RetainedRenderScene::new();
+        let mesh = scene.meshes.insert(make_mesh()).unwrap();
+        let mat_a = scene.materials.insert(make_mat(1, 2000)).unwrap();
+        let mat_b = scene.materials.insert(make_mat(2, 2000)).unwrap();
+
+        // Far object has lower PSO/mat (mat_a, z=80); near objects have higher PSO/mat (mat_b, z=4.0 & z=4.1)
+        let r_far = push_obj(&mut scene, 1, mesh, mat_a, OBJ_FLAG_VISIBLE, 2000, 80.0);
+        let r_near1 = push_obj(&mut scene, 2, mesh, mat_b, OBJ_FLAG_VISIBLE, 2000, 4.0);
+        let r_near2 = push_obj(&mut scene, 3, mesh, mat_b, OBJ_FLAG_VISIBLE, 2000, 4.1);
+
+        let (rows, stats) = run_draw_list(
+            &scene,
+            &[r_far, r_near1, r_near2],
+            SORT_FRONT_TO_BACK,
+            DRAW_FLAG_INSTANCING,
+        );
+        assert_eq!(rows, vec![r_near1, r_near2, r_far]);
+        // r_near1 and r_near2 fall in the same coarse bucket with same (pso, mat, mesh) -> folded into 1 draw!
+        assert_eq!(stats.submitted_draws, 2);
+    }
+
+    #[test]
+    fn static_and_dynamic_draw_flags_filter_casters_cleanly() {
+        let mut scene = RetainedRenderScene::new();
+        let mesh = scene.meshes.insert(make_mesh()).unwrap();
+        let mat = scene.materials.insert(make_mat(1, 2000)).unwrap();
+
+        let r_static = push_obj(
+            &mut scene,
+            1,
+            mesh,
+            mat,
+            OBJ_FLAG_VISIBLE | OBJ_FLAG_CAST_SHADOW | OBJ_FLAG_STATIC,
+            2000,
+            10.0,
+        );
+        let r_dynamic = push_obj(
+            &mut scene,
+            2,
+            mesh,
+            mat,
+            OBJ_FLAG_VISIBLE | OBJ_FLAG_CAST_SHADOW,
+            2000,
+            12.0,
+        );
+
+        let (static_rows, _) = run_draw_list(
+            &scene,
+            &[r_static, r_dynamic],
+            SORT_MATERIAL_PSO,
+            DRAW_FLAG_INSTANCING | DRAW_FLAG_SHADOW_CASTER_ONLY | DRAW_FLAG_STATIC_ONLY,
+        );
+        assert_eq!(static_rows, vec![r_static]);
+
+        let (dynamic_rows, _) = run_draw_list(
+            &scene,
+            &[r_static, r_dynamic],
+            SORT_MATERIAL_PSO,
+            DRAW_FLAG_INSTANCING | DRAW_FLAG_SHADOW_CASTER_ONLY | DRAW_FLAG_DYNAMIC_ONLY,
+        );
+        assert_eq!(dynamic_rows, vec![r_dynamic]);
     }
 }

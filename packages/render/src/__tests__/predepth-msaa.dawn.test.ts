@@ -5,7 +5,7 @@ import {
   decodeTape,
   readbackTexturePixels,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-webgpu';
+import * as backend from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import type { MaterialRenderState } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { materialDepthStencil, seededDepthRenderState } from '../material-render-state';

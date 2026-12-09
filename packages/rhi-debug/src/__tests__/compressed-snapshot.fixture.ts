@@ -1,5 +1,5 @@
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { wrap } from '../recorder';
+import * as webgpu from '../webgpu-adapter/index';
 
 /** Isolate compressed array/mip readback from shaders, scenes and tape transport. */
 export async function verifyCompressedSnapshot() {

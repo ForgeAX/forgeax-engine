@@ -125,8 +125,38 @@ pub struct Node {
     /// The same as layout_children, but sorted by z-index
     pub paint_children: RefCell<Option<ThinVec<NodeId>>>,
     pub stacking_context: Option<Box<StackingContext>>,
-    /// Geometry-generation cache for paint/hit bounds, independent of CSS scroll extents.
-    pub(crate) paint_bounds: Cell<(u64, KurboRect)>,
+    /// Geometry-generation + per-node geometry-version cache for paint/hit bounds,
+    /// independent of CSS scroll extents.
+    pub(crate) paint_bounds: Cell<((u64, u64), KurboRect)>,
+    /// Monotonic per-node geometry version bumped whenever this node or any descendant
+    /// changes rounded layout, transform, scroll offset, or paint-tree topology.
+    pub(crate) geometry_version: u64,
+    /// Cached `(layout_sig, transformed_overflow_in_parent)` for O(1) undamaged subtree
+    /// skipping inside `BaseDocument::resolve_transforms`.
+    pub(crate) cached_transform_overflow: Option<(u64, KurboRect)>,
+    /// Cached signature of `(placer_wm, placer_size, parent_pos, rounded_parent_pos, unrounded, paint_version)`
+    /// for O(1) undamaged subtree skipping inside `physicalise_and_round_layout`.
+    pub(crate) cached_round_sig: Option<u64>,
+    /// Cached parent cumulative `(x, y)` passed into `round_layout_incremental` for this node,
+    /// enabling exact subtree rounding after speculative subtree relayout.
+    pub(crate) cached_round_parent_xy: Option<(f32, f32)>,
+    /// Last non-measuring `PerformLayout` `(LayoutInput, LayoutOutput)` for this node (when laid
+    /// out without a margin-collapsing block context), enabling speculative subtree relayout.
+    pub(crate) last_perform_layout: Option<(taffy::LayoutInput, taffy::LayoutOutput)>,
+    /// Untransformed rounded `scrollable_overflow_rect` written by layout rounding so
+    /// transform-only passes can recompute transformed scroll extents without Taffy.
+    pub(crate) base_scroll_overflow: taffy::Rect<f32>,
+    /// Monotonic document paint generation updated whenever this node or any descendant
+    /// receives non-empty paint/layout/transform damage. Used by retained display-list
+    /// recorders to skip re-walking unchanged subtrees.
+    pub paint_version: u64,
+    /// Document `paint_generation` stamped whenever this node or any descendant had
+    /// layout-affecting damage (`ONLY_RELAYOUT` / box construction), distinguishing layout
+    /// subtrees from pure paint/transform subtrees during speculative subtree relayout.
+    pub(crate) layout_dirty_gen: u64,
+    /// Document `paint_generation` stamped whenever this node's own style/box had
+    /// layout-affecting damage (excluding damage propagated solely from children).
+    pub(crate) own_layout_dirty_gen: u64,
     /// The hoisted entries this node's subtree pushed into the enclosing
     /// stacking context on its last (non-skipped) paint-tree build. Replayed
     /// when the subtree is skipped as clean. Empty for stacking-context roots.
@@ -439,7 +469,16 @@ impl Node {
             anonymous_blocks: ThinVec::new(),
             paint_children: RefCell::new(None),
             stacking_context: None,
-            paint_bounds: Cell::new((0, KurboRect::ZERO)),
+            paint_bounds: Cell::new(((0, 0), KurboRect::ZERO)),
+            geometry_version: 1,
+            cached_transform_overflow: None,
+            cached_round_sig: None,
+            cached_round_parent_xy: None,
+            last_perform_layout: None,
+            base_scroll_overflow: taffy::Rect::ZERO,
+            paint_version: 1,
+            layout_dirty_gen: 0,
+            own_layout_dirty_gen: 0,
             sc_contribution_cache: RefCell::new(ThinVec::new()),
 
             flags: NodeFlags::empty(),

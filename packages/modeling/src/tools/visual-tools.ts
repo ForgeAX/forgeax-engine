@@ -9,6 +9,12 @@ import { type CompareOptions, checkCompareOptions, compareImages } from './visua
 import { type ConvergeEntry, checkConverge, converge } from './visual-converge';
 import { checkFeatures, type Feature, scoreFeatures } from './visual-microscope';
 import {
+  checkReferenceOptions,
+  REFERENCE_VIEWS,
+  type ReferenceOptions,
+  readReference,
+} from './visual-reference';
+import {
   checkTurntableOptions,
   evaluateTurntable,
   type TurntableCapture,
@@ -239,10 +245,102 @@ const acceptSchema = objSchema(['build', 'contract', 'results'], {
   },
 });
 
+const referenceSchema = objSchema(['sheet', 'out'], {
+  sheet: { ...PNG_PATH, description: 'Reference sheet PNG holding the views side by side' },
+  out: {
+    type: 'string',
+    description:
+      'Project-relative directory for <view>.png (keyed, cropped to the subject) and reference.json (the full report with outlines)',
+  },
+  views: {
+    type: 'array',
+    items: { enum: [...REFERENCE_VIEWS] },
+    minItems: 1,
+    uniqueItems: true,
+    description: 'The views in the sheet, left to right (default front, right, top)',
+  },
+  height: {
+    type: 'number',
+    exclusiveMinimum: 0,
+    description:
+      'Subject height (Y extent) in meters; default 1, so lengths are shares of the height',
+  },
+  tolerance: {
+    type: 'number',
+    exclusiveMinimum: 0,
+    description: 'Outline fit tolerance in sheet pixels (default 1.5)',
+  },
+  threshold: {
+    type: 'number',
+    exclusiveMinimum: 0,
+    description:
+      'RGB distance from the background (channels 0 to 1) above which a pixel is subject; default max(0.06, 3 x the border spread). Raise it to key out a soft ground shadow',
+  },
+  minPart: {
+    type: 'number',
+    minimum: 0,
+    exclusiveMaximum: 1,
+    description:
+      "Parts under this share of a panel's largest part are dropped as labels or specks (default 0.002)",
+  },
+  header: {
+    type: 'number',
+    minimum: 0,
+    exclusiveMaximum: 1,
+    description:
+      'Parts wholly inside this top share of a panel are dropped as its caption (default 0.1)',
+  },
+  panels: {
+    type: 'array',
+    items: { type: 'array', items: { type: 'integer', minimum: 0 }, minItems: 4, maxItems: 4 },
+    description:
+      'Explicit panel boxes [x0, y0, x1, y1] in sheet pixels, one per view, instead of the gutter search',
+  },
+});
+
 /** The visual feedback operations; image paths are confined to `projectRoot`. */
 export function visualFeedbackTools(projectRoot: string): readonly ToolContribution[] {
   const io = files(projectRoot);
   return [
+    command(
+      'model.reference',
+      'Modeling reference',
+      'Reads a reference sheet of orthographic views: splits the panels, keys each subject, scales the views to one object and traces the outlines in view coordinates (forgeax.model.reference/1). Writes <view>.png for model.compare and reference.json with outlines for Drawing curves; the result lists sizes, per-axis disagreements between views and dropped parts.',
+      referenceSchema,
+      (args) => {
+        const sheet = io.image(args.sheet, 'sheet');
+        if (isFailure(sheet)) return sheet;
+        const options = pickDefined<ReferenceOptions>(args, [
+          'views',
+          'height',
+          'tolerance',
+          'threshold',
+          'minPart',
+          'header',
+          'panels',
+        ]);
+        const bad = checkReferenceOptions(options);
+        if (bad !== undefined) return invalid(bad, {});
+        const read = readReference(sheet.image, options);
+        if (!read.ok)
+          return invalid(read.error.expected, { ...read.error.detail, reason: read.error.code });
+        const { report, images } = read.value;
+        const written = io.write(args.out, [
+          ...images.map(([view, png]) => [`${view}.png`, png] as const),
+          ['reference.json', new TextEncoder().encode(JSON.stringify(report))],
+        ]);
+        if (isFailure(written)) return written;
+        return {
+          ...report,
+          views: report.views.map(({ outlines, ...view }) => ({
+            ...view,
+            outlines: outlines.length,
+            points: outlines.reduce((n, o) => n + o.points.length, 0),
+          })),
+          artifacts: written,
+        };
+      },
+    ),
     command(
       'model.compare',
       'Modeling compare',

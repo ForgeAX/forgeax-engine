@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 import { readRendererInspection } from '../execution/renderer-inspection';
 
 it('selects real owner fields before cloning an inspection across realms', () => {
-  const library = { synchronousCreations: 3, asynchronousCreations: 9 };
+  const profile = { renderPath: 'forward', revision: 9 };
   const frame = { frameId: 17, deviceGeneration: 2 };
   const deviceInfo = {
     deviceGeneration: 2,
@@ -19,21 +19,21 @@ it('selects real owner fields before cloning an inspection across realms', () =>
     state: 'alive',
     frame,
     deviceInfo,
-    pipelineLibrary: library,
+    profile,
     // Unselected fields must never reach the structured clone boundary.
     materialTextureSources: { expensiveOrUncloneable: () => {} },
   }));
   const renderer = { state: () => 'alive', inspect } as unknown as Renderer;
   const result = readRendererInspection(renderer, undefined, {
-    fields: ['state', 'frame', 'pipelineLibrary', 'deviceInfo'],
+    fields: ['state', 'frame', 'profile', 'deviceInfo'],
   });
   expect(result).toEqual({
     ok: true,
-    value: { state: 'alive', frame, pipelineLibrary: library, deviceInfo },
+    value: { state: 'alive', frame, profile, deviceInfo },
   });
   if (!result.ok) throw Error('Selected inspection failed');
-  library.asynchronousCreations++;
-  expect(result.value.pipelineLibrary?.asynchronousCreations).toBe(9);
+  profile.revision++;
+  expect((result.value.profile as unknown as typeof profile).revision).toBe(9);
   expect(result.value.frame).not.toBe(frame);
   deviceInfo.adapterInfo.vendor = 'later';
   expect(result.value.deviceInfo?.adapterInfo?.vendor).toBe('actual');
@@ -48,7 +48,7 @@ it('does not read the renderer when a projected inspection is cancelled', () => 
   controller.abort();
   expect(
     readRendererInspection({ inspect } as unknown as Renderer, controller.signal, {
-      fields: ['pipelineLibrary', 'deviceInfo'],
+      fields: ['profile', 'deviceInfo'],
     }),
   ).toMatchObject({ ok: false });
   expect(inspect).not.toHaveBeenCalled();

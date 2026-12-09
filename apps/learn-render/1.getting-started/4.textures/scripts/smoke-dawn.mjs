@@ -198,7 +198,6 @@ const { World } = await import('@forgeax/engine-ecs');
 const { ok: okResult } = await import('@forgeax/engine-types');
 const { decodeImageFromFile } = await import('@forgeax/engine-image/decode-image-from-file');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
-const { createShaderModule, rhi } = await import('@forgeax/engine-rhi-webgpu');
 const { Camera, DirectionalLight, MeshFilter, MeshRenderer } = await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 

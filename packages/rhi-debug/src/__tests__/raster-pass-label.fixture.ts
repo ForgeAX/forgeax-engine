@@ -1,8 +1,8 @@
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
 import { readbackTexturePixels } from '../readback';
+import * as webgpu from '../webgpu-adapter/index';
 
 export async function verifyRasterPassLabels() {
   const recorder = attachRecorder(webgpu).unwrap();

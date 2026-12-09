@@ -9,6 +9,10 @@ export default defineConfig({
   entry: [
     'src/index.ts',
     'src/browser.ts',
+    // WebGPU device adapter for replay and GPU test fixtures. No renderer imports it.
+    'src/webgpu-adapter/index.ts',
+    // Headless no-op device for structural tests of recording and device-taking code.
+    'src/null-adapter/index.ts',
     'src/protocol/gzip.ts',
     'src/protocol/gzip-node.ts',
   ],
@@ -17,9 +21,7 @@ export default defineConfig({
     'node:zlib',
     '@forgeax/engine-rhi',
     '@forgeax/engine-types',
+    '@forgeax/engine-platform',
     '@webgpu/types',
-    // Backend packages remain optional peer implementations and are not bundled.
-    '@forgeax/engine-rhi-webgpu',
-    '@forgeax/engine-rhi-wgpu',
   ],
 });

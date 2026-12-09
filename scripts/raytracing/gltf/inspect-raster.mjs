@@ -11,7 +11,7 @@ import {
   replayDeviceRequest,
   tapeDigest,
 } from '../../../packages/rhi-debug/dist/index.mjs';
-import * as gpu from '../../../packages/rhi-webgpu/dist/index.mjs';
+import * as gpu from '../../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 import { inspectRasterStages } from './raster-stages.mjs';
 import { rasterInitialization } from './raster-tape.mjs';
 

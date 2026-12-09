@@ -16,7 +16,6 @@ import {
   validateRayBufferRanges,
 } from './buffer-range';
 import { createRayBuffers, rayBufferSize } from './global-sdf-buffers';
-import { prepareComputePipeline } from './prepare-pipeline';
 import { type RayReferenceError, rayGeometryKey, rayReferenceFailure } from './scene';
 import {
   packSdfScene,
@@ -401,13 +400,6 @@ export function createGlobalSdfCompositionRecorder(device: RhiDevice, module: Sh
   return pipeline.ok ? ok(recipe.value.assemble(pipeline.value)) : pipeline;
 }
 
-export async function prepareGlobalSdfCompositionRecorder(device: RhiDevice, module: ShaderModule) {
-  const recipe = globalSdfCompositionRecipe(device, module);
-  if (!recipe.ok) return recipe;
-  const pipeline = await prepareComputePipeline(device, recipe.value.descriptor);
-  return pipeline.ok ? ok(recipe.value.assemble(pipeline.value)) : pipeline;
-}
-
 function globalSdfCompositionRecipe(device: RhiDevice, module: ShaderModule) {
   const failure = rayBufferFailure(
     'Supply supported limits and exact borrowed ranges from the admitted Global SDF scene/grid producer.',
@@ -485,48 +477,4 @@ function globalSdfCompositionRecipe(device: RhiDevice, module: ShaderModule) {
       },
     }),
   });
-}
-
-/** Voxel box touched by moving bounds, in cells; `undefined` means the whole grid. */
-export interface GlobalSdfEditBox {
-  readonly lo: readonly [number, number, number];
-  readonly extent: readonly [number, number, number];
-}
-
-/**
- * Cells whose composed distance can change when the given world AABBs gain or lose
- * geometry: each box grows by the composition range plus one cell. Returns
- * `undefined` when the union covers the whole grid.
- */
-export function globalSdfEditBox(
-  grid: GlobalSdfGrid,
-  bounds: readonly { readonly min: readonly number[]; readonly max: readonly number[] }[],
-): GlobalSdfEditBox | undefined {
-  if (bounds.length === 0) return undefined;
-  const lo = [Infinity, Infinity, Infinity],
-    hi = [-Infinity, -Infinity, -Infinity];
-  const pad = grid.maxDistance + grid.spacing;
-  for (const box of bounds)
-    for (let a = 0; a < 3; a++) {
-      const d = grid.dimensions[a] ?? 1,
-        o = grid.origin[a] ?? 0;
-      const first = Math.floor(((box.min[a] ?? 0) - pad - o) / grid.spacing);
-      const last = Math.ceil(((box.max[a] ?? 0) + pad - o) / grid.spacing);
-      lo[a] = Math.min(lo[a] ?? 0, Math.max(0, first));
-      hi[a] = Math.max(hi[a] ?? 0, Math.min(d - 1, last));
-    }
-  const extent = [0, 1, 2].map((a) => Math.max(0, (hi[a] ?? 0) - (lo[a] ?? 0) + 1));
-  if (extent.some((e) => e === 0)) return { lo: [0, 0, 0], extent: [0, 0, 0] };
-  if (extent.every((e, a) => e >= (grid.dimensions[a] ?? 0))) return undefined;
-  return {
-    lo: [lo[0] ?? 0, lo[1] ?? 0, lo[2] ?? 0],
-    extent: [extent[0] ?? 0, extent[1] ?? 0, extent[2] ?? 0],
-  };
-}
-
-/** The settings `ranges.zw` words for an edit box (zeros select the whole grid). */
-export function packGlobalSdfEditBox(box: GlobalSdfEditBox | undefined): Float32Array {
-  if (box === undefined) return new Float32Array(2);
-  const pack = (v: readonly number[]) => (v[0] ?? 0) | ((v[1] ?? 0) << 8) | ((v[2] ?? 0) << 16);
-  return new Float32Array([pack(box.lo), pack(box.extent)]);
 }

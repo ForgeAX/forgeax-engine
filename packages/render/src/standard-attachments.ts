@@ -57,15 +57,3 @@ function attachmentBytes(formats: readonly GPUTextureFormat[]) {
 export const DEFERRED_ATTACHMENT_BYTES = attachmentBytes(DEFERRED_COLOR_FORMATS);
 export const CUSTOM_DATA_ATTACHMENT_BYTES = attachmentBytes(CUSTOM_DATA_DEFERRED_COLOR_FORMATS);
 export const COMPACT_DEFERRED_ATTACHMENT_BYTES = attachmentBytes(COMPACT_DEFERRED_COLOR_FORMATS);
-
-/** Base Deferred admission shared by device-default and camera-feature selection. */
-export function supportsStandardDeferred(
-  caps: { readonly storageBuffer: boolean; readonly maxColorAttachments: number },
-  bytesPerSample: number | undefined,
-): boolean {
-  return (
-    caps.storageBuffer &&
-    caps.maxColorAttachments >= DEFERRED_COLOR_FORMATS.length &&
-    (bytesPerSample ?? 32) >= DEFERRED_ATTACHMENT_BYTES.surface
-  );
-}

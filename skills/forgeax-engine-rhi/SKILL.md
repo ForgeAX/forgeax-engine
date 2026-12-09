@@ -9,19 +9,6 @@ description: >-
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-## Late pipeline inspection
-
-`device.pipelineLibrary?.inspect({runtimeRequests:true})` explicitly materializes
-the WebGPU owner's bounded runtime-demand history. Renderer/Worker callers use
-`runtimeRequests:true`; normal inspection never expands these records. History mode
-omits the legacy full `pending` recipe list to avoid hashing uncached Shader text;
-compilation counters and cached nullable identities remain available.
-Use semantic identities for recipes and `(libraryId, sequence)` for requests.
-Null recipes, unsupported history and ring eviction are incomplete evidence.
-`returned` sync handles are not native completion. Do not move nearest-recipe
-matching, Shader-source copies or scene/provenance walks into frame handling.
-See [the owner contract](../../packages/rhi-webgpu/README.md#device-pipeline-library).
-
 > RHI is the pure interface between engine and GPU. For unexplained rendering failures start with [`forgeax-engine-rhi-debug`](../forgeax-engine-rhi-debug/SKILL.md); material authoring uses [`forgeax-engine-material`](../forgeax-engine-material/SKILL.md), passes/post-processing use [`forgeax-engine-render-pipeline`](../forgeax-engine-render-pipeline/SKILL.md). This skill covers backends, capabilities, descriptors, and resource lifetime. `rhi-webgpu` adapts browsers; `rhi-wgpu` + `wgpu-wasm` provide the compatibility path; explicitly injected `rhi-null` supports structural tests.
 
 For opaque ray-query foundation work, use the [reference verification guide](../../scripts/raytracing/README.md) and [native owner contract](../../packages/rhi-wgpu-native/README.md#opaque-scene-reference-transport). Keep portable compute replay, native scene re-execution, and RHI-level AS command capture distinct: RHI Debug records BLAS/TLAS builds on ray-query-capable RHI devices: RhiNull, and in Node the native-wgpu device of `@forgeax/engine-rhi-wgpu-native`, an opt-in napi addon ([Node binding](../../packages/rhi-wgpu-native/README.md#node-binding-napi-rs)).
@@ -87,7 +74,7 @@ Renderer recovery. Restore a retained browser context before `renderer.recover()
 App's split Render Worker path replaces its realm/canvas. Keep actual GL loss,
 host-injected loss and operating-system resets distinct. Native canvases without
 DOM events prove active-queue detection only; see the
-[backend contract](../../packages/rhi-wgpu/README.md#device-loss).
+[backend contract](../../packages/wgpu-wasm/README.md#rhiwgpudevice).
 
 When a Rust-owner PR changes WASM, stable/WebKit compatibility consumers use the
 existing source-qualified preparation action. A missing main-only release asset
@@ -154,11 +141,11 @@ if (caps.rgba16floatRenderable) {
 
 ## RhiNull: headless no-op backend
 
-`@forgeax/engine-rhi-null` has no GPU/DOM dependency and supports command-structure assertions in unit tests. It is explicitly injected through Channel 1, never selected through navigator.gpu:
+`@forgeax/engine-rhi-debug/null-adapter` has no GPU/DOM dependency and supports command-structure assertions in unit tests. It is explicitly injected through Channel 1, never selected through navigator.gpu:
 
 ```ts
-import type { RhiNullDevice } from '@forgeax/engine-rhi-null';
-import { rhi } from '@forgeax/engine-rhi-null';
+import type { RhiNullDevice } from '@forgeax/engine-rhi-debug/null-adapter';
+import { rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { createRenderer } from '@forgeax/engine-runtime';
 
 // canvas is a required positional param; RhiNull never touches the DOM, so a
@@ -192,11 +179,11 @@ console.log(renderer.inspect().capabilities.backendKind); // 'null'
 - **No pixels**: getCurrentTexture returns a brand without GPU texture data. RhiNull cannot replace smoke/Dawn pixel readback.
 - **Independent instances**: every createRenderer with injected RHI gets its own RhiNullDevice and Bookkeeper.
 
-See `packages/rhi-null/README.md` for API, capabilities, bookkeeping, and differences from Vitest mocks.
+See `packages/rhi-debug/README.md` for API, capabilities, bookkeeping, and differences from Vitest mocks.
 
 ## WebGPU stub: CPU diagnostics without GPU work
 
-`installWebGpuStub(profile)` (exported by `@forgeax/engine/rhi-webgpu`) replaces the
+`installWebGpuStub(profile)` (exported by `@forgeax/engine/app`) replaces the
 calling realm's `navigator.gpu` and `'webgpu'` canvas contexts with a no-op `GPU`.
 `createApp({ gpuStub })` installs it in the main, Engine Worker and Render Worker
 realms; generated hosts use `?forgeax-gpu-stub=1` with `DEFAULT_WEBGPU_STUB_PROFILE`
@@ -304,23 +291,6 @@ on `err.code === 'video-upload-unsupported'` (`packages/runtime/src/errors.ts`).
 | Dawn cannot decode video | No HTMLVideoElement/VideoFrame realm; zero-copy and video pixel acceptance require browser e2e. GPUTexture import and the `texture_external` layout do run on Dawn. |
 | RHI Debug | The recorder snapshots each imported frame into a recorded rgba8 texture view, so tapes replay without media objects. |
 | No audio track handling | RHI does not own video audio; that work is separate. |
-
-## Pipeline library ownership
-
-`device.pipelineLibrary` remains optional. On supporting devices, resource identity
-survives cumulative registration growth. Actual handles, active requests, command
-and bundle owners retain dependencies; Renderer rosters retain prewarm results for
-their generation. The device content index adds no strong reuse cache or source-body
-quota. Source/state changes remain distinct; labels never authorize equivalence.
-
-`export(limits?)` and `prepare(manifest,{inputLimits})` have independent finite action
-policies, with compatible defaults in `PIPELINE_LIBRARY_LIMITS`. Limits cover output,
-escaping, temporary materialization and transport, not process memory. An export
-failure preserves readiness and recovery and may be retried; unknown dependencies
-and pending compilation still fail explicitly. Renderer/Worker inspection forwards
-`pipelineLibraryLimits` and returns the actual `pipelineLibraryPolicy`. Consult the
-[owning contract](../../packages/rhi-webgpu/README.md#device-pipeline-library) before
-changing these bounds. A retained-live-graph export does not prove whole-route coverage.
 
 ## Resource release: destroyBuffer / destroyTexture
 
@@ -454,8 +424,8 @@ timing is not generic accepted evidence.
 - Closed RhiErrorCode authority: `packages/rhi/src/errors.ts`.
 - Capability layers and RhiCaps fields: `packages/rhi/README.md` and `packages/rhi/src/index.ts`.
 - RHI form rules (spec-aligned / opaque / math-free / dual-impl / single-wasm / naming): AGENTS.md §RHI form rules
-- Backend/WASM implementations: `packages/rhi-webgpu/src/`, `packages/rhi-wgpu/src/`, `packages/wgpu-wasm/`; build instructions: CONTRIBUTING.md, Rust toolchain.
-- RhiNull API, capabilities, bookkeeping, and mock distinction: `packages/rhi-null/README.md`; implementations: `packages/rhi-null/src/`.
+- Backend/WASM implementations: `packages/rhi-debug/src/webgpu-adapter/`, `packages/rhi-wgpu/src/`, `packages/wgpu-wasm/`; build instructions: CONTRIBUTING.md, Rust toolchain.
+- RhiNull API, capabilities, bookkeeping, and mock distinction: `packages/rhi-debug/README.md`; implementations: `packages/rhi-debug/src/null-adapter/`.
 - Declarative RHI-pure graph: [`forgeax-engine-render-pipeline`](../forgeax-engine-render-pipeline/SKILL.md); RenderGraphErrorCode: `packages/render-graph/src/errors.ts`.
 - createBindGroupLayout accepts variable-length entries. Material group-1 layouts derive from each shader's paramSchema upstream; RHI only creates the assembled descriptor. Sampler-first layout rules: [`forgeax-engine-shader`](../forgeax-engine-shader/SKILL.md).
 - Rendering/RHI diagnosis: [`forgeax-engine-rhi-debug`](../forgeax-engine-rhi-debug/SKILL.md), then [`forgeax-engine-debug`](../forgeax-engine-debug/SKILL.md) for owner-specific symptoms.

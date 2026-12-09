@@ -64,9 +64,11 @@ export async function openWorldStreamingFixture() {
       {
         streetBlock: {
           meshEntities: 12,
-          meshAssets: 1,
-          materialAssets: 1,
-          textureAssets: 1,
+          // One mesh, material and texture per entity, so no two cells share an asset and an
+          // unloaded cell has device memory of its own to give back.
+          meshAssets: 12,
+          materialAssets: 12,
+          textureAssets: 12,
           textureExtent: [32, 32],
           maskedEntities: 0,
           hierarchyDepth: 4,

@@ -74,9 +74,6 @@ const AUTHORING_ROW_FIELDS = [
   'sourceOverrides',
 ] as const;
 
-/** Generated pipeline libraries carry one bundler-hashed JSON file per build. */
-const PIPELINE_LIBRARY = /(^|\/)pipeline-library[^/]*\.json$/;
-
 type DistPlacement =
   | { readonly distribution?: 'player'; readonly outputParent?: string }
   | { readonly distribution: 'build' }
@@ -84,7 +81,7 @@ type DistPlacement =
 
 export type DistPreparationOptions = DistPlacement & {
   /**
-   * Store the catalog, shader manifest, pipeline library and Pack documents as
+   * Store the catalog, shader manifest and Pack documents as
    * zstd frames that the runtime decodes itself, so any static host serves them
    * small. Defaults to true.
    */
@@ -218,7 +215,7 @@ export async function prepareDist(
           const { path } = artifact;
           const delivered = resolve(root, path);
           const present = build || rewritten.has(path);
-          const document = documents.has(path) || PIPELINE_LIBRARY.test(path);
+          const document = documents.has(path);
           if (present && !document) return artifact;
           const original = present ? delivered : resolve(sourceRoot, path);
           if (!present) {

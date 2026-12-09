@@ -5,7 +5,7 @@
 // Plan-strategy §R-S2 / §L-2 + AGENTS.md §RHI / WebGPU "M3 engine factory
 // wiring" channels 1/2/3:
 //
-//   - channel 2 navigator.gpu probe -> dynamic import('@forgeax/engine-rhi-webgpu');
+//   - channel 2 navigator.gpu probe -> dynamic import('@forgeax/engine-rhi-debug/webgpu-adapter');
 //     wgpu wasm bundle MUST NOT be fetched on the first paint.
 //   - channel 3 wgpu wasm lazy load -> only triggers when navigator.gpu is
 //     absent (Node CLI / Tauri / older browsers). The wasm chunk is

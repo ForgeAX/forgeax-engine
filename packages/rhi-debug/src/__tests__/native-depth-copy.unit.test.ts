@@ -8,7 +8,6 @@ it.each([
   { width: 64, backendKind: 'webgpu', copySource: true, direct: true },
   { width: 3, backendKind: 'wgpu-native', copySource: true, direct: true },
   { width: 3, backendKind: 'webgpu', copySource: false, direct: false },
-  { width: 3, backendKind: 'wgpu-webgl2', copySource: true, direct: false },
   { width: 3, backendKind: 'null', copySource: true, direct: false },
 ])('routes depth readback $backendKind/$copySource/$width', async ({
   width,

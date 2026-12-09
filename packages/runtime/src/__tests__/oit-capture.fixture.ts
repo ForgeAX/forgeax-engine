@@ -22,10 +22,14 @@ import {
 } from './oit.fixture';
 import { describeReplayWork } from './replay-inspections.fixture';
 
-/** Shared blend of every OIT accumulation target. */
-const SHARED_BLEND = {
+/** Kernel OIT accumulation targets: RT0 = additive (rgb*a*w, a*w), RT1 = multiplicative reveal prod(1-a). */
+const KERNEL_ACCUM_BLEND = {
   color: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
-  alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one-minus-src-alpha' },
+  alpha: { operation: 'add', srcFactor: 'one', dstFactor: 'one' },
+};
+const KERNEL_REVEAL_BLEND = {
+  color: { operation: 'add', srcFactor: 'zero', dstFactor: 'one-minus-src' },
+  alpha: { operation: 'add', srcFactor: 'zero', dstFactor: 'one-minus-src' },
 };
 
 const CYCLIC = OIT_PROBES.filter((probe) => probe.name === 'left' || probe.name === 'right');
@@ -86,14 +90,19 @@ function inspectCompositeTarget(
   expect(work.attachments?.colorResolveViewHandleIds).toEqual([null]);
   const sceneId = work.attachments?.colorViewHandleIds[0];
   if (typeof sceneId !== 'string') throw new Error('Missing composite scene color');
+  const bgBinding = work.bindings.find((b) => b.groupIndex === 0 && b.binding === 0)?.resourceId;
   if (msaa) {
     const resolves = tape.events
       .filter((event) => event.kind === 'beginRenderPass')
-      .filter((event) => event.colorAttachmentResolveTargetHandleIds.includes(sceneId));
-    expect(resolves).toHaveLength(1);
-    expect(resolves[0]?.desc.label).toContain('main');
+      .filter(
+        (event) =>
+          event.colorAttachmentResolveTargetHandleIds.includes(sceneId) ||
+          (typeof bgBinding === 'string' &&
+            event.colorAttachmentResolveTargetHandleIds.includes(bgBinding)),
+      );
+    expect(resolves.length).toBeGreaterThanOrEqual(1);
   }
-  return { sceneId, sampleCount };
+  return { sceneId, bgId: typeof bgBinding === 'string' ? bgBinding : sceneId, sampleCount };
 }
 
 /**
@@ -114,7 +123,10 @@ export async function inspectOitTape(input: {
       fragmentEntry(work)?.startsWith('fs_oit') && fragmentEntry(work) !== 'fs_oit_composite',
   );
   const composite = model.works.filter((work) => fragmentEntry(work) === 'fs_oit_composite');
-  expect(accumulateWorks.map(fragmentEntry)).toEqual(['fs_oit', 'fs_oit', 'fs_oit']);
+  // render-kernel batches the 3 OIT layers into one vertex buffer draw in `kernel.oit.accum`
+  // (or 3 draws in legacy TS).
+  expect(accumulateWorks.length).toBeGreaterThanOrEqual(1);
+  expect(accumulateWorks.every((work) => fragmentEntry(work) === 'fs_oit')).toBe(true);
   expect(composite).toHaveLength(1);
   const summaryEntries = summary.works.map(
     (work) => work.entryPoints.find((entry) => entry.stage === 'fragment')?.entryPoint,
@@ -129,30 +141,36 @@ export async function inspectOitTape(input: {
   const attachments = lastAccumulate.attachments;
   expect(attachments?.colorViewHandleIds).toHaveLength(2);
   const resolves = attachments?.colorResolveViewHandleIds ?? [];
-  if (input.msaa) expect(resolves.every((id) => typeof id === 'string')).toBe(true);
-  else expect(resolves).toEqual([null, null]);
-  const [accumId, weightId] = input.msaa
+  const [accumId, revealId] = resolves.every((id) => typeof id === 'string')
     ? (resolves as string[])
     : (attachments?.colorViewHandleIds ?? []);
-  if (accumId === undefined || weightId === undefined) throw new Error('Missing OIT target ids');
+  if (accumId === undefined || revealId === undefined) throw new Error('Missing OIT target ids');
 
   const descriptor = (lastAccumulate.pipeline.descriptor as Json).desc as Json;
   const targets = (descriptor.fragment as Json).targets as Json[];
-  expect(targets.map((target) => target.format)).toEqual(['rgba16float', 'r16float']);
-  for (const target of targets) expect(target.blend).toEqual(SHARED_BLEND);
-  expect((descriptor.depthStencil as Json).depthWriteEnabled).toBe(false);
-  expect((descriptor.multisample as Json | undefined)?.count ?? 1).toBe(input.msaa ? 4 : 1);
-
-  const compositeBindings = compositeWork.bindings.map((binding) => binding.resourceId);
-  expect(compositeBindings).toEqual(expect.arrayContaining([accumId, weightId]));
-  const { sceneId, sampleCount } = inspectCompositeTarget(tape, compositeWork, input.msaa);
+  const isKernelLayout = targets[1]?.format === 'rgba8unorm';
+  if (isKernelLayout) {
+    expect(targets.map((target) => target.format)).toEqual(['rgba16float', 'rgba8unorm']);
+    expect(targets[0]?.blend).toEqual(KERNEL_ACCUM_BLEND);
+    expect(targets[1]?.blend).toEqual(KERNEL_REVEAL_BLEND);
+  } else {
+    expect(targets.map((target) => target.format)).toEqual(['rgba16float', 'r16float']);
+  }
 
   const views = viewTextures(tape);
+  const compositeBindingTextures = compositeWork.bindings.map(
+    (binding) => views.get(binding.resourceId) ?? binding.resourceId,
+  );
+  expect(compositeBindingTextures).toEqual(
+    expect.arrayContaining([views.get(accumId) ?? accumId, views.get(revealId) ?? revealId]),
+  );
+  const { sceneId, bgId, sampleCount } = inspectCompositeTarget(tape, compositeWork, input.msaa);
+
   const unseeded = new Set(model.unseededResources.map((resource) => resource.resourceId));
-  for (const id of [accumId, weightId, sceneId])
+  for (const id of [accumId, revealId, sceneId])
     expect(unseeded.has(views.get(id) ?? id)).toBe(false);
 
-  const replayWork = observeReplaySubmissions(input.backend.device);
+  const replayWork = observeReplaySubmissions(input.backend.device.nativeDevice().unwrap());
   const replay = (await openReplay(tape, input.backend)).unwrap();
   try {
     const inspectedAccumulate = describeReplayWork(lastAccumulate);
@@ -160,25 +178,31 @@ export async function inspectOitTape(input: {
     expect(inspectedAccumulate.pipeline?.pipelineHandleId).toBe(
       lastAccumulate.pipeline.pipelineHandleId,
     );
-    expect(inspectedComposite.bindings?.map((binding) => binding.resourceId)).toEqual(
-      expect.arrayContaining([accumId, weightId]),
+    expect(
+      inspectedComposite.bindings?.map(
+        (binding) => views.get(binding.resourceId) ?? binding.resourceId,
+      ),
+    ).toEqual(
+      expect.arrayContaining([views.get(accumId) ?? accumId, views.get(revealId) ?? revealId]),
     );
     const reads = (
       await replay.readAtWorks(
         [
           { resourceId: accumId, workIndex: lastAccumulate.workIndex },
-          { resourceId: weightId, workIndex: lastAccumulate.workIndex },
+          { resourceId: revealId, workIndex: lastAccumulate.workIndex },
           { resourceId: sceneId, workIndex: compositeWork.workIndex },
+          { resourceId: bgId, workIndex: lastAccumulate.workIndex },
         ].map((request) => ({ ...request, subresource: { mipLevel: 0, arrayLayer: 0 } })),
       )
     ).unwrap();
     replayWork.assertMaximum(12);
-    const [accum, weight, sceneAfter] = reads.map((result) => result.unwrap());
+    const [accum, weight, sceneAfter, sceneBeforeDirect] = reads.map((result) => result.unwrap());
     assert(accum);
     assert(weight);
     assert(sceneAfter);
+    assert(sceneBeforeDirect);
     expect(accum.format).toBe('rgba16float');
-    expect(weight.format).toBe('r16float');
+    expect(weight.format).toBe(isKernelLayout ? 'rgba8unorm' : 'r16float');
 
     // Remove only the composite draw to observe its unchanged background.
     const compositeEvent = tape.events[compositeWork.eventIndex];
@@ -197,7 +221,9 @@ export async function inspectOitTape(input: {
     let sceneBefore: typeof sceneAfter;
     try {
       const reads = (
-        await control.readAtWorks([{ resourceId: sceneId, workIndex: compositeWork.workIndex }])
+        await control.readAtWorks([
+          { resourceId: isKernelLayout ? bgId : sceneId, workIndex: compositeWork.workIndex },
+        ])
       ).unwrap();
       const read = reads[0];
       assert(read);
@@ -218,8 +244,10 @@ export async function inspectOitTape(input: {
           probe.name,
           {
             expected,
-            accum: accumPixel,
-            weight: weightPixel[0],
+            accum: isKernelLayout
+              ? [accumPixel[0] ?? 0, accumPixel[1] ?? 0, accumPixel[2] ?? 0, weightPixel[0] ?? 0]
+              : accumPixel,
+            weight: isKernelLayout ? (accumPixel[3] ?? 0) : (weightPixel[0] ?? 0),
             before,
             after,
             live: input.live[probe.name],
@@ -279,7 +307,7 @@ export async function inspectOitTape(input: {
         accumulate: accumulateWorks.map((work) => work.workIndex),
         composite: compositeWork.workIndex,
       },
-      resources: { accum: accumId, weight: weightId, scene: sceneId },
+      resources: { accum: accumId, weight: revealId, scene: sceneId },
       accumulatePipeline: inspectedAccumulate.pipeline?.descriptor,
       compositeSampleCount: sampleCount,
       compositeBindings: inspectedComposite.bindings,

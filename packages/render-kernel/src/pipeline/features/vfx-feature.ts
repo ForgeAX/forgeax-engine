@@ -335,7 +335,7 @@ export function createVfxKernelFeature(
     depthStencil: {
       format: 'depth32float',
       depthWriteEnabled: false,
-      depthCompare: 'less-equal',
+      depthCompare: 'greater-equal',
     },
     label: `${prefix}.render`,
   });
@@ -481,6 +481,14 @@ export function createVfxKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
     stage: options.stage ?? 'after-transparent',
+    after: ['kernel.oit'],
+    before: [
+      'kernel.volumetric-fog',
+      'kernel.water-advanced',
+      'kernel.depth-of-field',
+      'standard-light-shafts',
+      'kernel.debug-draw',
+    ],
     enabled: options.enabled ?? true,
     install(builder, targets) {
       if (targets.sceneDepth === undefined) return ok(undefined);

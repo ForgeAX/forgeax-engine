@@ -210,6 +210,17 @@ async function copyTypescript(from, to) {
 await copyTypescript(join(bindings, 'src.ts'), js);
 for (const name of [`${stem}.js`, `${stem}.d.ts`, `${stem}_bg.wasm`])
   await cp(join(wasm, name), join(js, name));
+{
+  const jsGluePath = join(js, `${stem}.js`);
+  const jsGlue = await readFile(jsGluePath, 'utf8');
+  const rewritten = jsGlue.replace(
+    `new URL('${stem}_bg.wasm', import.meta.url)`,
+    "new URL('./rapier.wasm', import.meta.url)",
+  );
+  if (rewritten === jsGlue)
+    throw new Error(`Expected wasm-bindgen default URL in ${stem}.js`);
+  await writeFile(jsGluePath, rewritten);
+}
 await writeFile(join(js, 'raw.ts'), `export * from "./${stem}.js";\n`);
 await writeFile(
   join(js, 'init.ts'),

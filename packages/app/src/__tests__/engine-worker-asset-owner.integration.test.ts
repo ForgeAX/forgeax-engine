@@ -107,6 +107,10 @@ vi.mock('@forgeax/engine-ecs', async (importOriginal) => ({
 vi.mock('../execution/source-render-worker', () => ({
   SourceRenderWorker: class {
     preloadModule() {}
+    setBootstrapStartup() {}
+    readGiDiagnostics() {
+      return undefined;
+    }
     async start() {}
     async dispose() {}
   },

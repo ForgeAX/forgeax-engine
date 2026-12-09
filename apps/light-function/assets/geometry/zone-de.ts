@@ -163,20 +163,22 @@ function buildPerimeterWalls(): MeshAsset {
     });
   }
 
-  // South perimeter wall: tall 3.85m backdrop behind Zone E (x in [-5.4, +5.4]),
-  // low 1.45m wings stopping cleanly at +/-5.4 (zero overlap with backdrop!)
-  const backdropHalfW = 5.4;
-  addWallSegment(bounds.minX, bounds.maxZ - wallT, -backdropHalfW, bounds.maxZ, wallH, {
+  // South perimeter wall: tall 3.85m backdrop behind Zone E (x in [-5.4, +5.75]),
+  // extending 0.25m behind Zone C's west edge (X=5.50) to seal the vertical seam with zero overlap,
+  // while low 1.45m wings stop cleanly at backdropWestX / backdropEastX.
+  const backdropWestX = -5.4;
+  const backdropEastX = 5.75;
+  addWallSegment(bounds.minX, bounds.maxZ - wallT, backdropWestX, bounds.maxZ, wallH, {
     nx: true,
     nz: true,
     pz: true,
   });
-  addWallSegment(backdropHalfW, bounds.maxZ - wallT, bounds.maxX, bounds.maxZ, wallH, {
+  addWallSegment(backdropEastX, bounds.maxZ - wallT, bounds.maxX, bounds.maxZ, wallH, {
     px: true,
     nz: true,
     pz: true,
   });
-  addWallSegment(-backdropHalfW, bounds.maxZ - wallT, backdropHalfW, bounds.maxZ, southH, {
+  addWallSegment(backdropWestX, bounds.maxZ - wallT, backdropEastX, bounds.maxZ, southH, {
     nx: true,
     px: true,
     nz: true,

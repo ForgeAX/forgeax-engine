@@ -87,8 +87,8 @@ export interface StandardClusterGridShape {
 
 export interface StandardClusterTransportInspection {
   readonly renderPath: 'forward' | 'deferred';
-  readonly transport: 'cluster-storage' | 'cluster-uniform-table';
-  readonly producer: 'gpu-compute' | 'cpu-fallback';
+  readonly transport: 'compute-storage' | 'cpu-storage' | 'cpu-texture';
+  readonly producer: 'gpu' | 'gpu-compute' | 'cpu';
   readonly requested: number;
   readonly admitted: number;
   readonly droppedLocalLights: number;

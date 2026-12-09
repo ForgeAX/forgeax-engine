@@ -64,9 +64,6 @@
       "path": "../rhi-debug"
     },
     {
-      "path": "../rhi-null"
-    },
-    {
       "path": "../runtime"
     },
     {

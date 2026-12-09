@@ -130,15 +130,20 @@ impl BaseDocument {
     /// request. Reconcile only moved, visible scrollers through the same range
     /// policy as programmatic scrolling before geometry and paint consume them.
     pub(crate) fn clamp_scroll_offsets_after_layout(&mut self) {
-        let targets: Vec<_> = self
-            .nodes
-            .iter()
-            .filter(|(_, node)| {
-                node.is_element() && node.scroll_position() != Point::ZERO && node.has_boxes()
-            })
-            .map(|(id, _)| ScrollTarget::Node(id))
-            .chain((self.viewport_scroll() != Point::ZERO).then_some(ScrollTarget::Viewport))
-            .collect();
+        if self.scrolled_nodes.is_empty() && self.viewport_scroll() == Point::ZERO {
+            return;
+        }
+        let mut targets = Vec::with_capacity(self.scrolled_nodes.len() + 1);
+        for &id in &self.scrolled_nodes {
+            if let Some(node) = self.nodes.get(id) {
+                if node.is_element() && node.scroll_position() != Point::ZERO && node.has_boxes() {
+                    targets.push(ScrollTarget::Node(id));
+                }
+            }
+        }
+        if self.viewport_scroll() != Point::ZERO {
+            targets.push(ScrollTarget::Viewport);
+        }
         for target in targets {
             self.scroll(
                 ScrollRequest {
@@ -391,7 +396,15 @@ impl BaseDocument {
                     node.client_width(),
                     node.client_height(),
                 );
-                self.nodes.bump_geometry_generation();
+                if offset != Point::ZERO {
+                    if !self.scrolled_nodes.contains(&node_id) {
+                        self.scrolled_nodes.push(node_id);
+                    }
+                } else if !self.scrolled_nodes.is_empty() {
+                    self.scrolled_nodes.retain(|&id| id != node_id);
+                }
+                self.bump_geometry_version_ancestors(node_id);
+                self.bump_paint_version_ancestors(node_id);
                 let event = BlitzScrollEvent {
                     scroll_top: offset.y,
                     scroll_left: offset.x,

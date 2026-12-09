@@ -231,14 +231,19 @@ export function createRenderSourceState(world: World, additional: readonly Compo
 /** The same World-owned source vocabulary used by ordinary and staged extraction. */
 export function renderSourceComponents(world: World) {
   const skin = (world.components.resolve(Skin.name) as typeof Skin | undefined) ?? Skin;
-  return RENDERABLE_SOURCE_COMPONENTS.map((component) => (component === Skin ? skin : component));
+  const terrain = (world.components.resolve(Terrain.name) as typeof Terrain | undefined) ?? Terrain;
+  return RENDERABLE_SOURCE_COMPONENTS.map((component) =>
+    component === Skin ? skin : component === Terrain ? terrain : component,
+  );
 }
 
 function createRenderSourceLayout(world: World) {
+  const terrainComp =
+    (world.components.resolve(Terrain.name) as typeof Terrain | undefined) ?? Terrain;
   return createArchetypeReader(world, (has) => {
     const tilemap = has(Tilemap),
       glyph = has(GlyphText),
-      terrain = has(Terrain);
+      terrain = has(terrainComp);
     const transform = has(Transform);
     const water = has(WaterBodyInstance);
     const derived = tilemap || glyph || terrain || water;

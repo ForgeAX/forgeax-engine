@@ -153,7 +153,7 @@ fn referencePoint(lightPos: vec3<f32>, radiance: vec3<f32>, worldPos: vec3<f32>,
   let ms = prepareDirectSpecularView(alpha, max(nv, 1e-5), f0, false);
   let positiveNL = max(nl, 0.0);
   let specular = d_ggx(terms.x, alpha) * v_smith(ms.nDotV, positiveNL, alpha) * f_schlick(terms.y, f0)
-    + directMultiScatterFromView(ms, positiveNL, f0, false);
+    * (vec3<f32>(1.0) + directMultiScatterFromView(ms, positiveNL, f0, false));
   let brdf = (1.0 - 0.3) * baseColor / 3.14159265 + specular;
   return brdf * radiance * max(nl, 0.0) * evalDistanceAttenuation(dSquared, 0.01, 2.0, 1e-4);
 }

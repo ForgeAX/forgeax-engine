@@ -4,12 +4,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { AssetGuid, PackageId } from '@forgeax/engine-pack';
 import type { startVitest as StartVitestFn } from 'vitest/node';
-import {
-  createZip,
-  GAME_PACKAGE_DOCUMENT_PATHS,
-  publishChecksummedFile,
-  readGamePackageDocuments,
-} from './archive.js';
+import { createZip, publishChecksummedFile, readGamePackageDocuments } from './archive.js';
 import type { PluginSourceInventory } from './build/plugin-assets.js';
 import { prepareDist, retainPlayerDist } from './delivery-dist.js';
 import { readDeliverySource, verifyDeliverySource } from './delivery-identity.js';
@@ -197,7 +192,7 @@ export async function packageCommand(
       archive,
       files: player.manifest.artifacts.length,
       bundles: player.bundles,
-      documents: [...GAME_PACKAGE_DOCUMENT_PATHS],
+      documents: packageDocuments.value.map((entry) => entry.path),
       checksumPath,
       distManifestSha256,
       source,

@@ -1,117 +1,158 @@
-// Screen-Space Sun Light Shafts (God Rays) KernelRenderFeature on KernelRenderGraph:
-//   - Projects the primary directional light sun into screen UV space.
-//   - Leaves pixels beyond `falloffRadius` (in screen-height units) strictly unchanged.
-//   - Inside `falloffRadius`, performs radial occlusion-weighted sky marching toward the
-//     projected sun using Forward-Z [0, 1] `sceneDepth` (`sampleCount: 1` or `4`) and
-//     adds quadratic-falloff linear HDR shaft radiance before tonemap/bloom.
+// Screen-Space Sun Light Shafts (4-Pass Unreal Engine Directional-Light Light Shaft Bloom
+// + GPU Gems 3 ch. 13 Cascaded Geometric Radial Blur) on KernelRenderGraph:
+//   - Single WGSL authority: consumes `LIGHT_SHAFTS_MASK_WGSL`, `LIGHT_SHAFTS_MASK_MSAA_WGSL`,
+//     `LIGHT_SHAFTS_BLUR_WGSL` (`fs_fine` & `fs_coarse`), and `LIGHT_SHAFTS_COMPOSITE_WGSL`
+//     from `@forgeax/engine-shader` (`packages/shader/src/light-shafts.wgsl`).
+//   - Pass 1 (`standard-light-shafts-mask`, ceil-half `rgba16float`): thresholded unoccluded
+//     scene luminance within `0.2` screen heights of the projected sun (2x2 depth footprint;
+//     4-sample average under 4x MSAA).
+//   - Pass 2 (`standard-light-shafts-fine`, ceil-half `rgba16float`): geometric radial blur
+//     covering `1/samples` of the coarse log-distance range with temporal IGN jitter.
+//   - Pass 3 (`standard-light-shafts-blur`, ceil-half `rgba16float`): coarse geometric radial
+//     blur tiling `samples^2` taps over pixel-to-sun with quadratic falloff `(1 - d/radius)^2`.
+//   - Pass 4 (`standard-light-shafts`, full-res HDR): bilinear upsample * tint * intensity * fade
+//     added to linear HDR scene color (pixels past `falloffRadius` stay unchanged).
 // Executes identically across Dawn WebGPU, Native Rust wgpu, and Browser WebGL2 WASM.
 
-import type { KernelAssetApi } from '../../contract.js';
+import {
+  LIGHT_SHAFTS_BLUR_WGSL,
+  LIGHT_SHAFTS_COMPOSITE_WGSL,
+  LIGHT_SHAFTS_MASK_MSAA_WGSL,
+  LIGHT_SHAFTS_MASK_WGSL,
+} from '@forgeax/engine-shader';
+import type { KernelAssetApi, KernelOwnedAssetApi } from '../../contract.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
 import type { KernelRenderFeature, KernelRenderFeatureStage } from '../../graph/types.js';
-import type { BindingSetId, ShaderProgramId } from '../../handles.js';
+import type { BindingSetId, SamplerId, ShaderProgramId } from '../../handles.js';
 import { kernelMat4Invert } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 
-function buildLightShaftsWgsl(msaa: boolean): string {
-  const depthDecl = msaa
-    ? '@group(0) @binding(2) var t_depth: texture_depth_multisampled_2d;'
-    : '@group(0) @binding(2) var t_depth: texture_depth_2d;';
-  const loadDepth = msaa ? 'textureLoad(t_depth, px, 0)' : 'textureLoad(t_depth, px, 0)';
+export const LIGHT_SHAFTS_MASK_PASS = 'standard-light-shafts-mask';
+export const LIGHT_SHAFTS_FINE_PASS = 'standard-light-shafts-fine';
+export const LIGHT_SHAFTS_BLUR_PASS = 'standard-light-shafts-blur';
+export const LIGHT_SHAFTS_COMPOSITE_PASS = 'standard-light-shafts';
+export const LIGHT_SHAFTS_PASS_NAMES = Object.freeze([
+  LIGHT_SHAFTS_MASK_PASS,
+  LIGHT_SHAFTS_FINE_PASS,
+  LIGHT_SHAFTS_BLUR_PASS,
+  LIGHT_SHAFTS_COMPOSITE_PASS,
+] as const);
 
-  return /* wgsl */ `
-struct LightShaftsUniforms {
-  inv_view_proj: mat4x4<f32>,
-  // x: sunU, y: sunV, z: aspect (w/h), w: active_and_visible (0|1)
-  sun_uv: vec4<f32>,
-  // x: intensity, y: threshold, z: maxBrightness, w: falloffRadius
-  params0: vec4<f32>,
-  // x: occlusionDepthRange, y: samples, z: width, w: height
-  params1: vec4<f32>,
-  // xyz: tint, w: pad
-  tint: vec4<f32>,
-  // xyz: camPos, w: pad
-  cam_pos: vec4<f32>,
-};
+export const LIGHT_SHAFTS_PARAMS_BYTES = 64;
 
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
+/** Cosine between view forward and the sun below which shafts are fully faded. */
+const ANGLE_FADE_COSINE = 0.34;
+/** NDC distance past the screen edge where an off-screen sun fades out. */
+const OFFSCREEN_FADE_NDC = 1;
 
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
+const at = (values: ArrayLike<number>, index: number): number => values[index] ?? 0;
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
 }
 
-@group(0) @binding(0) var<uniform> u: LightShaftsUniforms;
-@group(0) @binding(1) var t_color: texture_2d<f32>;
-${depthDecl}
-
-fn is_unoccluded(uv: vec2<f32>, dim: vec2<i32>) -> bool {
-  let px = clamp(vec2<i32>(uv * vec2<f32>(dim)), vec2<i32>(0), dim - vec2<i32>(1));
-  let d = ${loadDepth};
-  if (d >= 0.9995) {
-    return true;
-  }
-  let ndc = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
-  let wp = u.inv_view_proj * ndc;
-  if (abs(wp.w) <= 1e-6) {
-    return true;
-  }
-  let dist = length(wp.xyz / wp.w - u.cam_pos.xyz);
-  return dist >= u.params1.x;
+/** Mask and both radial passes run at ceil-half of the internal render extent. */
+export function lightShaftsMaskSize(internal: {
+  readonly width: number;
+  readonly height: number;
+}): { readonly width: number; readonly height: number } {
+  return {
+    width: Math.max(1, Math.ceil(internal.width / 2)),
+    height: Math.max(1, Math.ceil(internal.height / 2)),
+  };
 }
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let dim = vec2<i32>(textureDimensions(t_color));
-  let px = clamp(vec2<i32>(in.uv * vec2<f32>(dim)), vec2<i32>(0), dim - vec2<i32>(1));
-  let base = textureLoad(t_color, px, 0);
-  if (u.sun_uv.w < 0.5 || u.params0.x <= 0.0 || u.params0.z <= 0.0) {
-    return base;
-  }
-
-  let delta = vec2<f32>((in.uv.x - u.sun_uv.x) * u.sun_uv.z, in.uv.y - u.sun_uv.y);
-  let dist = length(delta);
-  let radius = max(u.params0.w, 0.05);
-  if (dist >= radius) {
-    return base;
-  }
-
-  let taps = clamp(i32(u.params1.y + 0.5), 4, 64);
-  let inv_taps = 1.0 / f32(taps);
-  var accum = vec3<f32>(0.0);
-  var weight_sum = 0.0;
-  var decay = 1.0;
-
-  for (var i = 0; i < 64; i = i + 1) {
-    if (i >= taps) {
-      break;
-    }
-    let t = (f32(i) + 0.5) * inv_taps;
-    let tap_uv = mix(in.uv, u.sun_uv.xy, t * 0.85);
-    if (tap_uv.x >= 0.0 && tap_uv.x <= 1.0 && tap_uv.y >= 0.0 && tap_uv.y <= 1.0) {
-      if (is_unoccluded(tap_uv, dim)) {
-        let tap_px = clamp(vec2<i32>(tap_uv * vec2<f32>(dim)), vec2<i32>(0), dim - vec2<i32>(1));
-        let tap_col = textureLoad(t_color, tap_px, 0).rgb;
-        let lum = dot(tap_col, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let excess = min(max(lum - u.params0.y, 0.0), u.params0.z);
-        let scale = select(0.0, excess / max(lum, 1e-4), lum > 1e-4);
-        accum = accum + tap_col * scale * decay;
-      }
-      weight_sum = weight_sum + decay;
-    }
-    decay = decay * 0.94;
-  }
-
-  let falloff_t = 1.0 - dist / radius;
-  let radial = falloff_t * falloff_t;
-  let shaft = (accum / max(weight_sum, 1e-4)) * radial * u.params0.x * u.tint.rgb;
-  return vec4<f32>(base.rgb + shaft, base.a);
+/**
+ * Project a directional light (outgoing `direction`, so the sun lies along
+ * `-direction`) through a column-major view-projection as a point at infinity.
+ * `cameraWorld` is the camera's world matrix; its -Z column is the view forward.
+ * Writes `[u, v, fade]` at `out[offset]`: screen UV (origin top-left) and
+ * view-angle fade times off-screen fade in `[0, 1]`. Behind the view,
+ * orthographic views (`w = 0`), and a zero direction write `[0.5, 0.5, 0]`.
+ */
+export function projectLightShaftSun(
+  viewProjection: ArrayLike<number>,
+  cameraWorld: ArrayLike<number>,
+  direction: ArrayLike<number>,
+  out: { [index: number]: number },
+  offset = 0,
+): void {
+  out[offset] = 0.5;
+  out[offset + 1] = 0.5;
+  out[offset + 2] = 0;
+  const length = Math.hypot(at(direction, 0), at(direction, 1), at(direction, 2));
+  if (!(length > 0)) return;
+  const sx = -at(direction, 0) / length;
+  const sy = -at(direction, 1) / length;
+  const sz = -at(direction, 2) / length;
+  const row = (r: number) =>
+    at(viewProjection, r) * sx + at(viewProjection, 4 + r) * sy + at(viewProjection, 8 + r) * sz;
+  const clipX = row(0);
+  const clipY = row(1);
+  const clipW = row(3);
+  const fx = -at(cameraWorld, 8);
+  const fy = -at(cameraWorld, 9);
+  const fz = -at(cameraWorld, 10);
+  const forward = Math.hypot(fx, fy, fz);
+  const cosine = forward > 0 ? (fx * sx + fy * sy + fz * sz) / forward : 0;
+  if (!(clipW > 1e-6) || !(cosine > 0)) return;
+  const ndcX = clipX / clipW;
+  const ndcY = clipY / clipW;
+  const outside = Math.max(Math.abs(ndcX), Math.abs(ndcY)) - 1;
+  out[offset] = ndcX * 0.5 + 0.5;
+  out[offset + 1] = 0.5 - ndcY * 0.5;
+  out[offset + 2] =
+    smoothstep(0, ANGLE_FADE_COSINE, cosine) * (1 - smoothstep(0, OFFSCREEN_FADE_NDC, outside));
 }
-`;
+
+export interface LightShaftsParamsSnapshot {
+  readonly intensity: number;
+  readonly threshold: number;
+  readonly maxBrightness: number;
+  readonly falloffRadius: number;
+  readonly occlusionDepthRange: number;
+  readonly samples: number;
+  readonly tint: readonly [number, number, number];
+}
+
+export interface LightShaftsFrameInput {
+  readonly viewProjection: ArrayLike<number>;
+  readonly cameraWorld: ArrayLike<number>;
+  /** Outgoing light direction (`-towardSun`). */
+  readonly lightDirection: ArrayLike<number>;
+  /** Directional light intensity; 0 (no sun) fades the shafts out. */
+  readonly lightIntensity: number;
+  readonly near: number;
+  readonly far: number;
+  readonly width: number;
+  readonly height: number;
+  readonly temporalFrameIndex: number;
+}
+
+/** Pack the one 64-byte parameter block shared by mask, fine blur, coarse blur and composite. */
+export function packLightShaftsParams(
+  shafts: LightShaftsParamsSnapshot,
+  frame: LightShaftsFrameInput,
+  out: Float32Array,
+): Float32Array {
+  projectLightShaftSun(frame.viewProjection, frame.cameraWorld, frame.lightDirection, out, 0);
+  if (!(frame.lightIntensity > 0)) out[2] = 0;
+  const fade = out[2] ?? 0;
+  out[3] = frame.width / Math.max(1, frame.height);
+  out[4] = shafts.threshold;
+  out[5] = shafts.maxBrightness;
+  out[6] = shafts.samples;
+  out[7] = frame.temporalFrameIndex % 64;
+  for (let channel = 0; channel < 3; channel += 1) {
+    out[8 + channel] = (shafts.tint[channel] ?? 0) * shafts.intensity * fade;
+  }
+  out[11] = shafts.falloffRadius;
+  out[12] = frame.near;
+  out[13] = frame.far;
+  out[14] = shafts.occlusionDepthRange;
+  out[15] = 0;
+  return out;
 }
 
 export interface LightShaftsKernelFeatureOptions {
@@ -125,6 +166,8 @@ export interface LightShaftsRuntimeParams {
   readonly active: boolean;
   /** Normalized direction TOWARD the sun (`-DirectionalLight.direction`). */
   readonly towardSun?: readonly [number, number, number] | undefined;
+  /** Directional light intensity (<= 0 fades shafts out; defaults to 1 when active). */
+  readonly lightIntensity?: number | undefined;
   readonly intensity?: number | undefined;
   readonly threshold?: number | undefined;
   readonly maxBrightness?: number | undefined;
@@ -132,6 +175,9 @@ export interface LightShaftsRuntimeParams {
   readonly occlusionDepthRange?: number | undefined;
   readonly samples?: number | undefined;
   readonly tint?: readonly [number, number, number] | undefined;
+  readonly near?: number | undefined;
+  readonly far?: number | undefined;
+  readonly temporalFrameIndex?: number | undefined;
 }
 
 export interface LightShaftsKernelFeatureHandle {
@@ -142,45 +188,119 @@ export interface LightShaftsKernelFeatureHandle {
 }
 
 /**
- * Creates a Screen-Space Sun Light Shafts `KernelRenderFeature` over `KernelRenderGraph`.
- * Defaults to feature/pass name `'standard-light-shafts'` for runtime contract parity.
+ * Creates the canonical 4-pass Screen-Space Sun Light Shafts `KernelRenderFeature`
+ * over `KernelRenderGraph`. Defaults to feature name `'standard-light-shafts'`.
  */
 export function createLightShaftsKernelFeature(
-  assets: KernelAssetApi,
+  assets: KernelAssetApi & KernelOwnedAssetApi,
   options: LightShaftsKernelFeatureOptions = {},
 ): Result<LightShaftsKernelFeatureHandle, KernelError> {
   const hdrFormat = options.hdrFormat ?? 'rgba16float';
-  const featureName = options.name ?? 'standard-light-shafts';
+  const featureName = options.name ?? LIGHT_SHAFTS_COMPOSITE_PASS;
+  const maskPassName =
+    featureName === LIGHT_SHAFTS_COMPOSITE_PASS ? LIGHT_SHAFTS_MASK_PASS : `${featureName}-mask`;
+  const finePassName =
+    featureName === LIGHT_SHAFTS_COMPOSITE_PASS ? LIGHT_SHAFTS_FINE_PASS : `${featureName}-fine`;
+  const blurPassName =
+    featureName === LIGHT_SHAFTS_COMPOSITE_PASS ? LIGHT_SHAFTS_BLUR_PASS : `${featureName}-blur`;
 
-  const shaderRes = assets.registerShaderProgram({
-    code: buildLightShaftsWgsl(false),
+  const samplerRes = assets.createSampler({
+    minFilter: 'linear',
+    magFilter: 'linear',
+    mipmapFilter: 'nearest',
+    addressModeU: 'clamp-to-edge',
+    addressModeV: 'clamp-to-edge',
+    label: `${featureName}.linear-sampler`,
+  });
+  if (!samplerRes.ok) return samplerRes;
+  const linearSampler: SamplerId = samplerRes.value;
+
+  const createdShaders: ShaderProgramId[] = [];
+  const cleanup = () => {
+    for (const id of createdShaders) assets.destroyShaderProgram(id);
+    assets.destroySampler(linearSampler);
+  };
+
+  const maskRes = assets.registerShaderProgram({
+    code: LIGHT_SHAFTS_MASK_WGSL,
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: `${featureName}.pass`,
+    colorFormats: ['rgba16float'],
+    label: `${maskPassName}.1x`,
   });
-  if (!shaderRes.ok) return shaderRes;
-
-  const msaaShaderRes = assets.registerShaderProgram({
-    code: buildLightShaftsWgsl(true),
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: `${featureName}.pass.msaa`,
-  });
-  if (!msaaShaderRes.ok) {
-    assets.destroyShaderProgram(shaderRes.value);
-    return msaaShaderRes;
+  if (!maskRes.ok) {
+    cleanup();
+    return maskRes;
   }
+  createdShaders.push(maskRes.value);
 
-  const passShader: ShaderProgramId = shaderRes.value;
-  const passMsaaShader: ShaderProgramId = msaaShaderRes.value;
+  const maskMsaaRes = assets.registerShaderProgram({
+    code: LIGHT_SHAFTS_MASK_MSAA_WGSL,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_main',
+    layoutFamilyId: 0,
+    colorFormats: ['rgba16float'],
+    label: `${maskPassName}.msaa`,
+  });
+  if (!maskMsaaRes.ok) {
+    cleanup();
+    return maskMsaaRes;
+  }
+  createdShaders.push(maskMsaaRes.value);
+
+  const fineRes = assets.registerShaderProgram({
+    code: LIGHT_SHAFTS_BLUR_WGSL,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_fine',
+    layoutFamilyId: 0,
+    colorFormats: ['rgba16float'],
+    label: finePassName,
+  });
+  if (!fineRes.ok) {
+    cleanup();
+    return fineRes;
+  }
+  createdShaders.push(fineRes.value);
+
+  const coarseRes = assets.registerShaderProgram({
+    code: LIGHT_SHAFTS_BLUR_WGSL,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_coarse',
+    layoutFamilyId: 0,
+    colorFormats: ['rgba16float'],
+    label: blurPassName,
+  });
+  if (!coarseRes.ok) {
+    cleanup();
+    return coarseRes;
+  }
+  createdShaders.push(coarseRes.value);
+
+  const compRes = assets.registerShaderProgram({
+    code: LIGHT_SHAFTS_COMPOSITE_WGSL,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_main',
+    layoutFamilyId: 0,
+    colorFormats: [hdrFormat],
+    label: featureName,
+  });
+  if (!compRes.ok) {
+    cleanup();
+    return compRes;
+  }
+  createdShaders.push(compRes.value);
+
+  const maskShader: ShaderProgramId = maskRes.value;
+  const maskMsaaShader: ShaderProgramId = maskMsaaRes.value;
+  const fineShader: ShaderProgramId = fineRes.value;
+  const coarseShader: ShaderProgramId = coarseRes.value;
+  const compShader: ShaderProgramId = compRes.value;
 
   const state = {
     active: options.enabled ?? true,
     towardSun: [-0.35, 0.3, -0.89] as [number, number, number],
+    lightIntensity: 1.0,
     intensity: 2.0,
     threshold: 0.1,
     maxBrightness: 1.0,
@@ -188,90 +308,175 @@ export function createLightShaftsKernelFeature(
     occlusionDepthRange: 1000.0,
     samples: 16,
     tint: [1, 1, 1] as [number, number, number],
+    near: undefined as number | undefined,
+    far: undefined as number | undefined,
+    temporalFrameIndex: undefined as number | undefined,
   };
 
-  // 16 (invViewProj) + 5 * 4 = 36 floats = 144 bytes (16-byte aligned).
-  const uboF32 = new Float32Array(36);
+  // 16 floats = 64 bytes (`LightShaftsParams`).
+  const uboF32 = new Float32Array(LIGHT_SHAFTS_PARAMS_BYTES / 4);
   const uboBytes = new Uint8Array(uboF32.buffer);
-  const invVpScratch = new Float32Array(16);
+  const camWorldScratch = new Float32Array(16);
+  const outgoingDirScratch = new Float32Array(3);
+  let frameCounter = 0;
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: featureName,
     stage: options.stage ?? 'after-transparent',
+    // Samples `sceneColor` and writes `${featureName}.output`.
+    samplesSceneColorOnly: true,
+    after: [
+      'kernel.oit',
+      'kernel.vfx',
+      'kernel.volumetric-fog',
+      'kernel.water-advanced',
+      'kernel.depth-of-field',
+    ],
+    before: ['kernel.debug-draw'],
     enabled: options.enabled ?? true,
     install(builder, targets) {
-      const depthView = targets.sceneDepth;
-      if (depthView === undefined) return ok(undefined);
+      if (targets.sceneDepth === undefined) return ok(undefined);
+      const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
       const srcColor = targets.currentColor ?? targets.sceneColor;
+
+      const maskTexRes = builder.createTexture(`${maskPassName}.tex`, {
+        format: 'rgba16float',
+        scale: 0.5,
+      });
+      if (!maskTexRes.ok) return maskTexRes;
+      const fineTexRes = builder.createTexture(`${finePassName}.tex`, {
+        format: 'rgba16float',
+        scale: 0.5,
+      });
+      if (!fineTexRes.ok) return fineTexRes;
+      const blurTexRes = builder.createTexture(`${blurPassName}.tex`, {
+        format: 'rgba16float',
+        scale: 0.5,
+      });
+      if (!blurTexRes.ok) return blurTexRes;
       const outRes = builder.createTexture(`${featureName}.output`, { format: hdrFormat });
       if (!outRes.ok) return outRes;
 
-      let bgId = 0;
-      const passRes = builder.addRasterPass(featureName, {
+      const maskTex = maskTexRes.value;
+      const fineTex = fineTexRes.value;
+      const blurTex = blurTexRes.value;
+      const outTex = outRes.value;
+
+      let uboSliceOffset = 0;
+      let uboSliceLength = LIGHT_SHAFTS_PARAMS_BYTES;
+      let maskBg = 0;
+      let fineBg = 0;
+      let blurBg = 0;
+      let compBg = 0;
+
+      const passMask = builder.addRasterPass(maskPassName, {
         reads: [srcColor, depthView],
         colorAttachments: [
-          { target: outRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+          { target: maskTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
         ],
         prepare: (frame, res) => {
-          const vp = frame.camera.viewProj;
-          kernelMat4Invert(vp, invVpScratch);
-          uboF32.set(invVpScratch, 0);
-
-          const cx = frame.camera.position[0];
-          const cy = frame.camera.position[1];
-          const cz = frame.camera.position[2];
-          const sx = cx + state.towardSun[0] * 1000;
-          const sy = cy + state.towardSun[1] * 1000;
-          const sz = cz + state.towardSun[2] * 1000;
-          const clipX =
-            Number(vp[0]) * sx + Number(vp[4]) * sy + Number(vp[8]) * sz + Number(vp[12]);
-          const clipY =
-            Number(vp[1]) * sx + Number(vp[5]) * sy + Number(vp[9]) * sz + Number(vp[13]);
-          const clipW =
-            Number(vp[3]) * sx + Number(vp[7]) * sy + Number(vp[11]) * sz + Number(vp[15]);
-          const visible = state.active && clipW > 1e-4;
-          const sunU = visible ? 0.5 + 0.5 * (clipX / clipW) : -10;
-          const sunV = visible ? 0.5 - 0.5 * (clipY / clipW) : -10;
-          const aspect = Math.max(frame.width, 1) / Math.max(frame.height, 1);
-
-          uboF32[16] = sunU;
-          uboF32[17] = sunV;
-          uboF32[18] = aspect;
-          uboF32[19] = visible ? 1.0 : 0.0;
-          uboF32[20] = state.intensity;
-          uboF32[21] = state.threshold;
-          uboF32[22] = state.maxBrightness;
-          uboF32[23] = state.falloffRadius;
-          uboF32[24] = state.occlusionDepthRange;
-          uboF32[25] = state.samples;
-          uboF32[26] = frame.width;
-          uboF32[27] = frame.height;
-          uboF32[28] = state.tint[0];
-          uboF32[29] = state.tint[1];
-          uboF32[30] = state.tint[2];
-          uboF32[31] = 0;
-          uboF32[32] = cx;
-          uboF32[33] = cy;
-          uboF32[34] = cz;
-          uboF32[35] = 0;
-
+          if (frame.camera.view !== undefined) {
+            kernelMat4Invert(frame.camera.view, camWorldScratch);
+          } else {
+            camWorldScratch.fill(0);
+            camWorldScratch[0] = camWorldScratch[5] = camWorldScratch[10] = camWorldScratch[15] = 1;
+          }
+          outgoingDirScratch[0] = -state.towardSun[0];
+          outgoingDirScratch[1] = -state.towardSun[1];
+          outgoingDirScratch[2] = -state.towardSun[2];
+          const temporalIdx = state.temporalFrameIndex ?? frameCounter;
+          frameCounter = (frameCounter + 1) & 0x3f;
+          packLightShaftsParams(
+            state,
+            {
+              viewProjection: frame.camera.viewProj,
+              cameraWorld: camWorldScratch,
+              lightDirection: outgoingDirScratch,
+              lightIntensity: state.active ? state.lightIntensity : 0,
+              near: state.near ?? frame.camera.near ?? 0.1,
+              far: state.far ?? frame.camera.far ?? 1000,
+              width: frame.width,
+              height: frame.height,
+              temporalFrameIndex: temporalIdx,
+            },
+            uboF32,
+          );
           const slice = res.writeUniform(uboBytes);
+          uboSliceOffset = slice.offset;
+          uboSliceLength = slice.length;
+
           const b = res.beginBindingSet();
-          b.bindUniformSlice(0, slice.offset, slice.length);
-          res.bindTexture(b, 1, srcColor);
-          res.bindTexture(b, 2, depthView);
-          bgId = b.finish();
+          res.bindTexture(b, 0, srcColor);
+          b.bindSampler(1, linearSampler);
+          b.bindUniformSlice(2, uboSliceOffset, uboSliceLength);
+          res.bindTexture(b, 3, depthView);
+          maskBg = b.finish();
         },
         encode: (pass, frame) => {
           pass.drawFullscreen(
-            frame.sampleCount === 4 ? passMsaaShader : passShader,
-            bgId as BindingSetId,
+            frame.sampleCount === 4 ? maskMsaaShader : maskShader,
+            maskBg as BindingSetId,
           );
         },
       });
-      if (!passRes.ok) return passRes;
+      if (!passMask.ok) return passMask;
 
-      targets.setCurrentColor?.(outRes.value);
+      const passFine = builder.addRasterPass(finePassName, {
+        reads: [maskTex],
+        colorAttachments: [
+          { target: fineTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+        ],
+        prepare: (_frame, res) => {
+          const b = res.beginBindingSet();
+          res.bindTexture(b, 0, maskTex);
+          b.bindSampler(1, linearSampler);
+          b.bindUniformSlice(2, uboSliceOffset, uboSliceLength);
+          fineBg = b.finish();
+        },
+        encode: (pass) => {
+          pass.drawFullscreen(fineShader, fineBg as BindingSetId);
+        },
+      });
+      if (!passFine.ok) return passFine;
+
+      const passBlur = builder.addRasterPass(blurPassName, {
+        reads: [fineTex],
+        colorAttachments: [
+          { target: blurTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+        ],
+        prepare: (_frame, res) => {
+          const b = res.beginBindingSet();
+          res.bindTexture(b, 0, fineTex);
+          b.bindSampler(1, linearSampler);
+          b.bindUniformSlice(2, uboSliceOffset, uboSliceLength);
+          blurBg = b.finish();
+        },
+        encode: (pass) => {
+          pass.drawFullscreen(coarseShader, blurBg as BindingSetId);
+        },
+      });
+      if (!passBlur.ok) return passBlur;
+
+      const passComp = builder.addRasterPass(featureName, {
+        reads: [srcColor, blurTex],
+        colorAttachments: [
+          { target: outTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+        ],
+        prepare: (_frame, res) => {
+          const b = res.beginBindingSet();
+          res.bindTexture(b, 0, srcColor);
+          b.bindSampler(1, linearSampler);
+          b.bindUniformSlice(2, uboSliceOffset, uboSliceLength);
+          res.bindTexture(b, 3, blurTex);
+          compBg = b.finish();
+        },
+        encode: (pass) => {
+          pass.drawFullscreen(compShader, compBg as BindingSetId);
+        },
+      });
+      if (!passComp.ok) return passComp;
+
+      targets.setCurrentColor?.(outTex);
       return ok(undefined);
     },
   };
@@ -289,6 +494,7 @@ export function createLightShaftsKernelFeature(
           params.towardSun[2] / len,
         ];
       }
+      if (params.lightIntensity !== undefined) state.lightIntensity = params.lightIntensity;
       if (params.intensity !== undefined) state.intensity = params.intensity;
       if (params.threshold !== undefined) state.threshold = params.threshold;
       if (params.maxBrightness !== undefined) state.maxBrightness = params.maxBrightness;
@@ -300,10 +506,14 @@ export function createLightShaftsKernelFeature(
       if (params.tint !== undefined) {
         state.tint = [params.tint[0], params.tint[1], params.tint[2]];
       }
+      if (params.near !== undefined) state.near = params.near;
+      if (params.far !== undefined) state.far = params.far;
+      if (params.temporalFrameIndex !== undefined) {
+        state.temporalFrameIndex = params.temporalFrameIndex;
+      }
     },
     dispose() {
-      assets.destroyShaderProgram(passShader);
-      assets.destroyShaderProgram(passMsaaShader);
+      cleanup();
     },
   });
 }

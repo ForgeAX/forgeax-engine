@@ -1,3 +1,8 @@
+import {
+  HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL,
+  HDRP_SSAO_DEPTH_CALC_MSAA_WGSL,
+  HDRP_SSAO_DEPTH_CALC_WGSL,
+} from '@forgeax/engine-shader';
 import { describe, expect, it } from 'vitest';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import {
@@ -14,9 +19,9 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
   packViewUnprojectParams,
-  WGSL_KERNEL_SSAO,
-  WGSL_KERNEL_SSAO_MSAA,
+  TemporalHistoryPool,
 } from '../index.js';
+import { WGSL_KERNEL_SSAO_FULL_DEPTH } from '../pipeline/shaders.js';
 
 async function renderOverhangCornerGtao(opts: {
   readonly normalEncoding: GtaoNormalEncoding;
@@ -233,18 +238,24 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
       expect(wgsl).not.toContain('reconstruct_view_pos(uv1, d1)');
       expect(wgsl).not.toContain('reconstruct_view_pos(uv2, d2)');
     }
-    for (const ssao of [WGSL_KERNEL_SSAO, WGSL_KERNEL_SSAO_MSAA]) {
-      expect(ssao).toContain('inv_device_z_to_view_z: vec4<f32>');
-      expect(ssao).toContain('screen_to_view: vec4<f32>');
-      expect(ssao).toContain('let uv0 = (vec2<f32>(px) + 0.5) * inv_dims;');
-      expect(ssao).toContain('let p0 = view_pos_from_depth(uv0, d0);');
-      expect(ssao).toContain('if (raw_screen_rad_px < 1.0)');
-      expect(ssao).toContain('if (any(suv < vec2<f32>(0.0)) || any(suv >= vec2<f32>(1.0)))');
-      expect(ssao).toContain('if (all(spx == px))');
+    for (const ssao of [HDRP_SSAO_DEPTH_CALC_WGSL, HDRP_SSAO_DEPTH_CALC_MSAA_WGSL]) {
+      expect(ssao).toContain('let position = aoViewPosition(gtaoTexelUv(pixel), depth);');
       expect(ssao).toContain(
-        'let sp = view_pos_from_depth((vec2<f32>(spx) + 0.5) * inv_dims, sd);',
+        'let snappedUv = (vec2<f32>(samplePixel) + 0.5) / vec2<f32>(dimensions);',
       );
     }
+    expect(WGSL_KERNEL_SSAO_FULL_DEPTH).toContain('inv_device_z_to_view_z: vec4<f32>');
+    expect(WGSL_KERNEL_SSAO_FULL_DEPTH).toContain('screen_to_view: vec4<f32>');
+    expect(WGSL_KERNEL_SSAO_FULL_DEPTH).toContain('let uv0 = (vec2<f32>(px) + 0.5) * inv_dims;');
+    expect(WGSL_KERNEL_SSAO_FULL_DEPTH).toContain('let p0 = view_pos_from_depth(uv0, d0);');
+    expect(WGSL_KERNEL_SSAO_FULL_DEPTH).toContain('if (raw_screen_rad_px < 1.0)');
+    expect(WGSL_KERNEL_SSAO_FULL_DEPTH).toContain(
+      'if (any(suv < vec2<f32>(0.0)) || any(suv >= vec2<f32>(1.0)))',
+    );
+    expect(WGSL_KERNEL_SSAO_FULL_DEPTH).toContain('if (all(spx == px))');
+    expect(HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL).toContain(
+      'let centerUv = (vec2f(pixel) + 0.5) / vec2f(sceneSize);',
+    );
   });
 
   it('precomputes accurate f32 view-space reconstruction for Forward-Z, Reverse-Z, jittered perspective, and orthographic projections', () => {
@@ -674,5 +685,217 @@ describe('GTAO normal encoding unpack and independent radius/thickness gating', 
     expect(denoiseV).toContain('let expected_z = c_z + offsets[i] * slope;');
     expect(denoiseV).toContain('var gtao_history: texture_2d<f32>;');
     expect(denoiseV).toContain('if (edge_w > 0.15)');
+  });
+
+  it('skips depth-normal reconstruction when G-Buffer normals exist and executes half-res temporal GTAO across frames without copy-extent mismatch', async () => {
+    for (const msaa of [false, true]) {
+      const wgsl = buildGtaoHorizonWgsl(msaa);
+      expect(wgsl).toContain('if (u_gtao.flags.x > 0.5)');
+      expect(wgsl).toContain('if (!has_gbuf_n)');
+    }
+    if (!isNativeRenderKernelAvailable()) return;
+    const width = 128;
+    const height = 72;
+    const kernelRes = createNativeRenderKernel({ width, height, headless: true });
+    if (!kernelRes.ok) return;
+    const kernel = kernelRes.value;
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const historyPool = new TemporalHistoryPool(renderer.assets);
+    const gtao = createGtaoKernelFeature(renderer.assets, {
+      radius: 0.9,
+      thickness: 0.4,
+      intensity: 1.5,
+      strength: 1.0,
+      scale: 0.5,
+      temporalBlend: 0.75,
+      historyPool,
+    }).unwrap();
+    try {
+      const verts = packKernelMeshVertices(
+        [-4, -2, 0, 4, -2, 0, 4, 2, 0, -4, 2, 0],
+        [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
+        [0, 0, 1, 0, 1, 1, 0, 1],
+      );
+      renderer
+        .ensureMesh({ key: 'wall', vertices: verts, indices: new Uint16Array([0, 1, 2, 0, 2, 3]) })
+        .unwrap();
+      renderer
+        .ensureMaterial({ key: 'mat', baseColor: [0.85, 0.85, 0.85, 1], unlit: true })
+        .unwrap();
+      const view = new Float32Array(16);
+      const proj = new Float32Array(16);
+      const viewProj = new Float32Array(16);
+      kernelMat4LookAt([0, 0, 4], [0, 0, 0], [0, 1, 0], view);
+      kernelMat4Perspective((50 * Math.PI) / 180, width / height, 0.1, 50, proj);
+      kernelMat4Multiply(proj, view, viewProj);
+      const identity = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      renderer.registerFeature(gtao.feature);
+      for (let f = 0; f < 2; f++) {
+        const res = renderer.renderFrame({
+          width,
+          height,
+          camera: {
+            viewProj,
+            view,
+            proj,
+            position: [0, 0, 4],
+            clearColor: [0.1, 0.1, 0.1, 1],
+            tonemap: 'none',
+            exposure: 1.0,
+          },
+          lights: [],
+          objects: [{ entityId: 1, meshKey: 'wall', materialKey: 'mat', worldMatrix: identity }],
+          mrtGBuffer: true,
+          gbufferNormalMode: 'view-packed',
+          readbackTicketId: 4210 + f,
+        });
+        expect(res.ok).toBe(true);
+        const rb = (await renderer.readbackTicket(4210 + f)).unwrap();
+        expect(rb.pixels.byteLength).toBe(width * height * 4);
+      }
+    } finally {
+      gtao.dispose();
+      historyPool.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
+  });
+
+  it('eliminates finite-slice baseline darkening via open-arc subtraction, rejects depth-disoccluded history, and updates config live', async () => {
+    const hWgsl = buildGtaoHorizonWgsl(false);
+    expect(hWgsl).toContain(
+      'let open_arc = gtao_integrate_arc(n_angle - half_pi, n_angle + half_pi, n_angle);',
+    );
+    expect(hWgsl).toContain('let plane_bias = max(1e-3 * view_z, len * 0.02);');
+    expect(hWgsl).toContain('let raw_ao = clamp(1.0 - occlusion * inv_slice_count, 0.0, 1.0);');
+
+    const denoiseV = buildGtaoDenoiseWgsl('vertical');
+    expect(denoiseV).toContain('let store_z = u_denoise.params.z > 0.5;');
+    expect(denoiseV).toContain('let rel_dz = abs(prev_z - c_z) / max(c_z, 0.05);');
+    expect(denoiseV).toContain('let sigma_ao = sqrt(var_ao);');
+
+    const applyWgsl = buildGtaoApplyWgsl(false);
+    expect(applyWgsl).toContain(
+      'let q_dp = clamp(vec2<i32>(q_uv * d_dims_f), vec2<i32>(0), d_max);',
+    );
+    expect(applyWgsl).toContain('let delta_px = vec2<f32>(q_dp - dp);');
+
+    // Verify finite-slice open-arc subtraction yields exact 1.0 raw AO at arbitrary normal tilt & 3-slice rotation.
+    const integrateArc = (h1: number, h2: number, n: number) => {
+      const cosN = Math.cos(n);
+      const sinN = Math.sin(n);
+      const a1 = -Math.cos(2 * h1 - n) + cosN + 2 * h1 * sinN;
+      const a2 = -Math.cos(2 * h2 - n) + cosN + 2 * h2 * sinN;
+      return 0.25 * (a1 + a2);
+    };
+    for (const tilt of [-1.1, -0.65, 0, 0.42, 1.05]) {
+      const openArc = integrateArc(tilt - Math.PI / 2, tilt + Math.PI / 2, tilt);
+      const unoccluded = integrateArc(tilt - Math.PI / 2, tilt + Math.PI / 2, tilt);
+      expect(Math.max(0, openArc - unoccluded)).toBe(0);
+    }
+
+    if (!isNativeRenderKernelAvailable()) return;
+    const width = 96;
+    const height = 64;
+    const kernelRes = createNativeRenderKernel({ width, height, headless: true });
+    if (!kernelRes.ok) return;
+    const kernel = kernelRes.value;
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      headless: true,
+      outputFormat: 'rgba8unorm',
+    }).unwrap();
+    const historyPool = new TemporalHistoryPool(renderer.assets);
+    const gtao = createGtaoKernelFeature(renderer.assets, {
+      radius: 1.5,
+      thickness: 1.2,
+      intensity: 1.5,
+      strength: 1.0,
+      scale: 0.5,
+      historyPool,
+    }).unwrap();
+    try {
+      const wallVerts = packKernelMeshVertices(
+        [-3, -2, -1, 3, -2, -1, 3, 2, -1, -3, 2, -1],
+        [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
+        [0, 0, 1, 0, 1, 1, 0, 1],
+      );
+      const poleVerts = packKernelMeshVertices(
+        [-0.08, -1.5, 0, 0.08, -1.5, 0, 0.08, 1.5, 0, -0.08, 1.5, 0],
+        [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
+        [0, 0, 1, 0, 1, 1, 0, 1],
+      );
+      const quadIdx = new Uint16Array([0, 1, 2, 0, 2, 3]);
+      renderer.ensureMesh({ key: 'bg', vertices: wallVerts, indices: quadIdx }).unwrap();
+      renderer.ensureMesh({ key: 'pole', vertices: poleVerts, indices: quadIdx }).unwrap();
+      renderer.ensureMaterial({ key: 'm', baseColor: [0.8, 0.8, 0.8, 1], unlit: true }).unwrap();
+      renderer.registerFeature(gtao.feature);
+
+      const view = kernelMat4LookAt([0, 0, 4], [0, 0, -1], [0, 1, 0], new Float32Array(16));
+      const proj = kernelMat4Perspective(
+        (45 * Math.PI) / 180,
+        width / height,
+        0.1,
+        30,
+        new Float32Array(16),
+      );
+      const viewProj = kernelMat4Multiply(proj, view, new Float32Array(16));
+      const idMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const poleOrig = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -0.9, 0, -0.85, 1]);
+      const poleMoved = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.6, 0, -0.2, 1]);
+
+      let ticket = 4300;
+      const sampleAfter5 = async (poleMat: Float32Array) => {
+        let last!: Uint8Array;
+        for (let f = 0; f < 5; f++) {
+          const t = ticket++;
+          renderer
+            .renderFrame({
+              width,
+              height,
+              camera: {
+                viewProj,
+                view,
+                proj,
+                position: [0, 0, 4],
+                clearColor: [0.1, 0.1, 0.1, 1],
+                tonemap: 'none',
+                exposure: 1,
+              },
+              lights: [],
+              objects: [
+                { entityId: 1, meshKey: 'bg', materialKey: 'm', worldMatrix: idMat },
+                { entityId: 2, meshKey: 'pole', materialKey: 'm', worldMatrix: poleMat },
+              ],
+              mrtGBuffer: true,
+              readbackTicketId: t,
+            })
+            .unwrap();
+          last = new Uint8Array((await renderer.readbackTicket(t)).unwrap().pixels);
+        }
+        return last;
+      };
+
+      const baseline = await sampleAfter5(poleOrig);
+      await sampleAfter5(poleMoved);
+      const restored = await sampleAfter5(poleOrig);
+      expect(restored).toEqual(baseline);
+
+      // Live setConfig(strength=0) disables AO modulation without graph rebuild.
+      gtao.setConfig?.({ strength: 0 });
+      const unoccluded = await sampleAfter5(poleOrig);
+      let brighterCount = 0;
+      for (let i = 0; i < baseline.length; i += 4) {
+        if ((unoccluded[i] ?? 0) > (baseline[i] ?? 0)) brighterCount++;
+      }
+      expect(brighterCount).toBeGreaterThan(10);
+    } finally {
+      gtao.dispose();
+      historyPool.dispose();
+      renderer.dispose();
+      kernel.dispose();
+    }
   });
 });

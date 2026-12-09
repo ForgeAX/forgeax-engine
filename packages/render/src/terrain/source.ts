@@ -294,19 +294,24 @@ export function extractTerrainSources(
   retainHidden = false,
   hidden?: Set<number>,
 ): void {
-  if (world.components.resolve('Terrain') === undefined) return;
+  const terrainComp =
+    (world.components.resolve('Terrain') as typeof Terrain | undefined) ?? Terrain;
   const read = world[worldRead];
   visitDerivedSourceEntities(
     world,
-    Terrain,
+    terrainComp,
     selected,
     visibility,
     retainHidden,
     hidden,
     (entity, matrix, authorVisible) => {
-      const terrainAsset = read.getFieldValue(entity, Terrain, 'asset') as AssetHandle<'terrain'>;
-      const lod0Diameter = read.getFieldValue(entity, Terrain, 'lod0Diameter') as number;
-      const forcedLod = read.getFieldValue(entity, Terrain, 'forcedLod') as number;
+      const terrainAsset = read.getFieldValue(
+        entity,
+        terrainComp,
+        'asset',
+      ) as AssetHandle<'terrain'>;
+      const lod0Diameter = read.getFieldValue(entity, terrainComp, 'lod0Diameter') as number;
+      const forcedLod = read.getFieldValue(entity, terrainComp, 'forcedLod') as number;
       const layer = read.getFieldValue(entity, Layer, 'value') ?? 0;
       const cast = read.getFieldValue(entity, ShadowParticipation, 'cast');
       const receive = read.getFieldValue(entity, ShadowParticipation, 'receive');

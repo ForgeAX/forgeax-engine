@@ -374,6 +374,68 @@ function projectCompositionEntry(
   };
 }
 
+interface CachedImportSpecialization {
+  readonly conditionalNames: readonly string[];
+  readonly variants: Map<string, { readonly body: string; readonly directives: readonly string[] }>;
+}
+
+const IMPORT_SPECIALIZATION_CACHE = new Map<string, CachedImportSpecialization>();
+const MAX_IMPORT_SPECIALIZATION_SOURCES = 256;
+const MAX_IMPORT_SPECIALIZATION_VARIANTS = 64;
+const MAX_IMPORT_SPECIALIZATION_BYTES = 256 * 1024;
+
+function extractConditionalDefineNames(source: string): readonly string[] {
+  if (!/#(?:if|else|endif)/.test(source) && !source.includes('/*')) return [];
+  const names = new Set<string>();
+  for (const directive of shaderDirectiveLines(source)) {
+    const match = /^\s*#if(?:n?def)?\s+(.*)$/.exec(directive);
+    if (match === null) continue;
+    for (const ident of (match[1] ?? '').matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
+      const word = ident[0];
+      if (word !== 'true' && word !== 'false') names.add(word);
+    }
+  }
+  return [...names];
+}
+
+function specializeImportModule(
+  moduleSource: string,
+  effectiveDefines: Readonly<Record<string, boolean>>,
+  allBooleanDefines: boolean,
+): { readonly body: string; readonly directives: readonly string[] } {
+  if (!allBooleanDefines || moduleSource.length > MAX_IMPORT_SPECIALIZATION_BYTES) {
+    const body = stripPragmas(specializeConditionalDefines(moduleSource, effectiveDefines));
+    return { body, directives: shaderDirectiveLines(body) };
+  }
+  let entry = IMPORT_SPECIALIZATION_CACHE.get(moduleSource);
+  if (entry === undefined) {
+    if (IMPORT_SPECIALIZATION_CACHE.size >= MAX_IMPORT_SPECIALIZATION_SOURCES) {
+      const oldest = IMPORT_SPECIALIZATION_CACHE.keys().next().value;
+      if (oldest !== undefined) IMPORT_SPECIALIZATION_CACHE.delete(oldest);
+    }
+    entry = {
+      conditionalNames: extractConditionalDefineNames(moduleSource),
+      variants: new Map(),
+    };
+    IMPORT_SPECIALIZATION_CACHE.set(moduleSource, entry);
+  }
+  let key = '';
+  for (const name of entry.conditionalNames) {
+    key += effectiveDefines[name] === true ? '1' : '0';
+  }
+  let variant = entry.variants.get(key);
+  if (variant === undefined) {
+    if (entry.variants.size >= MAX_IMPORT_SPECIALIZATION_VARIANTS) {
+      const oldest = entry.variants.keys().next().value;
+      if (oldest !== undefined) entry.variants.delete(oldest);
+    }
+    const body = stripPragmas(specializeConditionalDefines(moduleSource, effectiveDefines));
+    variant = { body, directives: shaderDirectiveLines(body) };
+    entry.variants.set(key, variant);
+  }
+  return variant;
+}
+
 function prepareShaderComposition(
   rawSource: string,
   options: CompileOptions,
@@ -443,20 +505,16 @@ function prepareShaderComposition(
   const imports = entryImports;
   delete defines.VERTEX_COLOR_AVAILABLE;
   if (requestedVertexColor) defines.VERTEX_COLOR_AVAILABLE = true;
-  const specializedImports = Object.fromEntries(
-    Object.entries(imports).map(([moduleId, moduleSource]) => [
-      moduleId,
-      stripPragmas(specializeConditionalDefines(moduleSource, effectiveDefines)),
-    ]),
+  const allBooleanDefines = Object.values(effectiveDefines).every(
+    (value) => typeof value === 'boolean',
   );
-  // Reachability, cycle and diagnostic checks read one lexical snapshot of
-  // the actual projected modules, including import declarations Naga will skip.
-  const importDirectives = Object.fromEntries(
-    Object.entries(specializedImports).map(([moduleId, body]) => [
-      moduleId,
-      shaderDirectiveLines(body),
-    ]),
-  );
+  const specializedImports: Record<string, string> = {};
+  const importDirectives: Record<string, readonly string[]> = {};
+  for (const [moduleId, moduleSource] of Object.entries(imports)) {
+    const specialized = specializeImportModule(moduleSource, effectiveDefines, allBooleanDefines);
+    specializedImports[moduleId] = specialized.body;
+    importDirectives[moduleId] = specialized.directives;
+  }
   const reachable = collectReachableImports(
     entryDirectives,
     specializedImports,

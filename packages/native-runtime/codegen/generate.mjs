@@ -374,40 +374,103 @@ function generateCppV8Source() {
     '      v8::String::NewFromUtf8(isolate, msg.data(), v8::NewStringType::kNormal, static_cast<int>(msg.size())).ToLocalChecked()));',
     '}',
     '',
-    'bool ExtractByteSlice(v8::Isolate* isolate, v8::Local<v8::Value> val, ForgeaxByteSlice* out) {',
-    '  if (val->IsNullOrUndefined()) {',
-    '    out->ptr = nullptr;',
-    '    out->len = 0;',
+    'struct ByteSliceArg {',
+    '  static constexpr size_t kStackCap = 256;',
+    '  uint8_t stack_buf[kStackCap];',
+    '  ForgeaxByteSlice slice{nullptr, 0};',
+    '',
+    '  bool Extract(v8::Isolate* isolate, v8::Local<v8::Value> val) {',
+    '    if (val.IsEmpty() || val->IsNullOrUndefined()) {',
+    '      slice = {nullptr, 0};',
+    '      return true;',
+    '    }',
+    '    if (val->IsArrayBufferView()) {',
+    '      auto view = val.As<v8::ArrayBufferView>();',
+    '      const size_t len = view->ByteLength();',
+    '      if (len == 0) {',
+    '        slice = {nullptr, 0};',
+    '        return true;',
+    '      }',
+    '      if (!view->HasBuffer() && len <= kStackCap) {',
+    '        const size_t copied = view->CopyContents(stack_buf, len);',
+    '        slice = {stack_buf, copied};',
+    '        return true;',
+    '      }',
+    '      const auto* base = static_cast<const uint8_t*>(view->Buffer()->Data());',
+    '      slice = {base ? base + view->ByteOffset() : nullptr, base ? len : 0};',
+    '      return true;',
+    '    }',
+    '    if (val->IsArrayBuffer()) {',
+    '      auto ab = val.As<v8::ArrayBuffer>();',
+    '      const size_t len = ab->ByteLength();',
+    '      const auto* base = static_cast<const uint8_t*>(ab->Data());',
+    '      slice = {base, base ? len : 0};',
+    '      return true;',
+    '    }',
+    '    isolate->ThrowException(v8::Exception::TypeError(',
+    '        v8::String::NewFromUtf8Literal(isolate, "Expected Uint8Array or ArrayBuffer")));',
+    '    return false;',
+    '  }',
+    '};',
+    '',
+    'struct Utf8SliceArg {',
+    '  static constexpr size_t kStackCap = 512;',
+    '  char stack_buf[kStackCap];',
+    '  std::string heap_buf;',
+    '  ForgeaxByteSlice slice{nullptr, 0};',
+    '',
+    '  bool Extract(v8::Isolate* isolate, v8::Local<v8::Context> ctx, v8::Local<v8::Value> val) {',
+    '    if (val.IsEmpty() || val->IsNullOrUndefined()) {',
+    '      slice = {nullptr, 0};',
+    '      return true;',
+    '    }',
+    '    v8::Local<v8::String> str;',
+    '    if (val->IsString()) {',
+    '      str = val.As<v8::String>();',
+    '    } else if (!val->ToString(ctx).ToLocal(&str)) {',
+    '      return false;',
+    '    }',
+    '    const size_t len = str->Utf8LengthV2(isolate);',
+    '    if (len == 0) {',
+    '      slice = {nullptr, 0};',
+    '      return true;',
+    '    }',
+    '    char* dst = nullptr;',
+    '    if (len <= kStackCap) {',
+    '      dst = stack_buf;',
+    '    } else {',
+    '      heap_buf.resize(len);',
+    '      dst = heap_buf.data();',
+    '    }',
+    '    str->WriteUtf8V2(isolate, dst, len, v8::String::WriteFlags::kReplaceInvalidUtf8);',
+    '    slice = {reinterpret_cast<const uint8_t*>(dst), len};',
     '    return true;',
     '  }',
-    '  if (val->IsArrayBufferView()) {',
-    '    auto view = val.As<v8::ArrayBufferView>();',
-    '    auto backing = view->Buffer()->GetBackingStore();',
-    '    const auto* base = static_cast<const uint8_t*>(backing->Data());',
-    '    out->ptr = base ? base + view->ByteOffset() : nullptr;',
-    '    out->len = view->ByteLength();',
-    '    return true;',
-    '  }',
-    '  if (val->IsArrayBuffer()) {',
-    '    auto ab = val.As<v8::ArrayBuffer>();',
-    '    auto backing = ab->GetBackingStore();',
-    '    out->ptr = static_cast<const uint8_t*>(backing->Data());',
-    '    out->len = ab->ByteLength();',
-    '    return true;',
-    '  }',
-    '  isolate->ThrowException(v8::Exception::TypeError(',
-    '      v8::String::NewFromUtf8Literal(isolate, "Expected Uint8Array or ArrayBuffer")));',
-    '  return false;',
+    '};',
+    '',
+    'inline uint32_t FastToU32(v8::Local<v8::Context> ctx, v8::Local<v8::Value> val) {',
+    '  if (val->IsUint32()) return val.As<v8::Uint32>()->Value();',
+    '  return val->Uint32Value(ctx).FromMaybe(0);',
     '}',
     '',
-    'bool ExtractU64(v8::Isolate* isolate, v8::Local<v8::Context> ctx, v8::Local<v8::Value> val, uint64_t* out) {',
+    'inline int32_t FastToI32(v8::Local<v8::Context> ctx, v8::Local<v8::Value> val) {',
+    '  if (val->IsInt32()) return val.As<v8::Int32>()->Value();',
+    '  return val->Int32Value(ctx).FromMaybe(0);',
+    '}',
+    '',
+    'inline double FastToF64(v8::Local<v8::Context> ctx, v8::Local<v8::Value> val) {',
+    '  if (val->IsNumber()) return val.As<v8::Number>()->Value();',
+    '  return val->NumberValue(ctx).FromMaybe(0.0);',
+    '}',
+    '',
+    'bool ExtractU64(v8::Isolate* isolate, v8::Local<v8::Context> /*ctx*/, v8::Local<v8::Value> val, uint64_t* out) {',
     '  if (val->IsBigInt()) {',
     '    bool lossless = false;',
     '    *out = val.As<v8::BigInt>()->Uint64Value(&lossless);',
     '    return true;',
     '  }',
     '  if (val->IsNumber()) {',
-    '    double d = val->NumberValue(ctx).FromMaybe(0.0);',
+    '    double d = val.As<v8::Number>()->Value();',
     '    *out = d >= 0.0 ? static_cast<uint64_t>(d) : 0;',
     '    return true;',
     '  }',
@@ -461,11 +524,11 @@ function generateCppV8Source() {
     fn.params.forEach((p, idx) => {
       switch (p.type) {
         case 'u32':
-          lines.push(`  uint32_t a_${p.name} = args[${idx}]->Uint32Value(ctx).FromMaybe(0);`);
+          lines.push(`  uint32_t a_${p.name} = FastToU32(ctx, args[${idx}]);`);
           cArgs.push(`a_${p.name}`);
           break;
         case 'i32':
-          lines.push(`  int32_t a_${p.name} = args[${idx}]->Int32Value(ctx).FromMaybe(0);`);
+          lines.push(`  int32_t a_${p.name} = FastToI32(ctx, args[${idx}]);`);
           cArgs.push(`a_${p.name}`);
           break;
         case 'u64':
@@ -474,7 +537,7 @@ function generateCppV8Source() {
           cArgs.push(`a_${p.name}`);
           break;
         case 'f64':
-          lines.push(`  double a_${p.name} = args[${idx}]->NumberValue(ctx).FromMaybe(0.0);`);
+          lines.push(`  double a_${p.name} = FastToF64(ctx, args[${idx}]);`);
           cArgs.push(`a_${p.name}`);
           break;
         case 'bool':
@@ -482,20 +545,14 @@ function generateCppV8Source() {
           cArgs.push(`a_${p.name}`);
           break;
         case 'str':
-          lines.push(`  std::string s_${p.name};`);
-          lines.push(`  if (!args[${idx}]->IsNullOrUndefined()) {`);
-          lines.push(`    v8::String::Utf8Value utf8(isolate, args[${idx}]);`);
-          lines.push(`    if (*utf8) s_${p.name}.assign(*utf8, static_cast<size_t>(utf8.length()));`);
-          lines.push('  }');
-          lines.push(
-            `  ForgeaxByteSlice a_${p.name}{reinterpret_cast<const uint8_t*>(s_${p.name}.data()), s_${p.name}.size()};`,
-          );
-          cArgs.push(`a_${p.name}`);
+          lines.push(`  Utf8SliceArg s_${p.name};`);
+          lines.push(`  if (!s_${p.name}.Extract(isolate, ctx, args[${idx}])) return;`);
+          cArgs.push(`s_${p.name}.slice`);
           break;
         case 'bytes':
-          lines.push(`  ForgeaxByteSlice a_${p.name}{nullptr, 0};`);
-          lines.push(`  if (!ExtractByteSlice(isolate, args[${idx}], &a_${p.name})) return;`);
-          cArgs.push(`a_${p.name}`);
+          lines.push(`  ByteSliceArg b_${p.name};`);
+          lines.push(`  if (!b_${p.name}.Extract(isolate, args[${idx}])) return;`);
+          cArgs.push(`b_${p.name}.slice`);
           break;
       }
     });

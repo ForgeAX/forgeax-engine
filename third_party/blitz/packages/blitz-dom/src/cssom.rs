@@ -761,9 +761,12 @@ impl BaseDocument {
                     Importance::Normal
                 };
                 let mut guard = lock.write();
-                block
-                    .write_with(&mut guard)
-                    .extend(source.drain(), importance);
+                let block_mut = block.write_with(&mut guard);
+                let mut updates =
+                    style::properties::declaration_block::SourcePropertyDeclarationUpdate::default();
+                if block_mut.prepare_for_update(&source, importance, &mut updates) {
+                    block_mut.update(source.drain(), importance, &mut updates);
+                }
                 match rule_type {
                     CssRuleType::PositionTry => RuleChangeKind::PositionTryDeclarations,
                     _ => RuleChangeKind::StyleRuleDeclarations,

@@ -38,8 +38,7 @@ const rules = [
 // remains a failure, and a new backend path is not silently admitted.
 const RHI_RAW_HANDLE_TOKENS = new Set(['rawDevice', 'rawQueue', 'rawEncoder']);
 const RHI_OWNER_PREFIXES = [
-  'packages/rhi-webgpu/src/',
-  'packages/rhi-wgpu/src/',
+  'packages/rhi-debug/src/webgpu-adapter/',
   'packages/wgpu-wasm/pkg/',
   'apps/hello/debug-draw/',
   'apps/hello/cube/scripts/',

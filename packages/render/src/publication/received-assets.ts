@@ -8,6 +8,7 @@ import {
   type Asset,
   type AssetHandle,
   err,
+  type FontAsset,
   isMaterialTextureParameterType,
   type MaterialAsset,
   type MeshAsset,
@@ -29,13 +30,17 @@ import {
 } from './asset-patch';
 import { RenderPublicationError } from './contract';
 
-type LocalHandles = ReadonlyMap<number, AssetHandle>;
+/** This side's handle for a source handle; `undefined` when this side does not hold the asset. */
+type LocalHandles = { get(sourceHandle: number): AssetHandle | undefined };
 
 /**
  * This side's texture source for a render-target source of the publisher, by
  * `renderTextureSourceKey`; `undefined` when this side holds no such target.
  */
 export type ReceivedTargetSources = (key: string) => unknown | undefined;
+
+/** Told the source handle of each material reference dropped because this side does not hold it. */
+export type AbsentReference = (sourceHandle: number) => void;
 
 /** The key of a value that samples a render target of the publisher. */
 function targetSourceKey(value: Record<string, unknown>): string | undefined {
@@ -47,15 +52,15 @@ function targetSourceKey(value: Record<string, unknown>): string | undefined {
 
 /**
  * Registration order of received rows, dependencies first: textures and texture generators,
- * then other leaves (a generated texture names its generator), then materials and tilesets
- * (they name textures), then meshes (they name default materials), then terrains (they name
- * grid meshes, layer and section materials and textures).
+ * then other leaves (samplers; a generated texture names its generator), then materials,
+ * tilesets, and fonts (they name textures and samplers), then meshes (they name default
+ * materials), then terrains (they name grid meshes, layer and section materials and textures).
  */
 export function receivedAssetRank(value: Asset): number {
   const kind = (value as { readonly kind?: string }).kind;
   if (kind === 'terrain') return 4;
   if (kind === 'mesh') return 3;
-  if (kind === 'material' || kind === 'tileset') return 2;
+  if (kind === 'material' || kind === 'tileset' || kind === 'font') return 2;
   return kind === 'texture' || kind === 'texture-generator' ? 0 : 1;
 }
 
@@ -73,9 +78,16 @@ function materialReferenceFields(assets: AssetRegistry, material: MaterialAsset)
 }
 
 /** A positive number in a reference field is a source handle; this side may not hold it. */
-function localReference(value: unknown, local: LocalHandles): AssetHandle | 'absent' | 'keep' {
+function localReference(
+  value: unknown,
+  local: LocalHandles,
+  absent?: AbsentReference,
+): AssetHandle | 'absent' | 'keep' {
   if (typeof value !== 'number' || value <= 0) return 'keep';
-  return local.get(value) ?? 'absent';
+  const handle = local.get(value);
+  if (handle !== undefined) return handle;
+  absent?.(value);
+  return 'absent';
 }
 
 /**
@@ -99,10 +111,14 @@ export function applyReceivedActiveCamera(
 }
 
 /** A `{ texture, sampler }` binding in this side's handles; `undefined` when its texture is not held. */
-function remapTextureBinding(value: Record<string, unknown>, local: LocalHandles): unknown {
+function remapTextureBinding(
+  value: Record<string, unknown>,
+  local: LocalHandles,
+  absent: AbsentReference | undefined,
+): unknown {
   const { texture, sampler, ...rest } = value;
-  const localTexture = localReference(texture, local);
-  const localSampler = localReference(sampler, local);
+  const localTexture = localReference(texture, local, absent);
+  const localSampler = localReference(sampler, local, absent);
   if (localTexture === 'absent') return undefined;
   if (localTexture === 'keep' && localSampler === 'keep') return value;
   return {
@@ -119,16 +135,17 @@ function remapMaterialValue(
   value: unknown,
   local: LocalHandles,
   targetSources: ReceivedTargetSources | undefined,
+  absent: AbsentReference | undefined,
 ): unknown {
   if (typeof value === 'number') {
-    const handle = localReference(value, local);
+    const handle = localReference(value, local, absent);
     if (handle === 'keep') return value;
     return handle === 'absent' ? undefined : handle;
   }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return value;
   const binding = value as Record<string, unknown>;
   const key = targetSourceKey(binding);
-  if (key === undefined) return remapTextureBinding(binding, local);
+  if (key === undefined) return remapTextureBinding(binding, local, absent);
   // A render target lives with its renderer: bind this side's source for it, or nothing.
   const source = targetSources?.(key);
   return source === undefined ? undefined : { ...binding, source };
@@ -143,13 +160,14 @@ function remapMaterial(
   material: MaterialAsset,
   local: LocalHandles,
   targetSources: ReceivedTargetSources | undefined,
+  absent: AbsentReference | undefined,
 ): Asset {
   const values = material.values;
   if (values === undefined) return material as unknown as Asset;
   let next: Record<string, unknown> | undefined;
   for (const name of materialReferenceFields(assets, material)) {
     const value = (values as Record<string, unknown>)[name];
-    const mapped = remapMaterialValue(value, local, targetSources);
+    const mapped = remapMaterialValue(value, local, targetSources, absent);
     if (mapped === value) continue;
     next ??= { ...values };
     if (mapped === undefined) delete next[name];
@@ -193,6 +211,20 @@ function remapTileset(value: Asset, local: LocalHandles): Asset {
     atlases: atlases.map((atlas) =>
       typeof atlas === 'number' ? (local.get(atlas) ?? atlas) : atlas,
     ),
+  } as unknown as Asset;
+}
+
+/**
+ * Atlas and sampler handles become this side's; a GUID is kept as sent, and an absent handle
+ * becomes the null handle so admission refuses the font instead of binding an unrelated asset.
+ */
+function remapFont(font: FontAsset, local: LocalHandles): Asset {
+  const mapped = <T>(value: T): T =>
+    typeof value === 'number' ? ((local.get(value) ?? 0) as T) : value;
+  return {
+    ...font,
+    atlas: mapped(font.atlas),
+    sampler: mapped(font.sampler),
   } as unknown as Asset;
 }
 
@@ -242,13 +274,15 @@ export function remapReceivedAsset(
   value: Asset,
   local: LocalHandles,
   targetSources?: ReceivedTargetSources,
+  absent?: AbsentReference,
 ): Asset {
   const kind = (value as { readonly kind?: string }).kind;
   if (kind === 'material') {
-    return remapMaterial(assets, value as unknown as MaterialAsset, local, targetSources);
+    return remapMaterial(assets, value as unknown as MaterialAsset, local, targetSources, absent);
   }
   if (kind === 'mesh') return remapMesh(value as unknown as MeshAsset, local);
   if (kind === 'tileset') return remapTileset(value, local);
+  if (kind === 'font') return remapFont(value as unknown as FontAsset, local);
   if (kind === 'terrain') return remapTerrain(value as unknown as TerrainAsset, local);
   return value;
 }
@@ -262,6 +296,7 @@ export function applyReceivedAssetPatch(
   patch: PublishedAssetPatch,
   local: LocalHandles,
   targetSources?: ReceivedTargetSources,
+  absent?: AbsentReference,
 ): Result<void, RenderPublicationError> {
   const handle = local.get(patch.handle);
   if (handle === undefined) return ok(undefined);
@@ -278,7 +313,7 @@ export function applyReceivedAssetPatch(
   // Only material values arrive in the source's handles; the rest of the held value is local.
   const value =
     staged.value.kind === 'material'
-      ? remapReceivedAsset(assets, staged.value, local, targetSources)
+      ? remapReceivedAsset(assets, staged.value, local, targetSources, absent)
       : staged.value;
   assets.replace(handle, value as never);
   return ok(undefined);

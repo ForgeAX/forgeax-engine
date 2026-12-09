@@ -5,8 +5,7 @@ const SUMMARY_LIMIT = 4;
 
 function readySnapshot(renderer: Renderer) {
   try {
-    const inspection = renderer.inspect({ fields: ['state', 'frame', 'pipelineLibrary'] });
-    const pending = inspection.pipelineLibrary?.pending;
+    const inspection = renderer.inspect({ fields: ['state', 'frame'] });
     return {
       status: 'available' as const,
       state: inspection.state,
@@ -15,17 +14,6 @@ function readySnapshot(renderer: Renderer) {
         deviceGeneration: inspection.frame.deviceGeneration,
         pendingCompletionCount: inspection.frame.pendingCompletionCount ?? null,
         pendingCompletions: inspection.frame.pendingCompletions?.slice(0, SUMMARY_LIMIT) ?? null,
-      },
-      pipelinePending: pending === undefined ? { status: 'unavailable' as const } : {
-        status: 'available' as const,
-        unidentified: pending.unidentified,
-        count: pending.pipelines.length,
-        pipelines: pending.pipelines.slice(0, SUMMARY_LIMIT).map((pipeline) => ({
-          identity: pipeline.identity,
-          kind: pipeline.kind,
-          stage: pipeline.stage,
-          elapsedMs: pipeline.elapsedMs,
-        })),
       },
     };
   } catch {

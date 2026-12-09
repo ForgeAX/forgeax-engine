@@ -382,11 +382,39 @@ function extractPrimarySun(frame: KernelStandardPipelineFrame): {
 
 function packLumenRcOrigins(
   camPos: readonly [number, number, number],
+  invView: Float32Array,
+  hasView: boolean,
   state: LumenMutableState,
   uboF32: Float32Array,
 ): void {
-  computeSnappedRcOrigin(camPos, RC_CELL_SPACING_0, state.rcOrigin0);
-  computeSnappedRcOrigin(camPos, RC_CELL_SPACING_1, state.rcOrigin1);
+  // UE 5.8.1 LumenRadianceCache clipmap forward frustum bias: place 72% of Cascade 0/1 in front
+  // of the camera instead of wasting half the 3D probe grid behind the viewer.
+  let fx = 0;
+  let fy = 0;
+  let fz = 0;
+  if (hasView) {
+    const rx = -(invView[8] ?? 0);
+    const ry = -(invView[9] ?? 0);
+    const rz = -(invView[10] ?? 0);
+    const fl = Math.hypot(rx, ry, rz);
+    if (fl > 0.5) {
+      fx = rx / fl;
+      fy = ry / fl;
+      fz = rz / fl;
+    }
+  }
+  const fwd0 = RC_CELL_SPACING_0 * 4.5;
+  const fwd1 = RC_CELL_SPACING_1 * 3.5;
+  computeSnappedRcOrigin(
+    [camPos[0] + fx * fwd0, camPos[1] + fy * fwd0 * 0.35, camPos[2] + fz * fwd0],
+    RC_CELL_SPACING_0,
+    state.rcOrigin0,
+  );
+  computeSnappedRcOrigin(
+    [camPos[0] + fx * fwd1, camPos[1] + fy * fwd1 * 0.35, camPos[2] + fz * fwd1],
+    RC_CELL_SPACING_1,
+    state.rcOrigin1,
+  );
   uboF32[96] = state.rcOrigin0[0];
   uboF32[97] = state.rcOrigin0[1];
   uboF32[98] = state.rcOrigin0[2];
@@ -520,7 +548,8 @@ function packLumenUniforms(
   uboF32[94] = state.hardwareRayQuery ? 1 : 0;
   uboF32[95] = state.aoRadius;
 
-  packLumenRcOrigins(frame.camera.position, state, uboF32);
+  const hasView = frame.camera.view !== undefined && frame.camera.view.length >= 16;
+  packLumenRcOrigins(frame.camera.position, invViewScratch, hasView, state, uboF32);
   uboF32[112] = state.historyValid ? prevCamPos[0] : frame.camera.position[0];
   uboF32[113] = state.historyValid ? prevCamPos[1] : frame.camera.position[1];
   uboF32[114] = state.historyValid ? prevCamPos[2] : frame.camera.position[2];
@@ -957,6 +986,7 @@ function addLumenGraphPasses(
       res.bindTexture(b, 10, h.giGeomWrite);
       res.bindTexture(b, 11, h.rcOctWrite);
       res.bindTexture(b, 12, h.hzb);
+      res.bindSceneTlas(b, 13);
       giResBg = b.finish();
     },
     encode(pass, frame) {
@@ -1317,6 +1347,20 @@ export function createLumenHwrtKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name,
     stage,
+    after: [
+      'kernel.projected-decals',
+      'kernel.capsule-shadow',
+      'kernel.pcss-contact',
+      'kernel.subsurface-scatter',
+    ],
+    before: [
+      'kernel.ssr',
+      'kernel.planar-reflection',
+      'kernel.atmosphere-sky',
+      'kernel.atmosphere-sky.aerial',
+      'kernel.volumetric-cloud',
+      'kernel.points-lines',
+    ],
     install(builder, targets) {
       const handlesRes = importLumenHandles(
         builder,
@@ -1382,6 +1426,7 @@ export function createLumenHwrtKernelFeature(
     },
     resetHistory(): void {
       hasPrevVp = false;
+      state.frameIndex = 0;
       state.historyValid = false;
       state.rcHistoryValid = false;
       state.hasPrevRcOrigin = false;

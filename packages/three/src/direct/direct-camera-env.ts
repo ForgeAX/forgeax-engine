@@ -193,6 +193,11 @@ export function extractDirectCameraInput(
     projScratch[10] = 0.5 * (projScratch[10] as number) + 0.5 * (projScratch[11] as number);
     projScratch[14] = 0.5 * (projScratch[14] as number) + 0.5 * (projScratch[15] as number);
   }
+  // RenderKernel main scene depth uses Reverse-Z [1, 0] (near = 1, far = 0, depthCompare = 'greater-equal').
+  projScratch[2] = (projScratch[3] as number) - (projScratch[2] as number);
+  projScratch[6] = (projScratch[7] as number) - (projScratch[6] as number);
+  projScratch[10] = (projScratch[11] as number) - (projScratch[10] as number);
+  projScratch[14] = (projScratch[15] as number) - (projScratch[14] as number);
   tempProjMat4.fromArray(projScratch);
   tempMat4.multiplyMatrices(tempProjMat4, camera.matrixWorldInverse);
   viewProjOut.set(tempMat4.elements, 0);

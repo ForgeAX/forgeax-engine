@@ -204,6 +204,9 @@
       "path": "./packages/three"
     },
     {
+      "path": "./packages/xr"
+    },
+    {
       "path": "./packages/water/tsconfig.caustics.json"
     }
   ]

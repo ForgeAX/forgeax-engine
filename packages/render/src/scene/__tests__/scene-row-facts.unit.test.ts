@@ -1,6 +1,5 @@
 import { expect, it, vi } from 'vitest';
 import type { RenderableSnapshot } from '../../render-system-extract';
-import { lodCandidateCountOf, RetainedFrameProjection, sparseRowsOf } from '../frame-list';
 import type { RenderSceneSlot } from '../render-scene-types';
 import { SceneSlots } from '../scene-slots';
 import { setSceneRow } from './scene-row-writes';
@@ -104,50 +103,6 @@ it('maintains the LOD candidate count and sparse indexes equal to full recomputa
   slots.clearMeshLods();
   meshes.clear();
   expect(slots.lodCandidateCount).toBe(reference(rows, meshes));
-});
-
-it('reads retained row facts through projections and falls back to walking plain lists', () => {
-  const slots = new SceneSlots();
-  setSceneRow(
-    slots,
-    0,
-    slotOf(0, {
-      entityKey: 1,
-      assetHandle: 1,
-      lods: true,
-      overrides: false,
-      terrain: false,
-      capsule: true,
-    }),
-  );
-  setSceneRow(
-    slots,
-    1,
-    slotOf(1, {
-      entityKey: 2,
-      assetHandle: 1,
-      lods: false,
-      overrides: false,
-      terrain: true,
-      capsule: false,
-    }),
-  );
-  const frame = slots.capture();
-  const rows = new RetainedFrameProjection(frame, (slot) => slot.snapshot, {
-    lodCandidateCount: slots.lodCandidateCount,
-    *sparseRows(kind) {
-      for (const slot of slots.indexedSlots(kind))
-        yield (frame.slotAt(slot) as RenderSceneSlot).snapshot;
-    },
-  });
-  expect(lodCandidateCountOf(rows)).toBe(1);
-  expect([...sparseRowsOf(rows, 'terrain')].map((row) => row.entityKey)).toEqual([2]);
-  expect([...sparseRowsOf(rows, 'capsule')].map((row) => row.entityKey)).toEqual([1]);
-  const plain = [...rows];
-  const list = new RetainedFrameProjection(frame, (slot) => slot.snapshot);
-  expect(lodCandidateCountOf(list)).toBe(1);
-  expect([...sparseRowsOf(list, 'terrain')]).toHaveLength(2);
-  expect(plain).toHaveLength(2);
 });
 
 it.each([16, 4096])('edits a sparse index without sorting its %i retained members', (count) => {

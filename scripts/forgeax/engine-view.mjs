@@ -30,10 +30,12 @@ export async function stageViewConsumerSkills(viewRoot, skillsRoot, engineGuideR
       );
       await writeFile(
         resolve(destination, name),
-        source.slice(0, start + 2) +
+        (
+          source.slice(0, start + 2) +
           intro.trimEnd() +
           '\n\n' +
-          source.slice(end).replace(/\bSDK (?=command|\p{Script=Han})/gu, 'Engine '),
+          source.slice(end).replace(/\bSDK (?=command|\p{Script=Han})/gu, 'Engine ')
+        ).replaceAll(/\s*\(`?packages\/view-workspace-core\/src\/contract\.ts`?[^)]*\)/g, ''),
       );
     }
   }

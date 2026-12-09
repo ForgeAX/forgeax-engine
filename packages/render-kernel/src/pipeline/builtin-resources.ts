@@ -79,11 +79,13 @@ export class BuiltinResources {
     label: string,
     stages: Pick<KernelShaderProgramDesc, 'vertexEntryPoint' | 'fragmentEntryPoint'>,
     blendMode?: KernelBlendMode,
+    bindGroupLayouts?: KernelShaderProgramDesc['bindGroupLayouts'],
   ): ShaderProgramId {
     return this.shader({
       code,
       ...stages,
       layoutFamilyId: 0,
+      ...(bindGroupLayouts === undefined ? {} : { bindGroupLayouts }),
       colorFormats: [format],
       ...(blendMode === undefined ? {} : { blendMode }),
       label,

@@ -1,7 +1,5 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import { ok } from '@forgeax/engine-rhi';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import type { AssetHandle, MaterialRootAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -20,9 +18,12 @@ import {
 import { MaterialDomainMismatchError } from '../../../errors/render';
 import { extractWorldEnvironment } from '../../../extract/world-environment';
 import { Materials } from '../../../materials';
+import {
+  LIGHT_FUNCTION_INFO_STRIDE_FLOATS,
+  packLightFunctionInfoBuffer,
+} from '../../../record/light-function-atlas';
 import { createWorldInternalView } from '../../../render-system-extract';
 import { collectLightFunctionCandidates, LightFunctionAtlasAllocator } from '../allocator';
-import { LightFunctionAtlasGpuResources } from '../resources';
 import type { LightFunctionAtlasCandidate, LightFunctionSnapshot } from '../types';
 
 function makeLfSnapshot(
@@ -283,6 +284,89 @@ describe('LightFunctionAtlasAllocator', () => {
     expect(hdrPlan.localLfIndexByEntity.has(1)).toBe(false);
     expect(hdrPlan.localLfIndexByEntity.get(2)).toBe(1);
   });
+
+  it('encodes exact zero-error /65536 minUv on power-of-two atlases and enforces safe-zone bounds on all valid atlas shapes', () => {
+    const allocator = new LightFunctionAtlasAllocator();
+    const slotResolutions = [64, 128, 256] as const;
+
+    for (let edgeSize = 2; edgeSize <= 16; edgeSize += 1) {
+      const totalSlots = edgeSize * edgeSize;
+      const candidates: LightFunctionAtlasCandidate[] = Array.from({ length: totalSlots }, (_, i) =>
+        makeSpotCandidate(i + 1, [0, 0, i + 1], 1000 + i),
+      );
+
+      for (const slotResolution of slotResolutions) {
+        const atlasRes = edgeSize * slotResolution;
+        const isPowerOfTwo = (atlasRes & (atlasRes - 1)) === 0;
+        const plan = allocator.planFrame({
+          settings: {
+            ...DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS,
+            edgeSize,
+            slotResolution,
+          },
+          extendedLightingAvailable: true,
+          cameraPosition: [0, 0, 0],
+          candidates,
+        });
+
+        expect(plan.atlasResolution).toBe(atlasRes);
+        expect(plan.lightRecords).toHaveLength(totalSlots);
+        expect(plan.uvScale).toBeGreaterThan(0);
+        if (isPowerOfTwo) {
+          expect(plan.uvScale).toBe((slotResolution - 1) / atlasRes);
+        }
+
+        const packed = packLightFunctionInfoBuffer(plan.lightRecords);
+        const words = new Uint32Array(
+          packed.floats.buffer,
+          packed.floats.byteOffset,
+          packed.byteLength >>> 2,
+        );
+        const uvScaleF32 = Math.fround(plan.uvScale);
+
+        for (let i = 0; i < totalSlots; i += 1) {
+          const rec = plan.lightRecords[i];
+          if (rec === undefined) throw new Error(`Missing light record at index ${i}`);
+          const gridX = rec.slotIndex % edgeSize;
+          const gridY = Math.floor(rec.slotIndex / edgeSize);
+          const originX = gridX * slotResolution;
+          const originY = gridY * slotResolution;
+          const loU = (originX + 0.5) / atlasRes;
+          const hiU = (originX + slotResolution - 0.5) / atlasRes;
+          const loV = (originY + 0.5) / atlasRes;
+          const hiV = (originY + slotResolution - 0.5) / atlasRes;
+
+          const base = (i + 1) * LIGHT_FUNCTION_INFO_STRIDE_FLOATS;
+          const packedMinUv = words[base + 2] ?? 0;
+          const unpackedU = (packedMinUv & 0xffff) / 65536;
+          const unpackedV = ((packedMinUv >>> 16) & 0xffff) / 65536;
+          const unpackedUF32 = Math.fround((packedMinUv & 0xffff) * (1 / 65536));
+          const unpackedVF32 = Math.fround(((packedMinUv >>> 16) & 0xffff) * (1 / 65536));
+
+          if (isPowerOfTwo) {
+            // Strictly zero quantization error on every power-of-two atlas (UE5 parity).
+            expect(unpackedU).toBe(loU);
+            expect(unpackedUF32).toBe(loU);
+            expect(Math.fround(unpackedUF32 + uvScaleF32)).toBe(hiU);
+            expect(unpackedV).toBe(loV);
+            expect(unpackedVF32).toBe(loV);
+            expect(Math.fround(unpackedVF32 + uvScaleF32)).toBe(hiV);
+          } else {
+            // Strict half-texel safe-zone inequality in both f64 and WGSL f32 for non-pow2 edgeSize.
+            expect(unpackedU).toBeGreaterThanOrEqual(loU);
+            expect(unpackedU + plan.uvScale).toBeLessThanOrEqual(hiU);
+            expect(unpackedUF32).toBeGreaterThanOrEqual(loU);
+            expect(Math.fround(unpackedUF32 + uvScaleF32)).toBeLessThanOrEqual(hiU);
+
+            expect(unpackedV).toBeGreaterThanOrEqual(loV);
+            expect(unpackedV + plan.uvScale).toBeLessThanOrEqual(hiV);
+            expect(unpackedVF32).toBeGreaterThanOrEqual(loV);
+            expect(Math.fround(unpackedVF32 + uvScaleF32)).toBeLessThanOrEqual(hiV);
+          }
+        }
+      }
+    }
+  });
 });
 
 describe('LightFunction ECS resources and world environment extraction', () => {
@@ -438,61 +522,6 @@ describe('LightFunction ECS resources and world environment extraction', () => {
     // Entity 20 (minDist=1) -> slot 0, Entity 10 (minDist=2) -> slot 1, Entity 30 (minDist=20) -> slot 2
     expect(planViewA.slotsToBake.map((s) => s.materialHandle)).toEqual([302, 301, 303]);
     expect(planViewB.slotsToBake.map((s) => s.materialHandle)).toEqual([302, 301, 303]);
-
-    // Verify LightFunctionAtlasGpuResources skips infoBuffer & bakeUniformBuffer re-uploads on same-frame reuse,
-    // and invalidates bake guard if a caller mutates slot assignments within the same frameNumber.
-    const bufferWrites: string[] = [];
-    const mockDevice = {
-      createTexture: (desc: { label: string }) => ok({ label: desc.label }),
-      createTextureView: (tex: unknown) => ok({ tex }),
-      destroyTexture: () => ok(undefined),
-      createBuffer: (desc: { label: string }) => ok({ label: desc.label }),
-      destroyBuffer: () => ok(undefined),
-      createBindGroupLayout: (desc: { label: string }) => ok({ label: desc.label }),
-      createBindGroup: (desc: { label: string }) => ok({ label: desc.label }),
-      queue: {
-        writeTexture: () => ok(undefined),
-        writeBuffer: (buf: { label: string }) => {
-          bufferWrites.push(buf.label);
-          return ok(undefined);
-        },
-      },
-    } as unknown as RhiDevice;
-
-    const gpu = new LightFunctionAtlasGpuResources(mockDevice);
-    bufferWrites.length = 0;
-
-    // View 0 prepares frame 7 -> writes info SSBO + bake UBO once
-    const prep0 = gpu.prepareForFrame(7, planViewA, 1.5);
-    expect(prep0.shouldBake).toBe(true);
-    expect(bufferWrites).toEqual(['light-function-info-ssbo-32', 'light-function-bake-ubo-16']);
-
-    // View 1 prepares frame 7 BEFORE encode runs -> 0 redundant buffer writes, still bake-eligible until first view encodes
-    bufferWrites.length = 0;
-    const prep1BeforeBake = gpu.prepareForFrame(7, planViewB, 1.5);
-    expect(bufferWrites).toEqual([]);
-    expect(prep1BeforeBake.shouldBake).toBe(true);
-
-    // View 0 encodes bake pass
-    gpu.markBaked(7, planViewA.format, planViewA.atlasResolution);
-    expect(gpu.isBakedForFrame(7, planViewA.format, planViewA.atlasResolution)).toBe(true);
-
-    // Subsequent prepare on frame 7 with matching plan -> 0 writes and shouldBake=false
-    const prepAfterBake = gpu.prepareForFrame(7, planViewB, 1.5);
-    expect(bufferWrites).toEqual([]);
-    expect(prepAfterBake.shouldBake).toBe(false);
-
-    // Mutated slot order on the same frameNumber must NOT keep stale baked flag with mismatched infoBuffer
-    const reorderedPlan = allocator.planFrame({
-      settings: { ...DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS, edgeSize: 2 },
-      extendedLightingAvailable: true,
-      cameraPosition: [-20, 0, 0], // without cameraPositions: entity 10 becomes slot 0!
-      candidates,
-    });
-    const prepMutated = gpu.prepareForFrame(7, reorderedPlan, 1.5);
-    expect(prepMutated.shouldBake).toBe(true);
-    expect(gpu.isBakedForFrame(7, reorderedPlan.format, reorderedPlan.atlasResolution)).toBe(false);
-    gpu.dispose();
   });
 
   it('isolates entity-local VideoAsset LightFunction materials per entity instead of merging slots', () => {

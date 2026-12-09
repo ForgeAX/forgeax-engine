@@ -30,6 +30,7 @@ interface CachedSkeleton {
   readonly revision: number;
   readonly jointCount: number;
   readonly inverseBindMatrices: Float32Array;
+  readonly shadowCapsules?: SkeletonAsset['shadowCapsules'] | undefined;
 }
 
 function getWorldAssetRegistry(world: World): AssetRegistryLike | undefined {
@@ -114,13 +115,19 @@ function palettesEqual(a: Float32Array, b: Float32Array, length: number): boolea
 export class EcsSkinSync {
   private readonly skeletons = new Map<number, CachedSkeleton>();
   private readonly palettes = new Map<EntityHandle, Float32Array>();
+  private readonly entityWorldCapsules = new Map<EntityHandle, Float32Array>();
   private readonly activeSkinEntities = new Set<EntityHandle>();
   private readonly seenThisFrame = new Set<EntityHandle>();
   private readonly jointScratch = new Float32Array(16);
   private scratchPalette = new Float32Array(256 * 16);
+  private scratchJointWorlds = new Float32Array(256 * 16);
 
   hasActiveSkin(entity: EntityHandle): boolean {
     return this.activeSkinEntities.has(entity);
+  }
+
+  getWorldCapsules(entity: EntityHandle): Float32Array | undefined {
+    return this.entityWorldCapsules.get(entity);
   }
 
   /**
@@ -154,9 +161,13 @@ export class EcsSkinSync {
       if (this.scratchPalette.length < needed) {
         this.scratchPalette = new Float32Array(needed);
       }
+      if (this.scratchJointWorlds.length < needed) {
+        this.scratchJointWorlds = new Float32Array(needed);
+      }
       for (let j = 0; j < jointCount; j++) {
         const jointEntity = skin.joints[j] as unknown as EntityHandle;
         readEntityWorldMatrix(world, jointEntity, this.jointScratch);
+        this.scratchJointWorlds.set(this.jointScratch, j * 16);
         multiplyColMajorMat4(
           this.jointScratch,
           skel.inverseBindMatrices,
@@ -164,6 +175,59 @@ export class EcsSkinSync {
           this.scratchPalette,
           j * 16,
         );
+      }
+      const sc = skel.shadowCapsules;
+      if (sc !== undefined && sc.joints.length > 0 && sc.shapes.length >= sc.joints.length * 7) {
+        const capCount = sc.joints.length;
+        let outCaps = this.entityWorldCapsules.get(entity);
+        if (outCaps === undefined || outCaps.length !== capCount * 8) {
+          outCaps = new Float32Array(capCount * 8);
+          this.entityWorldCapsules.set(entity, outCaps);
+        }
+        let validCaps = 0;
+        for (let ci = 0; ci < capCount; ci++) {
+          const jIdx = sc.joints[ci] as number;
+          if (jIdx >= jointCount) continue;
+          const mOff = jIdx * 16;
+          const m = this.scratchJointWorlds;
+          const m0 = m[mOff] as number;
+          const m1 = m[mOff + 1] as number;
+          const m2 = m[mOff + 2] as number;
+          const m4 = m[mOff + 4] as number;
+          const m5 = m[mOff + 5] as number;
+          const m6 = m[mOff + 6] as number;
+          const m8 = m[mOff + 8] as number;
+          const m9 = m[mOff + 9] as number;
+          const m10 = m[mOff + 10] as number;
+          const m12 = m[mOff + 12] as number;
+          const m13 = m[mOff + 13] as number;
+          const m14 = m[mOff + 14] as number;
+          const sOff = ci * 7;
+          const ax = sc.shapes[sOff] as number;
+          const ay = sc.shapes[sOff + 1] as number;
+          const az = sc.shapes[sOff + 2] as number;
+          const bx = sc.shapes[sOff + 3] as number;
+          const by = sc.shapes[sOff + 4] as number;
+          const bz = sc.shapes[sOff + 5] as number;
+          const r = sc.shapes[sOff + 6] as number;
+          const sx = Math.hypot(m0, m1, m2);
+          const sy = Math.hypot(m4, m5, m6);
+          const sz = Math.hypot(m8, m9, m10);
+          const maxScale = Math.max(sx, sy, sz);
+          const dst = validCaps * 8;
+          outCaps[dst] = m0 * ax + m4 * ay + m8 * az + m12;
+          outCaps[dst + 1] = m1 * ax + m5 * ay + m9 * az + m13;
+          outCaps[dst + 2] = m2 * ax + m6 * ay + m10 * az + m14;
+          outCaps[dst + 3] = Math.max(0, r * maxScale);
+          outCaps[dst + 4] = m0 * bx + m4 * by + m8 * bz + m12;
+          outCaps[dst + 5] = m1 * bx + m5 * by + m9 * bz + m13;
+          outCaps[dst + 6] = m2 * bx + m6 * by + m10 * bz + m14;
+          outCaps[dst + 7] = 0;
+          validCaps += 1;
+        }
+        if (validCaps === 0) this.entityWorldCapsules.delete(entity);
+      } else {
+        this.entityWorldCapsules.delete(entity);
       }
       const wasActive = this.activeSkinEntities.has(entity);
       const prevPalette = this.palettes.get(entity);
@@ -192,6 +256,7 @@ export class EcsSkinSync {
       if (!this.seenThisFrame.has(entity)) {
         this.activeSkinEntities.delete(entity);
         this.palettes.delete(entity);
+        this.entityWorldCapsules.delete(entity);
       }
     }
   }
@@ -212,6 +277,7 @@ export class EcsSkinSync {
       revision: revRes.value,
       jointCount: asset.jointCount,
       inverseBindMatrices: asset.inverseBindMatrices,
+      shadowCapsules: asset.shadowCapsules,
     };
     this.skeletons.set(key, entry);
     return entry;
@@ -229,6 +295,7 @@ export class EcsSkinSync {
   clear(): void {
     this.skeletons.clear();
     this.palettes.clear();
+    this.entityWorldCapsules.clear();
     this.activeSkinEntities.clear();
   }
 }

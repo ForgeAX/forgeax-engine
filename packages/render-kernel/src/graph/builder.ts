@@ -7,6 +7,14 @@ import { COLOR_DOMAIN_LINEAR_HDR } from '../command-stream.js';
 import { textureFormatBytesPerPixel } from '../dynamic-texture.js';
 import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
 import type { BufferId, TextureOrTempId } from '../handles.js';
+
+let kernelRenderGraphCompileCounter = 0;
+
+/** Total number of `KernelRenderGraphBuilder.compile()` invocations in this process. */
+export function getKernelRenderGraphCompileCount(): number {
+  return kernelRenderGraphCompileCounter;
+}
+
 import {
   buildCompiledTextureSlot,
   type CompiledBufferSlot,
@@ -20,6 +28,7 @@ import type {
   KernelGraphComputePassDesc,
   KernelGraphCopyBufferPassDesc,
   KernelGraphCopyTexturePassDesc,
+  KernelGraphCopyTextureToBufferPassDesc,
   KernelGraphDependencyInfo,
   KernelGraphImportedTextureDesc,
   KernelGraphNativeUiPassDesc,
@@ -47,26 +56,40 @@ export function createPipelineTargets(init: {
   readonly sceneColor: KernelGraphTextureHandle;
   readonly outputTarget: KernelGraphTextureHandle;
   readonly sceneDepth?: KernelGraphTextureHandle;
+  readonly resolvedDepth?: KernelGraphTextureHandle;
   readonly shadowMap?: KernelGraphTextureHandle;
   readonly ldrColor?: KernelGraphTextureHandle;
   readonly sceneScale?: number;
+  readonly sceneExtent?: { readonly width: number; readonly height: number };
+  readonly hasTransparent?: boolean | undefined;
   readonly extras?: Readonly<Record<string, KernelGraphTextureHandle>>;
 }): MutableKernelPipelineTargets {
   const extras: Record<string, KernelGraphTextureHandle> = { ...(init.extras ?? {}) };
+  const extraBuffers: Record<string, KernelGraphBufferHandle> = {};
+  const extraBufferResolvers: Record<string, () => BufferId> = {};
   const targets: MutableKernelPipelineTargets = {
     sceneColor: init.sceneColor,
     ...(init.sceneDepth === undefined ? {} : { sceneDepth: init.sceneDepth }),
+    ...(init.resolvedDepth === undefined ? {} : { resolvedDepth: init.resolvedDepth }),
     ...(init.shadowMap === undefined ? {} : { shadowMap: init.shadowMap }),
     ...(init.ldrColor === undefined ? {} : { ldrColor: init.ldrColor }),
     ...(init.sceneScale === undefined ? {} : { sceneScale: init.sceneScale }),
+    ...(init.sceneExtent === undefined ? {} : { sceneExtent: init.sceneExtent }),
+    ...(init.hasTransparent === true ? { hasTransparent: true } : {}),
     currentColor: init.sceneColor,
     outputTarget: init.outputTarget,
     extras,
+    extraBuffers,
+    extraBufferResolvers,
     setCurrentColor(next: KernelGraphTextureHandle) {
       targets.currentColor = next;
     },
     setExtra(name: string, handle: KernelGraphTextureHandle) {
       extras[name] = handle;
+    },
+    setExtraBuffer(name: string, handle: KernelGraphBufferHandle, resolveId?: () => BufferId) {
+      extraBuffers[name] = handle;
+      if (resolveId !== undefined) extraBufferResolvers[name] = resolveId;
     },
   };
   return targets;
@@ -78,6 +101,7 @@ function orderStageFeatures<Frame>(
   alreadyInstalled: ReadonlySet<string>,
 ): Result<readonly KernelRenderFeature<Frame>[], KernelError> {
   const byName = new Map<string, KernelRenderFeature<Frame>>();
+  const prereqs = new Map<string, Set<string>>();
   for (const f of stageFeatures) {
     if (byName.has(f.name) || alreadyInstalled.has(f.name)) {
       return kernelErr(
@@ -88,6 +112,32 @@ function orderStageFeatures<Frame>(
       );
     }
     byName.set(f.name, f);
+    prereqs.set(f.name, new Set());
+  }
+  for (const f of stageFeatures) {
+    const fPrereqs = prereqs.get(f.name) as Set<string>;
+    for (const depName of f.dependencies ?? []) {
+      if (byName.has(depName)) {
+        fPrereqs.add(depName);
+      } else if (!alreadyInstalled.has(depName)) {
+        return kernelErr(
+          'kernel-handle-invalid',
+          `KernelRenderGraphBuilder.installFeatures(${stage})`,
+          `installed dependency '${depName}'`,
+          `feature '${f.name}' depends on '${depName}' which is not installed in stage '${stage}' or an earlier stage`,
+        );
+      }
+    }
+    for (const afterName of f.after ?? []) {
+      if (afterName !== f.name && byName.has(afterName)) {
+        fPrereqs.add(afterName);
+      }
+    }
+    for (const beforeName of f.before ?? []) {
+      if (beforeName !== f.name && byName.has(beforeName)) {
+        (prereqs.get(beforeName) as Set<string>).add(f.name);
+      }
+    }
   }
   const visited = new Set<string>();
   const visiting = new Set<string>();
@@ -104,18 +154,11 @@ function orderStageFeatures<Frame>(
       );
     }
     visiting.add(feature.name);
-    for (const depName of feature.dependencies ?? []) {
+    for (const depName of prereqs.get(feature.name) ?? []) {
       const sameStageDep = byName.get(depName);
       if (sameStageDep !== undefined) {
         const depRes = visit(sameStageDep);
         if (!depRes.ok) return depRes;
-      } else if (!alreadyInstalled.has(depName)) {
-        return kernelErr(
-          'kernel-handle-invalid',
-          `KernelRenderGraphBuilder.installFeatures(${stage})`,
-          `installed dependency '${depName}'`,
-          `feature '${feature.name}' depends on '${depName}' which is not installed in stage '${stage}' or an earlier stage`,
-        );
       }
     }
     visiting.delete(feature.name);
@@ -147,6 +190,7 @@ interface DeclaredTexture<Frame> {
   readonly scale: number;
   readonly sampleCount: 1 | 4;
   readonly mipLevelCount: number;
+  readonly fullMipChain?: boolean;
   readonly arrayLayerCount: number;
   readonly dimension: '2d' | '3d';
   readonly colorDomain: number;
@@ -178,6 +222,11 @@ type DeclaredPass<Frame> =
       readonly kind: 'copy-buffer';
       readonly name: string;
       readonly desc: KernelGraphCopyBufferPassDesc<Frame>;
+    }
+  | {
+      readonly kind: 'copy-texture-to-buffer';
+      readonly name: string;
+      readonly desc: KernelGraphCopyTextureToBufferPassDesc<Frame>;
     }
   | {
       readonly kind: 'mipgen';
@@ -260,16 +309,62 @@ function recordWrite(
   track.lastReaders.length = 0;
 }
 
-function collectRasterWrittenIds<Frame>(desc: KernelGraphRasterPassDesc<Frame>): Set<number> {
-  const writtenIds = new Set<number>();
+function textureRefsOverlap(a: KernelGraphTextureRef, b: KernelGraphTextureRef): boolean {
+  if (unwrapTextureHandle(a).id !== unwrapTextureHandle(b).id) return false;
+  const aMipStart = a.kind === 'graph-texture-view' ? a.baseMipLevel : 0;
+  const aMipEnd =
+    a.kind === 'graph-texture-view' && a.mipLevelCount !== undefined
+      ? a.baseMipLevel + Math.max(1, a.mipLevelCount)
+      : Number.POSITIVE_INFINITY;
+  const bMipStart = b.kind === 'graph-texture-view' ? b.baseMipLevel : 0;
+  const bMipEnd =
+    b.kind === 'graph-texture-view' && b.mipLevelCount !== undefined
+      ? b.baseMipLevel + Math.max(1, b.mipLevelCount)
+      : Number.POSITIVE_INFINITY;
+  if (aMipStart >= bMipEnd || bMipStart >= aMipEnd) return false;
+  if (a.kind === 'graph-texture-view' && b.kind === 'graph-texture-view') {
+    if (a.baseArrayLayer !== b.baseArrayLayer) return false;
+  }
+  return true;
+}
+
+/**
+ * True when a read names one mip of a texture and every attachment of the pass on that texture
+ * writes another, fixed mip: the reduction step of a mip chain. Disjoint subresources of one
+ * texture may be sampled and written in the same pass.
+ */
+function readsOtherMipThanWritten<Frame>(
+  ref: KernelGraphTextureRef,
+  desc: KernelGraphRasterPassDesc<Frame>,
+): boolean {
+  if (ref.kind !== 'graph-texture-view' || ref.mipLevelCount !== 1) return false;
+  const id = ref.texture.id;
+  if (
+    desc.depthAttachment !== undefined &&
+    unwrapTextureHandle(desc.depthAttachment.target).id === id
+  )
+    return false;
   for (const a of desc.colorAttachments) {
-    writtenIds.add(unwrapTextureHandle(a.target).id);
-    if (a.resolveTarget !== undefined) writtenIds.add(unwrapTextureHandle(a.resolveTarget).id);
+    if (a.resolveTarget !== undefined && unwrapTextureHandle(a.resolveTarget).id === id)
+      return false;
+    if (unwrapTextureHandle(a.target).id !== id) continue;
+    if (typeof a.mipLevel !== 'number' || a.mipLevel === ref.baseMipLevel) return false;
+  }
+  return true;
+}
+
+function collectRasterWrittenRefs<Frame>(
+  desc: KernelGraphRasterPassDesc<Frame>,
+): readonly KernelGraphTextureRef[] {
+  const written: KernelGraphTextureRef[] = [];
+  for (const a of desc.colorAttachments) {
+    written.push(a.target);
+    if (a.resolveTarget !== undefined) written.push(a.resolveTarget);
   }
   if (desc.depthAttachment !== undefined && !desc.depthAttachment.readOnly) {
-    writtenIds.add(unwrapTextureHandle(desc.depthAttachment.target).id);
+    written.push(desc.depthAttachment.target);
   }
-  return writtenIds;
+  return written;
 }
 
 function rasterAttachmentSignature<Frame>(desc: KernelGraphRasterPassDesc<Frame>): string {
@@ -287,8 +382,12 @@ function rasterAttachmentSignature<Frame>(desc: KernelGraphRasterPassDesc<Frame>
       desc.depthAttachment.target.kind === 'graph-texture-view'
         ? desc.depthAttachment.target.baseMipLevel
         : 0;
+    const layer =
+      desc.depthAttachment.target.kind === 'graph-texture-view'
+        ? desc.depthAttachment.target.baseArrayLayer
+        : 0;
     parts.push(
-      `d:${h.id}:${mip}:${desc.depthAttachment.readOnly ? 1 : 0}:${desc.depthAttachment.stencilReadOnly ? 1 : 0}`,
+      `d:${h.id}:${mip}:${layer}:${desc.depthAttachment.readOnly ? 1 : 0}:${desc.depthAttachment.stencilReadOnly ? 1 : 0}`,
     );
   }
   return parts.join('|');
@@ -351,7 +450,8 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       ...(desc.height === undefined ? {} : { height: desc.height }),
       scale: desc.scale ?? 1,
       sampleCount: desc.dimension === '3d' ? 1 : (desc.sampleCount ?? 1),
-      mipLevelCount: Math.max(1, desc.mipLevelCount ?? 1),
+      mipLevelCount: desc.mipLevelCount === 0 ? 0 : Math.max(1, desc.mipLevelCount ?? 1),
+      ...(desc.fullMipChain === true ? { fullMipChain: true } : {}),
       arrayLayerCount: Math.max(1, desc.depth ?? desc.arrayLayerCount ?? 1),
       dimension: desc.dimension ?? '2d',
       colorDomain: desc.colorDomain ?? COLOR_DOMAIN_LINEAR_HDR,
@@ -383,7 +483,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       ...(desc.height === undefined ? {} : { height: desc.height }),
       scale: 1,
       sampleCount: 1,
-      mipLevelCount: Math.max(1, desc.mipLevelCount ?? 1),
+      mipLevelCount: desc.mipLevelCount === 0 ? 0 : Math.max(1, desc.mipLevelCount ?? 1),
       arrayLayerCount: Math.max(1, desc.depth ?? desc.arrayLayerCount ?? 1),
       dimension: desc.dimension ?? '2d',
       colorDomain: COLOR_DOMAIN_LINEAR_HDR,
@@ -532,6 +632,16 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     return ok(undefined);
   }
 
+  addCopyTextureToBufferPass(
+    name: string,
+    desc: KernelGraphCopyTextureToBufferPassDesc<Frame>,
+  ): Result<void, KernelError> {
+    const check = this.registerPassName(name);
+    if (!check.ok) return check;
+    this.passes.push({ kind: 'copy-texture-to-buffer', name, desc });
+    return ok(undefined);
+  }
+
   addMipGenPass(
     name: string,
     target: KernelGraphTextureHandle,
@@ -608,6 +718,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       dependencies: deps,
       installedFeatures: [...this.installedFeatures],
     };
+    kernelRenderGraphCompileCounter += 1;
     return ok(
       new CompiledKernelGraph(
         info.surfaceSize,
@@ -664,6 +775,12 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       }
       case 'copy-buffer':
         return ok(undefined);
+      case 'copy-texture-to-buffer': {
+        const srcH = unwrapTextureHandle(pass.desc.source);
+        const srcTrack = tracking[srcH.id] as TextureTracking;
+        touchTex(srcTrack, index, USAGE_COPY_SRC);
+        return recordRead(srcTrack, srcH.name, index, pass.name, passNames, deps);
+      }
     }
   }
 
@@ -675,16 +792,11 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     passNames: readonly string[],
     deps: KernelGraphDependencyInfo[],
   ): Result<void, KernelError> {
-    const writtenIds = new Set<number>();
-    if (desc.textureWrites !== undefined) {
-      for (const ref of desc.textureWrites) {
-        writtenIds.add(unwrapTextureHandle(ref).id);
-      }
-    }
-    if (desc.textureReads !== undefined) {
+    const writtenRefs = desc.textureWrites ?? [];
+    if (desc.textureReads !== undefined && writtenRefs.length > 0) {
       for (const ref of desc.textureReads) {
         const h = unwrapTextureHandle(ref);
-        if (writtenIds.has(h.id)) {
+        if (writtenRefs.some((w) => textureRefsOverlap(ref, w))) {
           return kernelErr(
             'kernel-pass-resource-conflict',
             `KernelRenderGraph(${passName})`,
@@ -708,7 +820,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
         const h = unwrapTextureHandle(ref);
         const track = tracking[h.id];
         if (track === undefined) continue;
-        touchTex(track, index, USAGE_STORAGE_BINDING);
+        touchTex(track, index, USAGE_STORAGE_BINDING | USAGE_TEXTURE_BINDING);
         recordWrite(track, h.name, index, passName, passNames, deps);
       }
     }
@@ -743,11 +855,11 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     passNames: readonly string[],
     deps: KernelGraphDependencyInfo[],
   ): Result<void, KernelError> {
-    const writtenIds = collectRasterWrittenIds(desc);
+    const writtenRefs = collectRasterWrittenRefs(desc);
     const readRes = this.analyzeRasterReads(
       passName,
-      desc.reads,
-      writtenIds,
+      desc,
+      writtenRefs,
       index,
       tracking,
       passNames,
@@ -775,17 +887,20 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
 
   private analyzeRasterReads(
     passName: string,
-    reads: readonly KernelGraphTextureRef[] | undefined,
-    writtenIds: ReadonlySet<number>,
+    desc: KernelGraphRasterPassDesc<Frame>,
+    writtenRefs: readonly KernelGraphTextureRef[],
     index: number,
     tracking: TextureTracking[],
     passNames: readonly string[],
     deps: KernelGraphDependencyInfo[],
   ): Result<void, KernelError> {
-    if (reads === undefined) return ok(undefined);
-    for (const ref of reads) {
+    if (desc.reads === undefined) return ok(undefined);
+    for (const ref of desc.reads) {
       const h = unwrapTextureHandle(ref);
-      if (writtenIds.has(h.id)) {
+      if (
+        writtenRefs.some((w) => textureRefsOverlap(ref, w)) &&
+        !readsOtherMipThanWritten(ref, desc)
+      ) {
         return kernelErr(
           'kernel-pass-resource-conflict',
           `KernelRenderGraph(${passName})`,
@@ -935,8 +1050,19 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
           ? t.height
           : Math.max(1, Math.round(surfaceH * t.scale));
       const bpp = textureFormatBytesPerPixel(t.format);
-      const estimatedBytes =
-        t.origin === 'transient' ? width * height * bpp * t.sampleCount * t.arrayLayerCount : 0;
+      const maxMips = Math.max(1, Math.floor(Math.log2(Math.max(width, height))) + 1);
+      const mipLevelCount =
+        (t.mipLevelCount === 0 || t.fullMipChain === true) && t.sampleCount === 1
+          ? maxMips
+          : Math.min(Math.max(1, t.mipLevelCount), maxMips);
+      let estimatedBytes = 0;
+      if (t.origin === 'transient') {
+        for (let m = 0; m < mipLevelCount; m++) {
+          const mw = Math.max(1, width >>> m);
+          const mh = Math.max(1, height >>> m);
+          estimatedBytes += mw * mh * bpp * t.sampleCount * t.arrayLayerCount;
+        }
+      }
       return {
         name: t.name,
         origin: t.origin,
@@ -944,7 +1070,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
         width,
         height,
         sampleCount: t.sampleCount,
-        mipLevelCount: t.mipLevelCount,
+        mipLevelCount,
         arrayLayerCount: t.arrayLayerCount,
         dimension: t.dimension,
         derivedUsage:
@@ -1048,6 +1174,9 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     }
     if (p.kind === 'copy-buffer') {
       return { kind: 'copy-buffer', name: p.name, desc: p.desc };
+    }
+    if (p.kind === 'copy-texture-to-buffer') {
+      return { kind: 'copy-texture-to-buffer', name: p.name, desc: p.desc };
     }
     if (p.kind === 'mipgen') {
       return {

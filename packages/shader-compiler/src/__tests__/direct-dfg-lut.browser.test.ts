@@ -1,12 +1,19 @@
 /// <reference types="vite/client" />
 
-import type { BindGroup, MappedBuffer, Texture } from '@forgeax/engine/rhi';
-import { createShaderModule, ensureReady, requestAdapter } from '@forgeax/engine/rhi-wgpu';
+import {
+  TEXTURE_FORMAT_RG16_FLOAT,
+  TEXTURE_FORMAT_RGBA32_FLOAT,
+  type TextureId,
+  type WasmWgpuKernelModule,
+  WasmWgpuRenderKernel,
+} from '@forgeax/engine/render-kernel';
+import { ensureReady } from '@forgeax/engine/wgpu-wasm';
 import { composeShader } from '@forgeax/engine-naga';
 import { expect, it } from 'vitest';
 import brdfSource from '../../../shader/src/brdf.wgsl?raw';
 import { directDfgLutBytes } from '../../../shader/src/direct-dfg-lut-data';
 import anisotropySource from '../../../shader/src/material/physical/anisotropy.wgsl?raw';
+import clearcoatSource from '../../../shader/src/material/physical/clearcoat.wgsl?raw';
 import sheenSource from '../../../shader/src/material/physical/sheen.wgsl?raw';
 import { referenceBytes, referenceFit } from './direct-dfg-reference';
 
@@ -31,83 +38,35 @@ it.each([
   canvas.width = samples.length;
   canvas.height = 1;
   document.body.append(canvas);
-  await ensureReady();
-  const device = (
-    await (await requestAdapter(undefined, canvas)).unwrap().requestDevice()
-  ).unwrap();
+  const module = (await ensureReady()) as unknown as WasmWgpuKernelModule;
+  const kernel = await WasmWgpuRenderKernel.createForCanvas(module, canvas, 'webgl2');
   const gl = canvas.getContext('webgl2');
   if (!gl) throw new Error('DFG code generation regression requires the real WebGL2 backend');
-  const target = device
-    .createTexture({ size: [samples.length, 1], format: 'rgba32float', usage: 0x10 | 0x01 })
-    .unwrap();
-  const staging = device.createBuffer({ size: 256, usage: 0x01 | 0x08 }).unwrap();
-  const textures: Texture[] = [];
-  let read: MappedBuffer | undefined;
-  let failure: unknown;
   const fragmentSources: string[] = [];
   const shaderSource = gl.shaderSource;
   try {
-    let group: BindGroup | undefined;
-    const layouts = [];
+    const textures: TextureId[] = [];
     if (mode === 'lut') {
       expect(directDfgLutBytes()).toEqual(referenceBytes);
       for (const bytes of [directDfgLutBytes(), referenceBytes]) {
-        const texture = device
-          .createTexture({ size: [16, 16], format: 'rg16float', usage: 0x02 | 0x04 })
-          .unwrap();
-        textures.push(texture);
-        device.queue
-          .writeTexture({ texture }, bytes, { bytesPerRow: 64, rowsPerImage: 16 }, [16, 16])
-          .unwrap();
+        textures.push(
+          kernel.assets
+            .createTexture(
+              { width: 16, height: 16, format: TEXTURE_FORMAT_RG16_FLOAT, usage: 0x02 | 0x04 },
+              bytes,
+            )
+            .unwrap(),
+        );
       }
-      const [productionTexture, referenceTexture] = textures;
-      if (!productionTexture || !referenceTexture) throw new Error('Missing DFG test textures');
-      const layout = device
-        .createBindGroupLayout({
-          entries: [
-            { binding: 0, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-            { binding: 1, visibility: 2, texture: { sampleType: 'float', viewDimension: '2d' } },
-            { binding: 2, visibility: 2, sampler: { type: 'filtering' } },
-          ],
-        })
-        .unwrap();
-      layouts.push(layout);
-      group = device
-        .createBindGroup({
-          layout,
-          entries: [
-            {
-              binding: 0,
-              resource: {
-                kind: 'textureView',
-                value: device.createTextureView(productionTexture, {}).unwrap(),
-              },
-            },
-            {
-              binding: 1,
-              resource: {
-                kind: 'textureView',
-                value: device.createTextureView(referenceTexture, {}).unwrap(),
-              },
-            },
-            {
-              binding: 2,
-              resource: {
-                kind: 'sampler',
-                value: device
-                  .createSampler({
-                    magFilter: 'linear',
-                    minFilter: 'linear',
-                    addressModeU: 'clamp-to-edge',
-                    addressModeV: 'clamp-to-edge',
-                  })
-                  .unwrap(),
-              },
-            },
-          ],
-        })
-        .unwrap();
     }
+    const sampler = kernel.assets
+      .createSampler({
+        magFilter: 'linear',
+        minFilter: 'linear',
+        addressModeU: 'clamp-to-edge',
+        addressModeV: 'clamp-to-edge',
+      })
+      .unwrap();
     const code = await composeShader(
       `
 #import forgeax_pbr::brdf::{sampleDirectDfg}
@@ -117,71 +76,95 @@ it.each([
 @group(0) @binding(2) var filtering: sampler;
 #endif
 const coordinates = array<vec2<f32>, ${samples.length}>(
-  ${samples.map(([u, v]) => `vec2<f32>(${u}, ${v})`).join(',\n  ')}
+    ${samples.map(([u, v]) => `vec2<f32>(${u}, ${v})`).join(',\n  ')}
 );
 @vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
-  let x = f32((index << 1u) & 2u);
-  let y = f32(index & 2u);
-  return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    let x = f32((index << 1u) & 2u);
+    let y = f32(index & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
 }
 @fragment fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-  let uv = coordinates[u32(position.x)];
+    let uv = coordinates[u32(position.x)];
 #ifdef DIRECT_DFG_LUT_AVAILABLE
-  return vec4<f32>(sampleDirectDfg(uv.x, uv.y, true, production, filtering),
+    return vec4<f32>(sampleDirectDfg(uv.x, uv.y, true, production, filtering),
     textureSampleLevel(reference, filtering, uv, 0.0).xy);
 #else
-  return vec4<f32>(sampleDirectDfg(uv.x, uv.y, false), 0.0, 1.0);
+    return vec4<f32>(sampleDirectDfg(uv.x, uv.y, false), 0.0, 1.0);
 #endif
 }
 `,
       {
         'forgeax_pbr::brdf': brdfSource,
         'forgeax_pbr::anisotropy': anisotropySource,
+        'forgeax_pbr::clearcoat': clearcoatSource,
         'forgeax_pbr::sheen': sheenSource,
       },
       mode === 'lut' ? { DIRECT_DFG_LUT_AVAILABLE: true } : {},
     );
-    // Observe the source actually given to this canvas's GL driver; forward
-    // every call unchanged and restore the method after pipeline creation.
+    // Observe the source actually given to this canvas's GL driver; forward every call
+    // unchanged and restore the method after the frame that compiles the pipeline.
     gl.shaderSource = function (shader, source) {
       if (this.getShaderParameter(shader, this.SHADER_TYPE) === this.FRAGMENT_SHADER) {
         fragmentSources.push(source);
       }
       shaderSource.call(this, shader, source);
     };
-    const shader = (await createShaderModule(device, { code })).unwrap();
-    const pipeline = device
-      .createRenderPipeline({
-        layout: device.createPipelineLayout({ bindGroupLayouts: layouts }).unwrap(),
-        vertex: { module: shader, entryPoint: 'vs', buffers: [] },
-        fragment: { module: shader, entryPoint: 'fs', targets: [{ format: 'rgba32float' }] },
-        primitive: { topology: 'triangle-list' },
+    const program = kernel.assets
+      .registerShaderProgram({
+        code,
+        vertexEntryPoint: 'vs',
+        fragmentEntryPoint: 'fs',
+        layoutFamilyId: 0,
+        colorFormats: ['rgba32float'],
+        bindGroupLayouts:
+          mode === 'lut'
+            ? [
+                [
+                  { binding: 0, visibility: 2, texture: { sampleType: 'float' } },
+                  { binding: 1, visibility: 2, texture: { sampleType: 'float' } },
+                  { binding: 2, visibility: 2, sampler: { type: 'filtering' } },
+                ],
+              ]
+            : [],
+        label: 'direct-dfg',
       })
       .unwrap();
-    gl.shaderSource = shaderSource;
-    const encoder = device.createCommandEncoder().unwrap();
-    const pass = encoder.beginRenderPass({
-      colorAttachments: [
-        {
-          view: device.createTextureView(target, {}).unwrap(),
-          loadOp: 'clear',
-          storeOp: 'store',
-          clearValue: { r: -1, g: -1, b: -1, a: -1 },
-        },
-      ],
-    });
-    pass.setPipeline(pipeline);
-    if (group) pass.setBindGroup(0, group);
-    pass.draw(3);
-    pass.end();
-    encoder.copyTextureToBuffer({ texture: target }, { buffer: staging, bytesPerRow: 256 }, [
+    const rec = kernel.beginFrame(1, samples.length, 1).unwrap();
+    const target = rec.acquireTempTexture(
+      TEXTURE_FORMAT_RGBA32_FLOAT,
       samples.length,
       1,
       1,
-    ]);
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
-    read = (await staging.mapAsync(1)).unwrap();
-    const values = new Float32Array(read.getMappedRange().unwrap());
+      1,
+      1,
+      0x10 | 0x01,
+    );
+    let bindings = 0;
+    const [productionTexture, referenceTexture] = textures;
+    if (productionTexture !== undefined && referenceTexture !== undefined) {
+      bindings = rec
+        .beginBindingSet()
+        .bindTexture(0, productionTexture)
+        .bindTexture(1, referenceTexture)
+        .bindSampler(2, sampler)
+        .finish();
+    }
+    rec.beginRenderPass({
+      labelId: 1,
+      colorAttachments: [{ texture: target, clearColor: [-1, -1, -1, -1] }],
+    });
+    rec.drawFullscreen(program, bindings as never);
+    rec.endRenderPass();
+    rec.requestReadback(target, 7);
+    kernel.submitFrame(rec).unwrap();
+    gl.shaderSource = shaderSource;
+    const read = (await kernel.readbackTicket(7)).unwrap();
+    expect(read.format).toBe('rgba32float');
+    const values = new Float32Array(
+      read.pixels.buffer,
+      read.pixels.byteOffset,
+      read.pixels.byteLength / 4,
+    );
     for (const [index, [u, v]] of samples.entries()) {
       const expected =
         mode === 'fit'
@@ -202,26 +185,9 @@ const coordinates = array<vec2<f32>, ${samples.length}>(
     expect(fragment).not.toContain('three_r184_dfg_lut');
     if (mode === 'fit') expect(fragment).not.toMatch(/uniform\s+\w*sampler/);
     else expect(fragment).toContain('sampler2D');
-  } catch (error) {
-    failure = error;
   } finally {
     gl.shaderSource = shaderSource;
-    try {
-      read?.unmap();
-      device.destroyBuffer(staging).unwrap();
-      device.destroyTexture(target).unwrap();
-      for (const texture of textures) device.destroyTexture(texture).unwrap();
-    } catch (cleanupError) {
-      failure =
-        failure === undefined
-          ? cleanupError
-          : new AggregateError([failure, cleanupError], 'DFG draw and cleanup failed');
-    } finally {
-      // RHI has no device/view/pipeline destroy methods. The owning GL context
-      // releases its remaining driver resources, including the compiled program.
-      gl.getExtension('WEBGL_lose_context')?.loseContext();
-      canvas.remove();
-    }
+    kernel.dispose();
+    canvas.remove();
   }
-  if (failure !== undefined) throw failure;
 });

@@ -5,6 +5,12 @@
 //       2. `always`: rendered unoccluded on top (gizmos, selection handles, always-visible overlays)
 // Executes identically across Dawn WebGPU, Native Rust wgpu, and Browser WebGL2 WASM.
 
+import {
+  EDITOR_ASSISTANCE_COPY_WGSL,
+  EDITOR_ASSISTANCE_TRI_ALWAYS_WGSL,
+  EDITOR_ASSISTANCE_TRI_OCCLUDED_MSAA_WGSL,
+  EDITOR_ASSISTANCE_TRI_OCCLUDED_WGSL,
+} from '@forgeax/engine-shader';
 import type { KernelAssetApi, KernelOwnedAssetApi } from '../../contract.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
 import type { KernelRenderFeature, KernelRenderFeatureStage } from '../../graph/types.js';
@@ -15,75 +21,6 @@ const EA_VERTEX_FLOATS = 8; // vec4<f32> clipPos + vec4<f32> color
 const EA_VERTEX_STRIDE = EA_VERTEX_FLOATS * 4;
 const GPU_BUF_USAGE_VERTEX_COPY_DST = 0x20 | 0x08;
 const VB_SLOT_BUFFER_FLAG = 0x8000_0000;
-
-const EA_COPY_WGSL = /* wgsl */ `
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
-}
-
-@group(0) @binding(0) var t_src: texture_2d<f32>;
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let dim = vec2<i32>(textureDimensions(t_src));
-  let px = clamp(vec2<i32>(in.uv * vec2<f32>(dim)), vec2<i32>(0), dim - vec2<i32>(1));
-  return textureLoad(t_src, px, 0);
-}
-`;
-
-function buildEditorAssistanceTriWgsl(occluded: boolean, msaa: boolean): string {
-  const depthDecl = !occluded
-    ? ''
-    : msaa
-      ? '@group(0) @binding(0) var t_depth: texture_depth_multisampled_2d;'
-      : '@group(0) @binding(0) var t_depth: texture_depth_2d;';
-  const depthTest = !occluded
-    ? ''
-    : msaa
-      ? `let dim = vec2<i32>(textureDimensions(t_depth));
-  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dim - vec2<i32>(1));
-  var scene_z = textureLoad(t_depth, px, 0);
-  for (var s = 1; s < 4; s = s + 1) {
-    scene_z = min(scene_z, textureLoad(t_depth, px, s));
-  }
-  if (in.pos.z > scene_z + max(scene_z * 0.0005, 1e-4)) { discard; }`
-      : `let dim = vec2<i32>(textureDimensions(t_depth));
-  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dim - vec2<i32>(1));
-  let scene_z = textureLoad(t_depth, px, 0);
-  if (in.pos.z > scene_z + max(scene_z * 0.0005, 1e-4)) { discard; }`;
-
-  return /* wgsl */ `
-struct VsIn {
-  @location(0) clip_pos: vec4<f32>,
-  @location(1) color: vec4<f32>,
-};
-
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) color: vec4<f32>,
-};
-
-${depthDecl}
-
-@vertex
-fn vs_main(v: VsIn) -> VsOut {
-  return VsOut(v.clip_pos, v.color);
-}
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  ${depthTest}
-  return in.color;
-}
-`;
-}
 
 export interface EditorAssistanceKernelFeatureOptions {
   readonly name?: string | undefined;
@@ -136,7 +73,7 @@ export function createEditorAssistanceKernelFeature(
   const maxVertices = Math.max(256, options.maxVertices ?? 65536);
 
   const copyRes = assets.registerShaderProgram({
-    code: EA_COPY_WGSL,
+    code: EDITOR_ASSISTANCE_COPY_WGSL,
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -146,7 +83,7 @@ export function createEditorAssistanceKernelFeature(
   if (!copyRes.ok) return copyRes;
 
   const occRes = assets.registerShaderProgram({
-    code: buildEditorAssistanceTriWgsl(true, false),
+    code: EDITOR_ASSISTANCE_TRI_OCCLUDED_WGSL,
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -162,7 +99,7 @@ export function createEditorAssistanceKernelFeature(
   }
 
   const occMsaaRes = assets.registerShaderProgram({
-    code: buildEditorAssistanceTriWgsl(true, true),
+    code: EDITOR_ASSISTANCE_TRI_OCCLUDED_MSAA_WGSL,
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -179,7 +116,7 @@ export function createEditorAssistanceKernelFeature(
   }
 
   const alwaysRes = assets.registerShaderProgram({
-    code: buildEditorAssistanceTriWgsl(false, false),
+    code: EDITOR_ASSISTANCE_TRI_ALWAYS_WGSL,
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -221,10 +158,15 @@ export function createEditorAssistanceKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: featureName,
     stage: options.stage ?? 'after-tonemap',
+    after: ['kernel.smaa'],
+    before: ['kernel.stereo-composite'],
     enabled: options.enabled ?? true,
     install(builder, targets) {
       const srcColor = targets.currentColor ?? targets.sceneColor;
-      const depthView = targets.sceneDepth;
+      const depthView =
+        targets.sceneDepth !== undefined
+          ? builder.view(targets.sceneDepth, { aspect: 'depth-only' })
+          : undefined;
       const outRes = builder.createTexture(`${featureName}.output`, { format: outputFormat });
       if (!outRes.ok) return outRes;
 

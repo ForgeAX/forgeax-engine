@@ -92,16 +92,27 @@ export async function runtimeDependencyEntries(manifest: string): Promise<string
   async function visit(path: string): Promise<void> {
     if (seen.has(path)) return;
     seen.add(path);
-    const { name, dependencies = {} } = JSON.parse(await readFile(path, 'utf8')) as {
+    const {
+      name,
+      exports: packageExports,
+      dependencies = {},
+    } = JSON.parse(await readFile(path, 'utf8')) as {
       readonly name: string;
+      readonly exports?: Readonly<Record<string, unknown>>;
       readonly dependencies?: Readonly<Record<string, string>>;
     };
-    try {
-      entries.push(
-        normalizePath(fileURLToPath(moduleResolve(name, pathToFileURL(path), conditions))),
-      );
-    } catch (cause) {
-      if ((cause as NodeJS.ErrnoException).code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw cause;
+    const specifiers =
+      packageExports !== null && typeof packageExports === 'object' && './program' in packageExports
+        ? [name, `${name}/program`]
+        : [name];
+    for (const specifier of specifiers) {
+      try {
+        entries.push(
+          normalizePath(fileURLToPath(moduleResolve(specifier, pathToFileURL(path), conditions))),
+        );
+      } catch (cause) {
+        if ((cause as NodeJS.ErrnoException).code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw cause;
+      }
     }
     for (const dependency of Object.keys(dependencies))
       if (dependency.startsWith('@forgeax/engine-'))
@@ -129,6 +140,17 @@ export function staticPackTaskUrlSpecifier(path: string): string {
  * the player's own module graph, so startup loads bundled Engine chunks rather
  * than one public facade file per capability; programs still use the facades.
  */
+function normalizeRapierWasmGlue(code: string, id: string): { code: string; map: null } | null {
+  const cleanId = normalizePath(id.split('?')[0] ?? id);
+  if (!/\/pkg\/rapier(?:-simd)?\.mjs$/.test(cleanId)) return null;
+  const pattern = /new URL\(\s*(['"])rapier_wasm(?:2d|3d)_bg\.wasm\1\s*,\s*import\.meta\.url\s*\)/g;
+  if (!pattern.test(code)) return null;
+  const replacement = cleanId.endsWith('/rapier-simd.mjs')
+    ? 'void 0'
+    : 'new URL("./rapier.wasm", import.meta.url)';
+  return { code: code.replace(pattern, replacement), map: null };
+}
+
 export function executionWorkerEntries(
   runtimeImports: readonly string[] = PACK_PROGRAM_ENGINE_IMPORTS,
   delivery: 'browser' | 'native' = 'browser',
@@ -525,6 +547,8 @@ export function loadImport(specifier) {
         await admitModuleResources(code, id);
         return null;
       }
+      const rapierGlue = normalizeRapierWasmGlue(code, id);
+      if (rapierGlue !== null) return rapierGlue;
       if (id === '\0vite/preload-helper.js') {
         // Vite owns DOM CSS loading, URL resolution, CSP and error events. The
         // same graph also runs without a document: there, keep native import

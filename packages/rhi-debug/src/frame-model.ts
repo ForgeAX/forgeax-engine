@@ -294,6 +294,8 @@ function workPipeline(
 
 type BindGroupEvent = Extract<RhiCallEvent, { kind: 'createBindGroup' }>;
 type BindGroupLayoutEvent = Extract<RhiCallEvent, { kind: 'createBindGroupLayout' }>;
+type DerivedBindGroupLayoutEvent = Extract<RhiCallEvent, { kind: 'getBindGroupLayout' }>;
+type PipelineLayoutEvent = Extract<RhiCallEvent, { kind: 'createPipelineLayout' }>;
 type TapeIndex = ReturnType<typeof buildTapeIndex>;
 
 function framePass(
@@ -363,22 +365,33 @@ function frameCommands(
 /** Bootstrap creates and in-frame creates feed the same handle indexes. */
 class CreatedHandleIndex {
   readonly pipelines = new Map<string, PipelineEvent>();
+  readonly pipelineLayouts = new Map<string, PipelineLayoutEvent>();
   readonly shaders = new Map<string, ShaderEvent>();
   readonly bindGroups = new Map<string, BindGroupEvent>();
   readonly bindGroupLayouts = new Map<string, BindGroupLayoutEvent>();
+  readonly derivedBindGroupLayouts = new Map<string, DerivedBindGroupLayoutEvent>();
 
   add(event: RhiCallEvent): void {
     if (event.kind === 'createRenderPipeline' || event.kind === 'createComputePipeline')
       this.pipelines.set(event.handleId, event);
+    if (event.kind === 'createPipelineLayout') this.pipelineLayouts.set(event.handleId, event);
     if (event.kind === 'createShaderModule') this.shaders.set(event.handleId, event);
     if (event.kind === 'createBindGroup') this.bindGroups.set(event.handleId, event);
     if (event.kind === 'createBindGroupLayout') this.bindGroupLayouts.set(event.handleId, event);
+    if (event.kind === 'getBindGroupLayout')
+      this.derivedBindGroupLayouts.set(event.handleId, event);
   }
 
   layoutOf(bindGroup: BindGroupEvent | undefined): BindGroupLayoutEvent | undefined {
-    return bindGroup === undefined
-      ? undefined
-      : this.bindGroupLayouts.get(bindGroup.layoutHandleId);
+    if (bindGroup === undefined) return undefined;
+    const direct = this.bindGroupLayouts.get(bindGroup.layoutHandleId);
+    if (direct !== undefined) return direct;
+    const derived = this.derivedBindGroupLayouts.get(bindGroup.layoutHandleId);
+    if (derived === undefined) return undefined;
+    const pipelineLayoutId = this.pipelines.get(derived.pipelineHandleId)?.layoutHandleId;
+    if (pipelineLayoutId === undefined) return undefined;
+    const bglId = this.pipelineLayouts.get(pipelineLayoutId)?.bglHandleIds[derived.index];
+    return bglId === undefined ? undefined : this.bindGroupLayouts.get(bglId);
   }
 }
 

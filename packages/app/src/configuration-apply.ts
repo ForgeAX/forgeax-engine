@@ -20,6 +20,7 @@ export interface ConfigurationApplyResponse {
   readonly requestId: number;
   readonly worldIdentity: string;
   readonly revision: number;
+  readonly gi?: import('@forgeax/engine-render').GiDiagnostics;
   readonly result:
     | { readonly ok: true; readonly value: void }
     | {
@@ -107,7 +108,10 @@ export class ConfigurationRequests {
     });
   }
 
-  receive(message: ConfigurationApplyResponse): void {
+  receive(
+    message: ConfigurationApplyResponse,
+    onAccepted?: (message: ConfigurationApplyResponse) => void,
+  ): void {
     const pending = this.pending;
     if (
       pending === undefined ||
@@ -116,6 +120,7 @@ export class ConfigurationRequests {
       message.revision !== pending.revision
     )
       return;
+    if (message.result.ok) onAccepted?.(message);
     pending.finish(
       message.result.ok
         ? ok(undefined)
@@ -138,12 +143,14 @@ export function configurationApplyResponse(
   result:
     | { readonly ok: true; readonly value: void }
     | { readonly ok: false; readonly error: EngineConfigurationError },
+  gi?: import('@forgeax/engine-render').GiDiagnostics,
 ): ConfigurationApplyResponse {
   return {
     kind: 'configuration-result',
     requestId: request.requestId,
     worldIdentity: request.worldIdentity,
     revision: request.plan.revision,
+    ...(gi === undefined ? {} : { gi }),
     result: result.ok
       ? { ok: true, value: undefined }
       : {

@@ -6,6 +6,8 @@ import { assembleTape, type EncodedTape } from './assemble';
 import { snapshotResourceBytes } from './core';
 import { createRecorderProxy, type RecordableBackend, type RecorderBackend } from './proxy';
 
+const KERNEL_DEVICE_OBSERVER_FACTORY = Symbol.for('forgeax.rhiDebug.createKernelDeviceObserver');
+
 export interface CaptureFrameOptions {
   readonly snapshotTimeoutMs?: number;
   readonly byteBudget?: number;
@@ -50,6 +52,7 @@ export function attachRecorder(
   options: RecorderOptions = {},
 ): Result<RecorderAttachment, RhiDebugError> {
   const proxy = createRecorderProxy(backend);
+  let kernelDelegate: RecorderAttachment | undefined;
   let phase: Phase = 'idle';
   let generation = 0;
   let active:
@@ -113,24 +116,64 @@ export function attachRecorder(
     });
   };
 
+  Object.defineProperty(proxy.backend.rhi, KERNEL_DEVICE_OBSERVER_FACTORY, {
+    configurable: true,
+    enumerable: false,
+    value: (getSurface?: () => unknown) => ({
+      async deviceCreated(device: unknown): Promise<void> {
+        const previous = kernelDelegate;
+        kernelDelegate = undefined;
+        if (previous !== undefined) {
+          previous.deviceLost();
+          await previous.dispose();
+        }
+        const { attachGpuDeviceRecorder } = await import('./gpu-device');
+        const surface = getSurface?.();
+        const attached = await attachGpuDeviceRecorder(
+          device as Parameters<typeof attachGpuDeviceRecorder>[0],
+          (surface === undefined
+            ? options
+            : {
+                ...options,
+                surface,
+              }) as Parameters<typeof attachGpuDeviceRecorder>[1],
+        );
+        if (!attached.ok) throw attached.error;
+        kernelDelegate = attached.value;
+      },
+    }),
+  });
+
   const attachment: RecorderAttachment = {
     backend: proxy.backend,
     get captureGeneration() {
-      return generation;
+      return kernelDelegate !== undefined ? kernelDelegate.captureGeneration : generation;
     },
     isRecordingCapture(expected) {
+      if (kernelDelegate !== undefined) return kernelDelegate.isRecordingCapture(expected);
       return phase === 'recording' && active?.generation === expected && generation === expected;
     },
     readPipelineReference(device, pipeline, expected) {
+      if (kernelDelegate !== undefined) {
+        return kernelDelegate.readPipelineReference(device, pipeline, expected);
+      }
       if (!attachment.isRecordingCapture(expected)) return undefined;
       const handleId = proxy.recorder.lookupPipeline(device, pipeline as object);
       return handleId === undefined
         ? undefined
         : Object.freeze({ captureGeneration: expected, handleId });
     },
-    captureFrame: (captureOptions) => capture(1, captureOptions),
-    captureFrames: capture,
+    captureFrame: (captureOptions) =>
+      kernelDelegate !== undefined
+        ? kernelDelegate.captureFrame(captureOptions)
+        : capture(1, captureOptions),
+    captureFrames: (frames, captureOptions) =>
+      kernelDelegate !== undefined
+        ? (kernelDelegate.captureFrames?.(frames, captureOptions) ??
+          kernelDelegate.captureFrame(captureOptions))
+        : capture(frames, captureOptions),
     async frameBoundary() {
+      if (kernelDelegate !== undefined) return kernelDelegate.frameBoundary();
       if (phase === 'disposed' || active === undefined) return ok(undefined);
       const request = active;
       if (request.generation !== generation) return ok(undefined);
@@ -173,6 +216,10 @@ export function attachRecorder(
       return result.ok ? ok(undefined) : err(result.error);
     },
     deviceLost() {
+      if (kernelDelegate !== undefined) {
+        kernelDelegate.deviceLost();
+        return;
+      }
       generation += 1;
       proxy.recorder.transitionToError();
       proxy.recorder.resetForDeviceLoss();
@@ -184,6 +231,12 @@ export function attachRecorder(
       }
     },
     async dispose() {
+      if (kernelDelegate !== undefined) {
+        const delegate = kernelDelegate;
+        kernelDelegate = undefined;
+        phase = 'disposed';
+        return delegate.dispose();
+      }
       if (phase === 'disposed') return ok(undefined);
       if (active !== undefined) {
         proxy.recorder.transitionToError();

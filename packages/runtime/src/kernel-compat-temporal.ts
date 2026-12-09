@@ -83,15 +83,18 @@ export interface CompatTemporalSubmittedSnapshot {
   readonly status: 'off' | 'first-frame' | 'stable' | 'reset';
   readonly historyAttempt: 'idle' | 'priming' | 'accepted';
   readonly resetReason: 'resize' | 'history-version' | 'view-switch' | undefined;
+  readonly drsScale?: number | undefined;
 }
 
 export interface CompatTemporalTracker {
+  resolveDrsScale(world: World | undefined, antialias: string): number;
   afterDraw(
     world: World | undefined,
     antialias: string,
     width: number,
     height: number,
     cameraEntityKey?: number | undefined,
+    measuredMs?: number | undefined,
   ): void;
   snapshot(): CompatTemporalSubmittedSnapshot | undefined;
   reset(): void;
@@ -130,9 +133,97 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
   let lastWidth = 0;
   let lastHeight = 0;
   let current: CompatTemporalSubmittedSnapshot | undefined;
+  let drsActivePrev = false;
+  let drsCurrentScale = 1;
+  let drsCooldownFrames = 0;
+  let drsUnderBudgetStreak = 0;
+
+  function readDrsConfig(
+    world: World | undefined,
+    antialias: string,
+  ):
+    | { readonly minScale: number; readonly maxScale: number; readonly targetGpuMs: number }
+    | undefined {
+    if (world === undefined || (antialias !== 'taa' && antialias !== 'tsr')) return undefined;
+    const q = world.query({ read: [Camera, DynamicResolution] });
+    if (!q.ok) return undefined;
+    let found:
+      | { readonly minScale: number; readonly maxScale: number; readonly targetGpuMs: number }
+      | undefined;
+    q.value.forEach((row) => {
+      if (found !== undefined) return;
+      const cam = row.get(Camera);
+      if ((cam.target ?? 0) !== 0) return;
+      const drs = row.get(DynamicResolution);
+      const minScale = Math.max(0.5, Math.min(1, Number.isFinite(drs.minScale) ? drs.minScale : 1));
+      const maxScale = Math.max(
+        minScale,
+        Math.min(1, Number.isFinite(drs.maxScale) ? drs.maxScale : 1),
+      );
+      const targetGpuMs = Number.isFinite(drs.targetGpuMs)
+        ? Math.max(1e-6, drs.targetGpuMs)
+        : 16.67;
+      found = { minScale, maxScale, targetGpuMs };
+    });
+    return found;
+  }
 
   return {
-    afterDraw(world, antialias, width, height, cameraEntityKey) {
+    resolveDrsScale(world, antialias) {
+      const cfg = readDrsConfig(world, antialias);
+      if (cfg === undefined) return 1;
+      if (!drsActivePrev) return cfg.maxScale;
+      return Math.max(cfg.minScale, Math.min(cfg.maxScale, drsCurrentScale));
+    },
+    afterDraw(world, antialias, width, height, cameraEntityKey, measuredMs) {
+      const drsCfg = readDrsConfig(world, antialias);
+      if (drsCfg === undefined) {
+        drsActivePrev = false;
+        drsCurrentScale = 1;
+        drsCooldownFrames = 0;
+        drsUnderBudgetStreak = 0;
+      } else if (!drsActivePrev) {
+        drsActivePrev = true;
+        drsCurrentScale = drsCfg.maxScale;
+        drsCooldownFrames = 2;
+        drsUnderBudgetStreak = 0;
+      } else {
+        const frameMs =
+          measuredMs !== undefined && Number.isFinite(measuredMs) && measuredMs > 0
+            ? measuredMs
+            : 1.0;
+        if (Math.abs(drsCfg.maxScale - drsCfg.minScale) < 1e-4) {
+          drsCurrentScale = drsCfg.minScale;
+          drsUnderBudgetStreak = 0;
+        } else if (frameMs > drsCfg.targetGpuMs * 1.05) {
+          drsUnderBudgetStreak = 0;
+          if (drsCooldownFrames > 0) {
+            drsCooldownFrames -= 1;
+          } else if (drsCurrentScale > drsCfg.minScale) {
+            drsCurrentScale = Math.max(
+              drsCfg.minScale,
+              Math.round((drsCurrentScale - 0.05) * 100) / 100,
+            );
+            drsCooldownFrames = 2;
+          }
+        } else if (frameMs < drsCfg.targetGpuMs * 0.85) {
+          drsUnderBudgetStreak += 1;
+          if (drsCooldownFrames > 0) {
+            drsCooldownFrames -= 1;
+          } else if (drsUnderBudgetStreak >= 4 && drsCurrentScale < drsCfg.maxScale) {
+            drsCurrentScale = Math.min(
+              drsCfg.maxScale,
+              Math.round((drsCurrentScale + 0.05) * 100) / 100,
+            );
+            drsCooldownFrames = 4;
+            drsUnderBudgetStreak = 0;
+          }
+        } else {
+          drsUnderBudgetStreak = 0;
+          if (drsCooldownFrames > 0) drsCooldownFrames -= 1;
+        }
+        drsCurrentScale = Math.max(drsCfg.minScale, Math.min(drsCfg.maxScale, drsCurrentScale));
+      }
       const { viewIdentity, historyVersion: hv } = readCameraIdentityAndHistoryVersion(
         world,
         cameraEntityKey,
@@ -214,6 +305,9 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
           resetReason: undefined,
         };
       }
+      if (current !== undefined && drsActivePrev) {
+        current = { ...current, drsScale: drsCurrentScale };
+      }
       lastViewIdentity = viewIdentity;
       lastHistoryVersion = hv;
       lastWidth = width;
@@ -222,6 +316,10 @@ export function createCompatTemporalTracker(): CompatTemporalTracker {
     snapshot: () => current,
     reset() {
       wasTemporal = false;
+      drsActivePrev = false;
+      drsCurrentScale = 1;
+      drsCooldownFrames = 0;
+      drsUnderBudgetStreak = 0;
       lastViewIdentity = undefined;
       lastHistoryVersion = undefined;
       lastWidth = 0;
@@ -238,6 +336,8 @@ export function buildCompatTemporalInspection(
   width: number,
   height: number,
   submitted?: CompatTemporalSubmittedSnapshot | undefined,
+  resourceBytes?: { readonly activeBytes: number; readonly retiringBytes: number } | undefined,
+  rasterTsr = false,
 ) {
   const mode = (antialias || 'none') as
     | 'none'
@@ -265,6 +365,13 @@ export function buildCompatTemporalInspection(
         ? ('priming' as const)
         : ('accepted' as const);
   const frameIndex = !isTemporal ? 0 : (snap?.frameIndex ?? Math.max(0, frameId - 1));
+  // Compute TSR retains: 40B color/temporal/stability + 2*(8+8) guide/moire + 2*(8+8+4) resurrection + 2*8 dilated = 128 B/px.
+  // Raster TSR omits the 2*8 dilated history pair = 112 B/px.
+  // TAA retains: 34B temporal history + 8B flickering history = 42 B/px.
+  const bytesPerPixel = !isTemporal ? 0 : mode === 'tsr' ? (rasterTsr ? 112 : 128) : 42;
+  const baseHistoryBytes = Math.max(1, width) * Math.max(1, height) * bytesPerPixel;
+  const activeBytes = Math.max(baseHistoryBytes, resourceBytes?.activeBytes ?? 0);
+  const retiringBytes = resourceBytes?.retiringBytes ?? 0;
   return Object.freeze({
     mode,
     status,
@@ -275,7 +382,13 @@ export function buildCompatTemporalInspection(
     resetReason: snap?.resetReason,
     frameIndex,
     sampleIndex: frameIndex,
-    historyBytes: !isTemporal ? 0 : Math.max(1, width) * Math.max(1, height) * 8,
+    historyBytes: activeBytes,
+    resources: Object.freeze({
+      activeBytes,
+      liveBytes: activeBytes,
+      retiringBytes,
+      totalBytes: activeBytes + retiringBytes,
+    }),
     coverage: Object.freeze({ width: Math.max(1, width), height: Math.max(1, height) }),
     deviceGeneration,
   });
@@ -308,12 +421,14 @@ export function buildCompatDynamicResolutionInspection(
   state: CompatTemporalWorldState,
   width: number,
   height: number,
+  submitted?: CompatTemporalSubmittedSnapshot | undefined,
 ) {
   if (!state.drsActive) return undefined;
+  const scale = state.drsFixed ? state.drsScale : (submitted?.drsScale ?? state.drsScale);
   const outputWidth = Math.max(1, width | 0);
   const outputHeight = Math.max(1, height | 0);
-  const internalWidth = Math.max(1, Math.round(outputWidth * state.drsScale));
-  const internalHeight = Math.max(1, Math.round(outputHeight * state.drsScale));
+  const internalWidth = Math.max(1, Math.round(outputWidth * scale));
+  const internalHeight = Math.max(1, Math.round(outputHeight * scale));
   return Object.freeze({
     status: state.drsFixed ? ('fixed' as const) : ('adaptive' as const),
     targetGpuMs: state.drsTargetGpuMs,
@@ -323,7 +438,7 @@ export function buildCompatDynamicResolutionInspection(
       internalHeight,
       outputWidth,
       outputHeight,
-      scale: state.drsScale,
+      scale,
     }),
   });
 }
@@ -360,6 +475,7 @@ export function buildCompatRecoveryInspection(
       state === 'device-lost' || state === 'recovering'
         ? ('recovering' as const)
         : ('idle' as const),
-    lastOutcome: deviceGeneration > 1 ? ('recovered' as const) : ('none' as const),
+    lastOutcome: deviceGeneration > 0 ? ('succeeded' as const) : ('none' as const),
+    ...(deviceGeneration > 0 ? { candidateGeneration: deviceGeneration } : {}),
   });
 }

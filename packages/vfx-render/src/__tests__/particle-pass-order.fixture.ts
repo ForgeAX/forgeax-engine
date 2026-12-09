@@ -1,10 +1,11 @@
 import {
   type BindingSetId,
-  createRenderKernel,
   gpuTextureFormatToCode,
   KernelRenderGraphBuilder,
+  type WasmWgpuKernelModule,
+  WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, requestAdapterFrom } from '@forgeax/engine-rhi-webgpu';
+import { ensureReady } from '@forgeax/engine-wgpu-wasm';
 import { expect } from 'vitest';
 import { particleRendererRenderState } from '../feature/particle-resources';
 import { coalesceVfxRasterPasses } from '../feature/raster-passes';
@@ -19,35 +20,23 @@ const GPU_TEX_COPY_SRC = 0x01;
 // which emitter order the producer supplies; this gate does not pretend to run a
 // cooked VFX kernel.
 export async function verifyParticleRasterCoalescing() {
-  // Keep both handles at the public provider seam, within this package's
-  // production test compilation boundary (no foreign test-fixture import).
-  let native: GPUDevice | undefined;
-  const adapter = (
-    await requestAdapterFrom({
-      async requestAdapter(options) {
-        const provider = await navigator.gpu.requestAdapter(options);
-        if (provider === null) return null;
-        return {
-          features: provider.features,
-          limits: provider.limits,
-          async requestDevice(descriptor) {
-            const device = await provider.requestDevice(descriptor);
-            native = device;
-            return device;
-          },
-        };
+  // The kernel requests its own device; the observer opens a validation scope before its first call.
+  let created: GPUDevice | undefined;
+  const kernel = await WasmWgpuRenderKernel.createForCanvas(
+    (await ensureReady()) as unknown as WasmWgpuKernelModule,
+    null,
+    'webgpu',
+    {
+      gpuDeviceObserver: {
+        deviceCreated(device) {
+          created = device;
+          device.pushErrorScope('validation');
+        },
       },
-    })
-  ).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  if (native === undefined) throw new Error('Particle provider did not create a native device');
-  native.pushErrorScope('validation');
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate,
-    })
-  ).unwrap();
+    },
+  );
+  if (created === undefined) throw new Error('The kernel reported no WebGPU device');
+  const native = created;
   const width = 8;
   const height = 8;
   const state = particleRendererRenderState('billboard', undefined, undefined);

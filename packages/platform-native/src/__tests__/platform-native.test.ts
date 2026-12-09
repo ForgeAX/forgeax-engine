@@ -13,6 +13,7 @@ import {
   type V8HostGlobals,
 } from '../index.js';
 import { createNodeHostSpi } from '../node-host-spi.js';
+import { createNativeV8ZeroNodePlugin } from '../vite.js';
 import {
   createNativeIndexedDB,
   createNativeOpfsStorage,
@@ -262,5 +263,33 @@ describe('@forgeax/engine-platform-native Phase 1b contracts', () => {
     expect(events).toEqual(['visibility']);
     plat.dispose();
     installed.dispose();
+  });
+
+  it('routes meshoptimizer/decoder and Three.js meshopt decoder specifiers to the native MeshoptDecoder shim', () => {
+    const fakeEngineRoot = join(tmpdir(), 'forgeax-engine-root');
+    const plugin = createNativeV8ZeroNodePlugin({ engineRoot: fakeEngineRoot });
+    const expected = join(
+      fakeEngineRoot,
+      'packages/three/dist/addons/libs/meshopt_decoder.module.mjs',
+    );
+    const ctx = {
+      error(msg: string): never {
+        throw new Error(msg);
+      },
+      emitFile(): string {
+        return '';
+      },
+    };
+
+    expect(plugin.resolveId?.call(ctx, 'three/addons/libs/meshopt_decoder.module.js')).toBe(
+      expected,
+    );
+    expect(plugin.resolveId?.call(ctx, 'three/examples/jsm/libs/meshopt_decoder.module.js')).toBe(
+      expected,
+    );
+    expect(plugin.resolveId?.call(ctx, 'meshoptimizer/decoder')).toBe(expected);
+    expect(plugin.resolveId?.call(ctx, 'meshoptimizer/meshopt_decoder.mjs')).toBe(expected);
+    expect(plugin.resolveId?.call(ctx, 'meshoptimizer/meshopt_decoder.module.js')).toBe(expected);
+    expect(plugin.resolveId?.call(ctx, 'meshoptimizer/simplifier')).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import { readbackDepthTexture } from '../readback-depth';
 import { wrap } from '../recorder';
 

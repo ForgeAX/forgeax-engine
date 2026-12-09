@@ -1,4 +1,4 @@
-import type { AssetGuid, BindGroupLayoutDescriptor } from '@forgeax/engine-types';
+import type { BindGroupLayoutDescriptor } from '@forgeax/engine-types';
 
 export const CLOUD_LAYER_FEATURE_IDENTITY = 'forgeax.cloud-layer';
 export const CLOUD_DEPTH_RANGE_QUARTER = 'cloud-scene-depth-minmax-quarter';
@@ -65,13 +65,6 @@ export interface CloudTracePolicy {
   readonly viewSampleCountScale: number;
   readonly shadowViewSampleCountScale: number;
   readonly stopTransmittance: number;
-}
-
-export interface CloudLayerSource {
-  readonly material: AssetGuid;
-  readonly bottomMeters: number;
-  readonly thicknessMeters: number;
-  readonly trace: CloudTracePolicy;
 }
 
 export const CLOUD_RENDERER_UNIFORM_ABI_VERSION = 3;

@@ -37,8 +37,6 @@
 
 import type { CanvasAppError } from '@forgeax/engine-app';
 import { createApp } from '@forgeax/engine-app/browser';
-import { ok } from '@forgeax/engine-rhi';
-import * as rhiWebgpu from '@forgeax/engine-rhi-webgpu';
 import { Name } from '@forgeax/engine-scene';
 import { EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
@@ -61,30 +59,24 @@ let adapterRequestCount = 0;
 let deviceRequestCount = 0;
 let deviceRefusalCount = 0;
 let deviceRefusalRemaining = 0;
-const browserRhi = deviceLossProbe ? rhiWebgpu : undefined;
-if (browserRhi !== undefined) {
-  const requestAdapter = browserRhi.rhi.requestAdapter;
-  browserRhi.rhi.requestAdapter = async (
-    ...args: Parameters<typeof browserRhi.rhi.requestAdapter>
-  ): ReturnType<typeof browserRhi.rhi.requestAdapter> => {
+// The renderer's kernel asks the browser for its adapter and device, so the probe counts and
+// refuses at the WebGPU objects themselves.
+if (deviceLossProbe && typeof navigator !== 'undefined' && navigator.gpu !== undefined) {
+  const gpu = navigator.gpu;
+  const requestAdapter = gpu.requestAdapter.bind(gpu);
+  gpu.requestAdapter = async (options) => {
     adapterRequestCount += 1;
-    const adapterResult = await requestAdapter(...args);
-    if (!adapterResult.ok) return adapterResult;
-    const adapter = adapterResult.value;
-    return ok({
-      ...adapter,
-      requestDevice: async (
-        ...deviceArgs: Parameters<typeof adapter.requestDevice>
-      ): ReturnType<typeof adapter.requestDevice> => {
-        deviceRequestCount += 1;
-        if (deviceRefusalRemaining > 0) {
-          deviceRefusalRemaining -= 1;
-          deviceRefusalCount += 1;
-          throw new Error('M7 controlled transient requestDevice refusal');
-        }
-        return adapter.requestDevice(...deviceArgs);
-      },
-    });
+    return requestAdapter(options);
+  };
+  const requestDevice = GPUAdapter.prototype.requestDevice;
+  GPUAdapter.prototype.requestDevice = function (this: GPUAdapter, descriptor) {
+    deviceRequestCount += 1;
+    if (deviceRefusalRemaining > 0) {
+      deviceRefusalRemaining -= 1;
+      deviceRefusalCount += 1;
+      return Promise.reject(new Error('M7 controlled transient requestDevice refusal'));
+    }
+    return requestDevice.call(this, descriptor);
   };
 }
 
@@ -136,14 +128,17 @@ if (!app.ok) {
           detail !== null && typeof detail === 'object' && 'cause' in detail
             ? (detail as { readonly cause?: unknown }).cause
             : undefined;
-        if (
-          cause !== null &&
-          typeof cause === 'object' &&
-          (cause as { readonly code?: unknown }).code === 'device-lost'
-        ) {
+        // The renderer reports the loss itself; an older shape carried it as the cause.
+        const lost = [event.error as unknown, cause].find(
+          (candidate) =>
+            candidate !== null &&
+            typeof candidate === 'object' &&
+            (candidate as { readonly code?: unknown }).code === 'device-lost',
+        );
+        if (lost !== undefined) {
           deviceLossErrors.push({
             code: 'device-lost',
-            hint: String((cause as { readonly hint?: unknown }).hint ?? ''),
+            hint: String((lost as { readonly hint?: unknown }).hint ?? ''),
           });
         }
       }

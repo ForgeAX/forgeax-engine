@@ -5,7 +5,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "sideEffects": false,
-  "description": "Node RHI over native wgpu with hardware Ray Query \u2014 a WebGPU-shaped GPU from an opt-in napi addon, consumed through @forgeax/engine-rhi-webgpu.",
+  "description": "Native wgpu for Node with hardware Ray Query \u2014 a WebGPU-shaped GPU and native windows from an opt-in napi addon.",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -30,7 +30,7 @@
   },
   "dependencies": {
     "@forgeax/engine-rhi": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
+    "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@webgpu/types": "^0.1.74"
   },

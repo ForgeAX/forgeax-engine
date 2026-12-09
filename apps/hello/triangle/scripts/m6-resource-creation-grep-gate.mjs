@@ -25,10 +25,10 @@
 // Gates checked in this script:
 //   (m6-a) `_internal_getRawDevice(` 0 call-site hits across packages/ +
 //          apps/ + scripts/. The function definition + same-module shim
-//          uses inside packages/rhi-webgpu/src remain (createShaderModule
+//          uses inside packages/rhi-debug/src/webgpu-adapter remain (createShaderModule
 //          / makeCanvasContext.configure consume it internally; charter
 //          proposition 5 says the reverse lookup is fully internal to
-//          packages/rhi-webgpu/src and never crosses the package
+//          packages/rhi-debug/src/webgpu-adapter and never crosses the package
 //          boundary), but the M4 allow-list of cross-module call sites
 //          collapses to zero in M6.
 //   (m6-b) `getCurrentTexture().createView()` 0 hits across packages/ +
@@ -45,12 +45,12 @@
 //          AI users go through the spec-aligned two-step path
 //          `(await rhi.requestAdapter()).value.requestDevice()`. The
 //          standalone `requestDevice(...)` (no `rhi.` prefix) inside
-//          packages/rhi-webgpu/src is the internal unit-test seam and is
+//          packages/rhi-debug/src/webgpu-adapter is the internal unit-test seam and is
 //          NOT counted by this gate (the regex requires a leading `rhi.`).
 //
 // Notes:
-//   - The same-module call sites inside packages/rhi-webgpu/src/device.ts
-//     (function definition) and packages/rhi-webgpu/src/index.ts
+//   - The same-module call sites inside packages/rhi-debug/src/webgpu-adapter/device.ts
+//     (function definition) and packages/rhi-debug/src/webgpu-adapter/index.ts
 //     (createShaderModule helper) ARE allowed; gate (m6-a) only counts
 //     call sites OUTSIDE that physical directory.
 //   - Comment-only mentions of these symbols in source narrative are
@@ -65,12 +65,12 @@ import { stripLineComment, walkSourceFiles } from './grep-gate-runner.mjs';
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 const REPO_ROOT = resolve(__dirname, '../../../..');
 
-// Same-module call-site exemption: packages/rhi-webgpu/src is the
+// Same-module call-site exemption: packages/rhi-debug/src/webgpu-adapter is the
 // implementation that owns the reverse-lookup primitive (charter
 // proposition 5: the escape hatch lives inside the shim and never
 // surfaces across the package boundary). Files under this exact prefix
 // are not counted by gate (m6-a).
-const RHI_WEBGPU_SRC_PREFIX = 'packages/rhi-webgpu/src';
+const RHI_WEBGPU_SRC_PREFIX = 'packages/rhi-debug/src/webgpu-adapter';
 
 // Files whose entire purpose is to define / verify the gate patterns
 // themselves. They contain the literal target strings (gate definitions
@@ -119,7 +119,7 @@ const EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'];
     for (const fp of walkSourceFiles(root, EXTS)) {
       const rel = fp.slice(REPO_ROOT.length + 1);
       // Same-module exemption: the function lives inside
-      // packages/rhi-webgpu/src and the shim consumes it there directly.
+      // packages/rhi-debug/src/webgpu-adapter and the shim consumes it there directly.
       if (rel.startsWith(`${RHI_WEBGPU_SRC_PREFIX}/`)) continue;
       if (isExempt(rel)) continue;
       const text = readFileSync(fp, 'utf8');
@@ -136,13 +136,13 @@ const EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'];
     record(
       'm6-a',
       'PASS',
-      '_internal_getRawDevice( call sites outside packages/rhi-webgpu/src = 0 (M6 escape-hatch tear-down complete)',
+      '_internal_getRawDevice( call sites outside packages/rhi-debug/src/webgpu-adapter = 0 (M6 escape-hatch tear-down complete)',
     );
   } else {
     record(
       'm6-a',
       'FAIL',
-      `_internal_getRawDevice( call sites still leak outside packages/rhi-webgpu/src (${offending.length}):\n${offending.join('\n')}`,
+      `_internal_getRawDevice( call sites still leak outside packages/rhi-debug/src/webgpu-adapter (${offending.length}):\n${offending.join('\n')}`,
     );
   }
 }

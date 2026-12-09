@@ -1,0 +1,910 @@
+// Kernel-level Clustered Lighting (froxel light culling) binner and GPU payload packer.
+// Mirrors `@forgeax/engine-render` `cluster-binner.ts` (Bevy / idTech6 log-z froxel math)
+// and `@forgeax/engine-shader` `standard-cluster.wgsl` / `cluster-texture-data.wgsl`.
+//
+// Produces:
+//   1. `storageWords` (`@group(2) @binding(8)` `s_cluster_data: array<u32>`) for WebGPU/Dawn + Rust `kernel-wgpu`
+//   2. `fallbackTexWords` (`@group(0) @binding(13)` `t_cluster_data: texture_2d<u32>`, rgba32uint width=1024) for WebGL2
+//   3. `stats` (`KernelClusterLightingStats`) for `standardLighting` inspection.
+
+import type { KernelStandardCameraInput, KernelStandardLightInput } from './types.js';
+
+export interface KernelClusterGridSize {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+}
+
+export const KERNEL_DEFAULT_CLUSTER_GRID: KernelClusterGridSize = Object.freeze({
+  x: 16,
+  y: 9,
+  z: 24,
+});
+
+/** First 16 u32 words of `s_cluster_data` hold grid, depth, viewport, and section offsets. */
+export const KERNEL_CLUSTER_HEADER_WORDS = 16;
+export const KERNEL_CLUSTER_GRID_STRIDE_U32 = 2;
+export const KERNEL_CLUSTER_LIGHT_INDEX_CAPACITY = 1048576;
+export const KERNEL_CLUSTER_TEXTURE_WIDTH = 1024;
+/** Five rgba32uint texels (20 u32 words = 80 bytes) per light in the WebGL2 fallback texture. */
+export const KERNEL_CLUSTER_FALLBACK_LIGHT_TEXELS = 5;
+export const KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS = KERNEL_CLUSTER_FALLBACK_LIGHT_TEXELS * 4;
+/** Maximum local lights admitted into the clustered lighting table. */
+export const KERNEL_CLUSTER_MAX_LIGHTS = 1024;
+
+export interface KernelClusterLightingStats {
+  readonly active: boolean;
+  readonly grid: KernelClusterGridSize;
+  readonly requestedLocalLights: number;
+  readonly admittedLocalLights: number;
+  readonly droppedLocalLights: number;
+  readonly directionalCount: number;
+  readonly occupied: number;
+  readonly indexCount: number;
+  readonly clusterEntryCapK: number | null;
+  readonly droppedClusterEntries: number;
+  readonly clusterGridBytes: number;
+  readonly lightIndexListBytes: number;
+  readonly lightDataBytes: number;
+  readonly lightBoundsBytes: number;
+}
+
+export interface KernelClusterFallbackTextureMeta {
+  readonly width: number;
+  readonly height: number;
+  readonly gridWordOffset: number;
+  readonly indexWordOffset: number;
+  readonly dirWordOffset: number;
+  readonly dirCount: number;
+  readonly near: number;
+  readonly far: number;
+  readonly logFarOverNear: number;
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly gridX: number;
+  readonly gridY: number;
+  readonly gridZ: number;
+  readonly active: boolean;
+}
+
+const F32_SCRATCH = new Float32Array(1);
+const U32_SCRATCH = new Uint32Array(F32_SCRATCH.buffer);
+
+function f32Bits(value: number): number {
+  F32_SCRATCH[0] = value;
+  return U32_SCRATCH[0] ?? 0;
+}
+
+function entry(values: ArrayLike<number>, index: number): number {
+  return values[index] ?? 0;
+}
+
+function rotatedLane(m: ArrayLike<number>, x: number, y: number, z: number, row: number): number {
+  return entry(m, row) * x + entry(m, row + 4) * y + entry(m, row + 8) * z;
+}
+
+function cameraAxisLength(view: ArrayLike<number>, row: number): number {
+  return Math.hypot(entry(view, row), entry(view, row + 4), entry(view, row + 8));
+}
+
+function clusterAxisCell(ndc: number, count: number): number {
+  return Math.min(Math.max(0, Math.floor((ndc * 0.5 + 0.5) * count)), count - 1);
+}
+
+function clusterDepthSlice(
+  viewZ: number,
+  gridZ: number,
+  near: number,
+  logFarOverNear: number,
+): number {
+  if (viewZ >= -near || !(logFarOverNear > 0)) return 0;
+  const slice = Math.floor((Math.log(-viewZ / near) / logFarOverNear) * gridZ);
+  return slice <= 0 ? 0 : slice >= gridZ ? gridZ - 1 : slice;
+}
+
+/** Extract camera near/far planes supporting both UE5 Reverse-Z and Standard-Z, perspective and ortho. */
+export function resolveClusterCameraNearFar(
+  camera: Pick<KernelStandardCameraInput, 'near' | 'far' | 'proj' | 'projection'>,
+): readonly [number, number] {
+  if (
+    camera.near !== undefined &&
+    Number.isFinite(camera.near) &&
+    camera.near > 0 &&
+    camera.far !== undefined &&
+    Number.isFinite(camera.far) &&
+    camera.far > camera.near
+  ) {
+    return [camera.near, camera.far];
+  }
+  const proj = camera.proj;
+  if (proj === undefined || proj.length < 16) return [0.1, 1000];
+  const m10 = proj[10] ?? 0;
+  const m11 = proj[11] ?? -1;
+  const m14 = proj[14] ?? 0.1;
+  const m15 = proj[15] ?? 0;
+  const isOrtho = Math.abs(m15 - 1) < 1e-4 && Math.abs(m11) < 1e-4;
+  if (isOrtho) {
+    if (Math.abs(m10) < 1e-6) return [0.1, 1000];
+    if (m10 > 0) {
+      // Reverse-Z ortho: m10 = 1 / (far - near), m14 = far / (far - near).
+      const far = m14 / m10;
+      const near = far - 1 / m10;
+      const safeNear = Math.max(0.001, Math.abs(near));
+      return [safeNear, Math.max(safeNear + 0.1, Math.abs(far))];
+    }
+    const near = m14 / m10;
+    const far = near - 1 / m10;
+    const safeNear = Math.max(0.001, Math.abs(near));
+    return [safeNear, Math.max(safeNear + 0.1, Math.abs(far))];
+  }
+  if (Math.abs(m10) < 1e-6 || Math.abs(m10 + 1) < 1e-6) return [0.1, 1000];
+  if (m10 > 0) {
+    // Reverse-Z perspective: m10 = near / (far - near), m14 = near * far / (far - near).
+    const far = m14 / m10;
+    const near = m14 / (m10 + 1);
+    const safeNear = Math.max(0.001, Math.abs(near));
+    return [safeNear, Math.max(safeNear + 0.1, Math.abs(far))];
+  }
+  const near = m14 / m10;
+  const far = m14 / (m10 + 1);
+  const safeNear = Math.max(0.001, Math.abs(near));
+  return [safeNear, Math.max(safeNear + 0.1, Math.abs(far))];
+}
+
+/** Smallest bounding sphere of a spot light's lit sector (mirrors `spotBinningSphere`). */
+function computeSpotBinningSphere(
+  px: number,
+  py: number,
+  pz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  cosOuter: number,
+  range: number,
+  out: Float64Array,
+): number {
+  out[0] = px;
+  out[1] = py;
+  out[2] = pz;
+  const len = Math.hypot(dx, dy, dz);
+  if (!Number.isFinite(range) || !(range > 0) || !(len > 1e-8) || !(cosOuter > 0)) {
+    return range;
+  }
+  const cos = Math.min(cosOuter, 1);
+  const sin = Math.sqrt(Math.max(0, 1 - cos * cos));
+  let offset: number;
+  let radius: number;
+  if (cos >= Math.SQRT1_2) {
+    radius = range / (2 * cos);
+    offset = radius;
+  } else {
+    radius = range * sin;
+    offset = range * cos;
+  }
+  const scale = offset / len;
+  out[0] = px + dx * scale;
+  out[1] = py + dy * scale;
+  out[2] = pz + dz * scale;
+  return Math.min(range, radius * (1 + 1e-5));
+}
+
+function waterFillCapK(counts: Uint32Array, clusterCount: number, capacity: number): number {
+  let high = 0;
+  for (let i = 0; i < clusterCount; i++) {
+    const c = counts[i] ?? 0;
+    if (c > high) high = c;
+  }
+  let low = 0;
+  while (low < high) {
+    const k = low + Math.ceil((high - low) / 2);
+    let total = 0;
+    for (let i = 0; i < clusterCount && total <= capacity; i++) {
+      total += Math.min(counts[i] ?? 0, k);
+    }
+    if (total <= capacity) low = k;
+    else high = k - 1;
+  }
+  return low;
+}
+
+function nextOpenCluster(next: Int32Array, index: number): number {
+  let parent = next[index] ?? index;
+  while (parent !== index) {
+    const sibling = next[parent] ?? parent;
+    next[index] = sibling;
+    index = parent;
+    parent = sibling;
+  }
+  return index;
+}
+
+/**
+ * Reusable zero-steady-state-allocation clustered lighting builder owned by
+ * `KernelStandardSceneRenderer`. Bins local lights into the 3D froxel grid
+ * using the exact Bevy / idTech6 log-z formulas from `standard-cluster.wgsl`
+ * and packs both storage-buffer and WebGL2 `rgba32uint` texture payloads.
+ */
+export class KernelClusterLightingBuilder {
+  private clusterCounts = new Uint32Array(0);
+  private clusterCursors = new Uint32Array(0);
+  private clusterGrid = new Uint32Array(0);
+  private lightBounds = new Int32Array(0);
+  private clusterDeltas = new Int32Array(0);
+  private localIndices = new Uint32Array(0);
+  private dirIndices = new Uint32Array(0);
+  private lightIndexList = new Uint32Array(0);
+  private storageWords = new Uint32Array(KERNEL_CLUSTER_HEADER_WORDS);
+  private storageWordLength = KERNEL_CLUSTER_HEADER_WORDS;
+  private fallbackTexWords = new Uint32Array(KERNEL_CLUSTER_TEXTURE_WIDTH * 4);
+  private fallbackTexF32 = new Float32Array(this.fallbackTexWords.buffer);
+  private readonly sphereCenterScratch = new Float64Array(3);
+  private lastStats: KernelClusterLightingStats = Object.freeze({
+    active: false,
+    grid: KERNEL_DEFAULT_CLUSTER_GRID,
+    requestedLocalLights: 0,
+    admittedLocalLights: 0,
+    droppedLocalLights: 0,
+    directionalCount: 0,
+    occupied: 0,
+    indexCount: 0,
+    clusterEntryCapK: null,
+    droppedClusterEntries: 0,
+    clusterGridBytes: 0,
+    lightIndexListBytes: 0,
+    lightDataBytes: 0,
+    lightBoundsBytes: 0,
+  });
+  private lastFallbackMeta: KernelClusterFallbackTextureMeta = Object.freeze({
+    width: KERNEL_CLUSTER_TEXTURE_WIDTH,
+    height: 1,
+    gridWordOffset: 0,
+    indexWordOffset: 0,
+    dirWordOffset: 0,
+    dirCount: 0,
+    near: 0.1,
+    far: 1000,
+    logFarOverNear: Math.log(10000),
+    viewportWidth: 1,
+    viewportHeight: 1,
+    gridX: 0,
+    gridY: 0,
+    gridZ: 0,
+    active: false,
+  });
+
+  getStats(): KernelClusterLightingStats {
+    return this.lastStats;
+  }
+
+  getStorageWords(): Uint32Array {
+    return this.storageWords.subarray(0, this.storageWordLength);
+  }
+
+  getFallbackTextureMeta(): KernelClusterFallbackTextureMeta {
+    return this.lastFallbackMeta;
+  }
+
+  getFallbackTextureBytes(height: number): Uint8Array {
+    const byteLength = KERNEL_CLUSTER_TEXTURE_WIDTH * Math.max(1, height) * 16;
+    return new Uint8Array(this.fallbackTexWords.buffer, 0, byteLength);
+  }
+
+  private ensureScratch(
+    clusterCount: number,
+    localCapacity: number,
+    dirCapacity: number,
+    gridX: number,
+    gridY: number,
+    gridZ: number,
+  ): void {
+    if (this.clusterCounts.length < clusterCount) {
+      this.clusterCounts = new Uint32Array(clusterCount);
+      this.clusterCursors = new Uint32Array(clusterCount);
+    }
+    const gridWords = clusterCount * KERNEL_CLUSTER_GRID_STRIDE_U32;
+    if (this.clusterGrid.length < gridWords) {
+      this.clusterGrid = new Uint32Array(gridWords);
+    }
+    if (this.lightBounds.length < localCapacity * 6) {
+      this.lightBounds = new Int32Array(Math.max(16, localCapacity) * 6);
+    }
+    if (this.localIndices.length < localCapacity) {
+      this.localIndices = new Uint32Array(Math.max(16, localCapacity));
+    }
+    if (this.dirIndices.length < dirCapacity) {
+      this.dirIndices = new Uint32Array(Math.max(4, dirCapacity));
+    }
+    const diffSize = (gridX + 1) * (gridY + 1) * (gridZ + 1);
+    if (this.clusterDeltas.length < diffSize) {
+      this.clusterDeltas = new Int32Array(diffSize);
+    }
+  }
+
+  private ensureIndexList(size: number): void {
+    if (this.lightIndexList.length < size) {
+      let next = Math.max(256, this.lightIndexList.length);
+      while (next < size) next *= 2;
+      this.lightIndexList = new Uint32Array(next);
+    }
+  }
+
+  private ensureStorageWords(wordCount: number): void {
+    if (this.storageWords.length < wordCount) {
+      let next = Math.max(KERNEL_CLUSTER_HEADER_WORDS, this.storageWords.length);
+      while (next < wordCount) next *= 2;
+      this.storageWords = new Uint32Array(next);
+    }
+  }
+
+  private ensureFallbackTexRows(rows: number): void {
+    const neededWords = Math.max(1, rows) * KERNEL_CLUSTER_TEXTURE_WIDTH * 4;
+    if (this.fallbackTexWords.length < neededWords) {
+      this.fallbackTexWords = new Uint32Array(neededWords);
+      this.fallbackTexF32 = new Float32Array(this.fallbackTexWords.buffer);
+    }
+  }
+
+  /**
+   * Bin `lights` for the current view and populate `storageWords` + `stats`.
+   * When `camera.view` or `camera.proj` is absent (synthetic viewProj-only callers),
+   * emits an inactive 16-word zero header so shaders safely execute the direct loop.
+   */
+  build(
+    lights: readonly KernelStandardLightInput[],
+    camera: KernelStandardCameraInput,
+    viewportWidth: number,
+    viewportHeight: number,
+    maxLocalLights = KERNEL_CLUSTER_MAX_LIGHTS,
+    grid: KernelClusterGridSize = KERNEL_DEFAULT_CLUSTER_GRID,
+  ): KernelClusterLightingStats {
+    const view = camera.view;
+    const proj = camera.proj;
+    const totalLights = lights.length;
+
+    let requestedLocal = 0;
+    let dirCount = 0;
+    for (let i = 0; i < totalLights; i++) {
+      const lt = lights[i] as KernelStandardLightInput;
+      if (lt.kind === 'directional') dirCount++;
+      else requestedLocal++;
+    }
+
+    const admittedLimit = Math.max(0, Math.min(maxLocalLights, KERNEL_CLUSTER_MAX_LIGHTS));
+    const admittedLocal = Math.min(requestedLocal, admittedLimit);
+    const droppedLocal = Math.max(0, requestedLocal - admittedLocal);
+
+    const hasMatrices =
+      view !== undefined && view.length >= 16 && proj !== undefined && proj.length >= 16;
+
+    if (!hasMatrices || admittedLocal === 0) {
+      this.storageWords.fill(0, 0, KERNEL_CLUSTER_HEADER_WORDS);
+      this.storageWordLength = KERNEL_CLUSTER_HEADER_WORDS;
+      this.lastFallbackMeta = Object.freeze({
+        width: KERNEL_CLUSTER_TEXTURE_WIDTH,
+        height: 1,
+        gridWordOffset: 0,
+        indexWordOffset: 0,
+        dirWordOffset: 0,
+        dirCount,
+        near: 0.1,
+        far: 1000,
+        logFarOverNear: Math.log(10000),
+        viewportWidth: Math.max(1, viewportWidth),
+        viewportHeight: Math.max(1, viewportHeight),
+        gridX: 0,
+        gridY: 0,
+        gridZ: 0,
+        active: false,
+      });
+      this.lastStats = Object.freeze({
+        active: false,
+        grid,
+        requestedLocalLights: requestedLocal,
+        admittedLocalLights: admittedLocal,
+        droppedLocalLights: droppedLocal,
+        directionalCount: dirCount,
+        occupied: 0,
+        indexCount: 0,
+        clusterEntryCapK: null,
+        droppedClusterEntries: 0,
+        clusterGridBytes: 0,
+        lightIndexListBytes: 0,
+        lightDataBytes: admittedLocal * 112,
+        lightBoundsBytes: 0,
+      });
+      return this.lastStats;
+    }
+
+    const gridX = Math.max(1, grid.x | 0);
+    const gridY = Math.max(1, grid.y | 0);
+    const gridZ = Math.max(1, grid.z | 0);
+    const clusterCount = gridX * gridY * gridZ;
+    this.ensureScratch(clusterCount, admittedLocal, dirCount, gridX, gridY, gridZ);
+
+    let localWrite = 0;
+    let dirWrite = 0;
+    for (let i = 0; i < totalLights; i++) {
+      const lt = lights[i] as KernelStandardLightInput;
+      if (lt.kind === 'directional') {
+        this.dirIndices[dirWrite++] = i;
+      } else if (localWrite < admittedLocal) {
+        this.localIndices[localWrite++] = i;
+      }
+    }
+
+    const [near, far] = resolveClusterCameraNearFar(camera);
+    const logFarOverNear = near > 0 && far > near ? Math.log(far / near) : 1;
+
+    const viewScaleX = cameraAxisLength(view, 0);
+    const viewScaleY = cameraAxisLength(view, 1);
+    const viewScaleZ = cameraAxisLength(view, 2);
+
+    const p00 = entry(proj, 0);
+    const p10 = entry(proj, 4);
+    const p20 = entry(proj, 8);
+    const p30 = entry(proj, 12);
+    const p01 = entry(proj, 1);
+    const p11 = entry(proj, 5);
+    const p21 = entry(proj, 9);
+    const p31 = entry(proj, 13);
+    const p03 = entry(proj, 3);
+    const p13 = entry(proj, 7);
+    const p23 = entry(proj, 11);
+    const p33 = entry(proj, 15);
+    const perspectiveWOnlyZ = p03 === 0 && p13 === 0 && p33 === 0 && Math.abs(p23) >= 1e-5;
+
+    const bounds = this.lightBounds;
+    const centerScratch = this.sphereCenterScratch;
+
+    for (let li = 0; li < localWrite; li++) {
+      const srcIndex = this.localIndices[li] as number;
+      const lt = lights[srcIndex] as KernelStandardLightInput;
+      const at = li * 6;
+
+      // Zero-radiance or masked-off lights occupy zero cluster cells.
+      const col = lt.color;
+      const zeroColor = col[0] === 0 && col[1] === 0 && col[2] === 0;
+      if (
+        !(lt.intensity > 0) ||
+        zeroColor ||
+        (lt.lightingChannels !== undefined && lt.lightingChannels >>> 0 === 0)
+      ) {
+        bounds[at] = -1;
+        continue;
+      }
+
+      // Rect area lights store halfWidth in `lt.range`; treat as unbounded reach in the grid.
+      // Point/spot lights with `range <= 0`, non-finite, or `>= 1e8` are unbounded in kernel shaders.
+      const rawRange = lt.range;
+      const unbounded =
+        lt.kind === 'rect' ||
+        rawRange === undefined ||
+        !Number.isFinite(rawRange) ||
+        rawRange <= 0 ||
+        rawRange >= 1e8;
+
+      if (unbounded) {
+        bounds[at] = 0;
+        bounds[at + 1] = 0;
+        bounds[at + 2] = 0;
+        bounds[at + 3] = gridX - 1;
+        bounds[at + 4] = gridY - 1;
+        bounds[at + 5] = gridZ - 1;
+        continue;
+      }
+
+      const pos = lt.position;
+      let cx = pos !== undefined ? pos[0] : 0;
+      let cy = pos !== undefined ? pos[1] : 0;
+      let cz = pos !== undefined ? pos[2] : 0;
+      let radius = rawRange;
+
+      if (lt.kind === 'spot') {
+        const dir = lt.direction;
+        radius = computeSpotBinningSphere(
+          cx,
+          cy,
+          cz,
+          dir !== undefined ? dir[0] : 0,
+          dir !== undefined ? dir[1] : -1,
+          dir !== undefined ? dir[2] : 0,
+          lt.outerConeCos ?? 0.7,
+          rawRange,
+          centerScratch,
+        );
+        cx = centerScratch[0] as number;
+        cy = centerScratch[1] as number;
+        cz = centerScratch[2] as number;
+      }
+
+      const vx = rotatedLane(view, cx, cy, cz, 0) + entry(view, 12);
+      const vy = rotatedLane(view, cx, cy, cz, 1) + entry(view, 13);
+      const vz = rotatedLane(view, cx, cy, cz, 2) + entry(view, 14);
+      const rx = radius * viewScaleX;
+      const ry = radius * viewScaleY;
+      const rz = radius * viewScaleZ;
+      const minViewZ = vz - rz;
+      const maxViewZ = Math.min(vz + rz, -1e-5);
+
+      if (minViewZ > maxViewZ || minViewZ > -near || maxViewZ < -far) {
+        bounds[at] = -1;
+        continue;
+      }
+
+      let ndcMinX = Infinity;
+      let ndcMaxX = -Infinity;
+      let ndcMinY = Infinity;
+      let ndcMaxY = -Infinity;
+
+      if (perspectiveWOnlyZ) {
+        const xExtent = Math.abs(p00) * rx + Math.abs(p10) * ry;
+        const yExtent = Math.abs(p01) * rx + Math.abs(p11) * ry;
+        const xCenterXY = p00 * vx + p10 * vy;
+        const yCenterXY = p01 * vx + p11 * vy;
+        for (let face = 0; face < 2; face++) {
+          const zTest = face === 0 ? minViewZ : maxViewZ;
+          if (zTest > 0) continue;
+          const invW = 1 / (p23 * zTest);
+          const xCenter = xCenterXY + p20 * zTest + p30;
+          const yCenter = yCenterXY + p21 * zTest + p31;
+          const x0 = (xCenter - xExtent) * invW;
+          const x1 = (xCenter + xExtent) * invW;
+          const y0 = (yCenter - yExtent) * invW;
+          const y1 = (yCenter + yExtent) * invW;
+          if (x0 < ndcMinX) ndcMinX = x0;
+          if (x1 < ndcMinX) ndcMinX = x1;
+          if (x0 > ndcMaxX) ndcMaxX = x0;
+          if (x1 > ndcMaxX) ndcMaxX = x1;
+          if (y0 < ndcMinY) ndcMinY = y0;
+          if (y1 < ndcMinY) ndcMinY = y1;
+          if (y0 > ndcMaxY) ndcMaxY = y0;
+          if (y1 > ndcMaxY) ndcMaxY = y1;
+        }
+      } else {
+        const vMinX = vx - rx;
+        const vMaxX = vx + rx;
+        const vMinY = vy - ry;
+        const vMaxY = vy + ry;
+        let minW = Infinity;
+        let maxW = -Infinity;
+        for (let face = 0; face < 2; face++) {
+          const z = face === 0 ? minViewZ : maxViewZ;
+          if (z > 0) continue;
+          for (let corner = 0; corner < 4; corner++) {
+            const x = corner < 2 ? vMinX : vMaxX;
+            const y = (corner & 1) === 0 ? vMinY : vMaxY;
+            const cw = p03 * x + p13 * y + p23 * z + p33;
+            if (cw < minW) minW = cw;
+            if (cw > maxW) maxW = cw;
+            const singular = Math.abs(cw) < 1e-10;
+            const invW = 1 / cw;
+            const nx = singular ? (x < 0 ? -1 : 1) : (p00 * x + p10 * y + p20 * z + p30) * invW;
+            const ny = singular ? (y < 0 ? -1 : 1) : (p01 * x + p11 * y + p21 * z + p31) * invW;
+            if (nx < ndcMinX) ndcMinX = nx;
+            if (nx > ndcMaxX) ndcMaxX = nx;
+            if (ny < ndcMinY) ndcMinY = ny;
+            if (ny > ndcMaxY) ndcMaxY = ny;
+          }
+        }
+        if (minW <= 1e-10 && maxW >= -1e-10) {
+          ndcMinX = -1;
+          ndcMaxX = 1;
+          ndcMinY = -1;
+          ndcMaxY = 1;
+        }
+      }
+
+      const x0 = Math.max(ndcMinX, -1);
+      const x1 = Math.min(ndcMaxX, 1);
+      const y0 = Math.max(ndcMinY, -1);
+      const y1 = Math.min(ndcMaxY, 1);
+
+      if (x0 > x1 || y0 > y1 || x0 > 1 || x1 < -1 || y0 > 1 || y1 < -1) {
+        bounds[at] = -1;
+        continue;
+      }
+
+      bounds[at] = clusterAxisCell(x0, gridX);
+      bounds[at + 1] = clusterAxisCell(y0, gridY);
+      bounds[at + 2] = clusterDepthSlice(maxViewZ, gridZ, near, logFarOverNear);
+      bounds[at + 3] = clusterAxisCell(x1, gridX);
+      bounds[at + 4] = clusterAxisCell(y1, gridY);
+      bounds[at + 5] = clusterDepthSlice(minViewZ, gridZ, near, logFarOverNear);
+    }
+
+    // 3D difference-volume prefix sum for per-cluster occupancy counts.
+    const diffX = gridX + 1;
+    const diffY = gridY + 1;
+    const diffRow = diffX * diffY;
+    const deltas = this.clusterDeltas;
+    deltas.fill(0, 0, diffRow * (gridZ + 1));
+
+    for (let li = 0; li < localWrite; li++) {
+      const at = li * 6;
+      const minX = bounds[at] ?? -1;
+      if (minX < 0) continue;
+      const y0 = (bounds[at + 1] ?? 0) * diffX;
+      const z0 = (bounds[at + 2] ?? 0) * diffRow;
+      const endX = (bounds[at + 3] ?? -1) + 1;
+      const y1 = ((bounds[at + 4] ?? -1) + 1) * diffX;
+      const z1 = ((bounds[at + 5] ?? -1) + 1) * diffRow;
+      deltas[z0 + y0 + minX] = (deltas[z0 + y0 + minX] ?? 0) + 1;
+      deltas[z0 + y0 + endX] = (deltas[z0 + y0 + endX] ?? 0) - 1;
+      deltas[z0 + y1 + minX] = (deltas[z0 + y1 + minX] ?? 0) - 1;
+      deltas[z0 + y1 + endX] = (deltas[z0 + y1 + endX] ?? 0) + 1;
+      deltas[z1 + y0 + minX] = (deltas[z1 + y0 + minX] ?? 0) - 1;
+      deltas[z1 + y0 + endX] = (deltas[z1 + y0 + endX] ?? 0) + 1;
+      deltas[z1 + y1 + minX] = (deltas[z1 + y1 + minX] ?? 0) + 1;
+      deltas[z1 + y1 + endX] = (deltas[z1 + y1 + endX] ?? 0) - 1;
+    }
+
+    const counts = this.clusterCounts;
+    let attemptedTotal = 0;
+    let cell = 0;
+    for (let z = 0; z < gridZ; z++) {
+      for (let y = 0; y < gridY; y++) {
+        let index = z * diffRow + y * diffX;
+        let rowSum = 0;
+        for (let x = 0; x < gridX; x++, index++, cell++) {
+          rowSum += deltas[index] ?? 0;
+          let count = rowSum;
+          if (y > 0) count += deltas[index - diffX] ?? 0;
+          if (z > 0) count += deltas[index - diffRow] ?? 0;
+          if (y > 0 && z > 0) count -= deltas[index - diffRow - diffX] ?? 0;
+          deltas[index] = count;
+          counts[cell] = count;
+          attemptedTotal += count;
+        }
+      }
+    }
+
+    const capacity = KERNEL_CLUSTER_LIGHT_INDEX_CAPACITY;
+    const capK =
+      attemptedTotal > capacity ? waterFillCapK(counts, clusterCount, capacity) : undefined;
+
+    const gridOut = this.clusterGrid;
+    const cursors = this.clusterCursors;
+    let reserved = 0;
+    let occupied = 0;
+    for (let ci = 0; ci < clusterCount; ci++) {
+      const base = ci * 2;
+      const rawCount = counts[ci] ?? 0;
+      const count = capK === undefined ? rawCount : Math.min(rawCount, capK);
+      gridOut[base] = reserved;
+      gridOut[base + 1] = count;
+      cursors[ci] = reserved;
+      reserved += count;
+      if (count > 0) occupied++;
+    }
+
+    this.ensureIndexList(reserved);
+    const indexList = this.lightIndexList;
+
+    if (capK !== undefined) {
+      // Capped membership write: keep lowest light indices per cluster.
+      let remaining = reserved;
+      deltas[clusterCount] = clusterCount;
+      for (let c = clusterCount - 1; c >= 0; c--) {
+        deltas[c] = (gridOut[c * 2 + 1] ?? 0) === 0 ? (deltas[c + 1] ?? clusterCount) : c;
+      }
+      for (let li = 0; li < localWrite && remaining > 0; li++) {
+        const at = li * 6;
+        const x0 = bounds[at] ?? -1;
+        if (x0 < 0) continue;
+        const y0 = bounds[at + 1] ?? 0;
+        const z0 = bounds[at + 2] ?? 0;
+        const x1 = bounds[at + 3] ?? -1;
+        const y1 = bounds[at + 4] ?? -1;
+        const z1 = bounds[at + 5] ?? -1;
+        const srcIndex = this.localIndices[li] as number;
+        for (let z = z0; z <= z1 && remaining > 0; z++) {
+          for (let y = y0; y <= y1 && remaining > 0; y++) {
+            const row = (z * gridY + y) * gridX;
+            const end = row + x1;
+            for (
+              let c = nextOpenCluster(deltas, row + x0);
+              c <= end;
+              c = nextOpenCluster(deltas, c + 1)
+            ) {
+              const cur = cursors[c] ?? 0;
+              indexList[cur] = srcIndex;
+              const nextCur = cur + 1;
+              cursors[c] = nextCur;
+              remaining--;
+              if (nextCur === (gridOut[c * 2] ?? 0) + (gridOut[c * 2 + 1] ?? 0)) {
+                deltas[c] = nextOpenCluster(deltas, c + 1);
+              }
+            }
+          }
+        }
+      }
+    } else if (reserved > 0) {
+      for (let li = 0; li < localWrite; li++) {
+        const at = li * 6;
+        const x0 = bounds[at] ?? -1;
+        if (x0 < 0) continue;
+        const y0 = bounds[at + 1] ?? 0;
+        const z0 = bounds[at + 2] ?? 0;
+        const x1 = bounds[at + 3] ?? -1;
+        const y1 = bounds[at + 4] ?? -1;
+        const z1 = bounds[at + 5] ?? -1;
+        const srcIndex = this.localIndices[li] as number;
+        for (let z = z0; z <= z1; z++) {
+          let row = (z * gridY + y0) * gridX;
+          for (let y = y0; y <= y1; y++, row += gridX) {
+            for (let c = row + x0; c <= row + x1; c++) {
+              const cur = cursors[c] ?? 0;
+              indexList[cur] = srcIndex;
+              cursors[c] = cur + 1;
+            }
+          }
+        }
+      }
+    }
+
+    // Pack unified storage buffer: [header(16) | dirIndices | clusterGrid | lightIndexList].
+    const dirWordOffset = KERNEL_CLUSTER_HEADER_WORDS;
+    const gridWordOffset = dirWordOffset + dirWrite;
+    const gridWordCount = clusterCount * KERNEL_CLUSTER_GRID_STRIDE_U32;
+    const indexWordOffset = gridWordOffset + gridWordCount;
+    const totalStorageWords = indexWordOffset + reserved;
+
+    this.ensureStorageWords(totalStorageWords);
+    const out = this.storageWords;
+    out[0] = gridX;
+    out[1] = gridY;
+    out[2] = gridZ;
+    out[3] = admittedLocal;
+    out[4] = f32Bits(near);
+    out[5] = f32Bits(far);
+    out[6] = f32Bits(logFarOverNear);
+    out[7] = gridWordOffset;
+    out[8] = indexWordOffset;
+    out[9] = dirWordOffset;
+    out[10] = dirWrite;
+    out[11] = f32Bits(Math.max(1, viewportWidth));
+    out[12] = f32Bits(Math.max(1, viewportHeight));
+    out[13] = 0;
+    out[14] = 0;
+    out[15] = 0;
+    if (dirWrite > 0) {
+      out.set(this.dirIndices.subarray(0, dirWrite), dirWordOffset);
+    }
+    out.set(gridOut.subarray(0, gridWordCount), gridWordOffset);
+    if (reserved > 0) {
+      out.set(indexList.subarray(0, reserved), indexWordOffset);
+    }
+    this.storageWordLength = totalStorageWords;
+
+    const clusterGridBytes = gridWordCount * 4;
+    const lightIndexListBytes = reserved * 4;
+    const lightDataBytes = admittedLocal * 112;
+    const lightBoundsBytes = (8 + admittedLocal * 20) * 4;
+
+    this.lastFallbackMeta = Object.freeze({
+      width: KERNEL_CLUSTER_TEXTURE_WIDTH,
+      height: 1,
+      gridWordOffset: 0,
+      indexWordOffset: 0,
+      dirWordOffset: 0,
+      dirCount: dirWrite,
+      near,
+      far,
+      logFarOverNear,
+      viewportWidth: Math.max(1, viewportWidth),
+      viewportHeight: Math.max(1, viewportHeight),
+      gridX,
+      gridY,
+      gridZ,
+      active: true,
+    });
+
+    this.lastStats = Object.freeze({
+      active: true,
+      grid,
+      requestedLocalLights: requestedLocal,
+      admittedLocalLights: admittedLocal,
+      droppedLocalLights: droppedLocal,
+      directionalCount: dirWrite,
+      occupied,
+      indexCount: reserved,
+      clusterEntryCapK: capK ?? null,
+      droppedClusterEntries: attemptedTotal - reserved,
+      clusterGridBytes,
+      lightIndexListBytes,
+      lightDataBytes,
+      lightBoundsBytes,
+    });
+    return this.lastStats;
+  }
+
+  /**
+   * Pack the WebGL2 `rgba32uint` cluster texture (`width = 1024`, 4 u32 words per texel)
+   * matching `packages/shader/src/cluster-texture-data.wgsl` addressing:
+   *   `[lights (N * 20 words) | cluster_grid (cells * 2 words) | light_index_list | dir_indices]`.
+   */
+  packFallbackTexture(
+    lights: readonly KernelStandardLightInput[],
+    spotShadowSlots?: readonly { readonly lightIndex: number; readonly slot: number }[],
+  ): KernelClusterFallbackTextureMeta {
+    const meta = this.lastFallbackMeta;
+    if (!meta.active) {
+      this.ensureFallbackTexRows(1);
+      this.fallbackTexWords.fill(0, 0, KERNEL_CLUSTER_TEXTURE_WIDTH * 4);
+      return meta;
+    }
+
+    const spotSlotByLight = new Map<number, number>();
+    if (spotShadowSlots !== undefined) {
+      for (const entry of spotShadowSlots) {
+        if (entry.slot >= 0 && entry.slot < 4) {
+          spotSlotByLight.set(entry.lightIndex, entry.slot);
+        }
+      }
+    }
+
+    const lightSlotCount = Math.min(lights.length, KERNEL_CLUSTER_MAX_LIGHTS + meta.dirCount);
+    const lightWords = lightSlotCount * KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS;
+    const gridWordCount = meta.gridX * meta.gridY * meta.gridZ * KERNEL_CLUSTER_GRID_STRIDE_U32;
+    const indexWordCount = this.lastStats.indexCount;
+    const dirWordCount = meta.dirCount;
+    const gridWordOffset = lightWords;
+    const indexWordOffset = gridWordOffset + gridWordCount;
+    const dirWordOffset = indexWordOffset + indexWordCount;
+    const totalWords = dirWordOffset + dirWordCount;
+    const rowWords = KERNEL_CLUSTER_TEXTURE_WIDTH * 4;
+    const height = Math.max(1, Math.ceil(totalWords / rowWords));
+
+    this.ensureFallbackTexRows(height);
+    const u32 = this.fallbackTexWords;
+    const f32 = this.fallbackTexF32;
+
+    for (let i = 0; i < lightSlotCount; i++) {
+      const lt = lights[i] as KernelStandardLightInput;
+      const base = i * KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS;
+      const kindCode = lt.kind === 'point' ? 1 : lt.kind === 'spot' ? 2 : 0;
+      const pos = lt.position;
+      const dir = lt.direction;
+      f32[base] = pos !== undefined ? pos[0] : 0;
+      f32[base + 1] = pos !== undefined ? pos[1] : 0;
+      f32[base + 2] = pos !== undefined ? pos[2] : 0;
+      f32[base + 3] = lt.range ?? 0;
+      f32[base + 4] = dir !== undefined ? dir[0] : 0;
+      f32[base + 5] = dir !== undefined ? dir[1] : -1;
+      f32[base + 6] = dir !== undefined ? dir[2] : 0;
+      f32[base + 7] = lt.intensity;
+      f32[base + 8] = lt.color[0];
+      f32[base + 9] = lt.color[1];
+      f32[base + 10] = lt.color[2];
+      const outer = lt.outerConeCos ?? 0.7;
+      f32[base + 11] = outer;
+      f32[base + 12] = kindCode;
+      f32[base + 13] = lt.innerConeCos ?? Math.min(1, outer + 0.1);
+      f32[base + 14] = lt.decay ?? 2.0;
+      const spotSlot = spotSlotByLight.get(i);
+      f32[base + 15] = spotSlot !== undefined ? (lt.shadowIntensity ?? 1.0) : 0;
+      u32[base + 16] = lt.lightingChannels === undefined ? 0xffff_ffff : lt.lightingChannels >>> 0;
+      u32[base + 17] = spotSlot !== undefined ? (spotSlot + 1) >>> 0 : 0;
+      u32[base + 18] = 0;
+      u32[base + 19] = 0;
+    }
+
+    u32.set(this.clusterGrid.subarray(0, gridWordCount), gridWordOffset);
+    if (indexWordCount > 0) {
+      u32.set(this.lightIndexList.subarray(0, indexWordCount), indexWordOffset);
+    }
+    if (dirWordCount > 0) {
+      u32.set(this.dirIndices.subarray(0, dirWordCount), dirWordOffset);
+    }
+
+    this.lastFallbackMeta = Object.freeze({
+      ...meta,
+      width: KERNEL_CLUSTER_TEXTURE_WIDTH,
+      height,
+      gridWordOffset,
+      indexWordOffset,
+      dirWordOffset,
+    });
+    return this.lastFallbackMeta;
+  }
+}

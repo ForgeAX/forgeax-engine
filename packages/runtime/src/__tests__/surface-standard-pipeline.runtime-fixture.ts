@@ -5,7 +5,6 @@ import { defineSystem, type EntityHandle, Time, Update, World } from '@forgeax/e
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import type { RhiBackendInstrumentation } from '@forgeax/engine-render';
 import {
   ANTIALIAS_MSAA,
   CAMERA_PROJECTION_ORTHOGRAPHIC,
@@ -20,12 +19,13 @@ import {
   MeshRenderer,
   ReadonlyDynamicInputPage,
   type Renderer,
+  type RendererOptions,
   type RenderFrameInput,
   type RenderWorldLease,
   type SurfaceDynamicInputFrame,
   type SurfaceDynamicInputMemberIdentity,
 } from '@forgeax/engine-render';
-import { type RhiDevice, RhiError } from '@forgeax/engine-rhi';
+import type { RhiDevice } from '@forgeax/engine-rhi';
 import type { EncodedTape, RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import {
   GlobalTransform,
@@ -527,59 +527,59 @@ function reserveSurfaceDynamicInputRanges(
   );
 }
 
-type SurfaceLossInfo = Awaited<RhiDevice['lost']>;
-
 export interface SurfaceHostLossSignal {
-  readonly device: RhiDevice;
+  readonly device?: RhiDevice | undefined;
   readonly generation: number;
   readonly trigger: () => void;
   readonly triggerOnNextSubmit: () => void;
 }
 
 /**
- * Host loss test capability wired into each real RHI device. It resolves the
- * device's actual `lost` promise and lets Renderer own teardown and rebuild;
+ * Host loss test capability wired into the kernel-owned device via `deviceFaults`.
+ * It resolves the device's `lost` promise and lets Renderer own teardown and rebuild;
  * it does not mutate Renderer state or substitute a resource.
  */
 export function createSurfaceHostLossInstrumentation(): {
   readonly signals: SurfaceHostLossSignal[];
-  readonly instrumentation: RhiBackendInstrumentation;
+  readonly deviceFaults: NonNullable<RendererOptions['deviceFaults']>;
 } {
   const signals: SurfaceHostLossSignal[] = [];
-  const armedSubmitFailures = new WeakSet<RhiDevice>();
-  const deviceLost: NonNullable<RhiBackendInstrumentation['deviceLost']> = (device) => {
-    let resolveLoss!: (info: SurfaceLossInfo) => void;
-    const lost = new Promise<SurfaceLossInfo>((resolve) => {
-      resolveLoss = resolve;
-    });
-    const generation = signals.length;
-    signals.push({
-      device,
-      generation,
-      trigger: () =>
-        resolveLoss({
-          reason: 'unknown',
-          message: `host-injected surface lifecycle loss for generation ${generation}`,
-        }),
-      triggerOnNextSubmit: () => {
-        armedSubmitFailures.add(device);
-      },
-    });
-    return lost;
+  let armedSubmitFailure: SurfaceHostLossSignal | undefined;
+  const deviceFaults: NonNullable<RendererOptions['deviceFaults']> = {
+    deviceLost: () => {
+      let resolveLoss!: (info: { readonly reason: string; readonly message: string }) => void;
+      const lost = new Promise<{ readonly reason: string; readonly message: string }>((resolve) => {
+        resolveLoss = resolve;
+      });
+      const generation = signals.length;
+      const signal: SurfaceHostLossSignal = {
+        generation,
+        trigger: () =>
+          resolveLoss({
+            reason: 'unknown',
+            message: `host-injected surface lifecycle loss for generation ${generation}`,
+          }),
+        triggerOnNextSubmit: () => {
+          armedSubmitFailure = signal;
+        },
+      };
+      signals.push(signal);
+      return lost;
+    },
+    beforeSubmit: () => {
+      const current = signals.at(-1);
+      if (current === undefined || armedSubmitFailure !== current) {
+        return undefined;
+      }
+      armedSubmitFailure = undefined;
+      current.trigger();
+      return {
+        code: 'queue-submit-failed',
+        hint: 'recover the renderer and retry the still-queued VFX continuation',
+      };
+    },
   };
-  const beforeSubmit: NonNullable<RhiBackendInstrumentation['beforeSubmit']> = (device) => {
-    const signal = signals.find((candidate) => candidate.device === device);
-    if (signal === undefined || !armedSubmitFailures.delete(device)) {
-      return undefined;
-    }
-    signal.trigger();
-    return new RhiError({
-      code: 'queue-submit-failed',
-      expected: 'the replacement-device recovery fixture to reject the armed submission once',
-      hint: 'recover the renderer and retry the still-queued VFX continuation',
-    });
-  };
-  return { signals, instrumentation: { beforeSubmit, deviceLost } };
+  return { signals, deviceFaults };
 }
 
 const SURFACE_APP_EVENT_LIFETIME_SECONDS = 0.45;

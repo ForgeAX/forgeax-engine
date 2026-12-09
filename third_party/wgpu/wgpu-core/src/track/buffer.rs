@@ -337,6 +337,14 @@ impl BufferTracker {
         self.metadata.owned_resources()
     }
 
+    pub fn clear_transitions(&mut self) {
+        self.temp.clear();
+    }
+
+    pub fn has_pending_transitions(&self) -> bool {
+        !self.temp.is_empty()
+    }
+
     /// Drains all currently pending transitions.
     pub fn drain_transitions<'a, 'b: 'a>(
         &'b mut self,

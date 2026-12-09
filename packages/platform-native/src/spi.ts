@@ -68,6 +68,19 @@ export interface NativeHttpResponse {
   readonly body: Uint8Array;
 }
 
+export interface NativeVfsByteRange {
+  readonly start: number;
+  readonly end: number;
+}
+
+export interface NativeVfsReadResult {
+  readonly status: 200 | 206 | 404 | 416;
+  readonly totalLength: number;
+  readonly rangeStart: number;
+  readonly rangeEnd: number;
+  readonly bytes: Uint8Array;
+}
+
 export interface NativeHostSpi {
   readonly hostKind: 'node' | 'v8-host' | 'mock';
   readonly platform: NativeOsPlatform;
@@ -77,6 +90,10 @@ export interface NativeHostSpi {
   // 1. Read-only game assets (Android AAssetManager zero-unpack / Bundle / dist dir)
   readAsset(relPath: string): Uint8Array;
   assetExists(relPath: string): boolean;
+  readAssetCandidatesAsync?(
+    candidates: readonly string[],
+    range?: NativeVfsByteRange | null,
+  ): Promise<NativeVfsReadResult>;
 
   // 2. Writable app data storage (atomic tmp + rename)
   readData(relPath: string): Uint8Array | null;

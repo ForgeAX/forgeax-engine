@@ -5,9 +5,9 @@ import type {
   RhiDevice,
 } from '@forgeax/engine-rhi';
 import { RhiError } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { err, ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import { wrap } from '../recorder';
 
 const manifest: PipelineLibraryManifest = {

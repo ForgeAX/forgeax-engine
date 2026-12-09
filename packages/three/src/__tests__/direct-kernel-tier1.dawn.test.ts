@@ -78,12 +78,9 @@ import {
   uv,
   vec3,
 } from '@forgeax/engine/three/tsl';
-import {
-  createRenderKernel,
-  type RenderKernelExecutionTarget,
-} from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+import type { RenderKernelExecutionTarget } from '@forgeax/engine-render-kernel';
 import { describe, expect, it } from 'vitest';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 
 function sampleRgba(
   bytes: Uint8Array,
@@ -600,17 +597,7 @@ describe('Three.js Direct-to-RenderKernel Tier 1 suite (Dawn WebGPU)', () => {
     }
 
     // 2. Uniform-buffer fallback (supportsScene4Bgl = false, mirroring WebGL2 non-4BGL path)
-    const adapterRes = await webgpuRhi.requestAdapter({});
-    if (!adapterRes.ok) throw adapterRes.error;
-    const deviceRes = await adapterRes.value.requestDevice({});
-    if (!deviceRes.ok) throw deviceRes.error;
-    const realKernelRes = await createRenderKernel({
-      device: deviceRes.value,
-      createShaderModuleImmediate,
-      backend: 'wasm',
-    });
-    if (!realKernelRes.ok) throw realKernelRes.error;
-    const realKernel = realKernelRes.value;
+    const realKernel = await createOwnedHeadlessKernel();
     const fallbackTarget: RenderKernelExecutionTarget = {
       assets: realKernel.assets,
       backendKind: realKernel.backendKind,

@@ -9,7 +9,7 @@ description: >-
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-> Single-world typed-state machine: `defineState` + `setNextState` + state-scoped entity lifecycle (`despawnOnExit`/`despawnOnEnter`) + `OnEnter`/`OnExit` user schedule labels. It consumes existing component, resource, Query, and despawn primitives. Aggregates `@forgeax/engine-state`.
+> Single-world typed-state machine: `defineState` + `setNextState` + state-scoped entity lifecycle (`despawnOnExit`/`despawnOnEnter`) + `OnEnter`/`OnExit` user schedule labels. It consumes existing component, resource, Query, and despawn primitives via `@forgeax/engine/state`.
 
 ## Mental model
 
@@ -39,7 +39,7 @@ The `transitionStatesSystem` runs every frame (registered by `registerStatesPlug
 | `forgeax dev eval` | Unified live command | query state tokens in the current World |
 
 > [!IMPORTANT]
-> `StateErrorCode` is a 4-member closed union: `'state-already-defined'` | `'state-not-registered'` | `'invalid-variant'` | `'state-default-required'`. SSOT at `packages/state/src/errors.ts` -- read it there.
+> `StateErrorCode` is a 4-member closed union: `'state-already-defined'` | `'state-not-registered'` | `'invalid-variant'` | `'state-default-required'`.
 
 ## Transition pipeline (per-token, per-frame)
 
@@ -58,91 +58,18 @@ flowchart TD
 
 ## Idiom code skeleton
 
-```ts
-import { createApp } from '@forgeax/engine-app/browser';
-import { Update } from '@forgeax/engine-ecs';
-import { defineState, setNextState, getState, despawnOnExit, OnEnter, addOnEnter, inState } from '@forgeax/engine-state';
-import { createPrimitiveMesh } from '@forgeax/engine-geometry';
-import { defineSystem, Transform, MeshFilter, MeshRenderer, Camera, DirectionalLight } from '@forgeax/engine-runtime';
-
-// 1) Define state machines at module level
-export const LevelId = defineState('LevelId', ['main-menu', 'tutorial', 'street-a'] as const);
-export const GamePhase = defineState('GamePhase', ['loading', 'playing', 'paused'] as const);
-// LevelId.variants           -> readonly ['main-menu', 'tutorial', 'street-a']
-// LevelId.defaultValue       -> 'main-menu'
-// LevelId.nameToIdx.get('tutorial') -> 1
-
-const res = await createApp(canvas);
-// registerStatesPlugin is called automatically by createApp
-const { world, assets } = res.unwrap();
-const cube = assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
-
-// 2) Spawn level-scoped entities
-function spawnTutorial(world: World): void {
-  const e = world.spawn(
-    { component: Transform, data: { pos: [0, 0, 0] } },
-    { component: MeshFilter, data: { assetHandle: cube } },
-  ).unwrap();
-  despawnOnExit(world, e, LevelId, 'tutorial');
-}
-
-// 3) Request transitions
-setNextState(world, LevelId, 'tutorial');
-// Next frame: transitionStatesSystem flips LevelId -> 'tutorial'
-
-// 4) Read current state
-const current = getState(world, LevelId);
-if (current.ok) console.log('Current level:', current.value);
-
-// 5) Register transition callbacks
-addOnEnter(LevelId, 'tutorial', (w) => {
-  spawnTutorial(w);
-  console.log('Entered tutorial level');
-});
-
-// 6) Force re-trigger (e.g. restart level)
-setNextStateForce(world, LevelId, 'tutorial');
-// Even though already 'tutorial', force=true re-fires OnExit/OnEnter + scoped despawn
-
-// 7) Gate a system to run only in 'Playing' state
-const GameplaySystem = defineSystem({
-  name: 'gameplay',
-  queries: [{ with: [Transform] }],
-  runIf: inState(GamePhase, 'Playing'),
-  fn: (world, queryResults, commands) => {
-    // Only runs when GamePhase === 'Playing'
-  },
-});
-world.addSystem(Update, GameplaySystem);
-```
+Define state tokens at module scope (`defineState('LevelId', ['main-menu', 'tutorial', 'street-a'] as const)`), scope entities with `despawnOnExit(world, entity, token, variant)`, register callbacks via `addOnEnter`/`addOnExit`, trigger transitions via `setNextState` or `setNextStateForce`, read state via `getState`, and gate systems with `runIf: inState(token, variant)`. See the complete compiled example in [`state-machine.ts`](../../packages/engine/examples/state-machine.ts).
 
 ## inState condition factory (system gating by game state)
 
-`inState(token, variant)` returns a `(world: World) => boolean` predicate suitable for `SystemDescriptor.runIf`. The predicate reads the state token's current value from the World resource store each frame and returns `true` when the state matches the given variant.
-
-```ts
-import { defineSystem } from '@forgeax/engine-ecs';
-import { inState, defineState } from '@forgeax/engine-state';
-
-const GameState = defineState('GameState', ['Menu', 'Playing', 'Paused'] as const);
-
-// System runs only when GameState === 'Playing'
-const Gameplay = defineSystem({
-  name: 'gameplay',
-  queries: [{ with: [Transform] }],
-  runIf: inState(GameState, 'Playing'),
-  fn: (world, queryResults, commands) => {
-    // frame logic -- runs only in Playing state
-  },
-});
-```
+`inState(token, variant)` returns a `(world: World) => boolean` predicate suitable for `SystemDescriptor.runIf` (see [`state-machine.ts`](../../packages/engine/examples/state-machine.ts)). The predicate reads the state token's current value from the World resource store each frame and returns `true` when the state matches the given variant.
 
 **Behavior**:
 - State matches variant: predicate returns `true`, system runs normally.
 - State does not match: predicate returns `false`, system is silently skipped (no query execution, no fn call).
 - State not activated (resource not yet inserted): predicate returns `false` -- safe to use before `registerStatesPlugin`.
 
-**Implementation**: `inState` reuses `stateResourceKey(token)` (from `packages/state/src/resources.ts`) to derive the per-token Resource key, then reads the current state index via `world.getResource(key)` and compares against `token.nameToIdx.get(variant)`. Zero new primitives -- consumes ECS Resource CRUD only.
+**Implementation**: `inState` derives the per-token Resource key via `stateResourceKey(token)`, reads the current state index via `world.getResource(key)`, and compares against `token.nameToIdx.get(variant)` using standard ECS Resource CRUD.
 
 > [!IMPORTANT]
 > `inState` is the condition factory. Compose additional predicates in the calling system; the state package does not provide boolean combinators.
@@ -161,11 +88,7 @@ const Gameplay = defineSystem({
 
 ## Deeper
 
-- `StateToken` branded type + `as const` compile-time narrowing: source `packages/state/src/define-state.ts`
-- `StateErrorCode` 4-member closed union + discriminated detail: source `packages/state/src/errors.ts` (SSOT)
-- `transitionStatesSystem` 8-step pipeline: source `packages/state/src/transition-system.ts`
-- `inState` condition factory (predicate closure, resource key derivation): source `packages/state/src/conditions.ts`
-- `registerStatesPlugin` auto-wire in `createApp`: source `packages/app/src/create-app.ts`
+- Full state package contract and error details: [`packages/state/README.md`](../../packages/state/README.md)
 - Live state inspection: `forgeax dev eval`; the command executes in the current World realm.
 - Zero-intrusion design (consumes ECS primitives only): see [`forgeax-engine-ecs`](../forgeax-engine-ecs/SKILL.md)
 - App bootstrap + `createApp` auto-register: see [`forgeax-engine-app`](../forgeax-engine-app/SKILL.md)

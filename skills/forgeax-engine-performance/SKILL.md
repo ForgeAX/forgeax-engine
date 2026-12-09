@@ -489,8 +489,6 @@ the same workload, backend, quality and library configuration across runs.
 | Question | Read from the owner |
 | --- | --- |
 | Which built-in source-template options were actually selected? | Explicitly select `shaderTemplates` on the actual Renderer. It returns cached selections, requests, hits, cumulative compiler milliseconds and the `identifier` / `definesKey` list. Count legal combinations separately with the [publication roster test](../../packages/vite-plugin-shader/src/__tests__/variant-row-counts.unit.test.ts). |
-| What native work is outstanding right now? | Inspect `pipelineLibrary.pending` with `renderer.inspect({ fields: ['pipelineLibrary'] })` or the corresponding `execution.inspectRenderer` call on a split Render Worker. Keep `unidentified` with the pending recipes. |
-| What native work did the Renderer recently demand? | Use `runtimeRequests: true` to read bounded demand history in place of the full pending snapshot. Group recipes by semantic `pipeline.identity` when present, or by `pipeline.localIdentity` within one `runtimeRequests.libraryId`. Compare stage constants, entry points, layouts, attachment formats and sample count when attributing new recipes. |
 | What did a submitted draw actually bind? | Open a real frame with [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md#game-cli-entry). Use `rhi summary --passes` to locate the pass and `rhi inspect --work-index` for pipeline and bindings. |
 
 For atmosphere, request `environment` with `rasterPassRequests`.
@@ -582,7 +580,7 @@ the following from the game root to save a diagnostic snapshot.
 ```bash
 forgeax_revision='paste revision from dev status here'
 pnpm exec forgeax dev eval --revision "$forgeax_revision" --json --detail --code '
-  const options = { fields: ["frame", "profile", "capabilities", "pipelineLibrary", "shaderTemplates", "rasterPassRequests", "directionalShadow"], runtimeRequests: true };
+  const options = { fields: ["frame", "profile", "capabilities", "shaderTemplates", "directionalShadow"] };
   if (typeof execution !== "undefined" && typeof execution.inspectRenderer === "function") {
     const result = await execution.inspectRenderer(options);
     if (!result.ok || typeof renderer !== "undefined" || typeof assets === "undefined") return result;
@@ -598,23 +596,12 @@ pnpm exec forgeax dev eval --revision "$forgeax_revision" --json --detail --code
 An App host can use the same Worker query through `app.remoteEval`. Capture the
 pre-scene Renderer Ready sample in the host or a fixture before the first scene
 draw. Live `dev eval` requires the project owner to be ready. Check the Result
-and confirm that `pipelineLibrary` and `runtimeRequests` are present before
-interpreting numbers. The Renderer projects `shaderTemplates` from its own
+before interpreting numbers. The Renderer projects `shaderTemplates` from its own
 Registry, including when it runs in a separate Render Worker. The
 `sourceMaterialCompiles` rows count addressed MaterialAsset selections
 separately from built-in programs. On a split host the CLI example also
 reads the Engine Worker's Registry because it can compile a material before
 publishing the selected program to Render. Keep the two realms separate.
-
-Set `pipelineLibraryCollection: true` in a separate inspection before the
-diagnostic window to retain the bounded `rasterPassRequests` list. It reports
-the incoming variant, selected shader and layout, specialization constants,
-attachments, and the registered/fallback/unavailable decision. When a native
-pipeline is available, `nativeRecipe.localIdentity` joins the row to device
-demand history. Use the current device generation in that join. A label can
-be shared. Match descriptor fields for tape attribution and use native
-recipe identity for unique counts. Read the final snapshot before disabling
-collection with `pipelineLibraryCollection: false`.
 
 Save an earlier and a later snapshot, then run the [offline comparison tool](scripts/pipeline_audit.mjs).
 
@@ -628,32 +615,9 @@ From a built Engine checkout, `pipeline_audit.mjs --roster <shader-manifest.json
 counts legal material selections from a source-template manifest using the
 Engine's publication rules, including the subset for Coverage.
 
-The maintained Dawn fixture saves the empty renderer, first draw, roughness,
-Base Color map, cutout and Outline windows. From a checkout with the normal
-Dawn test dependencies, capture them outside the source tree.
-
-```bash
-forgeax_audit_dir=$(mktemp -d)
-FORGEAX_PIPELINE_AUDIT_DIR="$forgeax_audit_dir" pnpm exec vitest run \
-  --config config/vitest.dawn.config.ts --project dawn \
-  packages/runtime/src/__tests__/raster-pipeline-audit.dawn.test.ts
-node skills/forgeax-engine-performance/scripts/pipeline_audit.mjs \
-  "$forgeax_audit_dir/roughness-only.json" "$forgeax_audit_dir/add-base-color-map.json"
-```
-
-For two observations from one device library, filter history by `sequence`
-greater than the earlier `latestSequence`. Keep `overwritten`, the sequence
-range and missing recipe fields. A changed `libraryId` starts a new series.
-Report incomplete windows and missing backend support explicitly. Use
-`preloadAtDemand` to distinguish startup or background membership from
-`absent`, `indexing` and `unavailable` at demand time.
-
-Report template selections, registered Shader Module and pipeline records,
-creation attempts, hits and native asynchronous completions as separate counts.
-A synchronous request's `returned` outcome confirms handle return. Use
-library-local timestamps for queue and compile durations. Read snapshots at
-milestones outside ordinary frame timing. Full recipe export has a separate
-[explicit collection and export contract](../../packages/app/README.md#renderer-inspection-through-public-app-eval).
+Report template selections, requests, hits and compiler milliseconds as separate
+counts, and read snapshots at milestones outside ordinary frame timing. Native
+pipeline and binding facts come from an RHI Debug capture of the submitted frame.
 
 ## Optimize GPU frames from a capture
 
@@ -1389,11 +1353,9 @@ For a binding audit:
    offsets. Read stage visibility from the bind group layout descriptor.
 2. Count distinct buffer handles by owner label. Use cold captures for creation
    and steady captures for live requested bytes and `writeBuffer` counts.
-3. Enable `renderer.inspect({ pipelineLibraryCollection: true })` on a supported
-   backend before the diagnostic frame. Read
-   `renderer.inspect({ fields: ['shaderTemplates', 'pipelineLibrary', 'rasterPassRequests'], runtimeRequests: true })`
-   to compare program selection, native layouts, and pipeline reuse. Record
-   completed-frame timings with route collection and RHI capture disabled.
+3. Read `renderer.inspect({ fields: ['shaderTemplates'] })` to compare program
+   selection, and take native layouts and pipeline reuse from the capture. Record
+   completed-frame timings with RHI capture disabled.
 
 `report` uses the built RHI Debug module at `packages/rhi-debug/dist/index.mjs`
 under the current directory; supply `--rhi-module` for another installation.

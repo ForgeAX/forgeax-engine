@@ -102,7 +102,6 @@ const isolatedChildProjects = new Set([
   '@forgeax/engine-devkit',
   '@forgeax/engine-render',
   '@forgeax/engine-vite-plugin-pack',
-  '@forgeax/engine-rhi-wgpu',
   '@forgeax/engine-runtime',
 ]);
 // Run 41202344079 left two eight-partition lanes at the 45-minute job bound,
@@ -267,8 +266,8 @@ const isolatedCoverageFileSets = [
     // Run 40653718555 crossed the unchanged 5 s budget while hashing the
     // complete 30 + 3 MiB source-identity oracle beside platform coverage.
     // Preserve the whole file; this exclusive placement weight is an estimate.
-    project: '@forgeax/engine-rhi-webgpu',
-    files: ['packages/rhi-webgpu/src/__tests__/pipeline-library.unit.test.ts'],
+    project: '@forgeax/engine-rhi-debug',
+    files: ['packages/rhi-debug/src/webgpu-adapter/__tests__/pipeline-library.unit.test.ts'],
     weight: 15,
   },
   {
@@ -792,6 +791,9 @@ export const retiredCoverageProjects = Object.freeze([
   '@forgeax/engine-intelligence-fake',
   '@forgeax/engine-interaction',
   '@forgeax/engine-npc',
+  '@forgeax/engine-rhi-null',
+  '@forgeax/engine-rhi-wgpu',
+  '@forgeax/engine-rhi-webgpu',
 ]);
 
 /** Roster names that still own a Vitest project. */
@@ -860,7 +862,9 @@ export function projectGroups(projects, size) {
       }
     }
     if (sharedProjects.length) groups.push(sharedProjects);
-    return groups;
+    // Retired names keep their roster position so chunks stay stable, but a child with no
+    // runnable project would carry no --project selector and run the whole workspace.
+    return groups.filter((projects) => runnableProjects(projects).length > 0);
   });
 }
 

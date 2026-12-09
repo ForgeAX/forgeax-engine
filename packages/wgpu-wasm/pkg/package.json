@@ -1,7 +1,7 @@
 {
   "name": "wgpu-wasm",
   "type": "module",
-  "description": "wgpu 30 + naga 30 + wasm-bindgen merged crate exposing RHI raw bindings (rhi.rs) + naga three-phase pipeline (naga.rs) to JS for @forgeax/engine-rhi-wgpu + @forgeax/engine-naga thin shells (feat-20260511-naga-rhi-wgpu-merge).",
+  "description": "wgpu 30 + naga 30 + wasm-bindgen merged crate exposing the render kernel (kernel.rs) and the naga three-phase pipeline (naga.rs) to JS for @forgeax/engine-render-kernel and @forgeax/engine-naga.",
   "version": "0.0.0",
   "license": "Apache-2.0",
   "files": [

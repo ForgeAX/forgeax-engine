@@ -14,6 +14,7 @@ import {
   type KernelGraphFrameResources,
   type KernelGraphRasterEncoder,
   type KernelGraphTextureHandle,
+  type KernelGraphTextureRef,
   type KernelPipelineTargets,
   type KernelRenderGraphBuilderLike,
   type KernelStandardPipelineFrame,
@@ -22,7 +23,13 @@ import {
   type Result,
   type SamplerId,
   type ShaderProgramId,
+  type TextureId,
+  type TextureOrTempId,
 } from '@forgeax/engine-render-kernel';
+import {
+  addDeformationTextureGraph,
+  type DeformationTexturePassDecl,
+} from '../deformation/texture-graph';
 import type {
   RenderFeatureFullscreenProgramDeclaration,
   RenderFeaturePassDeclaration,
@@ -34,7 +41,9 @@ import {
   extractWgslText,
   FEATURE_MATERIAL_TEXTURE_PREFIX,
   type FeatureBridgeResourceRegistry,
+  scopedResourceKey,
   toUint8View,
+  workScopeKey,
 } from './feature-bridge-resources';
 import { SCENE_SDF_HEADER_BYTES } from './feature-bridge-scene-sdf';
 
@@ -42,6 +51,7 @@ export interface CompiledFullscreenProgramState {
   readonly name: string;
   readonly shaderId: ShaderProgramId;
   readonly decl: RenderFeatureFullscreenProgramDeclaration;
+  readonly hasSamplerSlot: boolean;
   readonly hasDepthSamplerSlot: boolean;
   frameParams: Uint8Array | undefined;
 }
@@ -65,6 +75,29 @@ export interface LiveFeatureMaterialValues {
   readonly roughness?: number | undefined;
   readonly emissive?: readonly number[] | undefined;
   readonly emissiveIntensity?: number | undefined;
+  readonly paramSchema?: readonly { readonly name: string; readonly type: string }[] | undefined;
+  readonly rawValues?: Readonly<Record<string, unknown>> | undefined;
+  readonly textures?: readonly (TextureId | undefined)[] | undefined;
+  readonly texturesByName?: Readonly<Record<string, TextureId | undefined>> | undefined;
+}
+
+export interface LiveFeatureLightingState {
+  readonly directional?:
+    | {
+        readonly direction: readonly [number, number, number];
+        readonly color: readonly [number, number, number];
+        readonly intensity: number;
+        readonly lightingChannels: number;
+      }
+    | undefined;
+  readonly skylight?:
+    | {
+        readonly color: readonly [number, number, number];
+        readonly intensity: number;
+        readonly rotation?: readonly [number, number, number, number] | undefined;
+        readonly hasEquirect?: boolean | undefined;
+      }
+    | undefined;
 }
 
 export interface LiveGeneralPlanState {
@@ -86,9 +119,15 @@ export interface LiveGeneralPlanState {
     Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-program' }>
   >;
   passesByKey: ReadonlyMap<string, RenderFeaturePassDeclaration>;
+  passWorkScopeByKey?: ReadonlyMap<string, RenderFeatureWork['scope']> | undefined;
+  runFrameScope?: boolean;
+  activeViewIdentity?: string | undefined;
   textureReadbacks: AdaptedTextureReadbackTicket[];
   fog?: LiveFeatureFogState | undefined;
+  lighting?: LiveFeatureLightingState | undefined;
+  depthFormat?: GPUTextureFormat | undefined;
   resolveMaterial?: ((handle: number) => LiveFeatureMaterialValues | undefined) | undefined;
+  sharedPreShadowHandles?: InstalledGraphHandles | undefined;
 }
 
 interface InstalledGraphHandles {
@@ -111,7 +150,7 @@ export function allocateBridgeReadbackTicket(): number {
 export function declarationNeedsDepth(decl: RenderFeatureFullscreenProgramDeclaration): boolean {
   return (decl.reads ?? []).some((r) => {
     const key = typeof r === 'string' ? r : r.key;
-    return key === 'scene-depth' || key === 'depth';
+    return key === 'scene-depth' || key === 'depth' || key === 'output-depth';
   });
 }
 
@@ -130,10 +169,14 @@ export function installFullscreenProgramPass(
   if (!outTexRes.ok) return outTexRes;
   const outTex: KernelGraphTextureHandle = outTexRes.value;
 
-  const extraReads: KernelGraphTextureHandle[] = [inputColor];
+  const extraReads: KernelGraphTextureRef[] = [inputColor];
   const needsDepth = declarationNeedsDepth(prog.decl);
-  if (needsDepth && targets.sceneDepth !== undefined) {
-    extraReads.push(targets.sceneDepth);
+  const depthReadView =
+    needsDepth && targets.sceneDepth !== undefined
+      ? builder.view(targets.sceneDepth, { aspect: 'depth-only' })
+      : undefined;
+  if (depthReadView !== undefined) {
+    extraReads.push(depthReadView);
   }
 
   let bgId = 0;
@@ -145,15 +188,17 @@ export function installFullscreenProgramPass(
     prepare(frame, res) {
       const b = res.beginBindingSet();
       res.bindTexture(b, 0, inputColor);
-      b.bindSampler(1, frame.postSampler);
-      let nextSlot = 2;
+      let nextSlot = 1;
+      if (prog.hasSamplerSlot) {
+        b.bindSampler(nextSlot++, frame.postSampler);
+      }
       const paramBytes = prog.frameParams ?? prog.decl.params?.defaultValue;
       if (paramBytes !== undefined && paramBytes.byteLength > 0) {
         const u = res.writeUniform(paramBytes);
         b.bindUniformSlice(nextSlot++, u.offset, u.length);
       }
-      if (needsDepth && targets.sceneDepth !== undefined) {
-        res.bindTexture(b, nextSlot++, targets.sceneDepth);
+      if (depthReadView !== undefined) {
+        res.bindTexture(b, nextSlot++, depthReadView);
         if (prog.hasDepthSamplerSlot) {
           b.bindSampler(nextSlot++, getDepthSampler() ?? frame.postSampler);
         }
@@ -170,10 +215,14 @@ export function installFullscreenProgramPass(
   return ok(undefined);
 }
 
+type BridgePipelineTargets = Omit<KernelPipelineTargets, 'sceneDepth'> & {
+  readonly sceneDepth?: KernelGraphTextureRef | undefined;
+};
+
 function resolvePipelineTarget(
   name: string,
-  targets: KernelPipelineTargets,
-): KernelGraphTextureHandle | undefined {
+  targets: BridgePipelineTargets,
+): KernelGraphTextureRef | undefined {
   if (name === 'scene-color' || name === 'current-color' || name === 'color') {
     return targets.currentColor ?? targets.sceneColor;
   }
@@ -183,20 +232,61 @@ function resolvePipelineTarget(
   if (name === 'output' || name === 'swapchain') {
     return targets.outputTarget;
   }
-  if (name === 'scene-depth' || name === 'depth') {
-    return targets.sceneDepth;
+  if (name === 'scene-depth' || name === 'depth' || name === 'output-depth') {
+    return (
+      (name === 'output-depth' ? targets.extras?.['output-depth'] : undefined) ??
+      targets.resolvedDepth ??
+      targets.sceneDepth
+    );
   }
   return targets.extras?.[name];
+}
+
+function resolveScopedMap<T>(
+  map: ReadonlyMap<string, T>,
+  name: string,
+  scopeKey: string,
+): T | undefined {
+  if (scopeKey !== 'frame') {
+    const scoped = map.get(scopedResourceKey(scopeKey, name));
+    if (scoped !== undefined) return scoped;
+  }
+  return map.get(name);
+}
+
+function isPassScopeActive(live: LiveGeneralPlanState, scope: RenderFeatureWork['scope']): boolean {
+  if (scope === 'frame') return live.runFrameScope !== false;
+  return live.activeViewIdentity === scope.view;
+}
+
+function graphPassNameForScope(
+  featureId: string,
+  scope: RenderFeatureWork['scope'],
+  passName: string,
+): string {
+  return scope === 'frame' ? `${featureId}.${passName}` : `${featureId}.${scope.view}.${passName}`;
 }
 
 function resolveNamedTexture(
   name: string,
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
-  targets: KernelPipelineTargets,
-): KernelGraphTextureHandle | undefined {
-  const canonical = registry.resolveAliasedName(name);
-  return handles.textures.get(canonical) ?? resolvePipelineTarget(canonical, targets);
+  targets: BridgePipelineTargets,
+  scopeKey = 'frame',
+): KernelGraphTextureRef | undefined {
+  const canonical = registry.resolveAliasedName(name, scopeKey);
+  return (
+    resolveScopedMap(handles.textures, canonical, scopeKey) ??
+    resolvePipelineTarget(canonical, targets)
+  );
+}
+
+function resolveNamedBufferHandle(
+  name: string,
+  handles: InstalledGraphHandles,
+  scopeKey = 'frame',
+): KernelGraphBufferHandle | undefined {
+  return resolveScopedMap(handles.buffers, name, scopeKey);
 }
 
 function detectStorageWriteBindings(
@@ -239,7 +329,7 @@ function createGraphTextureForResource(
 
 function registerWorkGraphHandles(
   featureId: string,
-  works: readonly RenderFeatureWork[],
+  live: LiveGeneralPlanState,
   registry: FeatureBridgeResourceRegistry,
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   targets: KernelPipelineTargets,
@@ -247,50 +337,70 @@ function registerWorkGraphHandles(
   const textures = new Map<string, KernelGraphTextureHandle>();
   const buffers = new Map<string, KernelGraphBufferHandle>();
 
-  for (const work of works) {
+  for (const work of live.works) {
+    const scopeKey = workScopeKey(work.scope);
     for (const r of work.resources) {
+      const key = scopedResourceKey(scopeKey, r.name);
       if (
         (r.kind === 'graph-texture' || r.kind === 'texture' || r.kind === 'scene-noise') &&
-        !textures.has(r.name)
+        !textures.has(key)
       ) {
-        const owned = registry.textures.get(r.name);
+        const owned = registry.resolveTexture(r.name, scopeKey);
         if (owned !== undefined) {
+          const rName = r.name;
           const imported = builder.importTexture(
-            `${featureId}.${r.name}`,
+            `${featureId}.${key}`,
             { format: owned.format, width: owned.width, height: owned.height },
-            () => registry.textures.get(r.name)?.id ?? owned.id,
+            () => registry.resolveTexture(rName, scopeKey)?.id ?? owned.id,
           );
           if (!imported.ok) return imported;
-          textures.set(r.name, imported.value);
+          textures.set(key, imported.value);
           if (owned.materialSource === true) {
             targets.setExtra?.(
-              `${FEATURE_MATERIAL_TEXTURE_PREFIX}${featureId}/${r.name}`,
+              `${FEATURE_MATERIAL_TEXTURE_PREFIX}${featureId}/${rName}`,
               imported.value,
             );
           }
         } else if (r.kind === 'graph-texture') {
-          const texture = createGraphTextureForResource(featureId, r, builder);
+          const texture = createGraphTextureForResource(
+            scopeKey === 'frame' ? featureId : `${featureId}.${scopeKey}`,
+            r,
+            builder,
+          );
           if (!texture.ok) return texture;
-          textures.set(r.name, texture.value);
+          textures.set(key, texture.value);
         }
-      } else if (r.kind === 'buffer' && !buffers.has(r.name)) {
-        const owned = registry.buffers.get(r.name);
-        if (owned === undefined) continue;
-        const impRes = builder.importBuffer(
-          `${featureId}.${r.name}`,
-          () => registry.buffers.get(r.name)?.id ?? owned.id,
+      } else if (r.kind === 'scene-depth' && !textures.has(r.name)) {
+        const sd = registry.sceneDepth.get(r.name);
+        if (sd === undefined) continue;
+        const rName = r.name;
+        const impRes = builder.importTexture(
+          `feature-scene-depth.${rName}`,
+          { format: 'depth32float', width: sd.width, height: sd.height },
+          () => registry.sceneDepth.get(rName)?.textureId ?? sd.textureId,
         );
         if (!impRes.ok) return impRes;
-        buffers.set(r.name, impRes.value);
+        textures.set(rName, impRes.value);
+      } else if ((r.kind === 'buffer' || r.kind === 'prepared-gpu-resource') && !buffers.has(key)) {
+        const owned = registry.resolveBuffer(r.name, scopeKey);
+        if (owned === undefined) continue;
+        const rName = r.name;
+        const impRes = builder.importBuffer(
+          `${featureId}.${key}`,
+          () => registry.resolveBuffer(rName, scopeKey)?.id ?? owned.id,
+        );
+        if (!impRes.ok) return impRes;
+        buffers.set(key, impRes.value);
       } else if (r.kind === 'scene-sdf' && !buffers.has(r.name)) {
         const sdf = registry.sceneSdf.get(r.name);
         if (sdf === undefined) continue;
+        const rName = r.name;
         const impRes = builder.importBuffer(
-          `${featureId}.${r.name}`,
-          () => registry.sceneSdf.get(r.name)?.outputBuf ?? sdf.outputBuf,
+          `${featureId}.${rName}`,
+          () => registry.sceneSdf.get(rName)?.outputBuf ?? sdf.outputBuf,
         );
         if (!impRes.ok) return impRes;
-        buffers.set(r.name, impRes.value);
+        buffers.set(rName, impRes.value);
       }
     }
   }
@@ -305,9 +415,10 @@ function bindNamedComputeEntry(
   offset: number | undefined,
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
-  targets: KernelPipelineTargets,
+  targets: BridgePipelineTargets,
+  scopeKey: string,
 ): void {
-  const buf = registry.buffers.get(resourceName);
+  const buf = registry.resolveBuffer(resourceName, scopeKey);
   if (buf !== undefined) {
     b.bindBuffer(binding, buf.id, offset ?? 0);
     return;
@@ -317,12 +428,12 @@ function bindNamedComputeEntry(
     b.bindBuffer(binding, sdf.outputBuf, offset ?? 0);
     return;
   }
-  const tex = resolveNamedTexture(resourceName, registry, handles, targets);
+  const tex = resolveNamedTexture(resourceName, registry, handles, targets, scopeKey);
   if (tex !== undefined) {
     res.bindTexture(b, binding, tex);
     return;
   }
-  const smp = registry.samplers.get(resourceName);
+  const smp = registry.resolveSampler(resourceName, scopeKey);
   if (smp !== undefined) {
     b.bindSampler(binding, smp.id);
   }
@@ -333,40 +444,43 @@ function collectComputePassAccesses(
   live: LiveGeneralPlanState,
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
-  targets: KernelPipelineTargets,
+  targets: BridgePipelineTargets,
+  scopeKey: string,
 ): {
   readonly bindingNames: readonly string[];
   readonly bufferReads: KernelGraphBufferHandle[];
   readonly bufferWrites: KernelGraphBufferHandle[];
-  readonly textureReads: KernelGraphTextureHandle[];
-  readonly textureWrites: KernelGraphTextureHandle[];
+  readonly textureReads: KernelGraphTextureRef[];
+  readonly textureWrites: KernelGraphTextureRef[];
 } {
   const bindingNameSet = new Set<string>([pass.bindings]);
   const bufReadSet = new Set<KernelGraphBufferHandle>();
   const bufWriteSet = new Set<KernelGraphBufferHandle>();
-  const texReadSet = new Set<KernelGraphTextureHandle>();
-  const texWriteSet = new Set<KernelGraphTextureHandle>();
+  const texReadSet = new Set<KernelGraphTextureRef>();
+  const texWriteSet = new Set<KernelGraphTextureRef>();
 
   for (const d of pass.dispatches) {
     if (d.bindings !== undefined) bindingNameSet.add(d.bindings);
     if (d.kind === 'indirect') {
-      const h = handles.buffers.get(d.resource);
+      const h = resolveNamedBufferHandle(d.resource, handles, scopeKey);
       if (h !== undefined) bufReadSet.add(h);
     }
   }
 
-  const storageTexBindings = detectStorageWriteBindings(live.computePrograms.get(pass.program));
+  const storageTexBindings = detectStorageWriteBindings(
+    resolveScopedMap(live.computePrograms, pass.program, scopeKey),
+  );
   for (const bName of bindingNameSet) {
-    const decl = live.computeBindings.get(bName);
+    const decl = resolveScopedMap(live.computeBindings, bName, scopeKey);
     if (decl === undefined) continue;
     for (const entry of decl.entries) {
-      const bufHandle = handles.buffers.get(entry.resource);
+      const bufHandle = resolveNamedBufferHandle(entry.resource, handles, scopeKey);
       if (bufHandle !== undefined) {
         bufReadSet.add(bufHandle);
         bufWriteSet.add(bufHandle);
         continue;
       }
-      const texHandle = resolveNamedTexture(entry.resource, registry, handles, targets);
+      const texHandle = resolveNamedTexture(entry.resource, registry, handles, targets, scopeKey);
       if (texHandle !== undefined) {
         if (storageTexBindings.has(entry.binding)) texWriteSet.add(texHandle);
         else texReadSet.add(texHandle);
@@ -388,9 +502,10 @@ function encodeComputeDispatches(
   passDecl: Extract<RenderFeaturePassDeclaration, { readonly kind: 'compute' }>,
   registry: FeatureBridgeResourceRegistry,
   builtBindings: ReadonlyMap<string, BindingSetId>,
+  scopeKey: string,
 ): void {
   for (const d of passDecl.dispatches) {
-    const shaderId = registry.resolveComputeShader(passDecl.program, d.entryPoint);
+    const shaderId = registry.resolveComputeShader(passDecl.program, d.entryPoint, scopeKey);
     if (shaderId === undefined) continue;
     const bgId = builtBindings.get(d.bindings ?? passDecl.bindings) ?? (0 as BindingSetId);
     if (d.kind === 'direct') {
@@ -401,7 +516,7 @@ function encodeComputeDispatches(
         passEncoder.dispatch(shaderId, bgId, 0, 0, x, y, z);
       }
     } else {
-      const indBuf = registry.buffers.get(d.resource);
+      const indBuf = registry.resolveBuffer(d.resource, scopeKey);
       if (indBuf !== undefined) {
         passEncoder.dispatchIndirect(shaderId, bgId, indBuf.id, d.offset);
       }
@@ -411,23 +526,26 @@ function encodeComputeDispatches(
 
 function installComputePass(
   featureId: string,
+  workScope: RenderFeatureWork['scope'],
   passKey: string,
   pass: Extract<RenderFeaturePassDeclaration, { readonly kind: 'compute' }>,
   live: LiveGeneralPlanState,
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  targets: KernelPipelineTargets,
+  targets: BridgePipelineTargets,
 ): Result<void, KernelError> {
-  const accesses = collectComputePassAccesses(pass, live, registry, handles, targets);
+  const scopeKey = workScopeKey(workScope);
+  const accesses = collectComputePassAccesses(pass, live, registry, handles, targets, scopeKey);
   const builtBindings = new Map<string, BindingSetId>();
 
-  return builder.addComputePass(`${featureId}.${pass.name}`, {
+  return builder.addComputePass(graphPassNameForScope(featureId, workScope, pass.name), {
     ...(accesses.bufferReads.length > 0 ? { bufferReads: accesses.bufferReads } : {}),
     ...(accesses.bufferWrites.length > 0 ? { bufferWrites: accesses.bufferWrites } : {}),
     ...(accesses.textureReads.length > 0 ? { textureReads: accesses.textureReads } : {}),
     ...(accesses.textureWrites.length > 0 ? { textureWrites: accesses.textureWrites } : {}),
     when: () => {
+      if (!isPassScopeActive(live, workScope)) return false;
       const cur = live.passesByKey.get(passKey);
       return cur !== undefined && cur.kind === 'compute' && cur.enabled !== false;
     },
@@ -440,7 +558,7 @@ function installComputePass(
         if (d.bindings !== undefined) names.add(d.bindings);
       }
       for (const bName of names) {
-        const decl = live.computeBindings.get(bName);
+        const decl = resolveScopedMap(live.computeBindings, bName, scopeKey);
         if (decl === undefined) continue;
         const b = res.beginBindingSet();
         for (const entry of decl.entries) {
@@ -453,6 +571,7 @@ function installComputePass(
             registry,
             handles,
             targets,
+            scopeKey,
           );
         }
         builtBindings.set(bName, b.finish());
@@ -461,13 +580,14 @@ function installComputePass(
     encode(passEncoder) {
       const cur = live.passesByKey.get(passKey);
       if (cur === undefined || cur.kind !== 'compute' || cur.enabled === false) return;
-      encodeComputeDispatches(passEncoder, cur, registry, builtBindings);
+      encodeComputeDispatches(passEncoder, cur, registry, builtBindings, scopeKey);
     },
   });
 }
 
 function installCopyPass(
   featureId: string,
+  workScope: RenderFeatureWork['scope'],
   passKey: string,
   pass: Extract<RenderFeaturePassDeclaration, { readonly kind: 'copy' }>,
   live: LiveGeneralPlanState,
@@ -476,20 +596,23 @@ function installCopyPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   targets: KernelPipelineTargets,
 ): Result<void, KernelError> {
+  const scopeKey = workScopeKey(workScope);
+  const baseName = graphPassNameForScope(featureId, workScope, pass.name);
   for (let i = 0; i < pass.copies.length; i += 1) {
     const copy = pass.copies[i];
     if (copy === undefined) continue;
-    const src = handles.buffers.get(copy.source);
-    const dst = handles.buffers.get(copy.destination);
+    const src = resolveNamedBufferHandle(copy.source, handles, scopeKey);
+    const dst = resolveNamedBufferHandle(copy.destination, handles, scopeKey);
     if (src === undefined || dst === undefined) continue;
     const copyIndex = i;
-    const res = builder.addCopyBufferPass(`${featureId}.${pass.name}.copy.${i}`, {
+    const res = builder.addCopyBufferPass(`${baseName}.copy.${i}`, {
       source: src,
       sourceOffset: copy.sourceOffset ?? 0,
       destination: dst,
       destinationOffset: copy.destinationOffset ?? 0,
       byteLength: copy.size,
       when: () => {
+        if (!isPassScopeActive(live, workScope)) return false;
         const cur = live.passesByKey.get(passKey);
         if (cur === undefined || cur.kind !== 'copy' || cur.enabled === false) return false;
         return cur.copies[copyIndex]?.enabled !== false;
@@ -499,14 +622,15 @@ function installCopyPass(
   }
 
   for (const rb of pass.textureReadbacks ?? []) {
-    const targetHandle = resolveNamedTexture(rb.target, registry, handles, targets);
+    const targetHandle = resolveNamedTexture(rb.target, registry, handles, targets, scopeKey);
     if (targetHandle === undefined) continue;
     const ticketId = allocateBridgeReadbackTicket();
     live.textureReadbacks.push({ name: rb.name, target: rb.target, ticketId });
-    const rbRes = builder.addReadbackPass(`${featureId}.${pass.name}.readback.${rb.name}`, {
+    const rbRes = builder.addReadbackPass(`${baseName}.readback.${rb.name}`, {
       source: targetHandle,
       ticketId,
       when: () => {
+        if (!isPassScopeActive(live, workScope)) return false;
         const cur = live.passesByKey.get(passKey);
         return cur !== undefined && cur.kind === 'copy' && cur.enabled !== false;
       },
@@ -529,7 +653,8 @@ function bindGraphicsEntryValue(
   val: unknown,
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
-  targets: KernelPipelineTargets,
+  targets: BridgePipelineTargets,
+  scopeKey: string,
 ): boolean {
   if (ArrayBuffer.isView(val)) {
     if (val.byteLength === 0) return false;
@@ -538,17 +663,17 @@ function bindGraphicsEntryValue(
     return true;
   }
   if (typeof val === 'string') {
-    const buf = registry.buffers.get(val);
+    const buf = registry.resolveBuffer(val, scopeKey);
     if (buf !== undefined) {
       b.bindBuffer(slot, buf.id, 0);
       return true;
     }
-    const tex = resolveNamedTexture(val, registry, handles, targets);
+    const tex = resolveNamedTexture(val, registry, handles, targets, scopeKey);
     if (tex !== undefined) {
       res.bindTexture(b, slot, tex);
       return true;
     }
-    const smp = registry.samplers.get(val);
+    const smp = registry.resolveSampler(val, scopeKey);
     if (smp !== undefined) {
       b.bindSampler(slot, smp.id);
       return true;
@@ -567,7 +692,8 @@ function bindExplicitGraphicsEntries(
   entries: readonly unknown[],
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
-  targets: KernelPipelineTargets,
+  targets: BridgePipelineTargets,
+  scopeKey: string,
 ): void {
   for (const raw of entries) {
     const entry = raw as {
@@ -590,6 +716,7 @@ function bindExplicitGraphicsEntries(
         registry,
         handles,
         targets,
+        scopeKey,
       );
     }
   }
@@ -599,11 +726,12 @@ function bindGraphicsBufferList(
   b: BindingSetBuilder,
   list: readonly unknown[],
   registry: FeatureBridgeResourceRegistry,
+  scopeKey: string,
 ): void {
   for (const raw of list) {
     const bb = raw as { readonly binding?: number; readonly resource?: string };
     if (typeof bb.binding !== 'number' || typeof bb.resource !== 'string') continue;
-    const buf = registry.buffers.get(bb.resource);
+    const buf = registry.resolveBuffer(bb.resource, scopeKey);
     if (buf !== undefined) b.bindBuffer(bb.binding, buf.id, 0);
   }
 }
@@ -633,26 +761,261 @@ function resolveTranslucentFogSlot(
   return 1; // straight alpha
 }
 
+function writeReverseZMat4(dst: Float32Array, offset: number, src: ArrayLike<number>): void {
+  for (let i = 0; i < 16; i += 1) {
+    dst[offset + i] = src[i] ?? 0;
+  }
+  // Convert Standard-Z clip row 2 (z in [0, w]) to Reverse-Z (z_rev = w - z).
+  dst[offset + 2] = (src[3] ?? 0) - (src[2] ?? 0);
+  dst[offset + 6] = (src[7] ?? 0) - (src[6] ?? 0);
+  dst[offset + 10] = (src[11] ?? 0) - (src[10] ?? 0);
+  dst[offset + 14] = (src[15] ?? 0) - (src[14] ?? 0);
+}
+
+function packFeatureClusterAndShadowParams(
+  frame: KernelStandardPipelineFrame,
+  registry: FeatureBridgeResourceRegistry,
+): { readonly clusterUniformBytes: Uint8Array; readonly shadowParamsBytes: Uint8Array } {
+  const pointShadows = frame.pointShadows ?? [];
+  const spotShadowSlots = frame.spotShadowSlots ?? [];
+  const pointLayerByLightIdx = new Map<number, number>();
+  for (let p = 0; p < pointShadows.length && p < 4; p += 1) {
+    const ps = pointShadows[p];
+    if (ps !== undefined) pointLayerByLightIdx.set(ps.lightIndex, p);
+  }
+  const spotTileByLightIdx = new Map<number, number>();
+  for (let t = 0; t < spotShadowSlots.length && t < 4; t += 1) {
+    const ss = spotShadowSlots[t];
+    if (ss !== undefined) spotTileByLightIdx.set(ss.lightIndex, t);
+  }
+
+  const frameLights = frame.lights ?? [];
+  const maxLights = 1024;
+  const slots: number[] = [];
+  for (let i = 0; i < frameLights.length && slots.length < maxLights; i += 1) {
+    const l = frameLights[i];
+    if (l === undefined || l.intensity <= 0) continue;
+    if (l.kind === 'point' || l.kind === 'spot') slots.push(i);
+  }
+  const count = slots.length;
+  const lightF32 = new Float32Array(Math.max(1, count) * 28);
+  const lightU32 = new Uint32Array(lightF32.buffer);
+  const f32BitScratch = new Float32Array(1);
+  const u32BitScratch = new Uint32Array(f32BitScratch.buffer);
+  const floatBits = (v: number): number => {
+    f32BitScratch[0] = v;
+    return u32BitScratch[0] ?? 0;
+  };
+  for (let s = 0; s < count; s += 1) {
+    const lightIdx = slots[s] as number;
+    const l = frameLights[lightIdx] as (typeof frameLights)[number];
+    const base = s * 28;
+    const pos = l.position ?? [0, 0, 0];
+    const invRangeSq =
+      l.range !== undefined && Number.isFinite(l.range) && l.range > 0 && l.range < 1e7
+        ? 1 / (l.range * l.range)
+        : 0;
+    lightF32[base] = pos[0] ?? 0;
+    lightF32[base + 1] = pos[1] ?? 0;
+    lightF32[base + 2] = pos[2] ?? 0;
+    lightF32[base + 3] = invRangeSq;
+    lightF32[base + 4] = (l.color[0] ?? 1) * l.intensity;
+    lightF32[base + 5] = (l.color[1] ?? 1) * l.intensity;
+    lightF32[base + 6] = (l.color[2] ?? 1) * l.intensity;
+    const decay = l.decay ?? 2;
+    if (l.kind === 'point') {
+      lightF32[base + 7] = decay;
+      const layer = pointLayerByLightIdx.get(lightIdx) ?? -1;
+      lightU32[base + 16] = 0; // KIND_POINT
+      lightU32[base + 17] = layer >>> 0;
+      lightU32[base + 20] = (l.lightingChannels ?? 0xffff_ffff) >>> 0;
+    } else {
+      const outerCos = l.outerConeCos ?? 0.5;
+      const innerCos = l.innerConeCos ?? Math.min(1, outerCos + (1 - outerCos) * 0.35);
+      const dir = l.direction ?? [0, -1, 0];
+      const dl = Math.hypot(dir[0] ?? 0, dir[1] ?? -1, dir[2] ?? 0) || 1;
+      lightF32[base + 7] = innerCos;
+      lightF32[base + 8] = (dir[0] ?? 0) / dl;
+      lightF32[base + 9] = (dir[1] ?? -1) / dl;
+      lightF32[base + 10] = (dir[2] ?? 0) / dl;
+      lightF32[base + 11] = outerCos;
+      lightF32[base + 12] = l.shadowBias ?? 0.0015;
+      lightF32[base + 13] = l.shadowNormalBias ?? 0.05;
+      lightF32[base + 14] = l.shadowIntensity ?? 1.0;
+      lightF32[base + 15] = 0;
+      const tile = spotTileByLightIdx.get(lightIdx) ?? -1;
+      lightU32[base + 16] = 1 | (3 << 8); // KIND_SPOT + default PCF3
+      lightU32[base + 17] = tile >>> 0;
+      lightU32[base + 20] = (l.lightingChannels ?? 0xffff_ffff) >>> 0;
+      lightU32[base + 21] = floatBits(decay);
+    }
+    if (l.sourceHalfAxis !== undefined) {
+      lightF32[base + 24] = l.sourceHalfAxis[0] ?? 0;
+      lightF32[base + 25] = l.sourceHalfAxis[1] ?? 0;
+      lightF32[base + 26] = l.sourceHalfAxis[2] ?? 0;
+    }
+    lightF32[base + 27] = l.sourceRadius ?? 0;
+  }
+
+  const gridU32 = new Uint32Array([0, count, 0, 0]);
+  const indexU32 = new Uint32Array(Math.max(4, count));
+  for (let s = 0; s < count; s += 1) indexU32[s] = s;
+  registry.writeClusterBuffers(
+    new Uint8Array(lightF32.buffer, lightF32.byteOffset, lightF32.byteLength),
+    new Uint8Array(gridU32.buffer, gridU32.byteOffset, gridU32.byteLength),
+    new Uint8Array(indexU32.buffer, indexU32.byteOffset, indexU32.byteLength),
+  );
+
+  const clusterU32 = new Uint32Array(24);
+  const clusterF32 = new Float32Array(clusterU32.buffer);
+  const near = Math.max(1e-4, frame.camera.near ?? 0.1);
+  const far = Math.max(near + 1e-3, frame.camera.far ?? 1000);
+  clusterU32[0] = 1;
+  clusterU32[1] = 1;
+  clusterU32[2] = 1;
+  clusterU32[3] = count;
+  clusterF32[4] = near;
+  clusterF32[5] = far;
+  clusterF32[6] = Math.log(far / near);
+  clusterF32[7] = 0;
+  clusterU32[20] = 2; // cluster_layout.x = stride (2 words)
+  clusterU32[21] = 1; // cluster_layout.y = count word offset (1)
+  clusterU32[22] = 0;
+  clusterU32[23] = 0;
+
+  const shadowParamsF32 = new Float32Array(64);
+  const tileDim = Math.max(1, frame.shadowTileDim || 256);
+  for (let p = 0; p < pointShadows.length && p < 4; p += 1) {
+    const ps = pointShadows[p];
+    if (ps === undefined) continue;
+    const l = frameLights[ps.lightIndex];
+    const base = p * 4;
+    const rawBias = l?.shadowBias ?? 0.08;
+    const rawNormalBias = l?.shadowNormalBias ?? 0.6;
+    const isConst = l?.shadowBiasMode === 'constant';
+    shadowParamsF32[base] = ps.near;
+    shadowParamsF32[base + 1] = ps.far;
+    shadowParamsF32[base + 2] = rawBias;
+    shadowParamsF32[base + 3] = isConst ? rawNormalBias : rawNormalBias * (2 / tileDim);
+    // shadowControls at [4 + p]
+    const ctrlBase = (4 + p) * 4;
+    shadowParamsF32[ctrlBase] = 3.0; // kernelSize
+    shadowParamsF32[ctrlBase + 1] = isConst ? 1.0 : 0.0;
+    shadowParamsF32[ctrlBase + 2] = l?.shadowIntensity ?? 1.0;
+    shadowParamsF32[ctrlBase + 3] = 0.0;
+    // shadowPosition at [12 + p]
+    const posBase = (12 + p) * 4;
+    shadowParamsF32[posBase] = ps.position[0] ?? 0;
+    shadowParamsF32[posBase + 1] = ps.position[1] ?? 0;
+    shadowParamsF32[posBase + 2] = ps.position[2] ?? 0;
+    shadowParamsF32[posBase + 3] = 0;
+  }
+  for (let t = 0; t < 4; t += 1) {
+    const spotCtrlBase = (8 + t) * 4;
+    shadowParamsF32[spotCtrlBase] = 3.0;
+    shadowParamsF32[spotCtrlBase + 1] = 0.0;
+    shadowParamsF32[spotCtrlBase + 2] = 6.0;
+    shadowParamsF32[spotCtrlBase + 3] = 1.0;
+  }
+
+  return {
+    clusterUniformBytes: new Uint8Array(
+      clusterU32.buffer,
+      clusterU32.byteOffset,
+      clusterU32.byteLength,
+    ),
+    shadowParamsBytes: new Uint8Array(
+      shadowParamsF32.buffer,
+      shadowParamsF32.byteOffset,
+      shadowParamsF32.byteLength,
+    ),
+  };
+}
+
 function buildFeatureViewUboBytes(
   frame: KernelStandardPipelineFrame,
   translucentSlot: number,
   fog: LiveFeatureFogState | undefined,
+  lighting?: LiveFeatureLightingState | undefined,
 ): Uint8Array {
   const f32 = new Float32Array(FEATURE_VIEW_UBO_FLOATS);
-  const revVp = new Float32Array(frame.camera.viewProj);
-  for (let c = 0; c < 4; c += 1) {
-    revVp[c * 4 + 2] = (revVp[c * 4 + 3] ?? 0) - (revVp[c * 4 + 2] ?? 0);
+  const u32 = new Uint32Array(f32.buffer);
+  // `frame.camera.viewProj` is already native Reverse-Z (near -> 1.0, far -> 0.0).
+  const vp = frame.camera.viewProj;
+  const invVp = kernelMat4Invert(vp, new Float32Array(16));
+  f32.set(vp, 0);
+  const dir = lighting?.directional;
+  if (dir !== undefined) {
+    f32[16] = dir.direction[0];
+    f32[17] = dir.direction[1];
+    f32[18] = dir.direction[2];
+    u32[19] = dir.lightingChannels >>> 0;
+    f32[20] = dir.color[0] * dir.intensity;
+    f32[21] = dir.color[1] * dir.intensity;
+    f32[22] = dir.color[2] * dir.intensity;
+  } else {
+    const fDir = frame.fallbackLightDir;
+    const fCol = frame.fallbackLightColorIntensity;
+    const dx = fDir[0] ?? 0;
+    const dy = fDir[1] ?? -1;
+    const dz = fDir[2] ?? 0;
+    const len = Math.hypot(dx, dy, dz) || 1;
+    const inten = fCol[3] ?? 0;
+    f32[16] = dx / len;
+    f32[17] = dy / len;
+    f32[18] = dz / len;
+    u32[19] = 0xffff_ffff;
+    f32[20] = (fCol[0] ?? 1) * inten;
+    f32[21] = (fCol[1] ?? 1) * inten;
+    f32[22] = (fCol[2] ?? 1) * inten;
   }
-  const invRevVp = kernelMat4Invert(revVp, new Float32Array(16));
-  f32.set(revVp, 0);
-  f32[19] = frame.width;
+  f32[23] = frame.width;
   f32[24] = frame.camera.position[0];
   f32[25] = frame.camera.position[1];
   f32[26] = frame.camera.position[2];
   f32[27] = frame.height;
-  f32.set(invRevVp, 44);
-  f32[228] = 0.1;
-  f32[229] = 1000;
+  f32.set(invVp, 44);
+  // Directional shadow CSM matrices & hardware-compare parameters (Reverse-Z shadow bridge, compare: 'greater').
+  const dirShadowLight = (frame.lights ?? []).find(
+    (l) => l.kind === 'directional' && l.castShadow === true && l.intensity > 0,
+  );
+  const dirCascadeCount = Math.min(4, frame.dirCascadeCount ?? 0);
+  if (
+    frame.hasShadowLight &&
+    dirCascadeCount > 0 &&
+    frame.cachedShadowTextureId !== undefined &&
+    dirShadowLight !== undefined
+  ) {
+    const vp0 = frame.cascadeVps[0];
+    if (vp0 !== undefined && vp0.length >= 16) writeReverseZMat4(f32, 28, vp0);
+    const vp1 = frame.cascadeVps[1];
+    if (vp1 !== undefined && vp1.length >= 16) writeReverseZMat4(f32, 60, vp1);
+    const vp2 = frame.cascadeVps[2];
+    if (vp2 !== undefined && vp2.length >= 16) writeReverseZMat4(f32, 76, vp2);
+    const vp3 = frame.cascadeVps[3];
+    if (vp3 !== undefined && vp3.length >= 16) writeReverseZMat4(f32, 92, vp3);
+    const shadowDist = dirShadowLight.shadowDistance ?? 50;
+    f32[108] = shadowDist; // splitPlanes[0].x
+    f32[111] = 1.0; // splitPlanes[0].w > 0.5 -> hardware comparison mode (Reverse-Z compare: 'greater')
+    f32[124] = dirCascadeCount; // cascadeCount
+    f32[125] = 0.0; // cascadeBlend
+    f32[126] = dirShadowLight.shadowBias ?? 0.0015; // depthBias (Reverse-Z: currentDepth + bias > stored)
+    f32[127] = dirShadowLight.shadowNormalBias ?? 0.02; // normalBias
+    f32[128] = 2.0; // directionalShadowFilter.x = PCF3
+    f32[129] = 0.0;
+    f32[130] = 0.0;
+    f32[131] = 1.0;
+  }
+  const spotSlots = frame.spotShadowSlots ?? [];
+  for (let t = 0; t < spotSlots.length && t < 4; t += 1) {
+    const ss = spotSlots[t];
+    const vp = ss === undefined ? undefined : frame.cascadeVps[ss.slot];
+    if (vp !== undefined && vp.length >= 16) {
+      writeReverseZMat4(f32, 132 + t * 16, vp);
+    }
+  }
+  f32[228] = frame.camera.near ?? 0.1;
+  f32[229] = frame.camera.far ?? 1000;
   f32[230] = frame.camera.viewProj[15] === 1 ? 1 : 0;
   if (fog !== undefined && fog.density > 0 && fog.maxOpacity > 0) {
     f32[284] = fog.color[0];
@@ -666,6 +1029,11 @@ function buildFeatureViewUboBytes(
   f32[291] = frame.elapsedSeconds ?? 0;
   f32[320] = 1;
   f32[321] = 0; // per-pixel translucent_fog_transmission path in fog.wgsl
+  // groundSolar @ bytes 1376..1392 (floats 344..347): unit solar transmittance when atmosphere is inactive.
+  f32[344] = 1;
+  f32[345] = 1;
+  f32[346] = 1;
+  f32[347] = 1;
   return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
 }
 
@@ -680,21 +1048,34 @@ function bindViewGroup0Resources(
   res: KernelGraphFrameResources,
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
-  targets: KernelPipelineTargets,
-  sampledDepthOverride?: KernelGraphTextureHandle,
+  targets: BridgePipelineTargets,
+  scopeKey: string,
+  sampledDepthOverride?: KernelGraphTextureRef,
 ): void {
-  const progDecl = live.graphicsPrograms.get(decl.program);
-  const compiledProg = registry.graphicsPrograms.get(decl.program);
-  const viewBytes = buildFeatureViewUboBytes(frame, resolveTranslucentFogSlot(progDecl), live.fog);
-  const slice = res.writeUniform(viewBytes);
-  b.bindUniformSlice(0, slice.offset, slice.length);
+  const progDecl = resolveScopedMap(live.graphicsPrograms, decl.program, scopeKey);
+  const compiledProg = registry.resolveGraphicsProgram(decl.program, scopeKey);
   const wantsSceneDepth =
     compiledProg !== undefined
       ? compiledProg.usesSceneDepthBinding
       : typeof values.sceneDepthBinding === 'number' ||
         decl.logicalTargets?.sceneDepth !== undefined;
+  const depthSlot =
+    typeof values.sceneDepthBinding === 'number'
+      ? values.sceneDepthBinding
+      : (compiledProg?.sceneDepthSlot ?? 1);
+  const wantsViewUniform =
+    compiledProg !== undefined ? compiledProg.usesViewUniform : !wantsSceneDepth || depthSlot !== 0;
+  if (wantsViewUniform) {
+    const viewBytes = buildFeatureViewUboBytes(
+      frame,
+      resolveTranslucentFogSlot(progDecl),
+      live.fog,
+      live.lighting,
+    );
+    const slice = res.writeUniform(viewBytes);
+    b.bindUniformSlice(0, slice.offset, slice.length);
+  }
   if (wantsSceneDepth) {
-    const depthSlot = typeof values.sceneDepthBinding === 'number' ? values.sceneDepthBinding : 1;
     const depthTargetName = decl.logicalTargets?.sceneDepth ?? 'depth';
     const depthTex =
       sampledDepthOverride ?? resolveNamedTexture(depthTargetName, registry, handles, targets);
@@ -707,21 +1088,273 @@ function bindViewGroup0Resources(
   if (compiledProg?.usesAtmosphereBindings === true) {
     const fb = registry.ensureViewAtmosphereFallbacks();
     if (fb !== undefined) {
-      b.bindTexture(3, fb.depthArrayTex);
-      b.bindSampler(4, fb.compSampler);
-      b.bindTexture(16, fb.float2dTex);
-      b.bindSampler(17, frame.postSampler);
-      b.bindTexture(18, fb.float2dTex);
-      b.bindTexture(19, fb.float2dTex);
-      b.bindTexture(20, fb.float3dTex);
-      b.bindTexture(21, fb.float3dTex);
-      b.bindTexture(23, fb.float2dTex);
-      b.bindBuffer(25, fb.storageBuf, 0);
+      const hasClusterBindings = compiledProg.group0Bindings.some(
+        (entry) =>
+          matchesWgslVar(entry.varName, 'cluster_uniform') ||
+          matchesWgslVar(entry.varName, 'light_data') ||
+          matchesWgslVar(entry.varName, 'shadowParams'),
+      );
+      const clusterPack = hasClusterBindings
+        ? packFeatureClusterAndShadowParams(frame, registry)
+        : undefined;
+      const revTargets = registry.getReverseZShadowTargets();
+      for (const entry of compiledProg.group0Bindings) {
+        if (entry.binding === 0 || entry.binding === 7) continue;
+        if (wantsSceneDepth && entry.binding === depthSlot) continue;
+        if (entry.kind === 'depth-2d-array') {
+          if (
+            matchesWgslVar(entry.varName, 'shadowMap') &&
+            frame.hasShadowLight &&
+            revTargets !== undefined
+          ) {
+            b.bindTextureView(entry.binding, revTargets.dirArrayTex, {
+              dimension: '2d-array',
+            });
+          } else if (
+            matchesWgslVar(entry.varName, 'spotShadowMap') &&
+            frame.hasShadowLight &&
+            revTargets !== undefined
+          ) {
+            b.bindTextureView(entry.binding, revTargets.spotArrayTex, {
+              dimension: '2d-array',
+            });
+          } else {
+            b.bindTextureView(entry.binding, fb.depthArrayTex, {
+              dimension: '2d-array',
+            });
+          }
+        } else if (entry.kind === 'depth-cube-array') {
+          if (
+            matchesWgslVar(entry.varName, 'shadowAtlas') &&
+            frame.hasShadowLight &&
+            revTargets !== undefined
+          ) {
+            b.bindTextureView(entry.binding, revTargets.pointCubeArrayTex, {
+              dimension: 'cube-array',
+            });
+          } else {
+            b.bindTextureView(entry.binding, fb.depthCubeArrayTex, {
+              dimension: 'cube-array',
+            });
+          }
+        } else if (entry.kind === 'comparison-sampler') {
+          b.bindSampler(
+            entry.binding,
+            matchesWgslVar(entry.varName, 'shadowSampler')
+              ? fb.reverseZCompSampler
+              : fb.compSampler,
+          );
+        } else if (entry.kind === 'sampler') {
+          b.bindSampler(entry.binding, frame.postSampler);
+        } else if (entry.kind === 'texture-3d') {
+          b.bindTexture(entry.binding, fb.float3dTex);
+        } else if (entry.kind === 'texture-2d-array') {
+          b.bindTextureView(entry.binding, fb.white2dArrayTex, {
+            dimension: '2d-array',
+          });
+        } else if (entry.kind === 'texture-2d' || entry.kind === 'depth-2d') {
+          b.bindTexture(entry.binding, fb.float2dTex);
+        } else if (entry.kind === 'storage') {
+          if (matchesWgslVar(entry.varName, 'light_data')) {
+            b.bindBuffer(entry.binding, fb.clusterLightBuf, 0);
+          } else if (matchesWgslVar(entry.varName, 'cluster_grid')) {
+            b.bindBuffer(entry.binding, fb.clusterGridBuf, 0);
+          } else if (matchesWgslVar(entry.varName, 'light_index_list')) {
+            b.bindBuffer(entry.binding, fb.clusterIndexBuf, 0);
+          } else {
+            b.bindBuffer(entry.binding, fb.storageBuf, 0);
+          }
+        } else if (entry.kind === 'uniform') {
+          if (matchesWgslVar(entry.varName, 'shadowParams') && clusterPack !== undefined) {
+            const slice = res.writeUniform(clusterPack.shadowParamsBytes);
+            b.bindUniformSlice(entry.binding, slice.offset, slice.length);
+          } else if (
+            matchesWgslVar(entry.varName, 'cluster_uniform') &&
+            clusterPack !== undefined
+          ) {
+            const slice = res.writeUniform(clusterPack.clusterUniformBytes);
+            b.bindUniformSlice(entry.binding, slice.offset, slice.length);
+          } else {
+            const slice = res.writeUniform(SHADOW_CASTER_FALLBACK_BYTES);
+            b.bindUniformSlice(entry.binding, slice.offset, slice.length);
+          }
+        }
+      }
     }
   }
 }
 
-function packFeatureMaterialUboBytes(mat: LiveFeatureMaterialValues | undefined): Uint8Array {
+function alignUp(offset: number, align: number): number {
+  return (offset + align - 1) & ~(align - 1);
+}
+
+function packSchemaMaterialUboBytes(
+  schema: readonly { readonly name: string; readonly type: string }[],
+  rawValues: Readonly<Record<string, unknown>>,
+): Uint8Array | undefined {
+  const fields: {
+    readonly name: string;
+    readonly kind: 'f32' | 'u32' | 'i32' | 'vec2' | 'vec3' | 'vec4';
+    readonly offset: number;
+  }[] = [];
+  let cursor = 0;
+  for (const entry of schema) {
+    switch (entry.type) {
+      case 'f32':
+      case 'float':
+        cursor = alignUp(cursor, 4);
+        fields.push({ name: entry.name, kind: 'f32', offset: cursor });
+        cursor += 4;
+        break;
+      case 'u32':
+      case 'uint':
+        cursor = alignUp(cursor, 4);
+        fields.push({ name: entry.name, kind: 'u32', offset: cursor });
+        cursor += 4;
+        break;
+      case 'i32':
+      case 'int':
+        cursor = alignUp(cursor, 4);
+        fields.push({ name: entry.name, kind: 'i32', offset: cursor });
+        cursor += 4;
+        break;
+      case 'vec2':
+      case 'vec2<f32>':
+        cursor = alignUp(cursor, 8);
+        fields.push({ name: entry.name, kind: 'vec2', offset: cursor });
+        cursor += 8;
+        break;
+      case 'vec3':
+      case 'vec3<f32>':
+        cursor = alignUp(cursor, 16);
+        fields.push({ name: entry.name, kind: 'vec3', offset: cursor });
+        cursor += 12;
+        break;
+      case 'vec4':
+      case 'vec4<f32>':
+      case 'color':
+        cursor = alignUp(cursor, 16);
+        fields.push({ name: entry.name, kind: 'vec4', offset: cursor });
+        cursor += 16;
+        break;
+      default:
+        break;
+    }
+  }
+  const texCoordOffsets: number[] = [];
+  for (const entry of schema) {
+    if (entry.type === 'texture' || entry.type === 'texture2d') {
+      cursor = alignUp(cursor, 16);
+      texCoordOffsets.push(cursor);
+      cursor += 48;
+    }
+  }
+  if (fields.length === 0 && texCoordOffsets.length === 0) return undefined;
+  const totalBytes = Math.max(16, alignUp(cursor, 16));
+  const bytes = new Uint8Array(totalBytes);
+  const view = new DataView(bytes.buffer);
+  for (const f of fields) {
+    const raw = rawValues[f.name];
+    if (f.kind === 'f32') {
+      view.setFloat32(f.offset, typeof raw === 'number' ? raw : 0, true);
+    } else if (f.kind === 'u32') {
+      view.setUint32(f.offset, typeof raw === 'number' ? raw >>> 0 : 0, true);
+    } else if (f.kind === 'i32') {
+      view.setInt32(f.offset, typeof raw === 'number' ? raw | 0 : 0, true);
+    } else if (raw !== null && raw !== undefined && typeof raw === 'object' && 'length' in raw) {
+      const arr = raw as ArrayLike<number>;
+      const n = f.kind === 'vec2' ? 2 : f.kind === 'vec3' ? 3 : 4;
+      for (let i = 0; i < n; i += 1) {
+        view.setFloat32(f.offset + i * 4, Number(arr[i] ?? (i === 3 ? 1 : 0)), true);
+      }
+    }
+  }
+  for (const offset of texCoordOffsets) {
+    view.setFloat32(offset, 1, true);
+    view.setFloat32(offset + 4, 1, true);
+    view.setFloat32(offset + 32, 1, true);
+  }
+  return bytes;
+}
+
+function srgbScalarToLinear(c: number): number {
+  if (!Number.isFinite(c)) return 0;
+  const clamped = Math.max(0, c);
+  return clamped <= 0.04045 ? clamped / 12.92 : ((clamped + 0.055) / 1.055) ** 2.4;
+}
+
+function packStandardSurfaceMaterialUboBytes(
+  mat: LiveFeatureMaterialValues | undefined,
+): Uint8Array {
+  // Matches `struct Material` in `packages/shader/src/standard-surface.wgsl` (528 bytes, padded to 544 for optional directMultiscatteringLut).
+  const f32 = new Float32Array(136);
+  const u32 = new Uint32Array(f32.buffer);
+  const raw = mat?.rawValues;
+  const num = (key: string, fallback: number): number => {
+    const v = raw?.[key];
+    return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+  };
+  const vec = (key: string, fallback: readonly number[]): readonly number[] => {
+    const v = raw?.[key];
+    return Array.isArray(v) ? (v as readonly number[]) : fallback;
+  };
+  const bc = mat?.baseColor ?? vec('baseColor', [1, 1, 1, 1]);
+  f32[0] = srgbScalarToLinear(bc[0] ?? 1);
+  f32[1] = srgbScalarToLinear(bc[1] ?? 1);
+  f32[2] = srgbScalarToLinear(bc[2] ?? 1);
+  f32[3] = bc[3] ?? 1;
+  f32[4] = mat?.metallic ?? num('metallic', 0);
+  f32[5] = mat?.roughness ?? num('roughness', 0.5);
+  f32[6] = num('metallicChannel', 2);
+  f32[7] = num('roughnessChannel', 1);
+  f32[8] = num('aoChannel', 0);
+  f32[9] = num('extraChannel', 0);
+  const em = mat?.emissive ?? vec('emissive', [0, 0, 0]);
+  f32[12] = srgbScalarToLinear(em[0] ?? 0);
+  f32[13] = srgbScalarToLinear(em[1] ?? 0);
+  f32[14] = srgbScalarToLinear(em[2] ?? 0);
+  f32[15] = mat?.emissiveIntensity ?? num('emissiveIntensity', 1);
+  f32[16] = num('occlusionStrength', 1);
+  f32[17] = num('alphaCutoff', 0);
+  f32[18] = num('clearcoat', 0);
+  f32[19] = num('clearcoatRoughness', 0);
+  const specTint = vec('specularTint', [1, 1, 1]);
+  f32[20] = specTint[0] ?? 1;
+  f32[21] = specTint[1] ?? 1;
+  f32[22] = specTint[2] ?? 1;
+  const nScale = vec('normalScale', [1, 1]);
+  f32[24] = nScale[0] ?? 1;
+  f32[25] = nScale[1] ?? 1;
+  f32[26] = num('transmission', 0);
+  f32[27] = num('ior', 1.5);
+  f32[28] = num('thickness', 0);
+  const atten = vec('attenuationColor', [1, 1, 1]);
+  f32[32] = atten[0] ?? 1;
+  f32[33] = atten[1] ?? 1;
+  f32[34] = atten[2] ?? 1;
+  f32[35] = num('attenuationDistance', 1e6);
+  // 8 texture coordinate blocks (Transform=[1,1,0,0], Metadata=[0,0,0,0], Rotation=[1,0,0,0]) @ floats 36..131 (bytes 144..528)
+  for (let i = 0; i < 8; i++) {
+    const base = 36 + i * 12;
+    f32[base] = 1;
+    f32[base + 1] = 1;
+    f32[base + 8] = 1;
+  }
+  u32[132] = 0;
+  return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+}
+
+function packFeatureMaterialUboBytes(
+  mat: LiveFeatureMaterialValues | undefined,
+  usesStandardMaterialStruct = false,
+): Uint8Array {
+  if (usesStandardMaterialStruct) {
+    return packStandardSurfaceMaterialUboBytes(mat);
+  }
+  if (mat?.paramSchema !== undefined && mat.rawValues !== undefined) {
+    const packed = packSchemaMaterialUboBytes(mat.paramSchema, mat.rawValues);
+    if (packed !== undefined) return packed;
+  }
   const f32 = new Float32Array(256);
   const bc = mat?.baseColor;
   f32[0] = bc?.[0] ?? 1;
@@ -738,6 +1371,64 @@ function packFeatureMaterialUboBytes(mat: LiveFeatureMaterialValues | undefined)
   return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
 }
 
+function packFeatureSkylightUboBytes(lighting: LiveFeatureLightingState | undefined): Uint8Array {
+  const f32 = new Float32Array(24);
+  const sky = lighting?.skylight;
+  const intensity = sky?.intensity ?? 0;
+  const r = sky?.color[0] ?? 1;
+  const g = sky?.color[1] ?? 1;
+  const b = sky?.color[2] ?? 1;
+  const rot = sky?.rotation;
+  const qx = rot?.[0] ?? 0;
+  const qy = rot?.[1] ?? 0;
+  const qz = rot?.[2] ?? 0;
+  const qw = rot?.[3] ?? 1;
+  f32[0] = intensity;
+  f32[1] = r;
+  f32[2] = g;
+  f32[3] = b;
+  f32[4] = qx;
+  f32[5] = qy;
+  f32[6] = qz;
+  f32[7] = qw;
+  f32[8] = r * intensity;
+  f32[9] = g * intensity;
+  f32[10] = b * intensity;
+  f32[12] = qx;
+  f32[13] = qy;
+  f32[14] = qz;
+  f32[15] = qw;
+  // ambientIrradiance [16..19] stays zero; skySh carries diffuse irradiance.
+  return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+}
+
+function packFeatureSkyShUboBytes(
+  lighting: LiveFeatureLightingState | undefined,
+  frame: KernelStandardPipelineFrame,
+): Uint8Array {
+  const f32 = new Float32Array(28);
+  const sky = lighting?.skylight;
+  if (sky !== undefined && sky.intensity > 0) {
+    if (sky.hasEquirect === true && frame.envSkySh !== undefined && frame.envSkySh.length >= 28) {
+      f32.set(frame.envSkySh.subarray(0, 28), 0);
+    } else {
+      // sampleSkylightDiffuse multiplies evaluateSkyPolynomial(skySh) by color * intensity.
+      f32[3] = 1;
+      f32[7] = 1;
+      f32[11] = 1;
+    }
+  }
+  return new Uint8Array(f32.buffer, f32.byteOffset, f32.byteLength);
+}
+
+function matchesWgslVar(varName: string, base: string): boolean {
+  return (
+    varName === base ||
+    varName.startsWith(`${base}X_naga_oil_mod_`) ||
+    varName.startsWith(`${base}_naga_oil_mod_`)
+  );
+}
+
 function bindMaterialGroup1Resources(
   b: BindingSetBuilder,
   materialHandle: number,
@@ -749,14 +1440,47 @@ function bindMaterialGroup1Resources(
 ): void {
   const mat = live.resolveMaterial?.(materialHandle);
   const fb = registry.ensureViewAtmosphereFallbacks();
+  let texIdx = 0;
   for (const entry of compiledProg.group1Bindings) {
     if (entry.kind === 'uniform') {
-      const slice = res.writeUniform(packFeatureMaterialUboBytes(mat));
+      const bytes = matchesWgslVar(entry.varName, 'skylight')
+        ? packFeatureSkylightUboBytes(live.lighting)
+        : matchesWgslVar(entry.varName, 'skySh')
+          ? packFeatureSkyShUboBytes(live.lighting, frame)
+          : packFeatureMaterialUboBytes(
+              mat,
+              compiledProg.usesStandardMaterialStruct && entry.binding === 0,
+            );
+      const slice = res.writeUniform(bytes);
       b.bindUniformSlice(entry.binding, slice.offset, slice.length);
     } else if (entry.kind === 'sampler') {
       b.bindSampler(entry.binding, frame.postSampler);
     } else if (entry.kind === 'texture-2d' && fb !== undefined) {
-      b.bindTexture(entry.binding, fb.white2dTex);
+      if (matchesWgslVar(entry.varName, 'normalTexture')) {
+        const resolvedTex = mat?.textures?.[texIdx];
+        texIdx += 1;
+        b.bindTexture(entry.binding, resolvedTex ?? fb.normal2dTex);
+      } else if (matchesWgslVar(entry.varName, 'prefilterMap')) {
+        const useEquirect =
+          live.lighting?.skylight?.hasEquirect === true &&
+          frame.envPrefilter2dTextureId !== undefined;
+        b.bindTexture(
+          entry.binding,
+          useEquirect ? (frame.envPrefilter2dTextureId as TextureId) : fb.white2dTex,
+        );
+      } else if (
+        matchesWgslVar(entry.varName, 'brdfLut') ||
+        matchesWgslVar(entry.varName, 'directDfgLut') ||
+        matchesWgslVar(entry.varName, 'transmissionBackdropTexture')
+      ) {
+        b.bindTexture(entry.binding, fb.float2dTex);
+      } else {
+        const baseName = entry.varName.replace(/(?:X|_)?naga_oil_mod_[A-Za-z0-9_]+$/, '');
+        const byName = mat?.texturesByName?.[baseName];
+        const resolvedTex = byName !== undefined ? byName : mat?.textures?.[texIdx];
+        texIdx += 1;
+        b.bindTexture(entry.binding, resolvedTex ?? fb.white2dTex);
+      }
     } else if (entry.kind === 'texture-2d-array' && fb !== undefined) {
       b.bindTexture(entry.binding, fb.white2dArrayTex);
     } else if (entry.kind === 'texture-3d' && fb !== undefined) {
@@ -815,19 +1539,56 @@ function buildGraphicsBindingSet(
   res: KernelGraphFrameResources,
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
-  targets: KernelPipelineTargets,
-  sampledDepthOverride?: KernelGraphTextureHandle,
-): BuiltGraphicsBinding {
+  targets: BridgePipelineTargets,
+  scopeKey: string,
+  sampledDepthOverride?: KernelGraphTextureRef,
+): BuiltGraphicsBinding | undefined {
   const values = decl.values as Readonly<Record<string, unknown>>;
   const group = typeof values.group === 'number' ? values.group : 0;
   const b = res.beginBindingSet();
   let usedSlot = 0;
 
   if (Array.isArray(values.entries)) {
-    bindExplicitGraphicsEntries(b, res, values.entries, registry, handles, targets);
+    bindExplicitGraphicsEntries(b, res, values.entries, registry, handles, targets, scopeKey);
     return { group, setId: b.finish() };
   }
-  const compiledProg = registry.graphicsPrograms.get(decl.program);
+  const compiledProg = registry.resolveGraphicsProgram(decl.program, scopeKey);
+  if (values.fullscreen === true) {
+    const g1 = compiledProg?.group1Bindings ?? [];
+    if (g1.length > 0) {
+      for (const entry of g1) {
+        if (entry.kind === 'depth-2d') {
+          const depthKey =
+            decl.logicalTargets?.[entry.varName] ?? decl.logicalTargets?.depth ?? 'depth';
+          const depthTex =
+            sampledDepthOverride ??
+            resolveNamedTexture(depthKey, registry, handles, targets, scopeKey);
+          if (depthTex !== undefined) res.bindTexture(b, entry.binding, depthTex);
+        } else if (entry.kind === 'sampler') {
+          b.bindSampler(entry.binding, frame.postSampler);
+        } else if (entry.kind === 'texture-2d') {
+          const explicitTarget = decl.logicalTargets?.[entry.varName];
+          if (explicitTarget !== undefined) {
+            const tex = resolveNamedTexture(explicitTarget, registry, handles, targets, scopeKey);
+            if (tex !== undefined) res.bindTexture(b, entry.binding, tex);
+          } else if (entry.binding === 0 && values.input === false) {
+            const whiteTex = registry.ensureViewAtmosphereFallbacks()?.white2dTex;
+            if (whiteTex !== undefined) b.bindTexture(0, whiteTex);
+          } else {
+            res.bindTexture(b, entry.binding, targets.currentColor ?? targets.sceneColor);
+          }
+        }
+      }
+      return { group, setId: b.finish() };
+    }
+    if (values.input === false) {
+      const whiteTex = registry.ensureViewAtmosphereFallbacks()?.white2dTex;
+      if (whiteTex !== undefined) b.bindTexture(0, whiteTex);
+    } else {
+      res.bindTexture(b, 0, targets.currentColor ?? targets.sceneColor);
+    }
+    return { group, setId: b.finish() };
+  }
   if (tryBindMaterialGroup1(group, b, values, compiledProg, live, frame, res, registry)) {
     return { group, setId: b.finish() };
   }
@@ -842,26 +1603,47 @@ function buildGraphicsBindingSet(
       registry,
       handles,
       targets,
+      scopeKey,
       sampledDepthOverride,
     );
     return { group, setId: b.finish() };
   }
-  if (Array.isArray(values.bufferBindings)) {
-    bindGraphicsBufferList(b, values.bufferBindings, registry);
+  let boundAny = false;
+  if (Array.isArray(values.bufferBindings) && values.bufferBindings.length > 0) {
+    bindGraphicsBufferList(b, values.bufferBindings, registry, scopeKey);
+    boundAny = true;
   }
   for (const [key, targetName] of Object.entries(decl.logicalTargets ?? {})) {
-    const tex = resolveNamedTexture(targetName, registry, handles, targets);
+    const tex = resolveNamedTexture(targetName, registry, handles, targets, scopeKey);
     if (tex === undefined) continue;
     const resolved = resolveSlotFromKey(key, usedSlot);
     res.bindTexture(b, resolved.slot, tex);
+    boundAny = true;
     if (!resolved.explicit) usedSlot += 1;
   }
   for (const [key, val] of Object.entries(values)) {
     if (key === 'group' || key === 'bufferBindings' || key === 'entries') continue;
     const resolved = resolveSlotFromKey(key, usedSlot);
-    if (bindGraphicsEntryValue(b, res, frame, resolved.slot, val, registry, handles, targets)) {
+    if (
+      bindGraphicsEntryValue(
+        b,
+        res,
+        frame,
+        resolved.slot,
+        val,
+        registry,
+        handles,
+        targets,
+        scopeKey,
+      )
+    ) {
+      boundAny = true;
       if (!resolved.explicit) usedSlot += 1;
     }
+  }
+  if (!boundAny) {
+    b.finish();
+    return undefined;
   }
   return { group, setId: b.finish() };
 }
@@ -871,15 +1653,16 @@ function collectRasterAttachments(
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
   targets: KernelPipelineTargets,
+  scopeKey: string,
 ): {
   readonly colorAttachments: KernelGraphColorAttachment<KernelStandardPipelineFrame>[];
   readonly depthAttachment: KernelGraphDepthAttachment<KernelStandardPipelineFrame> | undefined;
-  readonly writeHandles: ReadonlySet<KernelGraphTextureHandle>;
+  readonly writeHandles: ReadonlySet<KernelGraphTextureRef>;
 } {
   const colorAttachments: KernelGraphColorAttachment<KernelStandardPipelineFrame>[] = [];
-  const writeHandles = new Set<KernelGraphTextureHandle>();
+  const writeHandles = new Set<KernelGraphTextureRef>();
   for (const ca of pass.colorAttachments) {
-    const tex = resolveNamedTexture(ca.target, registry, handles, targets);
+    const tex = resolveNamedTexture(ca.target, registry, handles, targets, scopeKey);
     if (tex === undefined) continue;
     writeHandles.add(tex);
     const cv = ca.clearValue;
@@ -893,7 +1676,7 @@ function collectRasterAttachments(
   let depthAttachment: KernelGraphDepthAttachment<KernelStandardPipelineFrame> | undefined;
   if (pass.depthStencilAttachment !== undefined) {
     const d = pass.depthStencilAttachment;
-    const depthTex = resolveNamedTexture(d.target, registry, handles, targets);
+    const depthTex = resolveNamedTexture(d.target, registry, handles, targets, scopeKey);
     if (depthTex !== undefined) {
       writeHandles.add(depthTex);
       depthAttachment = {
@@ -912,6 +1695,7 @@ function collectBindingReads(
   handles: InstalledGraphHandles,
   bufReads: Set<KernelGraphBufferHandle>,
   addTex: (name: string) => void,
+  scopeKey: string,
 ): void {
   for (const targetName of Object.values(bDecl.logicalTargets ?? {})) addTex(targetName);
   const vals = bDecl.values as Readonly<Record<string, unknown>>;
@@ -919,7 +1703,7 @@ function collectBindingReads(
     for (const raw of vals.entries) {
       const rName = (raw as { readonly resource?: unknown }).resource;
       if (typeof rName !== 'string') continue;
-      const bh = handles.buffers.get(rName);
+      const bh = resolveNamedBufferHandle(rName, handles, scopeKey);
       if (bh !== undefined) bufReads.add(bh);
       else addTex(rName);
     }
@@ -928,13 +1712,13 @@ function collectBindingReads(
     for (const raw of vals.bufferBindings) {
       const rName = (raw as { readonly resource?: unknown }).resource;
       if (typeof rName !== 'string') continue;
-      const bh = handles.buffers.get(rName);
+      const bh = resolveNamedBufferHandle(rName, handles, scopeKey);
       if (bh !== undefined) bufReads.add(bh);
     }
   }
   for (const val of Object.values(vals)) {
     if (typeof val !== 'string') continue;
-    const bh = handles.buffers.get(val);
+    const bh = resolveNamedBufferHandle(val, handles, scopeKey);
     if (bh !== undefined) bufReads.add(bh);
     else addTex(val);
   }
@@ -945,16 +1729,17 @@ function collectRasterReads(
   live: LiveGeneralPlanState,
   registry: FeatureBridgeResourceRegistry,
   handles: InstalledGraphHandles,
-  targets: KernelPipelineTargets,
-  writeHandles: ReadonlySet<KernelGraphTextureHandle>,
+  targets: BridgePipelineTargets,
+  writeHandles: ReadonlySet<KernelGraphTextureRef>,
+  scopeKey: string,
 ): {
-  readonly reads: KernelGraphTextureHandle[];
+  readonly reads: KernelGraphTextureRef[];
   readonly bufferReads: KernelGraphBufferHandle[];
 } {
-  const texReads = new Set<KernelGraphTextureHandle>();
+  const texReads = new Set<KernelGraphTextureRef>();
   const bufReads = new Set<KernelGraphBufferHandle>();
   const addTex = (name: string) => {
-    const h = resolveNamedTexture(name, registry, handles, targets);
+    const h = resolveNamedTexture(name, registry, handles, targets, scopeKey);
     if (h !== undefined && !writeHandles.has(h)) texReads.add(h);
   };
   for (const st of pass.sampledTargets ?? []) {
@@ -962,12 +1747,12 @@ function collectRasterReads(
   }
   for (const draw of pass.draws) {
     if (draw.draw.kind === 'draw-indirect' || draw.draw.kind === 'draw-indexed-indirect') {
-      const h = handles.buffers.get(draw.draw.resource);
+      const h = resolveNamedBufferHandle(draw.draw.resource, handles, scopeKey);
       if (h !== undefined) bufReads.add(h);
     }
     for (const bName of draw.bindings) {
-      const bDecl = live.graphicsBindings.get(bName);
-      if (bDecl !== undefined) collectBindingReads(bDecl, handles, bufReads, addTex);
+      const bDecl = resolveScopedMap(live.graphicsBindings, bName, scopeKey);
+      if (bDecl !== undefined) collectBindingReads(bDecl, handles, bufReads, addTex, scopeKey);
     }
   }
   return { reads: [...texReads], bufferReads: [...bufReads] };
@@ -977,31 +1762,33 @@ function bindDrawGeometryBuffers(
   passEncoder: KernelGraphRasterEncoder,
   draw: Extract<RenderFeaturePassDeclaration, { readonly kind: 'raster' }>['draws'][number],
   registry: FeatureBridgeResourceRegistry,
+  scopeKey: string,
 ): void {
   for (const vb of draw.vertexData) {
-    const geom = registry.geometryBuffers.get(vb.resource);
+    const geom = registry.resolveGeometryBuffer(vb.resource, scopeKey);
     if (geom !== undefined) {
-      passEncoder.setVertexBuffer(vb.slot, geom.bufferId, geom.offset);
+      passEncoder.setVertexBuffer(vb.slot | 0x8000_0000, geom.bufferId, geom.offset);
       continue;
     }
-    const buf = registry.buffers.get(vb.resource);
-    if (buf !== undefined) passEncoder.setVertexBuffer(vb.slot, buf.id, 0);
+    const buf = registry.resolveBuffer(vb.resource, scopeKey);
+    if (buf !== undefined) passEncoder.setVertexBuffer(vb.slot | 0x8000_0000, buf.id, 0);
   }
   if (draw.indexData === undefined) return;
-  const geom = registry.geometryBuffers.get(draw.indexData.resource);
+  const geom = registry.resolveGeometryBuffer(draw.indexData.resource, scopeKey);
   const isUint32 = draw.indexData.format === 'uint32';
   if (geom !== undefined) {
-    passEncoder.setIndexBuffer(geom.bufferId, isUint32, geom.offset);
+    passEncoder.setIndexBuffer(geom.bufferId, isUint32, geom.offset, true);
     return;
   }
-  const buf = registry.buffers.get(draw.indexData.resource);
-  if (buf !== undefined) passEncoder.setIndexBuffer(buf.id, isUint32, 0);
+  const buf = registry.resolveBuffer(draw.indexData.resource, scopeKey);
+  if (buf !== undefined) passEncoder.setIndexBuffer(buf.id, isUint32, 0, true);
 }
 
 function issueDrawCommand(
   passEncoder: KernelGraphRasterEncoder,
   cmd: Extract<RenderFeaturePassDeclaration, { readonly kind: 'raster' }>['draws'][number]['draw'],
   registry: FeatureBridgeResourceRegistry,
+  scopeKey: string,
 ): void {
   if (cmd.kind === 'draw') {
     passEncoder.draw(
@@ -1018,8 +1805,11 @@ function issueDrawCommand(
       cmd.baseVertex ?? 0,
       cmd.firstInstance ?? 0,
     );
+  } else if (cmd.kind === 'draw-indexed-indirect') {
+    const indBuf = registry.resolveBuffer(cmd.resource, scopeKey);
+    if (indBuf !== undefined) passEncoder.drawIndexedIndirect(indBuf.id, cmd.offset ?? 0);
   } else {
-    const indBuf = registry.buffers.get(cmd.resource);
+    const indBuf = registry.resolveBuffer(cmd.resource, scopeKey);
     if (indBuf !== undefined) passEncoder.drawIndirect(indBuf.id, cmd.offset ?? 0);
   }
 }
@@ -1029,24 +1819,26 @@ function encodeRasterDraws(
   passDecl: Extract<RenderFeaturePassDeclaration, { readonly kind: 'raster' }>,
   registry: FeatureBridgeResourceRegistry,
   builtBindings: ReadonlyMap<string, BuiltGraphicsBinding>,
+  scopeKey: string,
 ): void {
   const passAttachmentId = passDecl.depthStencilAttachment !== undefined ? 2 : 1;
   for (const draw of passDecl.draws) {
     if (draw.enabled === false) continue;
-    const prog = registry.graphicsPrograms.get(draw.program);
+    const prog = registry.resolveGraphicsProgram(draw.program, scopeKey);
     if (prog === undefined) continue;
     passEncoder.setShaderPipeline(prog.shaderId, 0, passAttachmentId, 0);
     for (const bName of draw.bindings) {
       const built = builtBindings.get(bName);
       if (built !== undefined) passEncoder.setBindGroup(built.group, built.setId);
     }
-    bindDrawGeometryBuffers(passEncoder, draw, registry);
-    issueDrawCommand(passEncoder, draw.draw, registry);
+    bindDrawGeometryBuffers(passEncoder, draw, registry, scopeKey);
+    issueDrawCommand(passEncoder, draw.draw, registry, scopeKey);
   }
 }
 
 function installRasterPass(
   featureId: string,
+  workScope: RenderFeatureWork['scope'],
   passKey: string,
   pass: Extract<RenderFeaturePassDeclaration, { readonly kind: 'raster' }>,
   live: LiveGeneralPlanState,
@@ -1054,12 +1846,16 @@ function installRasterPass(
   handles: InstalledGraphHandles,
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   targets: KernelPipelineTargets,
+  revShadowReadHandles: readonly KernelGraphTextureHandle[] = [],
 ): Result<void, KernelError> {
+  const scopeKey = workScopeKey(workScope);
+  const baseName = graphPassNameForScope(featureId, workScope, pass.name);
   const { colorAttachments, depthAttachment, writeHandles } = collectRasterAttachments(
     pass,
     registry,
     handles,
     targets,
+    scopeKey,
   );
   if (colorAttachments.length === 0 && depthAttachment === undefined) {
     return ok(undefined);
@@ -1071,13 +1867,18 @@ function installRasterPass(
     depthTargetName !== undefined &&
     (pass.sampledTargets ?? []).includes(depthTargetName)
   ) {
-    const copyTexRes = builder.createTexture(`${featureId}.${pass.name}.sampled-depth`, {
-      format: 'depth32float',
+    const copyTexRes = builder.createTexture(`${baseName}.sampled-depth`, {
+      format: live.depthFormat ?? 'depth32float',
     });
     if (!copyTexRes.ok) return copyTexRes;
-    const copyPassRes = builder.addCopyTexturePass(`${featureId}.${pass.name}.copy-depth`, {
+    const copyPassRes = builder.addCopyTexturePass(`${baseName}.copy-depth`, {
       source: depthAttachment.target,
       destination: copyTexRes.value,
+      when: () => {
+        if (!isPassScopeActive(live, workScope)) return false;
+        const cur = live.passesByKey.get(passKey);
+        return cur !== undefined && cur.kind === 'raster' && cur.enabled !== false;
+      },
     });
     if (!copyPassRes.ok) return copyPassRes;
     sampledDepthOverride = copyTexRes.value;
@@ -1089,16 +1890,38 @@ function installRasterPass(
     handles,
     targets,
     writeHandles,
+    scopeKey,
   );
-  if (sampledDepthOverride !== undefined) reads.push(sampledDepthOverride);
+  let effectiveSampledDepth: KernelGraphTextureRef | undefined = sampledDepthOverride;
+  const preferredDepthTarget =
+    targets.extras?.['output-depth'] ?? targets.resolvedDepth ?? targets.sceneDepth;
+  if (sampledDepthOverride !== undefined) {
+    const depthOnlyView = builder.view(sampledDepthOverride, { aspect: 'depth-only' });
+    effectiveSampledDepth = depthOnlyView;
+    reads.push(depthOnlyView);
+  } else if (preferredDepthTarget !== undefined && reads.includes(preferredDepthTarget)) {
+    const depthOnlyView = builder.view(preferredDepthTarget, { aspect: 'depth-only' });
+    effectiveSampledDepth = depthOnlyView;
+    const idx = reads.indexOf(preferredDepthTarget);
+    if (idx >= 0) reads[idx] = depthOnlyView;
+  } else if (targets.sceneDepth !== undefined && reads.includes(targets.sceneDepth)) {
+    const depthOnlyView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+    effectiveSampledDepth = depthOnlyView;
+    const idx = reads.indexOf(targets.sceneDepth);
+    if (idx >= 0) reads[idx] = depthOnlyView;
+  }
+  for (const sh of revShadowReadHandles) {
+    if (!reads.includes(sh)) reads.push(sh);
+  }
   const builtBindings = new Map<string, BuiltGraphicsBinding>();
 
-  return builder.addRasterPass(`${featureId}.${pass.name}`, {
+  return builder.addRasterPass(baseName, {
     colorAttachments,
     ...(depthAttachment === undefined ? {} : { depthAttachment }),
     ...(reads.length > 0 ? { reads } : {}),
     ...(bufferReads.length > 0 ? { bufferReads } : {}),
     when: () => {
+      if (!isPassScopeActive(live, workScope)) return false;
       const cur = live.passesByKey.get(passKey);
       return cur !== undefined && cur.kind === 'raster' && cur.enabled !== false;
     },
@@ -1110,28 +1933,27 @@ function installRasterPass(
         if (draw.enabled === false) continue;
         for (const bName of draw.bindings) {
           if (builtBindings.has(bName)) continue;
-          const bDecl = live.graphicsBindings.get(bName);
+          const bDecl = resolveScopedMap(live.graphicsBindings, bName, scopeKey);
           if (bDecl === undefined) continue;
-          builtBindings.set(
-            bName,
-            buildGraphicsBindingSet(
-              bDecl,
-              live,
-              frame,
-              res,
-              registry,
-              handles,
-              targets,
-              sampledDepthOverride,
-            ),
+          const built = buildGraphicsBindingSet(
+            bDecl,
+            live,
+            frame,
+            res,
+            registry,
+            handles,
+            targets,
+            scopeKey,
+            effectiveSampledDepth,
           );
+          if (built !== undefined) builtBindings.set(bName, built);
         }
       }
     },
     encode(passEncoder) {
       const cur = live.passesByKey.get(passKey);
       if (cur === undefined || cur.kind !== 'raster' || cur.enabled === false) return;
-      encodeRasterDraws(passEncoder, cur, registry, builtBindings);
+      encodeRasterDraws(passEncoder, cur, registry, builtBindings, scopeKey);
     },
   });
 }
@@ -1173,6 +1995,499 @@ function installSceneSdfComposePass(
   });
 }
 
+function installSceneDepthPass(
+  resourceName: string,
+  live: LiveGeneralPlanState,
+  registry: FeatureBridgeResourceRegistry,
+  handles: InstalledGraphHandles,
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+): Result<void, KernelError> {
+  const depthHandle = handles.textures.get(resourceName);
+  if (depthHandle === undefined) return ok(undefined);
+  const drawUniforms: BindingSetId[] = [];
+  const uniformFloats = new Float32Array(32);
+  const uniformBytes = new Uint8Array(uniformFloats.buffer);
+
+  return builder.addRasterPass(`feature-scene-depth-face.${resourceName}`, {
+    colorAttachments: [],
+    depthAttachment: {
+      target: depthHandle,
+      loadOp: 'clear',
+      storeOp: 'store',
+      clearDepth: 0.0,
+    },
+    when: () => live.runFrameScope !== false,
+    prepare(_frame, res) {
+      drawUniforms.length = 0;
+      const entry = registry.sceneDepth.get(resourceName);
+      if (entry === undefined) return;
+      uniformFloats.set(entry.viewProjection, 0);
+      for (const item of entry.draws) {
+        uniformFloats.set(item.model, 16);
+        const slice = res.writeUniform(uniformBytes);
+        const b = res.beginBindingSet();
+        b.bindUniformSlice(0, slice.offset, slice.length);
+        drawUniforms.push(b.finish());
+      }
+    },
+    encode(passEncoder) {
+      const entry = registry.sceneDepth.get(resourceName);
+      if (entry === undefined || entry.draws.length === 0) return;
+      passEncoder.setShaderPipeline(entry.shaderId, 0, 2, 0);
+      for (let i = 0; i < entry.draws.length; i += 1) {
+        const item = entry.draws[i];
+        const bgId = drawUniforms[i];
+        if (item === undefined || bgId === undefined) continue;
+        passEncoder.setBindGroup(0, bgId);
+        passEncoder.setVertexBuffer(0 | 0x8000_0000, item.mesh.vertexBuf, 0);
+        if (item.mesh.indexBuf !== undefined && item.mesh.indexCount > 0) {
+          passEncoder.setIndexBuffer(item.mesh.indexBuf, item.mesh.isUint32, 0, true);
+          passEncoder.drawIndexed(item.mesh.indexCount, 1, 0, 0, 0);
+        } else if (item.mesh.vertexCount > 0) {
+          passEncoder.draw(item.mesh.vertexCount, 1, 0, 0);
+        }
+      }
+    },
+  });
+}
+
+function featureUsesShadowSampling(registry: FeatureBridgeResourceRegistry): boolean {
+  for (const prog of registry.graphicsPrograms.values()) {
+    for (const entry of prog.group0Bindings) {
+      if (
+        (entry.kind === 'depth-2d-array' &&
+          (matchesWgslVar(entry.varName, 'shadowMap') ||
+            matchesWgslVar(entry.varName, 'spotShadowMap'))) ||
+        (entry.kind === 'depth-cube-array' && matchesWgslVar(entry.varName, 'shadowAtlas'))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function installReverseZShadowBridgePasses(
+  featureId: string,
+  registry: FeatureBridgeResourceRegistry,
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  targets: KernelPipelineTargets,
+): Result<readonly KernelGraphTextureHandle[], KernelError> {
+  if (targets.shadowMap === undefined || !featureUsesShadowSampling(registry)) {
+    return ok([]);
+  }
+  const fb = registry.ensureViewAtmosphereFallbacks();
+  if (fb === undefined) return ok([]);
+  const srcShadowView = builder.view(targets.shadowMap, { aspect: 'depth-only' });
+  const dirHandleRes = builder.importTexture(
+    `${featureId}.shadow-bridge.dir-revz`,
+    { format: 'depth32float', arrayLayerCount: 4 },
+    (frame) =>
+      (registry.ensureReverseZShadowTargets(frame.shadowTileDim)?.dirArrayTex ??
+        fb.depthArrayTex) as TextureOrTempId,
+  );
+  if (!dirHandleRes.ok) return dirHandleRes;
+  const ptHandleRes = builder.importTexture(
+    `${featureId}.shadow-bridge.point-revz`,
+    { format: 'depth32float', arrayLayerCount: 24 },
+    (frame) =>
+      (registry.ensureReverseZShadowTargets(frame.shadowTileDim)?.pointCubeArrayTex ??
+        fb.depthCubeArrayTex) as TextureOrTempId,
+  );
+  if (!ptHandleRes.ok) return ptHandleRes;
+  const spHandleRes = builder.importTexture(
+    `${featureId}.shadow-bridge.spot-revz`,
+    { format: 'depth32float', arrayLayerCount: 4 },
+    (frame) =>
+      (registry.ensureReverseZShadowTargets(frame.shadowTileDim)?.spotArrayTex ??
+        fb.depthArrayTex) as TextureOrTempId,
+  );
+  if (!spHandleRes.ok) return spHandleRes;
+  const dummyHandleRes = builder.importTexture(
+    `${featureId}.shadow-bridge.dummy-color`,
+    { format: 'r8unorm' },
+    (frame) =>
+      (registry.ensureReverseZShadowTargets(frame.shadowTileDim)?.dummyColorTex ??
+        fb.dummyR8Tex) as TextureOrTempId,
+  );
+  if (!dummyHandleRes.ok) return dummyHandleRes;
+
+  const addExtractPass = (
+    name: string,
+    dstHandle: KernelGraphTextureHandle,
+    dstLayer: number,
+    when: (frame: KernelStandardPipelineFrame) => boolean,
+    slotForFrame: (frame: KernelStandardPipelineFrame) => number,
+    flipMode: 0 | 1 | 2,
+  ): Result<void, KernelError> => {
+    let bgId = 0 as BindingSetId;
+    const paramsF32 = new Float32Array(4);
+    const paramsBytes = new Uint8Array(paramsF32.buffer);
+    return builder.addRasterPass(name, {
+      when,
+      reads: [srcShadowView],
+      colorAttachments: [
+        {
+          target: dummyHandleRes.value,
+          loadOp: 'clear',
+          storeOp: 'discard',
+          clearColor: [0, 0, 0, 0],
+        },
+      ],
+      depthAttachment: {
+        target: builder.view(dstHandle, { baseArrayLayer: dstLayer }),
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearDepth: 0.0,
+      },
+      prepare(frame, res) {
+        const slot = slotForFrame(frame);
+        const cols = Math.max(1, frame.shadowAtlasCols);
+        const tileDim = Math.max(1, frame.shadowTileDim);
+        const col = slot % cols;
+        const row = Math.floor(slot / cols);
+        paramsF32[0] = col * tileDim;
+        paramsF32[1] = row * tileDim;
+        paramsF32[2] = tileDim;
+        paramsF32[3] = flipMode;
+        const u = res.writeUniform(paramsBytes);
+        const b = res.beginBindingSet();
+        res.bindTexture(b, 0, srcShadowView);
+        b.bindUniformSlice(1, u.offset, u.length);
+        bgId = b.finish();
+      },
+      encode(passEncoder) {
+        passEncoder.setShaderPipeline(fb.shadowExtractShader, 0, 2, 0);
+        passEncoder.setBindGroup(0, bgId);
+        passEncoder.draw(3, 1, 0, 0);
+      },
+    });
+  };
+
+  for (let c = 0; c < 4; c += 1) {
+    const r = addExtractPass(
+      `${featureId}.shadow-bridge.dir.${c}`,
+      dirHandleRes.value,
+      c,
+      (frame) =>
+        frame.hasShadowLight &&
+        frame.cachedShadowTextureId !== undefined &&
+        (frame.dirCascadeCount ?? 0) > c,
+      () => c,
+      0,
+    );
+    if (!r.ok) return r;
+  }
+  for (let p = 0; p < 4; p += 1) {
+    for (let f = 0; f < 6; f += 1) {
+      const flipMode: 0 | 1 | 2 = f === 2 || f === 3 ? 2 : 1;
+      const r = addExtractPass(
+        `${featureId}.shadow-bridge.point.${p}.${f}`,
+        ptHandleRes.value,
+        p * 6 + f,
+        (frame) =>
+          frame.hasShadowLight &&
+          frame.cachedShadowTextureId !== undefined &&
+          (frame.pointShadows?.length ?? 0) > p,
+        (frame) => (frame.pointShadows?.[p]?.baseSlot ?? 0) + f,
+        flipMode,
+      );
+      if (!r.ok) return r;
+    }
+  }
+  for (let t = 0; t < 4; t += 1) {
+    const r = addExtractPass(
+      `${featureId}.shadow-bridge.spot.${t}`,
+      spHandleRes.value,
+      t,
+      (frame) =>
+        frame.hasShadowLight &&
+        frame.cachedShadowTextureId !== undefined &&
+        (frame.spotShadowSlots?.length ?? 0) > t,
+      (frame) => frame.spotShadowSlots?.[t]?.slot ?? 0,
+      0,
+    );
+    if (!r.ok) return r;
+  }
+  return ok([dirHandleRes.value, ptHandleRes.value, spHandleRes.value]);
+}
+
+export function planHasShadowCasters(live: LiveGeneralPlanState): boolean {
+  for (const work of live.works) {
+    for (const pass of work.passes) {
+      if (pass.kind === 'shadow-caster') return true;
+    }
+  }
+  return false;
+}
+
+function planProducesGpuMeshVertices(live: LiveGeneralPlanState): boolean {
+  for (const work of live.works) {
+    for (const r of work.resources) {
+      if (r.kind === 'buffer' && r.usage.includes('vertex')) return true;
+    }
+    for (const pass of work.passes) {
+      if (pass.kind === 'deformation-texture') return true;
+    }
+  }
+  return false;
+}
+
+function installDeformationTexturePass(
+  featureId: string,
+  scope: RenderFeatureWork['scope'],
+  passKey: string,
+  pass: DeformationTexturePassDecl,
+  live: LiveGeneralPlanState,
+  registry: FeatureBridgeResourceRegistry,
+  handles: InstalledGraphHandles,
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+): Result<void, KernelError> {
+  const scopeKey = workScopeKey(scope);
+  const bindingHandle = resolveNamedBufferHandle(pass.bindings, handles, scopeKey);
+  const outputHandle = resolveNamedBufferHandle(pass.destination, handles, scopeKey);
+  if (bindingHandle === undefined || outputHandle === undefined) return ok(undefined);
+  return addDeformationTextureGraph(builder, registry, {
+    passName: graphPassNameForScope(featureId, scope, pass.name),
+    work: pass,
+    bindingHandle,
+    outputHandle,
+    resolveBindingBufferId: () => {
+      const current = live.passesByKey.get(passKey);
+      const name = current?.kind === 'deformation-texture' ? current.bindings : pass.bindings;
+      return registry.resolveBuffer(name, scopeKey)?.id;
+    },
+    resolveOutputBufferId: () => {
+      const current = live.passesByKey.get(passKey);
+      const name = current?.kind === 'deformation-texture' ? current.destination : pass.destination;
+      return registry.resolveBuffer(name, scopeKey)?.id;
+    },
+    resolveCurrentPass: () => {
+      const current = live.passesByKey.get(passKey);
+      return current?.kind === 'deformation-texture' ? current : pass;
+    },
+    isActive: () => isPassScopeActive(live, scope),
+  });
+}
+
+function hasEnabledShadowCasterPass(live: LiveGeneralPlanState): boolean {
+  for (const work of live.works) {
+    if (!isPassScopeActive(live, work.scope)) continue;
+    for (const pass of work.passes) {
+      if (pass.kind === 'shadow-caster' && pass.enabled !== false) {
+        if (pass.draws.some((d) => d.enabled !== false)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function planHasSceneDepthResource(live: LiveGeneralPlanState): boolean {
+  for (const work of live.works) {
+    for (const r of work.resources) {
+      if (r.kind === 'scene-depth') return true;
+    }
+  }
+  return false;
+}
+
+function isDeferredDepthBoundProjectPass(
+  live: LiveGeneralPlanState,
+  pass: RenderFeaturePassDeclaration,
+): boolean {
+  return (
+    pass.kind === 'compute' && pass.name.endsWith('.project') && planHasSceneDepthResource(live)
+  );
+}
+
+export function installPreShadowFeatureWork(
+  featureId: string,
+  live: LiveGeneralPlanState,
+  registry: FeatureBridgeResourceRegistry,
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  targets: KernelPipelineTargets,
+): Result<void, KernelError> {
+  live.sharedPreShadowHandles = undefined;
+  if (!planHasShadowCasters(live) && !planProducesGpuMeshVertices(live)) return ok(undefined);
+  live.textureReadbacks = [];
+  const handlesRes = registerWorkGraphHandles(featureId, live, registry, builder, targets);
+  if (!handlesRes.ok) return handlesRes;
+  const handles = handlesRes.value;
+  live.sharedPreShadowHandles = handles;
+
+  const installedSdf = new Set<string>();
+  const installedSceneDepth = new Set<string>();
+  for (const work of live.works) {
+    for (const r of work.resources) {
+      if (r.kind === 'scene-sdf' && !installedSdf.has(r.name)) {
+        installedSdf.add(r.name);
+        const sdfRes = installSceneSdfComposePass(featureId, r.name, registry, handles, builder);
+        if (!sdfRes.ok) return sdfRes;
+      } else if (r.kind === 'scene-depth' && !installedSceneDepth.has(r.name)) {
+        installedSceneDepth.add(r.name);
+        const depthRes = installSceneDepthPass(r.name, live, registry, handles, builder);
+        if (!depthRes.ok) return depthRes;
+      }
+    }
+  }
+
+  const computeTargets: BridgePipelineTargets =
+    targets.sceneDepth !== undefined
+      ? { ...targets, sceneDepth: builder.view(targets.sceneDepth, { aspect: 'depth-only' }) }
+      : targets;
+  for (let wi = 0; wi < live.works.length; wi += 1) {
+    const work = live.works[wi];
+    if (work === undefined) continue;
+    for (let pi = 0; pi < work.passes.length; pi += 1) {
+      const pass = work.passes[pi];
+      if (pass === undefined) continue;
+      if (pass.kind !== 'compute' && pass.kind !== 'copy' && pass.kind !== 'deformation-texture') {
+        continue;
+      }
+      if (isDeferredDepthBoundProjectPass(live, pass)) continue;
+      const key = passScopeKey(wi, pi, pass.name);
+      const res =
+        pass.kind === 'compute'
+          ? installComputePass(
+              featureId,
+              work.scope,
+              key,
+              pass,
+              live,
+              registry,
+              handles,
+              builder,
+              computeTargets,
+            )
+          : pass.kind === 'deformation-texture'
+            ? installDeformationTexturePass(
+                featureId,
+                work.scope,
+                key,
+                pass,
+                live,
+                registry,
+                handles,
+                builder,
+              )
+            : installCopyPass(
+                featureId,
+                work.scope,
+                key,
+                pass,
+                live,
+                registry,
+                handles,
+                builder,
+                targets,
+              );
+      if (!res.ok) return res;
+    }
+  }
+  return ok(undefined);
+}
+
+export function installShadowCasterFeatureWork(
+  featureId: string,
+  live: LiveGeneralPlanState,
+  registry: FeatureBridgeResourceRegistry,
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  targets: KernelPipelineTargets,
+): Result<void, KernelError> {
+  if (!planHasShadowCasters(live) || targets.shadowMap === undefined) return ok(undefined);
+  const handles = live.sharedPreShadowHandles;
+  if (handles === undefined) return ok(undefined);
+
+  const bufReads = new Set<KernelGraphBufferHandle>();
+  for (const work of live.works) {
+    const scopeKey = workScopeKey(work.scope);
+    for (const pass of work.passes) {
+      if (pass.kind !== 'shadow-caster') continue;
+      for (const draw of pass.draws) {
+        if (draw.draw.kind === 'draw-indirect' || draw.draw.kind === 'draw-indexed-indirect') {
+          const h = resolveNamedBufferHandle(draw.draw.resource, handles, scopeKey);
+          if (h !== undefined) bufReads.add(h);
+        }
+        for (const vb of draw.vertexData) {
+          const h = resolveNamedBufferHandle(vb.resource, handles, scopeKey);
+          if (h !== undefined) bufReads.add(h);
+        }
+        if (draw.indexData !== undefined) {
+          const h = resolveNamedBufferHandle(draw.indexData.resource, handles, scopeKey);
+          if (h !== undefined) bufReads.add(h);
+        }
+      }
+    }
+  }
+
+  const slotGroup0: BindingSetId[] = [];
+  const viewF32 = new Float32Array(352);
+  const viewBytes = new Uint8Array(viewF32.buffer);
+  return builder.addRasterPass(`${featureId}.shadow-caster`, {
+    when: (frame) =>
+      frame.hasShadowLight &&
+      frame.cachedShadowTextureId !== undefined &&
+      hasEnabledShadowCasterPass(live),
+    colorAttachments: [],
+    depthAttachment: {
+      target: targets.shadowMap,
+      loadOp: 'load',
+      storeOp: 'store',
+    },
+    ...(bufReads.size > 0 ? { bufferReads: [...bufReads] } : {}),
+    prepare(frame, res) {
+      slotGroup0.length = 0;
+      const slotCount = Math.max(1, frame.cascadeCount);
+      for (let s = 0; s < slotCount; s += 1) {
+        viewF32.fill(0);
+        const vp = frame.cascadeVps[s];
+        if (vp !== undefined && vp.length >= 16) {
+          viewF32.set(vp, 28);
+        }
+        const vSlice = res.writeUniform(viewBytes);
+        const scSlice = res.writeUniform(SHADOW_CASTER_FALLBACK_BYTES);
+        const b = res.beginBindingSet();
+        b.bindUniformSlice(0, vSlice.offset, vSlice.length);
+        b.bindUniformSlice(7, scSlice.offset, scSlice.length);
+        slotGroup0.push(b.finish());
+      }
+    },
+    encode(passEncoder, frame) {
+      const slotCount = Math.min(slotGroup0.length, Math.max(1, frame.cascadeCount));
+      const cols = Math.max(1, frame.shadowAtlasCols);
+      const rows = Math.max(1, frame.shadowAtlasRows);
+      const isTiled = cols > 1 || rows > 1;
+      const tileDim = Math.max(1, frame.shadowTileDim);
+      for (let s = 0; s < slotCount; s += 1) {
+        const bg0 = slotGroup0[s];
+        if (bg0 === undefined) continue;
+        if (isTiled) {
+          const tx = (s % cols) * tileDim;
+          const ty = Math.floor(s / cols) * tileDim;
+          passEncoder.setViewport(tx, ty, tileDim, tileDim, 0, 1);
+          passEncoder.setScissor(tx, ty, tileDim, tileDim);
+        }
+        for (const work of live.works) {
+          if (!isPassScopeActive(live, work.scope)) continue;
+          const scopeKey = workScopeKey(work.scope);
+          for (const pass of work.passes) {
+            if (pass.kind !== 'shadow-caster' || pass.enabled === false) continue;
+            for (const draw of pass.draws) {
+              if (draw.enabled === false) continue;
+              const prog = registry.resolveGraphicsProgram(draw.program, scopeKey);
+              if (prog === undefined) continue;
+              passEncoder.setShaderPipeline(prog.shaderId, 0, 2, 0);
+              passEncoder.setBindGroup(0, bg0);
+              bindDrawGeometryBuffers(passEncoder, draw, registry, scopeKey);
+              issueDrawCommand(passEncoder, draw.draw, registry, scopeKey);
+            }
+          }
+        }
+      }
+    },
+  });
+}
+
 export function installGeneralFeatureWork(
   featureId: string,
   live: LiveGeneralPlanState,
@@ -1180,21 +2495,44 @@ export function installGeneralFeatureWork(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   targets: KernelPipelineTargets,
 ): Result<void, KernelError> {
-  live.textureReadbacks = [];
-  const handlesRes = registerWorkGraphHandles(featureId, live.works, registry, builder, targets);
-  if (!handlesRes.ok) return handlesRes;
-  const handles = handlesRes.value;
+  const preInstalled = live.sharedPreShadowHandles !== undefined;
+  let handles: InstalledGraphHandles;
+  if (preInstalled) {
+    handles = live.sharedPreShadowHandles as InstalledGraphHandles;
+    live.sharedPreShadowHandles = undefined;
+  } else {
+    live.textureReadbacks = [];
+    const handlesRes = registerWorkGraphHandles(featureId, live, registry, builder, targets);
+    if (!handlesRes.ok) return handlesRes;
+    handles = handlesRes.value;
+  }
 
-  const installedSdf = new Set<string>();
-  for (const work of live.works) {
-    for (const r of work.resources) {
-      if (r.kind !== 'scene-sdf' || installedSdf.has(r.name)) continue;
-      installedSdf.add(r.name);
-      const sdfRes = installSceneSdfComposePass(featureId, r.name, registry, handles, builder);
-      if (!sdfRes.ok) return sdfRes;
+  const revShadowRes = installReverseZShadowBridgePasses(featureId, registry, builder, targets);
+  if (!revShadowRes.ok) return revShadowRes;
+  const revShadowReadHandles = revShadowRes.value;
+
+  if (!preInstalled) {
+    const installedSdf = new Set<string>();
+    const installedSceneDepth = new Set<string>();
+    for (const work of live.works) {
+      for (const r of work.resources) {
+        if (r.kind === 'scene-sdf' && !installedSdf.has(r.name)) {
+          installedSdf.add(r.name);
+          const sdfRes = installSceneSdfComposePass(featureId, r.name, registry, handles, builder);
+          if (!sdfRes.ok) return sdfRes;
+        } else if (r.kind === 'scene-depth' && !installedSceneDepth.has(r.name)) {
+          installedSceneDepth.add(r.name);
+          const depthRes = installSceneDepthPass(r.name, live, registry, handles, builder);
+          if (!depthRes.ok) return depthRes;
+        }
+      }
     }
   }
 
+  const computeTargets: BridgePipelineTargets =
+    targets.sceneDepth !== undefined
+      ? { ...targets, sceneDepth: builder.view(targets.sceneDepth, { aspect: 'depth-only' }) }
+      : targets;
   for (let wi = 0; wi < live.works.length; wi += 1) {
     const work = live.works[wi];
     if (work === undefined) continue;
@@ -1204,11 +2542,56 @@ export function installGeneralFeatureWork(
       const key = passScopeKey(wi, pi, pass.name);
       let res: Result<void, KernelError> = ok(undefined);
       if (pass.kind === 'compute') {
-        res = installComputePass(featureId, key, pass, live, registry, handles, builder, targets);
+        if (preInstalled && !isDeferredDepthBoundProjectPass(live, pass)) continue;
+        res = installComputePass(
+          featureId,
+          work.scope,
+          key,
+          pass,
+          live,
+          registry,
+          handles,
+          builder,
+          computeTargets,
+        );
+      } else if (pass.kind === 'deformation-texture') {
+        if (preInstalled) continue;
+        res = installDeformationTexturePass(
+          featureId,
+          work.scope,
+          key,
+          pass,
+          live,
+          registry,
+          handles,
+          builder,
+        );
       } else if (pass.kind === 'copy') {
-        res = installCopyPass(featureId, key, pass, live, registry, handles, builder, targets);
+        if (preInstalled) continue;
+        res = installCopyPass(
+          featureId,
+          work.scope,
+          key,
+          pass,
+          live,
+          registry,
+          handles,
+          builder,
+          targets,
+        );
       } else if (pass.kind === 'raster') {
-        res = installRasterPass(featureId, key, pass, live, registry, handles, builder, targets);
+        res = installRasterPass(
+          featureId,
+          work.scope,
+          key,
+          pass,
+          live,
+          registry,
+          handles,
+          builder,
+          targets,
+          revShadowReadHandles,
+        );
       }
       if (!res.ok) return res;
     }
@@ -1232,7 +2615,24 @@ export function resolvePlanReadbackBuffers(
     readonly tag: unknown;
   }[] = [];
   for (const rb of readbacks) {
-    const buf = registry.buffers.get(rb.resource);
+    let buf = registry.buffers.get(rb.resource);
+    if (buf === undefined && rb.resource.startsWith('[')) {
+      try {
+        const parsed = JSON.parse(rb.resource) as unknown;
+        if (
+          Array.isArray(parsed) &&
+          typeof parsed[0] === 'string' &&
+          typeof parsed[1] === 'string'
+        ) {
+          buf = registry.buffers.get(scopedResourceKey(parsed[0], parsed[1]));
+        }
+      } catch {
+        // Not a JSON tuple key.
+      }
+    }
+    if (buf === undefined && rb.resource.startsWith('frame:')) {
+      buf = registry.buffers.get(rb.resource.slice(6));
+    }
     if (buf !== undefined) {
       out.push({ resource: rb.resource, bufferId: buf.id, size: buf.size, tag: rb.tag });
     }

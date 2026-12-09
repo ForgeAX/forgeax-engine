@@ -116,14 +116,8 @@ check(errors.length === 0, `zero renderer errors (${errors.length})`);
 lease.value.dispose();
 await renderer.dispose();
 
-emitSmokeReceipt({
-  app: 'hello-gi',
-  frames: framesObserved,
-  passed: failures.length === 0,
-  failures,
-  gi: onDiag,
-});
-
 if (failures.length > 0) {
   process.exitCode = 1;
+} else {
+  emitSmokeReceipt('hello-gi/smoke', framesObserved);
 }

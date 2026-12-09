@@ -2,7 +2,7 @@
 // cubemap prefilter for KernelStandardSceneRenderer.
 //
 // Produces a packed multi-mip RGBA16F cubemap (mip-outer, 6 WebGPU faces inner:
-// +X, -X, +Y, -Y, +Z, -Z) ready for `RhiPhysicalExecutor.createTexture`:
+// +X, -X, +Y, -Y, +Z, -Z) ready for `KernelAssetApi.createTexture`:
 //   - mips 0 .. specMaxMip: filtered-importance-sampled GGX specular radiance
 //     (roughness = mip / specMaxMip, using exact Hammersley + GGX math matching
 //     `@forgeax/engine-shader` `ibl-shared.wgsl`).
@@ -680,10 +680,9 @@ function prefilterSanitizedCubemapRgb(
   const pairedSource = buildPairedCubeSource(pairedSrcMip);
 
   // Specular GGX mips 1 .. specMaxMip:
-  // Exact inverse of cubic mip mapping t = 1 - (1 - r)^3 used in shaders.ts:
-  //   r(t) = 1 - cbrt(1 - t)
-  // Compresses low-roughness mip 0->1 span (r_mip1 = 0.091 at dim=128, 0.072 at dim=256)
-  // without extra cubemap VRAM.
+  // Exact inverse of UE 5.8.1 ComputeReflectionCaptureMipFromRoughness quadratic curve
+  // t = r * (1.7 - 0.7 * r) used in shaders.ts:
+  //   r(t) = (1.7 - sqrt(2.89 - 2.8 * t)) / 1.4
   // - Sharp mips (r < 0.30): Cauchy-angle polar GGX quadrature covering full [0, 90 deg] tail.
   // - Mid/rough mips (r >= 0.30): deterministic paired solid-angle GGX integration over 16x16 source.
   for (let m = 1; m <= specMaxMip; m++) {
@@ -737,7 +736,7 @@ export function prefilterEnvironmentCubemapRgb32f(
  *   - mip (mipCount - 1): cosine-weighted Lambertian diffuse irradiance E(N) / pi
  *
  * Output bytes are ordered mip-outer, 6 WebGPU faces inner (`+X, -X, +Y, -Y, +Z, -Z`),
- * matching `RhiPhysicalExecutor.createTexture(..., initialBytes)` with `generateMips: false`.
+ * matching `KernelAssetApi.createTexture(..., initialBytes)` with `generateMips: false`.
  */
 export function prefilterEnvironmentCubemapRgba16f(
   baseRgba16fBytes: Uint8Array | Uint16Array,

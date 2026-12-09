@@ -105,6 +105,16 @@ export interface PerfEvidence {
   processedCubeTotal: number;
   cameraRotationRadians: number;
   frameIntervalsMs: number[];
+  /** Per frame: from the start of its update to the device finishing all work submitted by then. */
+  frameCompletionSamplesMs: number[];
+  /** Frames whose completion sample was dropped: the step did not render exactly once, or failed. */
+  frameCompletionUnqualified: number;
+  /**
+   * `?serial=1` only. One frame outstanding at a time: step start to the device finishing that
+   * step's submission, kept only for a `ready` receipt with at least one submitted pass.
+   */
+  serialFrameSamplesMs: number[];
+  serialFrameUnqualified: number;
   cubeUpdateSamplesMs: number[];
   appRendererErrors: Array<{ readonly code: string; readonly hint: string }>;
   profileCapture: unknown;
@@ -204,6 +214,15 @@ interface PerfHostHandle {
   readonly legacyRenderer: Renderer | undefined;
   readonly errors: PerfEvidence['appRendererErrors'];
   start(): { readonly ok: boolean; readonly error?: unknown };
+  /** Resolves when the device has finished everything submitted so far; absent on the legacy path. */
+  submittedWorkDone(): Promise<void> | undefined;
+  /** Render calls made so far. */
+  renderCalls(): number;
+  /** One update and render, as the automatic loop runs it; absent on the legacy path. */
+  step?(deltaSeconds: number): {
+    readonly ok: boolean;
+    readonly value?: { readonly status: string; readonly submittedPassCount: number };
+  };
   inspectRenderer(): unknown;
 }
 
@@ -244,6 +263,8 @@ async function createPerfHost(
       legacyRenderer: app.renderer,
       errors,
       start: () => app.start(),
+      submittedWorkDone: () => undefined,
+      renderCalls: () => 0,
       inspectRenderer: () => {
         const inspection = app.renderer.inspect();
         return {
@@ -270,6 +291,11 @@ async function createPerfHost(
     return undefined;
   }
   const app = appResult.value;
+  // Opt-in GPU occlusion culling of the main opaque list, for before/after measurement.
+  const occlusion =
+    params.get('gpuOcclusion') === '1' ? app.host.enableOcclusionCull({ draw: true }) : undefined;
+  if (occlusion !== undefined && !occlusion.ok)
+    console.error(`[perf-10k-cubes-lights] gpuOcclusion ${errorText(occlusion.error)}`);
   return {
     useLegacy: false,
     world: app.world,
@@ -277,11 +303,15 @@ async function createPerfHost(
     legacyRenderer: undefined,
     errors,
     start: () => app.start(),
+    submittedWorkDone: () => app.host.submittedWorkDone(),
+    renderCalls: () => app.frameCount,
+    step: (deltaSeconds) => app.step(deltaSeconds),
     inspectRenderer: () => ({
       engine: 'kernel',
       backendKind: app.renderer.backendKind,
       ecsSync: app.host.ecsSource.lastSyncStats,
       graph: app.host.inspectGraph(),
+      ...(occlusion?.ok === true ? { occlusion: app.host.occlusionStatistics() } : {}),
     }),
   };
 }
@@ -430,6 +460,10 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
     processedCubeTotal: 0,
     cameraRotationRadians: 0,
     frameIntervalsMs: [],
+    frameCompletionSamplesMs: [],
+    frameCompletionUnqualified: 0,
+    serialFrameSamplesMs: [],
+    serialFrameUnqualified: 0,
     cubeUpdateSamplesMs: [],
     appRendererErrors: errors,
     profileCapture: null,
@@ -459,6 +493,22 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
         const frameAt = performance.now();
         if (lastFrameAt !== undefined) evidence.frameIntervalsMs.push(frameAt - lastFrameAt);
         lastFrameAt = frameAt;
+        // The step that runs this system renders the frame before it returns, and the
+        // completion promise covers only work submitted before it is asked for. So ask in a
+        // microtask, and keep the sample only when exactly one render call was made since
+        // this update began and no renderer error was reported.
+        const rendersBefore = host.renderCalls();
+        const errorsBefore = host.errors.length;
+        queueMicrotask(() => {
+          if (host.renderCalls() !== rendersBefore + 1 || host.errors.length !== errorsBefore) {
+            evidence.frameCompletionUnqualified += 1;
+            return;
+          }
+          void host.submittedWorkDone()?.then(() => {
+            if (host.errors.length !== errorsBefore) evidence.frameCompletionUnqualified += 1;
+            else evidence.frameCompletionSamplesMs.push(performance.now() - frameAt);
+          });
+        });
         const start = performance.now();
         elapsed += FIXED_DELTA_SECONDS;
         let processed = 0;
@@ -527,6 +577,34 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
   world
     .addSystem(Update, systemToken2)
     .unwrap();
+  const serialLimit = Number(params.get('frameLimit') ?? 600);
+  if (params.get('serial') === '1' && host.step !== undefined) {
+    // Serial control: no rAF, one submission outstanding, the same fixed step each frame.
+    const step = host.step;
+    const runSerial = async (): Promise<void> => {
+      while (evidence.frameProgress < serialLimit) {
+        const stepAt = performance.now();
+        const errorsBefore = host.errors.length;
+        const result = step(FIXED_DELTA_SECONDS);
+        const receipt = result.ok ? result.value : undefined;
+        // Without a device fence there is nothing to time: awaiting `undefined` would
+        // resolve at once and pass for a completion.
+        const fence = host.submittedWorkDone();
+        if (fence !== undefined) await fence;
+        if (
+          fence !== undefined &&
+          receipt?.status === 'ready' &&
+          receipt.submittedPassCount > 0 &&
+          host.errors.length === errorsBefore
+        )
+          evidence.serialFrameSamplesMs.push(performance.now() - stepAt);
+        else evidence.serialFrameUnqualified += 1;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+    };
+    void runSerial();
+    return;
+  }
   const started = startApp();
   if (!started.ok) {
     console.error(`[perf-10k-cubes-lights] app.start ${errorText(started.error)}`);

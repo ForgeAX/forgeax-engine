@@ -51,7 +51,6 @@ export function createNativeSponzaCapture(recorder, options) {
   });
 
   return {
-    rhi: recorder.backend.rhi,
     get idle() {
       return !disposed && !requested;
     },

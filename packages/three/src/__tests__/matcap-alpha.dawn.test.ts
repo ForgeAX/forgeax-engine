@@ -12,6 +12,7 @@ it('renders Matcap coverage through ordinary UVs, image edits, disposal and remo
   const renderer = new THREE.WebGPURenderer({
     canvas: target.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });

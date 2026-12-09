@@ -1,4 +1,16 @@
+import alphaHashSource from './alpha-hash.wgsl?raw';
+import atmosphereOpticsSource from './atmosphere-optics.wgsl?raw';
+import atmosphereTableAccessSource from './atmosphere-table-access.wgsl?raw';
+import exposure from './auto-exposure-common.wgsl?raw';
+import exposureFragment from './auto-exposure-fragment.wgsl?raw';
+import exposureCompute from './auto-exposure-meter.wgsl?raw';
+import bloomComposite from './bloom-composite.wgsl?raw';
+import bloomFilter from './bloom-filter.wgsl?raw';
+import bloomHorizontal from './bloom-horizontal.wgsl?raw';
 import bloomPrefilter from './bloom-prefilter.wgsl?raw';
+import bloomVertical from './bloom-vertical.wgsl?raw';
+import brdfSource from './brdf.wgsl?raw';
+import capsuleShadow from './capsule-shadow.wgsl?raw';
 import cloudCompose from './cloud/compose.wgsl?raw';
 import cloudCoordinates from './cloud/coordinates.wgsl?raw';
 import cloudDepthMinMax from './cloud/depth-minmax.wgsl?raw';
@@ -7,26 +19,250 @@ import cloudLighting from './cloud/lighting.wgsl?raw';
 import cloudMedium from './cloud/medium.wgsl?raw';
 import cloudReconstruct from './cloud/reconstruct.wgsl?raw';
 import cloudShadow from './cloud/shadow.wgsl?raw';
+import cloudShadowFilter from './cloud/shadow-filter.wgsl?raw';
 import cloudTrace from './cloud/trace.wgsl?raw';
+import commonSource from './common.wgsl?raw';
+import decalApply from './decal-apply.wgsl?raw';
+import decalApplyHdrSource from './decal-apply-hdr.wgsl?raw';
+import decalProject from './decal-project.wgsl?raw';
+import depthOfFieldSource from './depth-of-field.wgsl?raw';
+import tileHelpers from './depth-of-field-tiles.wgsl?raw';
+import tileCompute from './depth-of-field-tiles-compute.wgsl?raw';
+import editorAssistanceCopy from './editor-assistance-copy.wgsl?raw';
+import editorAssistanceTri from './editor-assistance-tri.wgsl?raw';
+import gpuDrivenOcclusionCullSource from './gpu-driven-occlusion-cull.wgsl?raw';
+import hdrpSsaoSource from './hdrp-ssao.wgsl?raw';
+import hzbOcclusionDownsampleSource from './hzb-occlusion-downsample.wgsl?raw';
+import hzbOcclusionMip0Source from './hzb-occlusion-mip0.wgsl?raw';
+import iblPmremSource from './ibl-pmrem.wgsl?raw';
+import iblPrefilterSource from './ibl-prefilter.wgsl?raw';
+import iblSamplingSource from './ibl-sampling.wgsl?raw';
+import iblSharedSource from './ibl-shared.wgsl?raw';
+import lightFunctionV1 from './light-function_v1.wgsl?raw';
+import lightFunctionAtlasBake from './light-function-atlas-bake.wgsl?raw';
 import lightFunctionAtlasDebugPip from './light-function-atlas-debug-pip.wgsl?raw';
+import lightShaftsSource from './light-shafts.wgsl?raw';
 import lightTextureResampleFragment from './light-texture-resample-fragment.wgsl?raw';
 import lightTextureResampleKernel from './light-texture-resample-kernel.wgsl?raw';
+import lightingAttenuationSource from './lighting-attenuation.wgsl?raw';
 import iesProfile from './lighting-ies-profile.wgsl?raw';
 import lightFunctionProjection from './lighting-light-function.wgsl?raw';
 import spotModifiers from './lighting-spot-modifiers.wgsl?raw';
+import morphGeometryComputeSource from './morph-geometry-compute.wgsl?raw';
+import oitSource from './oit.wgsl?raw';
+import oitCompositeSource from './oit-composite.wgsl?raw';
+import oitKernelSource from './oit-kernel.wgsl?raw';
+import planarReflectionSource from './planar-reflection.wgsl?raw';
+import planarReflectionCompositeSource from './planar-reflection-composite.wgsl?raw';
+import pointsLinesSource from './points-lines.wgsl?raw';
 import halfSceneColor from './post-scene-color.wgsl?raw';
+import candidate from './ray-screen-candidate.wgsl?raw';
+import sceneTemporalSource from './scene-temporal.wgsl?raw';
+import skyProjection from './sky-sh.wgsl?raw';
+import skyPolynomial from './sky-sh-polynomial.wgsl?raw';
+import smaaBlend from './smaa-blend.wgsl?raw';
+import smaaBlendPass from './smaa-blend-pass.wgsl?raw';
+import smaaEdges from './smaa-edges.wgsl?raw';
+import smaaWeights from './smaa-weights.wgsl?raw';
+import specularAa from './specular-aa.wgsl?raw';
+import standardDisplacement from './standard-displacement.wgsl?raw';
+import standardGBufferSource from './standard-gbuffer.wgsl?raw';
+import standardLightingSource from './standard-lighting.wgsl?raw';
+import stereoComposite from './stereo-composite.wgsl?raw';
+import stereoEyeBlit from './stereo-eye-blit.wgsl?raw';
+import surfaceV1Source from './surface_v1.wgsl?raw';
+import tbnSource from './tbn.wgsl?raw';
+import textureCoordinates from './texture-coordinates.wgsl?raw';
+import volumeCompositeSource from './volume/volume-composite.wgsl?raw';
+import volumeInjectSource from './volume/volume-inject.wgsl?raw';
+import volumeIntegrateSource from './volume/volume-integrate.wgsl?raw';
+import volumeTemporalSource from './volume/volume-temporal.wgsl?raw';
 
 /** Sources embedded by the Shader build and consumed directly by runtime pipelines. */
 export const BLOOM_PREFILTER_WGSL = bloomPrefilter;
+export const BLOOM_FILTER_WGSL = bloomFilter.replace(/^#define_import_path[^\n]*\n/, '');
+export const BLOOM_HORIZONTAL_WGSL = bloomHorizontal;
+export const BLOOM_VERTICAL_WGSL = bloomVertical;
+export const BLOOM_COMPOSITE_WGSL = bloomComposite;
+export const STANDARD_GBUFFER_WGSL = standardGBufferSource;
+export const SCENE_TEMPORAL_WGSL = sceneTemporalSource.replace(/^#define_import_path[^\n]*\n/, '');
+export const SURFACE_GEOMETRY_NORMAL_WGSL = (() => {
+  const start = surfaceV1Source.indexOf('fn surfaceGeometryNormal(');
+  const end = surfaceV1Source.indexOf('\nfn surfaceEmissionOnly(', start);
+  if (start < 0 || end < 0) throw new Error('Missing surfaceGeometryNormal in surface_v1.wgsl');
+  return surfaceV1Source.slice(start, end);
+})();
 export const POST_SCENE_COLOR_HALF_WGSL = halfSceneColor;
+export const AUTO_EXPOSURE_COMMON_WGSL = exposure;
+export const AUTO_EXPOSURE_METER_WGSL = `${exposure}\n${exposureCompute}`;
+export const AUTO_EXPOSURE_FRAGMENT_WGSL = `${exposure}\n${exposureFragment}`;
+export const DEPTH_OF_FIELD_TILES_WGSL = [tileHelpers.replace(/^#.*$/gm, ''), tileCompute].join(
+  '\n',
+);
+const DOF_FULLSCREEN_HEADER_WGSL = /* wgsl */ `
+struct FullscreenOutput {
+  @builtin(position) position : vec4<f32>,
+  @location(0) uv : vec2<f32>,
+};
+
+fn fullscreen_triangle(vertex_index : u32) -> FullscreenOutput {
+  var x : f32 = -1.0;
+  var y : f32 = -1.0;
+  if (vertex_index == 1u) { x = 3.0; }
+  if (vertex_index == 2u) { y = 3.0; }
+  let u : f32 = (x + 1.0) * 0.5;
+  let v : f32 = 1.0 - (y + 1.0) * 0.5;
+  var out : FullscreenOutput;
+  out.position = vec4<f32>(x, y, 0.0, 1.0);
+  out.uv = vec2<f32>(u, v);
+  return out;
+}
+`;
+function preprocessDofWgsl(source: string, msaa: boolean, standardZ: boolean): string {
+  const out: string[] = [];
+  const stack: boolean[] = [];
+  for (const line of source.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed === '#ifndef DOF_MSAA') {
+      stack.push(!msaa);
+      continue;
+    }
+    if (trimmed === '#ifdef DOF_MSAA') {
+      stack.push(msaa);
+      continue;
+    }
+    if (trimmed === '#ifdef DOF_STANDARD_Z') {
+      stack.push(standardZ);
+      continue;
+    }
+    if (trimmed === '#ifndef DOF_STANDARD_Z') {
+      stack.push(!standardZ);
+      continue;
+    }
+    if (trimmed === '#else') {
+      if (stack.length > 0) stack[stack.length - 1] = !stack[stack.length - 1];
+      continue;
+    }
+    if (trimmed === '#endif') {
+      stack.pop();
+      continue;
+    }
+    if (trimmed.startsWith('#define_import_path') || trimmed.startsWith('#import')) {
+      continue;
+    }
+    if (stack.every(Boolean)) out.push(line);
+  }
+  return out.join('\n');
+}
+export const DEPTH_OF_FIELD_WGSL = [
+  DOF_FULLSCREEN_HEADER_WGSL,
+  tileHelpers.replace(/^#.*$/gm, ''),
+  preprocessDofWgsl(depthOfFieldSource, false, false),
+].join('\n');
+export const DEPTH_OF_FIELD_MSAA_WGSL = [
+  DOF_FULLSCREEN_HEADER_WGSL,
+  tileHelpers.replace(/^#.*$/gm, ''),
+  preprocessDofWgsl(depthOfFieldSource, true, false),
+].join('\n');
+export const SKY_SH_WGSL = skyPolynomial.slice(skyPolynomial.indexOf('\n') + 1) + skyProjection;
 const withoutImportPath = (module: string) => module.replace(/^#define_import_path[^\n]*\n/, '');
-export const LIGHT_FUNCTION_ATLAS_DEBUG_PIP_WGSL = withoutImportPath(lightFunctionAtlasDebugPip);
+export const SCREEN_PROBE_CANDIDATE_WGSL = withoutImportPath(candidate);
+export const SMAA_BLEND_WGSL = withoutImportPath(smaaBlend);
+export const SPECULAR_AA_WGSL = withoutImportPath(specularAa);
+export const PLANAR_REFLECTION_WGSL = withoutImportPath(planarReflectionSource);
+const envMultiScatterMatch = iblSamplingSource.match(
+  /fn environmentMultiScattering\([^{}]*\)\s*->\s*vec3<f32>\s*\{[^{}]*\}/,
+);
+if (envMultiScatterMatch === null) {
+  throw new Error('ibl-sampling.wgsl missing environmentMultiScattering');
+}
+export const ENVIRONMENT_MULTI_SCATTERING_WGSL = envMultiScatterMatch[0];
+const approximateDirectDfgMatch = brdfSource.match(
+  /fn approximateDirectDfg\([^{}]*\)\s*->\s*vec2<f32>\s*\{[^{}]*\}/,
+);
+if (approximateDirectDfgMatch === null) {
+  throw new Error('brdf.wgsl missing approximateDirectDfg');
+}
+export const APPROXIMATE_DIRECT_DFG_WGSL = approximateDirectDfgMatch[0];
+const gtaoSliceMatch = hdrpSsaoSource.match(
+  /fn gtaoSliceIntegral\([^{}]*\)\s*->\s*f32\s*\{[^{}]*\}/,
+);
+if (gtaoSliceMatch === null) {
+  throw new Error('hdrp-ssao.wgsl missing gtaoSliceIntegral');
+}
+export const GTAO_SLICE_INTEGRAL_WGSL = gtaoSliceMatch[0];
+export const CAPSULE_SHADOW_WGSL = withoutImportPath(capsuleShadow);
+export const DECAL_PROJECT_WGSL = decalProject;
+
+const DECAL_VIEW_STRUCT_WGSL = /* wgsl */ `
+struct View {
+  worldViewProj : mat4x4<f32>,
+  inverseViewProj : mat4x4<f32>,
+  temporalProjection : vec4<f32>,
+};
+struct ReconstructedDepthSurface {
+  position : vec3<f32>,
+  normal : vec3<f32>,
+};
+`;
+
 function shaderSection(source: string, first: string, next: string): string {
   const start = source.indexOf(first);
   const end = source.indexOf(next, start + first.length);
   if (start < 0 || end < 0) throw new Error(`Missing shared lighting shader section ${first}`);
   return source.slice(start, end);
 }
+
+const DECAL_DEPTH_HELPERS_WGSL = shaderSection(
+  commonSource,
+  'fn depthSurfaceCameraFacing',
+  'fn sampleMaterialTextureLinear',
+);
+
+const DECAL_TBN_HELPERS_WGSL = shaderSection(
+  tbnSource,
+  'fn decodeTangentSpaceNormalRg',
+  'fn perturbBumpNormal',
+);
+
+const DECAL_PROJECT_BODY_WGSL = decalProject
+  .replace(/^\s*#import[^\n]*\n/gm, '')
+  .replace(/^\s*@group\(1\)\s*@binding\(2\)\s*var\s+sceneNormal[^\n]*\n/m, '')
+  .replace(/@fragment\s+fn\s+fs_main[\s\S]*?(?=@fragment\s+fn\s+fs_depth)/m, '');
+
+export const DECAL_PROJECT_DEPTH_WGSL = [
+  DECAL_VIEW_STRUCT_WGSL,
+  DECAL_TBN_HELPERS_WGSL,
+  DECAL_DEPTH_HELPERS_WGSL,
+  DECAL_PROJECT_BODY_WGSL,
+].join('\n');
+export const DIRECTIONAL_SHADOW_CASTER_BIAS_WGSL = shaderSection(
+  commonSource,
+  'fn directionalShadowCasterBias',
+  'struct DirectLightSlot {',
+);
+export const TBN_NORMAL_BUMP_WGSL = shaderSection(
+  tbnSource,
+  'fn decodeTangentSpaceNormalRg',
+  'fn applyTBN',
+);
+export const ALPHA_HASH_WGSL = shaderSection(
+  alphaHashSource,
+  'var<private> alphaHashTemporalSample',
+  'fn applyAlphaHash',
+);
+export const VERTEX_DISPLACEMENT_WGSL = [
+  withoutImportPath(textureCoordinates),
+  shaderSection(standardDisplacement, 'fn displaceVertex', '#endif'),
+].join('\n');
+export const EVAL_DISTANCE_ATTENUATION_WGSL = shaderSection(
+  lightingAttenuationSource,
+  'fn evalDistanceAttenuation',
+  'fn evalSpotCone',
+);
+export const LIGHT_FUNCTION_V1_WGSL = lightFunctionV1;
+export const LIGHT_FUNCTION_ATLAS_BAKE_WGSL = lightFunctionAtlasBake;
+export const LIGHT_FUNCTION_ATLAS_DEBUG_PIP_WGSL = withoutImportPath(lightFunctionAtlasDebugPip);
 
 export const LIGHT_FUNCTION_PROJECTION_WGSL = shaderSection(
   lightFunctionProjection,
@@ -38,6 +274,189 @@ export const LIGHT_MODIFIER_PROJECTION_WGSL = [
   shaderSection(spotModifiers, 'fn spotModifierLocalDirection(', 'fn spotModifierProduct('),
 ].join('\n');
 export const LIGHT_TEXTURE_RESAMPLE_RASTER_WGSL = `${withoutImportPath(lightTextureResampleKernel)}\n${lightTextureResampleFragment.slice(lightTextureResampleFragment.indexOf('\n') + 1)}`;
+
+/** Shared volumetric cloud planetary shell, multi-scattering phase/octaves, Beer integral, and shadow segment math. */
+export const CLOUD_GEOMETRY_WGSL = withoutImportPath(cloudGeometry);
+export const CLOUD_LIGHTING_MATH_WGSL = (() => {
+  const start = cloudLighting.indexOf('const CLOUD_ISOTROPIC_PHASE');
+  if (start < 0) throw new Error('Missing CLOUD_ISOTROPIC_PHASE in cloud/lighting.wgsl');
+  return cloudLighting.slice(start);
+})();
+export const CLOUD_ONE_MINUS_BEER_WGSL = shaderSection(
+  cloudTrace,
+  'fn cloud_one_minus_beer(',
+  'fn cloud_segment_transfer(',
+);
+export const CLOUD_SHADOW_SEGMENT_WGSL = shaderSection(
+  cloudShadow,
+  'fn cloud_shadow_segment(',
+  'fn cloud_shadow_accumulate(',
+);
+export const CLOUD_SHADOW_WGSL = cloudShadow
+  .replace(/^\s*#define_import_path[^\n]*\n/gm, '')
+  .replace(/^\s*#import[^\n]*\n/gm, '');
+export const CLOUD_SHADOW_FILTER_WGSL = [
+  DOF_FULLSCREEN_HEADER_WGSL,
+  CLOUD_GEOMETRY_WGSL,
+  CLOUD_SHADOW_WGSL,
+  cloudShadowFilter
+    .replace(/^\s*#define_import_path[^\n]*\n/gm, '')
+    .replace(/^\s*#import[^\n]*\n/gm, '')
+    .replace('@group(1) @binding(0)', '@group(0) @binding(0)'),
+].join('\n');
+export const CLOUD_RECONSTRUCT_WGSL = cloudReconstruct.replace(
+  /^\s*#define_import_path[^\n]*\n/gm,
+  '',
+);
+export const CLOUD_COMPOSE_WGSL = cloudCompose
+  .replace(/^\s*#define_import_path[^\n]*\n/gm, '')
+  .replace(/^\s*#import[^\n]*\n/gm, '');
+
+/**
+ * Authoritative display-to-scene barrel distortion coordinate function shared
+ * between the GPU post-process pass and f32 device precision probes.
+ */
+export const BARREL_DISTORTION_WGSL_COORDINATE = /* wgsl */ `
+struct BarrelDistortionParams {
+  strength : f32,
+  centerX : f32,
+  centerY : f32,
+  radiusSquared : f32,
+};
+
+fn barrel_distortion_display_to_scene_uv(
+  inputUv : vec2<f32>,
+  params : BarrelDistortionParams,
+  dimensions : vec2<f32>,
+) -> vec2<f32> {
+  let aspect = dimensions.x / max(dimensions.y, 1.0);
+  let p = vec2<f32>(
+    2.0 * aspect * (inputUv.x - params.centerX),
+    2.0 * (inputUv.y - params.centerY),
+  );
+  let t = dot(p, p) / max(params.radiusSquared, 1e-6);
+  let scale = (1.0 - params.strength) / (1.0 - params.strength * t);
+  return clamp(
+    vec2<f32>(
+      params.centerX + (inputUv.x - params.centerX) * scale,
+      params.centerY + (inputUv.y - params.centerY) * scale,
+    ),
+    vec2<f32>(0.0),
+    vec2<f32>(1.0),
+  );
+}
+`;
+
+/** Authoritative fullscreen barrel distortion WGSL pass (group 1 bindings 0..2). */
+export const BARREL_DISTORTION_WGSL = /* wgsl */ `${BARREL_DISTORTION_WGSL_COORDINATE}
+struct FullscreenOutput {
+  @builtin(position) position : vec4<f32>,
+  @location(0) uv : vec2<f32>,
+};
+
+fn fullscreen_triangle(vertex_index : u32) -> FullscreenOutput {
+  var x : f32 = -1.0;
+  var y : f32 = -1.0;
+  if (vertex_index == 1u) { x = 3.0; }
+  if (vertex_index == 2u) { y = 3.0; }
+  let u : f32 = (x + 1.0) * 0.5;
+  let v : f32 = 1.0 - (y + 1.0) * 0.5;
+  var out : FullscreenOutput;
+  out.position = vec4<f32>(x, y, 0.0, 1.0);
+  out.uv = vec2<f32>(u, v);
+  return out;
+}
+
+@group(1) @binding(0) var sceneColor : texture_2d<f32>;
+@group(1) @binding(1) var sceneSampler : sampler;
+@group(1) @binding(2) var<uniform> params : BarrelDistortionParams;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index : u32) -> FullscreenOutput {
+  return fullscreen_triangle(vertex_index);
+}
+
+@fragment
+fn fs_main(input : FullscreenOutput) -> @location(0) vec4<f32> {
+  let dimensions = vec2<f32>(textureDimensions(sceneColor));
+  let sampleUv = barrel_distortion_display_to_scene_uv(input.uv, params, dimensions);
+  return textureSampleLevel(sceneColor, sceneSampler, sampleUv, 0.0);
+}
+`;
+
+const POINTS_LINES_KERNEL_PREAMBLE = /* wgsl */ `
+const view : u32 = 0u;
+fn applyViewClipping(_worldPos : vec3<f32>, _invert : bool) {}
+fn vertex_height_fog(_v : u32, _worldPos : vec3<f32>) -> f32 { return 0.0; }
+fn forward_fog(_v : u32, _worldPos : vec3<f32>, _vh : f32, color : vec3<f32>, _alpha : f32) -> vec3<f32> { return color; }
+`;
+
+/** Authoritative standalone kernel WGSL composed directly from points-lines.wgsl + texture-coordinates.wgsl. */
+export const POINTS_LINES_KERNEL_WGSL = [
+  textureCoordinates.replace(/^#.*$/gm, ''),
+  POINTS_LINES_KERNEL_PREAMBLE,
+  pointsLinesSource.replace(/^#.*$/gm, ''),
+].join('\n');
+
+const BLOOM_DOWNSAMPLE_TILE_SIZE = 8;
+
+/** Single-dispatch compute box-reduction pyramid for standard compute bloom (`reduce_bloom`). */
+export function buildBloomDownsampleWgsl(levelCount: number): string {
+  const levels = Array.from({ length: Math.max(1, levelCount | 0) }, (_, i) => i + 1);
+  return /* wgsl */ `
+@group(0) @binding(0) var scene: texture_2d<f32>;
+${levels.map((level) => `@group(0) @binding(${level}) var level${level}: texture_storage_2d<rgba16float, write>;`).join('\n')}
+var<workgroup> tile: array<vec4<f32>, 64>;
+
+fn bloomMipPrecision(value: vec4<f32>) -> vec4<f32> {
+  const stepsPerUnit = 16777216.0;
+  let subnormal = round(value * stepsPerUnit) / stepsPerUnit;
+  return select(quantizeToF16(value), subnormal, abs(value) < vec4<f32>(1.0 / 16384.0));
+}
+
+@compute @workgroup_size(8, 8)
+fn reduce_bloom(
+  @builtin(global_invocation_id) id: vec3<u32>,
+  @builtin(local_invocation_id) local: vec3<u32>,
+  @builtin(local_invocation_index) lane: u32,
+) {
+  if (all(id.xy < textureDimensions(level1))) {
+    let p = vec2<i32>(id.xy * 2u);
+    let edge = vec2<i32>(textureDimensions(scene)) - 1;
+    let color = (textureLoad(scene, p, 0) +
+      textureLoad(scene, min(p + vec2<i32>(1, 0), edge), 0) +
+      textureLoad(scene, min(p + vec2<i32>(0, 1), edge), 0) +
+      textureLoad(scene, min(p + 1, edge), 0)) * 0.25;
+    let stored = bloomMipPrecision(color);
+    tile[lane] = stored;
+    textureStore(level1, vec2<i32>(id.xy), stored);
+  }
+${levels
+  .slice(1)
+  .map((level) => {
+    const size = 2 ** (level - 1);
+    const priorSize = size >> 1;
+    return /* wgsl */ `
+  workgroupBarrier();
+  if (all(local.xy % ${size}u == vec2<u32>(0u))) {
+    let pixel = id.xy / ${size}u;
+    if (all(pixel < textureDimensions(level${level}))) {
+      let prior = textureDimensions(level${level - 1});
+      let x = select(0u, ${priorSize}u, pixel.x * 2u + 1u < prior.x);
+      let y = select(0u, ${BLOOM_DOWNSAMPLE_TILE_SIZE * priorSize}u, pixel.y * 2u + 1u < prior.y);
+      let color = (tile[lane] + tile[lane + x] + tile[lane + y] + tile[lane + x + y]) * 0.25;
+      let stored = bloomMipPrecision(color);
+      ${level === levels.length ? '' : 'tile[lane] = stored;'}
+      textureStore(level${level}, vec2<i32>(pixel), stored);
+    }
+  }`;
+  })
+  .join('\n')}
+}
+`;
+}
+
+export const BLOOM_DOWNSAMPLE_4_WGSL = buildBloomDownsampleWgsl(4);
 
 /**
  * Resolves `#ifdef` / `#ifndef` / `#else` / `#endif` against `defines` and drops every other
@@ -60,6 +479,247 @@ export function stripShaderDirectives(source: string, defines: ReadonlySet<strin
   }
   return out.join('\n');
 }
+
+function preprocessWgslDefines(source: string, defines: ReadonlySet<string>): string {
+  return stripShaderDirectives(source, defines);
+}
+
+const VOLUME_LIGHTING_ATTENUATION_WGSL = [
+  shaderSection(lightingAttenuationSource, 'fn decodeSpotDecay(', 'fn evalSpotAttenuation('),
+  lightingAttenuationSource.slice(lightingAttenuationSource.indexOf('fn projectSpotUv(')),
+].join('\n');
+const VOLUME_DIRECT_LIGHT_SLOT_WGSL = shaderSection(
+  commonSource,
+  'struct DirectLightSlot {',
+  '@group(0) @binding(0) var<uniform> view : View;',
+);
+const VOLUME_VIEW_STRUCT_WGSL = preprocessWgslDefines(
+  shaderSection(
+    commonSource,
+    'struct AtmosphereMedium {',
+    'fn screenSpaceReflectionRoughnessFade(',
+  ),
+  new Set(['LIGHT_FUNCTION_ATLAS_BINDINGS']),
+);
+const VOLUME_VIEW_ATMOSPHERE_ENABLED_WGSL = shaderSection(
+  commonSource,
+  'fn view_atmosphere_aerial_enabled(',
+  'fn view_atmosphere_ue5(',
+);
+const VOLUME_ATMOSPHERE_TABLE_ACCESS_WGSL = preprocessWgslDefines(
+  atmosphereTableAccessSource,
+  new Set(['STORAGE_BUFFER_AVAILABLE']),
+);
+const VOLUME_ATMOSPHERE_OPTICS_WGSL = preprocessWgslDefines(
+  [
+    shaderSection(atmosphereOpticsSource, 'fn atmosphere_position(', 'fn atmosphere_medium('),
+    shaderSection(atmosphereOpticsSource, 'fn atmosphere_sphere(', 'fn atmosphere_interval('),
+    shaderSection(
+      atmosphereOpticsSource,
+      'fn atmosphere_planet_visibility(',
+      'fn atmosphere_rayleigh_phase(',
+    ),
+    shaderSection(
+      atmosphereOpticsSource,
+      'fn atmosphere_sub_uv(',
+      'fn atmosphere_transmittance_ray(',
+    ),
+    shaderSection(
+      atmosphereOpticsSource,
+      'fn atmosphere_solar_transmittance(',
+      'fn atmosphere_ground_solar_transmittance(',
+    ),
+  ].join('\n'),
+  new Set(['STORAGE_BUFFER_AVAILABLE']),
+);
+
+/** Authoritative 4-pass canonical froxel volumetric fog WGSL composed from `volume/volume-*.wgsl`. */
+export const VOLUME_INJECT_KERNEL_WGSL = [
+  VOLUME_DIRECT_LIGHT_SLOT_WGSL,
+  VOLUME_LIGHTING_ATTENUATION_WGSL,
+  preprocessWgslDefines(volumeInjectSource, new Set(['VOLUME_KERNEL_PIPELINE'])),
+].join('\n');
+
+function buildVolumeIntegrateKernelWgsl(msaaDepth: boolean): string {
+  const defines = new Set(['VOLUME_KERNEL_PIPELINE']);
+  if (msaaDepth) defines.add('VOLUME_MSAA_DEPTH');
+  return [
+    VOLUME_VIEW_STRUCT_WGSL,
+    VOLUME_DIRECT_LIGHT_SLOT_WGSL,
+    VOLUME_VIEW_ATMOSPHERE_ENABLED_WGSL,
+    VOLUME_LIGHTING_ATTENUATION_WGSL,
+    VOLUME_ATMOSPHERE_TABLE_ACCESS_WGSL,
+    VOLUME_ATMOSPHERE_OPTICS_WGSL,
+    LIGHT_FUNCTION_PROJECTION_WGSL,
+    preprocessWgslDefines(volumeIntegrateSource, defines),
+  ].join('\n');
+}
+
+export const VOLUME_INTEGRATE_KERNEL_WGSL = buildVolumeIntegrateKernelWgsl(false);
+export const VOLUME_INTEGRATE_KERNEL_MSAA_WGSL = buildVolumeIntegrateKernelWgsl(true);
+export const VOLUME_TEMPORAL_KERNEL_WGSL = withoutImportPath(volumeTemporalSource);
+
+function buildVolumeCompositeKernelWgsl(neighbors: 2 | 4 | 8, msaaDepth: boolean): string {
+  const defines = new Set([`VOLUME_COMPOSITE_NEIGHBORS_${neighbors}`]);
+  if (msaaDepth) defines.add('VOLUME_MSAA_DEPTH');
+  return preprocessWgslDefines(volumeCompositeSource, defines);
+}
+
+export const VOLUME_COMPOSITE_KERNEL_2_WGSL = buildVolumeCompositeKernelWgsl(2, false);
+export const VOLUME_COMPOSITE_KERNEL_4_WGSL = buildVolumeCompositeKernelWgsl(4, false);
+export const VOLUME_COMPOSITE_KERNEL_8_WGSL = buildVolumeCompositeKernelWgsl(8, false);
+export const VOLUME_COMPOSITE_KERNEL_2_MSAA_WGSL = buildVolumeCompositeKernelWgsl(2, true);
+export const VOLUME_COMPOSITE_KERNEL_4_MSAA_WGSL = buildVolumeCompositeKernelWgsl(4, true);
+export const VOLUME_COMPOSITE_KERNEL_8_MSAA_WGSL = buildVolumeCompositeKernelWgsl(8, true);
+
+/** Single-authority CubeUV PMREM array sampling helpers from `ibl-pmrem.wgsl`. */
+export const PMREM_ARRAY_SAMPLING_WGSL = withoutImportPath(iblPmremSource);
+
+/** Single-authority reflection probe box projection helper from `ibl-sampling.wgsl`. */
+export const IBL_BOX_PROJECT_WGSL = (() => {
+  const start = iblSamplingSource.indexOf('fn box_project(');
+  if (start < 0) throw new Error('ibl-sampling.wgsl missing box_project');
+  return iblSamplingSource.slice(start);
+})();
+
+const IBL_SHARED_PREFILTER_HELPERS_WGSL = [
+  'const PI: f32 = 3.14159265;',
+  shaderSection(iblSharedSource, 'fn radicalInverseVdC(', 'fn iblDGGX('),
+  shaderSection(iblSharedSource, 'fn importanceSampleGGX(', 'fn fresnelSchlickRoughness('),
+].join('\n');
+
+/** Standalone single-authority GPU PMREM prefilter shader composed from `ibl-prefilter.wgsl`. */
+export const IBL_PREFILTER_PMREM_WGSL = [
+  IBL_SHARED_PREFILTER_HELPERS_WGSL,
+  PMREM_ARRAY_SAMPLING_WGSL,
+  iblPrefilterSource.replace(/^\s*#(define_import_path|import)[^\n]*\n/gm, ''),
+].join('\n');
+
+/** Single-authority transmission refraction, thickness, Beer-Lambert, and backdrop sampling WGSL from `standard-lighting.wgsl`. */
+export const STANDARD_TRANSMISSION_WGSL = [
+  shaderSection(
+    iblSamplingSource,
+    'struct EnvironmentScattering {',
+    'fn environmentMultiScattering(',
+  ),
+  shaderSection(iblSamplingSource, 'fn environmentSingleScatteringFromDfg(', 'fn environmentDfg('),
+  'fn environmentDfg(NdotV: f32, roughness: f32) -> vec2<f32> {\n  return approximateDirectDfg(roughness, NdotV);\n}',
+  shaderSection(standardLightingSource, 'struct StandardRefraction {', 'struct SkylightUniforms {')
+    .replace(/#ifdef ENV_BRDF_LUT[\s\S]*?#endif\s*/g, '')
+    .replace(/#endif\s*$/, ''),
+].join('\n');
+
+/**
+ * Canonical McGuire-Bavoil eq.(9) constants, `OitOutput`, and `oitDepthWeight`
+ * extracted directly from `packages/shader/src/oit.wgsl` (single WGSL authority).
+ */
+export const OIT_COMMON_WGSL = shaderSection(
+  oitSource,
+  'const OIT_WEIGHT_MIN',
+  'fn oitAccumulate(',
+);
+
+/** Authoritative RenderKernel WBOIT accumulation WGSL (`vs_main`, `fs_oit`). */
+export const OIT_ACCUM_KERNEL_WGSL = [OIT_COMMON_WGSL, oitKernelSource].join('\n');
+
+/** Authoritative RenderKernel WBOIT in-place composite WGSL (`vs_oit_composite`, `fs_oit_composite`). */
+export const OIT_COMPOSITE_KERNEL_WGSL = [OIT_COMMON_WGSL, oitCompositeSource].join('\n');
+
+/** Authoritative 4-pass screen-space directional-light Light Shafts WGSL (`light-shafts.wgsl`). */
+export const LIGHT_SHAFTS_MASK_WGSL = preprocessWgslDefines(
+  lightShaftsSource,
+  new Set(['LIGHT_SHAFTS_STAGE_MASK']),
+);
+export const LIGHT_SHAFTS_MASK_MSAA_WGSL = preprocessWgslDefines(
+  lightShaftsSource,
+  new Set(['LIGHT_SHAFTS_STAGE_MASK', 'LIGHT_SHAFTS_MSAA_DEPTH']),
+);
+export const LIGHT_SHAFTS_BLUR_WGSL = preprocessWgslDefines(
+  lightShaftsSource,
+  new Set(['LIGHT_SHAFTS_STAGE_BLUR']),
+);
+export const LIGHT_SHAFTS_COMPOSITE_WGSL = preprocessWgslDefines(
+  lightShaftsSource,
+  new Set(['LIGHT_SHAFTS_STAGE_COMPOSITE']),
+);
+
+/** Authoritative GPU compute morph-target vertex deformation kernel (`morphPositions`). */
+export const MORPH_GEOMETRY_COMPUTE_WGSL = morphGeometryComputeSource;
+
+/** Authoritative Reverse-Z HZB occlusion pyramid + two-phase GPU compute culling shaders. */
+export const HZB_OCCLUSION_MIP0_WGSL = hzbOcclusionMip0Source;
+export const HZB_OCCLUSION_DOWNSAMPLE_WGSL = hzbOcclusionDownsampleSource;
+export const GPU_DRIVEN_OCCLUSION_CULL_WGSL = gpuDrivenOcclusionCullSource;
+
+const DECAL_APPLY_DEFERRED_BODY_WGSL = decalApply
+  .replace(/^\s*#import[^\n]*\n/gm, '')
+  .replace(/\nstruct DefaultDecalSurfaceOutput[\s\S]*$/m, '');
+
+/** Single-authority Deferred G-Buffer DBuffer decal apply WGSL composed from `decal-apply.wgsl`. */
+export const DECAL_APPLY_DEFERRED_WGSL = [
+  withoutImportPath(standardGBufferSource),
+  DECAL_APPLY_DEFERRED_BODY_WGSL,
+].join('\n');
+
+/** Single-authority Forward/Float-GBuffer HDR DBuffer decal apply WGSL composed from `decal-apply-hdr.wgsl`. */
+export const DECAL_APPLY_HDR_FORWARD_WGSL = preprocessWgslDefines(decalApplyHdrSource, new Set());
+export const DECAL_APPLY_HDR_GBUFFER_WGSL = preprocessWgslDefines(
+  decalApplyHdrSource,
+  new Set(['DECAL_APPLY_GBUFFER']),
+);
+
+function buildPlanarReflectionCompositeWgsl(msaaDepth: boolean, packedGbuffer: boolean): string {
+  const defines = new Set<string>();
+  if (msaaDepth) defines.add('PLANAR_MSAA_DEPTH');
+  if (packedGbuffer) defines.add('PLANAR_PACKED_GBUFFER');
+  return [
+    ...(packedGbuffer ? [withoutImportPath(standardGBufferSource)] : []),
+    PLANAR_REFLECTION_WGSL,
+    preprocessWgslDefines(planarReflectionCompositeSource, defines),
+  ].join('\n');
+}
+
+/** Single-authority Planar Reflection composite WGSL composed from `planar-reflection.wgsl` + `planar-reflection-composite.wgsl`. */
+export const PLANAR_REFLECTION_COMPOSITE_WGSL = buildPlanarReflectionCompositeWgsl(false, false);
+export const PLANAR_REFLECTION_COMPOSITE_MSAA_WGSL = buildPlanarReflectionCompositeWgsl(
+  true,
+  false,
+);
+export const PLANAR_REFLECTION_COMPOSITE_PACKED_WGSL = buildPlanarReflectionCompositeWgsl(
+  false,
+  true,
+);
+
+/** Single-authority SMAA 1x Medium edge, weight, and neighborhood-blend WGSL passes. */
+export const SMAA_EDGES_WGSL = smaaEdges;
+export const SMAA_WEIGHTS_WGSL = smaaWeights;
+export const SMAA_BLEND_PASS_WGSL = [
+  SMAA_BLEND_WGSL,
+  preprocessWgslDefines(smaaBlendPass, new Set()),
+].join('\n');
+export const SMAA_BLEND_ENCODE_WGSL = [
+  SMAA_BLEND_WGSL,
+  preprocessWgslDefines(smaaBlendPass, new Set(['SMAA_ENCODE_SRGB'])),
+].join('\n');
+
+/** Single-authority Stereo composite and eye-blit WGSL passes. */
+export const STEREO_EYE_BLIT_WGSL = stereoEyeBlit;
+export const STEREO_COMPOSITE_WGSL = stereoComposite;
+
+/** Single-authority Editor Assistance overlay copy and triangle WGSL passes. */
+export const EDITOR_ASSISTANCE_COPY_WGSL = editorAssistanceCopy;
+export const EDITOR_ASSISTANCE_TRI_ALWAYS_WGSL = preprocessWgslDefines(
+  editorAssistanceTri,
+  new Set(),
+);
+export const EDITOR_ASSISTANCE_TRI_OCCLUDED_WGSL = preprocessWgslDefines(
+  editorAssistanceTri,
+  new Set(['EDITOR_ASSISTANCE_OCCLUDED']),
+);
+export const EDITOR_ASSISTANCE_TRI_OCCLUDED_MSAA_WGSL = preprocessWgslDefines(
+  editorAssistanceTri,
+  new Set(['EDITOR_ASSISTANCE_OCCLUDED', 'EDITOR_ASSISTANCE_MSAA']),
+);
 
 const CLOUD_KERNEL_DEFINES: ReadonlySet<string> = new Set();
 const cloudKernel = (source: string) => stripShaderDirectives(source, CLOUD_KERNEL_DEFINES);

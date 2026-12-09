@@ -1,16 +1,19 @@
 use blitz_traits::node_id::NodeId;
-use cssparser::Parser;
 use kurbo::{Affine, Rect as KurboRect};
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, QualName, local_name};
 use selectors::matching::{ElementSelectorFlags, QuirksMode};
+use smallvec::SmallVec;
 use std::cell::Cell;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use style::Atom;
-use style::parser::ParserContext;
-use style::properties::{Importance, PropertyDeclaration, PropertyId, SourcePropertyDeclaration};
+use style::properties::declaration_block::SourcePropertyDeclarationUpdate;
+use style::properties::{
+    Importance, PropertyId, SourcePropertyDeclaration,
+    parse_one_declaration_into,
+};
 use style::stylesheets::{DocumentStyleSheet, Origin, UrlExtraData};
 use style::values::computed::Display as StyloDisplay;
 use style::{
@@ -20,7 +23,7 @@ use style::{
     stylesheets::CssRuleType,
 };
 use style_dom::ElementState;
-use style_traits::ParsingMode;
+use style_traits::{CssStringWriter, ParsingMode};
 use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
 use url::Url;
@@ -49,6 +52,10 @@ pub struct ElementData {
     /// The elements id attribute parsed as an atom (if it has one)
     pub id: Option<Atom>,
 
+    /// Pre-tokenized class attribute atoms kept in sync with the `class` attribute.
+    /// Avoids splitting and global string-intern locking on every Stylo `has_class` / `each_class`.
+    pub classes: SmallVec<[Atom; 4]>,
+
     /// The element's attributes
     pub attrs: Attributes,
 
@@ -57,6 +64,10 @@ pub struct ElementData {
 
     /// The element's parsed style attribute (used by stylo)
     pub style_attribute: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+
+    /// True when `style_attribute` was mutated in-place and `attrs["style"]` string
+    /// serialization has been deferred until an attribute read or `[style]` selector match.
+    pub style_attr_dirty: bool,
 
     /// Heterogeneous data that depends on the element's type.
     /// For example:
@@ -307,9 +318,11 @@ impl Clone for ElementData {
         Self {
             name: self.name.clone(),
             id: self.id.clone(),
+            classes: self.classes.clone(),
             attrs: self.attrs.clone(),
             is_focussable: self.is_focussable,
             style_attribute: self.style_attribute.clone(),
+            style_attr_dirty: self.style_attr_dirty,
             special_data: self.special_data.clone(),
             background_images: self.background_images.clone(),
             mask_images: self.mask_images.clone(),
@@ -429,13 +442,20 @@ impl ElementData {
             .find(|attr| &attr.name.local == "id")
             .map(|attr| attr.value.as_ref())
             .map(|value: &str| Atom::from(value));
+        let classes = attrs
+            .iter()
+            .find(|attr| attr.name.local == local_name!("class"))
+            .map(|attr| Self::parse_class_atoms(&attr.value))
+            .unwrap_or_default();
 
         let mut data = ElementData {
             name,
             id: id_attr_atom,
+            classes,
             attrs: Attributes::new(attrs),
             is_focussable: false,
             style_attribute: Default::default(),
+            style_attr_dirty: false,
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
@@ -483,6 +503,23 @@ impl ElementData {
 
     pub fn attrs(&self) -> &[Attribute] {
         &self.attrs
+    }
+
+    pub fn parse_class_atoms(value: &str) -> SmallVec<[Atom; 4]> {
+        let mut out = SmallVec::new();
+        for tok in value.split_ascii_whitespace() {
+            out.push(Atom::from(tok));
+        }
+        out
+    }
+
+    pub fn sync_classes_attr(&mut self, value: Option<&str>) {
+        self.classes.clear();
+        if let Some(value) = value {
+            for tok in value.split_ascii_whitespace() {
+                self.classes.push(Atom::from(tok));
+            }
+        }
     }
 
     pub fn attr(&self, name: impl PartialEq<LocalName>) -> Option<&str> {
@@ -745,6 +782,7 @@ impl ElementData {
     }
 
     pub fn flush_style_attribute(&mut self, guard: &SharedRwLock, url_extra_data: &UrlExtraData) {
+        self.style_attr_dirty = false;
         self.style_attribute = self.attr(local_name!("style")).map(|style_str| {
             ServoArc::new(guard.wrap(parse_style_attribute(
                 style_str,
@@ -756,6 +794,264 @@ impl ElementData {
         });
     }
 
+    /// Returns the element's `style` attribute value, lazily serializing `style_attribute`
+    /// if an in-place style mutation deferred string formatting.
+    pub fn serialized_style_attr(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if !self.style_attr_dirty {
+            return self
+                .attr(local_name!("style"))
+                .map(std::borrow::Cow::Borrowed);
+        }
+        if !self.has_attr(local_name!("style")) && self.style_attribute.is_none() {
+            return None;
+        }
+        if let (Some(arc), Some(guard)) = (&self.style_attribute, &self.guard) {
+            let read = guard.read();
+            let block = arc.read_with(&read);
+            let mut css = CssStringWriter::new();
+            let _ = block.to_css(&mut css);
+            Some(std::borrow::Cow::Owned(css))
+        } else {
+            Some(std::borrow::Cow::Borrowed(""))
+        }
+    }
+
+    /// Materializes any pending `style_attr_dirty` declaration block back into `self.attrs["style"]`.
+    pub fn ensure_style_attr_serialized(&mut self, fallback_guard: &SharedRwLock) {
+        if !self.style_attr_dirty {
+            return;
+        }
+        let css = if let Some(arc) = &self.style_attribute {
+            let lock = self.guard.as_ref().unwrap_or(fallback_guard);
+            let read = lock.read();
+            let block = arc.read_with(&read);
+            let mut css = CssStringWriter::new();
+            let _ = block.to_css(&mut css);
+            css
+        } else {
+            String::new()
+        };
+        if self.has_attr(local_name!("style")) || !css.is_empty() {
+            self.attrs.set(crate::qual_name!("style"), &css);
+        }
+        self.style_attr_dirty = false;
+    }
+
+    /// Reads a single CSS property's canonical inline value directly from `style_attribute`
+    /// without parsing or serializing the entire `style` attribute string.
+    pub fn get_style_property_value(
+        &self,
+        name: &str,
+        guard: &SharedRwLock,
+        url_extra_data: &UrlExtraData,
+    ) -> String {
+        let Ok(property_id) = PropertyId::parse_enabled_for_all_content(name) else {
+            return String::new();
+        };
+        let mut css = CssStringWriter::new();
+        if let Some(arc) = &self.style_attribute {
+            let read = guard.read();
+            let block = arc.read_with(&read);
+            let _ = block.property_value_to_css(&property_id, &mut css);
+            return css;
+        }
+        if !self.style_attr_dirty {
+            if let Some(raw) = self.attr(local_name!("style")).filter(|s| !s.is_empty()) {
+                let block = parse_style_attribute(
+                    raw,
+                    url_extra_data,
+                    None,
+                    QuirksMode::NoQuirks,
+                    CssRuleType::Style,
+                );
+                let _ = block.property_value_to_css(&property_id, &mut css);
+            }
+        }
+        css
+    }
+
+    /// Reads a single CSS property's inline priority (`"important"` or `""`) directly from `style_attribute`.
+    pub fn get_style_property_priority(
+        &self,
+        name: &str,
+        guard: &SharedRwLock,
+        url_extra_data: &UrlExtraData,
+    ) -> &'static str {
+        let Ok(property_id) = PropertyId::parse_enabled_for_all_content(name) else {
+            return "";
+        };
+        if let Some(arc) = &self.style_attribute {
+            let read = guard.read();
+            let block = arc.read_with(&read);
+            return if block.property_priority(&property_id).important() {
+                "important"
+            } else {
+                ""
+            };
+        }
+        if !self.style_attr_dirty {
+            if let Some(raw) = self.attr(local_name!("style")).filter(|s| !s.is_empty()) {
+                let block = parse_style_attribute(
+                    raw,
+                    url_extra_data,
+                    None,
+                    QuirksMode::NoQuirks,
+                    CssRuleType::Style,
+                );
+                if block.property_priority(&property_id).important() {
+                    return "important";
+                }
+            }
+        }
+        ""
+    }
+
+    /// Mutates a single inline CSS property in-place on `PropertyDeclarationBlock` per CSSOM
+    /// `CSSStyleDeclaration.setProperty(name, value, priority)` semantics, deferring full
+    /// `style` attribute string serialization until read.
+    pub fn set_style_property_with_importance(
+        &mut self,
+        name: &str,
+        value: &str,
+        important: bool,
+        guard: &SharedRwLock,
+        url_extra_data: &UrlExtraData,
+    ) -> StyleMutationResult {
+        let Ok(property_id) = PropertyId::parse_enabled_for_all_content(name) else {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(property = name, "Unsupported property");
+            return StyleMutationResult::Invalid;
+        };
+
+        if self.style_attribute.is_none()
+            && !self.style_attr_dirty
+            && self
+                .attr(local_name!("style"))
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.flush_style_attribute(guard, url_extra_data);
+        }
+
+        if value.trim().is_empty() {
+            let has_decl = self.style_attribute.as_ref().and_then(|arc| {
+                let read = guard.read();
+                arc.read_with(&read)
+                    .first_declaration_to_remove(&property_id)
+            });
+            let Some(first_idx) = has_decl else {
+                return StyleMutationResult::Unchanged;
+            };
+            let style = self.mutable_style_attribute(guard);
+            let mut write = guard.write();
+            style
+                .write_with(&mut write)
+                .remove_property(&property_id, first_idx);
+            drop(write);
+            if !self.has_attr(local_name!("style")) {
+                self.attrs.set(crate::qual_name!("style"), "");
+            }
+            self.style_attr_dirty = true;
+            return StyleMutationResult::Changed;
+        }
+
+        let mut source = SourcePropertyDeclaration::default();
+        if parse_one_declaration_into(
+            &mut source,
+            property_id,
+            value,
+            Origin::Author,
+            url_extra_data,
+            None,
+            ParsingMode::DEFAULT,
+            QuirksMode::NoQuirks,
+            CssRuleType::Style,
+        )
+        .is_err()
+        {
+            #[cfg(feature = "tracing")]
+            tracing::warn!(property = name, value, "Invalid property value");
+            return StyleMutationResult::Invalid;
+        }
+
+        let importance = if important {
+            Importance::Important
+        } else {
+            Importance::Normal
+        };
+        let mut updates = SourcePropertyDeclarationUpdate::default();
+        if let Some(arc) = &self.style_attribute {
+            let needs_update = {
+                let read = guard.read();
+                arc.read_with(&read)
+                    .prepare_for_update(&source, importance, &mut updates)
+            };
+            if !needs_update {
+                return StyleMutationResult::Unchanged;
+            }
+            let style = self.mutable_style_attribute(guard);
+            let mut write = guard.write();
+            style
+                .write_with(&mut write)
+                .update(source.drain(), importance, &mut updates);
+        } else {
+            let mut block = PropertyDeclarationBlock::new();
+            if block.prepare_for_update(&source, importance, &mut updates) {
+                block.update(source.drain(), importance, &mut updates);
+            }
+            self.style_attribute = Some(ServoArc::new(guard.wrap(block)));
+        }
+
+        if !self.has_attr(local_name!("style")) {
+            self.attrs.set(crate::qual_name!("style"), "");
+        }
+        self.style_attr_dirty = true;
+        StyleMutationResult::Changed
+    }
+
+    /// Removes a property (or shorthand's longhands) in-place and returns its previous CSSOM value.
+    pub fn remove_style_property_returning_old(
+        &mut self,
+        name: &str,
+        guard: &SharedRwLock,
+        url_extra_data: &UrlExtraData,
+    ) -> (StyleMutationResult, String) {
+        let Ok(property_id) = PropertyId::parse_enabled_for_all_content(name) else {
+            return (StyleMutationResult::Invalid, String::new());
+        };
+        if self.style_attribute.is_none()
+            && !self.style_attr_dirty
+            && self
+                .attr(local_name!("style"))
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.flush_style_attribute(guard, url_extra_data);
+        }
+        let Some(arc) = &self.style_attribute else {
+            return (StyleMutationResult::Unchanged, String::new());
+        };
+        let (first_idx, old_value) = {
+            let read = guard.read();
+            let block = arc.read_with(&read);
+            let mut removed = CssStringWriter::new();
+            let _ = block.property_value_to_css(&property_id, &mut removed);
+            (block.first_declaration_to_remove(&property_id), removed)
+        };
+        let Some(first_idx) = first_idx else {
+            return (StyleMutationResult::Unchanged, String::new());
+        };
+        let style = self.mutable_style_attribute(guard);
+        let mut write = guard.write();
+        style
+            .write_with(&mut write)
+            .remove_property(&property_id, first_idx);
+        drop(write);
+        if !self.has_attr(local_name!("style")) {
+            self.attrs.set(crate::qual_name!("style"), "");
+        }
+        self.style_attr_dirty = true;
+        (StyleMutationResult::Changed, old_value)
+    }
+
     pub fn set_style_property(
         &mut self,
         name: &str,
@@ -763,41 +1059,8 @@ impl ElementData {
         guard: &SharedRwLock,
         url_extra_data: UrlExtraData,
     ) -> bool {
-        let context = ParserContext::new(
-            Origin::Author,
-            &url_extra_data,
-            Some(CssRuleType::Style),
-            ParsingMode::DEFAULT,
-            QuirksMode::NoQuirks,
-            /* namespaces = */ Default::default(),
-            None,
-            None,
-            /* attr_taint = */ Default::default(),
-        );
-
-        let Ok(property_id) = PropertyId::parse(name, &context) else {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(property = name, "Unsupported property");
-            return false;
-        };
-        let mut source_property_declaration = SourcePropertyDeclaration::default();
-        let mut parser = Parser::new(value);
-        let Ok(_) = PropertyDeclaration::parse_into(
-            &mut source_property_declaration,
-            property_id,
-            &context,
-            &mut parser,
-        ) else {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(property = name, value, "Invalid property value");
-            return false;
-        };
-
-        self.mutable_style_attribute(guard)
-            .write_with(&mut guard.write())
-            .extend(source_property_declaration.drain(), Importance::Normal);
-
-        true
+        self.set_style_property_with_importance(name, value, false, guard, &url_extra_data)
+            == StyleMutationResult::Changed
     }
 
     // Copy-on-write: once Stylo has put this block in the rule tree it may be
@@ -830,35 +1093,8 @@ impl ElementData {
         guard: &SharedRwLock,
         url_extra_data: UrlExtraData,
     ) -> bool {
-        let context = ParserContext::new(
-            Origin::Author,
-            &url_extra_data,
-            Some(CssRuleType::Style),
-            ParsingMode::DEFAULT,
-            QuirksMode::NoQuirks,
-            /* namespaces = */ Default::default(),
-            None,
-            None,
-            /* attr_taint = */ Default::default(),
-        );
-        let Ok(property_id) = PropertyId::parse(name, &context) else {
-            #[cfg(feature = "tracing")]
-            tracing::warn!(property = name, "Unsupported property");
-            return false;
-        };
-
-        if self.style_attribute.is_none() {
-            return false;
-        }
-        let style = self.mutable_style_attribute(guard);
-        let mut guard = guard.write();
-        let style = style.write_with(&mut guard);
-        if let Some(index) = style.first_declaration_to_remove(&property_id) {
-            style.remove_property(&property_id, index);
-            return true;
-        }
-
-        false
+        self.remove_style_property_returning_old(name, guard, &url_extra_data).0
+            == StyleMutationResult::Changed
     }
 
     pub fn set_sub_document(&mut self, sub_document: Box<dyn Document>) {
@@ -900,6 +1136,13 @@ impl ElementData {
             && self.attr(LocalName::from("commandfor")).is_none();
         is_submit || is_auto_submit
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleMutationResult {
+    Invalid,
+    Unchanged,
+    Changed,
 }
 
 #[derive(Debug, Clone, PartialEq)]

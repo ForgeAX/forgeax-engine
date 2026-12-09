@@ -182,12 +182,6 @@ export const ENGINE_SOURCE_WASM = Object.freeze([
     postinstallScripts: Object.freeze([]),
     files: Object.freeze(['modeling_kernel.wasm', 'provenance.json']),
   }),
-  Object.freeze({
-    package: '@forgeax/engine-render-kernel',
-    root: 'packages/render-kernel/wasm',
-    postinstallScripts: Object.freeze([]),
-    files: Object.freeze(['forgeax_render_kernel_wasm_bg.wasm']),
-  }),
 ]);
 
 export function sha256(bytes) {
@@ -581,6 +575,29 @@ export async function writePackageArchive(root, path, options = {}) {
   await chmod(path, 0o644);
 }
 
+/**
+ * Engine-contributor-only skills kept in the repository for maintainers and excluded
+ * from consumer game packages to keep project-local skills focused and lightweight.
+ */
+export const CONSUMER_EXCLUDED_SKILLS = new Set([
+  'forgeax-engine-debug',
+  'forgeax-engine-evolve',
+  'forgeax-engine-performance',
+  'forgeax-engine-rhi',
+  'forgeax-scriptable-pack-review',
+]);
+
+/** Filter out internal release/CI/experimental rows when generating consumer `feature-catalog.md`. */
+export function filterConsumerCapabilities(capabilities) {
+  return capabilities.filter(
+    ({ name, form }) =>
+      form !== 'test-experimental' &&
+      !/^(?:SDK |URP\/HDRP parity|Verified Candidate|Concurrent focused npm publish|Maintenance CLI)/.test(
+        name,
+      ),
+  );
+}
+
 /** Generated discovery belongs to the installed release; narrative guides retain their owner. */
 export function localEngineDiscoveryLinks(source, prefix) {
   return source.replaceAll(/\]\(([^)\s]+)\)/g, (link, target) => {
@@ -620,7 +637,10 @@ export function consumerSkillLinks(source, file, member, staged) {
         owner.has(match[2]) &&
         (owner.files.includes(first) || owner.files.includes(match[2]) || /^README\b/.test(first));
       if (shipped) {
-        const consumer = `node_modules/@forgeax/engine/node_modules/${owner.name}/${match[2]}`;
+        const consumer =
+          owner.name === '@forgeax/engine'
+            ? `node_modules/@forgeax/engine/${match[2]}`
+            : `node_modules/@forgeax/engine/node_modules/${owner.name}/${match[2]}`;
         const relative = posix.relative(from, consumer);
         return `${image}[${label}](${relative}${fragment === undefined ? '' : `#${fragment}`})`;
       }
@@ -636,10 +656,15 @@ export function consumerSkillLinks(source, file, member, staged) {
  * `node_modules`. DevKit's `projectSkillLinks` is the inverse, applied on copy to a project.
  */
 export function packageSkillLinks(source) {
-  return source.replace(
-    /\]\(((?:\.\.\/)*)node_modules\/@forgeax\/engine\/node_modules\/(@forgeax\/engine-[^)\s]*)\)/g,
-    (_link, ups, target) => `](${ups}../node_modules/${target})`,
-  );
+  return source
+    .replace(
+      /\]\(((?:\.\.\/)*)node_modules\/@forgeax\/engine\/node_modules\/(@forgeax\/engine-[^)\s]*)\)/g,
+      (_link, ups, target) => `](${ups}../node_modules/${target})`,
+    )
+    .replace(
+      /\]\(((?:\.\.\/)*)node_modules\/@forgeax\/engine\/(examples\/[^)\s]*)\)/g,
+      (_link, ups, target) => `](${ups}../${target})`,
+    );
 }
 
 /** Keep cold declaration and profile children inside one runner budget. */

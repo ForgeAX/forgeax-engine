@@ -4,8 +4,12 @@ export type { NativeExtensionRegistry } from '@forgeax/engine-native-runtime/cab
 export { NativeBridge, type NativePluginMockHandler } from './native-bridge.js';
 export {
   createNativePlatform,
+  createOpenXrHostPlatform,
   NativePlatform,
   type NativePlatformOptions,
+  type OpenXrFramePacer,
+  type OpenXrHostPlatform,
+  type OpenXrHostPlatformOptions,
 } from './platform.js';
 export {
   createNativeInput,
@@ -43,6 +47,8 @@ export type {
   NativeHttpRequest,
   NativeHttpResponse,
   NativeOsPlatform,
+  NativeVfsByteRange,
+  NativeVfsReadResult,
   NativeWorkerHandle,
   NativeWorkerSpawnOptions,
 } from './spi.js';

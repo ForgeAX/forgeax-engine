@@ -118,78 +118,257 @@ function copyFlippedHalfFace(
   }
 }
 
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+const SPHERICAL_BLUR_SAMPLES = 20;
+
+function cubeDirFromFaceUv(face: number, u: number, v: number, out: Float64Array): void {
+  let x = 0;
+  let y = 0;
+  let z = 0;
+  if (face === 0) {
+    x = 1;
+    y = -v;
+    z = -u;
+  } else if (face === 1) {
+    x = -1;
+    y = -v;
+    z = u;
+  } else if (face === 2) {
+    x = u;
+    y = 1;
+    z = v;
+  } else if (face === 3) {
+    x = u;
+    y = -1;
+    z = -v;
+  } else if (face === 4) {
+    x = u;
+    y = -v;
+    z = 1;
+  } else {
+    x = -u;
+    y = -v;
+    z = -1;
+  }
+  const inv = 1 / Math.hypot(x, y, z);
+  out[0] = x * inv;
+  out[1] = y * inv;
+  out[2] = z * inv;
+}
+
+function sampleCubeBilinear(
+  src: Float32Array,
+  size: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  weight: number,
+  acc: Float64Array,
+): void {
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  const az = Math.abs(dz);
+  let face = 0;
+  let u = 0;
+  let v = 0;
+  if (ax >= ay && ax >= az) {
+    const inv = 1 / Math.max(ax, 1e-12);
+    if (dx >= 0) {
+      face = 0;
+      u = -dz * inv;
+      v = -dy * inv;
+    } else {
+      face = 1;
+      u = dz * inv;
+      v = -dy * inv;
+    }
+  } else if (ay >= ax && ay >= az) {
+    const inv = 1 / Math.max(ay, 1e-12);
+    if (dy >= 0) {
+      face = 2;
+      u = dx * inv;
+      v = dz * inv;
+    } else {
+      face = 3;
+      u = dx * inv;
+      v = -dz * inv;
+    }
+  } else {
+    const inv = 1 / Math.max(az, 1e-12);
+    if (dz >= 0) {
+      face = 4;
+      u = dx * inv;
+      v = -dy * inv;
+    } else {
+      face = 5;
+      u = -dx * inv;
+      v = -dy * inv;
+    }
+  }
+  const maxIdx = size - 1;
+  let fx = (u * 0.5 + 0.5) * size - 0.5;
+  let fy = (v * 0.5 + 0.5) * size - 0.5;
+  if (fx < 0) fx = 0;
+  else if (fx > maxIdx) fx = maxIdx;
+  if (fy < 0) fy = 0;
+  else if (fy > maxIdx) fy = maxIdx;
+  const x0 = fx | 0;
+  const y0 = fy | 0;
+  const x1 = x0 < maxIdx ? x0 + 1 : maxIdx;
+  const y1 = y0 < maxIdx ? y0 + 1 : maxIdx;
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const itx = 1 - tx;
+  const ity = 1 - ty;
+  const w00 = itx * ity * weight;
+  const w10 = tx * ity * weight;
+  const w01 = itx * ty * weight;
+  const w11 = tx * ty * weight;
+  const fBase = face * size * size * 3;
+  const r0 = fBase + y0 * size * 3;
+  const r1 = fBase + y1 * size * 3;
+  const i00 = r0 + x0 * 3;
+  const i10 = r0 + x1 * 3;
+  const i01 = r1 + x0 * 3;
+  const i11 = r1 + x1 * 3;
+  acc[0] =
+    (acc[0] as number) +
+    (src[i00] as number) * w00 +
+    (src[i10] as number) * w10 +
+    (src[i01] as number) * w01 +
+    (src[i11] as number) * w11;
+  acc[1] =
+    (acc[1] as number) +
+    (src[i00 + 1] as number) * w00 +
+    (src[i10 + 1] as number) * w10 +
+    (src[i01 + 1] as number) * w01 +
+    (src[i11 + 1] as number) * w11;
+  acc[2] =
+    (acc[2] as number) +
+    (src[i00 + 2] as number) * w00 +
+    (src[i10 + 2] as number) * w10 +
+    (src[i01 + 2] as number) * w01 +
+    (src[i11 + 2] as number) * w11;
+}
+
 export function blurCubemapBaseHalfFaces(cubeU16: Uint16Array, size: number, sigma: number): void {
-  const sigmaPx = Math.max(0.5, sigma * (size / (Math.PI * 0.5)));
-  const radius = Math.min(8, Math.max(1, Math.ceil(sigmaPx * 2.5)));
-  const weights = new Float32Array(radius * 2 + 1);
-  const invTwoSigmaSq = 0.5 / (sigmaPx * sigmaPx);
+  // Match Three.js 0.187 PMREMGenerator._blur + sphericalGaussianBlur (PMREMUtils.js:28-63):
+  // 2-pass spherical Gaussian blur with sigmaPass = min(sigma, PI) / sqrt(2), 20 golden-angle
+  // inverse-CDF samples truncated at 3*sigmaPass, seamless across all 6 cube faces.
+  const sigmaPass = Math.min(sigma, Math.PI) / Math.SQRT2;
+  if (!(sigmaPass > 1e-6)) return;
+  const thetaMax = Math.min(sigmaPass * 3, Math.PI);
+  const truncation = 1 - Math.exp((-0.5 * thetaMax * thetaMax) / (sigmaPass * sigmaPass));
+  const cosTheta = new Float64Array(SPHERICAL_BLUR_SAMPLES);
+  const sinTheta = new Float64Array(SPHERICAL_BLUR_SAMPLES);
+  const cosPhi = new Float64Array(SPHERICAL_BLUR_SAMPLES);
+  const sinPhi = new Float64Array(SPHERICAL_BLUR_SAMPLES);
+  const weights = new Float64Array(SPHERICAL_BLUR_SAMPLES);
   let wSum = 0;
-  for (let k = -radius; k <= radius; k++) {
-    const w = Math.exp(-(k * k) * invTwoSigmaSq);
-    weights[k + radius] = w;
+  for (let i = 0; i < SPHERICAL_BLUR_SAMPLES; i++) {
+    const stratum = (i + 0.5) / SPHERICAL_BLUR_SAMPLES;
+    const theta = sigmaPass * Math.sqrt(-2 * Math.log(Math.max(1 - stratum * truncation, 1e-12)));
+    const phi = i * GOLDEN_ANGLE;
+    cosTheta[i] = Math.cos(theta);
+    sinTheta[i] = Math.sin(theta);
+    cosPhi[i] = Math.cos(phi);
+    sinPhi[i] = Math.sin(phi);
+    const w = theta > 1e-6 ? Math.sin(theta) / theta : 1;
+    weights[i] = w;
     wSum += w;
   }
-  const invW = 1 / wSum;
-  for (let i = 0; i < weights.length; i++) weights[i] = (weights[i] as number) * invW;
+  const invW = wSum > 1e-12 ? 1 / wSum : 1;
 
-  const faceFloats = size * size * 4;
-  const srcF = new Float32Array(faceFloats);
-  const tmpF = new Float32Array(faceFloats);
-  const faceStride = size * size * 4;
+  const totalTexels = 6 * size * size;
+  let srcRgb = new Float32Array(totalTexels * 3);
+  let dstRgb = new Float32Array(totalTexels * 3);
+  for (let i = 0; i < totalTexels; i++) {
+    const si = i * 4;
+    const di = i * 3;
+    srcRgb[di] = halfToFloat(cubeU16[si] ?? 0);
+    srcRgb[di + 1] = halfToFloat(cubeU16[si + 1] ?? 0);
+    srcRgb[di + 2] = halfToFloat(cubeU16[si + 2] ?? 0);
+  }
 
-  for (let face = 0; face < 6; face++) {
-    const faceBase = face * faceStride;
-    for (let i = 0; i < faceFloats; i++) {
-      srcF[i] = halfToFloat(cubeU16[faceBase + i] ?? 0);
-    }
-    // Horizontal pass
-    for (let y = 0; y < size; y++) {
-      const row = y * size;
-      for (let x = 0; x < size; x++) {
-        let r = 0;
-        let g = 0;
-        let b = 0;
-        let a = 0;
-        for (let k = -radius; k <= radius; k++) {
-          const sx = Math.max(0, Math.min(size - 1, x + k));
-          const si = (row + sx) * 4;
-          const w = weights[k + radius] as number;
-          r += (srcF[si] as number) * w;
-          g += (srcF[si + 1] as number) * w;
-          b += (srcF[si + 2] as number) * w;
-          a += (srcF[si + 3] as number) * w;
+  const dir = new Float64Array(3);
+  const acc = new Float64Array(3);
+  const invSize = 2 / size;
+  const faceRgbStride = size * size * 3;
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (let face = 0; face < 6; face++) {
+      const fBase = face * faceRgbStride;
+      for (let y = 0; y < size; y++) {
+        const v = (y + 0.5) * invSize - 1;
+        const rowBase = fBase + y * size * 3;
+        for (let x = 0; x < size; x++) {
+          const u = (x + 0.5) * invSize - 1;
+          cubeDirFromFaceUv(face, u, v, dir);
+          const nx = dir[0] as number;
+          const ny = dir[1] as number;
+          const nz = dir[2] as number;
+          // Tangent basis matching Three.js sphericalGaussianBlur
+          let tx = 0;
+          let ty = 0;
+          let tz = 0;
+          if (Math.abs(nz) < 0.999) {
+            // cross((0,0,1), N) = (-ny, nx, 0)
+            const invT = 1 / Math.hypot(-ny, nx);
+            tx = -ny * invT;
+            ty = nx * invT;
+            tz = 0;
+          } else {
+            // cross((1,0,0), N) = (0, -nz, ny)
+            const invT = 1 / Math.hypot(-nz, ny);
+            tx = 0;
+            ty = -nz * invT;
+            tz = ny * invT;
+          }
+          // bitangent = cross(N, T)
+          const bx = ny * tz - nz * ty;
+          const by = nz * tx - nx * tz;
+          const bz = nx * ty - ny * tx;
+
+          acc[0] = 0;
+          acc[1] = 0;
+          acc[2] = 0;
+          for (let i = 0; i < SPHERICAL_BLUR_SAMPLES; i++) {
+            const ct = cosTheta[i] as number;
+            const st = sinTheta[i] as number;
+            const cp = cosPhi[i] as number;
+            const sp = sinPhi[i] as number;
+            const ox = tx * cp + bx * sp;
+            const oy = ty * cp + by * sp;
+            const oz = tz * cp + bz * sp;
+            sampleCubeBilinear(
+              srcRgb,
+              size,
+              nx * ct + ox * st,
+              ny * ct + oy * st,
+              nz * ct + oz * st,
+              weights[i] as number,
+              acc,
+            );
+          }
+          const di = rowBase + x * 3;
+          dstRgb[di] = (acc[0] as number) * invW;
+          dstRgb[di + 1] = (acc[1] as number) * invW;
+          dstRgb[di + 2] = (acc[2] as number) * invW;
         }
-        const di = (row + x) * 4;
-        tmpF[di] = r;
-        tmpF[di + 1] = g;
-        tmpF[di + 2] = b;
-        tmpF[di + 3] = a;
       }
     }
-    // Vertical pass -> pack back to fp16
-    for (let y = 0; y < size; y++) {
-      const row = y * size;
-      for (let x = 0; x < size; x++) {
-        let r = 0;
-        let g = 0;
-        let b = 0;
-        let a = 0;
-        for (let k = -radius; k <= radius; k++) {
-          const sy = Math.max(0, Math.min(size - 1, y + k));
-          const si = (sy * size + x) * 4;
-          const w = weights[k + radius] as number;
-          r += (tmpF[si] as number) * w;
-          g += (tmpF[si + 1] as number) * w;
-          b += (tmpF[si + 2] as number) * w;
-          a += (tmpF[si + 3] as number) * w;
-        }
-        const di = faceBase + (row + x) * 4;
-        cubeU16[di] = DataUtils.toHalfFloat(r);
-        cubeU16[di + 1] = DataUtils.toHalfFloat(g);
-        cubeU16[di + 2] = DataUtils.toHalfFloat(b);
-        cubeU16[di + 3] = DataUtils.toHalfFloat(a);
-      }
-    }
+    const tmp = srcRgb;
+    srcRgb = dstRgb;
+    dstRgb = tmp;
+  }
+
+  for (let i = 0; i < totalTexels; i++) {
+    const si = i * 3;
+    const di = i * 4;
+    cubeU16[di] = DataUtils.toHalfFloat(srcRgb[si] as number);
+    cubeU16[di + 1] = DataUtils.toHalfFloat(srcRgb[si + 1] as number);
+    cubeU16[di + 2] = DataUtils.toHalfFloat(srcRgb[si + 2] as number);
+    cubeU16[di + 3] = 0x3c00;
   }
 }
 

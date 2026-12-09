@@ -86,6 +86,18 @@ impl WgpuKernelExecutor {
         if supported.contains(wgpu::Features::PIPELINE_CACHE) {
             required_features |= wgpu::Features::PIPELINE_CACHE;
         }
+        if supported.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
+            required_features |= wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+        }
+        if supported.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) {
+            required_features |= wgpu::Features::DEPTH32FLOAT_STENCIL8;
+        }
+        if supported.contains(wgpu::Features::MULTIVIEW) {
+            required_features |= wgpu::Features::MULTIVIEW;
+        }
+        if supported.contains(wgpu::Features::PRIMITIVE_INDEX) {
+            required_features |= wgpu::Features::PRIMITIVE_INDEX;
+        }
         if adapter.get_info().backend == wgpu::Backend::Vulkan
             && supported.contains(wgpu::Features::PASSTHROUGH_SHADERS)
         {
@@ -264,8 +276,7 @@ impl WgpuKernelExecutor {
                 }),
             );
             replaced_vb_bytes = old_vb.size();
-            old_vb.destroy();
-            drop(old_vb);
+            self.frame_batch.defer_or_destroy_buffer(old_vb);
             self.queue.write_buffer(&mesh.vb, 0, &aligned);
             if mesh.vertex_stride > 0 {
                 mesh.vertex_count = (vertex_bytes.len() as u64 / mesh.vertex_stride) as u32;
@@ -340,7 +351,7 @@ impl WgpuKernelExecutor {
         self.queue.write_buffer(&ib, 0, &aligned);
         let replaced_ib_bytes = if let Some(old_ib) = mesh.ib.replace(ib) {
             let sz = old_ib.size();
-            old_ib.destroy();
+            self.frame_batch.defer_or_destroy_buffer(old_ib);
             sz
         } else {
             0
@@ -358,11 +369,10 @@ impl WgpuKernelExecutor {
     pub fn destroy_mesh(&mut self, mesh_id: u32) {
         if let Some(mesh) = self.meshes.remove(&mesh_id) {
             let bytes = mesh.vb.size() + mesh.ib.as_ref().map_or(0, |b| b.size());
-            mesh.vb.destroy();
-            if let Some(ib) = &mesh.ib {
-                ib.destroy();
+            self.frame_batch.defer_or_destroy_buffer(mesh.vb);
+            if let Some(ib) = mesh.ib {
+                self.frame_batch.defer_or_destroy_buffer(ib);
             }
-            drop(mesh);
             self.scene_accel.remove_mesh(mesh_id);
             self.note_destroyed_gpu_bytes(bytes);
         } else {

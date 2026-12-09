@@ -15,7 +15,7 @@
 // See plan-tasks.json M3 acceptanceCheck for the full scenario matrix.
 
 import type { CanvasConfiguration, Result, RhiError, TextureDescriptor } from '@forgeax/engine-rhi';
-import { RhiNullDevice, rhi } from '@forgeax/engine-rhi-null';
+import { RhiNullDevice, rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 function assertTriple(err: RhiError): void {

@@ -1,0 +1,639 @@
+// Fused single-pass compute UE 5.8.1 TSRRejectShading (TSRRejectShading.usf:670-912).
+// Replaces five passes (clamp, measure, resurrect-clamp, resurrect-measure, reject) and eight
+// rgba16float transient textures; resurrection is workgroup-ballot gated as in UE (usf:762-790).
+// 16x16 output core inside a 28x28 LDS tile (6-pixel apron); 14,888 bytes < 16 KiB portable limit.
+// Uses streaming tap accumulation and FP16-packed cross-barrier registers to eliminate DXIL/HLSL spills.
+@group(0) @binding(0) var tsrInput: texture_2d<f32>;
+@group(0) @binding(1) var tsrHistory: texture_2d<f32>;
+@group(0) @binding(2) var tsrMoireError: texture_2d<f32>;
+@group(0) @binding(3) var tsrDecimate: texture_2d<f32>;
+@group(0) @binding(4) var tsrResurrected: texture_2d<f32>;
+@group(0) @binding(5) var linearSampler: sampler;
+@group(0) @binding(6) var<uniform> params: TsrParams;
+@group(0) @binding(7) var guideOutput: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(8) var decisionOutput: texture_storage_2d<rgba8unorm, write>;
+
+var<workgroup> rejectTileA: array<vec2<u32>, 784>;
+var<workgroup> rejectTileB: array<vec2<u32>, 784>;
+var<workgroup> rejectTileD: array<u32, 576>;
+var<workgroup> rejectAlias: array<atomic<u32>, 8>;
+var<workgroup> rejectAnyResurrect: atomic<u32>;
+var<workgroup> rejectDoResurrect: u32;
+
+fn tsrRejectPack(v: vec4<f32>) -> vec2<u32> {
+  return vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw));
+}
+fn tsrRejectPack3(v: vec3<f32>) -> vec2<u32> {
+  return vec2<u32>(pack2x16float(v.xy), pack2x16float(vec2<f32>(v.z, 0.0)));
+}
+fn tsrRejectUnpack(p: vec2<u32>) -> vec4<f32> {
+  return vec4<f32>(unpack2x16float(p.x), unpack2x16float(p.y));
+}
+fn tsrRejectUnpack3(p: vec2<u32>) -> vec3<f32> {
+  return vec3<f32>(unpack2x16float(p.x), unpack2x16float(p.y).x);
+}
+fn tsrPack111110(v: vec3<f32>) -> u32 {
+  let c = clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+  return u32(round(c.x * 2047.0)) | (u32(round(c.y * 2047.0)) << 11u) | (u32(round(c.z * 1023.0)) << 22u);
+}
+fn tsrUnpack111110(p: u32) -> vec3<f32> {
+  return vec3<f32>(
+    f32(p & 2047u) * (1.0 / 2047.0),
+    f32((p >> 11u) & 2047u) * (1.0 / 2047.0),
+    f32(p >> 22u) * (1.0 / 1023.0),
+  );
+}
+fn tsrDivMod(n: u32, width: u32, mul: u32) -> vec2<i32> {
+  let y = (n * mul) >> 16u;
+  return vec2<i32>(i32(n - y * width), i32(y));
+}
+fn tsrLoadCandidate(p: vec2<i32>, useResurrect: bool) -> vec3<f32> {
+  if (useResurrect) { return tsrSmcs(tsrLoadIn(tsrResurrected, p).rgb); }
+  return tsrSmcs(tsrLoadIn(tsrHistory, p).rgb);
+}
+
+struct TsrPackedPair {
+  a: vec2<u32>,
+  b: vec2<u32>,
+};
+struct TsrStep2Packed {
+  a: vec2<u32>,
+  b: vec2<u32>,
+  d: u32,
+};
+// Compact FP16-packed Step 3 output kept live across Step 3->4 barriers (7 u32s vs 12 f32s; tv written immediately).
+struct TsrStep3Packed {
+  blur: vec2<u32>,
+  tv: vec2<u32>,
+  filtHist: vec2<u32>,
+  boxSize: vec2<u32>,
+};
+
+fn tsrStep1Pixel(lx: i32, ly: i32, minL: vec2<i32>, maxL: vec2<i32>, recordAlias: bool) -> TsrPackedPair {
+  let y0 = clamp(ly - 1, minL.y, maxL.y) * 28;
+  let y1 = clamp(ly, minL.y, maxL.y) * 28;
+  let y2 = clamp(ly + 1, minL.y, maxL.y) * 28;
+  let x0 = clamp(lx - 1, minL.x, maxL.x);
+  let x1 = clamp(lx, minL.x, maxL.x);
+  let x2 = clamp(lx + 1, minL.x, maxL.x);
+
+  var a = tsrRejectUnpack3(rejectTileA[u32(y0 + x0)]);
+  var b = tsrRejectUnpack3(rejectTileB[u32(y0 + x0)]);
+  var inLo = a; var inHi = a; var hiLo = b; var hiHi = b;
+
+  a = tsrRejectUnpack3(rejectTileA[u32(y0 + x1)]); b = tsrRejectUnpack3(rejectTileB[u32(y0 + x1)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+  a = tsrRejectUnpack3(rejectTileA[u32(y0 + x2)]); b = tsrRejectUnpack3(rejectTileB[u32(y0 + x2)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+
+  a = tsrRejectUnpack3(rejectTileA[u32(y1 + x0)]); b = tsrRejectUnpack3(rejectTileB[u32(y1 + x0)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+  let cA = tsrRejectUnpack3(rejectTileA[u32(y1 + x1)]); let cB = tsrRejectUnpack3(rejectTileB[u32(y1 + x1)]);
+  inLo = min(inLo, cA); inHi = max(inHi, cA); hiLo = min(hiLo, cB); hiHi = max(hiHi, cB);
+  a = tsrRejectUnpack3(rejectTileA[u32(y1 + x2)]); b = tsrRejectUnpack3(rejectTileB[u32(y1 + x2)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+
+  a = tsrRejectUnpack3(rejectTileA[u32(y2 + x0)]); b = tsrRejectUnpack3(rejectTileB[u32(y2 + x0)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+  a = tsrRejectUnpack3(rejectTileA[u32(y2 + x1)]); b = tsrRejectUnpack3(rejectTileB[u32(y2 + x1)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+  a = tsrRejectUnpack3(rejectTileA[u32(y2 + x2)]); b = tsrRejectUnpack3(rejectTileB[u32(y2 + x2)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+
+  if (recordAlias && lx >= 6 && lx <= 21 && ly >= 6 && ly <= 21) {
+    if (dot(inHi - inLo, vec3<f32>(0.299, 0.587, 0.114)) > 0.05) {
+      let ci = u32((ly - 6) * 16 + (lx - 6));
+      atomicOr(&rejectAlias[ci >> 5u], 1u << (ci & 31u));
+    }
+  }
+  return TsrPackedPair(tsrRejectPack3(tsrFastClamp(cB, inLo, inHi)), tsrRejectPack3(tsrFastClamp(cA, hiLo, hiHi)));
+}
+
+fn tsrStep2Pixel(
+  lx: i32,
+  ly: i32,
+  tileOrigin: vec2<i32>,
+  minL: vec2<i32>,
+  maxL: vec2<i32>,
+  useResurrect: bool,
+) -> TsrStep2Packed {
+  let y0 = clamp(ly - 1, minL.y, maxL.y) * 28;
+  let y1 = clamp(ly, minL.y, maxL.y) * 28;
+  let y2 = clamp(ly + 1, minL.y, maxL.y) * 28;
+  let x0 = clamp(lx - 1, minL.x, maxL.x);
+  let x1 = clamp(lx, minL.x, maxL.x);
+  let x2 = clamp(lx + 1, minL.x, maxL.x);
+
+  var a = tsrRejectUnpack3(rejectTileA[u32(y0 + x0)]);
+  var b = tsrRejectUnpack3(rejectTileB[u32(y0 + x0)]);
+  var inLo = a; var inHi = a; var hiLo = b; var hiHi = b;
+
+  a = tsrRejectUnpack3(rejectTileA[u32(y0 + x1)]); b = tsrRejectUnpack3(rejectTileB[u32(y0 + x1)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+  a = tsrRejectUnpack3(rejectTileA[u32(y0 + x2)]); b = tsrRejectUnpack3(rejectTileB[u32(y0 + x2)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+
+  a = tsrRejectUnpack3(rejectTileA[u32(y1 + x0)]); b = tsrRejectUnpack3(rejectTileB[u32(y1 + x0)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+  a = tsrRejectUnpack3(rejectTileA[u32(y1 + x1)]); b = tsrRejectUnpack3(rejectTileB[u32(y1 + x1)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+  a = tsrRejectUnpack3(rejectTileA[u32(y1 + x2)]); b = tsrRejectUnpack3(rejectTileB[u32(y1 + x2)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+
+  a = tsrRejectUnpack3(rejectTileA[u32(y2 + x0)]); b = tsrRejectUnpack3(rejectTileB[u32(y2 + x0)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+  a = tsrRejectUnpack3(rejectTileA[u32(y2 + x1)]); b = tsrRejectUnpack3(rejectTileB[u32(y2 + x1)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+  a = tsrRejectUnpack3(rejectTileA[u32(y2 + x2)]); b = tsrRejectUnpack3(rejectTileB[u32(y2 + x2)]);
+  inLo = min(inLo, a); inHi = max(inHi, a); hiLo = min(hiLo, b); hiHi = max(hiHi, b);
+
+  let p = tileOrigin + vec2<i32>(lx, ly);
+  let ownA = tsrSmcs(tsrLoadIn(tsrInput, p).rgb);
+  let ownB = tsrLoadCandidate(p, useResurrect);
+  let s2A = tsrFastClamp(ownA, inLo, inHi);
+  let s2B = tsrFastClamp(ownB, hiLo, hiHi);
+  return TsrStep2Packed(tsrRejectPack3(s2A), tsrRejectPack3(s2B), tsrPack111110(abs(ownA - s2A)));
+}
+
+fn tsrStep3Pixel(lx: i32, ly: i32, minL: vec2<i32>, maxL: vec2<i32>) -> TsrStep3Packed {
+  let cy0 = clamp(ly - 1, minL.y, maxL.y);
+  let cy1 = clamp(ly, minL.y, maxL.y);
+  let cy2 = clamp(ly + 1, minL.y, maxL.y);
+  let cx0 = clamp(lx - 1, minL.x, maxL.x);
+  let cx1 = clamp(lx, minL.x, maxL.x);
+  let cx2 = clamp(lx + 1, minL.x, maxL.x);
+
+  let y0 = cy0 * 28; let y1 = cy1 * 28; let y2 = cy2 * 28;
+  let dy0 = clamp(cy0 - 2, 0, 23) * 24;
+  let dy1 = clamp(cy1 - 2, 0, 23) * 24;
+  let dy2 = clamp(cy2 - 2, 0, 23) * 24;
+  let dx0 = clamp(cx0 - 2, 0, 23);
+  let dx1 = clamp(cx1 - 2, 0, 23);
+  let dx2 = clamp(cx2 - 2, 0, 23);
+
+  // Corner taps (weight 0.0625)
+  var c = tsrRejectUnpack3(rejectTileA[u32(y0 + cx0)]);
+  var cLo = c; var cHi = c; var sumC = c; var cornerC = c;
+  var cornerH = tsrRejectUnpack3(rejectTileB[u32(y0 + cx0)]);
+  var sumD = tsrUnpack111110(rejectTileD[u32(dy0 + dx0)]);
+
+  c = tsrRejectUnpack3(rejectTileA[u32(y0 + cx2)]);
+  cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; cornerC += c;
+  cornerH += tsrRejectUnpack3(rejectTileB[u32(y0 + cx2)]);
+  sumD += tsrUnpack111110(rejectTileD[u32(dy0 + dx2)]);
+
+  c = tsrRejectUnpack3(rejectTileA[u32(y2 + cx0)]);
+  cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; cornerC += c;
+  cornerH += tsrRejectUnpack3(rejectTileB[u32(y2 + cx0)]);
+  sumD += tsrUnpack111110(rejectTileD[u32(dy2 + dx0)]);
+
+  c = tsrRejectUnpack3(rejectTileA[u32(y2 + cx2)]);
+  cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; cornerC += c;
+  cornerH += tsrRejectUnpack3(rejectTileB[u32(y2 + cx2)]);
+  sumD += tsrUnpack111110(rejectTileD[u32(dy2 + dx2)]);
+
+  // Edge taps (weight 0.125)
+  c = tsrRejectUnpack3(rejectTileA[u32(y0 + cx1)]);
+  cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; var edgeC = c;
+  var edgeH = tsrRejectUnpack3(rejectTileB[u32(y0 + cx1)]);
+  sumD += tsrUnpack111110(rejectTileD[u32(dy0 + dx1)]);
+
+  c = tsrRejectUnpack3(rejectTileA[u32(y1 + cx0)]);
+  cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; edgeC += c;
+  edgeH += tsrRejectUnpack3(rejectTileB[u32(y1 + cx0)]);
+  sumD += tsrUnpack111110(rejectTileD[u32(dy1 + dx0)]);
+
+  c = tsrRejectUnpack3(rejectTileA[u32(y1 + cx2)]);
+  cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; edgeC += c;
+  edgeH += tsrRejectUnpack3(rejectTileB[u32(y1 + cx2)]);
+  sumD += tsrUnpack111110(rejectTileD[u32(dy1 + dx2)]);
+
+  c = tsrRejectUnpack3(rejectTileA[u32(y2 + cx1)]);
+  cLo = min(cLo, c); cHi = max(cHi, c); sumC += c; edgeC += c;
+  edgeH += tsrRejectUnpack3(rejectTileB[u32(y2 + cx1)]);
+  sumD += tsrUnpack111110(rejectTileD[u32(dy2 + dx1)]);
+
+  // Center tap (weight 0.25)
+  let c11 = tsrRejectUnpack3(rejectTileA[u32(y1 + cx1)]);
+  let h11 = tsrRejectUnpack3(rejectTileB[u32(y1 + cx1)]);
+  let d11 = tsrUnpack111110(rejectTileD[u32(dy1 + dx1)]);
+  cLo = min(cLo, c11); cHi = max(cHi, c11); sumC += c11; sumD += d11;
+
+  let blur = cornerC * 0.0625 + edgeC * 0.125 + c11 * 0.25;
+  let filtHist = cornerH * 0.0625 + edgeH * 0.125 + h11 * 0.25;
+  let tv = min(abs(1.125 * d11 - 0.125 * sumD), abs(1.125 * c11 - 0.125 * sumC));
+  return TsrStep3Packed(tsrRejectPack3(blur), tsrRejectPack3(tv), tsrRejectPack3(filtHist), tsrRejectPack3(cHi - cLo));
+}
+
+fn tsrStep4Pixel(
+  lx: i32,
+  ly: i32,
+  tileOrigin: vec2<i32>,
+  minL: vec2<i32>,
+  maxL: vec2<i32>,
+  s3Blur: vec2<u32>,
+  s3FiltHist: vec2<u32>,
+  s3BoxSize: vec2<u32>,
+  useMoire: bool,
+) -> TsrPackedPair {
+  let error = vec3<f32>(TSR_QUANTIZATION_ERROR);
+  let y0 = clamp(ly - 1, minL.y, maxL.y) * 28;
+  let y1 = clamp(ly, minL.y, maxL.y) * 28;
+  let y2 = clamp(ly + 1, minL.y, maxL.y) * 28;
+  let x0 = clamp(lx - 1, minL.x, maxL.x);
+  let x1 = clamp(lx, minL.x, maxL.x);
+  let x2 = clamp(lx + 1, minL.x, maxL.x);
+
+  // Corner taps
+  var b = tsrRejectUnpack3(rejectTileA[u32(y0 + x0)]);
+  var boxLow = b; var boxHigh = b;
+  var cornerT = tsrRejectUnpack3(rejectTileB[u32(y0 + x0)]);
+  b = tsrRejectUnpack3(rejectTileA[u32(y0 + x2)]);
+  boxLow = min(boxLow, b); boxHigh = max(boxHigh, b);
+  cornerT += tsrRejectUnpack3(rejectTileB[u32(y0 + x2)]);
+  b = tsrRejectUnpack3(rejectTileA[u32(y2 + x0)]);
+  boxLow = min(boxLow, b); boxHigh = max(boxHigh, b);
+  cornerT += tsrRejectUnpack3(rejectTileB[u32(y2 + x0)]);
+  b = tsrRejectUnpack3(rejectTileA[u32(y2 + x2)]);
+  boxLow = min(boxLow, b); boxHigh = max(boxHigh, b);
+  cornerT += tsrRejectUnpack3(rejectTileB[u32(y2 + x2)]);
+
+  // Edge taps
+  b = tsrRejectUnpack3(rejectTileA[u32(y0 + x1)]);
+  boxLow = min(boxLow, b); boxHigh = max(boxHigh, b);
+  var edgeT = tsrRejectUnpack3(rejectTileB[u32(y0 + x1)]);
+  b = tsrRejectUnpack3(rejectTileA[u32(y1 + x0)]);
+  boxLow = min(boxLow, b); boxHigh = max(boxHigh, b);
+  edgeT += tsrRejectUnpack3(rejectTileB[u32(y1 + x0)]);
+  b = tsrRejectUnpack3(rejectTileA[u32(y1 + x2)]);
+  boxLow = min(boxLow, b); boxHigh = max(boxHigh, b);
+  edgeT += tsrRejectUnpack3(rejectTileB[u32(y1 + x2)]);
+  b = tsrRejectUnpack3(rejectTileA[u32(y2 + x1)]);
+  boxLow = min(boxLow, b); boxHigh = max(boxHigh, b);
+  edgeT += tsrRejectUnpack3(rejectTileB[u32(y2 + x1)]);
+
+  // Center tap
+  b = tsrRejectUnpack3(rejectTileA[u32(y1 + x1)]);
+  boxLow = min(boxLow, b); boxHigh = max(boxHigh, b);
+  let variation = cornerT * 0.0625 + edgeT * 0.125 + tsrRejectUnpack3(rejectTileB[u32(y1 + x1)]) * 0.25;
+
+  let inputBoxSize = tsrRejectUnpack3(s3BoxSize);
+  var clampError = max(error, variation);
+  clampError = max(clampError, inputBoxSize * (TSR_FILTERING_WEIGHT * 0.25));
+  clampError = clampError + error;
+  boxLow = boxLow - clampError;
+  boxHigh = boxHigh + clampError;
+  let moireError = select(0.0, tsrLoadIn(tsrMoireError, tileOrigin + vec2<i32>(lx, ly)).r, useMoire);
+  let moireSize = vec3<f32>(TSR_MOIRE_LUMA_TO_CHANNEL * moireError);
+  let filteredHistory = tsrRejectUnpack3(s3FiltHist);
+  let filteredInput = tsrRejectUnpack3(s3Blur);
+  let clampedFiltered = tsrFastClamp(
+    filteredHistory,
+    min(boxLow, boxHigh - moireSize),
+    max(boxHigh, boxLow + moireSize),
+  );
+  let clampedEnergy = abs(clampedFiltered - filteredHistory);
+  let energySum = clampedEnergy.x + clampedEnergy.y + clampedEnergy.z;
+  let energyAmount = select(vec3<f32>(0.0), clampedEnergy / energySum, energySum > 0.0);
+  var boxSize = inputBoxSize * TSR_FILTERING_WEIGHT + error * (2.0 * TSR_FILTERING_WEIGHT);
+  boxSize = max(boxSize, energyAmount * (TSR_FILTERING_WEIGHT * 3.0 * moireError));
+  let delta = max(abs(filteredInput - filteredHistory), boxSize);
+  let factor = saturate(vec3<f32>(1.0) - clampedEnergy / delta);
+  return TsrPackedPair(tsrRejectPack(vec4<f32>(clampedEnergy, tsrMin3(factor))), tsrRejectPack3(delta));
+}
+
+fn tsrStep5aPixel(lx: i32, ly: i32, minL: vec2<i32>, maxL: vec2<i32>) -> vec2<u32> {
+  let y0 = clamp(ly - 1, minL.y, maxL.y) * 28;
+  let y1 = clamp(ly, minL.y, maxL.y) * 28;
+  let y2 = clamp(ly + 1, minL.y, maxL.y) * 28;
+  let x0 = clamp(lx - 1, minL.x, maxL.x);
+  let x1 = clamp(lx, minL.x, maxL.x);
+  let x2 = clamp(lx + 1, minL.x, maxL.x);
+
+  var a = tsrRejectUnpack(rejectTileA[u32(y0 + x0)]);
+  var b = tsrRejectUnpack(rejectTileA[u32(y1 + x0)]);
+  var c = tsrRejectUnpack(rejectTileA[u32(y2 + x0)]);
+  var lows = min(a, min(b, c));
+  var highs = max(a, max(b, c));
+  let mid0 = tsrMedian3(a, b, c);
+
+  a = tsrRejectUnpack(rejectTileA[u32(y0 + x1)]);
+  b = tsrRejectUnpack(rejectTileA[u32(y1 + x1)]);
+  c = tsrRejectUnpack(rejectTileA[u32(y2 + x1)]);
+  lows = max(lows, min(a, min(b, c)));
+  highs = min(highs, max(a, max(b, c)));
+  let mid1 = tsrMedian3(a, b, c);
+
+  a = tsrRejectUnpack(rejectTileA[u32(y0 + x2)]);
+  b = tsrRejectUnpack(rejectTileA[u32(y1 + x2)]);
+  c = tsrRejectUnpack(rejectTileA[u32(y2 + x2)]);
+  lows = max(lows, min(a, min(b, c)));
+  highs = min(highs, max(a, max(b, c)));
+  let mid2 = tsrMedian3(a, b, c);
+  return tsrRejectPack(tsrMedian3(lows, tsrMedian3(mid0, mid1, mid2), highs));
+}
+
+fn tsrStep5bPixel(clx: i32, cly: i32, minL: vec2<i32>, maxL: vec2<i32>) -> TsrBlend {
+  let y0 = clamp(cly - 1, minL.y, maxL.y) * 28;
+  let y1 = clamp(cly, minL.y, maxL.y) * 28;
+  let y2 = clamp(cly + 1, minL.y, maxL.y) * 28;
+  let x0 = clamp(clx - 1, minL.x, maxL.x);
+  let x1 = clamp(clx, minL.x, maxL.x);
+  let x2 = clamp(clx + 1, minL.x, maxL.x);
+
+  var m = tsrRejectUnpack(rejectTileA[u32(y0 + x0)]);
+  var energy = m.rgb; var clampBlend = m.a;
+  m = tsrRejectUnpack(rejectTileA[u32(y0 + x1)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
+  m = tsrRejectUnpack(rejectTileA[u32(y0 + x2)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
+  m = tsrRejectUnpack(rejectTileA[u32(y1 + x0)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
+  m = tsrRejectUnpack(rejectTileA[u32(y1 + x1)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
+  m = tsrRejectUnpack(rejectTileA[u32(y1 + x2)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
+  m = tsrRejectUnpack(rejectTileA[u32(y2 + x0)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
+  m = tsrRejectUnpack(rejectTileA[u32(y2 + x1)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
+  m = tsrRejectUnpack(rejectTileA[u32(y2 + x2)]); energy = max(energy, m.rgb); clampBlend = min(clampBlend, m.a);
+  let delta = tsrRejectUnpack3(rejectTileB[u32(y1 + x1)]);
+  return TsrBlend(tsrMin3(saturate(vec3<f32>(1.0) - energy / delta)), clampBlend);
+}
+
+fn tsrCooperativeCloser(groupOrigin: vec2<i32>, local: vec2<i32>, lane: u32, checkSelf: bool) -> bool {
+  let diffOrigin = groupOrigin - vec2<i32>(2);
+  let d0 = tsrDivMod(lane, 20u, 3277u);
+  let p0 = diffOrigin + d0;
+  let in0 = tsrSmcs(tsrLoadIn(tsrInput, p0).rgb);
+  let diff0 = abs(in0 - tsrSmcs(tsrLoadIn(tsrHistory, p0).rgb)) - abs(in0 - tsrSmcs(tsrLoadIn(tsrResurrected, p0).rgb));
+  rejectTileD[lane] = bitcast<u32>(diff0.x + diff0.y + diff0.z);
+  let n1 = lane + 256u;
+  if (n1 < 400u) {
+    let d1 = tsrDivMod(n1, 20u, 3277u);
+    let p1 = diffOrigin + d1;
+    let in1 = tsrSmcs(tsrLoadIn(tsrInput, p1).rgb);
+    let diff1 = abs(in1 - tsrSmcs(tsrLoadIn(tsrHistory, p1).rgb)) - abs(in1 - tsrSmcs(tsrLoadIn(tsrResurrected, p1).rgb));
+    rejectTileD[n1] = bitcast<u32>(diff1.x + diff1.y + diff1.z);
+  }
+  workgroupBarrier();
+
+  let s0c = tsrDivMod(lane, 18u, 3641u) + vec2<i32>(1);
+  let ry0 = (s0c.y - 1) * 20;
+  let ry1 = s0c.y * 20;
+  let ry2 = (s0c.y + 1) * 20;
+  let sum0 =
+    bitcast<f32>(rejectTileD[u32(ry0 + s0c.x - 1)]) + bitcast<f32>(rejectTileD[u32(ry0 + s0c.x)]) + bitcast<f32>(rejectTileD[u32(ry0 + s0c.x + 1)]) +
+    bitcast<f32>(rejectTileD[u32(ry1 + s0c.x - 1)]) + bitcast<f32>(rejectTileD[u32(ry1 + s0c.x)]) + bitcast<f32>(rejectTileD[u32(ry1 + s0c.x + 1)]) +
+    bitcast<f32>(rejectTileD[u32(ry2 + s0c.x - 1)]) + bitcast<f32>(rejectTileD[u32(ry2 + s0c.x)]) + bitcast<f32>(rejectTileD[u32(ry2 + s0c.x + 1)]);
+  rejectTileA[lane].x = select(0u, 1u, sum0 > 1.35);
+  let m1 = lane + 256u;
+  if (m1 < 324u) {
+    let s1c = tsrDivMod(m1, 18u, 3641u) + vec2<i32>(1);
+    let qy0 = (s1c.y - 1) * 20;
+    let qy1 = s1c.y * 20;
+    let qy2 = (s1c.y + 1) * 20;
+    let sum1 =
+      bitcast<f32>(rejectTileD[u32(qy0 + s1c.x - 1)]) + bitcast<f32>(rejectTileD[u32(qy0 + s1c.x)]) + bitcast<f32>(rejectTileD[u32(qy0 + s1c.x + 1)]) +
+      bitcast<f32>(rejectTileD[u32(qy1 + s1c.x - 1)]) + bitcast<f32>(rejectTileD[u32(qy1 + s1c.x)]) + bitcast<f32>(rejectTileD[u32(qy1 + s1c.x + 1)]) +
+      bitcast<f32>(rejectTileD[u32(qy2 + s1c.x - 1)]) + bitcast<f32>(rejectTileD[u32(qy2 + s1c.x)]) + bitcast<f32>(rejectTileD[u32(qy2 + s1c.x + 1)]);
+    rejectTileA[m1].x = select(0u, 1u, sum1 > 1.35);
+  }
+  workgroupBarrier();
+  if (!checkSelf) { return false; }
+  let cx = local.x + 1;
+  let cy = local.y + 1;
+  let cy0 = (cy - 1) * 18;
+  let cy1 = cy * 18;
+  let cy2 = (cy + 1) * 18;
+  let count =
+    rejectTileA[u32(cy0 + cx - 1)].x + rejectTileA[u32(cy0 + cx)].x + rejectTileA[u32(cy0 + cx + 1)].x +
+    rejectTileA[u32(cy1 + cx - 1)].x + rejectTileA[u32(cy1 + cx)].x + rejectTileA[u32(cy1 + cx + 1)].x +
+    rejectTileA[u32(cy2 + cx - 1)].x + rejectTileA[u32(cy2 + cx)].x + rejectTileA[u32(cy2 + cx + 1)].x;
+  return count > 4u;
+}
+
+@compute @workgroup_size(16, 16)
+fn tsr_reject_fused(
+  @builtin(global_invocation_id) id: vec3<u32>,
+  @builtin(workgroup_id) group: vec3<u32>,
+  @builtin(local_invocation_id) local: vec3<u32>,
+  @builtin(local_invocation_index) lane: u32,
+) {
+  let groupOrigin = vec2<i32>(group.xy * 16u);
+  let tileOrigin = groupOrigin - vec2<i32>(6);
+  let coreLocal = vec2<i32>(local.xy);
+  let inside = all(id.xy < vec2<u32>(params.inputSize));
+  let pixel = vec2<i32>(id.xy);
+  let minL = max(vec2<i32>(0), -tileOrigin);
+  let maxL = min(vec2<i32>(27), vec2<i32>(params.inputSize) - 1 - tileOrigin);
+
+  if (lane < 8u) { atomicStore(&rejectAlias[lane], 0u); }
+  if (lane == 0u) {
+    atomicStore(&rejectAnyResurrect, 0u);
+    rejectDoResurrect = 0u;
+  }
+
+  var blend = TsrBlend(0.0, 1.0);
+  var resurrection = vec4<f32>(0.0, 0.0, 0.0, -1.0);
+  var closer = false;
+  var resurrect = false;
+
+  for (var passIdx = 0u; passIdx < 2u; passIdx++) {
+    let useResurrect = passIdx == 1u;
+    let useMoire = passIdx == 0u;
+
+    // Step 0: load 28x28 SMCS input and candidate history into LDS.
+    let p0_0 = tileOrigin + tsrDivMod(lane, 28u, 2341u);
+    rejectTileA[lane] = tsrRejectPack3(tsrSmcs(tsrLoadIn(tsrInput, p0_0).rgb));
+    rejectTileB[lane] = tsrRejectPack3(tsrLoadCandidate(p0_0, useResurrect));
+    let n0_1 = lane + 256u;
+    let p0_1 = tileOrigin + tsrDivMod(n0_1, 28u, 2341u);
+    rejectTileA[n0_1] = tsrRejectPack3(tsrSmcs(tsrLoadIn(tsrInput, p0_1).rgb));
+    rejectTileB[n0_1] = tsrRejectPack3(tsrLoadCandidate(p0_1, useResurrect));
+    let n0_2 = lane + 512u;
+    let p0_2 = tileOrigin + tsrDivMod(n0_2, 28u, 2341u);
+    rejectTileA[n0_2] = tsrRejectPack3(tsrSmcs(tsrLoadIn(tsrInput, p0_2).rgb));
+    rejectTileB[n0_2] = tsrRejectPack3(tsrLoadCandidate(p0_2, useResurrect));
+    let n0_3 = lane + 768u;
+    if (n0_3 < 784u) {
+      let p0_3 = tileOrigin + tsrDivMod(n0_3, 28u, 2341u);
+      rejectTileA[n0_3] = tsrRejectPack3(tsrSmcs(tsrLoadIn(tsrInput, p0_3).rgb));
+      rejectTileB[n0_3] = tsrRejectPack3(tsrLoadCandidate(p0_3, useResurrect));
+    }
+    workgroupBarrier();
+
+    // Step 1: AnnihilateMutually3x3 first pass (26x26 -> [1..26]).
+    let c1_0 = tsrDivMod(lane, 26u, 2521u) + vec2<i32>(1);
+    let r1_0 = tsrStep1Pixel(c1_0.x, c1_0.y, minL, maxL, useMoire);
+    let c1_1 = tsrDivMod(lane + 256u, 26u, 2521u) + vec2<i32>(1);
+    let r1_1 = tsrStep1Pixel(c1_1.x, c1_1.y, minL, maxL, useMoire);
+    let n1_2 = lane + 512u;
+    var c1_2 = vec2<i32>(0);
+    var r1_2 = TsrPackedPair(vec2<u32>(0u), vec2<u32>(0u));
+    if (n1_2 < 676u) {
+      c1_2 = tsrDivMod(n1_2, 26u, 2521u) + vec2<i32>(1);
+      r1_2 = tsrStep1Pixel(c1_2.x, c1_2.y, minL, maxL, useMoire);
+    }
+    workgroupBarrier();
+    let i1_0 = u32(c1_0.y * 28 + c1_0.x);
+    rejectTileA[i1_0] = r1_0.a; rejectTileB[i1_0] = r1_0.b;
+    let i1_1 = u32(c1_1.y * 28 + c1_1.x);
+    rejectTileA[i1_1] = r1_1.a; rejectTileB[i1_1] = r1_1.b;
+    if (n1_2 < 676u) {
+      let i1_2 = u32(c1_2.y * 28 + c1_2.x);
+      rejectTileA[i1_2] = r1_2.a; rejectTileB[i1_2] = r1_2.b;
+    }
+    workgroupBarrier();
+
+    // Step 2: AnnihilateMutually3x3 second pass (24x24 -> [2..25]) + pack |ownA - s2A|.
+    let c2_0 = tsrDivMod(lane, 24u, 2731u) + vec2<i32>(2);
+    let r2_0 = tsrStep2Pixel(c2_0.x, c2_0.y, tileOrigin, minL, maxL, useResurrect);
+    let c2_1 = tsrDivMod(lane + 256u, 24u, 2731u) + vec2<i32>(2);
+    let r2_1 = tsrStep2Pixel(c2_1.x, c2_1.y, tileOrigin, minL, maxL, useResurrect);
+    let n2_2 = lane + 512u;
+    var c2_2 = vec2<i32>(0);
+    var r2_2 = TsrStep2Packed(vec2<u32>(0u), vec2<u32>(0u), 0u);
+    if (n2_2 < 576u) {
+      c2_2 = tsrDivMod(n2_2, 24u, 2731u) + vec2<i32>(2);
+      r2_2 = tsrStep2Pixel(c2_2.x, c2_2.y, tileOrigin, minL, maxL, useResurrect);
+    }
+    workgroupBarrier();
+    let i2_0 = u32(c2_0.y * 28 + c2_0.x);
+    rejectTileA[i2_0] = r2_0.a; rejectTileB[i2_0] = r2_0.b; rejectTileD[lane] = r2_0.d;
+    let i2_1 = u32(c2_1.y * 28 + c2_1.x);
+    rejectTileA[i2_1] = r2_1.a; rejectTileB[i2_1] = r2_1.b; rejectTileD[lane + 256u] = r2_1.d;
+    if (n2_2 < 576u) {
+      let i2_2 = u32(c2_2.y * 28 + c2_2.x);
+      rejectTileA[i2_2] = r2_2.a; rejectTileB[i2_2] = r2_2.b; rejectTileD[n2_2] = r2_2.d;
+    }
+    workgroupBarrier();
+
+    // Step 3: 3x3 blur, TV, inputBoxSize, filteredHistory (22x22 -> [3..24]).
+    let c3_0 = tsrDivMod(lane, 22u, 2979u) + vec2<i32>(3);
+    let r3_0 = tsrStep3Pixel(c3_0.x, c3_0.y, minL, maxL);
+    let n3_1 = lane + 256u;
+    var c3_1 = vec2<i32>(0);
+    var r3_1 = TsrStep3Packed(vec2<u32>(0u), vec2<u32>(0u), vec2<u32>(0u), vec2<u32>(0u));
+    if (n3_1 < 484u) {
+      c3_1 = tsrDivMod(n3_1, 22u, 2979u) + vec2<i32>(3);
+      r3_1 = tsrStep3Pixel(c3_1.x, c3_1.y, minL, maxL);
+    }
+    workgroupBarrier();
+    let i3_0 = u32(c3_0.y * 28 + c3_0.x);
+    rejectTileA[i3_0] = r3_0.blur; rejectTileB[i3_0] = r3_0.tv;
+    if (n3_1 < 484u) {
+      let i3_1 = u32(c3_1.y * 28 + c3_1.x);
+      rejectTileA[i3_1] = r3_1.blur; rejectTileB[i3_1] = r3_1.tv;
+    }
+    workgroupBarrier();
+
+    // Step 4: MeasureRejection (20x20 -> [4..23], same thread ownership as Step 3).
+    let in4_0 = c3_0.x >= 4 && c3_0.x <= 23 && c3_0.y >= 4 && c3_0.y <= 23;
+    var r4_0 = TsrPackedPair(vec2<u32>(0u), vec2<u32>(0u));
+    if (in4_0) { r4_0 = tsrStep4Pixel(c3_0.x, c3_0.y, tileOrigin, minL, maxL, r3_0.blur, r3_0.filtHist, r3_0.boxSize, useMoire); }
+    let in4_1 = n3_1 < 484u && c3_1.x >= 4 && c3_1.x <= 23 && c3_1.y >= 4 && c3_1.y <= 23;
+    var r4_1 = TsrPackedPair(vec2<u32>(0u), vec2<u32>(0u));
+    if (in4_1) { r4_1 = tsrStep4Pixel(c3_1.x, c3_1.y, tileOrigin, minL, maxL, r3_1.blur, r3_1.filtHist, r3_1.boxSize, useMoire); }
+    workgroupBarrier();
+    if (in4_0) { rejectTileA[i3_0] = r4_0.a; rejectTileB[i3_0] = r4_0.b; }
+    if (in4_1) {
+      let i3_1 = u32(c3_1.y * 28 + c3_1.x);
+      rejectTileA[i3_1] = r4_1.a; rejectTileB[i3_1] = r4_1.b;
+    }
+    workgroupBarrier();
+
+    // Step 5a: Median3x3 of raw (18x18 -> [5..22]).
+    let c5_0 = tsrDivMod(lane, 18u, 3641u) + vec2<i32>(5);
+    let r5_0 = tsrStep5aPixel(c5_0.x, c5_0.y, minL, maxL);
+    let n5_1 = lane + 256u;
+    var c5_1 = vec2<i32>(0);
+    var r5_1 = vec2<u32>(0u);
+    if (n5_1 < 324u) {
+      c5_1 = tsrDivMod(n5_1, 18u, 3641u) + vec2<i32>(5);
+      r5_1 = tsrStep5aPixel(c5_1.x, c5_1.y, minL, maxL);
+    }
+    workgroupBarrier();
+    rejectTileA[u32(c5_0.y * 28 + c5_0.x)] = r5_0;
+    if (n5_1 < 324u) { rejectTileA[u32(c5_1.y * 28 + c5_1.x)] = r5_1; }
+    workgroupBarrier();
+
+    // Step 5b: MaxRGBMinA3x3 on 16x16 output core ([6..21]).
+    let measured = tsrStep5bPixel(coreLocal.x + 6, coreLocal.y + 6, minL, maxL);
+
+    if (passIdx == 0u) {
+      blend = measured;
+      var candidatePixel = false;
+      if (inside && params.resurrection.x != 0u && blend.rejection < 0.5) {
+        resurrection = tsrLoadIn(tsrResurrected, pixel);
+        if (resurrection.a >= 0.0) {
+          candidatePixel = true;
+          atomicOr(&rejectAnyResurrect, 1u);
+        }
+      }
+      workgroupBarrier();
+      if (lane == 0u) { rejectDoResurrect = atomicLoad(&rejectAnyResurrect); }
+      workgroupBarrier();
+      if (workgroupUniformLoad(&rejectDoResurrect) == 0u) { break; }
+
+      closer = tsrCooperativeCloser(groupOrigin, coreLocal, lane, candidatePixel);
+      if (lane == 0u) { atomicStore(&rejectAnyResurrect, 0u); }
+      workgroupBarrier();
+      if (closer) { atomicOr(&rejectAnyResurrect, 1u); }
+      workgroupBarrier();
+      if (lane == 0u) { rejectDoResurrect = atomicLoad(&rejectAnyResurrect); }
+      workgroupBarrier();
+      if (workgroupUniformLoad(&rejectDoResurrect) == 0u) { break; }
+    } else {
+      if (closer && measured.rejection - blend.rejection > 0.1) {
+        resurrect = true;
+        blend = measured;
+      }
+    }
+  }
+
+  let decOrigin = groupOrigin - vec2<i32>(1);
+  let dc0 = tsrDivMod(lane, 18u, 3641u);
+  rejectTileD[lane] = pack4x8unorm(vec4<f32>(tsrLoadIn(tsrDecimate, decOrigin + dc0).rg, 0.0, 0.0));
+  let dn1 = lane + 256u;
+  if (dn1 < 324u) {
+    let dc1 = tsrDivMod(dn1, 18u, 3641u);
+    rejectTileD[dn1] = pack4x8unorm(vec4<f32>(tsrLoadIn(tsrDecimate, decOrigin + dc1).rg, 0.0, 0.0));
+  }
+  workgroupBarrier();
+
+  if (!inside) { return; }
+  let input = tsrLoadIn(tsrInput, pixel).rgb;
+  let rawHistory = tsrLoadIn(tsrHistory, pixel);
+  let disoccluded = rawHistory.a < 0.5;
+  let historyRgb = select(rawHistory.rgb, resurrection.rgb, resurrect);
+  let rejection = blend.rejection;
+  let aliasingVisible = (atomicLoad(&rejectAlias[lane >> 5u]) & (1u << (lane & 31u))) != 0u;
+  let freshHistory = disoccluded && !resurrect;
+  let spatialAntiAlias = aliasingVisible && (rejection < 0.25 || freshHistory);
+  let ratio = params.inputSize.x / params.outputSize.x;
+  let theoric = 1.0 / (1.0 + TSR_HISTORY_SAMPLE_COUNT / (ratio * ratio));
+  let total = select(saturate(1.0 - rejection * 4.0), 1.0, disoccluded);
+  let blendFinal = max(max(theoric, 1.0 - rejection), total);
+  let exposedInput = tsrAddPerceptionAdd(tsrGcsToLinear(input));
+  let exposedHistory = tsrAddPerceptionAdd(tsrGcsToLinear(historyRgb));
+  let guide = tsrLinearToGcs(tsrRemovePerceptionAdd(
+    exposedInput * blendFinal - exposedHistory * (blendFinal - 1.0)));
+
+  let dx = coreLocal.x + 1;
+  let dy = coreLocal.y + 1;
+  let dr0 = (dy - 1) * 18;
+  let dr1 = dy * 18;
+  let dr2 = (dy + 1) * 18;
+  let centerDec = unpack4x8unorm(rejectTileD[u32(dr1 + dx)]);
+  let inputUncertainty = centerDec.r;
+  var historyUncertainty = select(centerDec.g, resurrection.a, resurrect);
+  historyUncertainty = min(historyUncertainty, unpack4x8unorm(rejectTileD[u32(dr0 + dx - 1)]).g);
+  historyUncertainty = min(historyUncertainty, unpack4x8unorm(rejectTileD[u32(dr0 + dx)]).g);
+  historyUncertainty = min(historyUncertainty, unpack4x8unorm(rejectTileD[u32(dr0 + dx + 1)]).g);
+  historyUncertainty = min(historyUncertainty, unpack4x8unorm(rejectTileD[u32(dr1 + dx - 1)]).g);
+  historyUncertainty = min(historyUncertainty, unpack4x8unorm(rejectTileD[u32(dr1 + dx + 1)]).g);
+  historyUncertainty = min(historyUncertainty, unpack4x8unorm(rejectTileD[u32(dr2 + dx - 1)]).g);
+  historyUncertainty = min(historyUncertainty, unpack4x8unorm(rejectTileD[u32(dr2 + dx)]).g);
+  historyUncertainty = min(historyUncertainty, unpack4x8unorm(rejectTileD[u32(dr2 + dx + 1)]).g);
+
+  let disableClamp = select(min(blend.clampBlend, min(inputUncertainty, historyUncertainty)), 0.0, freshHistory);
+  let increaseValidity = select(blend.clampBlend, 0.0, freshHistory);
+  let mask = (select(0.0, 1.0, spatialAntiAlias) + select(0.0, 2.0, resurrect)) * (1.0 / 255.0);
+  textureStore(guideOutput, pixel, vec4<f32>(guide, inputUncertainty));
+  textureStore(decisionOutput, pixel, vec4<f32>(rejection, disableClamp, 1.0 - increaseValidity, mask));
+}

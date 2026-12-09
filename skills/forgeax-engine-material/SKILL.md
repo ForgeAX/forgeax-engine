@@ -7,181 +7,19 @@ description: ForgeAX MaterialAsset authoring and visibility route. Use when crea
 
 [Simplified Chinese](SKILL.zh-CN.md)
 
-Optional River `transitionContinuity` uses the accepted end-spline position and
-actual current-generation Ocean coverage adjacency. Author finite meter reach
-and blend width; the complete shared triangle is closed inside the inner reach
-and upstream height is retained outside support. The derived support includes
-adjacent ordinary patches of the same River and shares its target wave row,
-without changing their material. Source flow/depth remain
-native/query-owned. WaterMesh v8 keeps a 96-byte record and adds a `WCN1` numeric
-support offset in byte 92; vertex and fragment share its original-grid policy.
-Use `material-pack-cooker/7` to recook. Compiled publications use `material-cook/5`.
-GPU traversal, independent Baked depth, custom deformation and independent
-advanced displacement are outside this initial continuity contract. See the
-[owning Water contract](../../packages/water/README.md#optional-terminal-surface-continuity)
-and execute the nearest production Dawn gate before claiming pixels accepted.
+## Quick start: author, cook, load
 
-## Contract index
+Author a `MaterialAsset` (`kind: 'material'`, optional `parent`, `values`), configure the pack index (`assets.configurePackIndex('/pack-index.json')`), load by GUID (`await assets.load(materialGuid, 'material')`), bind the returned handle to `MeshRenderer.materials`, and release the caller reference after binding. See the compiled example in [`material-assets.ts`](../../packages/engine/examples/material-assets.ts).
 
-## Water Material Entry
+For a quick visible surface, projects mounting Engine Content (`assetLibraries`) can load `EngineContent.materials.default` (Standard material with a mipmapped checker base color) or any `EngineContent.meshes.*` mesh. For water materials (lakes, rivers, oceans, foam), see [`forgeax-engine-water`](../forgeax-engine-water/SKILL.md).
 
-For a new open ocean, choose Engine Content's `ocean-surf` and
-`ocean-surf-lod` materials for the Ocean and Ocean LOD slots. The preset
-uses the runtime-generated `surf-foam` texture and analytic crest foam
-persistence. Existing Ocean materials retain their established asset identities.
+## Mental model
 
-For coast integration, use the [R8 entry](../../apps/water/r8-integration-acceptance/README.md).
-For missing water after Mesh storage changes, inspect actual WaterInfo work and
-the accepted immutable dependency. Runtime attribute arrays are layout declarations;
-Water consumers read canonical position/color windows from the Water snapshot
-owner. Keep the R8 Browser surface gate in ordinary CI: real Pack publication,
-sixty completed frames, current WaterInfo/draw receipts and ocean pixels.
-For shared material publication programs, preserve the complete Pack-owned
-compiler context key; identical artifact bytes do not identify a pipeline selection.
-Capability support does not establish an assembled branch or reference parity.
-Keep Q0, appearance replacements and optional R6 simulation independent; missing
-contact foam does not authorize a replacement mesh or enabling another branch.
-For WaterMesh source revisions, an unchanged Body can appear in both retained
-and current WaterInfo targets. Material binding must resolve its accepted draw
-key to the complete cohort; Body identity alone does not select an instance range.
-Accept a mode only when completed receipts agree with its current Body/Zone,
-WaterInfo, mesh and graph generations. Read current Renderer state separately
-from the last submitted inspection, and preserve failed recovery attempts.
-River spline edits require a complete re-cooked geometry closure; replace the
-accepted payload through Assets rather than patching cooked spline fields.
-For a mounted source-owned River, a saved collision disable or re-enable must
-commit with its matching Native receipt; a failed empty retirement preserves the
-accepted Water source and collision so the same saved change can retry. A
-material/source-version rebind retains the existing Bake and Native receipt
-when collision geometry and the full Scene matrix are unchanged. Replacing the
-River with another Water Body kind requires unmounting it, waiting for Native
-source retirement, then mounting the replacement.
+The recovery route is structured error inspection followed by source or cook repair; it keeps one material surface.
 
-For shallow and spectral simulation work, start with the
-[Water owner entry](../../packages/water/README.md#advanced-simulation-entry).
-The opt-in `mode-projected-gravity/1` World OceanPatch uses its `materialGrid`,
-`materialNormal`, `foam` and `mapping` through the additive shallow material
-slots. Its mapping marks residual-only input: preserve Terrain depth and Body
-flow. Its uniform linear-wave depth is not a Terrain sample. Qualify the actual
-domain, grid, slabs, depth, velocity and time configuration.
-Select the saved `WaterShallowCollider.dispersiveMotion` source role explicitly:
-full displacement for entry objects, surface transport for floating hull motion.
-Surface transport exports water from the current submerged union's facing boundary
-using native horizontal velocity. Its conservative flux drives bow and side waves;
-stern retreat and passive buoyancy heave are not entry waves. Prove source location,
-two-sided propagation and stopped decay, not merely nonzero height or foam. Native receiver identity excludes
-only its own source from buoyancy; preserve the complete visual field and external
-entry waves. Read the Scene source contract and prove actual default-scene idle,
-entry and sailing behavior; source-off controls cannot establish that acceptance.
-For an exaggerated entry diagnostic, author the finite nonnegative recipe
-`entryWaveMultiplier` (default 1). It scales the full-displacement source in both
-visible waves and external buoyancy fields, independently of sailing transport.
-Do not replace it with a material-only height or normal gain when testing forces.
-For stronger sailing waves, author the independent finite nonnegative recipe
-`surfaceTransportMultiplier` (default 1). It scales conservative bow/side transport
-in visible and external receiver fields before evolution. Preserve source velocity,
-geometry and stopped decay when comparing gains; foam is a separate emitted history.
-Local free waves dissipate in the owning Engine solver, including receiver fields.
-For a localized momentum input, use `OceanPatch.enqueueWaveImpulse` with world
-XZ, cell-resolved radius, signed vertical velocity and native time. The same
-gravity field owns displacement, normal and foam; the impulse has zero net
-volume. The author owns incident-energy calibration. A `sourceReceiver` keeps
-that input out of its own buoyancy while preserving other receivers. Complete
-submission consumes queued inputs; discard/pause retains them and reset clears
-them. Read the Water contract and validate actual propagation with background
-waves present. This linear input does not imply a nonlinear impact solver.
-The optional positive `waveDampingPerSecond` defaults to 0.35/s; scene recipes
-may tune the rate. It attenuates nonzero Fourier modes by elapsed time while
-conserving mean displaced water. Foam has separate coverage decay, and surviving
-slopes may emit fresh foam; diagnose both wave energy and emission before tuning
-lifetimes. Background Gerstner crest foam is independent: inspect the submitted
-compression minimum/range against the actual wave distribution before changing
-material power/boost or local-wave foam.
-Cold GPU preparation must retain the latest visual-probe contact state, not
-accumulate every stationary native step into the pending foam queue. Preserve
-held-frame samples, source acknowledgements and discrete Physics entry events.
-An enabled explicit hull contact-probe source takes precedence over implicit
-pontoon foam for the same native root/generation. Preserve pontoon forces and
-the geometry-driven wave field; roots without probes retain their foam fallback.
-Shared contact and residual-wave foam supply bounded coverage. Their material
-response retains the authored foam texture's gaps and stays bounded by that
-coverage before material amount/depth fade. Legacy height power and boost belong
-only to the legacy response; do not tune a demo to compensate for mixed semantics.
-Use ordinary loaded `water-advanced` recipes: a mounted Body owns shallow
-simulation and one World owns OceanPatch. Bind their output names through
-`renderFeatureTextureSource` in material texture values, with independent
-`waterShallowSimulation`/`waterOceanPatch` static switches. River Bake publishes
-ordinary Pack recipe/texture outputs before the current Body accepts its query
-grid. A texture preview or stage name does not prove completed GPU bytes;
-use the [R7 project](../../apps/water/r7-advanced-shallow-bake-fft/README.md) for
-the built-in defaults, authored configuration and supported simulation inputs.
-Bind shallow `materialGrid`/`materialNormal` frame atlases and 2x2 Mapping
-(current row 0, previous row 1). Atlas halves contain current then previous;
-canonical RTs and stage captures retain their original dimensions. Deformation
-clamps within each frame before its atlas offset. Render owns GPU history
-copies and reset seeding. WaterBody Fade uses explicit `startFadeSeconds` in
-the depth solver; it is not a material fade or a River stage.
+`MaterialAsset` owns `passes`, `parameters`, `values`, and optional `parent`. The root owns the effective contract. A child inherits the root and supplies only its changed values. A texture value is structured (`{ texture, sampler, coordinates: { set, transform: { offset, scale, rotation } } }` — see [`material-assets.ts`](../../packages/engine/examples/material-assets.ts)).
 
-For geometry-driven visual detail, use only the `configurationVersion: 2`
-`mode-projected-gravity/1` recipe with its required closed
-`visualNormalDetailFft` block; include that block's noise GUID in the ordinary
-recipe `textureGuids` closure. Bind the same-World `visualNormal` output to the
-visible River material's `NormalDetailTex`, using world XZ projection with its
-authored `WPOWaveScale` and `BakedWaterSimSize` mapping. RGB is signed +Y-up
-normal data and A is raw visual height. Keep both channels out of CPU queries,
-WaterInfo, foam, collision and buoyancy. Follow the [Water owner contract](../../packages/water/README.md#advanced-simulation-entry), and require a submitted visible-draw receipt and paired pixels for runtime acceptance.
-
-For R4 foam, inspect actual `meshMaterialBindings[].waterFoamInputs` to pair
-accepted static-map GUID/versions and effective material switches with the
-view graph's reflected FoamRT consumer and initializer. Static BeachFoam maps,
-optional fluid RT and Baked refs are independent inputs. Disabling an R6
-producer retains the default no-simulation semantic target and static maps.
-Use `foamVelocityMPerSec` for authored foam-detail advection; keep simulation
-coverage and history coordinates anchored to their producer. For local Shallow
-fluid over terrain, configuration version `2` emits free-surface displacement
-and retains signed compression. Version `1` preserves legacy kernel semantics.
-
-Use the mounted Engine Content `EngineContent.water.materials` GUIDs or author
-ordinary root/child assets with `buildWaterMaterialFamily`; Body slots and the
-independent deformation/system-input contracts are in the
-[Water README](../../packages/water/README.md#material-family). Standard,
-single-layer-medium and single-layer-water Forward Surfaces are compatible
-Body routes. Deformation is optional and never inferred from a shader name.
-Keep shared-root and one-Body child edits in the existing Asset publication
-owner; a failed replacement must retain its complete accepted closure.
-Generated River/Lake/Ocean static meshes consume the Body LOD slot through
-ordinary mesh defaults. WaterMesh and Custom overrides consume surface routes;
-Body fixed fallback depth belongs to the Body payload, not material values.
-Water data-source switches are static material choices: Baked data availability
-never enables `waterBakedSimulation`. Fixed velocity, height and depth have
-independent switches; a no-Info surface velocity otherwise consumes its real
-vertex flow. Generated River LOD meshes carry that flow through the ordinary
-color stream and material color variant.
-`waterVertexMapping` independently selects vertex height mapping; it defaults
-to true and does not disable fragment WaterInfo/Baked reads or waves. Stock
-Custom/LODs/far/HLOD disable mapping. `waterDynamicBoundsClip` defaults to false
-for arbitrary roots; the stock root/three native LODs enable it while
-Custom/far/HLOD bypass it. Keep these authored choices independent and re-cook
-with the current producer; never infer them from a family name.
-River flow normals use `riverNormalTilingM`; Ocean BeachFoam uses independent
-`foamTilingM`. Preserve both fields on River-to-Ocean materials.
-Transition masking uses the ordinary inherited
-`waveVelocityMaskThresholdMPerSec` value, default `1 m/s`; the selected default
-deformation requires its `f32` declaration. Vertex-flow fallback additionally
-requires `maximumFlowVelocityMPerSec: f32` unless fixed/Baked velocity wins.
-Repair the named field on a structured cook rejection and re-cook.
-Stock Water recomputes complete Gerstner normals per fragment. The source Body
-owns height/depth/velocity; a transition target owns wave phase/time/range.
-Far Ocean tiles retain the owning Ocean's original baseHeightM - maxWaveHeightM
-placement. Keep explicit saved levels and conservative culling bounds independent;
-view-window selection must not introduce automatic mean-plane placement.
-Phase and depth exclude WPO, while pixel transition velocity uses post-WPO
-position. Custom deformation normals remain authoritative.
-Custom defaults select fixed height/depth and vertex velocity; fullscreen
-underwater's vertex fallback decodes the actual white post-process VertexColor.
-Ocean foam uses the Content 3D volume and a RenderGraph-owned FoamRT, never a
-static replacement texture. See the Water README for no-simulation target
-initialization, channel values and resource lifetime.
+The coordinate set and transform remain attached to the named texture slot (`coordinates`), consumed consistently by glTF import, Pack cook, runtime extract, and built-in PBR shaders.
 
 ## Lighting asset entry points
 
@@ -458,23 +296,17 @@ matches Unreal's path-traced balance, and leave out its GGX back-scatter peak (r
 3. The layer is Forward-only; expect it in Forward only, absent from a Deferred GBuffer. Authored alias roots currently
    draw on the per-entity CPU lane and compile out clustered and rect-area lights (render README
    §Diffuse transmission); budget dense foliage accordingly.
-4. Verify with the back-lit falsifier pattern in `apps/hello/foliage-transmission` (opaque control
-   stays dark, factor 0 must fail), its white furnace (factors 0, 0.5, 1 match the opaque white
-   control; `FALSIFY=additive` must fail), and its RHI Debug browser smoke, which checks the bound pipeline's
-   module and 68/69 bindings.
 
 A glTF source carrying the extension imports through the same fields; out-of-range values fail as
 `gltf-material-physical-invalid`.
 
 ## Preintegrated skin
 
-Use `Materials.surface({ shadingModel: 'preintegrated-skin', baseColorTexture, normalTexture, baseColor: [1, 1, 1, 1], subsurfaceColor: [0.8, 0.32, 0.18], subsurfaceOpacity: 0.35 })` for local colored scattering at the light terminator. Forward and Deferred evaluate each direct light. A linear zero scattering color restores Default Lit. Opacity of 1 selects the flat row of the transfer table. A custom Surface can paint both inputs through its `subsurface` RGBA multiplier. Run `pnpm --dir apps/preview dev:skin-study` for the matched-light scan and in-place model selector.
+Use `Materials.surface({ shadingModel: 'preintegrated-skin', baseColorTexture, normalTexture, baseColor: [1, 1, 1, 1], subsurfaceColor: [0.8, 0.32, 0.18], subsurfaceOpacity: 0.35 })` for local colored scattering at the light terminator. Forward and Deferred evaluate each direct light. A linear zero scattering color restores Default Lit. Opacity of 1 selects the flat row of the transfer table. A custom Surface can paint both inputs through its `subsurface` RGBA multiplier.
 
 ## Subsurface Profile skin
 
-Use `Materials.surface({ shadingModel: 'subsurface-profile', baseColor: [1, 1, 1, 1], baseColorTexture, normalTexture })` for opaque skin. Select a single-sample Deferred camera. The default tissue profile uses scene metres and RGB mean free paths in millimetres. A shared `subsurface-profile` asset supplies `surfaceAlbedo` and `meanFreePathMm`; bind its GUID through `profile`. Instances can override the GUID. A linear red-channel `scatterMaskTexture` multiplies `scatterMask`. Pixels at or below 0.10 use ordinary lighting.
-
-Run `pnpm --dir apps/preview dev:shading-models` and open `/?shadingModel=head-profile` or `/?shadingModel=head-off`. Use identical `distance=near|far` and `quality=low|high` for matched comparisons. Inspect the material's resolved tissue parameters, the GBuffer model and mask, the separated diffuse target, and `fs_subsurface` in a frame capture. [Render contract](../../packages/render/README.md#subsurface-profile)
+Use `Materials.surface({ shadingModel: 'subsurface-profile', baseColor: [1, 1, 1, 1], baseColorTexture, normalTexture })` for opaque skin. Select a single-sample Deferred camera. The default tissue profile uses scene metres and RGB mean free paths in millimetres. A shared `subsurface-profile` asset supplies `surfaceAlbedo` and `meanFreePathMm`; bind its GUID through `profile`. Instances can override the GUID. A linear red-channel `scatterMaskTexture` multiplies `scatterMask`. Pixels at or below 0.10 use ordinary lighting. See [Render contract](../../packages/render/README.md#subsurface-profile).
 
 ## Projection and non-PBR materials
 
@@ -499,8 +331,7 @@ channel: an RG-only normal texture (`rg8unorm`, `bc5-rg-unorm`, `eac-rg11unorm`,
 Basis RG) fails readiness with `asset-invalid-value`
 (`detail.reason: 'normal-texture-lacks-blue'`); keep RG normals in tangent space. Neither reaches the ray reference
 (`ray-material-unsupported`). Matcap and Normal are unlit: no lights, no
-shadow receipt. Evidence and falsifiers live in `apps/hello/material-projection`
-(render README §Projection and the non-PBR material family).
+shadow receipt. See [`packages/render/README.md`](../../packages/render/README.md) (Projection and the non-PBR material family).
 
 ## Order-independent transparency
 
@@ -524,29 +355,7 @@ The result has exact coverage and a depth-weighted average color. It is not
 the exact over-operator for overlapping layers. See the
 [OIT section](../../packages/render/README.md#order-independent-transparency).
 
-## Mental model
-
-The recovery route is structured error inspection followed by source or cook
-repair; it keeps one material surface.
-
-`MaterialAsset` owns `passes`, `parameters`, `values`, and optional `parent`.
-The root owns the effective contract. A child inherits the root and supplies
-only its changed values. A texture value is structured:
-
-```ts
-{
-  texture: textureGuid,
-  sampler: samplerGuid,
-  coordinates: {
-    set: 1,
-    transform: { offset: [0.1, 0.2], scale: [2, 2], rotation: 0.25 },
-  },
-}
-```
-
-The coordinate set and transform remain attached to the named texture slot.
-The glTF bridge, pack cook, runtime extract, and built-in PBR shader consume
-that same data.
+## External textures, video and PBR specular behavior
 
 For a render target or reflection probe, the material consumes the public
 `RenderTargetTextureSource` projection produced by the Renderer. The source is
@@ -594,31 +403,6 @@ Specular IBL also compensates multiple scattering, so rough metal keeps its
 energy: in a uniform environment a white metal matches the sky at every
 roughness. Do not brighten rough metals with a higher `baseColor`, `intensity`,
 or an emissive term to offset split-sum darkening; that loss no longer exists.
-
-## Author, cook, load
-
-```ts
-const material: MaterialAsset = {
-  kind: 'material',
-  parent: parentGuid,
-  values: { baseColor: [0.2, 0.55, 0.95, 1] },
-};
-
-assets.configurePackIndex('/pack-index.json');
-const loaded = await assets.load(materialGuid, 'material');
-if (!loaded.ok) {
-  report(loaded.error.code, loaded.error.detail, loaded.error.hint);
-  return;
-}
-const handle = loaded.value;
-// Bind directly to MeshRenderer.materials; release the caller reference after binding.
-```
-
-For a quick visible surface, a project that mounts Engine Content
-(`assetLibraries`) can load `EngineContent.materials.default` — a Standard
-material with a mipmapped checker base color — or any `EngineContent.meshes.*`
-mesh, whose `Default` slot already defaults to that material. Author a project
-material with `parent` set to it to override values.
 
 For a custom module, put `passes[].program.module` in the root contract. The
 shader build publishes the module; the material cook publishes the record and
@@ -689,15 +473,7 @@ engine resource.
 
 ## Visibility is a render boundary, not a material field
 
-Quick start: author `Visibility` through ECS, inspect its effective state from
-the render package, and leave `MaterialAsset` unchanged:
-
-```ts
-import { Visibility, VisibilityStateValue, resolveVisibility } from '@forgeax/engine/render';
-
-world.spawn({ component: Visibility, data: { state: VisibilityStateValue.hidden } }).unwrap();
-const snapshot = resolveVisibility(world);
-```
+Quick start: author `Visibility` (`VisibilityStateValue.hidden` / `visible` from `@forgeax/engine/render`) through ECS, inspect its effective state via `resolveVisibility(world)`, and leave `MaterialAsset` unchanged (see [`material-assets.ts`](../../packages/engine/examples/material-assets.ts)).
 
 | Question | Authority | Recovery |
 |:--|:--|:--|
@@ -745,7 +521,7 @@ Emissive is scene-linear and passes through exposure and the tone curve: under
 ACES, large emissive surfaces above about 1.5 clip toward white and lose hue;
 use 0.8-1.5 for panels and windows and 3-10 only for small bloom sources.
 Glow meshes (beams, light pillars) add light: emission-only Surface (`return surfaceEmissionOnly(input, color, opacity)` from `forgeax_material::surface_v1`: the template still lights an additive Surface, the helper zeroes sun Fresnel glare and sky reflection), `one / one`
-colour blend, `zero / one` alpha (`ADDITIVE_BLEND` from `@forgeax/engine-render/authoring`, UE `BLEND_Additive`; `Materials.unlit(color, { blendMode: 'additive' })` also turns off depth writes, uses the Transparent queue and premultiplies colour by opacity), peak under the bloom threshold, `renderState.fog: false` to skip scene fog (any forward draw; deferred opaque still fogs), alpha fading with
+colour blend, `zero / one` alpha (`ADDITIVE_BLEND` from `@forgeax/engine/render/authoring`, UE `BLEND_Additive`; `Materials.unlit(color, { blendMode: 'additive' })` also turns off depth writes, uses the Transparent queue and premultiplies colour by opacity), peak under the bloom threshold, `renderState.fog: false` to skip scene fog (any forward draw; deferred opaque still fogs), alpha fading with
 height on an open tapered mesh.
 
 A Surface defines material properties only; it gets no sun, sky or camera. For a sea use the stock `model: 'single-layer-medium'` (sun glint, Skylight environment reflection, fog; render README "Sea sun and sky").
@@ -757,16 +533,6 @@ outside the frustum. The default spot has a 60-degree outer and 0-degree inner
 half-angle (falloff across the whole cone); `outerConeDeg` alone narrows it.
 Equal angles give a hard cone; they are valid with shadows on or off and use a defined hard step in
 surface and volume shaders. Spot shadow farPlane remains its own range.
-
-## Capture faces
-
-Which Features record into capture faces (planar mirror now; probe and cube are
-a follow-up) is set per Feature by `RenderFeature.capture`: `'display-only'`
-(default), `'all'`, or `{ faces: ['planar' | 'probe' | 'cube'] }`. GPU particles
-declare `'all'`: they draw again in each recorded face, costing one extra
-particle draw per face at the face resolution. Opt out with
-`createGpuParticleFeature({ capture: 'display-only' })`. Post effects stay
-display-only. See `packages/vfx-render/README.md`.
 
 ## Water caustics
 

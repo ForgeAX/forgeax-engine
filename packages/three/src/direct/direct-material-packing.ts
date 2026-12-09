@@ -30,6 +30,9 @@ export interface DirectMaterialEntry extends ExtractedMaterialProps {
   materialId: MaterialId;
   skinned: boolean;
   queue: number;
+  samplerKey?: string | undefined;
+  canDiscard?: boolean | undefined;
+  tslCanDiscard?: boolean | undefined;
   samplerId?: SamplerId | undefined;
   textures: MaterialTextures;
   flipYMap?: boolean | undefined;
@@ -111,6 +114,7 @@ export interface ExtractedMaterialProps {
   anisotropy: number;
   anisotropyRotation: number;
   specularIntensity: number;
+  specularColor: [number, number, number];
   alphaCutoff: number;
   normalScale: number;
   normalScaleY: number;
@@ -289,6 +293,7 @@ function isLambertMaterial(m: ThreeMaterialLike): boolean {
 
 function extractPhysicalSurfaceProps(m: ThreeMaterialLike, isLambert: boolean) {
   const sheenCol = m.sheenColor;
+  const specCol = m.specularColor;
   return {
     roughness: isLambert ? 1.0 : (m.roughness ?? 0.5),
     metallic: isLambert ? 0.0 : (m.metalness ?? 0.0),
@@ -306,6 +311,11 @@ function extractPhysicalSurfaceProps(m: ThreeMaterialLike, isLambert: boolean) {
     anisotropy: m.anisotropy ?? 0.0,
     anisotropyRotation: m.anisotropyRotation ?? 0.0,
     specularIntensity: isLambert ? 0.0 : (m.specularIntensity ?? 1.0),
+    specularColor: (specCol !== undefined ? [specCol.r, specCol.g, specCol.b] : [1, 1, 1]) as [
+      number,
+      number,
+      number,
+    ],
   };
 }
 
@@ -414,6 +424,7 @@ export type ThreeMaterialLike = Material & {
   anisotropy?: number;
   anisotropyRotation?: number;
   specularIntensity?: number;
+  specularColor?: Color;
   specularIntensityMap?: Texture | null;
   alphaMap?: Texture | null;
   matcap?: Texture | null;
@@ -742,6 +753,13 @@ function existingMaterialSpecularAndNormalScalarsMatch(
   m: ThreeMaterialLike,
   isLambert: boolean,
 ): boolean {
+  const spc = m.specularColor;
+  const espc = existing.specularColor;
+  if (spc !== undefined) {
+    if (espc[0] !== spc.r || espc[1] !== spc.g || espc[2] !== spc.b) return false;
+  } else if (espc[0] !== 1 || espc[1] !== 1 || espc[2] !== 1) {
+    return false;
+  }
   if (
     existing.anisotropy !== (m.anisotropy ?? 0.0) ||
     existing.anisotropyRotation !== (m.anisotropyRotation ?? 0.0) ||

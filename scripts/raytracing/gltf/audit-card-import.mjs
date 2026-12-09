@@ -20,7 +20,7 @@ import { createRuntimePackPublication } from '../../../packages/pack/dist/runtim
 import {
   createShaderModuleImmediate,
   rhi as nullRhi,
-} from '../../../packages/rhi-null/dist/index.mjs';
+} from '../../../packages/rhi-debug/dist/null-adapter/index.mjs';
 import { defaultAssetDecoderContributions } from '../../../packages/runtime/dist/index.mjs';
 import { ShaderRegistry } from '../../../packages/shader/dist/index.mjs';
 import { createMaterialPackCooker } from '../../../packages/shader-compiler/dist/index.mjs';

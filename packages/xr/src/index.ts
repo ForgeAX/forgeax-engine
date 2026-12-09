@@ -1,0 +1,128 @@
+export {
+  createXrStereoCameraPair,
+  syncXrStereoCameras,
+  type XrEyeCameraOutputMutable,
+  type XrStereoCameraPairMutable,
+  XrUiPaintScheduler,
+} from './camera-ui-sync.js';
+export {
+  XR_FRAME_RESOURCE_KEY,
+  XR_SESSION_RESOURCE_KEY,
+  XR_TRANSPORT_RESOURCE_KEY,
+  type XrCapabilities,
+  XrController,
+  type XrControllerData,
+  XrHand,
+  type XrHandData,
+  type XrHandSide,
+  XrHandValue,
+  type XrHapticsIntent,
+  XrHead,
+  type XrHeadData,
+  XrOrigin,
+  type XrOriginData,
+  XrPoseSpaceValue,
+  type XrReferenceSpace,
+  type XrSessionResource,
+  type XrTransport,
+  XrUiPanel,
+  type XrUiPanelData,
+  XrUiPanelModeValue,
+} from './components.js';
+export { type XrError, type XrErrorCode, xrErr } from './errors.js';
+export {
+  createFxr1FrameState,
+  decodeFxr1Frame,
+  encodeFxr1Frame,
+  encodeFxs1Submit,
+  FXR1_CONTROLLER_ACTIVE,
+  FXR1_CONTROLLER_AIM_VALID,
+  FXR1_CONTROLLER_GRIP_VALID,
+  FXR1_FLAG_LEFT_HAND_TRACKED,
+  FXR1_FLAG_REF_SPACE_RESET,
+  FXR1_FLAG_RIGHT_HAND_TRACKED,
+  FXR1_FLAG_SHOULD_RENDER,
+  FXR1_FLAG_VIEWS_VALID,
+  FXR1_HEADER_AND_BODY_BYTES,
+  FXR1_MAGIC,
+  FXR1_TOTAL_BYTES,
+  FXR1_VERSION,
+  FXS1_FLAG_ALPHA_BLEND,
+  FXS1_FLAG_SUBMIT_DEPTH,
+  FXS1_HEADER_BYTES,
+  FXS1_MAGIC,
+  FXS1_UI_LAYER_STRIDE_BYTES,
+  FXS1_VERSION,
+  type Fxr1FrameState,
+  type Fxs1SubmitDesc,
+  type Fxs1UiQuadLayerDesc,
+  XR_HAND_JOINT_COUNT,
+  type XrControllerStateMutable,
+  type XrEyeViewMutable,
+  type XrPoseMutable,
+  type XrSessionState,
+  xrSessionStateFromU32,
+  xrSessionStateToU32,
+} from './fxr1.js';
+export {
+  stepXrGrabInteraction,
+  XrGrabbable,
+  type XrGrabbableData,
+  type XrGrabEventLog,
+  type XrGrabReleaseEvent,
+  XrGrabTracker,
+} from './grab.js';
+export {
+  evaluateHandPinch,
+  setFxr1HandJoint,
+  stepXrHandPinchGrab,
+  XrHandJointIndex,
+  type XrHandPinchState,
+  XrHandPinchTracker,
+} from './hand-tracking.js';
+export {
+  applySnapTurnToXrOrigin,
+  applyTeleportToXrOrigin,
+  sampleParabolicTeleportArc,
+  type XrParabolicArcOptions,
+  type XrTeleportHit,
+} from './locomotion.js';
+export {
+  type MockXrHapticsRecord,
+  MockXrTransport,
+  type MockXrTransportOptions,
+} from './mock-transport.js';
+export {
+  setXrEnvironmentBlendMode,
+  spawnXrSpatialSurfaceEntity,
+  type XrEnvironmentBlendMode,
+  type XrSpatialAnchorRecord,
+  XrSpatialAnchorStore,
+  XrSpatialMesh,
+  type XrSpatialMeshData,
+  type XrSpatialPlaneDesc,
+  type XrSpatialSurfaceKind,
+  XrSpatialSurfaceKindValue,
+} from './mr.js';
+export {
+  createNativeXrTransport,
+  type ForgeaxNativeXrHost,
+  NativeXrTransport,
+  type NativeXrTransportOptions,
+} from './native-transport.js';
+export {
+  intersectRayXrUiPanel,
+  type XrRay3,
+  type XrUiPanelHitTarget,
+  type XrUiPanelRayHit,
+} from './ray-ui.js';
+export { createXrPlugin, type XrWorldPlugin } from './systems.js';
+export {
+  computeIso9241Throughput,
+  type FittsLawTrial,
+  type Iso9241Summary,
+  stepXrUiPointerRouting,
+  type XrUiPointerEvent,
+  type XrUiPointerEventKind,
+  XrUiPointerTracker,
+} from './ui-interaction.js';

@@ -7,9 +7,8 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -136,14 +135,9 @@ export async function verifyReverseZ(
     const finalColorId = final?.attachments?.colorViewHandleIds[0];
     if (!final || !finalColorId) throw new Error('missing final output work');
     const replayFrame = async (source: typeof tape) => {
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (
-        await adapter.requestDevice(replayDeviceRequest(source, adapter.features, adapter.limits))
-      ).unwrap();
-      const replayWork = observeReplaySubmissions(device);
-      const replay = (
-        await openReplay(source, { device, createShaderModule: webgpu.createShaderModule })
-      ).unwrap();
+      const device = (await requestReplayBackend(source, navigator.gpu)).unwrap();
+      const replayWork = observeReplaySubmissions(device.gpuDevice);
+      const replay = (await openReplay(source, device)).unwrap();
       try {
         const inspected = describeReplayWork(last);
         const reads = (

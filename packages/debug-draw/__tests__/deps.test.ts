@@ -19,10 +19,7 @@ describe('package dependency closure (AC-02)', () => {
   it('depends only on the low-level vocabulary', () => {
     const deps = readPkgDeps();
     const forgeaxDeps = deps.filter((d) => d.startsWith('@forgeax/'));
-    expect(forgeaxDeps).toHaveLength(3);
-    expect(forgeaxDeps).toContain('@forgeax/engine-rhi');
-    expect(forgeaxDeps).toContain('@forgeax/engine-math');
-    expect(forgeaxDeps).toContain('@forgeax/engine-types');
+    expect(forgeaxDeps).toEqual(['@forgeax/engine-math']);
   });
 
   it('does not depend on engine-ecs, engine-runtime, engine-render, engine-render-graph, or engine-shader', () => {

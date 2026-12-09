@@ -10,7 +10,6 @@ import {
   type ShaderProgramId,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
-import { RAY_QUERY_BACKEND_UNSUPPORTED, type RhiCaps } from '@forgeax/engine-rhi';
 import { describe, expect, it } from 'vitest';
 import { freezeRenderProfile, validateRenderProfile } from '../../assembly/renderer-profile';
 import { Camera, perspective } from '../../components/camera';
@@ -31,7 +30,6 @@ interface MockKernelTracker {
 function createMockKernel(options: {
   readonly backendKind: RenderKernelExecutionTarget['backendKind'];
   readonly supportsSceneAccel?: boolean | undefined;
-  readonly caps?: Readonly<RhiCaps> | undefined;
 }): { readonly kernel: RenderKernelExecutionTarget; readonly tracker: MockKernelTracker } {
   const tracker: MockKernelTracker = {
     registeredShaders: [],
@@ -78,7 +76,6 @@ function createMockKernel(options: {
     ...(options.supportsSceneAccel === undefined
       ? {}
       : { supportsSceneAccel: options.supportsSceneAccel }),
-    ...(options.caps === undefined ? {} : { caps: options.caps }),
     assets,
     beginFrame: (_frameId, _w, _h) => {
       recorder.reset();
@@ -97,21 +94,6 @@ function createMockKernel(options: {
   };
 
   return { kernel, tracker };
-}
-
-function makeCaps(
-  rayQuery: RhiCaps['rayQuery'],
-  backendKind: RhiCaps['backendKind'] = 'webgpu',
-): RhiCaps {
-  return {
-    backendKind,
-    compute: true,
-    storageBuffer: true,
-    indirectDraw: true,
-    timestampQuery: false,
-    rgba16floatRenderable: true,
-    rayQuery,
-  } as unknown as RhiCaps;
 }
 
 function createBasicWorld(): World {
@@ -220,15 +202,42 @@ describe('StandardProfile.gi validation, freezing, and quality scaling', () => {
       shading: 'high',
     });
     expect(low.gi).toMatchObject({ mode: 'lumen-hwrt', raysPerProbe: 1 });
+
+    const off = renderProfileForQuality(profile, {
+      resolution: 'high',
+      shadows: 'high',
+      ambientOcclusion: 'high',
+      reflections: 'high',
+      globalIllumination: 'off',
+      volumetrics: 'high',
+      textures: 'high',
+      shading: 'high',
+    });
+    expect(off.gi).toEqual({ mode: 'off' });
+
+    const restored = renderProfileForQuality(profile, {
+      resolution: 'high',
+      shadows: 'high',
+      ambientOcclusion: 'high',
+      reflections: 'high',
+      globalIllumination: 'high',
+      volumetrics: 'high',
+      textures: 'high',
+      shading: 'high',
+    });
+    expect(restored.gi).toMatchObject({
+      mode: 'lumen-hwrt',
+      gather: 'screen-probe',
+      raysPerProbe: 4,
+    });
   });
 });
 
 describe('resolveKernelHwrtCapability', () => {
-  it('reports exact closed fallback reasons across WebGPU, WebGL2, native no-feature, no-TLAS, and HWRT-capable kernels', () => {
+  it('reports exact closed fallback reasons across WebGPU, WebGL2, native no-feature and HWRT-capable kernels', () => {
     const webgpu = createMockKernel({
-      backendKind: 'rust-wasm-rhi',
+      backendKind: 'rust-wgpu-wasm',
       supportsSceneAccel: false,
-      caps: makeCaps(RAY_QUERY_BACKEND_UNSUPPORTED, 'webgpu'),
     });
     expect(resolveKernelHwrtCapability(webgpu.kernel)).toEqual({
       supported: false,
@@ -238,40 +247,10 @@ describe('resolveKernelHwrtCapability', () => {
     const webgl2 = createMockKernel({
       backendKind: 'rust-wgpu-wasm',
       supportsSceneAccel: false,
-      caps: makeCaps(RAY_QUERY_BACKEND_UNSUPPORTED, 'wgpu-webgl2'),
     });
     expect(resolveKernelHwrtCapability(webgl2.kernel)).toEqual({
       supported: false,
       reason: 'backend-has-no-ray-query',
-    });
-
-    const adapterNoRq = createMockKernel({
-      backendKind: 'rust-wasm-rhi',
-      supportsSceneAccel: false,
-      caps: makeCaps({ supported: false, reason: 'adapter-lacks-feature' }, 'webgpu'),
-    });
-    expect(resolveKernelHwrtCapability(adapterNoRq.kernel)).toEqual({
-      supported: false,
-      reason: 'adapter-lacks-feature',
-    });
-
-    const rqNoTlas = createMockKernel({
-      backendKind: 'rust-wasm-rhi',
-      supportsSceneAccel: false,
-      caps: makeCaps(
-        {
-          supported: true,
-          maxBlasGeometryCount: 16,
-          maxBlasPrimitiveCount: 100_000,
-          maxTlasInstanceCount: 1024,
-          maxAccelerationStructuresPerShaderStage: 1,
-        },
-        'webgpu',
-      ),
-    });
-    expect(resolveKernelHwrtCapability(rqNoTlas.kernel)).toEqual({
-      supported: false,
-      reason: 'native-tlas-unavailable',
     });
 
     const nativeNoFeature = createMockKernel({
@@ -294,9 +273,8 @@ describe('resolveKernelHwrtCapability', () => {
 describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
   it('falls back honestly to off on no-HWRT backends without compiling ray-query shaders', () => {
     const { kernel, tracker } = createMockKernel({
-      backendKind: 'rust-wasm-rhi',
+      backendKind: 'rust-wgpu-wasm',
       supportsSceneAccel: false,
-      caps: makeCaps(RAY_QUERY_BACKEND_UNSUPPORTED, 'webgpu'),
     });
     const host = createKernelRenderHost(kernel, {
       headless: true,

@@ -1,5 +1,3 @@
-import { RhiError } from '@forgeax/engine-rhi';
-import type { ShaderRegistry } from '@forgeax/engine-shader';
 import type {
   MaterialProgramAbi,
   MaterialProgramSystemInputs,
@@ -34,36 +32,8 @@ export function materialProgramInputs(artifact: {
   });
 }
 
-export function materialProgramInputsForArtifact(
-  shaderRegistry: ShaderRegistry,
-  key: string,
-): MaterialProgramInputs | undefined {
-  if (shaderRegistry.isSourceBackedMaterialArtifact(key)) {
-    const declaration = shaderRegistry.materialArtifactDeclaration(key);
-    if (declaration?.kind === 'source')
-      return materialProgramInputs({ program: declaration, receipt: declaration.receipt });
-  }
-  const artifact = shaderRegistry.materialArtifact(key);
-  return artifact === undefined ? undefined : materialProgramInputs(artifact);
-}
-
 export function waterProgramEntryPoints(
   inputs: MaterialProgramInputs | undefined,
 ): readonly ShaderEntryPointReads[] | undefined {
   return inputs?.systemInputs?.water === 'water-frame/3' ? inputs.entryPoints : undefined;
-}
-
-/** Old writer artifacts cannot enter a graph whose attachments use v2. */
-export function requireStandardGBufferReceipt(
-  receipt: MaterialProgramAbi | undefined,
-  compact = false,
-): void {
-  const required = compact ? 'standard-gbuffer/4' : 'standard-gbuffer/2';
-  const published = compact ? receipt?.compactGbuffer : receipt?.gbuffer;
-  if (published === required) return;
-  throw new RhiError({
-    code: 'shader-compile-failed',
-    expected: `a producer-certified ${required} writer`,
-    hint: `Re-cook the material with this Engine; received GBuffer contract ${published ?? 'missing'}.`,
-  });
 }

@@ -558,6 +558,9 @@ export function extractFrame(world: World, context: PreparedExtractContext): Ext
       ? {}
       : { volumetricFog: environment.volumetricFog }),
     ...(environment.cloudLayer === undefined ? {} : { cloudLayer: environment.cloudLayer }),
+    ...(environment.waterBodies === undefined ? {} : { waterBodies: environment.waterBodies }),
+    ...(environment.waterZones === undefined ? {} : { waterZones: environment.waterZones }),
+    ...(environment.terrains === undefined ? {} : { terrains: environment.terrains }),
     renderables: scope?.renderables ?? EMPTY_FRAME_ROWS,
     ...(scope?.waterMeshOwnerRefresh === undefined
       ? {}

@@ -5,6 +5,7 @@
 //   Pass 3: Plane-aware 2x2 bilateral upsample + UE 5.x MultiBounceAO scene color modulation (in `createGtaoKernelFeature`)
 // Single authority consumed by both `KernelStandardSceneRenderer` and Three.js Direct `GTAONode`.
 
+import { GTAO_SLICE_INTEGRAL_WGSL } from '@forgeax/engine-shader';
 import type { KernelAssetApi } from '../../contract.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
 import type { TemporalHistoryPool, TemporalHistorySlot } from '../../graph/temporal-history.js';
@@ -75,6 +76,13 @@ struct GtaoUniforms {
 
 fn load_depth_px(coord: vec2<i32>, dims: vec2<i32>) -> f32 {
   return ${depthLoad};
+}
+
+fn is_sky_depth(depth: f32) -> bool {
+  let zp = u_gtao.inv_device_z_to_view_z;
+  let is_persp = (abs(zp.z) + abs(zp.w)) > 0.0;
+  let is_reverse_z = select(zp.x > 0.0, abs(zp.z) < abs(zp.w), is_persp);
+  return select(depth >= 0.999999, depth <= 0.0, is_reverse_z);
 }
 
 fn reconstruct_view_pos(uv: vec2<f32>, depth: f32) -> vec3<f32> {
@@ -159,12 +167,10 @@ fn gtao_sample_weight(v: vec3<f32>, len: f32, radius: f32, thickness: f32) -> f3
   return radial_w * thick_w;
 }
 
+${GTAO_SLICE_INTEGRAL_WGSL}
+
 fn gtao_integrate_arc(h1: f32, h2: f32, n: f32) -> f32 {
-  let cos_n = cos(n);
-  let sin_n = sin(n);
-  let a1 = -cos(2.0 * h1 - n) + cos_n + 2.0 * h1 * sin_n;
-  let a2 = -cos(2.0 * h2 - n) + cos_n + 2.0 * h2 * sin_n;
-  return 0.25 * (a1 + a2);
+  return gtaoSliceIntegral(n, h1, h2);
 }
 
 fn sample_horizon_cos(
@@ -176,6 +182,8 @@ fn sample_horizon_cos(
   inv_dims: vec2<f32>,
   p0: vec3<f32>,
   view_dir: vec3<f32>,
+  normal_v: vec3<f32>,
+  view_z: f32,
   radius: f32,
   thickness: f32,
 ) -> f32 {
@@ -187,13 +195,14 @@ fn sample_horizon_cos(
     return max_c;
   }
   let d = load_depth_px(sample_coord, dims);
-  if (d >= 0.9999) {
+  if (is_sky_depth(d)) {
     return max_c;
   }
   let uv_c = (vec2<f32>(sample_coord) + 0.5) * inv_dims;
   let v = reconstruct_view_pos(uv_c, d) - p0;
   let len = length(v);
-  if (len <= 1e-4) {
+  let plane_bias = max(1e-3 * view_z, len * 0.02);
+  if (len <= 1e-4 || dot(v, normal_v) <= plane_bias) {
     return max_c;
   }
   let w = gtao_sample_weight(v, len, radius, thickness);
@@ -211,7 +220,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   let inv_dims = vec2<f32>(1.0) / dims_f;
   let coord = clamp(vec2<i32>(in.uv * dims_f), vec2<i32>(0), dims - vec2<i32>(1));
   let depth0 = load_depth_px(coord, dims);
-  if (depth0 >= 0.9999) {
+  if (is_sky_depth(depth0)) {
     return vec4<f32>(1.0, 1e4, 0.0, 1.0);
   }
 
@@ -235,7 +244,8 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   let screen_radius = min(raw_screen_radius, 128.0);
   let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), normalize(-p0), is_persp);
 
-  var normal_v = reconstruct_view_normal(coord, dims, p0, depth0);
+  var normal_v = vec3<f32>(0.0, 0.0, 1.0);
+  var has_gbuf_n = false;
   if (u_gtao.flags.x > 0.5) {
     let n_dims = vec2<i32>(textureDimensions(gtao_normal, 0));
     let n_coord = clamp(vec2<i32>(in.uv * vec2<f32>(n_dims)), vec2<i32>(0), n_dims - vec2<i32>(1));
@@ -246,6 +256,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
         let unpacked_n = sampled_n4.xyz * 2.0 - vec3<f32>(1.0);
         if (dot(unpacked_n, unpacked_n) > 0.01) {
           normal_v = normalize(unpacked_n);
+          has_gbuf_n = true;
         }
       }
     } else if (n_mode == 2u) {
@@ -253,11 +264,16 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
         let view_n = (u_gtao.view_mat * vec4<f32>(sampled_n4.xyz, 0.0)).xyz;
         if (dot(view_n, view_n) > 0.01) {
           normal_v = normalize(view_n);
+          has_gbuf_n = true;
         }
       }
     } else if (dot(sampled_n4.xyz, sampled_n4.xyz) > 0.01) {
       normal_v = normalize(sampled_n4.xyz);
+      has_gbuf_n = true;
     }
+  }
+  if (!has_gbuf_n) {
+    normal_v = reconstruct_view_normal(coord, dims, p0, depth0);
   }
   if (dot(normal_v, view_dir) < 0.0) {
     normal_v = -normal_v;
@@ -275,7 +291,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   let pi = 3.14159265;
   let half_pi = 1.57079633;
 
-  var visibility = 0.0;
+  var occlusion = 0.0;
   for (var s = 0u; s < slice_count; s = s + 1u) {
     let phi = (f32(s) + noise_rot) * (pi * inv_slice_count);
     let omega = vec2<f32>(cos(phi), sin(phi));
@@ -311,6 +327,8 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
         inv_dims,
         p0,
         view_dir,
+        normal_v,
+        view_z,
         radius,
         thickness,
       );
@@ -323,6 +341,8 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
         inv_dims,
         p0,
         view_dir,
+        normal_v,
+        view_z,
         radius,
         thickness,
       );
@@ -330,10 +350,12 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
 
     let h1 = n_angle + clamp(acos(clamp(max_c1, -1.0, 1.0)) - n_angle, -half_pi, half_pi);
     let h2 = n_angle + clamp(-acos(clamp(max_c2, -1.0, 1.0)) - n_angle, -half_pi, half_pi);
-    visibility = visibility + proj_n_len * gtao_integrate_arc(h2, h1, n_angle);
+    let open_arc = gtao_integrate_arc(n_angle - half_pi, n_angle + half_pi, n_angle);
+    let slice_occ = proj_n_len * max(0.0, open_arc - gtao_integrate_arc(h2, h1, n_angle));
+    occlusion = occlusion + select(slice_occ, 0.0, slice_occ < 1e-4);
   }
 
-  let raw_ao = clamp(visibility / f32(slice_count), 0.0, 1.0);
+  let raw_ao = clamp(1.0 - occlusion * inv_slice_count, 0.0, 1.0);
   var shaped = clamp(pow(raw_ao, max(intensity, 0.01)), 0.0, 1.0);
   if (fade_dist > 0.0) {
     let fade_radius = max(u_gtao.fade_params.y, 1e-4);
@@ -355,17 +377,29 @@ export function buildGtaoDenoiseWgsl(axis: 'horizontal' | 'vertical'): string {
   const stepExpr = isHorizontal ? 'vec2<i32>(1, 0)' : 'vec2<i32>(0, 1)';
   const bgReturn = isHorizontal
     ? 'return vec4<f32>(1.0, 1e4, 0.0, 1.0);'
-    : 'return vec4<f32>(1.0, 1.0, 1.0, 1.0);';
+    : 'return vec4<f32>(1.0, 1.0, 1.0, select(1.0, 1e4, u_denoise.params.z > 0.5));';
   const finalReturn = isHorizontal
     ? 'return vec4<f32>(filtered, c_z, 0.0, 1.0);'
     : `let blend = clamp(u_denoise.params.x, 0.0, 0.95);
+  let store_z = u_denoise.params.z > 0.5;
   if (blend > 0.001) {
     let h_dims = vec2<i32>(textureDimensions(gtao_history, 0));
     let h_p = clamp(center, vec2<i32>(0), h_dims - vec2<i32>(1));
-    let prev = clamp(textureLoad(gtao_history, h_p, 0).r, min_ao, max_ao);
-    filtered = mix(filtered, prev, blend);
+    let h_sample = textureLoad(gtao_history, h_p, 0);
+    let var_ao = max(sum_sq / max(wsum, 1e-4) - filtered * filtered, 0.0);
+    let sigma_ao = sqrt(var_ao);
+    let clamp_lo = max(min_ao, filtered - 1.25 * sigma_ao);
+    let clamp_hi = min(max_ao, filtered + 1.25 * sigma_ao);
+    var eff_blend = blend;
+    if (store_z) {
+      let prev_z = max(h_sample.a, 0.01);
+      let rel_dz = abs(prev_z - c_z) / max(c_z, 0.05);
+      eff_blend = eff_blend * (1.0 - smoothstep(0.01, 0.04, rel_dz));
+    }
+    let prev = clamp(h_sample.r, clamp_lo, clamp_hi);
+    filtered = mix(filtered, prev, eff_blend);
   }
-  return vec4<f32>(filtered, filtered, filtered, 1.0);`;
+  return vec4<f32>(filtered, filtered, filtered, select(1.0, c_z, store_z));`;
 
   const historyBindingDecl = isHorizontal
     ? ''
@@ -410,6 +444,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   // Symmetric 5-tap kernel [0.5, 1.0, 1.0, 1.0, 0.5] has exact spectral zeros at f=1/4 and f=1/2,
   // cancelling the 4x4 spatial direction/step pattern with zero phase shift.
   var sum = c_ao;
+  var sum_sq = c_ao * c_ao;
   var wsum = 1.0;
   var min_ao = c_ao;
   var max_ao = c_ao;
@@ -430,6 +465,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
     let edge_w = exp(-plane_dz * plane_dz * 8.0);
     let w = spatial_ws[i] * edge_w;
     sum = sum + s.x * w;
+    sum_sq = sum_sq + s.x * s.x * w;
     wsum = wsum + w;
     if (edge_w > 0.15) {
       min_ao = min(min_ao, s.x);
@@ -476,6 +512,13 @@ fn gtao_multi_bounce(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
   return clamp(max(vec3<f32>(x), mb), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn is_apply_sky_depth(depth: f32) -> bool {
+  let ip = u_apply.inv_proj;
+  let is_persp = abs(ip[2][3]) > 1e-6;
+  let is_reverse_z = select(ip[2][2] > 0.0, abs(ip[3][3]) < abs(ip[2][3] + ip[3][3]), is_persp);
+  return select(depth >= 0.999999, depth <= 0.0, is_reverse_z);
+}
+
 fn apply_view_z(uv: vec2<f32>, depth: f32) -> f32 {
   let ndc = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, depth, 1.0);
   let view_h = u_apply.inv_proj * ndc;
@@ -496,7 +539,7 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
   }
   let dp = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
   let depth0 = textureLoad(scene_depth, dp, 0);
-  if (depth0 >= 0.9999) {
+  if (is_apply_sky_depth(depth0)) {
     return color;
   }
 
@@ -548,7 +591,8 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
       let s_z = max(textureLoad(gtao_raw, q, 0).y, 0.01);
       let raw_dz = abs(s_z - center_z);
       let q_uv = (vec2<f32>(q) + 0.5) / a_dims_f;
-      let delta_px = (q_uv - dp_uv) * d_dims_f;
+      let q_dp = clamp(vec2<i32>(q_uv * d_dims_f), vec2<i32>(0), d_max);
+      let delta_px = vec2<f32>(q_dp - dp);
       let expected_z = center_z + delta_px.x * slope_x + delta_px.y * slope_y;
       let dz = abs(s_z - expected_z) * z_inv;
       if (dz < best_dz) {
@@ -719,8 +763,22 @@ export interface GtaoPassConfig {
   readonly stepsPerSide?: number | undefined;
   readonly temporalBlend?: number | undefined;
   readonly depthSensitivity?: number | undefined;
+  readonly spatialFilter?: boolean | undefined;
   readonly scale?: number | undefined;
   readonly normalEncoding?: GtaoNormalEncoding | undefined;
+  readonly useGBufferNormal?: boolean | undefined;
+}
+
+export interface GtaoRuntimeParams {
+  readonly radius?: number | undefined;
+  readonly thickness?: number | undefined;
+  readonly intensity?: number | undefined;
+  readonly strength?: number | undefined;
+  readonly temporalBlend?: number | undefined;
+  readonly spatialFilter?: boolean | undefined;
+  readonly sliceCount?: number | undefined;
+  readonly stepsPerSide?: number | undefined;
+  readonly useGBufferNormal?: boolean | undefined;
 }
 
 export const GTAO_HORIZON_UNIFORM_FLOATS = 40;
@@ -789,6 +847,7 @@ export interface InstallGtaoPassesOptions<TFrame> {
   readonly getView?: (frame: TFrame) => Float32Array | undefined;
   readonly getScreenSize: (frame: TFrame) => readonly [number, number];
   readonly isMsaaDepth?: (frame: TFrame) => boolean;
+  readonly isTemporalJitterActive?: (frame: TFrame) => boolean;
   readonly historyPool?: TemporalHistoryPool | undefined;
   readonly historyKey?: string | undefined;
   /** Optional callback receiving the half-res `rg16float` raw AO + view_z handle for bilateral upsampling. */
@@ -801,8 +860,16 @@ function installGtaoTemporalDenoise<TFrame>(
   rawAo: KernelGraphTextureHandle,
   scale: number,
 ): Result<void, KernelError> {
-  const { prefix, destination, resources, config, getScreenSize, historyPool, historyKey } =
-    options;
+  const {
+    prefix,
+    destination,
+    resources,
+    config,
+    getScreenSize,
+    isTemporalJitterActive,
+    historyPool,
+    historyKey,
+  } = options;
   const scaleOpt = scale !== 1 ? { scale } : {};
   const denoiseHRes = builder.createTexture(`${prefix}.denoise-h`, {
     format: 'rg16float',
@@ -822,7 +889,7 @@ function installGtaoTemporalDenoise<TFrame>(
     prepare: (_frame, res) => {
       denoiseHUboF32[0] = 0;
       denoiseHUboF32[1] = config?.depthSensitivity ?? 12.0;
-      denoiseHUboF32[2] = 0;
+      denoiseHUboF32[2] = config?.spatialFilter === false ? 0 : 1;
       denoiseHUboF32[3] = 0;
       const uboSlice = res.writeUniform(denoiseHUboBytes);
       const b = res.beginBindingSet();
@@ -835,7 +902,6 @@ function installGtaoTemporalDenoise<TFrame>(
     },
   });
   if (!denoiseHPass.ok) return denoiseHPass;
-
   const denoiseUboF32 = new Float32Array(4);
   const denoiseUboBytes = new Uint8Array(denoiseUboF32.buffer);
 
@@ -848,6 +914,7 @@ function installGtaoTemporalDenoise<TFrame>(
         width: Math.max(1, Math.round(w * scale)),
         height: Math.max(1, Math.round(h * scale)),
         format: resources.outputFormat,
+        labelPrefix: 'gtao-history-',
       });
       activeSlot = slotRes.ok ? slotRes.value : undefined;
       return activeSlot;
@@ -870,16 +937,25 @@ function installGtaoTemporalDenoise<TFrame>(
     const historyWriteHandle = wRes.value;
 
     let denoiseBg = 0;
+    const storeHistoryDepth =
+      resources.outputFormat === 'rgba16float' || resources.outputFormat === 'rgba32float';
     const denoisePass = builder.addRasterPass(`${prefix}.denoise`, {
       reads: [tempAo, historyReadHandle],
       colorAttachments: [
-        { target: historyWriteHandle, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
+        {
+          target: historyWriteHandle,
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearColor: [1, 1, 1, storeHistoryDepth ? 10000 : 1],
+        },
       ],
-      prepare: (_frame, res) => {
-        const canBlend = activeSlot?.historyValid === true;
-        denoiseUboF32[0] = canBlend ? (config?.temporalBlend ?? 0.65) : 0;
+      prepare: (frame, res) => {
+        const temporalActive =
+          isTemporalJitterActive === undefined ? true : isTemporalJitterActive(frame);
+        const canBlend = activeSlot?.historyValid === true && temporalActive;
+        denoiseUboF32[0] = canBlend ? (config?.temporalBlend ?? 0.25) : 0;
         denoiseUboF32[1] = config?.depthSensitivity ?? 12.0;
-        denoiseUboF32[2] = 0;
+        denoiseUboF32[2] = storeHistoryDepth ? 1 : 0;
         denoiseUboF32[3] = 0;
         const uboSlice = res.writeUniform(denoiseUboBytes);
         const b = res.beginBindingSet();
@@ -897,6 +973,8 @@ function installGtaoTemporalDenoise<TFrame>(
     return builder.addCopyTexturePass(`${prefix}.history-out`, {
       source: historyWriteHandle,
       destination,
+      width: (frame) => Math.max(1, Math.round(getScreenSize(frame)[0] * scale)),
+      height: (frame) => Math.max(1, Math.round(getScreenSize(frame)[1] * scale)),
     });
   }
 
@@ -909,7 +987,7 @@ function installGtaoTemporalDenoise<TFrame>(
     prepare: (_frame, res) => {
       denoiseUboF32[0] = 0;
       denoiseUboF32[1] = config?.depthSensitivity ?? 12.0;
-      denoiseUboF32[2] = 0;
+      denoiseUboF32[2] = config?.spatialFilter === false ? 0 : 1;
       denoiseUboF32[3] = 0;
       const uboSlice = res.writeUniform(denoiseUboBytes);
       const b = res.beginBindingSet();
@@ -943,6 +1021,7 @@ export function installGtaoPasses<TFrame>(
     getView,
     getScreenSize,
     isMsaaDepth,
+    isTemporalJitterActive,
   } = options;
   const scale = config?.scale ?? 1;
   const scaleOpt = scale !== 1 ? { scale } : {};
@@ -958,13 +1037,13 @@ export function installGtaoPasses<TFrame>(
   const horizonUboF32 = new Float32Array(GTAO_HORIZON_UNIFORM_FLOATS);
   const horizonUboBytes = new Uint8Array(horizonUboF32.buffer);
   let frameCounter = 0;
+  let lastProjJitterX = Number.NaN;
+  let lastProjJitterY = Number.NaN;
 
   let horizonBg = 0;
   const horizonReads: KernelGraphTextureRef[] = [depthView];
   if (normalTexture !== undefined) horizonReads.push(normalTexture);
   else horizonReads.push(fallbackTexture);
-
-  const normalEncodingCode = gtaoNormalEncodingCode(config?.normalEncoding);
 
   const horizonPass = builder.addRasterPass(`${prefix}.horizon`, {
     reads: horizonReads,
@@ -973,9 +1052,27 @@ export function installGtaoPasses<TFrame>(
     ],
     prepare: (frame, res) => {
       const [w, h] = getScreenSize(frame);
+      const proj = getProjection?.(frame);
+      const jx = proj?.[8] ?? 0;
+      const jy = proj?.[9] ?? 0;
+      const jitterChanged =
+        Number.isFinite(lastProjJitterX) &&
+        (Math.abs(jx - lastProjJitterX) > 1e-7 || Math.abs(jy - lastProjJitterY) > 1e-7);
+      lastProjJitterX = jx;
+      lastProjJitterY = jy;
+      const temporalJitter =
+        options.historyPool !== undefined &&
+        (config?.temporalBlend ?? 0.25) > 0 &&
+        (isTemporalJitterActive === undefined ? jitterChanged : isTemporalJitterActive(frame));
+      if (temporalJitter) {
+        frameCounter = (frameCounter + 1) % 6;
+      } else {
+        frameCounter = 0;
+      }
+      const normalEncodingCode = gtaoNormalEncodingCode(config?.normalEncoding);
       packGtaoHorizonUniforms(
         {
-          proj: getProjection?.(frame),
+          proj,
           view: getView?.(frame),
           width: Math.max(1, Math.round(w * scale)),
           height: Math.max(1, Math.round(h * scale)),
@@ -984,15 +1081,14 @@ export function installGtaoPasses<TFrame>(
           intensity: config?.intensity,
           fadeDistance: config?.fadeDistance,
           fadeRadius: config?.fadeRadius,
-          frameIndex: options.historyPool !== undefined ? frameCounter : 0,
-          useGBufferNormal: normalTexture !== undefined,
+          frameIndex: temporalJitter ? frameCounter : 0,
+          useGBufferNormal: normalTexture !== undefined && config?.useGBufferNormal !== false,
           sliceCount: config?.sliceCount,
           stepsPerSide: config?.stepsPerSide,
           normalEncodingCode,
         },
         horizonUboF32,
       );
-      if (options.historyPool !== undefined) frameCounter = (frameCounter + 1) % 6;
 
       const uboSlice = res.writeUniform(horizonUboBytes);
       const b = res.beginBindingSet();
@@ -1023,10 +1119,32 @@ export interface GtaoKernelFeatureOptions extends GtaoPassConfig {
   readonly enabled?: boolean | undefined;
 }
 
+export type GtaoDynamicConfig = Pick<
+  GtaoKernelFeatureOptions,
+  | 'radius'
+  | 'thickness'
+  | 'intensity'
+  | 'fadeDistance'
+  | 'fadeRadius'
+  | 'sliceCount'
+  | 'stepsPerSide'
+  | 'temporalBlend'
+  | 'depthSensitivity'
+  | 'normalEncoding'
+  | 'strength'
+  | 'multiBounce'
+>;
+
 export interface GtaoKernelFeatureHandle {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
+  setParams(params: GtaoRuntimeParams): void;
+  setConfig?(next: GtaoDynamicConfig): void;
   dispose(): void;
 }
+
+// Four-channel half-float stores denoised visibility in .rgb and linear view_z in .a for
+// relative depth-disocclusion rejection while keeping temporal rounding well below 1/255.
+const GTAO_VISIBILITY_FORMAT: GPUTextureFormat = 'rgba16float';
 
 /**
  * Creates a self-contained Horizon-Based GTAO `KernelRenderFeature` (with optional temporal
@@ -1037,27 +1155,74 @@ export function createGtaoKernelFeature(
   options: GtaoKernelFeatureOptions = {},
 ): Result<GtaoKernelFeatureHandle, KernelError> {
   const hdrFormat = options.hdrFormat ?? 'rgba16float';
-  const gpuRes = createGtaoGpuResources(assets, 'rgba8unorm', hdrFormat);
+  const gpuRes = createGtaoGpuResources(assets, GTAO_VISIBILITY_FORMAT, hdrFormat);
   if (!gpuRes.ok) return gpuRes;
   const resources = gpuRes.value;
   const prefix = options.name ?? 'kernel.gtao';
   const applyUboF32 = new Float32Array(20); // inv_proj(16) + params(4) = 80 bytes
   const applyUboBytes = new Uint8Array(applyUboF32.buffer);
+  const liveConfig: {
+    -readonly [K in keyof GtaoKernelFeatureOptions]: GtaoKernelFeatureOptions[K];
+  } = {
+    ...options,
+  };
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
-    stage: options.stage ?? 'before-post',
+    stage: options.stage ?? 'after-opaque',
     enabled: options.enabled ?? true,
     install(builder, targets) {
-      if (targets.sceneDepth === undefined) return ok(undefined);
-      const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+      const opaqueDepth = targets.extras?.['opaque-depth'];
+      const sourceDepth = opaqueDepth ?? targets.sceneDepth;
+      if (sourceDepth === undefined) {
+        return ok(undefined);
+      }
+      const deferredAo = targets.extras?.deferredAo;
+      if (deferredAo !== undefined) {
+        if (targets.extras?.deferredAoWritten !== undefined) {
+          return ok(undefined);
+        }
+        const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
+        const sceneScale =
+          targets.sceneScale !== undefined && targets.sceneScale < 0.999
+            ? Math.max(0.5, Math.min(1, targets.sceneScale))
+            : 1;
+        const aoScale = (liveConfig.scale ?? 1) * sceneScale;
+        const gtaoConfig = sceneScale < 0.999 ? { ...liveConfig, scale: aoScale } : liveConfig;
+        const gtaoRes = installGtaoPasses<KernelStandardPipelineFrame>(builder, {
+          prefix,
+          depthView,
+          normalTexture: targets.extras?.gbufNormal,
+          fallbackTexture: targets.sceneColor,
+          destination: deferredAo,
+          resources,
+          config: gtaoConfig,
+          getProjection: (frame) => frame.camera.proj,
+          getView: (frame) => frame.camera.view,
+          getScreenSize: (frame) => [frame.width, frame.height],
+          isMsaaDepth: (frame) => opaqueDepth === undefined && frame.sampleCount === 4,
+          isTemporalJitterActive: (frame) => frame.camera.jitterNdc !== undefined,
+          historyPool: options.historyPool,
+          historyKey: `${prefix}.history`,
+        });
+        if (!gtaoRes.ok) return gtaoRes;
+        targets.setExtra?.('deferredAoWritten', deferredAo);
+        return ok(undefined);
+      }
+      const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
+      const sceneScale =
+        targets.sceneScale !== undefined && targets.sceneScale < 0.999
+          ? Math.max(0.5, Math.min(1, targets.sceneScale))
+          : 1;
+      const aoScale = (liveConfig.scale ?? 1) * sceneScale;
       const aoOutRes = builder.createTexture(`${prefix}.ao`, {
-        format: 'rgba8unorm',
-        ...(options.scale !== undefined && options.scale !== 1 ? { scale: options.scale } : {}),
+        format: GTAO_VISIBILITY_FORMAT,
+        ...(aoScale < 0.999 ? { scale: aoScale } : {}),
       });
       if (!aoOutRes.ok) return aoOutRes;
 
       const colorIn = targets.currentColor ?? targets.sceneColor;
+      const gtaoConfig = sceneScale < 0.999 ? { ...liveConfig, scale: aoScale } : liveConfig;
       let rawAoHandle: KernelGraphTextureHandle | undefined;
       const gtaoRes = installGtaoPasses<KernelStandardPipelineFrame>(builder, {
         prefix,
@@ -1066,11 +1231,12 @@ export function createGtaoKernelFeature(
         fallbackTexture: colorIn,
         destination: aoOutRes.value,
         resources,
-        config: options,
+        config: gtaoConfig,
         getProjection: (frame) => frame.camera.proj,
         getView: (frame) => frame.camera.view,
         getScreenSize: (frame) => [frame.width, frame.height],
-        isMsaaDepth: (frame) => frame.sampleCount === 4,
+        isMsaaDepth: (frame) => opaqueDepth === undefined && frame.sampleCount === 4,
+        isTemporalJitterActive: (frame) => frame.camera.jitterNdc !== undefined,
         historyPool: options.historyPool,
         historyKey: `${prefix}.history`,
         onRawAo: (h) => {
@@ -1080,7 +1246,10 @@ export function createGtaoKernelFeature(
       if (!gtaoRes.ok) return gtaoRes;
       const rawAoForApply = rawAoHandle ?? aoOutRes.value;
 
-      const colorOutRes = builder.createTexture(`${prefix}.lit`, { format: hdrFormat });
+      const colorOutRes = builder.createTexture(`${prefix}.lit`, {
+        format: hdrFormat,
+        ...(sceneScale < 0.999 ? { scale: sceneScale } : {}),
+      });
       if (!colorOutRes.ok) return colorOutRes;
 
       const gbufDiffuse = targets.extras?.gbufDiffuse;
@@ -1092,8 +1261,6 @@ export function createGtaoKernelFeature(
         depthView,
       ];
       if (gbufDiffuse !== undefined) applyReads.push(gbufDiffuse);
-      const useMultiBounce = options.multiBounce !== false;
-
       let applyBg = 0;
       const applyPass = builder.addRasterPass(`${prefix}.apply`, {
         reads: applyReads,
@@ -1108,9 +1275,9 @@ export function createGtaoKernelFeature(
         prepare: (frame, res) => {
           invertProjectionMat4(frame.camera.proj, applyUboF32);
           applyUboF32[16] =
-            frame.camera.skipAmbientOcclusion === true ? 0 : (options.strength ?? 1.0);
-          applyUboF32[17] = options.depthSensitivity ?? 12.0;
-          applyUboF32[18] = useMultiBounce ? 1 : 0;
+            frame.camera.skipAmbientOcclusion === true ? 0 : (liveConfig.strength ?? 1.0);
+          applyUboF32[17] = liveConfig.depthSensitivity ?? 12.0;
+          applyUboF32[18] = liveConfig.multiBounce !== false ? 1 : 0;
           applyUboF32[19] = gbufDiffuse !== undefined ? 1 : 0;
           const uboSlice = res.writeUniform(applyUboBytes);
           const b = res.beginBindingSet();
@@ -1137,6 +1304,22 @@ export function createGtaoKernelFeature(
 
   return ok({
     feature,
+    setParams(params) {
+      if (params.radius !== undefined) liveConfig.radius = params.radius;
+      if (params.thickness !== undefined) liveConfig.thickness = params.thickness;
+      if (params.intensity !== undefined) liveConfig.intensity = params.intensity;
+      if (params.strength !== undefined) liveConfig.strength = params.strength;
+      if (params.temporalBlend !== undefined) liveConfig.temporalBlend = params.temporalBlend;
+      if (params.spatialFilter !== undefined) liveConfig.spatialFilter = params.spatialFilter;
+      if (params.sliceCount !== undefined) liveConfig.sliceCount = params.sliceCount;
+      if (params.stepsPerSide !== undefined) liveConfig.stepsPerSide = params.stepsPerSide;
+      if (params.useGBufferNormal !== undefined) {
+        liveConfig.useGBufferNormal = params.useGBufferNormal;
+      }
+    },
+    setConfig(next: GtaoDynamicConfig) {
+      Object.assign(liveConfig, next);
+    },
     dispose() {
       resources.dispose();
     },

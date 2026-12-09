@@ -172,16 +172,16 @@ describe('Forward-Z Reflection Math & EcsReflectionSync (Wave M2B-2)', () => {
     expect(refl.position[1]).toBeCloseTo(-2, 5);
     expect(refl.position[2]).toBeCloseTo(5, 5);
 
-    // Point on biased plane y = clipBias -> z_ndc == 0 (WebGPU near clip boundary).
+    // Point on biased plane y = clipBias -> z_ndc == 1 (Reverse-Z WebGPU near clip boundary).
     const zOnPlane = projectNdcZ(refl.viewProj, 0, clipBias, 0);
-    expect(zOnPlane).toBeCloseTo(0, 4);
+    expect(zOnPlane).toBeCloseTo(1, 4);
     // Point in retained half-space above plane -> z_ndc in (0, 1).
     const zAbove = projectNdcZ(refl.viewProj, 0, 1.5, 0);
     expect(zAbove).toBeGreaterThan(0);
     expect(zAbove).toBeLessThan(1);
-    // Point below reflection plane -> z_ndc < 0 (clipped).
+    // Point below reflection plane -> z_ndc > 1 (clipped beyond Reverse-Z near plane).
     const zBelow = projectNdcZ(refl.viewProj, 0, -0.5, 0);
-    expect(zBelow).toBeLessThan(0);
+    expect(zBelow).toBeGreaterThan(1);
 
     // Camera below plane returns undefined.
     const belowWorld = new Float32Array(world);
@@ -341,19 +341,17 @@ describe('Forward-Z Reflection Math & EcsReflectionSync (Wave M2B-2)', () => {
     sync.sync(world, assets, probeHost.host, makeFrameCtx(5, [0, 1, 2]));
     await Promise.resolve();
     await Promise.resolve();
-    // Camera inside both boxes -> higher priority (5, intensity 1.75) wins.
-    const innerBinding = sync.sync(world, assets, probeHost.host, makeFrameCtx(6, [0, 1, 2]));
-    expect(innerBinding.envCubeTextureId).toBeDefined();
-    expect(innerBinding.envCubeIntensity).toBeCloseTo(1.75, 4);
-    expect(innerBinding.envCubePrefiltered).toBe(true);
-
-    // Camera inside only outer box -> lower priority (1, intensity 0.8) wins.
-    const outerBinding = sync.sync(world, assets, probeHost.host, makeFrameCtx(7, [7, 1, 0]));
-    expect(outerBinding.envCubeIntensity).toBeCloseTo(0.8, 4);
-
-    // Camera outside all probes -> empty fallback binding.
-    const outsideBinding = sync.sync(world, assets, probeHost.host, makeFrameCtx(8, [50, 1, 0]));
-    expect(outsideBinding.envCubeTextureId).toBeUndefined();
+    // Multi-probe PMREM array publishes all active probes sorted by descending priority
+    // without hijacking the global Skylight envCubeTextureId binding.
+    const binding = sync.sync(world, assets, probeHost.host, makeFrameCtx(6, [0, 1, 2]));
+    expect(binding.envCubeTextureId).toBeUndefined();
+    const probeTable = sync.getProbeTable();
+    expect(probeTable.rows.length).toBe(2);
+    expect(probeTable.rows[0]?.intensity).toBeCloseTo(1.75, 4);
+    expect(probeTable.rows[0]?.halfExtents).toEqual([4, 4, 4]);
+    expect(probeTable.rows[1]?.intensity).toBeCloseTo(0.8, 4);
+    expect(probeTable.rows[1]?.halfExtents).toEqual([10, 10, 10]);
+    expect(sync.getStatus().activeProbeCount).toBe(2);
 
     // Check CUBE_CAMERA_UPDATE_ONCE constant export usability.
     expect(CUBE_CAMERA_UPDATE_ONCE).toBe(0);

@@ -1,7 +1,7 @@
 import type { Buffer, RhiDevice } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { assert, expect } from 'vitest';
 import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
+import * as webgpu from '../webgpu-adapter/index';
 
 /** Omitted layout fields must stay omitted through both texture copy directions. */
 export async function verifyTextureCopyDefaults(height: number) {

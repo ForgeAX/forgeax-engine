@@ -65,17 +65,6 @@ function buildDiagnosticCompatOptions(rendererOpts: RendererOptions) {
       : { shadowWorkload: rendererOpts.shadowWorkload }),
     ...(rendererOpts.profiler === undefined ? {} : { profiler: rendererOpts.profiler }),
     ...(rendererOpts.ui === undefined ? {} : { ui: rendererOpts.ui }),
-    ...(rendererOpts.pipelineLibrary === undefined
-      ? {}
-      : { pipelineLibrary: rendererOpts.pipelineLibrary }),
-    ...(rendererOpts.backgroundPipelineLibrary === undefined
-      ? {}
-      : { backgroundPipelineLibrary: rendererOpts.backgroundPipelineLibrary }),
-    ...(rendererOpts.backgroundPipelineLibraryConcurrency === undefined
-      ? {}
-      : {
-          backgroundPipelineLibraryConcurrency: rendererOpts.backgroundPipelineLibraryConcurrency,
-        }),
     ...(rendererOpts.dynamicGeometryMeshBudgetBytes === undefined
       ? {}
       : { dynamicGeometryMeshBudgetBytes: rendererOpts.dynamicGeometryMeshBudgetBytes }),
@@ -98,10 +87,7 @@ function buildCoreCompatOptions(
 ) {
   return {
     ...(bundler === undefined ? {} : { bundler }),
-    ...(rendererOpts.rhi === undefined ? {} : { rhi: rendererOpts.rhi }),
-    ...(rendererOpts.rhiInstrumentation === undefined
-      ? {}
-      : { rhiInstrumentation: rendererOpts.rhiInstrumentation }),
+    ...(rendererOpts.deviceFaults === undefined ? {} : { deviceFaults: rendererOpts.deviceFaults }),
     ...(rendererOpts.gpuPassTiming === undefined
       ? {}
       : { gpuPassTiming: rendererOpts.gpuPassTiming }),
@@ -127,10 +113,14 @@ export async function constructKernelBrowserRendererHost(
   rendererOpts: RendererOptions,
   bundler: BundlerOptions | undefined,
   assets: AssetRegistry | undefined,
+  gpuDeviceObserver?: NonNullable<
+    Parameters<typeof createKernelCompatRenderer>[1]
+  >['gpuDeviceObserver'],
 ): Promise<Result<KernelCompatBrowserRendererHost, EngineEnvironmentError>> {
   try {
     const compat = await createKernelCompatRenderer(canvas, {
       ...buildCoreCompatOptions(rendererOpts, bundler, assets),
+      ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
       ...buildDiagnosticCompatOptions(rendererOpts),
       width: canvas.width > 0 ? canvas.width : undefined,
       height: canvas.height > 0 ? canvas.height : undefined,

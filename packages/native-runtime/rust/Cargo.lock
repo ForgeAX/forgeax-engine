@@ -1039,12 +1039,15 @@ dependencies = [
 name = "forgeax-native-runtime"
 version = "0.0.0"
 dependencies = [
+ "ash",
  "base64",
  "flate2",
  "forgeax-codec-native",
+ "forgeax-render-kernel-core",
  "forgeax-render-kernel-wgpu",
  "forgeax-ui-blitz",
  "image",
+ "libloading 0.8.9",
  "napi",
  "napi-build",
  "napi-derive",
@@ -1053,6 +1056,7 @@ dependencies = [
  "serde",
  "serde_json",
  "wgpu",
+ "wgpu-hal",
  "winit",
 ]
 
@@ -4296,7 +4300,6 @@ dependencies = [
  "thiserror 2.0.21",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
- "wgpu-core-deps-wasm",
  "wgpu-core-deps-windows-linux-android",
  "wgpu-hal",
  "wgpu-naga-bridge",
@@ -4312,13 +4315,6 @@ dependencies = [
 
 [[package]]
 name = "wgpu-core-deps-emscripten"
-version = "30.0.1"
-dependencies = [
- "wgpu-hal",
-]
-
-[[package]]
-name = "wgpu-core-deps-wasm"
 version = "30.0.1"
 dependencies = [
  "wgpu-hal",

@@ -30,7 +30,7 @@ try {
   const result = await page.evaluate(
     async ({ root, directory, capture }) => {
       const debug = await import(`/@fs/${root}packages/rhi-debug/dist/index.mjs`);
-      const gpu = await import(`/@fs/${root}packages/rhi-webgpu/dist/index.mjs`);
+      const gpu = await import(`/@fs/${root}packages/rhi-debug/dist/webgpu-adapter/index.mjs`);
       const load = async (name) =>
         new Uint8Array(await (await fetch(`/@fs/${directory}/${name}`)).arrayBuffer());
       const bytes = await load('cards.rhitape');

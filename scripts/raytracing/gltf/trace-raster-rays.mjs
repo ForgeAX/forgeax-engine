@@ -14,7 +14,7 @@ import {
   decodeTape,
   openReplay,
 } from '../../../packages/rhi-debug/dist/index.mjs';
-import * as gpu from '../../../packages/rhi-webgpu/dist/index.mjs';
+import * as gpu from '../../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 import { readBuffer } from '../scene/render.mjs';
 import { rasterTriangleWitness } from './raster-receiver.mjs';
 import { createGltfResources } from './resources.mjs';

@@ -1,4 +1,4 @@
-import { rhi as nullRhi } from '@forgeax/engine/rhi-null';
+import { rhi as nullRhi } from '@forgeax/engine/rhi-debug/null-adapter';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { webgpuDevice } from './support/gpu';
 

@@ -119,7 +119,8 @@ describe('Standard template alias publication', () => {
         // This fixture owns 112 numeric bytes and six 48-byte texture-coordinate records.
         expect(variant.receipt.materialRow.byteLength).toBe(400);
         expect(variant.composedWgsl).toMatch(/\.clearcoat\b/);
-        expect(variant.composedWgsl).toContain('evaluateClearcoatLayer');
+        expect(variant.composedWgsl).toContain('evaluateClearcoatDirect');
+        expect(variant.composedWgsl).toContain('clearcoatIblFresnel');
         expect(variant.receipt.resourceSlots).toEqual(
           expect.arrayContaining([
             expect.objectContaining({ parameter: 'clearcoatTexture', kind: 'sampler' }),

@@ -13,6 +13,7 @@ import {
   type RustNurbsSurface,
   type RustNurbsVec3,
   type RustSweepVec3,
+  registerBakeSessionFinalizer,
   rustBakeAnalyticAttachMesh,
   rustBakeAnalyticSolveSamplesFull,
   rustBakeCagePlanFull,
@@ -1666,5 +1667,47 @@ describe('P3 TrueType Font Ops', () => {
     const varErr = rustFontRegion(varFont, 'A', { size: 1 }).unwrap();
     expect(varErr.ok).toBe(false);
     if (!varErr.ok) expect(varErr.error.reason).toBe('variable-font');
+  });
+});
+
+// =============================================================================
+// 9. Finalizers across kernel re-initialization
+// =============================================================================
+
+describe('Bake session finalizer across kernel re-initialization', () => {
+  it('leaves the same-numbered session of the replacing instance alive', async () => {
+    const bytes = readFileSync(modelingKernelWasmUrl());
+    const prepare = (): bigint => {
+      const base = makeTaggedAnalyticQuadMesh(0.0, 'panel');
+      const detail = makeTaggedAnalyticQuadMesh(0.1, 'panel');
+      return expectDomainOk(
+        rustBakePrepareMeshes(base, detail, {
+          baseSurface: exportBakeSurfaceInput(base),
+          detailSurface: exportBakeSurfaceInput(detail),
+          params: makeAnalyticBakeParams(16, 16),
+          budgetLimit: 1_000_000,
+        }).unwrap(),
+      ).handle;
+    };
+    initModelingKernelWasmSync(bytes);
+    const stale = prepare();
+    // The owner of `stale` is dropped without dispose(), as a forgotten Baker would be.
+    (() => registerBakeSessionFinalizer({}, stale))();
+    initModelingKernelWasmSync(bytes);
+    const live = prepare();
+    expect(live).toBe(stale);
+
+    const v8 = await import('node:v8');
+    const vm = await import('node:vm');
+    v8.setFlagsFromString('--expose-gc');
+    const collect = vm.runInNewContext('gc') as () => void;
+    for (let round = 0; round < 8; round++) {
+      collect();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    const rows = rustBakeRowsFull(live, [0], { budgetLimit: 1_000_000 }).unwrap();
+    expect(rows.ok ? 'live' : JSON.stringify(rows.error)).toBe('live');
+    rustBakeDisposeFull(live);
   });
 });

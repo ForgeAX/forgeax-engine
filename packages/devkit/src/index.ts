@@ -135,6 +135,21 @@ export {
   type DevKitWorkspaceProviderOptions,
   type DevKitWorkspaceTargetOptions,
 } from './workspace-provider.js';
+export type {
+  XrAdbDeviceInfo,
+  XrAndroidFlavor,
+  XrBuildApkOptions,
+  XrBuildApkReceipt,
+  XrDoctorReport,
+  XrSceneMode,
+  XrVerifyDeviceOptions,
+  XrVerifyDeviceReceipt,
+} from './xr-commands.js';
+export {
+  buildXrAndroidApk,
+  inspectXrToolchainDoctor,
+  verifyXrDevice,
+} from './xr-commands.js';
 
 declare module '@forgeax/engine-host/platform' {
   interface FrontendPlatform {

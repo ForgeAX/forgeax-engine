@@ -162,6 +162,9 @@ fn map_vk_format(vk_format: u32) -> Option<NativeVkFormatInfo> {
         // ASTC 4x4 (16 bytes/block)
         157 => NativeVkFormatInfo { gpu_format: "astc-4x4-unorm", is_srgb: false, has_alpha: true, block_dim: 4, bytes_per_unit: 16 },
         158 => NativeVkFormatInfo { gpu_format: "astc-4x4-unorm-srgb", is_srgb: true, has_alpha: true, block_dim: 4, bytes_per_unit: 16 },
+        // ASTC 6x6 (16 bytes/block)
+        165 => NativeVkFormatInfo { gpu_format: "astc-6x6-unorm", is_srgb: false, has_alpha: true, block_dim: 6, bytes_per_unit: 16 },
+        166 => NativeVkFormatInfo { gpu_format: "astc-6x6-unorm-srgb", is_srgb: true, has_alpha: true, block_dim: 6, bytes_per_unit: 16 },
         _ => return None,
     })
 }
@@ -350,4 +353,61 @@ fn unpack_native_ktx2_impl(
     }
     output.data = data;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_uncompressed_ktx2(vk_format: u32, width: u32, height: u32, levels: &[Vec<u8>]) -> Vec<u8> {
+        let level_count = levels.len() as u32;
+        let data_offset = 80 + levels.len() * 24;
+        let total_payload: usize = levels.iter().map(|l| l.len()).sum();
+        let mut out = vec![0u8; data_offset + total_payload];
+        out[..12].copy_from_slice(&KTX2_MAGIC);
+        out[12..16].copy_from_slice(&vk_format.to_le_bytes());
+        out[16..20].copy_from_slice(&1u32.to_le_bytes());
+        out[20..24].copy_from_slice(&width.to_le_bytes());
+        out[24..28].copy_from_slice(&height.to_le_bytes());
+        out[36..40].copy_from_slice(&1u32.to_le_bytes()); // faceCount
+        out[40..44].copy_from_slice(&level_count.to_le_bytes());
+        let mut cursor = data_offset;
+        for (i, lvl) in levels.iter().enumerate() {
+            let entry = 80 + i * 24;
+            out[entry..entry + 8].copy_from_slice(&(cursor as u64).to_le_bytes());
+            out[entry + 8..entry + 16].copy_from_slice(&(lvl.len() as u64).to_le_bytes());
+            out[entry + 16..entry + 24].copy_from_slice(&(lvl.len() as u64).to_le_bytes());
+            out[cursor..cursor + lvl.len()].copy_from_slice(lvl);
+            cursor += lvl.len();
+        }
+        out
+    }
+
+    #[test]
+    fn unpack_native_ktx2_supports_astc_6x6_unorm_and_srgb_with_non_multiple_of_6_mips() {
+        // 16x16 -> ceil(16/6)=3 => 3*3*16=144 bytes; 8x8 -> 2*2*16=64; 4x4 -> 1*1*16=16.
+        let lvl0 = vec![0x61u8; 3 * 3 * 16];
+        let lvl1 = vec![0x62u8; 2 * 2 * 16];
+        let lvl2 = vec![0x63u8; 16];
+        for (vk_format, expected_fmt, expected_srgb) in [
+            (165u32, "astc-6x6-unorm", false),
+            (166u32, "astc-6x6-unorm-srgb", true),
+        ] {
+            let bytes = build_uncompressed_ktx2(vk_format, 16, 16, &[lvl0.clone(), lvl1.clone(), lvl2.clone()]);
+            let unpacked = unpack_native_ktx2(&bytes).expect("astc 6x6 ktx2 should unpack");
+            assert_eq!(unpacked.format, expected_fmt);
+            assert_eq!(unpacked.is_srgb, expected_srgb);
+            assert!(unpacked.has_alpha);
+            assert_eq!(unpacked.width, 16);
+            assert_eq!(unpacked.height, 16);
+            assert_eq!(unpacked.levels.len(), 3);
+            assert_eq!(unpacked.levels[0].byte_length, 144);
+            assert_eq!(unpacked.levels[1].byte_length, 64);
+            assert_eq!(unpacked.levels[2].byte_length, 16);
+            assert_eq!(unpacked.data.len(), 144 + 64 + 16);
+            assert_eq!(&unpacked.data[..144], &lvl0[..]);
+            assert_eq!(&unpacked.data[144..208], &lvl1[..]);
+            assert_eq!(&unpacked.data[208..224], &lvl2[..]);
+        }
+    }
 }

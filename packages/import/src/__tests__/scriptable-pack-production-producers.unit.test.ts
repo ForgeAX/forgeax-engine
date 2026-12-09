@@ -203,7 +203,7 @@ describe('standard ScriptablePack output producers', () => {
       plugin: 'plugin-definition/1',
       'render-pipeline': 'ordinary-pod/1',
       sampler: 'ordinary-pod/1',
-      scene: 'scene-pack/4',
+      scene: 'scene-pack/5',
       skeleton: 'ordinary-pod/1',
       skin: 'ordinary-pod/1',
       flesh: 'ordinary-pod/1',
@@ -353,6 +353,113 @@ describe('standard ScriptablePack output producers', () => {
           arrayIndex: 0,
         },
         sceneEntityKey: 'hero',
+      },
+    ]);
+  });
+
+  it('pre-registers built-in Engine scene and render components without sceneComponents boilerplate', async () => {
+    const registry = createStandardAssetOutputProducerRegistry();
+    const producer = registry.get('scene');
+    expect(producer).toBeDefined();
+    if (producer === undefined) return;
+
+    const result = await producer.produce({
+      guid: '019ffa97-3000-7000-8000-000000000091',
+      sourceKey: 'scene/builtin-default',
+      asset: {
+        kind: 'scene',
+        entities: {
+          camera: {
+            components: {
+              Name: { value: 'Main Camera' },
+              Transform: { pos: [0, 2, 6], quat: [0, 0, 0, 1], scale: [1, 1, 1] },
+              Camera: { fov: 1.0, near: 0.1, far: 500 },
+            },
+          },
+          sun: {
+            components: {
+              Name: { value: 'Sun' },
+              DirectionalLight: { intensity: 8, castShadow: true },
+              PointLight: { intensity: 2, range: 10 },
+              Skylight: { equirect: AssetGuid.format(EQUIRECT_GUID) },
+              Atmosphere: { mieScattering: 1.998e-6 },
+            },
+          },
+          statue: {
+            components: {
+              Name: { value: 'Statue' },
+              Transform: { pos: [0, 0, 0] },
+              MeshFilter: { assetHandle: AssetGuid.format(MESH_GUID) },
+              MeshRenderer: { materials: [AssetGuid.format(MATERIAL_GUID)] },
+            },
+          },
+        },
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.payload).toMatchObject({
+      entities: {
+        sun: { components: { Skylight: { equirect: 0 } } },
+        statue: {
+          components: {
+            MeshFilter: { assetHandle: 1 },
+            MeshRenderer: { materials: [2] },
+          },
+        },
+      },
+    });
+    expect(result.value.refs.map((entry) => entry.guid)).toEqual([
+      AssetGuid.format(EQUIRECT_GUID),
+      AssetGuid.format(MESH_GUID),
+      AssetGuid.format(MATERIAL_GUID),
+    ]);
+  });
+
+  it('merges custom sceneComponents on top of pre-registered built-in components', async () => {
+    const portalGuid = AssetGuid.format(OUTPUT_GUID);
+    const registry = createStandardAssetOutputProducerRegistry([
+      { name: 'CustomPortalLink', fields: { targetScene: 'asset<scene>' } },
+    ]);
+    const producer = registry.get('scene');
+    expect(producer).toBeDefined();
+    if (producer === undefined) return;
+
+    const result = await producer.produce({
+      guid: '019ffa97-3000-7000-8000-000000000092',
+      sourceKey: 'scene/mixed-custom',
+      asset: {
+        kind: 'scene',
+        entities: {
+          gate: {
+            components: {
+              Name: { value: 'Gate' },
+              Transform: { pos: [1, 2, 3] },
+              CustomPortalLink: { targetScene: portalGuid },
+            },
+          },
+        },
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.payload).toMatchObject({
+      entities: {
+        gate: {
+          components: {
+            Name: { value: 'Gate' },
+            CustomPortalLink: { targetScene: 0 },
+          },
+        },
+      },
+    });
+    expect(result.value.refs).toEqual([
+      {
+        guid: portalGuid,
+        sourceField: { componentName: 'CustomPortalLink', fieldName: 'targetScene' },
+        sceneEntityKey: 'gate',
       },
     ]);
   });

@@ -19,7 +19,7 @@ import {
   replayDeviceRequest,
   tapeDigest,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { expect } from 'vitest';

@@ -22,10 +22,9 @@ import {
   decodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -338,13 +337,8 @@ async function readTarget(
 
 async function freshReplay(bytes: Uint8Array) {
   const tape = decodeTape(bytes).unwrap();
-  const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const device = (
-    await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-  ).unwrap();
-  return (
-    await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-  ).unwrap();
+  const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+  return (await openReplay(tape, device)).unwrap();
 }
 
 export interface FramebufferSnapshotEvidence {

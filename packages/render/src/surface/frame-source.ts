@@ -5,7 +5,6 @@ import {
   type DynamicInputPageSnapshot,
   type DynamicInputRangeSnapshot,
   type DynamicInputResult,
-  ReadonlyDynamicInputPage,
   type SurfaceDynamicInputFrame,
 } from './dynamic-input';
 
@@ -73,39 +72,4 @@ export function captureSurfaceDynamicInput(
     projectionRevision: frame.projectionRevision,
     frameTime: frame.frameTime,
   });
-}
-
-/** Validate every row before scene adoption; the temporary CPU page owns no GPU allocation. */
-export function validatePublishedSurfaceDynamicInput(
-  input: PublishedSurfaceDynamicInput,
-): DynamicInputResult<true> {
-  if (
-    !input ||
-    typeof input !== 'object' ||
-    !input.page ||
-    typeof input.page.sourceId !== 'string' ||
-    !Number.isFinite(input.frameTime) ||
-    !Number.isSafeInteger(input.projectionRevision) ||
-    input.projectionRevision < 0 ||
-    (input.ranges !== undefined && !Array.isArray(input.ranges))
-  )
-    return err(invalidFrame('frame'));
-  const page = ReadonlyDynamicInputPage.fromSnapshot(input.page);
-  if (!page.ok) return page;
-  try {
-    for (const range of input.ranges ?? []) {
-      if (
-        !range ||
-        typeof range.domain !== 'string' ||
-        !range.member ||
-        typeof range.member.worldIdentity !== 'string'
-      )
-        return err(invalidFrame('range'));
-      const reserved = page.value.reserveRange(range);
-      if (!reserved.ok) return reserved;
-    }
-    return ok(true);
-  } finally {
-    page.value.release();
-  }
 }

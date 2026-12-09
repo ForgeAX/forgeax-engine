@@ -1,4 +1,3 @@
-import { runtimeMaterialShaderId } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import {
@@ -18,25 +17,14 @@ import {
   SpotLight,
   setLightFunctionAtlasSettings,
 } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import {
+  buildFrameModel,
+  decodeTape,
+  kernelDeviceRecorder,
+  type RecorderAttachment,
+} from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import {
-  buildMaterialSourceCatalog,
-  cookLightFunctionMaterial,
-} from '@forgeax/engine-shader-compiler';
-import {
-  type AssetHandle,
-  IES_PROFILE_BYTE_LENGTH,
-  LIGHT_FUNCTION_ATLAS_FORMATS,
-  type LightFunctionAtlasFormat,
-  lightFunctionBakePassName,
-  type MaterialAsset,
-  type MaterialPass,
-  type MaterialPassList,
-  type MaterialRootAsset,
-  ok,
-} from '@forgeax/engine-types';
+import { IES_PROFILE_BYTE_LENGTH, LIGHT_FUNCTION_ATLAS_FORMATS, ok } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../../scripts/test/ready-render-frame.mjs';
@@ -47,139 +35,19 @@ import {
   createKernelCompatRenderer,
   type KernelCompatRendererHost,
 } from '../../../../runtime/src/createKernelCompatRenderer';
-import LIGHT_FUNCTION_V1_WGSL from '../../../../shader/src/light-function_v1.wgsl?raw';
-import LIGHT_FUNCTION_ATLAS_BAKE_WGSL from '../../../../shader/src/light-function-atlas-bake.wgsl?raw';
 import {
   LIGHT_FUNCTION_ATLAS_BAKE_LABEL,
   LIGHT_FUNCTION_ATLAS_DEBUG_PIP_LABEL,
 } from '../../kernel/light-function-atlas-bake';
+import {
+  type CookedLfBundle,
+  cookTestLightFunction,
+  pickFormatVariant,
+  registerCookedLfMaterial,
+} from './light-function-cook.fixture';
 
 const FRAME_SIZE = 96;
 const manifestUrl = shaderManifestUrl(await buildEngineShaderTemplateManifest());
-
-interface CookedLfBundle {
-  readonly id: string;
-  readonly moduleName: string;
-  readonly asset: MaterialAsset;
-  readonly variants: Record<
-    LightFunctionAtlasFormat,
-    {
-      readonly shaderKey: string;
-      readonly wgsl: string;
-      readonly paramSchema: NonNullable<MaterialAsset['parameters']>;
-    }
-  >;
-}
-
-function pickFormatVariant<T>(
-  variants: Readonly<Record<LightFunctionAtlasFormat, T>>,
-  format: LightFunctionAtlasFormat,
-): T {
-  switch (format) {
-    case 'r8unorm':
-      return variants.r8unorm;
-    case 'rgba8unorm':
-      return variants.rgba8unorm;
-    case 'rgba16float':
-      return variants.rgba16float;
-  }
-}
-
-async function cookTestLightFunction(
-  id: string,
-  moduleName: string,
-  bodyExpr: string,
-  options?: {
-    readonly imports: string;
-    readonly parameters: NonNullable<MaterialRootAsset['parameters']>;
-    readonly values: NonNullable<MaterialRootAsset['values']>;
-  },
-): Promise<CookedLfBundle> {
-  const source = `#define_import_path ${moduleName}
-#import forgeax_material::light_function_v1::{LightFunctionInput}
-${options === undefined ? '' : `#import forgeax_material::parameters::{${options.imports}}`}
-
-fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
-  let _uv = input.uv;
-  let _t = input.frameTime;
-  return ${bodyExpr};
-}`;
-  const catalog = buildMaterialSourceCatalog({
-    engine: [
-      { path: 'engine/light-function-atlas-bake.wgsl', source: LIGHT_FUNCTION_ATLAS_BAKE_WGSL },
-      { path: 'engine/light-function_v1.wgsl', source: LIGHT_FUNCTION_V1_WGSL },
-    ],
-    project: [{ path: `test/${id}.wgsl`, source }],
-  }).unwrap();
-  const root: MaterialRootAsset = Materials.lightFunction({ module: moduleName, ...options });
-  const cooked = await cookLightFunctionMaterial({
-    material: id,
-    table: Object.fromEntries([[id, root]]),
-    sources: catalog,
-  });
-  if (!cooked.ok)
-    throw new Error(`cookLightFunctionMaterial(${id}) failed: ${JSON.stringify(cooked.error)}`);
-
-  const lfPasses: MaterialPass[] = LIGHT_FUNCTION_ATLAS_FORMATS.map((format) => ({
-    name: lightFunctionBakePassName(format),
-    program: {
-      module: `${moduleName}@${format}`,
-      vertexEntry: 'vs_main',
-      fragmentEntry: 'fs_main',
-    },
-    outputs: [{ name: 'color', format }],
-    renderState: {
-      cullMode: 'none',
-      depthWriteEnabled: false,
-      tags: { LightMode: 'LightFunctionBake' },
-    },
-  }));
-
-  const variantEntries = new Map<
-    LightFunctionAtlasFormat,
-    CookedLfBundle['variants'][LightFunctionAtlasFormat]
-  >();
-  for (const format of LIGHT_FUNCTION_ATLAS_FORMATS) {
-    const passName = lightFunctionBakePassName(format);
-    variantEntries.set(format, {
-      shaderKey:
-        runtimeMaterialShaderId(`${moduleName}@${format}`, passName) ?? `${moduleName}@${format}`,
-      wgsl: pickFormatVariant(cooked.value.variants, format).compile.wgsl,
-      paramSchema: cooked.value.paramSchema as NonNullable<MaterialAsset['parameters']>,
-    });
-  }
-  const variants = Object.fromEntries(variantEntries) as CookedLfBundle['variants'];
-
-  return {
-    id,
-    moduleName,
-    asset: {
-      ...cooked.value.resolved.asset,
-      passes: lfPasses as unknown as MaterialPassList,
-    },
-    variants,
-  };
-}
-
-function registerCookedLfMaterial(
-  world: World,
-  bundle: CookedLfBundle,
-  hostShaderRegistry?: World['assets']['shaderRegistry'],
-): AssetHandle<'material'> {
-  const assets = testAssets(world);
-  for (const format of LIGHT_FUNCTION_ATLAS_FORMATS) {
-    const v = pickFormatVariant(bundle.variants, format);
-    for (const reg of [assets.shaderRegistry, hostShaderRegistry]) {
-      if (reg !== undefined && !reg.findMaterialArtifact(v.shaderKey).ok) {
-        reg.installMaterialArtifact(v.shaderKey, {
-          source: v.wgsl,
-          paramSchema: [],
-        });
-      }
-    }
-  }
-  return assets.create(bundle.asset).unwrap();
-}
 
 function createUniformHalfIesProfile(valueHalfBits: number) {
   const bytes = new Uint8Array(IES_PROFILE_BYTE_LENGTH);
@@ -268,7 +136,9 @@ describe('Light Function Atlas RenderGraph pass (Dawn GPU)', { timeout: 180_000 
   let lfYellow: CookedLfBundle;
 
   let canvasOwner: ReturnType<typeof createOffscreenCanvas>;
-  let recorder: ReturnType<typeof attachRecorder> extends { value: infer T } ? T : never;
+  let recording: ReturnType<typeof kernelDeviceRecorder>;
+  let recorder: RecorderAttachment;
+  let kernelDevice: GPUDevice | undefined;
   let host: KernelCompatRendererHost;
 
   beforeAll(async () => {
@@ -283,13 +153,19 @@ describe('Light Function Atlas RenderGraph pass (Dawn GPU)', { timeout: 180_000 
     ]);
 
     canvasOwner = createOffscreenCanvas(FRAME_SIZE);
-    recorder = attachRecorder(webgpu).unwrap();
+    recording = kernelDeviceRecorder();
     const constructed = await createKernelCompatRenderer(canvasOwner.canvas, {
-      rhi: recorder.backend.rhi,
+      gpuDeviceObserver: {
+        async deviceCreated(device) {
+          kernelDevice = device;
+          await recording.observer.deviceCreated(device);
+        },
+      },
       bundler: { shaderManifestUrl: manifestUrl },
     });
     if (!constructed.ok) throw new Error(JSON.stringify(constructed.error));
     host = constructed.value;
+    recorder = recording.recorder;
     (await host.initialization).unwrap();
     for (const bundle of [lfRed, lfGray, lfHdr, lfGreen, lfBlue, lfCyan, lfYellow]) {
       for (const format of LIGHT_FUNCTION_ATLAS_FORMATS) {
@@ -306,7 +182,7 @@ describe('Light Function Atlas RenderGraph pass (Dawn GPU)', { timeout: 180_000 
 
   afterAll(async () => {
     host?.renderer.dispose();
-    if (recorder !== undefined) (await recorder.dispose()).unwrap();
+    await recording?.dispose();
     canvasOwner?.destroy();
   });
 
@@ -392,10 +268,19 @@ describe('Light Function Atlas RenderGraph pass (Dawn GPU)', { timeout: 180_000 
       if (obs === undefined) throw new Error(`Missing ${domain} observation`);
       const center = readPixel(obs.bytes, obs.metadata, FRAME_SIZE >> 1, FRAME_SIZE >> 1);
       const topRight = readPixel(obs.bytes, obs.metadata, FRAME_SIZE - 8, 8);
+      const pipSlot0 = readPixel(obs.bytes, obs.metadata, FRAME_SIZE - 28, 4);
       const tapeSummary =
         pending !== undefined ? summarizePasses((await pending).unwrap().bytes) : undefined;
       expect(center.every(Number.isFinite)).toBe(true);
-      return { center, topRight, tapeSummary, stats: readLightFunctionAtlasStats(world) };
+      const readAt = (x: number, y: number) => readPixel(obs.bytes, obs.metadata, x, y);
+      return {
+        center,
+        topRight,
+        pipSlot0,
+        readAt,
+        tapeSummary,
+        stats: readLightFunctionAtlasStats(world),
+      };
     };
 
     const cleanup = () => {
@@ -872,7 +757,7 @@ describe('Light Function Atlas RenderGraph pass (Dawn GPU)', { timeout: 180_000 
       expect(stacked.center[1]).toBeLessThan(iesAndCookieOnly.center[1] * 0.25);
       expect(stacked.center[0]).toBeGreaterThan(stacked.center[1] * 4);
 
-      if (host.device?.caps.textureCompressionBc === true) {
+      if (kernelDevice?.features.has('texture-compression-bc') === true) {
         const compressedCookie = testAssets(world)
           .create({
             kind: 'texture',
@@ -1091,6 +976,7 @@ describe('Light Function Atlas RenderGraph pass (Dawn GPU)', { timeout: 180_000 
         p.label.includes(LIGHT_FUNCTION_ATLAS_DEBUG_PIP_LABEL),
       );
       expect(pipOffPasses?.length).toBe(0);
+      expect(pipOff.pipSlot0[0]).toBeLessThan(0.15);
       expect(pipOff.topRight[0]).toBeLessThan(0.15);
 
       setLightFunctionAtlasSettings(world, { debugPreview: true });
@@ -1100,10 +986,13 @@ describe('Light Function Atlas RenderGraph pass (Dawn GPU)', { timeout: 180_000 
       );
       expect(pipOnPasses?.length).toBe(1);
       expect(pipOnPasses?.[0]?.draws).toBe(1);
-      // Top-right corner sits inside slot 3 of the 4x4 Atlas (unused -> cleared pure white 1.0).
-      expect(pipOn.topRight[0]).toBeGreaterThan(0.8);
-      expect(pipOn.topRight[1]).toBeGreaterThan(0.8);
-      expect(pipOn.topRight[2]).toBeGreaterThan(0.8);
+      // Slot 0 in the top-left of the 4x4 PiP renders the live baked red LightFunction.
+      expect(pipOn.pipSlot0[0]).toBeGreaterThan(0.8);
+      expect(pipOn.pipSlot0[0]).toBeGreaterThan(pipOn.pipSlot0[1] * 2.5);
+      // Unused slots in the 4x4 Atlas are cleared to black [0, 0, 0, 1] to prevent white cross-slot bleed.
+      expect(pipOn.topRight[0]).toBeLessThan(0.05);
+      expect(pipOn.topRight[1]).toBeLessThan(0.05);
+      expect(pipOn.topRight[2]).toBeLessThan(0.05);
       expect(errors).toEqual([]);
     } finally {
       cleanup();
@@ -1395,58 +1284,39 @@ describe('Light Function Atlas RenderGraph pass (Dawn GPU)', { timeout: 180_000 
 
   it('degrades cleanly on <28 sampled-texture devices and applies disabledBrightness', async () => {
     const lowCapCanvas = createOffscreenCanvas(FRAME_SIZE);
-    const lowCapRecorder = attachRecorder(webgpu).unwrap();
-    // Wrap real Dawn RHI so both adapter & device limits cap maxSampledTexturesPerShaderStage at 24 (<28).
-    const baseRhi = lowCapRecorder.backend.rhi;
-    const capLimits = <T extends Record<string, unknown>>(limits: T): T => ({
-      ...limits,
-      maxSampledTexturesPerShaderStage: 24,
-    });
-    const wrapDevice = <T extends object>(dev: T): T =>
-      new Proxy(dev, {
-        get(target, prop, receiver) {
-          if (prop === 'limits') {
-            return capLimits(Reflect.get(target, prop, receiver) as Record<string, unknown>);
-          }
-          const value = Reflect.get(target, prop, receiver);
-          return typeof value === 'function' ? value.bind(target) : value;
-        },
-      });
-    const cappedRhi: typeof baseRhi = {
-      ...baseRhi,
-      requestAdapter: async (...args: Parameters<typeof baseRhi.requestAdapter>) => {
-        const res = await baseRhi.requestAdapter(...args);
-        if (!res.ok) return res;
-        const adapter = res.value;
-        const cappedAdapter = new Proxy(adapter, {
-          get(target, prop, receiver) {
-            if (prop === 'limits') {
-              return capLimits(Reflect.get(target, prop, receiver) as Record<string, unknown>);
-            }
-            if (prop === 'requestDevice') {
-              return async (...devArgs: Parameters<typeof target.requestDevice>) => {
-                const devRes = await target.requestDevice(...devArgs);
-                return devRes.ok ? { ok: true, value: wrapDevice(devRes.value) } : devRes;
-              };
-            }
-            const value = Reflect.get(target, prop, receiver);
-            return typeof value === 'function' ? value.bind(target) : value;
-          },
+    const lowCapRecording = kernelDeviceRecorder();
+    // The kernel asks for its adapter's limits; cap the device it receives at 24 sampled
+    // textures per stage (<28), so the limit is real rather than reported.
+    const gpu = globalThis.navigator.gpu;
+    const originalRequestAdapter = gpu.requestAdapter.bind(gpu);
+    gpu.requestAdapter = async (options) => {
+      const adapter = await originalRequestAdapter(options);
+      if (adapter === null) return adapter;
+      const requestDevice = adapter.requestDevice.bind(adapter);
+      adapter.requestDevice = (descriptor) =>
+        requestDevice({
+          ...descriptor,
+          requiredLimits: { ...descriptor?.requiredLimits, maxSampledTexturesPerShaderStage: 24 },
         });
-        return { ok: true, value: cappedAdapter } as typeof res;
-      },
-      requestDevice: async (...args: Parameters<typeof baseRhi.requestDevice>) => {
-        const res = await baseRhi.requestDevice(...args);
-        return res.ok ? ({ ok: true, value: wrapDevice(res.value) } as typeof res) : res;
-      },
+      return adapter;
     };
+    let lowCapDevice: GPUDevice | undefined;
     const lowHostRes = await createKernelCompatRenderer(lowCapCanvas.canvas, {
-      rhi: cappedRhi,
+      gpuDeviceObserver: {
+        async deviceCreated(device) {
+          lowCapDevice = device;
+          await lowCapRecording.observer.deviceCreated(device);
+        },
+      },
       bundler: { shaderManifestUrl: manifestUrl },
+    }).finally(() => {
+      gpu.requestAdapter = originalRequestAdapter;
     });
+    expect(lowCapDevice?.limits.maxSampledTexturesPerShaderStage).toBe(24);
     expect(lowHostRes.ok, JSON.stringify(lowHostRes.ok ? {} : lowHostRes.error)).toBe(true);
     if (!lowHostRes.ok) throw new Error('low-cap host failed');
     const lowHost = lowHostRes.value;
+    const lowCapRecorder = lowCapRecording.recorder;
     const world = new World({ assets: lowHost.assets });
     const lease = lowHost.renderer.attach(world).unwrap();
     try {
@@ -1771,6 +1641,132 @@ describe('Light Function Atlas RenderGraph pass (Dawn GPU)', { timeout: 180_000 
     } finally {
       publisher.dispose();
       sourceAssets.dispose();
+    }
+  });
+
+  it('renders integer-periodic directional LightFunction seamlessly across repeat UV wrap boundary', async () => {
+    const { world, registerLf, errors, renderAndSample, cleanup } = createReceiverWorld('deferred');
+    try {
+      const periodicLf = await cookTestLightFunction(
+        'lf-periodic-2x',
+        'test::lf_periodic_2x',
+        'vec3<f32>(0.5 + 0.25 * sin(_uv.x * 6.2831853) + 0.25 * cos(_uv.x * 12.5663706 + 0.37))',
+      );
+      const nonIntegerLf = await cookTestLightFunction(
+        'lf-non-integer-175x',
+        'test::lf_non_integer_175x',
+        'vec3<f32>(0.5 + 0.45 * sin(_uv.x * 1.75 * 6.2831853))',
+      );
+      const periodicHandle = registerLf(periodicLf);
+      const nonIntegerHandle = registerLf(nonIntegerLf);
+
+      // Camera spans world X in [-2, 2] across FRAME_SIZE=96 pixels.
+      // Directional projection uses uv = fract(local / scale + 0.5), so with scale=[2,2,2],
+      // world X=-1 (pixel boundary x=23|24) lies on the exact u=0/1 wrap seam.
+      const dirLight = world
+        .spawn(
+          { component: Transform, data: { pos: [0, 0, 5] } },
+          {
+            component: DirectionalLight,
+            data: { direction: [0, 0, -1], color: [1, 1, 1], intensity: 2.0 },
+          },
+          {
+            component: LightFunction,
+            data: {
+              material: periodicHandle,
+              scale: [2, 2, 2],
+              fadeDistance: 100,
+              uvMode: 0, // repeat
+            },
+          },
+        )
+        .unwrap();
+
+      setLightFunctionAtlasSettings(world, {
+        enabled: true,
+        format: 'rgba8unorm',
+        edgeSize: 4,
+        slotResolution: 128,
+      });
+
+      const midY = FRAME_SIZE >> 1;
+      const seamX = FRAME_SIZE >> 2;
+      const periodicRes = await renderAndSample('linear-hdr');
+      const periodicLeft = periodicRes.readAt(seamX - 1, midY)[0];
+      const periodicRight = periodicRes.readAt(seamX, midY)[0];
+      const periodicInteriorDelta = Math.abs(
+        periodicRes.readAt(seamX + 1, midY)[0] - periodicRes.readAt(seamX + 2, midY)[0],
+      );
+      const periodicJump = Math.abs(periodicLeft - periodicRight);
+      // Wrap jump must remain continuous (no crosshair seam).
+      expect(periodicJump).toBeLessThan(Math.max(0.03, periodicInteriorDelta * 2.5));
+
+      // Contrast against non-integer 1.75x frequency which produces a sharp wrap seam.
+      world.set(dirLight, LightFunction, { material: nonIntegerHandle }).unwrap();
+      const seamRes = await renderAndSample('linear-hdr');
+      const seamJump = Math.abs(
+        seamRes.readAt(seamX - 1, midY)[0] - seamRes.readAt(seamX, midY)[0],
+      );
+      expect(seamJump).toBeGreaterThan(0.15);
+      expect(seamJump).toBeGreaterThan(periodicJump * 4);
+      expect(errors).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it('suppresses perspective SpotLight shadow acne on grazing unoccluded wall with default depthBias', async () => {
+    const { world, errors, renderAndSample, cleanup } = createReceiverWorld('deferred');
+    try {
+      // Mirrors L_A2 grazing spot projection onto the z=0 receiver plane (no occluders).
+      const spot = world
+        .spawn(
+          { component: Transform, data: { pos: [0, 2.2, 1.1] } },
+          {
+            component: SpotLight,
+            data: {
+              direction: [0, -0.8944, -0.4472],
+              color: [1, 1, 1],
+              intensity: 30,
+              range: 12,
+              decay: 2,
+              innerConeDeg: 30,
+              outerConeDeg: 52,
+              castShadow: false,
+              mapSize: 512,
+              depthBias: 0.00001,
+              normalBias: 0,
+              nearPlane: 0.25,
+              farPlane: 8.5,
+            },
+          },
+        )
+        .unwrap();
+
+      setLightFunctionAtlasSettings(world, { enabled: false });
+      const unshadowed = await renderAndSample('linear-hdr');
+
+      world.set(spot, SpotLight, { castShadow: true }).unwrap();
+      const shadowed = await renderAndSample('linear-hdr');
+
+      const midX = FRAME_SIZE >> 1;
+      let checkedPixels = 0;
+      let minRatio = 1;
+      for (let y = 16; y < FRAME_SIZE - 16; y += 3) {
+        const refLum = unshadowed.readAt(midX, y)[0];
+        if (refLum > 0.05) {
+          const shLum = shadowed.readAt(midX, y)[0];
+          const ratio = shLum / refLum;
+          if (ratio < minRatio) minRatio = ratio;
+          checkedPixels += 1;
+        }
+      }
+      expect(checkedPixels).toBeGreaterThanOrEqual(8);
+      // Every lit pixel on the unoccluded grazing wall must stay free of self-shadowing acne rings.
+      expect(minRatio).toBeGreaterThan(0.92);
+      expect(errors).toEqual([]);
+    } finally {
+      cleanup();
     }
   });
 });

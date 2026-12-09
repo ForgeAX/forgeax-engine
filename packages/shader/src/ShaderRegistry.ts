@@ -301,6 +301,17 @@ export interface ShaderRegistryDevice {
  */
 export const FORGEAX_RESERVED_PATH_PREFIX = 'forgeax::' as const;
 
+/** Stable build-time module ids for the shared depth pyramid producer. */
+export const DEPTH_PYRAMID_SHADER_MODULES = Object.freeze({
+  seed: 'forgeax_depth_pyramid::seed',
+  reduce: 'forgeax_depth_pyramid::reduce',
+} as const);
+
+/** Stable build-time module ids for the M1 spatial SSR artifact set. */
+export const SSR_SHADER_MODULES = Object.freeze({
+  trace: 'forgeax_ssr::trace',
+} as const);
+
 /**
  * Material shader admission input accepted by
  * `installMaterialArtifact(identifier, entry)`. `findMaterialArtifact`
@@ -488,6 +499,7 @@ export class ShaderRegistry {
     | undefined;
   readonly #prepareProgramCompiler: ShaderRegistryOptions['prepareProgramCompiler'];
   readonly #templates = new Map<string, AdmittedShaderProgramTemplate>();
+  readonly #admittedMaterialSources = new Map<string, string>();
   #templatePrograms = new Map<string, ResolvedShaderTemplateProgram>();
   #templatePreparations = new Map<string, TemplatePreparation>();
   readonly #pendingMaterialSources = new Set<Promise<ShaderResult<void, ShaderError>>>();
@@ -534,6 +546,9 @@ export class ShaderRegistry {
     candidate.#templatePrograms = this.#templatePrograms;
     candidate.#templatePreparations = this.#templatePreparations;
     for (const [id, template] of this.#templates) candidate.#templates.set(id, template);
+    for (const [mod, src] of this.#admittedMaterialSources) {
+      candidate.#admittedMaterialSources.set(mod, src);
+    }
     candidate.#manifestLoaded = this.#manifestLoaded;
     const template = this.#admitted?.template;
     candidate.#admitted =
@@ -550,6 +565,11 @@ export class ShaderRegistry {
   /** Paired immutable Engine source modules shared with the Material Pack. */
   shaderTemplateSources(): Readonly<Record<string, string>> | undefined {
     return this.#admitted?.template?.wire.library.sources;
+  }
+
+  /** Looks up an authored material source module admitted via `prepareMaterialTemplate`. */
+  materialTemplateModuleSource(moduleName: string): string | undefined {
+    return this.#admittedMaterialSources.get(moduleName);
   }
 
   /** Fetch (or host-read) the manifest document; `wire` is set when the bytes came over fetch. */
@@ -673,6 +693,26 @@ export class ShaderRegistry {
         }),
       );
     const prepared = this.#programCompiler.prepareMaterial(template);
+    if (prepared.ok) {
+      if (template.sources?.project !== undefined) {
+        for (const [mod, src] of Object.entries(template.sources.project)) {
+          if (typeof src === 'string' && src.length > 0) {
+            this.#admittedMaterialSources.set(mod, src);
+          }
+        }
+      }
+      if (template.sources?.engine !== undefined) {
+        for (const [mod, src] of Object.entries(template.sources.engine)) {
+          if (
+            typeof src === 'string' &&
+            src.length > 0 &&
+            !this.#admittedMaterialSources.has(mod)
+          ) {
+            this.#admittedMaterialSources.set(mod, src);
+          }
+        }
+      }
+    }
     if (!prepared.ok || prepared.value.selectAddress === undefined) return prepared;
     const selectAddress = prepared.value.selectAddress.bind(prepared.value);
     return ok({

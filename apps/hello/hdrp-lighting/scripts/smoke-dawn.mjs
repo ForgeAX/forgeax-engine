@@ -134,7 +134,6 @@ const mockCanvas = {
 const { World } = await import('@forgeax/engine-ecs');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { DEFAULT_STANDARD_PROFILE } = await import('@forgeax/engine-render');
-const webgpu = await import('@forgeax/engine-rhi-webgpu');
 const {
   Camera,
   MeshFilter,

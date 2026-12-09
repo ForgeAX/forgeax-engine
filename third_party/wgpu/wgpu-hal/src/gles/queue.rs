@@ -976,18 +976,20 @@ impl super::Queue {
                         read_pixels(copy.buffer_layout.offset);
                     }
                     glow::TEXTURE_3D => {
-                        for z in copy.texture_base.origin.z..copy.size.depth {
+                        // `size.depth` slices starting at `origin.z`; the first one read
+                        // lands at the start of the destination range.
+                        for slice in 0..copy.size.depth {
                             unsafe {
                                 gl.framebuffer_texture_layer(
                                     glow::READ_FRAMEBUFFER,
                                     glow::COLOR_ATTACHMENT0,
                                     Some(src),
                                     copy.texture_base.mip_level as i32,
-                                    z as i32,
+                                    (copy.texture_base.origin.z + slice) as i32,
                                 )
                             };
                             let offset = copy.buffer_layout.offset
-                                + (z * block_size * row_texels * column_texels) as u64;
+                                + (slice * block_size * row_texels * column_texels) as u64;
                             read_pixels(offset);
                         }
                     }

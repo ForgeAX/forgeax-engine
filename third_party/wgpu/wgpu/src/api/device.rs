@@ -420,6 +420,24 @@ impl Device {
         }
     }
 
+    /// Wraps a `GPUExternalTexture` that the caller imported with
+    /// `GPUDevice.importExternalTexture` on the `GpuDevice` this `Device` wraps, so it can be
+    /// bound with [`BindingResource::ExternalTexture`]. The browser expires the handle; a bind
+    /// group that uses it must be created and used before that happens.
+    #[cfg(webgpu)]
+    #[must_use]
+    pub fn create_external_texture_from_webgpu_handle(
+        &self,
+        external_texture: webgpu::GpuExternalTexture,
+    ) -> ExternalTexture {
+        ExternalTexture {
+            inner: self
+                .inner
+                .as_webgpu()
+                .wrap_imported_external_texture(external_texture),
+        }
+    }
+
     /// Returns the underlying [`webgpu::GpuDevice`] handle if this `Device`
     /// is on the WebGPU backend, otherwise `None`.
     #[cfg(webgpu)]

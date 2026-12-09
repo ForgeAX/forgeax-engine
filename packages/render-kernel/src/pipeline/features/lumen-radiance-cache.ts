@@ -112,7 +112,18 @@ fn lumen_probe_jitter(probe_coord: vec2<i32>, oct_cell: vec2<u32>, frame_u: u32)
   );
   let h = lumen_pcg3d(seed);
   let base = vec2<f32>(h.xy & vec2<u32>(0xffffu)) * (1.0 / 65536.0);
-  return fract(base + lumen_hammersley8(frame_u & 7u));
+  // Sub-stratum R2 sequence explores 8x more directions across 64 frames while staying inside each Hammersley-8 cell.
+  let sub = fract(vec2<f32>(0.7548776662, 0.5698402909) * f32((frame_u >> 3u) & 7u)) * 0.125;
+  return fract(base + lumen_hammersley8(frame_u & 7u) + sub);
+}
+
+// Spatially decorrelated 3D PCG + R3 plastic low-discrepancy sequence for GGX VNDF & HZB jitter.
+// Eliminates shared 1D linear IGN wavevector stripes across planar glossy surfaces.
+fn lumen_refl_sample_3d(px: vec2<i32>, frame_u: u32) -> vec3<f32> {
+  let h = lumen_pcg3d(vec3<u32>(bitcast<u32>(px.x), bitcast<u32>(px.y), 0x9e3779b9u));
+  let base = vec3<f32>(h & vec3<u32>(0xffffu)) * (1.0 / 65536.0);
+  let r3 = vec3<f32>(0.8191725134, 0.6710436067, 0.5497004779) * f32(frame_u & 63u);
+  return fract(base + r3);
 }
 
 // UE 5.8.1 LumenScreenProbeFiltering.usf:80-85: hue-preserving MaxRayIntensity firefly clamp.
@@ -191,6 +202,10 @@ fn eval_sh1_rgb(sh0: vec3<f32>, shx: vec3<f32>, shy: vec3<f32>, shz: vec3<f32>, 
   );
 }
 
+fn lumen_luma(c: vec3<f32>) -> f32 {
+  return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
 fn lumen_sky_radiance(dir: vec3<f32>, sky_col: vec3<f32>, sky_int: f32, sun_dir: vec3<f32>, sun_col: vec3<f32>) -> vec3<f32> {
   if (sky_int <= 1e-4) {
     return vec3<f32>(0.0);
@@ -243,6 +258,7 @@ fn sample_rc_probe_visibility(
   slot: vec2<i32>,
   probe_pos: vec3<f32>,
   wp: vec3<f32>,
+  spacing: f32,
   rc_max_dist: f32,
 ) -> f32 {
   let from_probe = wp - probe_pos;
@@ -255,18 +271,88 @@ fn sample_rc_probe_visibility(
   let obase = vec2<i32>(floor(oct_f));
   let ofrac = clamp(fract(oct_f), vec2<f32>(0.0), vec2<f32>(1.0));
   let slot_base = slot * RC_OCT_RES;
-  var dist_sum = 0.0;
+  var mean_d = 0.0;
+  var mean_d2 = 0.0;
+  var valid_w = 0.0;
   for (var oy = 0; oy <= 1; oy = oy + 1) {
     let wy = select(1.0 - ofrac.y, ofrac.y, oy == 1);
     for (var ox = 0; ox <= 1; ox = ox + 1) {
       let wx = select(1.0 - ofrac.x, ofrac.x, ox == 1);
+      let w = wx * wy;
       let oc = rc_oct_wrap(obase + vec2<i32>(ox, oy));
       let s_a = textureLoad(t_rc_oct, slot_base + oc, 0).a;
-      let hit_d = select(0.0, s_a * rc_max_dist, s_a > 0.0005);
-      dist_sum += hit_d * (wx * wy);
+      if (s_a > 0.0005) {
+        let hit_d = s_a * rc_max_dist;
+        mean_d += hit_d * w;
+        mean_d2 += (hit_d * hit_d) * w;
+        valid_w += w;
+      }
     }
   }
-  return smoothstep(dist - 0.22, dist - 0.02, dist_sum);
+  // Software Chebyshev visibility fallback (zero non-physical vis_floor so occluded cross-wall probes return 0.0).
+  if (valid_w <= 0.05) {
+    return 0.0;
+  }
+  mean_d = mean_d / valid_w;
+  mean_d2 = mean_d2 / valid_w;
+  let chord_bias = 0.08 * spacing;
+  if (dist - chord_bias <= mean_d) {
+    return valid_w;
+  }
+  let min_var = (0.06 * spacing) * (0.06 * spacing);
+  let variance = max(mean_d2 - mean_d * mean_d, min_var);
+  let diff = (dist - chord_bias) - mean_d;
+  let cheb = variance / (variance + diff * diff);
+  return valid_w * clamp(cheb * cheb * cheb, 0.0, 1.0);
+}
+
+fn sample_rc_backface_weight(to_probe: vec3<f32>, wn: vec3<f32>, spacing: f32) -> f32 {
+  return smoothstep(0.0, 0.25 * spacing, dot(to_probe, wn));
+}
+`;
+
+// Exact HWRT segment line-of-sight World Radiance Cache sampling (shared by RC_UPDATE, SP_GATHER,
+// GI_RESOLVE, and REFL_TRACE_V2). Eliminates thin-wall (0.15m / 0.25m / 0.30m) Chebyshev blind
+// zones and vis_floor normalization leaks without introducing Voronoi black pockets.
+export const LUMEN_RC_HWRT_SAMPLING_WGSL = /* wgsl */ `
+fn trace_hwrt_segment_los(origin: vec3<f32>, dest_pos: vec3<f32>) -> f32 {
+  let seg = dest_pos - origin;
+  let seg_len = length(seg);
+  if (seg_len <= 0.016) {
+    return 1.0;
+  }
+  var rq: ray_query;
+  rayQueryInitialize(
+    &rq,
+    scene_tlas,
+    RayDesc(0x05u, 0xffu, 0.003, max(0.004, seg_len - 0.012), origin, seg / seg_len),
+  );
+  rayQueryProceed(&rq);
+  let hit = rayQueryGetCommittedIntersection(&rq);
+  return select(1.0, 0.0, hit.kind != RAY_QUERY_INTERSECTION_NONE);
+}
+
+fn eval_rc_oct_hemisphere(t_rc_oct: texture_2d<f32>, slot: vec2<i32>, eval_n: vec3<f32>) -> vec3<f32> {
+  let base = slot * RC_OCT_RES;
+  var irr_sum = vec3<f32>(0.0);
+  var nd_sum = 0.0;
+  for (var oy = 0; oy < RC_OCT_RES; oy = oy + 1) {
+    for (var ox = 0; ox < RC_OCT_RES; ox = ox + 1) {
+      let s = textureLoad(t_rc_oct, base + vec2<i32>(ox, oy), 0);
+      if (s.a <= 0.0005) {
+        continue;
+      }
+      let e = ((vec2<f32>(f32(ox), f32(oy)) + vec2<f32>(0.5)) / f32(RC_OCT_RES)) * 2.0 - vec2<f32>(1.0);
+      let d = oct_decode(e);
+      let nd = max(dot(d, eval_n), 0.0);
+      if (nd <= 0.001) {
+        continue;
+      }
+      irr_sum += s.rgb * nd;
+      nd_sum += nd;
+    }
+  }
+  return select(vec3<f32>(0.0), irr_sum / nd_sum, nd_sum > 1e-4);
 }
 
 fn sample_rc_sh_level(
@@ -278,8 +364,10 @@ fn sample_rc_sh_level(
   spacing: f32,
   level: i32,
   max_ray_dist: f32,
+  hwrt_on: bool,
 ) -> vec4<f32> {
-  let f = wp / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
+  let cell_wp = wp + wn * min(0.05 * spacing, 0.06);
+  let f = cell_wp / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
   if (
     f.x < 0.0 || f.x > f32(RC_NX - 1) ||
     f.y < 0.0 || f.y > f32(RC_NY - 1) ||
@@ -290,6 +378,7 @@ fn sample_rc_sh_level(
   let rc_max_dist = max(max_ray_dist, spacing * 18.0);
   let base = vec3<i32>(floor(f));
   let frac = fract(f);
+  let los_origin = wp + wn * 0.012;
   var irr_sum = vec3<f32>(0.0);
   var w_sum = 0.0;
   for (var dz = 0; dz <= 1; dz = dz + 1) {
@@ -298,6 +387,10 @@ fn sample_rc_sh_level(
       let wy = select(1.0 - frac.y, frac.y, dy == 1);
       for (var dx = 0; dx <= 1; dx = dx + 1) {
         let wx = select(1.0 - frac.x, frac.x, dx == 1);
+        let trilin = wx * wy * wz;
+        if (trilin <= 1e-5) {
+          continue;
+        }
         let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(RC_NX - 1, RC_NY - 1, RC_NZ - 1));
         let wc = origin_cell + lc;
         let slot = rc_slot_xy(wc, level);
@@ -307,13 +400,29 @@ fn sample_rc_sh_level(
         }
         let probe_pos = (vec3<f32>(wc) + vec3<f32>(0.5)) * spacing;
         let to_probe = probe_pos - wp;
-        let back_w = smoothstep(0.0, 0.25 * spacing, dot(to_probe, wn));
+        let dist = length(to_probe);
+        var back_w = 0.0;
+        if (hwrt_on) {
+          let dir_cos = dot(to_probe / max(dist, 1e-4), wn);
+          let wrap_w = clamp((dir_cos + 0.65) / 1.65, 0.0, 1.0);
+          back_w = wrap_w * wrap_w + 0.02;
+        } else {
+          back_w = sample_rc_backface_weight(to_probe, wn, spacing);
+        }
         if (back_w <= 1e-4) {
           continue;
         }
-        let vis_w = sample_rc_probe_visibility(t_rc_oct, slot, probe_pos, wp, rc_max_dist);
-        let w = wx * wy * wz * p0.a * back_w * vis_w;
-        if (w <= 1e-5) {
+        var vis_w = 0.0;
+        if (hwrt_on) {
+          vis_w = trace_hwrt_segment_los(los_origin, probe_pos);
+        } else {
+          vis_w = sample_rc_probe_visibility(t_rc_oct, slot, probe_pos, wp + wn * 0.03, spacing, rc_max_dist);
+        }
+        if (vis_w <= 1e-4) {
+          continue;
+        }
+        let w = trilin * p0.a * back_w * vis_w;
+        if (w <= 1e-7) {
           continue;
         }
         let px = textureLoad(t_rc_sh, vec2<i32>(slot.x * 4 + 1, slot.y), 0);
@@ -324,10 +433,15 @@ fn sample_rc_sh_level(
       }
     }
   }
-  if (w_sum <= 1e-4) {
+  if (w_sum <= 1e-6) {
     return vec4<f32>(0.0);
   }
-  return vec4<f32>(irr_sum / w_sum, clamp(w_sum, 0.0, 1.0));
+  let edge_x = min(f.x, f32(RC_NX - 1) - f.x);
+  let edge_y = min(f.y, f32(RC_NY - 1) - f.y);
+  let edge_z = min(f.z, f32(RC_NZ - 1) - f.z);
+  let edge_fade = clamp(min(edge_x, min(edge_y, edge_z)) / 1.5, 0.0, 1.0);
+  let cascade_cov = clamp(w_sum * 4.0, 0.05, 1.0) * edge_fade;
+  return vec4<f32>(irr_sum / w_sum, cascade_cov);
 }
 
 fn sample_rc_sh(
@@ -340,16 +454,164 @@ fn sample_rc_sh(
   if (u.rc_prev_origin0.w < 0.5) {
     return vec4<f32>(0.0);
   }
+  let hwrt_on = u.probe_grid.z > 0.5;
   let max_ray_dist = max(u.cam_pos_maxdist.w, 12.0);
   let o0 = vec3<i32>(round(u.rc_origin0.xyz));
-  let s0 = sample_rc_sh_level(t_rc_sh, t_rc_oct, wp, wn, o0, u.rc_origin0.w, 0, max_ray_dist);
-  if (s0.a > 0.20) {
+  let s0 = sample_rc_sh_level(t_rc_sh, t_rc_oct, wp, wn, o0, u.rc_origin0.w, 0, max_ray_dist, hwrt_on);
+  if (s0.a > 0.92) {
     return s0;
   }
   let o1 = vec3<i32>(round(u.rc_origin1.xyz));
-  let s1 = sample_rc_sh_level(t_rc_sh, t_rc_oct, wp, wn, o1, u.rc_origin1.w, 1, max_ray_dist);
-  if (s0.a > 0.02 && s1.a > 0.02) {
-    let t = clamp(s0.a * 5.0, 0.0, 1.0);
+  let s1 = sample_rc_sh_level(t_rc_sh, t_rc_oct, wp, wn, o1, u.rc_origin1.w, 1, max_ray_dist, hwrt_on);
+  if (s0.a > 0.005 && s1.a > 0.005) {
+    let t = smoothstep(0.0, 0.92, s0.a);
+    return vec4<f32>(mix(s1.rgb, s0.rgb, t), max(s0.a, s1.a));
+  }
+  return select(s0, s1, s1.a > s0.a);
+}
+
+fn sample_rc_irradiance_field_level(
+  t_rc_sh: texture_2d<f32>,
+  t_rc_oct: texture_2d<f32>,
+  wp: vec3<f32>,
+  wn: vec3<f32>,
+  eval_n: vec3<f32>,
+  origin_cell: vec3<i32>,
+  spacing: f32,
+  level: i32,
+  max_ray_dist: f32,
+  hwrt_on: bool,
+) -> vec4<f32> {
+  let cell_wp = wp + wn * min(0.05 * spacing, 0.06);
+  let f = cell_wp / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
+  if (
+    f.x < 0.0 || f.x > f32(RC_NX - 1) ||
+    f.y < 0.0 || f.y > f32(RC_NY - 1) ||
+    f.z < 0.0 || f.z > f32(RC_NZ - 1)
+  ) {
+    return vec4<f32>(0.0);
+  }
+  let rc_max_dist = max(max_ray_dist, spacing * 18.0);
+  let base = vec3<i32>(floor(f));
+  let frac = fract(f);
+  let los_origin = wp + wn * 0.012;
+  var irr_sum = vec3<f32>(0.0);
+  var w_sum = 0.0;
+  for (var dz = 0; dz <= 1; dz = dz + 1) {
+    let wz = select(1.0 - frac.z, frac.z, dz == 1);
+    for (var dy = 0; dy <= 1; dy = dy + 1) {
+      let wy = select(1.0 - frac.y, frac.y, dy == 1);
+      for (var dx = 0; dx <= 1; dx = dx + 1) {
+        let wx = select(1.0 - frac.x, frac.x, dx == 1);
+        let trilin = wx * wy * wz;
+        if (trilin <= 1e-6) {
+          continue;
+        }
+        let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(RC_NX - 1, RC_NY - 1, RC_NZ - 1));
+        let wc = origin_cell + lc;
+        let slot = rc_slot_xy(wc, level);
+        let p0 = textureLoad(t_rc_sh, vec2<i32>(slot.x * 4 + 0, slot.y), 0);
+        if (p0.a <= 0.02) {
+          continue;
+        }
+        let probe_pos = (vec3<f32>(wc) + vec3<f32>(0.5)) * spacing;
+        let to_probe = probe_pos - wp;
+        let dist = length(to_probe);
+        var back_w = 0.0;
+        if (hwrt_on) {
+          let dir_cos = dot(to_probe / max(dist, 1e-4), wn);
+          let wrap_w = clamp((dir_cos + 0.65) / 1.65, 0.0, 1.0);
+          back_w = wrap_w * wrap_w + 0.02;
+        } else {
+          back_w = sample_rc_backface_weight(to_probe, wn, spacing);
+        }
+        if (back_w <= 1e-4) {
+          continue;
+        }
+        var vis_w = 0.0;
+        if (hwrt_on) {
+          vis_w = trace_hwrt_segment_los(los_origin, probe_pos);
+        } else {
+          vis_w = sample_rc_probe_visibility(t_rc_oct, slot, probe_pos, wp + wn * 0.03, spacing, rc_max_dist);
+        }
+        if (vis_w <= 1e-4) {
+          continue;
+        }
+        let w = trilin * p0.a * back_w * vis_w;
+        irr_sum += eval_rc_oct_hemisphere(t_rc_oct, slot, eval_n) * w;
+        w_sum += w;
+      }
+    }
+  }
+  // Smooth C1 distance-faded neighbor rescue when local 2x2x2 probes are occluded by interior columns/beams
+  let rescue_fade = 1.0 - smoothstep(0.01, 0.14, w_sum);
+  if (hwrt_on && rescue_fade > 1e-3) {
+    let center_lc = clamp(vec3<i32>(floor(f + vec3<f32>(0.5))), vec3<i32>(0), vec3<i32>(RC_NX - 1, RC_NY - 1, RC_NZ - 1));
+    let offsets = array<vec3<i32>, 6>(
+      vec3<i32>(-1, 0, 0), vec3<i32>(1, 0, 0),
+      vec3<i32>(0, -1, 0), vec3<i32>(0, 1, 0),
+      vec3<i32>(0, 0, -1), vec3<i32>(0, 0, 1),
+    );
+    let max_r = spacing * 1.65;
+    for (var k = 0; k < 6; k = k + 1) {
+      let lc = clamp(center_lc + offsets[k], vec3<i32>(0), vec3<i32>(RC_NX - 1, RC_NY - 1, RC_NZ - 1));
+      let wc = origin_cell + lc;
+      let slot = rc_slot_xy(wc, level);
+      let p0 = textureLoad(t_rc_sh, vec2<i32>(slot.x * 4 + 0, slot.y), 0);
+      if (p0.a <= 0.02) {
+        continue;
+      }
+      let probe_pos = (vec3<f32>(wc) + vec3<f32>(0.5)) * spacing;
+      let to_probe = probe_pos - wp;
+      let dist = max(length(to_probe), 1e-4);
+      let radial_w = clamp(1.0 - dist / max_r, 0.0, 1.0);
+      if (radial_w <= 1e-4) {
+        continue;
+      }
+      let wrap_w = clamp((dot(to_probe / dist, wn) + 0.65) / 1.65, 0.0, 1.0);
+      let vis_w = trace_hwrt_segment_los(los_origin, probe_pos);
+      if (vis_w <= 1e-4) {
+        continue;
+      }
+      let w = 0.12 * rescue_fade * (radial_w * radial_w) * p0.a * (wrap_w * wrap_w + 0.02) * vis_w;
+      irr_sum += eval_rc_oct_hemisphere(t_rc_oct, slot, eval_n) * w;
+      w_sum += w;
+    }
+  }
+  if (w_sum <= 1e-6) {
+    return vec4<f32>(0.0);
+  }
+  let edge_x = min(f.x, f32(RC_NX - 1) - f.x);
+  let edge_y = min(f.y, f32(RC_NY - 1) - f.y);
+  let edge_z = min(f.z, f32(RC_NZ - 1) - f.z);
+  let edge_fade = clamp(min(edge_x, min(edge_y, edge_z)) / 1.5, 0.0, 1.0);
+  let cascade_cov = smoothstep(0.0, 0.015, w_sum) * edge_fade;
+  return vec4<f32>(irr_sum / w_sum, cascade_cov);
+}
+
+fn sample_rc_irradiance_field(
+  t_rc_sh: texture_2d<f32>,
+  t_rc_oct: texture_2d<f32>,
+  wp: vec3<f32>,
+  wn: vec3<f32>,
+  eval_n: vec3<f32>,
+  u: LumenUniforms,
+) -> vec4<f32> {
+  if (u.rc_prev_origin0.w < 0.5) {
+    return vec4<f32>(0.0);
+  }
+  let hwrt_on = u.probe_grid.z > 0.5;
+  let max_ray_dist = max(u.cam_pos_maxdist.w, 12.0);
+  let o0 = vec3<i32>(round(u.rc_origin0.xyz));
+  let s0 = sample_rc_irradiance_field_level(t_rc_sh, t_rc_oct, wp, wn, eval_n, o0, u.rc_origin0.w, 0, max_ray_dist, hwrt_on);
+  // Short-circuit Cascade-1's 8 segment-LOS rayQueries whenever Cascade-0 non-edge interior coverage is full.
+  if (s0.a >= 0.999) {
+    return s0;
+  }
+  let o1 = vec3<i32>(round(u.rc_origin1.xyz));
+  let s1 = sample_rc_irradiance_field_level(t_rc_sh, t_rc_oct, wp, wn, eval_n, o1, u.rc_origin1.w, 1, max_ray_dist, hwrt_on);
+  if (s0.a > 0.005 && s1.a > 0.005) {
+    let t = smoothstep(0.0, 0.999, s0.a);
     return vec4<f32>(mix(s1.rgb, s0.rgb, t), max(s0.a, s1.a));
   }
   return select(s0, s1, s1.a > s0.a);
@@ -365,8 +627,10 @@ fn sample_rc_oct_dir_level(
   spacing: f32,
   level: i32,
   max_ray_dist: f32,
+  hwrt_on: bool,
 ) -> vec4<f32> {
-  let f = wp / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
+  let cell_wp = wp + wn * min(0.05 * spacing, 0.06);
+  let f = cell_wp / spacing - vec3<f32>(origin_cell) - vec3<f32>(0.5);
   if (
     f.x < 0.0 || f.x > f32(RC_NX - 1) ||
     f.y < 0.0 || f.y > f32(RC_NY - 1) ||
@@ -377,6 +641,7 @@ fn sample_rc_oct_dir_level(
   let rc_max_dist = max(max_ray_dist, spacing * 18.0);
   let base = vec3<i32>(floor(f));
   let frac = fract(f);
+  let los_origin = wp + wn * 0.012;
   var rad_sum = vec3<f32>(0.0);
   var w_sum = 0.0;
   for (var dz = 0; dz <= 1; dz = dz + 1) {
@@ -385,6 +650,9 @@ fn sample_rc_oct_dir_level(
       let wy = select(1.0 - frac.y, frac.y, dy == 1);
       for (var dx = 0; dx <= 1; dx = dx + 1) {
         let wx = select(1.0 - frac.x, frac.x, dx == 1);
+        if (wx * wy * wz <= 1e-5) {
+          continue;
+        }
         let lc = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(RC_NX - 1, RC_NY - 1, RC_NZ - 1));
         let wc = origin_cell + lc;
         let slot = rc_slot_xy(wc, level);
@@ -393,16 +661,32 @@ fn sample_rc_oct_dir_level(
           continue;
         }
         let probe_pos = (vec3<f32>(wc) + vec3<f32>(0.5)) * spacing;
-        let back_w = smoothstep(0.0, 0.25 * spacing, dot(probe_pos - wp, wn));
+        let to_probe = probe_pos - wp;
+        let dist = max(length(to_probe), 1e-4);
+        var back_w = 0.0;
+        if (hwrt_on) {
+          let wrap_w = clamp((dot(to_probe / dist, wn) + 0.65) / 1.65, 0.0, 1.0);
+          back_w = wrap_w * wrap_w + 0.02;
+        } else {
+          back_w = sample_rc_backface_weight(to_probe, wn, spacing);
+        }
         if (back_w <= 1e-4) {
           continue;
         }
-        let vis_w = sample_rc_probe_visibility(t_rc_oct, slot, probe_pos, wp, rc_max_dist);
+        var vis_w = 0.0;
+        if (hwrt_on) {
+          vis_w = trace_hwrt_segment_los(los_origin, probe_pos);
+        } else {
+          vis_w = sample_rc_probe_visibility(t_rc_oct, slot, probe_pos, wp + wn * 0.03, spacing, rc_max_dist);
+        }
+        if (vis_w <= 1e-4) {
+          continue;
+        }
         let val = textureLoad(t_rc_oct, slot * RC_OCT_RES + oct_px, 0);
         if (val.a <= 0.0005) {
           continue;
         }
-        let w = wx * wy * wz * p0.a * back_w * vis_w;
+        let w = max(wx * wy * wz, 0.005) * p0.a * back_w * vis_w;
         if (w <= 1e-5) {
           continue;
         }
@@ -411,7 +695,7 @@ fn sample_rc_oct_dir_level(
       }
     }
   }
-  if (w_sum <= 1e-4) {
+  if (w_sum <= 1e-5) {
     return vec4<f32>(0.0);
   }
   return vec4<f32>(rad_sum / w_sum, clamp(w_sum, 0.0, 1.0));
@@ -428,26 +712,29 @@ fn sample_rc_oct_dir(
   if (u.rc_prev_origin0.w < 0.5) {
     return vec4<f32>(0.0);
   }
+  let hwrt_on = u.probe_grid.z > 0.5;
   let oct_uv = oct_encode(normalize(rd)) * 0.5 + vec2<f32>(0.5);
   let oct_px = clamp(vec2<i32>(oct_uv * f32(RC_OCT_RES)), vec2<i32>(0), vec2<i32>(RC_OCT_RES - 1));
   let max_ray_dist = max(u.cam_pos_maxdist.w, 12.0);
   let o0 = vec3<i32>(round(u.rc_origin0.xyz));
-  let s0 = sample_rc_oct_dir_level(t_rc_sh, t_rc_oct, wp, wn, oct_px, o0, u.rc_origin0.w, 0, max_ray_dist);
+  let s0 = sample_rc_oct_dir_level(t_rc_sh, t_rc_oct, wp, wn, oct_px, o0, u.rc_origin0.w, 0, max_ray_dist, hwrt_on);
   if (s0.a > 0.15) {
     return s0;
   }
   let o1 = vec3<i32>(round(u.rc_origin1.xyz));
-  let s1 = sample_rc_oct_dir_level(t_rc_sh, t_rc_oct, wp, wn, oct_px, o1, u.rc_origin1.w, 1, max_ray_dist);
+  let s1 = sample_rc_oct_dir_level(t_rc_sh, t_rc_oct, wp, wn, oct_px, o1, u.rc_origin1.w, 1, max_ray_dist, hwrt_on);
   return select(s0, s1, s1.a > s0.a);
 }
 `;
 
 export const LUMEN_RT_HELPERS_WGSL = /* wgsl */ `
-// Physical diffuse albedo proxy for RT hits: textured glTF meshes often carry baseColorFactor=(1,1,1)
-// while actual linear stone/wood/fabric reflectance averages ~0.42. Preserve colored untextured materials.
+${LUMEN_RC_HWRT_SAMPLING_WGSL}
+
+// Rust scene_accel::extract_material_rt_surface already multiplies baseColorFactor by any bound
+// baseColorTexture average linear RGB, so untextured bright plaster preserves smooth, monotonic
+// multi-bounce reflectance up to white-furnace limits without a >0.90 step cliff.
 fn rt_effective_albedo(raw_albedo: vec3<f32>) -> vec3<f32> {
-  let min_ch = min(raw_albedo.r, min(raw_albedo.g, raw_albedo.b));
-  return select(raw_albedo, raw_albedo * 0.44, min_ch > 0.90);
+  return clamp(raw_albedo, vec3<f32>(0.0), vec3<f32>(0.96));
 }
 
 // Returns vec4(world_normal, is_invalid_backface). Single-sided opaque geometry returns w=1.0 on
@@ -496,7 +783,7 @@ fn trace_hwrt_shadow(origin: vec3<f32>, sun_dir: vec3<f32>, max_dist: f32) -> f3
   rayQueryInitialize(
     &rq,
     scene_tlas,
-    RayDesc(0x05u, 0xffu, 0.025, max_dist, origin, sun_dir),
+    RayDesc(0x05u, 0xffu, 0.004, max_dist, origin, sun_dir),
   );
   rayQueryProceed(&rq);
   let hit = rayQueryGetCommittedIntersection(&rq);
@@ -560,7 +847,7 @@ fn cs_main(
   // Budgeted refresh: newly scrolled probes always trace immediately; converged probes rotate 1/4 per frame
   let frame_u = u32(u_lumen.screen_frame.z);
   let probe_hash = u32(lx * 7 + ly * 13 + lz * 19 + level * 31);
-  let should_trace = !in_prev || (frame_u < 4u) || ((probe_hash + frame_u) & 3u) == 0u;
+  let should_trace = !in_prev || (frame_u < 8u) || ((probe_hash + frame_u) & 3u) == 0u;
   if (!should_trace) {
     textureStore(out_rc_oct, px, prev_val);
     return;
@@ -582,7 +869,7 @@ fn cs_main(
   rayQueryInitialize(
     &rq,
     scene_tlas,
-    RayDesc(0x01u, 0xffu, 0.04, max_dist, probe_pos, rd),
+    RayDesc(0x01u, 0xffu, 0.006, max_dist, probe_pos, rd),
   );
   rayQueryProceed(&rq);
   let hit = rayQueryGetCommittedIntersection(&rq);
@@ -602,7 +889,24 @@ fn cs_main(
       let hit_pos = probe_pos + rd * hit.t;
       let hit_ns = fetch_hit_world_normal_sided(inst, hit.primitive_index, rd, arrayLength(&rt_triangles));
       let hit_n = hit_ns.xyz;
-      if (hit_ns.w > 0.5) {
+      var is_embedded_backface = hit_ns.w > 0.5;
+      if (is_embedded_backface) {
+        // Distinguish genuinely embedded inside-wall probes (sandwiched inside inst_idx -> -rd from
+        // probe_pos also hits inst_idx) from open-air probes hitting an exterior CW-wound mesh
+        // (uncapped column / torus -> -rd from probe_pos moves away into open air != inst_idx).
+        var rq_back: ray_query;
+        rayQueryInitialize(
+          &rq_back,
+          scene_tlas,
+          RayDesc(0x01u, 0xffu, 0.004, 3.50, probe_pos, -rd),
+        );
+        rayQueryProceed(&rq_back);
+        let hit_back = rayQueryGetCommittedIntersection(&rq_back);
+        if (hit_back.kind == RAY_QUERY_INTERSECTION_NONE || hit_back.instance_custom_data != inst_idx) {
+          is_embedded_backface = false;
+        }
+      }
+      if (is_embedded_backface) {
         // Inside-wall / backface hit: zero radiance and mark invalid so enclosed probes never leak.
         rad = vec3<f32>(0.0);
         ray_valid = false;
@@ -612,10 +916,10 @@ fn cs_main(
         let ndl = max(dot(hit_n, sun_dir), 0.0);
         var direct = vec3<f32>(0.0);
         if (ndl > 0.002 && sun_int > 0.001) {
-          let sh_vis = trace_hwrt_shadow(hit_pos + hit_n * 0.04, sun_dir, max_dist);
+          let sh_vis = trace_hwrt_shadow(hit_pos + hit_n * 0.012, sun_dir, max_dist);
           direct = (albedo / PI) * sun_col * sun_int * ndl * sh_vis;
         }
-        let rc_mb = sample_rc_sh(t_rc_sh_prev, t_rc_oct_prev, hit_pos + hit_n * 0.18, hit_n, u_lumen);
+        let rc_mb = sample_rc_sh(t_rc_sh_prev, t_rc_oct_prev, hit_pos, hit_n, u_lumen);
         rad = emissive + direct + albedo * (rc_mb.rgb * 0.85);
       }
     }
@@ -623,7 +927,14 @@ fn cs_main(
 
   let clamped_rad = lumen_clamp_ray_intensity(rad, 20.0);
   let norm_dist = select(0.0, max(clamp(hit_t / max(max_dist, 1.0), 0.0, 1.0), 0.002), ray_valid);
-  let alpha = select(1.0, 0.25, in_prev && prev_val.a > 0.0 && ray_valid && frame_u >= 3u);
+  // Deterministic texel-center rays have zero stochastic direction jitter; accelerate RC blend on
+  // large relative luma steps (abrupt light/emissive Step-OFF / Step-ON) without steady-state noise.
+  let prev_luma = lumen_luma(prev_val.rgb);
+  let curr_luma = lumen_luma(clamped_rad);
+  let rc_rel_diff = abs(curr_luma - prev_luma) / max(max(curr_luma, prev_luma), 0.005);
+  let rc_react = select(0.0, smoothstep(0.06, 0.20, rc_rel_diff), frame_u >= 28u);
+  let rc_steady_alpha = mix(0.25, 0.95, rc_react);
+  let alpha = select(1.0, rc_steady_alpha, in_prev && prev_val.a > 0.0 && ray_valid && frame_u >= 3u);
   let out_val = select(vec4<f32>(0.0), vec4<f32>(mix(prev_val.rgb, clamped_rad, alpha), norm_dist), ray_valid);
   textureStore(out_rc_oct, px, out_val);
 }

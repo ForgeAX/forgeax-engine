@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { audioImporter } from '@forgeax/engine-audio-webaudio/audio-importer';
@@ -163,6 +164,9 @@ function browserFixtureSources(include: readonly string[]): string[] {
     ...(include.some((file) => file.startsWith('packages/runtime/src/__tests__/subsurface'))
       ? [resolve(rootDir, 'apps/hello/foliage-transmission/src')]
       : []),
+    ...(include.some((file) => file.startsWith('packages/runtime/src/__tests__/surface-standard-'))
+      ? [resolve(rootDir, 'apps/preview/assets'), resolve(rootDir, 'templates/game-3d/assets')]
+      : []),
   ];
 }
 
@@ -174,7 +178,7 @@ export function createBrowserProject() {
   const include = explicitBrowserFiles(rootDir) ?? [
     '**/*.browser.test.ts',
     // This real-device contract runs on both Browser and native Dawn.
-    'packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts',
+    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts',
   ];
   const parityComparison = include.some(
     (file) => file.includes('*') || file.startsWith('apps/parity/color-lighting/'),
@@ -205,6 +209,14 @@ export function createBrowserProject() {
     ['packages/three/src/__tests__/composer.browser.test.ts', []],
     ['packages/three/src/__tests__/targets-environment.browser.test.ts', []],
     ['packages/runtime/src/__tests__/optional-pipeline-library.browser.test.ts', []],
+    [
+      'packages/runtime/src/__tests__/surface-standard-lifecycle.browser.test.ts',
+      surfaceEvidencePackRoots,
+    ],
+    [
+      'packages/runtime/src/__tests__/surface-standard-pipeline.browser.test.ts',
+      surfaceEvidencePackRoots,
+    ],
     ['packages/app/__tests__/engine-worker-asset-loss.browser.test.ts', []],
     ['packages/app/__tests__/level-runtime-split.browser.test.ts', []],
     ['packages/app/src/__tests__/auto-exposure-webgl2.browser.test.ts', []],
@@ -213,7 +225,10 @@ export function createBrowserProject() {
     ['packages/ui-blitz/src/__tests__/game-guide-keyboard.browser.test.ts', []],
     ['packages/ui-blitz/src/__tests__/range.browser.test.ts', []],
     ['packages/ui-blitz/src/__tests__/select.browser.test.ts', []],
-    ['packages/rhi-webgpu/src/__tests__/r32float-capability-generation.integration.test.ts', []],
+    [
+      'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts',
+      [],
+    ],
   ]);
   const selectedPackRoots =
     include.length > 0 && include.every((file) => ownerPackRoots.has(file))
@@ -331,7 +346,14 @@ export function createBrowserProject() {
       ],
     },
     resolve: {
-      alias: [...createRenderSourceAliases(), ...createRhiDebugSourceAliases()],
+      alias: [
+        ...createRenderSourceAliases(),
+        ...createRhiDebugSourceAliases(),
+        {
+          find: /^@forgeax\/engine-render-kernel$/,
+          replacement: resolve(rootDir, 'packages/render-kernel/src/index.ts'),
+        },
+      ],
     },
     // File-only discovery uses this project's actual include/exclude rules;
     // it must not initialize renderer or asset publications.
@@ -342,7 +364,16 @@ export function createBrowserProject() {
     server: {
       // Loop state is not a browser source; test discovery exclusions do not filter Vite watches.
       watch: { ignored: ['**/.forgeax-harness/**'] },
-      fs: { allow: [rootDir] },
+      fs: {
+        allow: [
+          ...new Set([
+            rootDir,
+            ...(existsSync(resolve(rootDir, 'node_modules'))
+              ? [resolve(realpathSync(resolve(rootDir, 'node_modules')), '..')]
+              : []),
+          ]),
+        ],
+      },
       ...(process.env.FORGEAX_BROWSER_CROSS_ORIGIN_ISOLATED === '1'
         ? {
             headers: {

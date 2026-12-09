@@ -5,27 +5,11 @@
 // and frustum singular-VP defence.
 
 import { describe, expect, it, vi } from 'vitest';
-import { DebugDraw, INITIAL_VERTEX_CAPACITY, MAX_VERTEX_CAPACITY } from '../src';
+import { DebugDrawSource, INITIAL_VERTEX_CAPACITY, MAX_VERTEX_CAPACITY } from '../src';
 import { color as colorMath } from '@forgeax/engine-math';
 
-function makeMockDevice() {
-  return {
-    destroyBuffer: vi.fn(),
-    queue: { writeBuffer: vi.fn() },
-  } as any;
-}
-
 function makeDd(initialCap = INITIAL_VERTEX_CAPACITY) {
-  const device = makeMockDevice();
-  return new DebugDraw(
-    device,
-    {} as any, // pipeline
-    {} as any, // vbo
-    {} as any, // uniformBuf
-    {} as any, // bindGroup
-    initialCap,
-    MAX_VERTEX_CAPACITY,
-  );
+  return new DebugDrawSource(initialCap, MAX_VERTEX_CAPACITY);
 }
 
 /** Unpack a packed u32 color to [r, g, b, a] bytes. */

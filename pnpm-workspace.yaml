@@ -47,6 +47,7 @@ patchedDependencies:
 overrides:
   # These links keep private demos runnable without requiring their assets in SDK source installs.
   "@forgeax/app-light-function>@forgeax-assets/light-function": "link:./forgeax-engine-assets/demo-assets/light-function"
+  "@forgeax/app-light-function>@forgeax-assets/light-function-materials": "link:./forgeax-engine-assets/demo-assets/light-function-materials"
   "@forgeax/app-vc-ue5>@forgeax-assets/ue-volumetric-clouds": "link:./forgeax-engine-assets/demo-assets/volumetric-clouds/sample-ue"
   "@forgeax/app-vc-ue5>@forgeax-assets/volumetric-clouds": "link:./forgeax-engine-assets/demo-assets/volumetric-clouds"
   "@hono/node-server": "2.1.6"

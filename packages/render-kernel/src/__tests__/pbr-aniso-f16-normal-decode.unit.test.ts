@@ -4,6 +4,8 @@ import {
   WGSL_KERNEL_4BGL_GBUFFER,
   WGSL_KERNEL_4BGL_GBUFFER_SKINNED,
   WGSL_KERNEL_4BGL_PBR,
+  WGSL_KERNEL_4BGL_PBR_OPAQUE,
+  WGSL_KERNEL_4BGL_PBR_OPAQUE_SKINNED,
   WGSL_KERNEL_4BGL_PBR_SKINNED,
   WGSL_KERNEL_UNIFORM_PBR,
   WGSL_KERNEL_UNIFORM_PBR_SKINNED,
@@ -47,12 +49,11 @@ function sanitizeHdrChannel(v: number): number {
   return v >= 0.0 ? Math.min(v, F16_SAFE_MAX) : 0.0;
 }
 
-/** Reference TS mirror of WGSL `decode_tangent_normal` Z reconstruction in `shared-shaders.ts`. */
-function decodeTangentNormalZ(r: number, g: number, b: number): number {
+/** Reference TS mirror of WGSL `decodeTangentSpaceNormalRg` Z reconstruction (UE UnpackNormalMap). */
+function decodeTangentNormalZ(r: number, g: number): number {
   const nx = r * 2.0 - 1.0;
   const ny = g * 2.0 - 1.0;
-  const nzRaw = b < 0.25 ? Math.sqrt(Math.max(0.0, 1.0 - (nx * nx + ny * ny))) : b * 2.0 - 1.0;
-  return Math.max(nzRaw, 1e-4);
+  return Math.sqrt(Math.min(1.0, Math.max(0.0, 1.0 - (nx * nx + ny * ny))));
 }
 
 describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', () => {
@@ -141,32 +142,33 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
     }
   });
 
-  it('reconstructs tangent-space Z for 2-channel BC5/EAC-RG11 and lossy ASTC/BC7 B-ringing without flipping Z to -1', () => {
-    expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('n_sample_raw.z < 0.25');
+  it('reconstructs tangent-space Z via UE UnpackNormalMap (decodeTangentSpaceNormalRg) safely for 2-channel and RGB maps', () => {
+    expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('decodeTangentSpaceNormalRg(n_sample_raw.xy)');
+    expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('sqrt(saturate(1.0 - dot(xy, xy)))');
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).not.toContain('n_sample_raw.z < 0.001');
 
-    // Flat normal (0.5, 0.5) encoded in 2-channel BC5 / EAC-RG11 (B = 0.0)
-    expect(decodeTangentNormalZ(0.5, 0.5, 0.0)).toBeCloseTo(1.0, 5);
-    // ASTC / BC7 / ETC2 2-channel normal with 1-LSB..small B-channel ringing (previously flipped to -0.992 -> 1e-4)
-    expect(decodeTangentNormalZ(0.5, 0.5, 1 / 255)).toBeCloseTo(1.0, 5);
-    expect(decodeTangentNormalZ(0.8, 0.5, 0.04)).toBeCloseTo(Math.sqrt(1 - 0.6 * 0.6), 5);
-    // Tilted 3-channel RGB normal (B >= 0.5) keeps authored Z
-    const expectedZ = 0.8;
-    expect(decodeTangentNormalZ(0.8, 0.5, expectedZ * 0.5 + 0.5)).toBeCloseTo(expectedZ, 5);
-    // Extreme compression overshoot where nx^2 + ny^2 > 1 clamps safely to positive floor
-    expect(decodeTangentNormalZ(1.0, 1.0, 0.0)).toBeCloseTo(1e-4, 6);
+    // Flat normal (0.5, 0.5) decodes to Z = 1.0 regardless of B channel
+    expect(decodeTangentNormalZ(0.5, 0.5)).toBeCloseTo(1.0, 5);
+    // Tilted normal (0.8, 0.5) -> nx=0.6, ny=0.0 -> nz=0.8
+    expect(decodeTangentNormalZ(0.8, 0.5)).toBeCloseTo(0.8, 5);
+    // Extreme compression overshoot where nx^2 + ny^2 > 1 clamps safely to 0 without NaN
+    expect(decodeTangentNormalZ(1.0, 1.0)).toBe(0.0);
   });
 
-  it('applies Turquin / UE direct-light GGX multiple-scattering energy compensation across all 4 PBR BRDF paths', () => {
+  it('applies Turquin / UE direct-light GGX multiple-scattering energy compensation across all 5 PBR BRDF paths', () => {
     expect(KERNEL_WGSL_PBR_BRDF).toContain('fn pbr_multiscatter_comp(');
     expect(KERNEL_WGSL_PBR_BRDF).toContain('let dfg = env_approximate_dfg(roughness, ndotv);');
     expect(KERNEL_WGSL_PBR_BRDF).toContain('return vec3<f32>(1.0) + f0 * (1.0 / ess - 1.0);');
     const compCalls = KERNEL_WGSL_PBR_BRDF.match(/pbr_multiscatter_comp\(f0, roughness, ndotv\)/g);
-    expect(compCalls?.length).toBe(4);
-    const kdLines = KERNEL_WGSL_PBR_BRDF.match(
-      /let kd = pbr_dielectric_kd\(f0, base, metallic, hdotv\);/g,
+    expect(compCalls?.length).toBe(2);
+    expect(WGSL_KERNEL_4BGL_PBR).toContain(
+      'let ms_comp = pbr_multiscatter_comp(f0, roughness, ndotv);',
     );
-    expect(kdLines?.length).toBe(4);
+    const kdLines = KERNEL_WGSL_PBR_BRDF.match(
+      /let kd = pbr_dielectric_kd\(f0, spec_f90, base, metallic, hdotv\);/g,
+    );
+    expect(kdLines?.length).toBe(2);
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('let kd_f0_d = select(');
     expect(KERNEL_WGSL_PBR_BRDF).toContain('fn pbr_dielectric_kd(');
     expect(WGSL_KERNEL_4BGL_PBR).toContain('eval_dielectric_diffuse_kd(');
     // Ensure env_approximate_dfg is lexically declared before pbr_multiscatter_comp in both 4-BGL and fallback shaders
@@ -194,11 +196,11 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
   });
 
   it('fades additive-blended materials toward black in fog while preserving UE radial distance and non-additive fog', () => {
-    const addOut = new Float32Array(36);
+    const addOut = new Float32Array(40);
     packMaterialParams({ baseColor: [1, 1, 1, 1], additive: true }, addOut);
     expect((Math.round(addOut[7] ?? 0) & 8192) !== 0).toBe(true);
 
-    const alphaOut = new Float32Array(36);
+    const alphaOut = new Float32Array(40);
     packMaterialParams({ baseColor: [1, 1, 1, 1], transparent: true, additive: false }, alphaOut);
     expect((Math.round(alphaOut[7] ?? 0) & 8192) !== 0).toBe(false);
 
@@ -213,8 +215,8 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
       expect(shader).toContain('is_additive,');
     }
     expect(WGSL_KERNEL_4BGL_PBR).toContain('let radial_dist = length(delta);');
-    expect(WGSL_KERNEL_4BGL_PBR).toContain('apply_view_fog(lit_raw, in.world_pos, is_additive)');
-    expect(WGSL_KERNEL_UNIFORM_PBR).toContain('fb_apply_fog(lit_raw, in.world_pos, is_additive)');
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('apply_view_fog(lit_air, in.world_pos, is_additive)');
+    expect(WGSL_KERNEL_UNIFORM_PBR).toContain('fb_apply_fog(lit_air, in.world_pos, is_additive)');
   });
 
   it('omits crude horizon_occ darkening, uses UE 5.8.1 mip curve and orthonormal aniso TBN, and preserves alpha <= cutoff parity', () => {
@@ -236,5 +238,21 @@ describe('PBR anisotropic GGX, f16 HDR guard, and 2-channel normal Z decode', ()
 
     // 3. Inclusive alpha <= alpha_cutoff matching alphaTest discard semantics
     expect(WGSL_KERNEL_4BGL_PBR).toContain('} else if (alpha <= alpha_cutoff) {');
+  });
+
+  it('eliminates fragment discard in pure-opaque PBR variants to preserve TBDR early-Z HSR and guards hot lighting branches', () => {
+    for (const opaqueShader of [WGSL_KERNEL_4BGL_PBR_OPAQUE, WGSL_KERNEL_4BGL_PBR_OPAQUE_SKINNED]) {
+      expect(opaqueShader).not.toContain('discard;');
+      expect(opaqueShader).toContain('kernel_light_in_range(i, light, in.world_pos)');
+      expect(opaqueShader).toContain('if (anisotropy > 0.001)');
+      expect(opaqueShader).not.toContain('select(eval_pbr_brdf_ext(');
+    }
+    for (const alphaShader of [WGSL_KERNEL_4BGL_PBR, WGSL_KERNEL_4BGL_PBR_SKINNED]) {
+      expect(alphaShader).toContain('discard;');
+      expect(alphaShader).toContain('kernel_light_in_range(i, light, in.world_pos)');
+      expect(alphaShader).toContain('if (dot(n, l) <= 0.0)');
+      expect(alphaShader).toContain('if (!any(light_mod > vec3<f32>(0.0)))');
+      expect(alphaShader).not.toContain('select(eval_pbr_brdf_ext(');
+    }
   });
 });

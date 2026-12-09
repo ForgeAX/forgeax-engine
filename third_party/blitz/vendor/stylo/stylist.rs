@@ -647,6 +647,110 @@ pub struct Stylist {
 
     /// The total number of times the stylist has been rebuilt.
     num_rebuilds: usize,
+
+    /// Optional document-wide live presence set of classes/ids referenced by positive `:has()`
+    /// rules, used to fast-reject rules whose `:has()` targets are absent from the document.
+    #[cfg_attr(feature = "servo", ignore_malloc_size_of = "small hash sets")]
+    live_has_tokens: LiveHasTokens,
+}
+
+/// Required class/id tokens for one branch of a top-level positive `:has(...)` list.
+#[derive(Clone, Debug, Default, MallocSizeOf)]
+pub struct HasBranchRequirement {
+    /// Required class names (all must be present somewhere in the document).
+    pub classes: SmallVec<[Atom; 2]>,
+    /// Required id names (all must be present somewhere in the document).
+    pub ids: SmallVec<[Atom; 1]>,
+    /// Required lowercase local tag names (all must be present somewhere in the document).
+    pub local_names: SmallVec<[LocalName; 1]>,
+    /// Required lowercase attribute names (all must be present somewhere in the document).
+    pub attrs: SmallVec<[LocalName; 1]>,
+    /// Required class names that must appear on at least one non-`:empty` element.
+    pub non_empty_classes: SmallVec<[Atom; 1]>,
+}
+
+impl HasBranchRequirement {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.classes.is_empty()
+            && self.ids.is_empty()
+            && self.local_names.is_empty()
+            && self.attrs.is_empty()
+            && self.non_empty_classes.is_empty()
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        for c in &other.classes {
+            if !self.classes.contains(c) {
+                self.classes.push(c.clone());
+            }
+        }
+        for id in &other.ids {
+            if !self.ids.contains(id) {
+                self.ids.push(id.clone());
+            }
+        }
+        for ln in &other.local_names {
+            if !self.local_names.contains(ln) {
+                self.local_names.push(ln.clone());
+            }
+        }
+        for attr in &other.attrs {
+            if !self.attrs.contains(attr) {
+                self.attrs.push(attr.clone());
+            }
+        }
+        for nec in &other.non_empty_classes {
+            if !self.non_empty_classes.contains(nec) {
+                self.non_empty_classes.push(nec.clone());
+            }
+        }
+    }
+
+    fn intersect_with(&mut self, other: &Self) {
+        self.classes.retain(|c| other.classes.contains(c));
+        self.ids.retain(|id| other.ids.contains(id));
+        self.local_names.retain(|ln| other.local_names.contains(ln));
+        self.attrs.retain(|a| other.attrs.contains(a));
+        self.non_empty_classes
+            .retain(|c| other.non_empty_classes.contains(c));
+    }
+}
+
+/// Conjunction of top-level positive `:has(...)` token requirements on a single CSS rule.
+#[derive(Clone, Debug, Default, MallocSizeOf)]
+pub struct HasRuleRequirement {
+    /// Each inner list is a `:has(R1, R2, ...)` disjunction (satisfied if any branch matches).
+    pub lists: SmallVec<[SmallVec<[HasBranchRequirement; 2]>; 1]>,
+}
+
+/// Wrapper around `FxHashMap<SelectorKey, HasRuleRequirement>` implementing `Debug`.
+#[derive(Clone, Default)]
+pub struct HasRequirementsMap(FxHashMap<selectors::parser::SelectorKey, HasRuleRequirement>);
+
+impl std::fmt::Debug for HasRequirementsMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HasRequirementsMap")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
+/// Document-wide live presence set of tokens referenced by positive `:has(...)` rules.
+#[derive(Clone, Debug, Default, MallocSizeOf)]
+pub struct LiveHasTokens {
+    /// Whether the host DOM is keeping live token sets synchronized.
+    pub enabled: bool,
+    /// Tracked class atoms currently present on at least one in-document element.
+    pub classes: PrecomputedHashSet<Atom>,
+    /// Tracked ID atoms currently present on at least one in-document element.
+    pub ids: PrecomputedHashSet<Atom>,
+    /// Tracked lowercase tag names currently present on at least one in-document element.
+    pub local_names: PrecomputedHashSet<LocalName>,
+    /// Tracked lowercase attribute names currently present on at least one in-document element.
+    pub attrs: PrecomputedHashSet<LocalName>,
+    /// Tracked class atoms currently present on at least one non-`:empty` in-document element.
+    pub non_empty_classes: PrecomputedHashSet<Atom>,
 }
 
 /// What cascade levels to include when styling elements.
@@ -871,7 +975,20 @@ impl Stylist {
             initial_values_for_custom_properties: Default::default(),
             initial_values_for_custom_properties_flags: Default::default(),
             num_rebuilds: 0,
+            live_has_tokens: LiveHasTokens::default(),
         }
+    }
+
+    /// Returns the document-wide live `:has()` token presence set.
+    #[inline]
+    pub fn live_has_tokens(&self) -> &LiveHasTokens {
+        &self.live_has_tokens
+    }
+
+    /// Returns mutable access to the document-wide live `:has()` token presence set.
+    #[inline]
+    pub fn live_has_tokens_mut(&mut self) -> &mut LiveHasTokens {
+        &mut self.live_has_tokens
     }
 
     /// Returns the document cascade data.
@@ -3319,6 +3436,25 @@ pub struct CascadeData {
     /// filter, and hence might be in one of our selector maps.
     mapped_ids: PrecomputedHashSet<Atom>,
 
+    /// Precomputed positive `:has(...)` token requirements keyed by `SelectorKey`.
+    #[cfg_attr(feature = "servo", ignore_malloc_size_of = "small hash map")]
+    has_requirements: HasRequirementsMap,
+
+    /// Set of class atoms referenced by `has_requirements`.
+    tracked_has_classes: PrecomputedHashSet<Atom>,
+
+    /// Set of ID atoms referenced by `has_requirements`.
+    tracked_has_ids: PrecomputedHashSet<Atom>,
+
+    /// Set of lowercase local tag names referenced by `has_requirements`.
+    tracked_has_local_names: PrecomputedHashSet<LocalName>,
+
+    /// Set of lowercase attribute names referenced by `has_requirements`.
+    tracked_has_attrs: PrecomputedHashSet<LocalName>,
+
+    /// Set of class atoms referenced with `:not(:empty)` by `has_requirements`.
+    tracked_has_non_empty_classes: PrecomputedHashSet<Atom>,
+
     /// The IDs that appear in the selector list of
     /// :nth-child(... of <selector list>). Used to avoid restyling siblings
     /// of an element when an irrelevant ID changes.
@@ -3426,6 +3562,12 @@ impl CascadeData {
             non_link_visited_dependency: false,
             document_state_dependencies: DocumentState::empty(),
             mapped_ids: PrecomputedHashSet::default(),
+            has_requirements: HasRequirementsMap::default(),
+            tracked_has_classes: PrecomputedHashSet::default(),
+            tracked_has_ids: PrecomputedHashSet::default(),
+            tracked_has_local_names: PrecomputedHashSet::default(),
+            tracked_has_attrs: PrecomputedHashSet::default(),
+            tracked_has_non_empty_classes: PrecomputedHashSet::default(),
             selectors_for_cache_revalidation: SelectorMap::new(),
             animations: Default::default(),
             custom_property_registrations: Default::default(),
@@ -3522,6 +3664,222 @@ impl CascadeData {
         &self,
     ) -> &AdditionalRelativeSelectorInvalidationMap {
         &self.additional_relative_selector_invalidation_map
+    }
+
+    /// Returns the set of class atoms referenced by positive `:has(...)` requirements.
+    #[inline]
+    pub fn tracked_has_classes(&self) -> &PrecomputedHashSet<Atom> {
+        &self.tracked_has_classes
+    }
+
+    /// Returns the set of ID atoms referenced by positive `:has(...)` requirements.
+    #[inline]
+    pub fn tracked_has_ids(&self) -> &PrecomputedHashSet<Atom> {
+        &self.tracked_has_ids
+    }
+
+    /// Returns the set of lowercase tag names referenced by positive `:has(...)` requirements.
+    #[inline]
+    pub fn tracked_has_local_names(&self) -> &PrecomputedHashSet<LocalName> {
+        &self.tracked_has_local_names
+    }
+
+    /// Returns the set of lowercase attribute names referenced by positive `:has(...)` requirements.
+    #[inline]
+    pub fn tracked_has_attrs(&self) -> &PrecomputedHashSet<LocalName> {
+        &self.tracked_has_attrs
+    }
+
+    /// Returns the set of class atoms referenced with `:not(:empty)` in positive `:has(...)` rules.
+    #[inline]
+    pub fn tracked_has_non_empty_classes(&self) -> &PrecomputedHashSet<Atom> {
+        &self.tracked_has_non_empty_classes
+    }
+
+    /// Returns whether a rule's positive `:has(...)` token requirement can possibly match
+    /// given the document's live token set.
+    #[inline]
+    pub fn has_requirement_satisfied(
+        &self,
+        selector: &Selector<SelectorImpl>,
+        live: &LiveHasTokens,
+    ) -> bool {
+        if !live.enabled {
+            return true;
+        }
+        let Some(req) = self
+            .has_requirements
+            .0
+            .get(&selectors::parser::SelectorKey::new(selector))
+        else {
+            return true;
+        };
+        req.lists.iter().all(|branches| {
+            branches.iter().any(|branch| {
+                branch.classes.iter().all(|c| live.classes.contains(c))
+                    && branch.ids.iter().all(|id| live.ids.contains(id))
+                    && branch
+                        .local_names
+                        .iter()
+                        .all(|ln| live.local_names.contains(ln))
+                    && branch.attrs.iter().all(|a| live.attrs.contains(a))
+                    && branch
+                        .non_empty_classes
+                        .iter()
+                        .all(|c| live.non_empty_classes.contains(c))
+            })
+        })
+    }
+
+    fn extract_selector_has_requirement(
+        selector: &Selector<SelectorImpl>,
+        depth: u8,
+    ) -> HasBranchRequirement {
+        let mut branch = HasBranchRequirement::default();
+        if depth > 4 {
+            return branch;
+        }
+        let mut compound_classes: SmallVec<[Atom; 2]> = SmallVec::new();
+        let mut compound_not_empty = false;
+        let flush_compound = |branch: &mut HasBranchRequirement,
+                              compound_classes: &mut SmallVec<[Atom; 2]>,
+                              compound_not_empty: &mut bool| {
+            if *compound_not_empty {
+                for c in compound_classes.iter() {
+                    if !branch.non_empty_classes.contains(c) {
+                        branch.non_empty_classes.push(c.clone());
+                    }
+                }
+            }
+            compound_classes.clear();
+            *compound_not_empty = false;
+        };
+        for inner in selector.iter_raw_match_order() {
+            match *inner {
+                Component::Combinator(_) => {
+                    flush_compound(&mut branch, &mut compound_classes, &mut compound_not_empty);
+                },
+                Component::Class(ref c) => {
+                    if !branch.classes.contains(&c.0) {
+                        branch.classes.push(c.0.clone());
+                    }
+                    if !compound_classes.contains(&c.0) {
+                        compound_classes.push(c.0.clone());
+                    }
+                },
+                Component::ID(ref id) => {
+                    if !branch.ids.contains(&id.0) {
+                        branch.ids.push(id.0.clone());
+                    }
+                },
+                Component::LocalName(ref ln) if ln.name == ln.lower_name => {
+                    if !branch.local_names.contains(&ln.lower_name) {
+                        branch.local_names.push(ln.lower_name.clone());
+                    }
+                },
+                Component::AttributeInNoNamespace {
+                    ref local_name, ..
+                } if !local_name.bytes().any(|b| b.is_ascii_uppercase()) => {
+                    if !branch.attrs.contains(local_name) {
+                        branch.attrs.push(local_name.clone());
+                    }
+                },
+                Component::AttributeInNoNamespaceExists {
+                    ref local_name,
+                    ref local_name_lower,
+                } if local_name == local_name_lower => {
+                    if !branch.attrs.contains(local_name_lower) {
+                        branch.attrs.push(local_name_lower.clone());
+                    }
+                },
+                Component::Negation(ref neg) => {
+                    if neg.slice().len() == 1 {
+                        let mut it = neg.slice()[0].iter_raw_match_order();
+                        if matches!(it.next(), Some(Component::Empty)) && it.next().is_none() {
+                            compound_not_empty = true;
+                        }
+                    }
+                },
+                Component::Is(ref list) | Component::Where(ref list) => {
+                    let slice = list.slice();
+                    if !slice.is_empty() {
+                        let mut common = Self::extract_selector_has_requirement(&slice[0], depth + 1);
+                        for sub in &slice[1..] {
+                            if common.is_empty() {
+                                break;
+                            }
+                            let next = Self::extract_selector_has_requirement(sub, depth + 1);
+                            common.intersect_with(&next);
+                        }
+                        if !common.is_empty() {
+                            for c in &common.classes {
+                                if !compound_classes.contains(c) {
+                                    compound_classes.push(c.clone());
+                                }
+                            }
+                            branch.merge_from(&common);
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        flush_compound(&mut branch, &mut compound_classes, &mut compound_not_empty);
+        branch
+    }
+
+    fn register_has_requirement(
+        &mut self,
+        selector: &Selector<SelectorImpl>,
+        quirks_mode: QuirksMode,
+    ) -> bool {
+        // In quirks mode class/id matching is ASCII case-insensitive; skip exact Atom lookup.
+        if quirks_mode == QuirksMode::Quirks {
+            return false;
+        }
+        let mut lists: SmallVec<[SmallVec<[HasBranchRequirement; 2]>; 1]> = SmallVec::new();
+        for comp in selector.iter_raw_match_order() {
+            if let Component::Has(ref rel_list) = *comp {
+                let mut branches: SmallVec<[HasBranchRequirement; 2]> = SmallVec::new();
+                let mut all_have_tokens = true;
+                for rel in rel_list.iter() {
+                    let branch = Self::extract_selector_has_requirement(&rel.selector, 0);
+                    if branch.is_empty() {
+                        all_have_tokens = false;
+                        break;
+                    }
+                    branches.push(branch);
+                }
+                if all_have_tokens && !branches.is_empty() {
+                    for branch in &branches {
+                        for c in &branch.classes {
+                            self.tracked_has_classes.insert(c.clone());
+                        }
+                        for id in &branch.ids {
+                            self.tracked_has_ids.insert(id.clone());
+                        }
+                        for ln in &branch.local_names {
+                            self.tracked_has_local_names.insert(ln.clone());
+                        }
+                        for a in &branch.attrs {
+                            self.tracked_has_attrs.insert(a.clone());
+                        }
+                        for nec in &branch.non_empty_classes {
+                            self.tracked_has_non_empty_classes.insert(nec.clone());
+                        }
+                    }
+                    lists.push(branches);
+                }
+            }
+        }
+        if lists.is_empty() {
+            return false;
+        }
+        self.has_requirements.0.insert(
+            selectors::parser::SelectorKey::new(selector),
+            HasRuleRequirement { lists },
+        );
+        true
     }
 
     /// Returns whether the given ElementState bit is relied upon by a selector
@@ -3902,12 +4260,18 @@ impl CascadeData {
             };
 
             let hashes = AncestorHashes::new(&selector, quirks_mode);
+            let has_positive_has_req = self.register_has_requirement(&selector, quirks_mode);
+            let packed_source_order = if has_positive_has_req {
+                self.rules_source_order | Rule::HAS_REQUIREMENT_BIT
+            } else {
+                self.rules_source_order
+            };
 
             let rule = Rule::new(
                 selector,
                 hashes,
                 StyleSource::from_declarations(declarations.clone()),
-                self.rules_source_order,
+                packed_source_order,
                 containing_rule_state.layer_id,
                 containing_rule_state.container_condition_id,
                 containing_rule_state.cascade_flags(),
@@ -4728,6 +5092,12 @@ impl CascadeData {
         self.scope_conditions.clear();
         self.scope_conditions.push(ScopeConditionReference::none());
         self.extra_data.clear();
+        self.has_requirements.0.clear();
+        self.tracked_has_classes.clear();
+        self.tracked_has_ids.clear();
+        self.tracked_has_local_names.clear();
+        self.tracked_has_attrs.clear();
+        self.tracked_has_non_empty_classes.clear();
         self.rules_source_order = 0;
         self.num_selectors = 0;
         self.num_declarations = 0;
@@ -4936,6 +5306,16 @@ impl SelectorMapEntry for Rule {
 }
 
 impl Rule {
+    /// High bit in `source_order` (ApplicableDeclarationBlock only uses 24 bits) marking rules
+    /// that have a registered positive `:has(...)` token requirement in `CascadeData::has_requirements`.
+    pub const HAS_REQUIREMENT_BIT: u32 = 1 << 31;
+
+    /// Returns whether this rule has a registered positive `:has(...)` token requirement.
+    #[inline]
+    pub fn has_positive_has_requirement(&self) -> bool {
+        (self.source_order & Self::HAS_REQUIREMENT_BIT) != 0
+    }
+
     /// Returns the specificity of the rule.
     pub fn specificity(&self) -> u32 {
         self.selector.specificity()
@@ -4951,7 +5331,7 @@ impl Rule {
     ) -> ApplicableDeclarationBlock {
         ApplicableDeclarationBlock::new(
             self.style_source.clone(),
-            self.source_order,
+            self.source_order & !Self::HAS_REQUIREMENT_BIT,
             level,
             self.specificity(),
             cascade_data.layer_order_for(self.layer_id),

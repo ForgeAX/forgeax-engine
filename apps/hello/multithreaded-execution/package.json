@@ -25,7 +25,6 @@
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-profiler": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
-    "@forgeax/engine-rhi-webgpu": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*"

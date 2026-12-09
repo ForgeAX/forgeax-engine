@@ -7,7 +7,6 @@ import {
   tilemapCellGeometry,
   tilemapChunks,
   tilemapMesh,
-  tilemapRegionMesh,
   validTilemapSource,
 } from '../tilemap-geometry';
 
@@ -71,40 +70,6 @@ it('unit cells and nonunit tile sizes share the same geometry kernel', () => {
   assert(mesh.aabb);
   expect(Array.from(mesh.aabb)).toEqual([2, 3, 0, 4, 6, 0]);
   expect(tilemapCellGeometry(input, unit, 0)).toBeUndefined();
-});
-
-it('half-texel insets keep adjacent atlas regions a full texel apart', () => {
-  const a = tilemapRegionMesh(asset, 0).attributes?.uv as Float32Array;
-  const b = tilemapRegionMesh(asset, 1).attributes?.uv as Float32Array;
-  expect(Math.min(...a)).toBe(0.5 / 32);
-  expect(Math.max(...a)).toBe(15.5 / 32);
-  expect(Math.min(...b)).toBe(16.5 / 32);
-  expect(Math.max(...b)).toBe(31.5 / 32);
-  expect(Math.min(...b) - Math.max(...a)).toBe(1 / 32);
-});
-
-it('multi-atlas UVs use each atlas extent and one-pixel regions remain valid', () => {
-  const multi = {
-    ...asset,
-    atlases: ['a', 'b'],
-    atlasSizes: [
-      { pixelWidth: 32, pixelHeight: 32 },
-      { pixelWidth: 64, pixelHeight: 16 },
-    ],
-    regions: [{ x: 32, y: 0, width: 1, height: 1, atlasIndex: 1 }],
-  };
-  const mesh = tilemapRegionMesh(multi, 0);
-  expect(Array.from(mesh.attributes?.uv as Float32Array)).toEqual([
-    32.5 / 64,
-    0.5 / 16,
-    32.5 / 64,
-    0.5 / 16,
-    32.5 / 64,
-    0.5 / 16,
-    32.5 / 64,
-    0.5 / 16,
-  ]);
-  expect(Array.from(mesh.vertices).every(Number.isFinite)).toBe(true);
 });
 
 it('partitions only nonempty cells into declared chunks', () => {

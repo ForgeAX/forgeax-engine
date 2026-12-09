@@ -671,9 +671,19 @@ export class Model {
     return this.runRust('torus', options, options, (s, a) => rustTorus(s, a, options));
   }
 
-  /** Revolve a `[radius, y]` profile about +Y. */
-  revolve(options: RevolveOptions & Placement): OpReport {
-    return this.runRust('revolve', options, options, (s, a) => rustRevolve(s, a, options));
+  /**
+   * Revolve a `[radius, y]` profile about +Y. `closed: true` joins the last point back to the first: a
+   * ring section whose points never reach the axis is otherwise left open between its last and first rows.
+   */
+  revolve(options: RevolveOptions & Placement & { readonly closed?: boolean }): OpReport {
+    const [first, last] = [options.points[0], options.points[options.points.length - 1]];
+    const open =
+      first !== undefined && last !== undefined && (first[0] !== last[0] || first[1] !== last[1]);
+    const profile =
+      options.closed === true && open
+        ? { ...options, points: [...options.points, first] }
+        : options;
+    return this.runRust('revolve', options, options, (s, a) => rustRevolve(s, a, profile));
   }
 
   /** Extrude an `[x, y]` outline along +Z without holes or bevel. */
@@ -2341,6 +2351,50 @@ export class Model {
     });
   }
 
+  /**
+   * Paint every corner of the faces with one color: linear RGB or RGBA components in [0, 1]
+   * (alpha defaults to 1) in the per-corner `color` channel, exported as the mesh `color`
+   * attribute. Faces that differ only in color can then share one material slot, and so one
+   * draw, with a material that reads vertex color. Each call also sets corners nobody painted
+   * to opaque white, so paint after the last operation that adds
+   * geometry; faces that operations derive keep or interpolate their source corners' colors.
+   */
+  color(faces: FaceSelector, color: readonly number[]): OpReport {
+    return this.runRustSelected('color', faces, { color: [...color] }, (store, ids) => {
+      if (
+        (color.length !== 3 && color.length !== 4) ||
+        color.some((c) => !(Number.isFinite(c) && c >= 0 && c <= 1))
+      )
+        return err(
+          modelingError(
+            'model-invalid-argument',
+            'color is linear [r, g, b] or [r, g, b, a] with every component in [0, 1]',
+            { color: [...color] },
+            'convert an sRGB hex color to linear components first',
+          ),
+        );
+      const rgba = [color[0] as number, color[1] as number, color[2] as number, color[3] ?? 1];
+      // Collect ids first: allocating the channel may move the views' memory.
+      const { fHalf, hNext, hFace, halfHighWater } = store.views();
+      const painted: number[] = [];
+      for (const face of ids) {
+        const first = fHalf[face] as number;
+        let h = first;
+        do {
+          painted.push(h);
+          h = hNext[h] as number;
+        } while (h !== first);
+      }
+      const corners: number[] = [];
+      for (let h = 0; h < halfHighWater; h++) if ((hFace[h] as number) >= 0) corners.push(h);
+      const before = store.channelViews('color');
+      const blank = before === undefined ? corners : corners.filter((h) => before.set[h] === 0);
+      for (const h of blank) store.setCorner('color', h, [1, 1, 1, 1]);
+      for (const h of painted) store.setCorner('color', h, rgba);
+      return ok({ painted: ids.length });
+    });
+  }
+
   markSharp(edges: EdgeSelector, sharp = true): OpReport {
     return this.runIntent(
       'markSharp',
@@ -3138,6 +3192,23 @@ export class Model {
     );
   }
 
+  private prepareRustSelection(
+    selector: Selector<Domain>,
+    accept: (store: RustEditMeshStore, ids: number[]) => void,
+  ): Result<RustEditMeshStore, ModelingError> {
+    const log: SelectorLog = { uses: [], truncated: false };
+    this.selectorLog = log;
+    return recordSelectors(log, () => {
+      const ensured = this.ensureRustStore();
+      if (!ensured.ok) return ensured;
+      const store = ensured.value;
+      const selected = resolveOnRustStore(store, selector, log);
+      if (!selected.ok) return selected;
+      accept(store, selected.value);
+      return ensured;
+    });
+  }
+
   private runRustVertices(
     op: string,
     target: FaceSelector | VertSelector,
@@ -3154,35 +3225,25 @@ export class Model {
       { selector: target.description, ...args },
       {},
       (store, _attr, diagnostics) => body(store, verts, diagnostics),
-      () => {
-        const log: SelectorLog = { uses: [], truncated: false };
-        this.selectorLog = log;
-        return recordSelectors(log, () => {
-          const ensured = this.ensureRustStore();
-          if (!ensured.ok) return ensured;
-          const store = ensured.value;
-          const selector = target as Selector<'face' | 'vert'>;
-          const selected = resolveOnRustStore(store, selector, log);
-          if (!selected.ok) return selected;
+      () =>
+        this.prepareRustSelection(target, (store, facesOrVerts) => {
           if (target.domain === 'vert') {
-            verts = selected.value;
-          } else {
-            const v = store.views();
-            const seen = new Set<number>();
-            for (const f of selected.value) {
-              const start = v.fHalf[f] ?? -1;
-              let h = start;
-              if (h < 0) continue;
-              do {
-                seen.add(v.hVert[h] ?? 0);
-                h = v.hNext[h] ?? -1;
-              } while (h >= 0 && h !== start);
-            }
-            verts = [...seen].sort((a, b) => a - b);
+            verts = facesOrVerts;
+            return;
           }
-          return ok(store);
-        });
-      },
+          const v = store.views();
+          const seen = new Set<number>();
+          for (const f of facesOrVerts) {
+            const start = v.fHalf[f] ?? -1;
+            let h = start;
+            if (h < 0) continue;
+            do {
+              seen.add(v.hVert[h] ?? 0);
+              h = v.hNext[h] ?? -1;
+            } while (h >= 0 && h !== start);
+          }
+          verts = [...seen].sort((a, b) => a - b);
+        }),
     );
   }
 
@@ -3204,19 +3265,10 @@ export class Model {
       { selector: selector.description, ...args },
       args as Placement,
       (store, attr, diagnostics, repair) => body(store, ids, diagnostics, attr, repair),
-      () => {
-        const log: SelectorLog = { uses: [], truncated: false };
-        this.selectorLog = log;
-        return recordSelectors(log, () => {
-          const ensured = this.ensureRustStore();
-          if (!ensured.ok) return ensured;
-          const store = ensured.value;
-          const selected = resolveOnRustStore(store, selector, log);
-          if (!selected.ok) return selected;
-          ids = selected.value;
-          return ok(store);
-        });
-      },
+      () =>
+        this.prepareRustSelection(selector, (_store, selected) => {
+          ids = selected;
+        }),
     );
   }
 

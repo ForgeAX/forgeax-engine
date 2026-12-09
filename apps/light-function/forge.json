@@ -7,7 +7,8 @@
   ],
   "assetLibraries": [
     "@forgeax/engine/content",
-    "@forgeax-assets/light-function"
+    "@forgeax-assets/light-function",
+    "@forgeax-assets/light-function-materials"
   ],
   "roots": {
     "engine": "dcea9578-7bd0-5632-97e9-09abff1a6ac5",

@@ -5,9 +5,9 @@ import {
   decodeTape,
   openReplay,
   readbackTexturePixels,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../../scripts/test/byte-equality.mjs';
 import { cloudKernelVertex, loadCloudKernel } from './cloud-mode0-kernels.fixture';
@@ -163,18 +163,8 @@ struct CloudHistoryProbeParams { lanes:array<vec4f,11> }
       );
       expect(work).toBeDefined();
       if (!work) throw new Error('Missing production cloud history kernel probe');
-      const replayAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const replayDevice = (
-        await replayAdapter.requestDevice(
-          replayDeviceRequest(tape, replayAdapter.features, replayAdapter.limits),
-        )
-      ).unwrap();
-      const replay = (
-        await openReplay(tape, {
-          device: replayDevice,
-          createShaderModule: webgpu.createShaderModule,
-        })
-      ).unwrap();
+      const replayDevice = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+      const replay = (await openReplay(tape, replayDevice)).unwrap();
       try {
         const inspected = (
           await replay.inspectWork(work.workIndex, ['pipeline', 'bindings', 'pixels'])

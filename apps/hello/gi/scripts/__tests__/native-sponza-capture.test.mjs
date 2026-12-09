@@ -90,7 +90,6 @@ test("writes one exact RHI tape from the next completed Renderer frame", async (
   let boundaryCount = 0;
   let resolveCapture;
   const recorder = {
-    backend: { rhi: { identity: "recorded-rhi" } },
     captureFrame(options) {
       captureOptions = options;
       return new Promise((resolve) => {
@@ -119,7 +118,6 @@ test("writes one exact RHI tape from the next completed Renderer frame", async (
   });
 
   try {
-    assert.equal(capture.rhi, recorder.backend.rhi);
     assert.equal(capture.idle, true);
     assert.deepEqual(capture.requestAfterCompletedFrame(100, "irradiance-field"), {
       status: "armed",
@@ -166,7 +164,6 @@ test("reports snapshot boundary errors without writing an artifact", async () =>
   const directory = await mkdtemp(join(tmpdir(), "forgeax-native-sponza-capture-fail-"));
   const outputPath = join(directory, "frame.rhitape");
   const recorder = {
-    backend: { rhi: {} },
     captureFrame() {
       return Promise.resolve({ ok: false, error: { code: "capture-snapshot-failed" } });
     },

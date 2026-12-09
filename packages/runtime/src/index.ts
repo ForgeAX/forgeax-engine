@@ -10,7 +10,6 @@ export {
   type RhiWebgpuRuntimeCause,
   type RhiWebgpuRuntimeDetail,
 } from '@forgeax/engine-rhi';
-export { acquireCanvasContext } from '@forgeax/engine-rhi-webgpu';
 export {
   AssetError,
   type AssetErrorCode,

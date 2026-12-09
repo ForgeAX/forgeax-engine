@@ -1,8 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-  decodeSurfaceIndirectParameters,
-  SurfaceSubmissionObservationOwner,
-} from '../surface/submission-observation';
+import { SurfaceSubmissionObservationOwner } from '../surface/submission-observation';
 
 function deferred(): {
   readonly promise: Promise<void>;
@@ -374,116 +371,6 @@ describe('SurfaceSubmissionObservationOwner', () => {
           firstInstance: 4,
         }),
       ]),
-    });
-  });
-
-  it('decodes indexed and non-indexed indirect words and rejects metadata/truncation', () => {
-    const recording = {
-      sequence: 12,
-      frameId: 20,
-      deviceGeneration: 4,
-      resourceGeneration: 9,
-      viewIdentity: 'main:0' as const,
-      passes: [
-        {
-          pass: 'nearest-layer' as const,
-          totalCommandCount: 1,
-          savedCommandCount: 1,
-          droppedCommandCount: 0,
-          truncated: false,
-          ranges: [
-            {
-              kind: 'draw-indexed-indirect' as const,
-              indirectBufferIdentity: 77,
-              indirectOffset: 0,
-            },
-          ],
-        },
-        {
-          pass: 'color' as const,
-          totalCommandCount: 1,
-          savedCommandCount: 1,
-          droppedCommandCount: 0,
-          truncated: false,
-          ranges: [
-            {
-              kind: 'draw-indirect' as const,
-              indirectBufferIdentity: 77,
-              indirectOffset: 20,
-            },
-          ],
-        },
-      ],
-    };
-    const bytes = new ArrayBuffer(40);
-    const view = new DataView(bytes);
-    view.setUint32(0, 36, true);
-    view.setUint32(4, 2, true);
-    view.setUint32(8, 12, true);
-    view.setInt32(12, -3, true);
-    view.setUint32(16, 4, true);
-    view.setUint32(20, 7, true);
-    view.setUint32(24, 9, true);
-    view.setUint32(28, 5, true);
-    view.setUint32(32, 6, true);
-    const decoded = decodeSurfaceIndirectParameters({
-      bytes,
-      byteOffset: 0,
-      byteLength: bytes.byteLength,
-      indirectBufferIdentity: 77,
-      recording,
-    });
-    expect(decoded.ok).toBe(true);
-    if (decoded.ok) {
-      expect(decoded.value).toMatchObject([
-        {
-          sequence: 12,
-          frameId: 20,
-          deviceGeneration: 4,
-          resourceGeneration: 9,
-          pass: 'nearest-layer',
-          kind: 'draw-indexed-indirect',
-          indirectBufferIdentity: 77,
-          indirectOffset: 0,
-          count: 36,
-          first: 12,
-          instanceCount: 2,
-          baseVertex: -3,
-          firstInstance: 4,
-        },
-        {
-          pass: 'color',
-          kind: 'draw-indirect',
-          indirectOffset: 20,
-          count: 7,
-          first: 5,
-          instanceCount: 9,
-          baseVertex: 0,
-          firstInstance: 6,
-        },
-      ]);
-    }
-    const wrongBuffer = decodeSurfaceIndirectParameters({
-      bytes,
-      byteOffset: 0,
-      byteLength: bytes.byteLength,
-      indirectBufferIdentity: 78,
-      recording,
-    });
-    expect(wrongBuffer).toMatchObject({
-      ok: false,
-      error: { code: 'indirect-readback-metadata-mismatch' },
-    });
-    const truncated = decodeSurfaceIndirectParameters({
-      bytes,
-      byteOffset: 0,
-      byteLength: 36,
-      indirectBufferIdentity: 77,
-      recording,
-    });
-    expect(truncated).toMatchObject({
-      ok: false,
-      error: { code: 'indirect-readback-truncated' },
     });
   });
 

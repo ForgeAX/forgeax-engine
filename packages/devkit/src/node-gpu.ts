@@ -127,3 +127,40 @@ export async function withBuildGpuDevice<T>(
     device?.destroy();
   }
 }
+
+/**
+ * Runs `run` with `gpu` as `navigator.gpu`. A kernel that owns its device requests it there,
+ * so a Node tool that renders on an explicit `GPU` wraps the renderer's creation in this.
+ * `adapterRequested` sees each adapter the kernel is given.
+ */
+export async function withNavigatorGpu<T>(
+  gpu: GPU,
+  run: () => Promise<T>,
+  adapterRequested?: (adapter: GPUAdapter | null) => void,
+): Promise<T> {
+  const host = globalThis.navigator as object | undefined;
+  if (host === undefined) throw new Error('this Node runtime has no navigator object');
+  const observed =
+    adapterRequested === undefined
+      ? gpu
+      : new Proxy(gpu, {
+          get(target, key) {
+            if (key === 'requestAdapter')
+              return async (options?: GPURequestAdapterOptions) => {
+                const adapter = await target.requestAdapter(options);
+                adapterRequested(adapter);
+                return adapter;
+              };
+            const value = Reflect.get(target, key, target);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+  const previous = Object.getOwnPropertyDescriptor(host, 'gpu');
+  Object.defineProperty(host, 'gpu', { configurable: true, value: observed });
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) Reflect.deleteProperty(host, 'gpu');
+    else Object.defineProperty(host, 'gpu', previous);
+  }
+}

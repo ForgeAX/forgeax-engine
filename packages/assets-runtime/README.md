@@ -396,18 +396,6 @@ handle. It performs neither network I/O nor GPU upload. Missing browser
 capabilities, unsupported formats and decode failures remain structured errors.
 Shipped source textures use the same ordinary Catalog/Pack loading path.
 
-`DynamicTextureStore` handles native video frames and explicit Canvas updates;
-[CanvasTexture](../render/README.md#canvas-textures) remains Render's public
-source API. It preserves a previous accepted view when resize/upload fails and
-retires its own device resources without destroying caller-owned native content.
-Canvas uploads allocate complete mip chains; video retains one level. Dirty
-chains enter a queue on successful upload. After material binding records actual
-consumers, the existing mip generator records only queued chains into a command
-buffer submitted before scene work in the same Renderer submission. An empty
-queue allocates nothing. Submission acknowledges that upload; abort retains pending work,
-and scratch resources retire on either outcome. sRGB mip filtering occurs in
-linear light.
-
 ## AssetEvidence SDK boundary
 
 `inspect(guid)` projects injected source, Catalog, Cook
@@ -714,62 +702,14 @@ absence of WebCrypto never disables verification.
 
 ## GPU mip generation
 
-All mipmap entrypoints consume `RhiDevice` and opaque RHI resource handles. The
-injected shader factory accepts that same device and returns `ShaderModule`, so
-backend factories pass directly through initialization and recovery. Async
-generation prewarms the pipeline and uses the synchronous submission path.
-Ordinary preparation failures return `RhiError`; combined preparation and
-unconfirmed scratch retirement retain both causes in an aggregate failure.
+Mip chains requested with `mips: { kind: 'generate' }` are produced by the renderer's
+executor on its own device (the `generateMips` command of `@forgeax/engine-render-kernel`).
+This package holds no device code for it.
 
-The internal `encodeMipmaps` helper records into a caller encoder and returns
-backend-temporary cleanup without finishing or submitting. `prepareMipmaps` delegates to
-it and retains its finish/discard transaction. Its optional capture callback
-transfers cleanup responsibility before encoding, not permission to finish or
-submit. Cancellation during encoding defers scratch release until encoding stops;
-failed cleanup attempts every owned scratch and remains faulted on repeat discard.
-The same receipt survives encoding failure so its caller can retain unconfirmed
-resources. Dynamic Canvas updates share the Renderer's submission rather than
-opening a separate queue path.
-
-`prepareMipmaps` and `blitMipmapsSync` accept `arrayLayerCount` for 2D array and
-cube textures; omission retains the single-layer 2D path. All layers retain the
-same linear-light filter and format, including sRGB decode and encode.
-
-| Backend | Generation and temporary storage |
-|:--|:--|
-| WebGPU / native wgpu | Read one mip/layer view and render directly into the next disjoint mip of the same layer; no scratch, array staging or copies. Targets need `TEXTURE_BINDING` and `RENDER_ATTACHMENT`. |
-| WebGL2 | Keep physical 2D images and copies. Array/cube slices cannot be reinterpreted as physical `sampler2D` textures, and mip views share mutable texture levels. Ordinary 2D source inputs retain their `TEXTURE_BINDING` / `COPY_DST` contract. |
-
-Renderer residency supplies layer count and usage from the existing texture
-layout. Recovery records without submitting; its owner finishes or discards
-that same transaction, retiring any backend temporaries exactly once.
-
-Catalog revision windows use Types’ `checkCatalogRevisionContinuity` for the same
-root membership, monotonicity and single-step rules in Pack production and Runtime
-replica admission. Shape validation and replica row/scope checks remain separate.
-
-Generated color outputs can choose the default `box`, `gaussian` (a separable
-4×4 binomial kernel), or `{ kind: 'sharpen', strength }` (integer 0–10).
-Sharpening adds the difference between the narrow and 8×8 broad filter's
-luminance to the narrow-filtered RGB. Alpha follows the narrow filter.
-Strength zero selects Gaussian. The wider filters clamp edge taps and use
-the same linear-light and sRGB attachment contract as the default.
-GPU-authored custom chains select their own filtering in the generator recipe.
-
-For generated normal outputs, `GeneratedTextureDescriptor.mipFilter` may select
-`normal-roughness` (default: `box`). This mode requires linear `rgba8unorm` and
-`mips: { kind: 'generate' }`. Level zero is an encoded RGB unit normal with zero
-alpha. Generated RGB stores the mean normal; alpha stores a perceptual roughness
-floor. Consumers add its fourth power to authored roughness's fourth power and
-normalize or otherwise decode the filtered normal. This is a normal-variance
-model, not an arbitrary alpha-preserving filter or an exact composite of dynamic
-material layers. A 0.001 mean-length dead zone bounds half-float roundoff.
-
-The normal filter lazily prepares two MRT pipelines (RGBA8 result + half-float
-mean), using a transient mean chain shared across array layers. WebGL2 stages the
-first source/output to avoid physical texture feedback. `mipmapTemporaryByteLength`
-reports setup storage; Renderer includes it in its reservation and releases it
-at queue completion. No pixel readback occurs. Box mip generation is unchanged.
+`GeneratedTextureDescriptor.mipFilter` values other than the default `box` (`gaussian`,
+`sharpen`, `normal-roughness`) are declared in the texture contract but are not admitted
+by the executor: a generated texture that selects one is not baked. GPU-authored custom
+chains select their own filtering in the generator recipe and are unaffected.
 
 ## Runtime GPU texture assets
 

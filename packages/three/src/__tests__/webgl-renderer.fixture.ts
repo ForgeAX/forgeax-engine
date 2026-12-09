@@ -8,7 +8,8 @@ import { displayPixels, readyFrames, SIZE, testScene } from './render.fixture';
  */
 export async function verifyWebGLRenderer(
   shared: Pick<THREE.WebGLRendererParameters, 'canvas' | 'forgeax'>,
-  alphaMode: () => string | undefined,
+  /** The canvas's configured alpha mode; omitted for a headless renderer, which has no canvas. */
+  alphaMode?: () => string | undefined,
 ) {
   for (const parameters of [
     { context: {} },
@@ -46,7 +47,7 @@ export async function verifyWebGLRenderer(
     expect(() => renderer.getContext()).toThrow('three-unsupported');
     await renderer.init();
     await readyFrames(renderer, s.scene, s.camera, 60);
-    expect(alphaMode()).toBe('opaque');
+    if (alphaMode !== undefined) expect(alphaMode()).toBe('opaque');
     // r187 info: the last render call's native draw commands and triangles.
     const frames = renderer.info.render.frame;
     renderer.render(s.scene, s.camera);

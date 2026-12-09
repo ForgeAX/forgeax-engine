@@ -19,7 +19,6 @@ import {
   installMaterialReadyShaders,
   type MaterialReady,
 } from '@forgeax/engine-assets-runtime';
-import { readbackTexturePixels } from '@forgeax/engine-rhi-debug';
 import type { CookedMaterialRecord } from '@forgeax/engine-pack';
 import { decodeMaterialProgramWire, type RuntimePackEnvelope } from '@forgeax/engine-pack/runtime';
 import type {
@@ -802,29 +801,6 @@ async function bootstrap(target: HTMLCanvasElement): Promise<void> {
         void legacyDebugDrawHost
           .observeCurrentFrame({
             semantic: 'linear-hdr',
-            readback: async (lease: {
-              readonly descriptor: {
-                readonly texture: Parameters<typeof readbackTexturePixels>[1];
-                readonly size: { readonly width: number; readonly height: number };
-              };
-            }) => {
-              try {
-                if (debugDrawHost.device === undefined) {
-                  return err(new Error('RHI device unavailable'));
-                }
-                return ok(
-                  await readbackTexturePixels(
-                    debugDrawHost.device,
-                    lease.descriptor.texture,
-                    lease.descriptor.size.width,
-                    lease.descriptor.size.height,
-                    { bytesPerTexel: 8 },
-                  ),
-                );
-              } catch (cause) {
-                return err(cause instanceof Error ? cause : new Error(String(cause)));
-              }
-            },
           })
           .then((observed) => {
             frameReadbackInFlight = false;

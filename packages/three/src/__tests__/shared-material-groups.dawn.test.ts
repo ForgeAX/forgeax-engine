@@ -18,6 +18,7 @@ it('materials sharing a bind group keep their own parameters on dawn', {
   const renderer = new THREE.WebGPURenderer({
     canvas: surface.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: {
         shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()),
       },

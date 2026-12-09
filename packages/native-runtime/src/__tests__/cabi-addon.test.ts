@@ -309,6 +309,68 @@ describe('createCabiNativeAddon', () => {
     kernel.dispose();
   });
 
+  it('caches windowFacts()/windowSize() across benign redraw/input events and invalidates on resize/scale/mutation', () => {
+    const { host } = createMockCAbiHost();
+    let factsCalls = 0;
+    let currentFacts = { width: 0, height: 0, scaleFactor: 3.5, visible: true };
+    const encodeSingleEventBatch = (opcode: number): Uint8Array => {
+      const buf = new Uint8Array(14);
+      buf.set([0x46, 0x58, 0x45, 0x31], 0); // FXE1
+      buf[4] = 1; // version
+      new DataView(buf.buffer).setUint32(5, 1, true); // count = 1
+      buf[9] = opcode;
+      new DataView(buf.buffer).setUint32(10, 0, true); // empty field mask
+      return buf;
+    };
+    let nextBatch = encodeSingleEventBatch(4); // 'redraw'
+
+    const addon = createCabiNativeAddon({
+      ...host,
+      kernelWindowFactsJson: () => {
+        factsCalls += 1;
+        return JSON.stringify(currentFacts);
+      },
+      kernelPollWindowEvents: () => nextBatch,
+      kernelResizeWindow: () => {},
+      kernelSetWindowFullscreen: () => true,
+    });
+    const kernel = new addon.NativeRenderKernelHandle(2, null);
+
+    // Pre-attach 0x0 dimensions must never be cached.
+    expect(kernel.windowSize()).toEqual([0, 0]);
+    expect(kernel.windowSize()).toEqual([0, 0]);
+    expect(factsCalls).toBe(2);
+
+    // Valid nonzero visible dimensions are cached across benign redraw & pointer events.
+    currentFacts = { width: 2772, height: 1272, scaleFactor: 3.5, visible: true };
+    expect(kernel.windowSize()).toEqual([2772, 1272]);
+    expect(kernel.windowFacts()).toEqual(currentFacts);
+    kernel.pollWindowEvents(); // redraw (opcode 4)
+    nextBatch = encodeSingleEventBatch(9); // pointer-move (opcode 9)
+    kernel.pollWindowEvents();
+    expect(kernel.windowSize()).toEqual([2772, 1272]);
+    expect(factsCalls).toBe(3);
+
+    // 'resized' (opcode 2) immediately invalidates cached facts.
+    currentFacts = { width: 1272, height: 2772, scaleFactor: 3.5, visible: true };
+    nextBatch = encodeSingleEventBatch(2);
+    kernel.pollWindowEvents();
+    expect(kernel.windowSize()).toEqual([1272, 2772]);
+    expect(factsCalls).toBe(4);
+
+    // Explicit resizeWindow() and setWindowFullscreen() also invalidate.
+    currentFacts = { width: 1920, height: 1080, scaleFactor: 2.0, visible: true };
+    kernel.resizeWindow(1920, 1080);
+    expect(kernel.windowSize()).toEqual([1920, 1080]);
+    expect(factsCalls).toBe(5);
+
+    kernel.setWindowFullscreen(true);
+    expect(kernel.windowFacts()).toEqual(currentFacts);
+    expect(factsCalls).toBe(6);
+
+    kernel.dispose();
+  });
+
   it('flushes immediately and drops superseded draws when Canvas2D shrinks or resets to 0x0', () => {
     const { host, calls } = createMockCAbiHost();
     const addon = createCabiNativeAddon(host);
@@ -350,6 +412,196 @@ describe('createCabiNativeAddon', () => {
         bytes: [0x4f, 0x54, 0x54, 0x4f, 0x00, 0x01],
       },
     ]);
+    doc.free();
+  });
+
+  it('decodes images asynchronously via codecDecodeImageRgbaAsync when available and falls back to sync', async () => {
+    const makeFramedRgba = (w: number, h: number, rgba: number[]) => {
+      const out = new Uint8Array(8 + rgba.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint32(0, w, true);
+      dv.setUint32(4, h, true);
+      out.set(rgba, 8);
+      return out;
+    };
+    const { host } = createMockCAbiHost();
+    let asyncCalls = 0;
+    let syncCalls = 0;
+
+    const asyncAddon = createCabiNativeAddon({
+      ...host,
+      codecDecodeImageRgba: () => {
+        syncCalls++;
+        return makeFramedRgba(1, 1, [1, 2, 3, 255]);
+      },
+      codecDecodeImageRgbaAsync: async () => {
+        asyncCalls++;
+        return makeFramedRgba(2, 1, [10, 20, 30, 255, 40, 50, 60, 255]);
+      },
+    });
+    const asyncImg = await asyncAddon.decodeImageRgbaAsync(new Uint8Array([0x89, 0x50]));
+    expect(asyncCalls).toBe(1);
+    expect(syncCalls).toBe(0);
+    expect(asyncImg.width).toBe(2);
+    expect(asyncImg.height).toBe(1);
+    expect(Array.from(asyncImg.data)).toEqual([10, 20, 30, 255, 40, 50, 60, 255]);
+
+    const fallbackAddon = createCabiNativeAddon({
+      ...host,
+      codecDecodeImageRgba: () => {
+        syncCalls++;
+        return makeFramedRgba(1, 1, [7, 8, 9, 255]);
+      },
+    });
+    const fallbackImg = await fallbackAddon.decodeImageRgbaAsync(new Uint8Array([0xff, 0xd8]));
+    expect(syncCalls).toBe(1);
+    expect(fallbackImg.width).toBe(1);
+    expect(fallbackImg.height).toBe(1);
+    expect(Array.from(fallbackImg.data)).toEqual([7, 8, 9, 255]);
+  });
+
+  it('batches UiDocument geometry over binary uiBatchGeometry and short-circuits unchanged Canvas2D uploadToKernel', () => {
+    const { host, calls } = createMockCAbiHost();
+    const batchIdsReceived: bigint[] = [];
+    const addon = createCabiNativeAddon({
+      ...host,
+      uiBatchGeometry: (_doc, nodeIdsBytes) => {
+        const dv = new DataView(
+          nodeIdsBytes.buffer,
+          nodeIdsBytes.byteOffset,
+          nodeIdsBytes.byteLength,
+        );
+        const count = nodeIdsBytes.byteLength / 8;
+        const out = new Float64Array(count * 14);
+        for (let i = 0; i < count; i++) {
+          const id = dv.getBigUint64(i * 8, true);
+          batchIdsReceived.push(id);
+          out[i * 14 + 2] = Number(id) * 10;
+          out[i * 14 + 9] = Number(id) * 20;
+        }
+        return new Uint8Array(out.buffer, out.byteOffset, out.byteLength);
+      },
+    });
+    const doc = addon.NativeUiDocument.with_resources('<div></div>', 800, 600, 1, new Uint8Array());
+    doc.set_style(2n, 'width', '120px');
+    if (!doc.batch_geometry) throw new Error('Expected doc.batch_geometry');
+    const geo = doc.batch_geometry(new BigUint64Array([2n, 5n]));
+    expect(calls.filter((c) => c.name === 'uiApplyMutations')).toHaveLength(1);
+    expect(calls.filter((c) => c.name === 'uiQueryJson')).toHaveLength(0);
+    expect(batchIdsReceived).toEqual([2n, 5n]);
+    expect(geo.length).toBe(28);
+    expect(geo[2]).toBe(20);
+    expect(geo[14 + 9]).toBe(100);
+    doc.free();
+
+    const kernel = new addon.NativeRenderKernelHandle(2, null);
+    const canvas = new addon.NativeCanvas2D(32, 32);
+    canvas.fillRect(0, 0, 16, 16);
+    const rev1 = canvas.uploadToKernel(kernel, 9, 1, 0);
+    expect(rev1).toBe(1);
+    // Repeated steady-state uploadToKernel with zero new draws must skip C-ABI crossing.
+    expect(canvas.uploadToKernel(kernel, 9, 2, rev1)).toBe(1);
+    expect(canvas.uploadToKernel(kernel, 9, 3, rev1)).toBe(1);
+    expect(calls.filter((c) => c.name === 'canvas2dUploadToKernel')).toHaveLength(1);
+    // After a real draw, uploadToKernel crosses C-ABI again.
+    canvas.fillRect(1, 1, 4, 4);
+    const rev2 = canvas.uploadToKernel(kernel, 9, 4, rev1);
+    expect(rev2).toBe(2);
+    expect(calls.filter((c) => c.name === 'canvas2dUploadToKernel')).toHaveLength(2);
+    canvas.dispose();
+    kernel.dispose();
+  });
+
+  it('routes all high-frequency UiDocument queries through zero-JSON typed C-ABI bindings (including unaligned byte views)', () => {
+    const { host, calls } = createMockCAbiHost();
+    let collectedIds: bigint[] = [];
+    const makeUnaligned = (typed: Float64Array | BigUint64Array) => {
+      const srcBytes = new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
+      const padded = new Uint8Array(srcBytes.byteLength + 3);
+      padded.set(srcBytes, 3);
+      return padded.subarray(3);
+    };
+    const addon = createCabiNativeAddon({
+      ...host,
+      uiBatchGeometry: (_doc, nodeIdsBytes) => {
+        const dv = new DataView(
+          nodeIdsBytes.buffer,
+          nodeIdsBytes.byteOffset,
+          nodeIdsBytes.byteLength,
+        );
+        const count = nodeIdsBytes.byteLength / 8;
+        const out = new Float64Array(count * 14);
+        for (let i = 0; i < count; i++) {
+          const id = Number(dv.getBigUint64(i * 8, true));
+          out.set(
+            [1, 2, id * 10, id * 5, id * 12, id * 6, 0, 8, 9, id * 20, id * 10, 4, 1280, 720],
+            i * 14,
+          );
+        }
+        return makeUnaligned(out);
+      },
+      uiLayoutVersion: () => 17,
+      uiRect: (_doc, id) => makeUnaligned(new Float64Array([Number(id), 24, 160, 48])),
+      uiScrollMetrics: (_doc, id) =>
+        makeUnaligned(new Float64Array([4, 8, Number(id) * 100, 320, 120, 90, 1, 2])),
+      uiHit: (_doc, x, y) => BigInt(Math.round(x + y)),
+      uiFocused: () => 99n,
+      uiActiveModal: () => 77n,
+      uiCanFocus: (_doc, id) => id === 99n,
+      uiTouchPanAxes: (_doc, id) => Number(id) & 3,
+      uiHasDetachedCandidates: () => true,
+      uiCollectDetached: (_doc, retainedBytes) => {
+        const dv = new DataView(
+          retainedBytes.buffer,
+          retainedBytes.byteOffset,
+          retainedBytes.byteLength,
+        );
+        collectedIds = [];
+        for (let i = 0; i < retainedBytes.byteLength / 8; i++) {
+          collectedIds.push(dv.getBigUint64(i * 8, true));
+        }
+        return collectedIds.length;
+      },
+      uiQuerySelectorAll: (_doc, scope, selector) =>
+        selector === '.hit'
+          ? makeUnaligned(new BigUint64Array([scope + 1n, scope + 2n]))
+          : new Uint8Array(0),
+      uiMatchesSelector: (_doc, id, selector) => id === 9n && selector === '.hit',
+      uiNeedsClockTick: () => false,
+      uiNextAnimationWakeMs: () => Number.POSITIVE_INFINITY,
+    } as ForgeaxNativeCAbiHost);
+
+    const doc = addon.NativeUiDocument.with_resources(
+      '<main></main>',
+      1280,
+      720,
+      1,
+      new Uint8Array(),
+    );
+    doc.set_style(9n, 'transform', 'translateX(10px)');
+    expect(doc.layout_version()).toBe(17);
+    expect(Array.from(doc.rect(9n))).toEqual([9, 24, 160, 48]);
+    expect(Array.from(doc.scroll_metrics(3n))).toEqual([4, 8, 300, 320, 120, 90, 1, 2]);
+    expect(Array.from(doc.resize_box_metrics(4n))).toEqual([1, 2, 40, 20, 48, 24, 0]);
+    expect(Array.from(doc.element_layer_rect(4n))).toEqual([8, 9, 80, 40, 4, 1280, 720]);
+    expect(doc.hit(30, 45)).toBe(75n);
+    expect(doc.focused()).toBe(99n);
+    expect(doc.active_modal()).toBe(77n);
+    expect(doc.can_focus(99n)).toBe(true);
+    expect(doc.can_focus(12n)).toBe(false);
+    expect(doc.touch_pan_axes(7n)).toBe(3);
+    expect(doc.has_detached_candidates()).toBe(true);
+    expect(doc.collect_detached(new BigUint64Array([11n, 22n, 33n]))).toBe(3);
+    expect(collectedIds).toEqual([11n, 22n, 33n]);
+    expect(Array.from(doc.query(10n, '.hit'))).toEqual([11n, 12n]);
+    expect(doc.matches(9n, '.hit')).toBe(true);
+    expect(doc.matches(8n, '.hit')).toBe(false);
+    expect(doc.needs_clock_tick()).toBe(false);
+    expect(doc.next_animation_wake_ms()).toBe(Number.POSITIVE_INFINITY);
+
+    // Every single one of those 14 operations must bypass uiQueryJson completely!
+    expect(calls.filter((c) => c.name === 'uiApplyMutations')).toHaveLength(1);
+    expect(calls.filter((c) => c.name === 'uiQueryJson')).toHaveLength(0);
     doc.free();
   });
 

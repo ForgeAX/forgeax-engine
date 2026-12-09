@@ -18,11 +18,10 @@ import {
   encodeTape,
   openReplay,
   type RecorderAttachment,
-  replayDeviceRequest,
+  requestReplayBackend,
   type V7Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { ShaderTemplateManifest } from '@forgeax/engine-shader';
 import { compactTape } from './compact-tape.fixture';
@@ -376,16 +375,21 @@ export async function replayFurnace(
     const color = target?.attachments?.colorViewHandleIds[0];
     if (target === undefined || color === undefined)
       throw new Error('no captured draw evaluates environmentMultiScattering');
+    // In Reverse-Z render-kernel, skybox composites the opaque HDR color with the cubemap
+    // background into a separate HDR target in the immediately following `skybox` pass.
+    const skyboxWork = model.works.find(
+      (work) =>
+        work.workIndex > target.workIndex &&
+        fragment(work)?.entryPoint === 'skybox_fs' &&
+        work.attachments?.colorViewHandleIds[0] !== undefined,
+    );
+    const readWork = skyboxWork ?? target;
+    const readColor = readWork.attachments?.colorViewHandleIds[0] ?? color;
     const read = async (source: V7Tape) => {
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (
-        await adapter.requestDevice(replayDeviceRequest(source, adapter.features, adapter.limits))
-      ).unwrap();
-      const replay = (
-        await openReplay(source, { device, createShaderModule: webgpu.createShaderModule })
-      ).unwrap();
+      const device = (await requestReplayBackend(source, navigator.gpu)).unwrap();
+      const replay = (await openReplay(source, device)).unwrap();
       try {
-        const texels = (await replay.readResourceAtWork(color, target.workIndex)).unwrap();
+        const texels = (await replay.readResourceAtWork(readColor, readWork.workIndex)).unwrap();
         if (texels.format !== 'rgba16float') throw new Error(`unexpected ${texels.format}`);
         return {
           width: texels.width,

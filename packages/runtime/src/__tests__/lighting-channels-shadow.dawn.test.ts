@@ -1,9 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { it } from 'vitest';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
-import { luminancePng, offscreenCanvas } from './hdr-evidence.fixture';
+import { luminancePng } from './hdr-evidence.fixture';
 import { CHANNEL_SIZE } from './lighting-channels.fixture';
 import { verifyChannelShadows } from './lighting-channels-shadow.fixture';
 import { renderValue } from './standard-gbuffer-replay.fixture';
@@ -11,28 +10,32 @@ import { renderValue } from './standard-gbuffer-replay.fixture';
 it('keeps direct matching independent of directional, spot and point shadow casters', {
   timeout: 300_000,
 }, async () => {
-  const target = offscreenCanvas(CHANNEL_SIZE);
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = kernelDeviceRecorder();
   const host = renderValue(
-    await createKernelCompatRenderer(target.canvas, {
-      rhi: recorder.backend.rhi,
+    await createKernelCompatRenderer(null, {
+      width: CHANNEL_SIZE,
+      height: CHANNEL_SIZE,
+      gpuDeviceObserver: recording.observer,
       outputFormat: 'rgba8unorm',
     }),
   );
   const directory = 'artifacts/lighting-channels/dawn-shadow';
   mkdirSync(directory, { recursive: true });
   try {
-    await verifyChannelShadows(host.renderer, recorder, async (name, tape, image, facts) => {
-      writeFileSync(`${directory}/${name}.rhitape`, tape.bytes);
-      writeFileSync(`${directory}/${name}.png`, luminancePng(image, CHANNEL_SIZE));
-      writeFileSync(
-        `${directory}/${name}.json`,
-        JSON.stringify({ digest: tape.digest, facts }, null, 2),
-      );
-    });
+    await verifyChannelShadows(
+      host.renderer,
+      recording.recorder,
+      async (name, tape, image, facts) => {
+        writeFileSync(`${directory}/${name}.rhitape`, tape.bytes);
+        writeFileSync(`${directory}/${name}.png`, luminancePng(image, CHANNEL_SIZE));
+        writeFileSync(
+          `${directory}/${name}.json`,
+          JSON.stringify({ digest: tape.digest, facts }, null, 2),
+        );
+      },
+    );
   } finally {
     renderValue(await host.renderer.dispose());
-    target.destroy();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
   }
 });

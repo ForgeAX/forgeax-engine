@@ -1,5 +1,5 @@
 import type { RequestDeviceOptions } from '@forgeax/engine-rhi';
-import { requestAdapterFrom } from '@forgeax/engine-rhi-webgpu';
+import { requestAdapterFrom } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 
 /** Keep native validation at the provider seam, including recorded devices. */
 export async function nativeAdapterFixture() {

@@ -12,6 +12,7 @@
 
 use core::ops::RangeInclusive;
 
+use crate::resources::ResourcesInner;
 use crate::{AtlasId, Resources, Scene};
 use glifo::atlas::{PendingBitmapUpload, PendingClearRect};
 use glifo::renderer::replay_atlas_commands;
@@ -51,15 +52,14 @@ impl GlyphAtlasResources {
     }
 }
 
-impl Resources {
-    fn ensure_glyph_resources(&mut self) {
+impl ResourcesInner {
+    pub(crate) fn ensure_glyph_resources(&mut self) {
         if self.glyph_resources.is_none() {
             let (atlas_width, atlas_height) = self.image_cache.atlas_manager().config().atlas_size;
-            // TODO: Use a config optionally provided by the user!
             self.glyph_resources = Some(GlyphAtlasResources::with_config(
                 atlas_width,
                 atlas_height,
-                GlyphCacheConfig::default(),
+                self.glyph_cache_config.clone(),
             ));
         }
     }
@@ -227,32 +227,28 @@ impl<'a> GpuGlyphRunBackend<'a> {
         self,
         run: glifo::GlyphRun<'a>,
         glyphs: Glyphs,
-        render: impl FnOnce(&mut glifo::GlyphRunRenderer<'a, 'a, Glyphs>, &mut Scene) -> R,
+        render: impl for<'b> FnOnce(&mut glifo::GlyphRunRenderer<'b, 'b, Glyphs>, &mut Scene) -> R,
     ) -> R
     where
         Glyphs: Iterator<Item = Glyph> + Clone,
     {
-        let atlas_cacher = if self.atlas_cache_enabled {
-            self.resources.ensure_glyph_resources();
-            let glyph_resources = self
-                .resources
-                .glyph_resources
-                .as_mut()
-                .expect("glyph atlas resources must exist after initialization");
-            AtlasCacher::Enabled(
-                &mut glyph_resources.glyph_atlas,
-                &mut self.resources.image_cache,
-            )
-        } else {
-            AtlasCacher::Disabled
-        };
+        let scene = self.scene;
+        let atlas_cache_enabled = self.atlas_cache_enabled;
+        self.resources.with_inner_mut(|inner| {
+            let atlas_cacher = if atlas_cache_enabled {
+                inner.ensure_glyph_resources();
+                let glyph_resources = inner
+                    .glyph_resources
+                    .as_mut()
+                    .expect("glyph atlas resources must exist after initialization");
+                AtlasCacher::Enabled(&mut glyph_resources.glyph_atlas, &mut inner.image_cache)
+            } else {
+                AtlasCacher::Disabled
+            };
 
-        let mut glyph_run = run.build(
-            glyphs,
-            self.resources.glyph_prep_cache.as_mut(),
-            atlas_cacher,
-        );
-        render(&mut glyph_run, self.scene)
+            let mut glyph_run = run.build(glyphs, inner.glyph_prep_cache.as_mut(), atlas_cacher);
+            render(&mut glyph_run, scene)
+        })
     }
 }
 

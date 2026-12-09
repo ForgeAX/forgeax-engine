@@ -172,7 +172,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     ///
     /// This assumes styles are resolved and layout is complete.
     /// Make sure you do those before trying to render
-    pub fn paint_scene(&self, scene: &mut impl PaintScene) {
+    pub fn paint_scene(&self, scene: &mut (impl PaintScene + crate::SubtreeCacheHook)) {
         if self.dom.has_pending_critical_resources() {
             return;
         }
@@ -307,7 +307,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// to traverse back to the parent for its styles, or needing to pass down styles
     fn render_element(
         &self,
-        scene: &mut impl PaintScene,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
@@ -318,6 +318,825 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if matches!(node.taffy_display(), taffy::Display::None) {
             return;
         }
+
+        let is_root_element = self.root_element_id == Some(node_id);
+        let is_anon = node.is_anonymous();
+        let has_comp_hooks = scene.compositor_hooks_enabled();
+        let cache_eligible = !is_root_element
+            && !is_anon
+            && scene.subtree_cache_enabled()
+            && !node.element_data().is_some_and(|e| {
+                e.sub_doc_data().is_some()
+                    || e.text_input_data().is_some()
+                    || e.canvas_data().is_some_and(|c| c.texture_size.is_some())
+            });
+
+        // Fast O(1) exact clean-subtree probe BEFORE style lock, ink-bounds, or compositor setup!
+        if has_comp_hooks
+            && cache_eligible
+            && !scene.is_resident_promoted_element(node_id.as_u64())
+        {
+            let layout = node.final_layout();
+            let scroll = node.scroll_offset();
+            let coeffs = parent_style_transform.as_coeffs();
+            let probe_key = crate::SubtreeCacheKey {
+                node_id: node_id.as_u64(),
+                paint_version: node.paint_version,
+                layout_bits: [
+                    layout.location.x.to_bits(),
+                    layout.location.y.to_bits(),
+                    layout.size.width.to_bits(),
+                    layout.size.height.to_bits(),
+                ],
+                scroll_bits: [scroll.x.to_bits(), scroll.y.to_bits()],
+                transform_bits: [
+                    coeffs[0].to_bits(),
+                    coeffs[1].to_bits(),
+                    coeffs[2].to_bits(),
+                    coeffs[3].to_bits(),
+                    coeffs[4].to_bits(),
+                    coeffs[5].to_bits(),
+                ],
+                clip_bits: [
+                    clip_rect.x0.to_bits(),
+                    clip_rect.y0.to_bits(),
+                    clip_rect.x1.to_bits(),
+                    clip_rect.y1.to_bits(),
+                ],
+                bounds_bits: [0; 4],
+            };
+            if scene.try_replay_subtree_exact(&probe_key) {
+                return;
+            }
+        }
+
+        // Anonymous IFC / pseudo-element tight DamageRect tracking (never promoted standalone).
+        if !is_root_element && is_anon && has_comp_hooks {
+            let mut anon_ink: Option<Rect> = None;
+            if let Some(styles) = node.primary_styles() {
+                if styles.get_inherited_box().visibility == StyloVisibility::Visible {
+                    let opacity = styles.get_effects().opacity;
+                    if opacity > 0.0 {
+                        let layout = node.final_layout();
+                        let box_position =
+                            Vec2::new(layout.location.x as f64, layout.location.y as f64)
+                                * self.scale;
+                        let screen_xf = Affine::translate(Vec2 {
+                            x: -self.initial_x,
+                            y: -self.initial_y,
+                        }) * parent_style_transform
+                            * Affine::translate(box_position);
+                        let local_ink = self.compute_local_ink_bounds(node, &styles);
+                        anon_ink = Some(local_ink);
+                        let screen_ink_bbox =
+                            screen_xf.transform_rect_bbox(local_ink).intersect(clip_rect);
+                        let xf_c = screen_xf.as_coeffs();
+                        let self_visual_key =
+                            self.compute_self_visual_key_cached(scene, node, &styles);
+                        scene.record_inline_damage_node_compositor(
+                            node_id.as_u64(),
+                            self_visual_key,
+                            screen_ink_bbox,
+                            [
+                                xf_c[0].to_bits(),
+                                xf_c[1].to_bits(),
+                                xf_c[2].to_bits(),
+                                xf_c[3].to_bits(),
+                                xf_c[4].to_bits(),
+                                xf_c[5].to_bits(),
+                            ],
+                            opacity.to_bits(),
+                        );
+                    }
+                }
+            }
+            self.render_element_inner(scene, node_id, parent_style_transform, clip_rect, None, anon_ink);
+            return;
+        }
+
+        // Start subtree checkpoint BEFORE `begin_element_compositor` when compositor hooks are
+        // active so `CachedCompSubtree` captures this root element's `SeenNodeFrameInfo` too.
+        let pre_comp_cp = if has_comp_hooks && cache_eligible {
+            Some(scene.begin_subtree())
+        } else {
+            None
+        };
+
+        let mut comp_tracked = false;
+        let mut precomputed_raw_screen_ink: Option<Rect> = None;
+        let mut precomputed_local_ink: Option<Rect> = None;
+        if !is_root_element && !is_anon && has_comp_hooks {
+            if let Some(styles) = node.primary_styles() {
+                if styles.get_inherited_box().visibility == StyloVisibility::Visible
+                    && !(node.local_name() == "input"
+                        && node.attr(local_name!("type")) == Some("hidden"))
+                {
+                    let effects = styles.get_effects();
+                    let opacity = effects.opacity;
+                    if opacity > 0.0 {
+                        use style::values::specified::box_::WillChangeBits;
+                        let layout = node.final_layout();
+                        let box_position =
+                            Vec2::new(layout.location.x as f64, layout.location.y as f64)
+                                * self.scale;
+                        let local_css_transform =
+                            node.transform().as_deref().copied().unwrap_or_default();
+                        let parent_screen_xf = Affine::translate(Vec2 {
+                            x: -self.initial_x,
+                            y: -self.initial_y,
+                        }) * parent_style_transform;
+                        let screen_xf = parent_screen_xf
+                            * Affine::translate(box_position)
+                            * local_css_transform;
+                        let local_ink = self.compute_local_ink_bounds(node, &styles);
+                        precomputed_local_ink = Some(local_ink);
+                        let raw_screen_ink = screen_xf.transform_rect_bbox(local_ink);
+                        precomputed_raw_screen_ink = Some(raw_screen_ink);
+                        let screen_ink_bbox = raw_screen_ink.intersect(clip_rect);
+                        let wc_bits = styles.get_box().will_change.bits;
+                        let will_change_to = wc_bits
+                            .intersects(WillChangeBits::TRANSFORM | WillChangeBits::OPACITY);
+                        let has_anim = self.dom.has_active_node_animation(node_id);
+                        let has_fg_filter = !effects.filter.0.is_empty();
+                        let has_bg_filter = !effects.backdrop_filter.0.is_empty();
+                        let has_complex_isolation = effects.mix_blend_mode
+                            != style::computed_values::mix_blend_mode::T::Normal
+                            || styles
+                                .get_svg()
+                                .mask_image
+                                .0
+                                .iter()
+                                .any(|image| !matches!(image, style::values::generics::image::GenericImage::None));
+                        let might_promote = will_change_to
+                            || has_anim
+                            || has_fg_filter
+                            || opacity < 1.0
+                            || node.transform().is_some()
+                            || scene.is_resident_promoted_element(node_id.as_u64());
+                        let self_visual_key =
+                            self.compute_self_visual_key_cached(scene, node, &styles);
+                        let (blocks_promotion, local_content_key) = if might_promote {
+                            if Self::node_self_blocks_vector_layer(node, Some(&styles)) {
+                                (true, 0)
+                            } else {
+                                let (desc_hash, desc_blocks) =
+                                    self.resolve_descendants_meta_cached(scene, node_id, node);
+                                if desc_blocks {
+                                    (true, 0)
+                                } else {
+                                    let mut h = self_visual_key;
+                                    h ^= node.scroll_offset().x.to_bits();
+                                    h = h.wrapping_mul(0x100000001B3);
+                                    h ^= node.scroll_offset().y.to_bits();
+                                    h = h.wrapping_mul(0x100000001B3);
+                                    h ^= desc_hash;
+                                    h = h.wrapping_mul(0x100000001B3);
+                                    (false, h.max(1))
+                                }
+                            }
+                        } else {
+                            (true, 0)
+                        };
+                        let frame_radii = [0.0_f32; 4];
+                        let info = crate::ElementCompositorInfo {
+                            node_id: node_id.as_u64(),
+                            paint_version: node.paint_version,
+                            self_visual_key,
+                            local_content_key,
+                            parent_transform: parent_screen_xf,
+                            box_position,
+                            local_css_transform,
+                            border_box_size: (
+                                layout.size.width as f64 * self.scale,
+                                layout.size.height as f64 * self.scale,
+                            ),
+                            local_ink_bounds: local_ink,
+                            screen_ink_bbox,
+                            clip_rect,
+                            border_radii: frame_radii,
+                            opacity,
+                            will_change_transform_or_opacity: will_change_to,
+                            has_active_css_animation: has_anim,
+                            has_foreground_filter: has_fg_filter,
+                            has_backdrop_filter: has_bg_filter,
+                            has_complex_isolation,
+                            subtree_blocks_layer_promotion: blocks_promotion,
+                        };
+                        match scene.begin_element_compositor(&info) {
+                            crate::ElementPaintAction::SkipPromotedLayer => {
+                                if let Some(cp) = pre_comp_cp {
+                                    scene.cancel_subtree(cp);
+                                }
+                                return;
+                            }
+                            crate::ElementPaintAction::RecordPromotedLayer {
+                                layer_origin,
+                                layer_size,
+                            } => {
+                                if let Some(cp) = pre_comp_cp {
+                                    scene.cancel_subtree(cp);
+                                }
+                                let local_clip = Rect::new(
+                                    0.0,
+                                    0.0,
+                                    layer_size.0 as f64,
+                                    layer_size.1 as f64,
+                                );
+                                self.render_element_inner(
+                                    scene,
+                                    node_id,
+                                    Affine::translate(Vec2::new(self.initial_x, self.initial_y)),
+                                    local_clip,
+                                    Some(layer_origin),
+                                    precomputed_local_ink,
+                                );
+                                scene.end_element_compositor(node_id.as_u64(), true);
+                                return;
+                            }
+                            crate::ElementPaintAction::Inline => {
+                                comp_tracked = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let cache_entry = if cache_eligible {
+            let layout = node.final_layout();
+            let scroll = node.scroll_offset();
+            let coeffs = parent_style_transform.as_coeffs();
+            let screen_bbox = if let Some(raw_ink) = precomputed_raw_screen_ink {
+                raw_ink
+            } else {
+                let box_position =
+                    Vec2::new(layout.location.x as f64, layout.location.y as f64) * self.scale;
+                let node_transform = parent_style_transform
+                    * Affine::translate(box_position)
+                    * node.transform().as_deref().copied().unwrap_or_default();
+                let screen_transform = Affine::translate(Vec2 {
+                    x: -self.initial_x,
+                    y: -self.initial_y,
+                }) * node_transform;
+                let local_bounds = node
+                    .primary_styles()
+                    .map(|st| self.compute_local_ink_bounds(node, &st))
+                    .unwrap_or_else(|| node.paint_bounds(self.scale));
+                screen_transform.transform_rect_bbox(local_bounds)
+            };
+            let key = crate::SubtreeCacheKey {
+                node_id: node_id.as_u64(),
+                paint_version: node.paint_version,
+                layout_bits: [
+                    layout.location.x.to_bits(),
+                    layout.location.y.to_bits(),
+                    layout.size.width.to_bits(),
+                    layout.size.height.to_bits(),
+                ],
+                scroll_bits: [scroll.x.to_bits(), scroll.y.to_bits()],
+                transform_bits: [
+                    coeffs[0].to_bits(),
+                    coeffs[1].to_bits(),
+                    coeffs[2].to_bits(),
+                    coeffs[3].to_bits(),
+                    coeffs[4].to_bits(),
+                    coeffs[5].to_bits(),
+                ],
+                clip_bits: [
+                    clip_rect.x0.to_bits(),
+                    clip_rect.y0.to_bits(),
+                    clip_rect.x1.to_bits(),
+                    clip_rect.y1.to_bits(),
+                ],
+                bounds_bits: [
+                    screen_bbox.x0.to_bits(),
+                    screen_bbox.y0.to_bits(),
+                    screen_bbox.x1.to_bits(),
+                    screen_bbox.y1.to_bits(),
+                ],
+            };
+            if let Some(cp) = pre_comp_cp {
+                if scene.try_replay_subtree_translated(&key, cp) {
+                    if comp_tracked {
+                        scene.end_element_compositor(node_id.as_u64(), false);
+                    }
+                    return;
+                }
+                Some((key, cp))
+            } else {
+                if scene.try_replay_subtree(&key) {
+                    if comp_tracked {
+                        scene.end_element_compositor(node_id.as_u64(), false);
+                    }
+                    return;
+                }
+                Some((key, scene.begin_subtree()))
+            }
+        } else {
+            if let Some(cp) = pre_comp_cp {
+                scene.cancel_subtree(cp);
+            }
+            None
+        };
+
+        self.render_element_inner(scene, node_id, parent_style_transform, clip_rect, None, precomputed_local_ink);
+
+        if let Some((key, checkpoint)) = cache_entry {
+            scene.end_subtree(checkpoint, key);
+        }
+        if comp_tracked {
+            scene.end_element_compositor(node_id.as_u64(), false);
+        }
+    }
+
+    fn compute_local_ink_bounds(&self, node: &Node, styles: &ComputedValues) -> Rect {
+        let layout = node.final_layout();
+        let bw = layout.size.width as f64 * self.scale;
+        let bh = layout.size.height as f64 * self.scale;
+        let border_rect = Rect::new(0.0, 0.0, bw.max(0.0), bh.max(0.0));
+        let mut bounds = if node.clips_overflow() {
+            border_rect
+        } else {
+            node.paint_bounds(self.scale).union(border_rect)
+        };
+
+        let effects = styles.get_effects();
+        for shadow in effects.box_shadow.0.iter().filter(|sh| !sh.inset) {
+            let hx = shadow.base.horizontal.px() as f64 * self.scale;
+            let vy = shadow.base.vertical.px() as f64 * self.scale;
+            let blur = (shadow.base.blur.px() as f64).max(0.0) * self.scale;
+            let spread = shadow.spread.px() as f64 * self.scale;
+            let pad = (spread + blur * 3.25).max(0.0) + 1.0;
+            bounds = bounds.union(border_rect.inflate(pad, pad) + Vec2::new(hx, vy));
+        }
+
+        let outline = styles.get_outline();
+        match outline.outline_style {
+            style::values::computed::OutlineStyle::Auto => {
+                let pad = 3.0 * self.scale + 1.0;
+                bounds = bounds.union(border_rect.inflate(pad, pad));
+            }
+            style::values::computed::OutlineStyle::BorderStyle(bs) => {
+                if !matches!(
+                    bs,
+                    style::values::computed::BorderStyle::None
+                        | style::values::computed::BorderStyle::Hidden
+                ) {
+                    let ow = (outline.outline_width.0.to_f64_px() * self.scale).max(0.0);
+                    let oo = (outline.outline_offset.to_f64_px() * self.scale).max(0.0);
+                    let pad = ow + oo + 1.0;
+                    bounds = bounds.union(border_rect.inflate(pad, pad));
+                }
+            }
+        }
+
+        if let Some(filter) = convert_filters(&effects.filter.0) {
+            let exp = filter.expansion_rect();
+            bounds.x0 += exp.x0.min(0.0);
+            bounds.y0 += exp.y0.min(0.0);
+            bounds.x1 += exp.x1.max(0.0);
+            bounds.y1 += exp.y1.max(0.0);
+        }
+
+        bounds.inflate(2.0, 2.0)
+    }
+
+    #[inline]
+    fn node_self_blocks_vector_layer(node: &Node, styles: Option<&ComputedValues>) -> bool {
+        if let Some(el) = node.element_data() {
+            if el.sub_doc_data().is_some()
+                || el.text_input_data().is_some()
+                || el.canvas_data().is_some_and(|c| c.texture_size.is_some())
+            {
+                return true;
+            }
+            #[cfg(feature = "custom-widget")]
+            if el.custom_widget_data().is_some() {
+                return true;
+            }
+        }
+        if let Some(st) = styles {
+            if !st.get_effects().backdrop_filter.0.is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn subtree_blocks_descendants_vector_layer(&self, root_id: NodeId) -> bool {
+        let root_node = &self.dom.as_ref().tree()[root_id];
+        let mut stack: Vec<NodeId> = root_node
+            .paint_children
+            .borrow()
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let mut visited = 0usize;
+        while let Some(id) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                return true;
+            }
+            let n = &self.dom.as_ref().tree()[id];
+            if matches!(n.taffy_display(), taffy::Display::None) {
+                continue;
+            }
+            let st = n.primary_styles();
+            if Self::node_self_blocks_vector_layer(n, st.as_deref().map(|v| &**v)) {
+                return true;
+            }
+            for &cid in n.paint_children.borrow().iter().flatten() {
+                stack.push(cid);
+            }
+        }
+        false
+    }
+
+    fn compute_children_content_sig(&self, node: &Node) -> u64 {
+        let mut h = 0xCBF29CE484222325u64;
+        #[inline]
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001B3);
+        }
+        mix(&mut h, self.scale.to_bits());
+        for &cid in &node.children {
+            let cn = &self.dom.as_ref().tree()[cid];
+            if let NodeData::Text(ref t) = cn.data {
+                mix(&mut h, cid.as_u64());
+                mix(&mut h, cn.paint_version);
+                mix(&mut h, t.content.len() as u64);
+            }
+        }
+        for &pid in node.paint_children.borrow().iter().flatten() {
+            let child = &self.dom.as_ref().tree()[pid];
+            let cfl = child.final_layout();
+            mix(&mut h, pid.as_u64());
+            mix(
+                &mut h,
+                if child.is_anonymous() {
+                    node.paint_version
+                } else {
+                    child.paint_version
+                },
+            );
+            mix(
+                &mut h,
+                ((cfl.location.x.to_bits() as u64) << 32) | (cfl.location.y.to_bits() as u64),
+            );
+            mix(
+                &mut h,
+                ((cfl.size.width.to_bits() as u64) << 32) | (cfl.size.height.to_bits() as u64),
+            );
+            mix(&mut h, child.scroll_offset().x.to_bits());
+            mix(&mut h, child.scroll_offset().y.to_bits());
+        }
+        h.max(1)
+    }
+
+    fn resolve_descendants_meta_cached(
+        &self,
+        scene: &mut impl crate::SubtreeCacheHook,
+        node_id: NodeId,
+        node: &Node,
+    ) -> (u64, bool) {
+        let pv_tag = (1u64 << 63) | node.paint_version;
+        if !node.is_anonymous()
+            && let Some(hit) = scene.get_cached_subtree_content_meta(node_id.as_u64(), pv_tag)
+        {
+            return hit;
+        }
+        let sig = self.compute_children_content_sig(node) & !(1u64 << 63);
+        if let Some(hit) = scene.get_cached_subtree_content_meta(node_id.as_u64(), sig) {
+            return hit;
+        }
+        let blocks = self.subtree_blocks_descendants_vector_layer(node_id);
+        let ckey = if !blocks {
+            let mut h = 0x9E3779B97F4A7C15u64;
+            self.hash_descendants_content_cached(scene, &mut h, node);
+            h.max(1)
+        } else {
+            0
+        };
+        let store_sig = if !node.is_anonymous() && node.scroll_offset().x == 0.0 && node.scroll_offset().y == 0.0 {
+            pv_tag
+        } else {
+            sig.max(1)
+        };
+        scene.put_cached_subtree_content_meta(node_id.as_u64(), store_sig, ckey, blocks);
+        (ckey, blocks)
+    }
+
+    fn compute_self_visual_key_cached(
+        &self,
+        scene: &mut impl crate::SubtreeCacheHook,
+        node: &Node,
+        styles: &ComputedValues,
+    ) -> u64 {
+        struct FnvFmtHasher(u64);
+        impl FnvFmtHasher {
+            #[inline]
+            fn mix(&mut self, v: u64) {
+                self.0 ^= v;
+                self.0 = self.0.wrapping_mul(0x100000001B3);
+            }
+        }
+        impl std::fmt::Write for FnvFmtHasher {
+            #[inline]
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                for &b in s.as_bytes() {
+                    self.0 ^= u64::from(b);
+                    self.0 = self.0.wrapping_mul(0x100000001B3);
+                }
+                Ok(())
+            }
+        }
+        use std::fmt::Write as _;
+
+        let fl = node.final_layout();
+        let mut layout_hw = FnvFmtHasher(0xCBF29CE484222325);
+        for bits in [
+            fl.size.width.to_bits() as u64,
+            fl.size.height.to_bits() as u64,
+            fl.border.left.to_bits() as u64,
+            fl.border.top.to_bits() as u64,
+            fl.border.right.to_bits() as u64,
+            fl.border.bottom.to_bits() as u64,
+            fl.padding.left.to_bits() as u64,
+            fl.padding.top.to_bits() as u64,
+            fl.padding.right.to_bits() as u64,
+            fl.padding.bottom.to_bits() as u64,
+            self.scale.to_bits(),
+        ] {
+            layout_hw.mix(bits);
+        }
+        if let Some(el) = node.element_data() {
+            if let Some(ref il) = el.inline_layout_data {
+                layout_hw.mix(il.text.len() as u64);
+                layout_hw.mix(u64::from(il.block_offset.to_bits()));
+            }
+        }
+        let layout_sig = layout_hw.0.max(1);
+        let pure_chrome = !node.is_anonymous()
+            && node.element_data().is_some_and(|e| {
+                e.inline_layout_data.is_none()
+                    && e.raster_image_data().is_none()
+                    && e.canvas_data().is_none()
+                    && e.text_input_data().is_none()
+                    && e.checkbox_input_checked().is_none()
+            })
+            && !node
+                .children
+                .iter()
+                .any(|&cid| matches!(self.dom.as_ref().tree()[cid].data, NodeData::Text(_)));
+        let cache_ver = if pure_chrome {
+            let mut ph = 0x517cc1b727220a95u64;
+            for p in [
+                std::ptr::from_ref(styles.get_background()) as u64,
+                std::ptr::from_ref(styles.get_border()) as u64,
+                std::ptr::from_ref(styles.get_outline()) as u64,
+                std::ptr::from_ref(styles.get_effects()) as u64,
+                std::ptr::from_ref(styles.get_svg()) as u64,
+            ] {
+                ph = (ph ^ p).wrapping_mul(0x100000001B3);
+            }
+            (1u64 << 63) | ph
+        } else {
+            node.paint_version & !(1u64 << 63)
+        };
+        let cacheable = !node.is_anonymous()
+            && node
+                .element_data()
+                .is_none_or(|e| e.text_input_data().is_none() && e.canvas_data().is_none());
+        if cacheable {
+            if let Some(hit) =
+                scene.get_cached_base_visual_key(node.id.as_u64(), cache_ver, layout_sig)
+            {
+                return hit;
+            }
+        }
+
+        let mut hw = FnvFmtHasher(layout_sig);
+        let style_ptrs = [
+            std::ptr::from_ref(styles.get_background()) as usize,
+            std::ptr::from_ref(styles.get_border()) as usize,
+            std::ptr::from_ref(styles.get_outline()) as usize,
+            std::ptr::from_ref(styles.get_font()) as usize,
+            std::ptr::from_ref(styles.get_inherited_text()) as usize,
+            std::ptr::from_ref(styles.get_text()) as usize,
+            std::ptr::from_ref(styles.get_svg()) as usize,
+        ];
+        let base_style_hash = if let Some(sh) =
+            scene.get_cached_style_visual_hash(node.id.as_u64(), style_ptrs)
+        {
+            sh
+        } else {
+            let mut shw = FnvFmtHasher(0x9E3779B97F4A7C15);
+            let _ = write!(
+                &mut shw,
+                "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                styles.get_background(),
+                styles.get_border(),
+                styles.get_outline(),
+                styles.get_font(),
+                styles.get_inherited_text(),
+                styles.get_text(),
+                styles.get_svg(),
+            );
+            let sh = shw.0.max(1);
+            scene.put_cached_style_visual_hash(node.id.as_u64(), style_ptrs, sh);
+            sh
+        };
+        hw.mix(base_style_hash);
+        let effects = styles.get_effects();
+        if !effects.box_shadow.0.is_empty()
+            || !effects.filter.0.is_empty()
+            || effects.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+        {
+            let _ = write!(
+                &mut hw,
+                "{:?}|{:?}|{:?}",
+                &effects.box_shadow,
+                &effects.filter,
+                &effects.mix_blend_mode,
+            );
+        }
+        if let Some(el) = node.element_data() {
+            if let Some(img) = el.raster_image_data() {
+                hw.mix(img.width as u64);
+                hw.mix(img.height as u64);
+                hw.mix(img.data.id());
+            }
+            if let Some(cd) = el.canvas_data() {
+                hw.mix(cd.custom_paint_source_id);
+                if let Some([cw, ch]) = cd.texture_size {
+                    hw.mix(((cw as u64) << 32) | (ch as u64));
+                }
+            }
+            if let Some(ti) = el.text_input_data() {
+                hw.mix(u64::from(ti.scroll_offset.to_bits()));
+                let _ = write!(&mut hw, "{:?}", ti.editor.text());
+            }
+            if let Some(chk) = el.checkbox_input_checked() {
+                hw.mix(u64::from(chk));
+            }
+        }
+        // Mix inline formatting context (`inline_layout_data`) owned directly by `node` (note:
+        // CSS 2.1 anonymous block wrappers `cn.is_anonymous()` in `paint_children` are visited
+        // by `render_element` and `hash_descendants_content_cached` directly with their own tight
+        // ink bounding box!), plus any `display: inline` (`0x0` Taffy box) descendants inside it.
+        if let Some(ref il) = node
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_ref())
+        {
+            hw.mix(il.text.len() as u64);
+            let _ = hw.write_str(&il.text);
+            hw.mix(u64::from(il.block_offset.to_bits()));
+
+            let mut stack: smallvec::SmallVec<[blitz_dom::NodeId; 8]> =
+                if node.is_anonymous() {
+                    if let Some(dom_parent_id) = node.parent {
+                        // Anonymous IFC block: inline `<span>` elements remain in `dom_parent.children`.
+                        let mut s: smallvec::SmallVec<[blitz_dom::NodeId; 8]> = self.dom.as_ref().tree()
+                            [dom_parent_id]
+                            .children
+                            .iter()
+                            .copied()
+                            .collect();
+                        s.extend_from_slice(&node.children);
+                        s
+                    } else {
+                        node.children.iter().copied().collect()
+                    }
+                } else {
+                    node.children.iter().copied().collect()
+                };
+            while let Some(cid) = stack.pop() {
+                let cn = &self.dom.as_ref().tree()[cid];
+                if let Some(cel) = cn.element_data() {
+                    let c_layout = cn.final_layout();
+                    if cel.inline_layout_data.is_none()
+                        && c_layout.size.width == 0.0
+                        && c_layout.size.height == 0.0
+                    {
+                        if let Some(cs) = cn.primary_styles() {
+                            let c_ptrs = [
+                                std::ptr::from_ref(cs.get_background()) as usize,
+                                std::ptr::from_ref(cs.get_border()) as usize,
+                                std::ptr::from_ref(cs.get_outline()) as usize,
+                                std::ptr::from_ref(cs.get_font()) as usize,
+                                std::ptr::from_ref(cs.get_inherited_text()) as usize,
+                                std::ptr::from_ref(cs.get_text()) as usize,
+                                std::ptr::from_ref(cs.get_svg()) as usize,
+                            ];
+                            let c_sh = if let Some(hit) =
+                                scene.get_cached_style_visual_hash(cn.id.as_u64(), c_ptrs)
+                            {
+                                hit
+                            } else {
+                                let mut c_shw = FnvFmtHasher(0x9E3779B97F4A7C15);
+                                let _ = write!(
+                                    &mut c_shw,
+                                    "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                                    cs.get_background(),
+                                    cs.get_border(),
+                                    cs.get_outline(),
+                                    cs.get_font(),
+                                    cs.get_inherited_text(),
+                                    cs.get_text(),
+                                    cs.get_svg(),
+                                );
+                                let sh = c_shw.0.max(1);
+                                scene.put_cached_style_visual_hash(cn.id.as_u64(), c_ptrs, sh);
+                                sh
+                            };
+                            hw.mix(cn.id.as_u64());
+                            hw.mix(c_sh);
+                        }
+                        stack.extend_from_slice(&cn.children);
+                    }
+                } else if let NodeData::Text(ref t) = cn.data {
+                    hw.mix(t.content.len() as u64);
+                    let _ = hw.write_str(&t.content);
+                }
+            }
+        }
+        for &cid in &node.children {
+            let cn = &self.dom.as_ref().tree()[cid];
+            if let NodeData::Text(ref t) = cn.data {
+                hw.mix(t.content.len() as u64);
+                let _ = hw.write_str(&t.content);
+            }
+        }
+        let result = hw.0.max(1);
+        if cacheable {
+            scene.put_cached_base_visual_key(
+                node.id.as_u64(),
+                cache_ver,
+                layout_sig,
+                result,
+            );
+        }
+        result
+    }
+
+    fn hash_descendants_content_cached(
+        &self,
+        scene: &mut impl crate::SubtreeCacheHook,
+        h: &mut u64,
+        root: &Node,
+    ) {
+        #[inline]
+        fn mix(h: &mut u64, v: u64) {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001B3);
+        }
+        for &cid in &root.children {
+            let cn = &self.dom.as_ref().tree()[cid];
+            if let NodeData::Text(ref t) = cn.data {
+                mix(h, t.content.len() as u64);
+                for b in t.content.as_bytes() {
+                    mix(h, u64::from(*b));
+                }
+            }
+        }
+        for &pid in root.paint_children.borrow().iter().flatten() {
+            let child = &self.dom.as_ref().tree()[pid];
+            mix(h, pid.as_u64());
+            if let Some(cstyles) = child.primary_styles() {
+                mix(h, self.compute_self_visual_key_cached(scene, child, &cstyles));
+                mix(h, u64::from(cstyles.get_effects().opacity.to_bits()));
+            } else {
+                mix(h, child.paint_version);
+            }
+            let cfl = child.final_layout();
+            mix(h, cfl.location.x.to_bits() as u64);
+            mix(h, cfl.location.y.to_bits() as u64);
+            mix(h, cfl.size.width.to_bits() as u64);
+            mix(h, cfl.size.height.to_bits() as u64);
+            mix(h, child.scroll_offset().x.to_bits());
+            mix(h, child.scroll_offset().y.to_bits());
+            if let Some(xf) = child.transform() {
+                for c in xf.as_coeffs() {
+                    mix(h, c.to_bits());
+                }
+            }
+            let (child_desc_hash, _) = self.resolve_descendants_meta_cached(scene, pid, child);
+            mix(h, child_desc_hash);
+        }
+    }
+
+    fn render_element_inner<S: PaintScene + crate::SubtreeCacheHook>(
+        &self,
+        scene: &mut S,
+        node_id: NodeId,
+        parent_style_transform: Affine,
+        clip_rect: Rect,
+        promoted_root_origin: Option<Vec2>,
+        precomputed_local_ink: Option<Rect>,
+    ) {
+        let node = &self.dom.as_ref().tree()[node_id];
 
         // Only draw elements with a style
         let Some(styles) = node.primary_styles() else {
@@ -336,10 +1155,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
 
         let effects = styles.get_effects();
-        let opacity = effects.opacity;
-        if opacity == 0.0 {
+        let raw_opacity = effects.opacity;
+        if raw_opacity == 0.0 {
             return;
         }
+        let opacity = if promoted_root_origin.is_some() {
+            1.0
+        } else {
+            raw_opacity
+        };
         let has_opacity = opacity < 1.0;
 
         // `contain: paint` (and stronger values like `strict`/`content`) clips the element's
@@ -392,11 +1216,18 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             height: (size.height as f64 - scaled_pb.top - scaled_pb.bottom) * self.scale,
         };
 
-        // Don't render things that are out of view
-        let overflow = node.paint_bounds(self.scale);
-        let transform = parent_style_transform
-            * Affine::translate(box_position)
-            * node.transform().as_deref().copied().unwrap_or_default();
+        // Don't render things that are out of view (include outset box-shadow, outline, filter!)
+        let overflow = precomputed_local_ink.unwrap_or_else(|| self.compute_local_ink_bounds(node, &styles));
+        let transform = if let Some(origin) = promoted_root_origin {
+            Affine::translate(Vec2 {
+                x: self.initial_x - origin.x,
+                y: self.initial_y - origin.y,
+            })
+        } else {
+            parent_style_transform
+                * Affine::translate(box_position)
+                * node.transform().as_deref().copied().unwrap_or_default()
+        };
 
         let screen_transform = Affine::translate(Vec2 {
             x: -self.initial_x,
@@ -542,7 +1373,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     cx.stroke_devtools(scene);
                 };
 
-                let paint_box_contents = |cx: &mut ElementCx<'_, '_>, scene: &mut _| {
+                let paint_box_contents = |cx: &mut ElementCx<'_, '_>, scene: &mut S| {
                     // TODO: allow layers with opacity to be unclipped (overflow: visible)
                     let clip = if is_text_input || is_image {
                         &cx.frame.content_box_path()
@@ -550,43 +1381,157 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         &cx.frame.padding_box_path()
                     };
 
-                    // Clip layer if box requires clipping. Opacity set to 1.0
-                    self.layer_manager.maybe_with_layer(
-                        scene,
-                        should_clip,
-                        1.0, // opacity
-                        Fill::NonZero,
-                        cx.transform,
-                        clip,
-                        None,
-                        None,
-                        |scene| {
-                            // Scroll all content once in element-local coordinates.
-                            // The background and clip retain the unscrolled box.
-                            cx.transform = cx.transform * Affine::translate(Vec2 {
-                                x: -node.scroll_offset().x * self.scale,
-                                y: -node.scroll_offset().y * self.scale,
+                    let scroll_action = if should_clip
+                        && !is_image
+                        && !is_sub_doc
+                        && !is_text_input
+                        && promoted_root_origin.is_none()
+                        && scene.compositor_hooks_enabled()
+                    {
+                        use style::values::specified::box_::WillChangeBits;
+                        let so = node.scroll_offset();
+                        let box_s = styles.get_box();
+                        use style::values::computed::Overflow;
+                        let so_rect_probe = *node.scrollable_overflow();
+                        let has_scrollable_extent = (matches!(box_s.overflow_x, Overflow::Scroll | Overflow::Auto)
+                            && so_rect_probe.x1 > cx.frame.padding_box.x1 + 0.5)
+                            || (matches!(box_s.overflow_y, Overflow::Scroll | Overflow::Auto)
+                                && so_rect_probe.y1 > cx.frame.padding_box.y1 + 0.5);
+                        let active_scroll = has_scrollable_extent
+                            || self.dom.is_active_scroll_container(node_id)
+                            || so.x != 0.0
+                            || so.y != 0.0
+                            || box_s
+                                .will_change
+                                .bits
+                                .intersects(WillChangeBits::SCROLL)
+                            || scene.is_resident_scroll_layer(node_id.as_u64());
+                        if active_scroll {
+                            let so_rect = *node.scrollable_overflow();
+                            let scroll_ext = (
+                                so_rect.x1.max(cx.frame.padding_box.x1),
+                                so_rect.y1.max(cx.frame.padding_box.y1),
+                            );
+                            let self_blocks =
+                                Self::node_self_blocks_vector_layer(node, Some(&styles));
+                            let (desc_hash, desc_blocks) = if !self_blocks {
+                                self.resolve_descendants_meta_cached(scene, node_id, node)
+                            } else {
+                                (0, true)
+                            };
+                            let blocks = self_blocks || desc_blocks;
+                            let ckey = if !blocks {
+                                let mut sh = desc_hash;
+                                if node
+                                    .element_data()
+                                    .is_some_and(|el| el.inline_layout_data.is_some())
+                                {
+                                    sh ^= self.compute_self_visual_key_cached(scene, node, &styles);
+                                    sh = sh.wrapping_mul(0x100000001B3);
+                                }
+                                sh.max(1)
+                            } else {
+                                0
+                            };
+                            let pradii = [
+                                (cx.frame.border_radii.top_left.x - border.left as f64 * self.scale).max(0.0) as f32,
+                                (cx.frame.border_radii.top_right.x - border.right as f64 * self.scale).max(0.0) as f32,
+                                (cx.frame.border_radii.bottom_right.x - border.right as f64 * self.scale).max(0.0) as f32,
+                                (cx.frame.border_radii.bottom_left.x - border.left as f64 * self.scale).max(0.0) as f32,
+                            ];
+                            let sinfo = crate::ScrollContentCompositorInfo {
+                                node_id: node_id.as_u64(),
+                                content_key: ckey,
+                                unscrolled_transform: Affine::translate(Vec2 {
+                                    x: -self.initial_x,
+                                    y: -self.initial_y,
+                                }) * cx.transform,
+                                padding_clip_box: cx.frame.padding_box,
+                                padding_radii: pradii,
+                                ancestor_clip_rect: clip_rect,
+                                scroll_offset: (so.x * self.scale, so.y * self.scale),
+                                scroll_extent: scroll_ext,
+                                active_scroll,
+                                subtree_blocks_layer_promotion: blocks,
+                            };
+                            scene.begin_scroll_content_compositor(&sinfo)
+                        } else {
+                            crate::ElementPaintAction::Inline
+                        }
+                    } else {
+                        crate::ElementPaintAction::Inline
+                    };
+
+                    match scroll_action {
+                        crate::ElementPaintAction::SkipPromotedLayer => {}
+                        crate::ElementPaintAction::RecordPromotedLayer {
+                            layer_origin,
+                            layer_size,
+                        } => {
+                            let saved_xf = cx.transform;
+                            cx.transform = Affine::translate(Vec2 {
+                                x: self.initial_x - layer_origin.x,
+                                y: self.initial_y - layer_origin.y,
                             });
-                            cx.draw_image(scene);
-                            #[cfg(feature = "svg")]
-                            cx.draw_svg(scene);
-                            #[cfg(feature = "custom-widget")]
-                            cx.draw_custom_widget(scene);
-                            cx.draw_sub_document(scene);
-                            cx.draw_input(scene);
-                            cx.draw_text_input_text(scene, content_position);
+                            let full_scroll_clip = Rect::new(
+                                0.0,
+                                0.0,
+                                layer_size.0 as f64,
+                                layer_size.1 as f64,
+                            );
                             cx.draw_inline_layout(scene, content_position);
                             cx.draw_marker(scene, content_position);
-                            cx.draw_children(scene, cx.transform, child_clip_rect);
-                        },
-                    );
+                            cx.draw_children(scene, cx.transform, full_scroll_clip);
+                            cx.transform = saved_xf;
+                            scene.end_scroll_content_compositor(node_id.as_u64(), true);
+                        }
+                        crate::ElementPaintAction::Inline => {
+                            let so = node.scroll_offset();
+                            if scene.compositor_hooks_enabled() && (so.x != 0.0 || so.y != 0.0) {
+                                scene.notify_inline_scroll_fallback(
+                                    node_id.as_u64(),
+                                    [so.x.to_bits(), so.y.to_bits()],
+                                );
+                            }
+                            // Clip layer if box requires clipping. Opacity set to 1.0
+                            self.layer_manager.maybe_with_layer(
+                                scene,
+                                should_clip,
+                                1.0, // opacity
+                                Fill::NonZero,
+                                cx.transform,
+                                clip,
+                                None,
+                                None,
+                                |scene| {
+                                    // Scroll all content once in element-local coordinates.
+                                    // The background and clip retain the unscrolled box.
+                                    cx.transform = cx.transform * Affine::translate(Vec2 {
+                                        x: -so.x * self.scale,
+                                        y: -so.y * self.scale,
+                                    });
+                                    cx.draw_image(scene);
+                                    #[cfg(feature = "svg")]
+                                    cx.draw_svg(scene);
+                                    #[cfg(feature = "custom-widget")]
+                                    cx.draw_custom_widget(scene);
+                                    cx.draw_sub_document(scene);
+                                    cx.draw_input(scene);
+                                    cx.draw_text_input_text(scene, content_position);
+                                    cx.draw_inline_layout(scene, content_position);
+                                    cx.draw_marker(scene, content_position);
+                                    cx.draw_children(scene, cx.transform, child_clip_rect);
+                                },
+                            );
+                        }
+                    }
 
                     // Overlay scrollbars, drawn unscrolled above the
                     // clipped content.
                     #[cfg(feature = "scrollbars")]
                     {
                         cx.transform = unscrolled_transform;
-                        cx.draw_scrollbars(scene);
+                        cx.draw_scrollbars(scene, clip_rect);
                     }
                 };
 
@@ -661,7 +1606,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
     fn render_node(
         &self,
-        scene: &mut impl PaintScene,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
         node_id: NodeId,
         parent_style_transform: Affine,
         clip_rect: Rect,
@@ -787,7 +1732,11 @@ impl ElementCx<'_, '_> {
     /// Geometry comes from [`Node::scrollbar_thumb`], shared with the
     /// thumb-drag hit testing in blitz-dom.
     #[cfg(feature = "scrollbars")]
-    fn draw_scrollbars(&self, scene: &mut impl PaintScene) {
+    fn draw_scrollbars(
+        &self,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
+        clip_rect: Rect,
+    ) {
         // css-scrollbars-1 scrollbar-color: author thumb/track colors
         use blitz_dom::node::{ScrollbarColor, ScrollbarRef};
         use taffy::AbsoluteAxis;
@@ -833,6 +1782,14 @@ impl ElementCx<'_, '_> {
         // Chromium's hovered/pressed scrollbar contrast ratios.
         const HOVER_CONTRAST: f32 = 1.8;
         const ACTIVE_CONTRAST: f32 = 1.3;
+
+        let mut sb_local_union: Option<Rect> = None;
+        let mut sb_key = 0xCBF29CE484222325u64 ^ u64::from(opacity.to_bits());
+        let sb_mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001B3);
+        };
+        sb_mix(&mut sb_key, u64::from(dark_scheme));
 
         for axis in [AbsoluteAxis::Vertical, AbsoluteAxis::Horizontal] {
             if !self.node.wants_scrollbar(axis) {
@@ -893,6 +1850,51 @@ impl ElementCx<'_, '_> {
                     None,
                     &stroke_rect.to_rounded_rect(radius - stroke_width / 2.0),
                 );
+            }
+
+            if scene.compositor_hooks_enabled() {
+                let pad = 2.0 * self.scale.max(1.0);
+                let axis_box = if track_color.is_some() {
+                    let full_track =
+                        self.node.scrollbar_track(axis, thumb).scale_from_origin(self.scale);
+                    full_track.union(rect).inflate(pad, pad)
+                } else {
+                    rect.inflate(pad, pad)
+                };
+                sb_local_union = Some(match sb_local_union {
+                    Some(prev) => prev.union(axis_box),
+                    None => axis_box,
+                });
+                sb_mix(&mut sb_key, u64::from(matches!(axis, AbsoluteAxis::Horizontal)) + 1);
+                for b in [rect.x0.to_bits(), rect.y0.to_bits(), rect.x1.to_bits(), rect.y1.to_bits()] {
+                    sb_mix(&mut sb_key, b);
+                }
+                sb_mix(
+                    &mut sb_key,
+                    (u64::from(is_active) << 2)
+                        | (u64::from(is_hovered) << 1)
+                        | u64::from(track_highlighted),
+                );
+                for ch in color.components {
+                    sb_mix(&mut sb_key, u64::from(ch.to_bits()));
+                }
+            }
+        }
+
+        if scene.compositor_hooks_enabled() {
+            if let Some(local_box) = sb_local_union {
+                let screen_xf = Affine::translate(Vec2::new(
+                    -self.context.initial_x,
+                    -self.context.initial_y,
+                )) * self.transform;
+                let sb_screen = screen_xf.transform_rect_bbox(local_box).intersect(clip_rect);
+                if sb_screen.width() > 0.0 && sb_screen.height() > 0.0 {
+                    scene.record_overlay_scrollbar_compositor(
+                        node_id.as_u64(),
+                        sb_key.max(1),
+                        sb_screen,
+                    );
+                }
             }
         }
     }
@@ -1101,7 +2103,7 @@ impl ElementCx<'_, '_> {
 
     fn draw_reparented_child(
         &self,
-        scene: &mut impl PaintScene,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
         id: NodeId,
         position: taffy::Point<f32>,
         parent_transform: Affine,
@@ -1150,7 +2152,7 @@ impl ElementCx<'_, '_> {
 
     fn draw_children(
         &self,
-        scene: &mut impl PaintScene,
+        scene: &mut (impl PaintScene + crate::SubtreeCacheHook),
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
@@ -1320,7 +2322,7 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    fn draw_sub_document(&self, scene: &mut impl PaintScene) {
+    fn draw_sub_document(&self, scene: &mut (impl PaintScene + crate::SubtreeCacheHook)) {
         if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
             let scale = self.scale;
             let width = self.frame.content_box.width() as u32;
@@ -1341,7 +2343,9 @@ impl ElementCx<'_, '_> {
                 initial_y,
                 self.custom_widget_scenes,
             );
+            scene.enter_sub_document();
             painter.paint_scene(scene);
+            scene.exit_sub_document();
         }
     }
 

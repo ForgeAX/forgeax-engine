@@ -593,6 +593,30 @@ describe('WorldStreaming content budget', () => {
     expect(streaming.inspect().evictions).toBe(status.evictions);
   });
 
+  it('stays inside the budget on a first visit, before any cell has reported its weight', async () => {
+    const w = world({ bytes: () => 100 });
+    const streaming = createWorldStreaming({
+      levels: w.service,
+      partition: budgeted(1100),
+    }).unwrap();
+    // Twenty-one cells are wanted; the budget holds eleven. Step by step, so the most ever
+    // requested at once is seen and not only the settled state.
+    let most = 0;
+    for (let step = 0; step < 200; step++) {
+      streaming.update([250, 10, 250]);
+      await w.pump();
+      const requested = rows(streaming).filter((row) => row.requested !== 'unloaded').length;
+      most = Math.max(most, requested);
+    }
+    expect(most).toBe(11);
+    // The ten that do not fit were never loaded, so nothing was evicted to make room.
+    expect(w.loadOrder).toHaveLength(11);
+    expect(streaming.inspect()).toMatchObject({ active: 5, prepared: 6, failed: 0, evictions: 0 });
+    expect(streaming.inspect().budgets).toEqual([
+      { layer: 'near', budget: 1100, contentBytes: 1100, overBudget: false },
+    ]);
+  });
+
   it('evicts loaded cells when nearer cells need the room, and takes them back', async () => {
     const w = world({ bytes: () => 100 });
     const streaming = createWorldStreaming({

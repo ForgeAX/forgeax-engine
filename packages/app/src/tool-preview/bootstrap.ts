@@ -4,6 +4,8 @@ import {
   decodeTape,
   decodeToRgba8,
   openReplay,
+  type RecorderAttachment,
+  requestReplayBackend,
   type V7Tape,
 } from '@forgeax/engine-rhi-debug';
 import {
@@ -15,7 +17,7 @@ import {
 } from '@forgeax/engine-tool-runtime';
 import { encodeBase64, err, ok, type Result, sha256Async } from '@forgeax/engine-types';
 import { createApp } from '../browser';
-import { createBrowserRhiDebugRuntime } from '../internal/recordable-rhi';
+import { attachBrowserGpuDeviceRecorder } from '../host-adapter';
 import type { App, BundlerOptions, CreateAppOptions } from '../types';
 import {
   createToolPreviewRecipe,
@@ -268,29 +270,24 @@ async function replayAndEncodeFrame(
     ToolPreviewHostError
   >
 > {
-  let runtime: Awaited<ReturnType<typeof createBrowserRhiDebugRuntime>>;
-  try {
-    runtime = await createBrowserRhiDebugRuntime();
-  } catch (cause) {
+  const gpu = (globalThis.navigator as { readonly gpu?: GPU } | undefined)?.gpu;
+  if (gpu === undefined)
     return capabilityFail(
       'replay-runtime',
       'a fresh browser WebGPU runtime for offline replay',
       'Run replay in an isolated browser process; do not reuse the capture device.',
-      cause,
     );
-  }
-  const replayDevice = await runtime.createReplayDevice(parsed.value);
-  if (!replayDevice.ok)
+  // The device is requested with the features and limits the tape recorded.
+  const backend = await requestReplayBackend(parsed.value, gpu);
+  if (!backend.ok)
     return capabilityFail(
       'replay-device',
       'a fresh WebGPU device for offline replay',
       'the capture device cannot be reused as a substitute for fresh-device replay',
-      replayDevice.error,
+      backend.error,
     );
-  const replayResult = await openReplay(parsed.value, {
-    device: replayDevice.value,
-    createShaderModule: runtime.createShaderModule,
-  });
+  const replayResult = await openReplay(parsed.value, backend.value);
+  if (!replayResult.ok) backend.value.dispose();
   if (!replayResult.ok)
     return bootstrapFail(
       'replay-create',
@@ -351,6 +348,7 @@ async function replayAndEncodeFrame(
     outputContext.putImageData(new ImageData(rgba, width, height), 0, 0);
   } finally {
     await replay.dispose();
+    backend.value.dispose();
   }
   const nonBlackPixels = countNonBlackPixels(
     outputContext,
@@ -560,11 +558,11 @@ export async function replayToolPreviewCapture(
   });
 }
 
-export async function createToolPreviewHost(
+/** The preview canvas, laid out and connected: the caller's, or one created in the root. */
+function acquirePreviewCanvas(
   options: ToolPreviewHostOptions,
-): Promise<Result<ToolPreviewHost, ToolPreviewHostError>> {
-  const recipe = createToolPreviewRecipe(options.recipe);
-  const runId = options.runId ?? `preview-${crypto.randomUUID()}`;
+  recipe: ReturnType<typeof createToolPreviewRecipe>,
+): Result<{ canvas: HTMLCanvasElement; ownsCanvas: boolean }, ToolPreviewHostError> {
   const doc = options.root ?? (typeof document === 'undefined' ? undefined : document);
   if (options.canvas === undefined && doc === undefined)
     return capabilityFail(
@@ -577,7 +575,6 @@ export async function createToolPreviewHost(
     (typeof Document !== 'undefined' && doc instanceof Document
       ? doc.createElement('canvas')
       : undefined);
-  const ownsCanvas = options.canvas === undefined;
   if (canvas === undefined)
     return capabilityFail(
       'canvas',
@@ -592,32 +589,34 @@ export async function createToolPreviewHost(
       'preview canvas is connected before App creation',
       'attach the canvas to the document or pass a connected caller-owned canvas',
     );
+  return ok({ canvas, ownsCanvas: options.canvas === undefined });
+}
 
-  let runtime: Awaited<ReturnType<typeof createBrowserRhiDebugRuntime>>;
-  try {
-    runtime = await createBrowserRhiDebugRuntime();
-  } catch (cause) {
-    removeOwnedCanvas(canvas, ownsCanvas);
-    return capabilityFail(
-      'rhi-debug',
-      'a real WebGPU adapter and device',
-      'install or enable WebGPU; do not replace this route with RHI-null',
-      cause,
-    );
-  }
+export async function createToolPreviewHost(
+  options: ToolPreviewHostOptions,
+): Promise<Result<ToolPreviewHost, ToolPreviewHostError>> {
+  const recipe = createToolPreviewRecipe(options.recipe);
+  const runId = options.runId ?? `preview-${crypto.randomUUID()}`;
+  const acquired = acquirePreviewCanvas(options, recipe);
+  if (!acquired.ok) return acquired;
+  const { canvas, ownsCanvas } = acquired.value;
+
+  // The App's kernel creates the WebGPU device; the recorder attaches to it there. App owns
+  // the attachment and releases it with the renderer.
+  let recorder: RecorderAttachment | undefined;
   const profiler = createProfiler();
   const appResult = await createApp(
     canvas,
+    { ...(options.app ?? {}), profiler },
     {
-      ...(options.app ?? {}),
-      rhi: runtime.rhi,
-      rhiInstrumentation: runtime.rhiInstrumentation,
-      profiler,
+      ...(options.bundler ?? {}),
+      attachGpuDeviceRecorder: async (device, surface) => {
+        recorder = await attachBrowserGpuDeviceRecorder(device, surface);
+        return recorder;
+      },
     },
-    options.bundler,
   );
   if (!appResult.ok) {
-    await runtime.attachment.dispose();
     removeOwnedCanvas(canvas, ownsCanvas);
     return bootstrapFail(
       'renderer',
@@ -627,12 +626,21 @@ export async function createToolPreviewHost(
     );
   }
   const app = appResult.value;
+  if (recorder === undefined) {
+    await app.dispose();
+    removeOwnedCanvas(canvas, ownsCanvas);
+    return capabilityFail(
+      'rhi-debug',
+      'a real WebGPU adapter and device',
+      'install or enable WebGPU; do not replace this route with RHI-null',
+    );
+  }
+  const attachment: RecorderAttachment = recorder;
   const appErrors: unknown[] = [];
   const unsubscribeAppErrors = app.onError((error) => appErrors.push(error));
   const rollbackStartup = async () => {
     unsubscribeAppErrors();
     await app.dispose();
-    await runtime.attachment.dispose();
     removeOwnedCanvas(canvas, ownsCanvas);
   };
   let resourceFacts: ToolPreviewResourceFacts | undefined;
@@ -703,7 +711,7 @@ export async function createToolPreviewHost(
       return bootstrapFail('pause', paused.error.expected, paused.error.hint, paused.error);
     const executeStartedAtMs = performance.now();
     const actionTrace: ToolPreviewAction[] = [];
-    let encodedCapture: ReturnType<typeof runtime.attachment.captureFrame> | undefined;
+    let encodedCapture: ReturnType<RecorderAttachment['captureFrame']> | undefined;
     for (let frame = 0; frame < recipe.frames; frame += 1) {
       for (const action of recipe.actions.filter((candidate) => candidate.frame === frame)) {
         let accepted = false;
@@ -727,8 +735,8 @@ export async function createToolPreviewHost(
         actionTrace.push(action);
       }
       if (frame === recipe.frames - 1) {
-        encodedCapture = runtime.attachment.captureFrame();
-        const snapshot = await runtime.attachment.frameBoundary();
+        encodedCapture = attachment.captureFrame();
+        const snapshot = await attachment.frameBoundary();
         if (!snapshot.ok)
           return bootstrapFail(
             'rhi-snapshot',
@@ -742,7 +750,7 @@ export async function createToolPreviewHost(
         return bootstrapFail('frame', stepped.error.expected, stepped.error.hint, stepped.error);
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
-    const finalized = await runtime.attachment.frameBoundary();
+    const finalized = await attachment.frameBoundary();
     if (!finalized.ok)
       return bootstrapFail(
         'rhi-finalize',

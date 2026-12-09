@@ -155,7 +155,11 @@ async function main() {
       includeHiddenFiles: process.env.FORGEAX_ARTIFACT_INCLUDE_HIDDEN,
     });
   } else {
-    const paths = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
+    const paths = execFileSync('git', ['ls-files', '-z'], {
+      cwd: root,
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+    })
       .split('\0')
       .filter(Boolean);
     violations = trackedReportViolations(paths);

@@ -7,7 +7,9 @@ import {
   publicEngineFacadeSubpaths,
   publicEngineMembers,
 } from '../../packages/engine/scripts/public-facades.mjs';
+import { checkConsumerSkillCodeBlocks, typecheckEngineExamples } from './check-engine-examples.mjs';
 import { checkApiIndex } from './engine-api-index.mjs';
+import { CONSUMER_EXCLUDED_SKILLS } from './engine-package-lib.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const skillsRoot = resolve(root, 'skills');
@@ -200,6 +202,8 @@ for (const file of await markdownFiles(skillsRoot)) {
   await checkLinks(file, source);
   checkPublicFacadeImports(file, source);
   checkGameExamples(file, source);
+  const skillId = relative(skillsRoot, file).split(/[\\/]/)[0];
+  if (!CONSUMER_EXCLUDED_SKILLS.has(skillId)) checkDocumentationImports(file, source);
 }
 
 const capabilityCatalog = JSON.parse(
@@ -241,6 +245,8 @@ for (const file of [resolve(root, 'templates/AGENTS.md')]) {
 }
 
 failures.push(...checkApiIndex());
+failures.push(...typecheckEngineExamples(root));
+failures.push(...checkConsumerSkillCodeBlocks(root));
 
 if (failures.length > 0) {
   console.error(failures.join('\n'));

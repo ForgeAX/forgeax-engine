@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { querySubmittedTerrainHeight } from '@forgeax/engine-render';
 import { Terrain } from '@forgeax/engine-terrain';
 import { derive, numMipLevels, projectMaterialParameterSchema } from '@forgeax/engine-types';
@@ -10,15 +9,15 @@ import { terrainHarness } from './harness.mjs';
 
 const dir = resolve(import.meta.dirname, '../.forgeax-debug/surface-proof');
 mkdirSync(dir, { recursive: true });
-const recorder = attachRecorder(backend).unwrap();
-const h = await terrainHarness({ backendArgs: ['backend=metal'], appOptions: { rhi: recorder.backend.rhi } });
+const recording = kernelDeviceRecorder();
+const h = await terrainHarness({ backendArgs: ['backend=metal'], appOptions: { gpuDeviceObserver: recording.observer } });
 try {
   h.app.world.set(h.subjects.terrain, Terrain, { forcedLod: -1, lod0Diameter: 1.2 }).unwrap();
   for (let i = 0; i < 60; i++) await h.frame();
-  const pending = recorder.captureFrame();
-  (await recorder.frameBoundary()).unwrap();
+  const pending = recording.recorder.captureFrame();
+  (await recording.recorder.frameBoundary()).unwrap();
   const { receipt } = await h.frame();
-  (await recorder.frameBoundary()).unwrap();
+  (await recording.recorder.frameBoundary()).unwrap();
   const captured = (await pending).unwrap();
   writeFileSync(resolve(dir, 'display.rhitape'), captured.bytes);
   const tape = decodeTape(captured.bytes).unwrap(), model = buildFrameModel(tape);
@@ -112,5 +111,5 @@ try {
   assert.deepEqual(h.errors, []);
   const report = { status: 'PASS', receipt: { frameId: receipt.frameId, deviceGeneration: receipt.deviceGeneration }, digest: captured.digest, heightToleranceMetres: 1e-5, boundary: 'Actual raster tape uniforms, all mip bytes, VBO and IBO feed the shared Landscape WGSL kernel on the native GPU. GPU triangle interiors are compared with the public completed-picture query. This is kernel recomputation, not hardware vertex-stage transform feedback.', rows };
   writeFileSync(resolve(dir, 'report.json'), JSON.stringify(report, null, 2)); console.log(JSON.stringify(report, null, 2));
-} finally { await h.dispose(); (await recorder.dispose()).unwrap(); }
+} finally { await h.dispose(); await recording.dispose(); }
 process.exit(0);

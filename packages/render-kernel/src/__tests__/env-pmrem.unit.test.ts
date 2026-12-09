@@ -343,4 +343,72 @@ describe('prefilterEnvironmentCubemapRgba16f (GGX PMREM + cosine irradiance)', (
     // Shaders match UE 5.8.1 ComputeReflectionCaptureMipFromRoughness curve r * (1.7 - 0.7 * r)
     expect(WGSL_KERNEL_4BGL_PBR).toContain('r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip');
   });
+
+  it('delegates env_approximate_dfg to @forgeax/engine-shader approximateDirectDfg across full [0, 1]^2 GGX domain', () => {
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('fn approximateDirectDfg(');
+    expect(WGSL_KERNEL_4BGL_PBR).toContain('return approximateDirectDfg(roughness, ndotv);');
+
+    const f32 = Math.fround;
+    const evalDfg = (roughness: number, ndotv: number): readonly [number, number] => {
+      const r = f32(Math.min(Math.max(roughness, 0.0), 1.0));
+      const v = f32(Math.min(Math.max(ndotv, 0.0), 1.0));
+      const a = f32(r * r);
+      const sv = f32(Math.sqrt(v));
+      const g = f32(a / Math.max(f32(a + v), 1e-5));
+      const g2 = f32(g * g);
+      const h = f32(r / Math.max(f32(r + sv), 1e-5));
+      const h2 = f32(h * h);
+      const h3 = f32(h2 * h);
+      const essLoss = f32(
+        r * (-0.182316 + 4.964445 * sv - 0.150059 * v) +
+          a *
+            (-0.15324 +
+              3.468873 * r -
+              1.526266 * a +
+              (-6.173784 + 3.226509 * r) * sv +
+              (1.643702 - 0.973284 * a) * v) +
+          g * (1.156878 + 1.340418 * r - 1.982679 * a - 1.339244 * sv) +
+          g2 * (-0.901699 - 0.49649 * a) +
+          h * (-0.086662 - 0.53515 * r + 0.344775 * sv - 4.73017 * v) -
+          1.380603 * h2 +
+          1.25733 * h3,
+      );
+      const energy = f32(Math.min(Math.max(1.0 - essLoss, 0.0), 1.0));
+      const u = f32(1.0 - v);
+      const u2 = f32(u * u);
+      const f5 = f32(u2 * u2 * u);
+      const biasDelta = f32(
+        u *
+          (r * (5.422661 - 8.505972 * sv + 3.180477 * v) +
+            a * (3.077133 - 3.356553 * r + 0.563756 * a + 4.118037 * sv - 1.485924 * v) +
+            g * (-0.625405 + 0.611493 * g - 2.779054 * r + 1.770059 * a) +
+            h * (-0.840801 + 2.454665 * h - 0.903527 * h2 - 4.303969 * r - 0.457661 * a)) +
+          f5 * (-2.773794 * r + 1.604709 * a + 0.694344 * h - 0.865551 * h2 - 0.253131 * g),
+      );
+      const bias = f32(Math.min(Math.max(f5 + biasDelta, 0.0), energy));
+      return [f32(energy - bias), bias];
+    };
+
+    // Exact Fresnel at r = 0
+    const [s0, b0] = evalDfg(0, 0.5);
+    expect(b0).toBeCloseTo(0.5 ** 5, 5);
+    expect(s0 + b0).toBeCloseTo(1.0, 5);
+    expect(evalDfg(0, 1.0)).toEqual([1, 0]);
+
+    // Grazing dielectric accuracy vs Monte Carlo Smith Height-Correlated GGX ([0.7150, 0.2759] at r=0.40625, v=0.001)
+    const [sg, bg] = evalDfg(0.40625, 0.001);
+    expect(Math.abs(0.04 * sg + bg - (0.04 * 0.715 + 0.2759))).toBeLessThan(0.008);
+
+    // Energy conservation & finiteness over full [0, 1]^2
+    for (let iv = 0; iv <= 20; iv++) {
+      for (let ir = 0; ir <= 20; ir++) {
+        const [scale, bias] = evalDfg(ir / 20, iv / 20);
+        expect(Number.isFinite(scale)).toBe(true);
+        expect(Number.isFinite(bias)).toBe(true);
+        expect(scale).toBeGreaterThanOrEqual(0);
+        expect(bias).toBeGreaterThanOrEqual(0);
+        expect(scale + bias).toBeLessThanOrEqual(1 + 1e-6);
+      }
+    }
+  });
 });

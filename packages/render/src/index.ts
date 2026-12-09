@@ -33,6 +33,7 @@ export type {
   LodOcclusionReceiptViewObservation,
   LodOcclusionReceiptViewState,
 } from './inspection-types';
+
 // @forgeax/engine-render — AI-facing render vocabulary.
 //
 // The root is deliberately small: ECS render components, grouped closed
@@ -41,6 +42,7 @@ export type {
 // implementations, builtin feature factories, and diagnostic class names are
 // owner-local implementation details.
 
+export { BARREL_DISTORTION_WGSL_COORDINATE } from '@forgeax/engine-shader';
 export {
   ClippingContractError,
   type ClippingOptions,
@@ -49,7 +51,6 @@ export {
   normalizeClippingPlanes,
   withClipping,
 } from '@forgeax/engine-types';
-export type { RhiBackendInstrumentation } from './assembly/backend-contract';
 export { validateRenderProfile } from './assembly/renderer-profile.js';
 export * from './assets/asset-decoders.js';
 export * from './bake-data.js';
@@ -65,6 +66,11 @@ export {
   mapSceneToDisplay,
   mapSceneUvToDisplayUv,
 } from './barrel-distortion.js';
+export {
+  type AsymmetricFovTangents,
+  asymmetricPerspectiveReverseZ,
+  cameraLensProjection,
+} from './camera-projection.js';
 export type { CapsuleShadowInspection } from './capsule-shadow/inspection.js';
 export type {
   CapsuleShadowFallbackReason,
@@ -123,6 +129,7 @@ export {
   CAMERA_EXPOSURE_MODE_AUTO,
   CAMERA_EXPOSURE_MODE_AUTO_UE,
   CAMERA_EXPOSURE_MODE_MANUAL,
+  CAMERA_PROJECTION_ASYMMETRIC_FOV,
   CAMERA_PROJECTION_ORTHOGRAPHIC,
   CAMERA_PROJECTION_PERSPECTIVE,
   CAMERA_TEMPERATURE_MAX,
@@ -565,6 +572,7 @@ export {
   type StandardLumenHwrtGi,
   type StandardVolumetricFogProfile,
   type StandardVolumetricFogQuality,
+  XR_MOBILE_FORWARD_PROFILE,
 } from './pipeline/standard-profile.js';
 export { renderComponentsPlugin } from './plugin.js';
 export {
@@ -608,6 +616,12 @@ export {
   textureMipSkipForQuality,
   validateRenderQualityLimits,
 } from './quality.js';
+export {
+  resolveVisibleSurface,
+  type VisibleSurfaceIdentity,
+  type VisibleSurfaceProjection,
+  type VisibleSurfaceSource,
+} from './raytracing/visible-surface.js';
 /**
  * Public bounded GPU pass facts. Use the single `gpuPassTiming` opt-in,
  * `draw()` receipt, and `observe(receipt, { include: ['timings'] })` route.

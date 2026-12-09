@@ -18,8 +18,7 @@
     { "path": "../render" },
     { "path": "../render-kernel" },
     { "path": "../rhi" },
-    { "path": "../rhi-null" },
-    { "path": "../rhi-webgpu" },
+    { "path": "../rhi-debug" },
     { "path": "../scene" },
     { "path": "../types" },
     { "path": "../vfx" }

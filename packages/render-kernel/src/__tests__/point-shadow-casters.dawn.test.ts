@@ -1,10 +1,8 @@
 // Cube shadows from several point lights at once on a real device: each caster darkens the floor
 // behind its own blocker, at a light index far past the first rows of the light table.
 
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
 import {
-  createRenderKernel,
   type KernelStandardLightInput,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
@@ -12,6 +10,7 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
 } from '../index.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const SIZE = 512;
 const FLOOR_HALF = 14;
@@ -116,16 +115,7 @@ function pixelAt(
 
 describe('standard renderer point-light cube shadows', () => {
   it('shadows each of several casting point lights behind its own blocker', async () => {
-    const adapter = await webgpuRhi.requestAdapter();
-    if (!adapter.ok) throw new Error(`adapter failed: ${adapter.error.message}`);
-    const device = await adapter.value.requestDevice();
-    if (!device.ok) throw new Error(`device failed: ${device.error.message}`);
-    const kernel = (
-      await createRenderKernel({
-        device: device.value,
-        createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-      })
-    ).unwrap();
+    const kernel = await createOwnedHeadlessKernel();
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
       outputFormat: 'rgba8unorm',

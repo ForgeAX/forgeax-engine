@@ -43,8 +43,6 @@ use crate::{
 use alloc::vec::Vec;
 use alloc::{sync::Arc, vec};
 use core::{fmt::Debug, num::NonZeroU64, ops::Range};
-#[cfg(feature = "text")]
-use glifo::PendingClearRect;
 use hashbrown::{HashMap, hash_map::Entry};
 use vello_common::color::{AlphaColor, Srgb};
 use vello_common::image_cache::{ImageCache, ImageResource};
@@ -172,15 +170,32 @@ pub struct Renderer {
     scratch_buffers: ScratchBuffers,
     layers_config: LayersConfig,
     image_atlas_config: AtlasConfig,
-    #[cfg(feature = "text")]
-    atlas_clear_scratch: Vec<u8>,
+    shared_resources: Resources,
 }
 
 impl Renderer {
     /// Creates another recording context for this renderer. Callers that use the shared
     /// glyph and image atlases must coordinate their allocation through one context.
     pub fn create_recording_resources(&self) -> Resources {
-        Resources::new(self.image_atlas_config)
+        self.shared_resources.share()
+    }
+
+    /// Returns a handle to the single-authority [`Resources`] associated with this renderer.
+    #[must_use]
+    pub fn shared_resources(&self) -> Resources {
+        self.shared_resources.share()
+    }
+
+    /// Returns the normalized [`AtlasConfig`] owned by this renderer.
+    #[must_use]
+    pub fn image_atlas_config(&self) -> AtlasConfig {
+        self.image_atlas_config
+    }
+
+    /// Returns the number of GPU atlas page textures materialized by this renderer.
+    #[must_use]
+    pub fn gpu_atlas_page_count(&self) -> usize {
+        self.programs.resources.atlas_textures.len()
     }
 
     /// Creates a new renderer and its persistent resources.
@@ -212,15 +227,18 @@ impl Renderer {
         let gradient_cache = GradientRampCache::new(max_gradient_cache_size, settings.level);
         let layer_config = settings.memory_settings.layers_config;
 
-        let renderer = Self {
-            image_atlas_config: settings.memory_settings.image_atlas_config,
-            programs: Programs::new(
+        let programs = resources.with_inner(|inner| {
+            Programs::new(
                 device,
-                &resources.image_cache,
+                &inner.image_cache,
                 render_target_config,
                 layer_config,
                 resource_texture_dimension_2d,
-            ),
+            )
+        });
+        let renderer = Self {
+            image_atlas_config: settings.memory_settings.image_atlas_config,
+            programs,
             gradient_cache,
             encoded_paints: Vec::new(),
             paint_idxs: Vec::new(),
@@ -228,8 +246,7 @@ impl Renderer {
             schedule_storage: ScheduleStorage::default(),
             scratch_buffers: ScratchBuffers::default(),
             layers_config: layer_config,
-            #[cfg(feature = "text")]
-            atlas_clear_scratch: Vec::new(),
+            shared_resources: resources.share(),
         };
 
         (renderer, resources)
@@ -290,59 +307,111 @@ impl Renderer {
         texture_bindings: &TextureBindings,
         target_init: TargetInit<'_>,
     ) -> Result<(), RenderError> {
-        #[cfg(feature = "text")]
-        {
-            resources.before_render(
-                self,
-                |renderer, glyph_renderer, atlas_count, atlas_config, atlas_id| {
-                    renderer.render_to_atlas(
-                        glyph_renderer,
-                        atlas_count,
-                        atlas_config,
-                        device,
-                        queue,
-                        atlas_id,
-                        texture_bindings,
-                    )
-                },
-                |renderer, image_cache, upload, dst_x, dst_y| {
-                    renderer.write_to_atlas(
-                        image_cache,
-                        device,
-                        queue,
-                        encoder,
-                        upload.image_id,
-                        &upload.pixmap,
-                        Some([dst_x, dst_y]),
-                    );
-
-                    Ok(())
-                },
-            )?;
-        }
-
-        let result = self.render_scene(
+        self.render_with_maintain(
             scene,
+            resources,
             device,
             queue,
             encoder,
             render_size,
             view,
             depth_view,
-            &resources.image_cache,
-            &scene.encoded_paints,
-            target_init,
-            RootTarget::UserSurface,
             texture_bindings,
-        );
+            target_init,
+            true,
+        )
+    }
 
-        #[cfg(feature = "text")]
-        resources.after_render(self, |renderer, rect| {
-            clear_atlas_region(queue, renderer, rect);
+    /// Render `scene`, advancing glyph-atlas age/eviction maintenance only when `maintain_caches`
+    /// is `true` (so re-rendering an unchanged retained UI scene never ages out its own glyphs).
+    pub fn render_with_maintain(
+        &mut self,
+        scene: &Scene,
+        resources: &mut Resources,
+        device: &Device,
+        queue: &Queue,
+        encoder: &mut CommandEncoder,
+        render_size: &RenderSize,
+        view: &TextureView,
+        depth_view: Option<&TextureView>,
+        texture_bindings: &TextureBindings,
+        target_init: TargetInit<'_>,
+        maintain_caches: bool,
+    ) -> Result<(), RenderError> {
+        resources.with_inner_mut(|inner| {
+            #[cfg(feature = "text")]
+            {
+                let required_atlases = u32::try_from(inner.image_cache.atlas_count()).unwrap_or(0);
+                if required_atlases > 0 {
+                    Programs::maybe_create_atlas_textures(
+                        device,
+                        &mut self.programs.resources,
+                        required_atlases,
+                    );
+                }
+                inner.before_render(
+                    self,
+                    |renderer, glyph_renderer, atlas_count, atlas_config, atlas_id| {
+                        renderer.render_to_atlas(
+                            glyph_renderer,
+                            atlas_count,
+                            atlas_config,
+                            device,
+                            queue,
+                            atlas_id,
+                            texture_bindings,
+                        )
+                    },
+                    |renderer, image_cache, upload, dst_x, dst_y| {
+                        renderer.write_to_atlas(
+                            image_cache,
+                            device,
+                            queue,
+                            encoder,
+                            upload.image_id,
+                            &upload.pixmap,
+                            Some([dst_x, dst_y]),
+                        );
 
-            Ok::<(), RenderError>(())
-        })?;
-        result
+                        Ok(())
+                    },
+                )?;
+            }
+
+            let result = self.render_scene(
+                scene,
+                device,
+                queue,
+                encoder,
+                render_size,
+                view,
+                depth_view,
+                &inner.image_cache,
+                &scene.encoded_paints,
+                target_init,
+                RootTarget::UserSurface,
+                texture_bindings,
+            );
+
+            #[cfg(feature = "text")]
+            if maintain_caches {
+                inner.after_render(self, |renderer, rect| {
+                    renderer.clear_atlas_region(
+                        encoder,
+                        AtlasId::new(rect.page_index),
+                        [rect.x, rect.y],
+                        rect.width,
+                        rect.height,
+                    );
+
+                    Ok::<(), RenderError>(())
+                })?;
+            }
+            #[cfg(not(feature = "text"))]
+            let _ = maintain_caches;
+
+            result
+        })
     }
 
     /// Return the number of GPU filter operations scheduled during the most recent render call.
@@ -571,14 +640,16 @@ impl Renderer {
         encoder: &mut CommandEncoder,
         writer: &T,
     ) -> vello_common::paint::ImageId {
-        self.upload_image_with(
-            &mut resources.image_cache,
-            device,
-            queue,
-            encoder,
-            writer,
-            IMAGE_PADDING,
-        )
+        resources.with_inner_mut(|inner| {
+            self.upload_image_with(
+                &mut inner.image_cache,
+                device,
+                queue,
+                encoder,
+                writer,
+                IMAGE_PADDING,
+            )
+        })
     }
 
     pub(crate) fn upload_image_with<T: AtlasWriter>(
@@ -644,7 +715,8 @@ impl Renderer {
         encoder: &mut CommandEncoder,
         image_id: vello_common::paint::ImageId,
     ) {
-        if let Some(image_resource) = resources.image_cache.deallocate(image_id) {
+        let deallocated = resources.with_inner_mut(|inner| inner.image_cache.deallocate(image_id));
+        if let Some(image_resource) = deallocated {
             let padding = image_resource.padding;
 
             self.clear_atlas_region(
@@ -906,35 +978,6 @@ impl Renderer {
     }
 }
 
-#[cfg(feature = "text")]
-fn clear_atlas_region(queue: &Queue, renderer: &mut Renderer, rect: &PendingClearRect) {
-    // TODO: Can we optimize this more?
-    let byte_count = rect.width as usize * rect.height as usize * 4;
-    renderer.atlas_clear_scratch.resize(byte_count, 0);
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: renderer.atlas_texture(AtlasId::new(rect.page_index)),
-            mip_level: 0,
-            origin: wgpu::Origin3d {
-                x: rect.x as u32,
-                y: rect.y as u32,
-                z: 0,
-            },
-            aspect: wgpu::TextureAspect::All,
-        },
-        &renderer.atlas_clear_scratch[..byte_count],
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(rect.width as u32 * 4),
-            rows_per_image: None,
-        },
-        Extent3d {
-            width: rect.width as u32,
-            height: rect.height as u32,
-            depth_or_array_layers: 1,
-        },
-    );
-}
 
 /// Defines the GPU resources and pipelines for rendering.
 #[derive(Debug)]
@@ -3560,35 +3603,38 @@ mod wgpu_backdrop_tests {
                 label: Some("Test Encoder"),
             });
             renderer.programs.depth_cleared_this_frame = false;
-            renderer
-                .prepare_gpu_encoded_paints(
-                    &scene.encoded_paints,
-                    &resources.image_cache,
-                    &bindings,
-                    target_view.texture(),
+            let schedule = resources.with_inner(|inner| {
+                renderer
+                    .prepare_gpu_encoded_paints(
+                        &scene.encoded_paints,
+                        &inner.image_cache,
+                        &bindings,
+                        target_view.texture(),
+                    )
+                    .unwrap();
+                let req_size = renderer
+                    .layers_config
+                    .required_intermediate_texture_size(&scene.recorder)
+                    .unwrap();
+                let tex_size = renderer.programs.resources.texture_size.max(req_size);
+                let cur_allocs = renderer.current_allocations();
+                let paint_resolver =
+                    PaintResolver::new(&scene.encoded_paints, &renderer.paint_idxs)
+                        .with_image_cache(&inner.image_cache);
+                Schedule::try_new_with_options(
+                    &mut renderer.schedule_storage,
+                    scene,
+                    RootTarget::UserSurface,
+                    true,
+                    paint_resolver,
+                    tex_size,
+                    cur_allocs,
+                    renderer.layers_config.max_textures,
+                    false,
+                    mode,
                 )
-                .unwrap();
-            let req_size = renderer
-                .layers_config
-                .required_intermediate_texture_size(&scene.recorder)
-                .unwrap();
-            let tex_size = renderer.programs.resources.texture_size.max(req_size);
-            let cur_allocs = renderer.current_allocations();
-            let paint_resolver = PaintResolver::new(&scene.encoded_paints, &renderer.paint_idxs)
-                .with_image_cache(&resources.image_cache);
-            let schedule = Schedule::try_new_with_options(
-                &mut renderer.schedule_storage,
-                scene,
-                RootTarget::UserSurface,
-                true,
-                paint_resolver,
-                tex_size,
-                cur_allocs,
-                renderer.layers_config.max_textures,
-                false,
-                mode,
-            )
-            .unwrap();
+                .unwrap()
+            });
             renderer
                 .programs
                 .prepare_intermediate_textures(device, &schedule);

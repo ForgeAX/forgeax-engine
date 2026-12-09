@@ -14,6 +14,7 @@ import { packEngineAuthoring } from './engine-authoring-package.mjs';
 import { bundleEngineArchive } from './engine-bundle.mjs';
 import {
   assertNoRetiredPackageFiles,
+  CONSUMER_EXCLUDED_SKILLS,
   consumerSkillLinks,
   ENGINE_SOURCE_WASM,
   ENGINE_TEMPLATES,
@@ -21,6 +22,7 @@ import {
   engineStage,
   fetchWithRetry,
   filesUnder,
+  filterConsumerCapabilities,
   isBundledEngineMemberName,
   localEngineDiscoveryLinks,
   normalizeLicenseReport,
@@ -106,7 +108,7 @@ async function rewriteStagedSkillLinks(rootDir, stageDir, skillIds) {
         const manifest = JSON.parse(
           readFileSync(resolve(rootDir, 'packages', directory, 'package.json'), 'utf8'),
         );
-        if (isBundledEngineMemberName(manifest.name))
+        if (manifest.name === '@forgeax/engine' || isBundledEngineMemberName(manifest.name))
           found = {
             name: manifest.name,
             files: manifest.files ?? [],
@@ -436,7 +438,13 @@ try {
         recursive: true,
         filter: (source) => {
           const path = relative(sourceTemplate, source).split(sep).join('/');
-          return path !== 'AGENTS.md' && !/(^|\/)(node_modules|dist|\.forgeax)(\/|$)/.test(path);
+          return (
+            path !== 'AGENTS.md' &&
+            path !== 'AGENTS.zh-CN.md' &&
+            path !== 'scripts/smoke-browser.mjs' &&
+            path !== 'scripts/smoke-dawn.mjs' &&
+            !/(^|\/)(node_modules|dist|\.forgeax)(\/|$)/.test(path)
+          );
         },
       });
       for (const path of (await filesUnder(template)).filter((entry) =>
@@ -459,6 +467,8 @@ try {
       const sourceTemplateManifest = JSON.parse(
         await readFile(resolve(template, 'package.json'), 'utf8'),
       );
+      const { metrics: _internalMetrics, ...consumerForgeax } =
+        sourceTemplateManifest.forgeax ?? {};
       const templateManifest = {
         name: sourceTemplateManifest.name,
         version: sourceTemplateManifest.version,
@@ -476,7 +486,7 @@ try {
           test: 'forgeax project test',
           typecheck: 'pnpm exec tsc --noEmit',
         },
-        forgeax: sourceTemplateManifest.forgeax,
+        ...(Object.keys(consumerForgeax).length > 0 ? { forgeax: consumerForgeax } : {}),
         dependencies,
         devDependencies: {
           '@types/node': '20.19.40',
@@ -556,7 +566,7 @@ try {
   await rm(pnpmMetadataCache, { recursive: true, force: true });
 
   const skillIds = (await readdir(resolve(root, 'skills'), { withFileTypes: true }))
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && !CONSUMER_EXCLUDED_SKILLS.has(entry.name))
     .map((entry) => entry.name)
     .sort();
   for (const id of skillIds) {
@@ -580,12 +590,13 @@ try {
   const references = resolve(authoringSkill, 'references');
   await mkdir(references, { recursive: true });
   writeApiReference(references);
+  const consumerCapabilities = filterConsumerCapabilities(capabilityFacts.capabilities);
   await writeFile(
     resolve(references, 'feature-catalog.md'),
     '# Engine capabilities\n\nGeneration baseline commit: `' +
       capabilityFacts.generationBaselineCommit +
       '`\n\n| Name | Form |\n| --- | --- |\n' +
-      capabilityFacts.capabilities.map(({ name, form }) => `| ${name} | ${form} |`).join('\n') +
+      consumerCapabilities.map(({ name, form }) => `| ${name} | ${form} |`).join('\n') +
       '\n',
   );
   for (const name of ['SKILL.md', 'SKILL.zh-CN.md']) {

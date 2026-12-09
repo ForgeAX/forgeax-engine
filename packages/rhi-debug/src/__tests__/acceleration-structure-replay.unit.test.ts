@@ -5,11 +5,11 @@ import {
   type RhiInstance,
   type Tlas,
 } from '@forgeax/engine-rhi';
-import { createShaderModule, RhiNullAdapter, rhi } from '@forgeax/engine-rhi-null';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { buildFrameModel } from '../frame-model';
 import { openReplay } from '../index';
+import { createShaderModule, RhiNullAdapter, rhi } from '../null-adapter/index';
 import { decodeTape, encodeTape } from '../protocol/codec';
 import type { Tape } from '../protocol/types';
 import { type DebugRhiInstance, wrap, wrapCreateShaderModule } from '../recorder';

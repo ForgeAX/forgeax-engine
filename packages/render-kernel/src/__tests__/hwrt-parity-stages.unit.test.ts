@@ -163,6 +163,7 @@ describe('RenderKernel Stage 1-3 parity math contracts', () => {
     kernelMat4Multiply(proj, view, vp);
 
     const outVps = Array.from({ length: 4 }, () => new Float32Array(16));
+    const outCullVps = Array.from({ length: 4 }, () => new Float32Array(16));
     const outCams: [number, number, number][] = Array.from({ length: 4 }, () => [0, 0, 0]);
     const outMasks = new Uint32Array(4);
     const outUbos = Array.from({ length: 4 }, () => new Float32Array(32));
@@ -197,6 +198,7 @@ describe('RenderKernel Stage 1-3 parity math contracts', () => {
       1024,
       4,
       outVps,
+      outCullVps,
       outCams,
       outMasks,
       outUbos,
@@ -230,6 +232,7 @@ describe('RenderKernel Stage 1-3 parity math contracts', () => {
       1024,
       4,
       outVps,
+      outCullVps,
       outCams,
       outMasks,
       outUbos,

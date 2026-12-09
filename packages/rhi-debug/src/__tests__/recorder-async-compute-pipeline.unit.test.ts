@@ -1,6 +1,6 @@
 import { type ComputePipelineDescriptor, ok } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { expect, it, vi } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import { wrap } from '../recorder';
 
 it('retains actual compute completion and records only its call-time descriptor', async () => {

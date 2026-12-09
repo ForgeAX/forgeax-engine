@@ -14,6 +14,7 @@ it('verifyLegacySceneGallery on dawn', { timeout: 120000 }, async () => {
   const renderer = new WebGPURenderer({
     canvas: surface.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });
@@ -30,6 +31,7 @@ it('verifyStaticBatching on dawn', { timeout: 120000 }, async () => {
   const renderer = new WebGPURenderer({
     canvas: surface.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });
@@ -46,6 +48,7 @@ it('verifyAnimationPath on dawn', { timeout: 120000 }, async () => {
   const renderer = new WebGPURenderer({
     canvas: surface.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });

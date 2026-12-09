@@ -54,16 +54,7 @@ function readSupportsSceneAccel(kernel: RenderKernelExecutionTarget): boolean | 
 export function resolveKernelHwrtCapability(
   kernel: RenderKernelExecutionTarget,
 ): HardwareRayQueryCapabilityResult {
-  const rayQuery = kernel.caps?.rayQuery;
   const accel = readSupportsSceneAccel(kernel);
-  if (rayQuery !== undefined) {
-    if (!rayQuery.supported) {
-      return { supported: false, reason: rayQuery.reason };
-    }
-    return accel === true
-      ? { supported: true }
-      : { supported: false, reason: 'native-tlas-unavailable' };
-  }
   if (accel === true) {
     return { supported: true };
   }

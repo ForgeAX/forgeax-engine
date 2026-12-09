@@ -3,7 +3,8 @@ import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desk
 import { ok } from '../errors.js';
 import {
   compileKernelRenderPipeline,
-  createRenderKernel,
+  createDebugDrawKernelFeature,
+  type KernelAssetApi,
   type KernelRenderFeature,
   KernelRenderGraphBuilder,
   type KernelRenderPipeline,
@@ -12,6 +13,8 @@ import {
   type SamplerId,
   type ShaderProgramId,
 } from '../index.js';
+import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 interface TestPipelineFrame {
   readonly quadMesh: MeshId;
@@ -318,6 +321,43 @@ function registerSharedTestAssets(assets: {
 }
 
 describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom RenderFeature)', () => {
+  it('lets a pass sample one mip of a texture while writing another, and nothing wider', () => {
+    const compile = (
+      read: { baseMipLevel: number; mipLevelCount?: number } | undefined,
+      mipLevel: number | (() => number),
+    ) => {
+      const builder = new KernelRenderGraphBuilder<undefined>();
+      const chain = builder
+        .createTexture('chain', { format: 'r32float', mipLevelCount: 3 })
+        .unwrap();
+      builder
+        .addRasterPass('mip0', {
+          colorAttachments: [{ target: chain, mipLevel: 0, loadOp: 'clear' }],
+          encode() {},
+        })
+        .unwrap();
+      builder
+        .addRasterPass('reduce', {
+          reads: [read === undefined ? chain : builder.view(chain, read)],
+          colorAttachments: [{ target: chain, mipLevel, loadOp: 'clear' }],
+          encode() {},
+        })
+        .unwrap();
+      return builder.compile({ surfaceSize: { width: 64, height: 64 } });
+    };
+    // The reduction step of a mip chain: sample mip 0, write mip 1.
+    expect(compile({ baseMipLevel: 0, mipLevelCount: 1 }, 1).ok).toBe(true);
+    for (const refused of [
+      compile({ baseMipLevel: 1, mipLevelCount: 1 }, 1), // the mip being written
+      compile({ baseMipLevel: 0 }, 1), // a view that reaches the written mip
+      compile(undefined, 1), // the whole texture
+      compile({ baseMipLevel: 0, mipLevelCount: 1 }, () => 1), // a mip known only per frame
+    ]) {
+      expect(refused.ok).toBe(false);
+      if (!refused.ok) expect(refused.error.code).toBe('kernel-pass-resource-conflict');
+    }
+  });
+
   it('validates uninitialized reads, same-pass conflicts, RAW/WAR deps, MSAA auto-discard, and raster batching', () => {
     // 1. Uninitialized transient texture read must fail compilation
     const b1 = new KernelRenderGraphBuilder<undefined>();
@@ -484,39 +524,22 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
       }
 
       // --- 2. Optional Dawn WebGPU cross-backend parity check using the EXACT same compiled graph ---
-      let dawnDevice: import('@forgeax/engine-rhi').RhiDevice | undefined;
-      let dawnShaderFactory: import('../contract.js').KernelCreateShaderModuleImmediate | undefined;
+      let wasmKernel: WasmWgpuRenderKernel | undefined;
       try {
         if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
           const dawn = await import('@forgeax/engine-dawn-node');
-          const gpu = dawn.create([]);
           Object.defineProperty(globalThis, 'navigator', {
-            value: { gpu },
+            value: { gpu: dawn.create([]) },
             configurable: true,
             writable: true,
           });
         }
-        const webgpu = await import('@forgeax/engine-rhi-webgpu');
-        const adapterRes = await webgpu.webgpuRhi.requestAdapter();
-        if (adapterRes.ok) {
-          const devRes = await adapterRes.value.requestDevice();
-          if (devRes.ok) {
-            dawnDevice = devRes.value;
-            dawnShaderFactory = webgpu.createShaderModuleImmediate;
-          }
-        }
+        wasmKernel = await createOwnedHeadlessKernel();
       } catch {
-        // Dawn toolchain optional for unit tests per AGENTS.md
+        // Dawn is optional for this native-only test.
       }
 
-      if (dawnDevice !== undefined && dawnShaderFactory !== undefined) {
-        const wasmKernel = (
-          await createRenderKernel({
-            device: dawnDevice,
-            createShaderModuleImmediate: dawnShaderFactory,
-            backend: 'wasm',
-          })
-        ).unwrap();
+      if (wasmKernel !== undefined) {
         try {
           const assets = registerSharedTestAssets(wasmKernel.assets);
           compiled
@@ -544,4 +567,73 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
       }
     },
   );
+
+  it('keeps DebugDrawKernelFeature when() pure and skips empty frames without draining bound sources', () => {
+    const assets: KernelAssetApi = {
+      registerShaderProgram: () => ok(1 as ShaderProgramId),
+      createBuffer: () => ok(1 as never),
+      writeBuffer() {},
+      destroyBuffer() {},
+    } as unknown as KernelAssetApi;
+
+    let pending = false;
+    let takeCalls = 0;
+    const packed = new Uint8Array(32);
+    const dbg = createDebugDrawKernelFeature(assets, {
+      source: {
+        hasPending: () => pending,
+        take() {
+          takeCalls++;
+          if (!pending) return null;
+          pending = false;
+          return { bytes: packed, vertexCount: 2 };
+        },
+      },
+    }).unwrap();
+
+    let capturedWhen: ((frame: unknown) => boolean) | undefined;
+    let capturedPrepare: ((frame: unknown, res: unknown) => void) | undefined;
+    const fakeBuilder = {
+      addRasterPass(
+        _name: string,
+        desc: { when?: (f: unknown) => boolean; prepare?: (f: unknown, r: unknown) => void },
+      ) {
+        capturedWhen = desc.when;
+        capturedPrepare = desc.prepare;
+        return ok(undefined);
+      },
+    };
+    const installed = dbg.feature.install(
+      fakeBuilder as never,
+      {
+        sceneColor: {} as never,
+        sceneDepth: {} as never,
+      } as never,
+    );
+    expect(installed.ok).toBe(true);
+    expect(capturedWhen).toBeDefined();
+    expect(capturedPrepare).toBeDefined();
+
+    // Empty source skips the pass without calling take().
+    expect(capturedWhen?.({})).toBe(false);
+    expect(takeCalls).toBe(0);
+
+    // Repeated when() checks never consume the staged batch.
+    pending = true;
+    expect(capturedWhen?.({})).toBe(true);
+    expect(capturedWhen?.({})).toBe(true);
+    expect(takeCalls).toBe(0);
+
+    // prepare() consumes the batch once.
+    const frame = { camera: { viewProj: new Float32Array(16), exposure: 1 } };
+    const res = {
+      writeUniform: () => ({ offset: 0, length: 80 }),
+      beginBindingSet: () => ({ bindUniformSlice: () => ({ finish: () => 1 }) }),
+    };
+    capturedPrepare?.(frame, res);
+    expect(takeCalls).toBe(1);
+    expect(dbg.vertexCount).toBe(2);
+    expect(capturedWhen?.({})).toBe(true);
+    dbg.dispose();
+  });
 });

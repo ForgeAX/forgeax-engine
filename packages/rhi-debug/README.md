@@ -843,3 +843,21 @@ shorthand records the actual source size from the existing descriptor table,
 then forwards the explicit size. No additional resource registry is introduced.
 The owning buffer compatibility regression checks the recorded blob and event
 against the forwarded upload. See [CI compatibility](../../scripts/ci/README.md#pinned-webgpu-compatibility).
+
+## Null adapter
+
+`@forgeax/engine-rhi-debug/null-adapter` is a headless `RhiDevice` with no GPU or DOM
+dependency, for structural tests of recording, replay and other device-taking code. Every
+`create*` mints a legal handle and a ledger entry, every `destroy*` fails on a double
+destroy, `submit` succeeds, and nothing is rasterised: it can assert command structure
+(draw counts, pass order, create/destroy pairing), never pixels or timing.
+
+```ts
+import { rhi } from '@forgeax/engine-rhi-debug/null-adapter';
+
+const adapter = (await rhi.requestAdapter()).unwrap();
+const device = (await adapter.requestDevice()).unwrap();
+```
+
+No renderer imports it. Ray query is absent by default; `new RhiNullAdapter({ rayQuery: limits })`
+admits it structurally.

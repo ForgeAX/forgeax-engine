@@ -11,7 +11,6 @@ import {
   EngineEnvironmentError,
   type KernelCompatDebugDrawHost,
 } from '@forgeax/engine-runtime';
-import { readbackTexturePixels } from '@forgeax/engine-rhi-debug';
 import { ok, resolveMaterialAsset } from '@forgeax/engine-types';
 import type { MaterialAsset, TextureAsset } from '@forgeax/engine-types';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
@@ -232,6 +231,14 @@ if (new URLSearchParams(location.search).has('diagnostics')) {
   }, 500);
 }
 
+function sampledTextureLimitOf(renderer: {
+  inspect(): { readonly limits?: { readonly maxSampledTexturesPerShaderStage?: number } | undefined };
+}): number {
+  const limit = renderer.inspect().limits?.maxSampledTexturesPerShaderStage;
+  if (limit === undefined) throw new Error('renderer reported no sampled-texture limit');
+  return limit;
+}
+
 async function bootstrap(canvas: HTMLCanvasElement): Promise<void> {
   const evidence = globalThis.__forgeaxPhysicalMaterialEvidence;
   if (evidence) captureWorldErrors(evidence.errors);
@@ -374,7 +381,7 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
   if (evidence) evidence.stage = 'create-mutant';
   const app = appResult.value;
   const observationHost = debugDrawHost;
-  const sampledTextureLimit = debugDrawHost.device!.limits.maxSampledTexturesPerShaderStage;
+  const sampledTextureLimit = sampledTextureLimitOf(renderer);
   renderer.subscribe((event) => {
     if (event.kind === 'error' && evidence) {
       evidence.errors.push(`renderer:${event.error.code}`);
@@ -466,21 +473,6 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
     const frameMaterials = requireFrameMaterials(receipt, renderer.inspect(), world.identity, expectedMaterials());
     const observed = await observationHost.observeCurrentFrame({
       semantic: 'linear-hdr',
-      readback: async (lease: {
-        readonly descriptor: {
-          readonly texture: Parameters<typeof readbackTexturePixels>[1];
-          readonly size: { readonly width: number; readonly height: number };
-        };
-      }) =>
-        ok(
-          await readbackTexturePixels(
-            debugDrawHost.device!,
-            lease.descriptor.texture,
-            lease.descriptor.size.width,
-            lease.descriptor.size.height,
-            { bytesPerTexel: 8 },
-          ),
-        ),
     });
     if (!observed.ok) throw new Error(`readback failed: ${observed.error.code}`);
     if (observed.value.metadata.frameId + 1 !== receipt.frameId) throw new Error('linear HDR observation frame mismatch');
@@ -575,21 +567,6 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
       requireFrameMaterials(drawn.value, mutantRenderer.inspect(), world.identity, expectedMaterials());
       const observed = await mutantObservationHost.observeCurrentFrame({
         semantic: 'linear-hdr',
-        readback: async (lease: {
-          readonly descriptor: {
-            readonly texture: Parameters<typeof readbackTexturePixels>[1];
-            readonly size: { readonly width: number; readonly height: number };
-          };
-        }) =>
-          ok(
-            await readbackTexturePixels(
-              mutantObservationHost.device!,
-              lease.descriptor.texture,
-              lease.descriptor.size.width,
-              lease.descriptor.size.height,
-              { bytesPerTexel: 8 },
-            ),
-          ),
       });
       if (!observed.ok || observed.value.metadata.format !== 'rgba16float') {
         evidence?.errors.push(`mutant-readback:${observed.ok ? 'format-invalid' : observed.error.code}`);

@@ -1,4 +1,3 @@
-import type { Mat4 } from '@forgeax/engine-math';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   type BarrelDistortionData,
@@ -34,11 +33,6 @@ const COMPUTED_UV_BOUNDARY_EPSILON = Number.EPSILON * 16;
 
 const ownedMappings = new WeakSet<BarrelDistortionMapping>();
 
-/** Internal proof that every submitted field and matrix belongs to this realm. */
-export function ownsBarrelDistortionMapping(mapping: BarrelDistortionMapping): boolean {
-  return ownedMappings.has(mapping);
-}
-
 function freezeCamera(
   camera: BarrelDistortionCameraFrame,
   copy: (matrix: ArrayLike<number>) => readonly number[],
@@ -49,12 +43,6 @@ function freezeCamera(
     viewMatrix: copy(camera.viewMatrix),
     projectionMatrix: copy(camera.projectionMatrix),
   });
-}
-
-function freezeComputedMatrix(matrix: ArrayLike<number>): readonly number[] {
-  const values = new Array<number>(matrix.length);
-  for (let index = 0; index < values.length; index++) values[index] = matrix[index] as number;
-  return Object.freeze(values);
 }
 
 /**
@@ -84,22 +72,6 @@ export function attachBarrelDistortionCameraFrame(
   camera: BarrelDistortionCameraFrame,
 ): BarrelDistortionMapping {
   return freezeBarrelDistortionMapping({ ...mapping, camera });
-}
-
-/** @internal Publish the record owner's private computed scratch, never borrowed camera inputs. */
-export function attachComputedBarrelDistortionCameraFrame(
-  mapping: BarrelDistortionMapping,
-  camera: Pick<BarrelDistortionCameraFrame, 'projection' | 'far'> & {
-    readonly viewMatrix: Mat4;
-    readonly projectionMatrix: Mat4;
-  },
-): BarrelDistortionMapping {
-  const fixed = Object.freeze({
-    ...mapping,
-    camera: freezeCamera(camera, freezeComputedMatrix),
-  });
-  ownedMappings.add(fixed);
-  return fixed;
 }
 
 /** Continuous output-viewport pixel coordinate. */

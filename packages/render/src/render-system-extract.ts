@@ -37,9 +37,7 @@ import {
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
 import type { AssetHandle, MeshAsset, SampledTextureAsset } from '@forgeax/engine-types';
 import { compareBufferBytes } from './buffer-bytes';
-import { computeProjectionMatrix } from './camera-projection-matrix';
 import { planarCaptureDemanded, planarRoutedPasses } from './capture/planar-material';
-import { buildPlanarReflectionView } from './capture/planar-view';
 import {
   captureMaterialRasterPrograms,
   type MaterialProgramSelection,
@@ -179,7 +177,6 @@ import {
 } from '@forgeax/engine-shader';
 import type {
   MaterialAsset,
-  MaterialColorParameterSchema,
   MaterialParameter,
   MaterialPass,
   MaterialProgramAbi,
@@ -200,7 +197,6 @@ import {
   resolveMaterialTextureCoordinates,
   toShared,
 } from '@forgeax/engine-types';
-import { packedPointShadowMatrices } from './capture/cube-views';
 import {
   CubeCamera,
   cubeCameraUpdateIntentFromF32,
@@ -473,28 +469,6 @@ export function rectAreaFacesPoint(frame: RectAreaWorldFrame, point: ArrayLike<n
     (point[2] ?? 0) - (frame.center[2] ?? 0),
   );
   return vec3.dot(frame.normal, toPoint) > 0;
-}
-
-/** Project a world point onto the finite authored Rect boundary. */
-export function closestPointOnRectArea(frame: RectAreaWorldFrame, point: ArrayLike<number>): Vec3 {
-  const toPoint = vec3.create(
-    (point[0] ?? 0) - (frame.center[0] ?? 0),
-    (point[1] ?? 0) - (frame.center[1] ?? 0),
-    (point[2] ?? 0) - (frame.center[2] ?? 0),
-  );
-  const localX = Math.min(
-    frame.halfWidth,
-    Math.max(-frame.halfWidth, vec3.dot(toPoint, frame.axisX)),
-  );
-  const localY = Math.min(
-    frame.halfHeight,
-    Math.max(-frame.halfHeight, vec3.dot(toPoint, frame.axisY)),
-  );
-  return vec3.create(
-    (frame.center[0] ?? 0) + (frame.axisX[0] ?? 0) * localX + (frame.axisY[0] ?? 0) * localY,
-    (frame.center[1] ?? 0) + (frame.axisX[1] ?? 0) * localX + (frame.axisY[1] ?? 0) * localY,
-    (frame.center[2] ?? 0) + (frame.axisX[2] ?? 0) * localX + (frame.axisY[2] ?? 0) * localY,
-  );
 }
 
 /**
@@ -1295,6 +1269,12 @@ export interface ExtractedFrame {
   readonly volumetricFog?: ExtractedVolumetricFog;
   /** Resource-owner CloudLayer facts selected once at the extract boundary. */
   readonly cloudLayer?: import('./cloud/extract').ExtractedCloudLayer;
+  /** Published ECS WaterBodyInstance entries for worker mirroring. */
+  readonly waterBodies?: readonly import('./extract/world-environment').PublishedWaterBodyEntry[];
+  /** Published ECS WaterZoneInstance entries for worker mirroring. */
+  readonly waterZones?: readonly import('./extract/world-environment').PublishedWaterZoneEntry[];
+  /** Published ECS Terrain entries for worker mirroring. */
+  readonly terrains?: readonly import('./extract/world-environment').PublishedTerrainEntry[];
   readonly renderables: FrameList<RenderableSnapshot>;
   /**
    * Single dispatch list sorted by queue value (ascending, stable sort).
@@ -1494,37 +1474,6 @@ export function materialTextureFields(
   return fields;
 }
 
-function declaredMaterialTextureFields(
-  shaderId: string | undefined,
-  paramSchema: readonly ParamSchemaEntry[] | undefined,
-  assets: AssetRegistry,
-): ReadonlySet<string> | undefined {
-  return materialTextureFields(
-    shaderId,
-    paramSchema !== undefined
-      ? derive(paramSchema).textureFieldNames
-      : shaderId !== undefined
-        ? assets.materialShaderTextureFieldNames(shaderId)
-        : undefined,
-  );
-}
-
-/** Preserve authored-vs-default intent for the GPU resource readiness gate. */
-export function collectAuthoredMaterialTextureFields(
-  values: Readonly<Record<string, unknown>>,
-  shaderId: string | undefined,
-  paramSchema: readonly ParamSchemaEntry[] | undefined,
-  assets: AssetRegistry,
-): ReadonlySet<string> | undefined {
-  const fields = declaredMaterialTextureFields(shaderId, paramSchema, assets);
-  if (fields === undefined) return undefined;
-  const authored = new Set<string>();
-  for (const field of fields) {
-    if (Object.hasOwn(values, field)) authored.add(field);
-  }
-  return authored.size === 0 ? undefined : authored;
-}
-
 /** Preserve explicit sampler intent; omitted samplers use the default sampler. */
 export function collectAuthoredMaterialSamplerFields(
   values: Readonly<Record<string, unknown>>,
@@ -1699,21 +1648,6 @@ export function materialTextureRef(value: unknown): unknown {
   return materialTextureValue(value)?.texture ?? value;
 }
 
-export function collectMaterialTextureCoordinates(
-  values: Readonly<Record<string, unknown>>,
-): Map<string, MaterialTextureCoordinates> {
-  const out = new Map<string, MaterialTextureCoordinates>();
-  // Texture transforms belong to the value itself. Walking every authored
-  // value keeps the route closed when Standard gains another physical map
-  // without adding another renderer-side field inventory.
-  for (const [field, value] of Object.entries(values)) {
-    if (!field.endsWith('Texture')) continue;
-    const coordinates = materialTextureValue(value)?.coordinates;
-    if (coordinates !== undefined) out.set(field, coordinates);
-  }
-  return out;
-}
-
 /**
  * Return the schema-owned fields that may carry a texture source handle.
  * Numeric material values are otherwise scalar parameters (roughness,
@@ -1729,20 +1663,6 @@ export function materialTextureSourceFields(
 export interface MaterialTextureSourceStats {
   sourceFieldsVisited: number;
   producerRoutes: Record<string, number>;
-}
-
-/** Read only declared material source slots; no World handles or consumer lookup. */
-export function collectMaterialTextureSources(
-  values: Readonly<Record<string, unknown>>,
-  textureFields?: ReadonlySet<string>,
-  stats?: MaterialTextureSourceStats,
-): Map<string, MaterialTextureSource> {
-  const out = new Map<string, MaterialTextureSource>();
-  for (const [field, value] of Object.entries(values)) {
-    const source = selectedTextureSource(field, materialTextureValue(value), textureFields, stats);
-    if (source !== undefined) out.set(field, source);
-  }
-  return out;
 }
 
 function selectedTextureSource(
@@ -1943,28 +1863,6 @@ export function materialParametersToParamSchema(
   return projectMaterialParametersToParamSchema(parameters);
 }
 
-/**
- * Select the parameter ABI for one resolved material. The canonical Standard
- * schema is valid only for the selected built-in program. A published program
- * uses its admitted parameter schema, even when its Surface module is
- * Engine-owned. Uncompiled custom Surfaces retain the authored projection.
- */
-export function materialParamSchemaForMaterial(
-  parameters: readonly MaterialParameter[],
-  selectedShaderId: string | undefined,
-  passes: readonly MaterialPass[],
-  assets?: AssetRegistry,
-): readonly ParamSchemaEntry[] {
-  return projectMaterialParamSchema(
-    parameters,
-    selectedShaderId,
-    passes,
-    selectedShaderId === undefined
-      ? undefined
-      : assets?.shaderRegistry.materialParamSchemaProjection(selectedShaderId)?.schema,
-  );
-}
-
 function projectMaterialParamSchema(
   parameters: readonly MaterialParameter[],
   selectedShaderId: string | undefined,
@@ -1992,30 +1890,6 @@ function projectMaterialParamSchema(
       ? undefined
       : registeredSchema;
   return materialParametersToParamSchema(parameters, schemaShaderId, registered);
-}
-
-/**
- * Resolve color semantics from the material asset first and the shader schema
- * for fields the asset does not redeclare. Generated and historical pack
- * materials commonly omit `parameters`, while the shader registry still owns
- * the complete parameter contract.
- */
-export function materialColorParameterSchema(
-  parameters: readonly MaterialParameter[],
-  shaderId: string | undefined,
-  assets: AssetRegistry,
-): readonly MaterialColorParameterSchema[] {
-  if (shaderId === undefined) return parameters;
-  const declaration = assets.shaderRegistry.materialParamSchemaProjection(shaderId)?.schema;
-  const schema = materialParametersToParamSchema([], shaderId, declaration);
-  if (parameters.length === 0 && schema.length > 0) return schema;
-  if (schema.length === 0) return parameters;
-
-  const byName = new Map<string, MaterialColorParameterSchema>(
-    schema.map((parameter) => [parameter.name, parameter]),
-  );
-  for (const parameter of parameters) byName.set(parameter.name, parameter);
-  return [...byName.values()];
 }
 
 /** Asset revisions validate the complete shared material without resolving its contents again. */
@@ -2537,37 +2411,6 @@ export function pssmSplit(
   }
 
   return result;
-}
-
-// feat-20260612-point-light-shadows-urp-hdrp M1 / T-M1-5 (plan-strategy §D-3,
-// requirements §5.3): 6-face view-proj matrix table for one omnidirectional
-// shadow caster.
-//
-/**
- * Build 6 face view-proj matrices for an omnidirectional shadow caster
- * (point-light cube map). Returns 6 mat4 (column-major 16-float each) in face
- * order [+X, -X, +Y, -Y, +Z, -Z] matching the WebGPU cube-camera layer
- * convention.
- *
- * Derive face directions from the shared CubeCamera owner, then reflect clip X
- * to match WebGPU cubemap texel orientation. The point-shadow raster lane
- * mirrors authored front-face winding when it uses these reflected matrices.
- *
- * The returned `Mat4[]` length is always exactly 6. Caller can flatten into a
- * 96-float (6 mat4) Float32Array for UBO upload (T-M1-7).
- *
- * @param lightPos world-space position of the point light (from companion Transform)
- * @param near near plane distance (PointLightShadow.nearPlane)
- * @param far  far plane distance  (PointLightShadow.farPlane)
- */
-export function buildPointShadowMatrices(lightPos: Vec3, near: number, far: number): Mat4[] {
-  const packed = packedPointShadowMatrices(lightPos, near, far);
-  const faces: Mat4[] = [];
-  for (let offset = 0; offset < packed.length; offset += 16) {
-    // brand-cast-ok: each caller-owned matrix spans exactly sixteen float elements.
-    faces.push(packed.slice(offset, offset + 16) as Mat4);
-  }
-  return faces;
 }
 /** The camera facts a directional cascade fit reads. */
 export const CSM_CAMERA_KEYS = [
@@ -3124,53 +2967,6 @@ export function cameraForView(
   };
   // A stereo eye derives its offset and off-axis frustum from the physical aspect.
   return extent.eye === undefined ? physical : stereoEyeCamera(physical, extent.eye);
-}
-
-/**
- * Rebuild view-dependent planar captures from authoring facts and the selected
- * display camera. Non-planar auxiliary cameras are capture views, recorded by
- * their own view entity, never by a display recording.
- */
-export function projectAuxiliaryCamerasForView(
-  display: CameraSnapshot | undefined,
-  auxiliary: readonly CameraSnapshot[],
-): readonly CameraSnapshot[] {
-  return auxiliary.flatMap((camera) => {
-    const planar = camera.planarReflection;
-    if (planar === undefined) return [];
-    if (display === undefined || camera.entityKey !== display.entityKey) return [];
-    const reflected = buildPlanarReflectionView({
-      world: display.world,
-      projection: computeProjectionMatrix(display, mat4.create()),
-      plane: [...planar.normal, planar.distance],
-      clipBias: planar.clipBias,
-      extraFovDegrees: planar.captureExtraFovDegrees,
-    });
-    if (reflected === undefined) return [];
-    return [
-      {
-        ...display,
-        ...(display.clipping === undefined
-          ? {}
-          : {
-              clipping: {
-                planes: display.clipping.planes.map((plane) => [...plane] as const),
-                intersection: display.clipping.intersection === true,
-                clipShadows: false,
-                ...(display.clipping.caps === true ? { caps: true } : {}),
-              },
-            }),
-        ...(camera.entityKey === undefined ? {} : { entityKey: camera.entityKey }),
-        ...(camera.target === undefined ? {} : { target: camera.target }),
-        world: reflected.world,
-        position: reflected.position,
-        captureProjection: reflected.projection,
-        cullMask: ((display.cullMask ?? 0xffffffff) & planar.captureCullMask) >>> 0,
-        planarReflection: planar,
-        clearColor: [0, 0, 0, 0] as const,
-      },
-    ];
-  });
 }
 
 const NO_ROLE_CAMERAS: readonly CameraSnapshot[] = Object.freeze([]);

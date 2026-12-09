@@ -1,6 +1,6 @@
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
+import * as webgpu from '../webgpu-adapter/index';
 
 /** A seed scope drops large resources' initial bytes; the tape still replays what the frame writes. */
 export async function verifySeedScope() {

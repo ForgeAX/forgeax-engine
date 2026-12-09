@@ -39,6 +39,7 @@ export function createEngineConfigurationControl(
     readonly store?: EngineConfigurationStore;
   },
 ): EngineConfigurationControl & {
+  adoptStartupPlan(plan: EngineStartupPlan): void;
   observe(kind: 'submitted' | 'completed', frame: EngineConfigurationFrame): void;
   dispose(): void;
 } {
@@ -70,6 +71,14 @@ export function createEngineConfigurationControl(
     });
   return {
     inspect,
+    adoptStartupPlan(plan) {
+      if (disposed || plan.revision <= applied.revision) return;
+      requested = plan;
+      applied = plan;
+      pendingRestart = undefined;
+      failure = undefined;
+      void Promise.resolve(target.store?.write(plan.selection)).catch(() => undefined);
+    },
     dispose() {
       disposed = true;
     },

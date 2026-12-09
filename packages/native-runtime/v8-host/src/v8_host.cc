@@ -186,6 +186,27 @@ NativeCodecThreadPool& GetCodecThreadPool() {
   return pool;
 }
 
+NativeCodecThreadPool& GetIoThreadPool() {
+  static NativeCodecThreadPool pool;
+  return pool;
+}
+
+struct ForgeaxVfsReadMeta {
+  uint32_t status;
+  uint32_t reserved;
+  uint64_t total_len;
+  uint64_t range_start;
+  uint64_t range_end;
+};
+
+extern "C" int32_t forgeax_io_read_asset_candidates(const ForgeaxByteSlice* candidates_ptr,
+                                                    size_t candidates_len,
+                                                    uint8_t has_range,
+                                                    int64_t range_start,
+                                                    int64_t range_end,
+                                                    ForgeaxVfsReadMeta* out_meta,
+                                                    ForgeaxOwnedBytes* out_bytes);
+
 struct AsyncCodecOwnedDeleterState {
   void* release_ctx;
   size_t byte_length;
@@ -229,18 +250,17 @@ bool CopyJsBytes(v8::Isolate* isolate, v8::Local<v8::Value> val, std::vector<uin
   if (val->IsNullOrUndefined()) return true;
   if (val->IsArrayBufferView()) {
     auto view = val.As<v8::ArrayBufferView>();
-    auto backing = view->Buffer()->GetBackingStore();
-    const auto* base = static_cast<const uint8_t*>(backing->Data());
-    if (base && view->ByteLength() > 0) {
-      const uint8_t* ptr = base + view->ByteOffset();
-      out->assign(ptr, ptr + view->ByteLength());
+    const size_t len = view->ByteLength();
+    if (len > 0) {
+      out->resize(len);
+      const size_t copied = view->CopyContents(out->data(), len);
+      out->resize(copied);
     }
     return true;
   }
   if (val->IsArrayBuffer()) {
     auto ab = val.As<v8::ArrayBuffer>();
-    auto backing = ab->GetBackingStore();
-    const auto* base = static_cast<const uint8_t*>(backing->Data());
+    const auto* base = static_cast<const uint8_t*>(ab->Data());
     if (base && ab->ByteLength() > 0) {
       out->assign(base, base + ab->ByteLength());
     }
@@ -403,6 +423,24 @@ void V8_CodecDecodeMeshoptAsync(const v8::FunctionCallbackInfo<v8::Value>& args)
       });
 }
 
+void V8_CodecDecodeImageRgbaAsync(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  if (args.Length() < 1) {
+    isolate->ThrowException(v8::Exception::TypeError(
+        v8::String::NewFromUtf8Literal(isolate, "codecDecodeImageRgbaAsync expects (bytes)")));
+    return;
+  }
+  std::vector<uint8_t> bytes;
+  if (!CopyJsBytes(isolate, args[0], &bytes)) return;
+  DispatchAsyncCodecWork(args, [bytes = std::move(bytes)](ForgeaxOwnedBytes* out, std::string* err) {
+    ForgeaxByteSlice b{bytes.data(), bytes.size()};
+    int32_t rc = forgeax_codec_decode_image_rgba(b, out);
+    if (rc != 0) *err = ReadNativeLastError("codecDecodeImageRgbaAsync");
+    return rc;
+  });
+}
+
 void V8_CodecDecodeDracoAsync(const v8::FunctionCallbackInfo<v8::Value>& args) {
   v8::Isolate* isolate = args.GetIsolate();
   v8::HandleScope scope(isolate);
@@ -426,6 +464,118 @@ void V8_CodecDecodeDracoAsync(const v8::FunctionCallbackInfo<v8::Value>& args) {
         if (rc != 0) *err = ReadNativeLastError("codecDecodeDracoAsync");
         return rc;
       });
+}
+
+void V8_IoReadAssetCandidatesAsync(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  if (args.Length() < 1 || !args[0]->IsArray()) {
+    isolate->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8Literal(
+        isolate, "ioReadAssetCandidatesAsync expects (candidatesArray, hasRange?, start?, end?)")));
+    return;
+  }
+  V8Host* host = V8Host::FromIsolate(isolate);
+  if (!host) {
+    isolate->ThrowException(v8::Exception::Error(
+        v8::String::NewFromUtf8Literal(isolate, "V8Host unavailable")));
+    return;
+  }
+  v8::Local<v8::Array> arr = args[0].As<v8::Array>();
+  const uint32_t n = arr->Length();
+  std::vector<std::string> candidates;
+  candidates.reserve(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    v8::Local<v8::Value> elem;
+    if (arr->Get(ctx, i).ToLocal(&elem) && !elem->IsNullOrUndefined()) {
+      candidates.push_back(ToUtf8(isolate, elem));
+    }
+  }
+  const uint8_t has_range = (args.Length() >= 2 && args[1]->BooleanValue(isolate)) ? 1 : 0;
+  const int64_t range_start =
+      (has_range && args.Length() >= 3 && args[2]->IsNumber())
+          ? static_cast<int64_t>(args[2]->NumberValue(ctx).FromMaybe(0.0))
+          : 0;
+  const int64_t range_end =
+      (has_range && args.Length() >= 4 && args[3]->IsNumber())
+          ? static_cast<int64_t>(args[3]->NumberValue(ctx).FromMaybe(-1.0))
+          : -1;
+
+  v8::Local<v8::Promise::Resolver> resolver = v8::Promise::Resolver::New(ctx).ToLocalChecked();
+  v8::Local<v8::Promise> promise = resolver->GetPromise();
+  const uint64_t call_id = host->RegisterPendingCodecCall(resolver);
+  auto gate = host->post_gate();
+
+  GetIoThreadPool().Enqueue([gate = std::move(gate),
+                             call_id,
+                             candidates = std::move(candidates),
+                             has_range,
+                             range_start,
+                             range_end]() {
+    std::vector<ForgeaxByteSlice> slices;
+    slices.reserve(candidates.size());
+    for (const auto& s : candidates) {
+      slices.push_back(ForgeaxByteSlice{reinterpret_cast<const uint8_t*>(s.data()), s.size()});
+    }
+    ForgeaxVfsReadMeta meta{};
+    ForgeaxOwnedBytes out_bytes{nullptr, 0, nullptr};
+    std::string err_msg;
+    int32_t rc = forgeax_io_read_asset_candidates(
+        slices.empty() ? nullptr : slices.data(),
+        slices.size(),
+        has_range,
+        range_start,
+        range_end,
+        &meta,
+        &out_bytes);
+    if (rc != 0) {
+      err_msg = ReadNativeLastError("ioReadAssetCandidatesAsync");
+    }
+
+    std::lock_guard<std::mutex> lock(gate->mu);
+    if (!gate->host) {
+      if (out_bytes.release_ctx) forgeax_native_bytes_release(out_bytes.release_ctx);
+      return;
+    }
+    gate->host->PostTask(
+        [call_id, rc, meta, out_bytes, err_msg = std::move(err_msg)](V8Host& h) mutable {
+          v8::Isolate* iso = h.isolate();
+          v8::HandleScope hs(iso);
+          v8::Local<v8::Context> c = h.context();
+          v8::Context::Scope cs(c);
+          v8::Local<v8::Promise::Resolver> res;
+          if (!h.TakePendingCodecCall(call_id, &res)) {
+            if (out_bytes.release_ctx) forgeax_native_bytes_release(out_bytes.release_ctx);
+            return;
+          }
+          if (rc == 0) {
+            v8::Local<v8::Object> obj = v8::Object::New(iso);
+            obj->Set(c, v8::String::NewFromUtf8Literal(iso, "status"),
+                     v8::Integer::NewFromUnsigned(iso, meta.status))
+                .Check();
+            obj->Set(c, v8::String::NewFromUtf8Literal(iso, "totalLength"),
+                     v8::Number::New(iso, static_cast<double>(meta.total_len)))
+                .Check();
+            obj->Set(c, v8::String::NewFromUtf8Literal(iso, "rangeStart"),
+                     v8::Number::New(iso, static_cast<double>(meta.range_start)))
+                .Check();
+            obj->Set(c, v8::String::NewFromUtf8Literal(iso, "rangeEnd"),
+                     v8::Number::New(iso, static_cast<double>(meta.range_end)))
+                .Check();
+            v8::Local<v8::Uint8Array> view = WrapAsyncOwnedBytesZeroCopy(iso, out_bytes);
+            obj->Set(c, v8::String::NewFromUtf8Literal(iso, "bytes"), view).Check();
+            (void)res->Resolve(c, obj);
+          } else {
+            if (out_bytes.release_ctx) forgeax_native_bytes_release(out_bytes.release_ctx);
+            v8::Local<v8::String> msg = v8::String::NewFromUtf8(
+                iso, err_msg.data(), v8::NewStringType::kNormal, static_cast<int>(err_msg.size()))
+                .ToLocalChecked();
+            (void)res->Reject(c, v8::Exception::Error(msg));
+          }
+        });
+  });
+
+  args.GetReturnValue().Set(promise);
 }
 
 constexpr uint32_t kHostDataSlot = 0;
@@ -570,9 +720,9 @@ void V8_GetRandomValues(const v8::FunctionCallbackInfo<v8::Value>& args) {
     return;
   }
   if (view->ByteLength() > 0) {
-    auto backing = view->Buffer()->GetBackingStore();
-    auto* dst = static_cast<uint8_t*>(backing->Data()) + view->ByteOffset();
-    if (!FillRandomBytes(dst, view->ByteLength())) {
+    auto* base = static_cast<uint8_t*>(view->Buffer()->Data());
+    auto* dst = base ? base + view->ByteOffset() : nullptr;
+    if (!dst || !FillRandomBytes(dst, view->ByteLength())) {
       isolate->ThrowException(v8::Exception::Error(
           v8::String::NewFromUtf8Literal(isolate, "OS CSPRNG failed")));
       return;
@@ -711,18 +861,22 @@ void V8_Deserialize(const v8::FunctionCallbackInfo<v8::Value>& args) {
         v8::String::NewFromUtf8Literal(isolate, "__v8Deserialize expects Uint8Array or ArrayBuffer")));
     return;
   }
+  uint8_t stack_buf[256];
   const uint8_t* ptr = nullptr;
   size_t len = 0;
   if (args[0]->IsArrayBufferView()) {
     auto view = args[0].As<v8::ArrayBufferView>();
-    auto backing = view->Buffer()->GetBackingStore();
-    const auto* base = static_cast<const uint8_t*>(backing->Data());
-    ptr = base ? base + view->ByteOffset() : nullptr;
     len = view->ByteLength();
+    if (len > 0 && !view->HasBuffer() && len <= sizeof(stack_buf)) {
+      len = view->CopyContents(stack_buf, len);
+      ptr = stack_buf;
+    } else {
+      const auto* base = static_cast<const uint8_t*>(view->Buffer()->Data());
+      ptr = base ? base + view->ByteOffset() : nullptr;
+    }
   } else if (args[0]->IsArrayBuffer()) {
     auto ab = args[0].As<v8::ArrayBuffer>();
-    auto backing = ab->GetBackingStore();
-    ptr = static_cast<const uint8_t*>(backing->Data());
+    ptr = static_cast<const uint8_t*>(ab->Data());
     len = ab->ByteLength();
   } else {
     isolate->ThrowException(v8::Exception::TypeError(
@@ -807,10 +961,11 @@ void V8_BridgeInvoke(const v8::FunctionCallbackInfo<v8::Value>& args) {
   std::vector<uint8_t> transfer;
   if (args.Length() >= 4 && args[3]->IsArrayBufferView()) {
     auto view = args[3].As<v8::ArrayBufferView>();
-    auto backing = view->Buffer()->GetBackingStore();
-    const auto* base = static_cast<const uint8_t*>(backing->Data());
-    if (base && view->ByteLength() > 0) {
-      transfer.assign(base + view->ByteOffset(), base + view->ByteOffset() + view->ByteLength());
+    const size_t len = view->ByteLength();
+    if (len > 0) {
+      transfer.resize(len);
+      const size_t copied = view->CopyContents(transfer.data(), len);
+      transfer.resize(copied);
     }
   }
   v8::Local<v8::Promise> promise =
@@ -866,23 +1021,26 @@ void V8_Utf8Decode(const v8::FunctionCallbackInfo<v8::Value>& args) {
     return;
   }
 
+  uint8_t stack_buf[256];
   const uint8_t* base_ptr = nullptr;
   size_t base_len = 0;
   if (args[0]->IsArrayBufferView()) {
     auto view = args[0].As<v8::ArrayBufferView>();
-    auto backing = view->Buffer()->GetBackingStore();
-    const auto* raw = static_cast<const uint8_t*>(backing->Data());
-    base_ptr = raw ? raw + view->ByteOffset() : nullptr;
     base_len = view->ByteLength();
+    if (base_len > 0 && !view->HasBuffer() && base_len <= sizeof(stack_buf)) {
+      base_len = view->CopyContents(stack_buf, base_len);
+      base_ptr = stack_buf;
+    } else {
+      const auto* raw = static_cast<const uint8_t*>(view->Buffer()->Data());
+      base_ptr = raw ? raw + view->ByteOffset() : nullptr;
+    }
   } else if (args[0]->IsArrayBuffer()) {
     auto ab = args[0].As<v8::ArrayBuffer>();
-    auto backing = ab->GetBackingStore();
-    base_ptr = static_cast<const uint8_t*>(backing->Data());
+    base_ptr = static_cast<const uint8_t*>(ab->Data());
     base_len = ab->ByteLength();
   } else if (args[0]->IsSharedArrayBuffer()) {
     auto sab = args[0].As<v8::SharedArrayBuffer>();
-    auto backing = sab->GetBackingStore();
-    base_ptr = static_cast<const uint8_t*>(backing->Data());
+    base_ptr = static_cast<const uint8_t*>(sab->Data());
     base_len = sab->ByteLength();
   } else {
     isolate->ThrowException(v8::Exception::TypeError(
@@ -944,10 +1102,9 @@ void V8_Utf8Encode(const v8::FunctionCallbackInfo<v8::Value>& args) {
   const size_t byte_len = str->Utf8LengthV2(isolate);
   v8::Local<v8::ArrayBuffer> ab = v8::ArrayBuffer::New(isolate, byte_len);
   if (byte_len > 0) {
-    auto backing = ab->GetBackingStore();
-    if (backing->Data()) {
+    if (void* dst = ab->Data()) {
       str->WriteUtf8V2(isolate,
-                       static_cast<char*>(backing->Data()),
+                       static_cast<char*>(dst),
                        byte_len,
                        v8::String::WriteFlags::kReplaceInvalidUtf8);
     }
@@ -1799,7 +1956,7 @@ R"JS(        this.headers = new globalThis.Headers(init.headers);
       if (s.endsWith('.jpg') || s.endsWith('.jpeg')) return 'image/jpeg';
       return 'application/octet-stream';
     };
-    define('fetch', async function hostVfsFetch(input) {
+    define('fetch', async function hostVfsFetch(input, init) {
       const rawUrl = typeof input === 'string' ? input : (input && input.url ? String(input.url) : String(input));
       if (rawUrl.startsWith('data:')) {
         const comma = rawUrl.indexOf(',');
@@ -1819,7 +1976,101 @@ R"JS(        this.headers = new globalThis.Headers(init.headers);
         if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(rawUrl)) path = new globalThis.URL(rawUrl).pathname;
       } catch {}
       const clean = decodeURIComponent(path.split(/[?#]/)[0]).replace(/^\/+/, '');
-      for (const candidate of [clean, 'bundle/' + clean]) {
+      const candidates = [clean, 'bundle/' + clean];
+      if (typeof native.ioReadAssetCandidatesAsync === 'function') {
+        let rangeHdr = null;
+        let ifRangeHdr = null;
+        const hdrs = init && init.headers;
+        if (hdrs) {
+          if (typeof hdrs.get === 'function') {
+            rangeHdr = hdrs.get('range');
+            ifRangeHdr = hdrs.get('if-range');
+          } else if (Array.isArray(hdrs)) {
+            for (const kv of hdrs) {
+              if (!kv) continue;
+              const lk = String(kv[0]).toLowerCase();
+              if (lk === 'range') rangeHdr = String(kv[1]);
+              else if (lk === 'if-range') ifRangeHdr = String(kv[1]);
+            }
+          } else if (typeof hdrs === 'object') {
+            for (const k of Object.keys(hdrs)) {
+              const lk = k.toLowerCase();
+              if (lk === 'range') rangeHdr = String(hdrs[k]);
+              else if (lk === 'if-range') ifRangeHdr = String(hdrs[k]);
+            }
+          }
+        }
+        const makeVfsEtag = (key, totalLen) => {
+          let h1 = 0x811c9dc5;
+          let h2 = 0x9e3779b9;
+          for (let i = 0; i < key.length; i++) {
+            const ch = key.charCodeAt(i);
+            h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+            h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b) >>> 0;
+          }
+          return `"vfs-${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}-${totalLen}"`;
+        };
+        let hasRange = false, rStart = 0, rEnd = -1;
+        if (typeof rangeHdr === 'string') {
+          const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHdr.trim());
+          if (m && (m[1] !== '' || m[2] !== '')) {
+            hasRange = true;
+            if (m[1] === '') { rStart = -Number(m[2]); rEnd = -1; }
+            else { rStart = Number(m[1]); rEnd = m[2] === '' ? -1 : Number(m[2]); }
+          }
+        }
+        const res = await native.ioReadAssetCandidatesAsync(candidates, hasRange, rStart, rEnd);
+        if (res.status === 206) {
+          const etag = makeVfsEtag(clean, res.totalLength);
+          if (typeof ifRangeHdr === 'string' && ifRangeHdr.trim() && ifRangeHdr.trim() !== etag) {
+            const fullRes = await native.ioReadAssetCandidatesAsync(candidates, false, 0, -1);
+            if (fullRes.status === 200) {
+              return new globalThis.Response(fullRes.bytes, {
+                status: 200,
+                statusText: 'OK',
+                headers: {
+                  'content-type': guessMime(clean),
+                  'accept-ranges': 'bytes',
+                  'content-length': String(fullRes.bytes.byteLength),
+                  etag: makeVfsEtag(clean, fullRes.bytes.byteLength),
+                },
+              });
+            }
+          }
+          return new globalThis.Response(res.bytes, {
+            status: 206,
+            statusText: 'Partial Content',
+            headers: {
+              'content-type': guessMime(clean),
+              'accept-ranges': 'bytes',
+              'content-length': String(res.bytes.byteLength),
+              'content-range': `bytes ${res.rangeStart}-${res.rangeEnd}/${res.totalLength}`,
+              etag,
+            },
+          });
+        }
+        if (res.status === 200) {
+          return new globalThis.Response(res.bytes, {
+            status: 200,
+            statusText: 'OK',
+            headers: {
+              'content-type': guessMime(clean),
+              'accept-ranges': 'bytes',
+              'content-length': String(res.bytes.byteLength),
+              etag: makeVfsEtag(clean, res.bytes.byteLength),
+            },
+          });
+        }
+        if (res.status === 416) {
+          return new globalThis.Response(new Uint8Array(0), {
+            status: 416,
+            statusText: 'Range Not Satisfiable',
+            headers: { 'content-range': `bytes */${res.totalLength}` },
+          });
+        }
+        return new globalThis.Response(new Uint8Array(0), { status: 404, statusText: 'Not Found' });
+      }
+      for (const candidate of candidates) {
         if (typeof native.ioAssetExists === 'function' && native.ioAssetExists(candidate)) {
           const bytes = native.ioReadAsset(candidate);
           return new globalThis.Response(bytes, { status: 200, statusText: 'OK', headers: { 'content-type': guessMime(candidate) } });
@@ -1859,6 +2110,7 @@ void ShutdownV8Process() {
   bool expected = false;
   if (!g_v8_disposed.compare_exchange_strong(expected, true)) return;
   GetCodecThreadPool().Shutdown();
+  GetIoThreadPool().Shutdown();
   if (g_v8_initialized.load(std::memory_order_acquire)) {
     v8::V8::Dispose();
     v8::V8::DisposePlatform();
@@ -2292,7 +2544,9 @@ void V8Host::InstallAsyncCodecBindings(v8::Local<v8::Context> ctx,
   set_fn("codecUnpackNativeKtx2Async", V8_CodecUnpackNativeKtx2Async);
   set_fn("codecZstdDecompressAsync", V8_CodecZstdDecompressAsync);
   set_fn("codecDecodeMeshoptAsync", V8_CodecDecodeMeshoptAsync);
+  set_fn("codecDecodeImageRgbaAsync", V8_CodecDecodeImageRgbaAsync);
   set_fn("codecDecodeDracoAsync", V8_CodecDecodeDracoAsync);
+  set_fn("ioReadAssetCandidatesAsync", V8_IoReadAssetCandidatesAsync);
 }
 
 uint64_t V8Host::RegisterPendingCodecCall(v8::Local<v8::Promise::Resolver> resolver) {

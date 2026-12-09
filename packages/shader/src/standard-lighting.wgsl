@@ -2,6 +2,9 @@
 #ifdef SHEEN_AVAILABLE
 #import forgeax_pbr::sheen::{SheenLayer}
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+#import forgeax_pbr::clearcoat::{ClearcoatLayer}
+#endif
 #import forgeax_pbr::sky_sh_polynomial::{SkyShPolynomial, evaluateSkyPolynomial}
 #import forgeax_pbr::ibl_shared::{inverseRotateEnvironment}
 #import forgeax_view::common::{view, lightingChannelsMatch}
@@ -11,7 +14,7 @@
 #import forgeax_pbr::gbuffer::{projectDeferredReceiverChannels}
 #import forgeax_pbr::brdf::{f_schlick, subsurfaceMaterial, subsurfaceTransmission, DirectLobes, directLobesRadiance, scaleDirectLobes}
 #import forgeax_pbr::ibl_shared::{fresnelSchlickRoughness, standardDiffuseWeight}
-#import forgeax_pbr::ibl_sampling::{box_project, projectSpecularRadiance, sampleIblRadiance, environmentScatteringFromDfg, environmentDfg, environmentReflectionDirection}
+#import forgeax_pbr::ibl_sampling::{box_project, projectSpecularRadiance, sampleIblRadiance, environmentScatteringFromDfg, environmentDfg, environmentReflectionDirection, environmentAnisotropicReflectionDirection}
 #import forgeax_view::atmosphere::{view_apply_direct_solar}
 #import forgeax_pbr::lighting_directional::{directionalTransmissionVisibility, evalDirectionalNoShadowLobes, evalDirectionalShadowFactor}
 #import forgeax_pbr::lighting_light_function::{evaluatePrimaryLightFunctionAtlas}
@@ -29,11 +32,21 @@ struct StandardRefraction {
 }
 
 fn standardRefraction(n : vec3<f32>, v : vec3<f32>, viewDot : f32, ior : f32,
-    dielectricF0 : f32, factor : f32, metallic : f32) -> StandardRefraction {
+    dielectricF0 : f32, roughness : f32, factor : f32, metallic : f32,
+#ifdef ENV_BRDF_LUT
+    brdfLut : texture_2d<f32>, brdfSampler : sampler,
+#endif
+) -> StandardRefraction {
   let inside = viewDot < 0.0;
   let direction = refract(-v, select(n, -n, inside), select(1.0 / ior, ior, inside));
   let lengthSquared = dot(direction, direction);
-  let fresnel = clamp(f_schlick(clamp(abs(viewDot), 0.0, 1.0), vec3<f32>(dielectricF0)).x, 0.0, 1.0);
+  let ab = environmentDfg(max(abs(viewDot), 0.001), roughness,
+#ifdef ENV_BRDF_LUT
+    brdfLut, brdfSampler,
+#endif
+  );
+  let dielectric = environmentScatteringFromDfg(ab, vec3<f32>(dielectricF0), 1.0);
+  let fresnel = clamp(dielectric.single.x + dielectric.multi.x, 0.0, 1.0);
   // Total internal reflection has no transmitted energy.
   let energy = select(0.0, factor * (1.0 - metallic) * (1.0 - fresnel), lengthSquared > 1e-6);
   return StandardRefraction(direction, lengthSquared, energy);
@@ -183,11 +196,22 @@ fn evaluateStandardEnvironment(
   sky : SkylightUniforms,
   ambientIrradiance : vec3<f32>, irradiance : StandardDiffuseIrradiance,
   prefilterMap : texture_2d<f32>, prefilterSampler : sampler,
+#ifdef ANISOTROPY_AVAILABLE
+  isAnisotropic : bool,
+#endif
 #ifdef ENV_BRDF_LUT
   brdfLut : texture_2d<f32>, irradianceSampler : sampler,
 #endif
 ) -> StandardEnvironment {
+#ifdef ANISOTROPY_AVAILABLE
+  let reflectionDirection = select(
+    environmentReflectionDirection(reflectionNormal, direction, roughness),
+    environmentAnisotropicReflectionDirection(reflectionNormal, direction, roughness),
+    isAnisotropic,
+  );
+#else
   let reflectionDirection = environmentReflectionDirection(reflectionNormal, direction, roughness);
+#endif
   let specular = sampleStandardReflectionRadiance(sky, worldPosition, reflectionDirection, roughness,
     prefilterMap, prefilterSampler);
   return evaluateStandardEnvironmentFromRadiance(normal, direction, albedo, transmission, metallic, roughness,
@@ -215,9 +239,9 @@ fn evaluateStandardEnvironmentFromRadiance(
 #endif
   );
   // Fdez-Aguera is nonlinear in F0. Evaluate each material constituent before
-  // mixing; the non-metal diffuse term conserves only dielectric scattering.
+  // mixing; pure metals always have F90 = 1.0, while dielectrics carry specularWeight.
   let dielectric = environmentScatteringFromDfg(ab, dielectricSpecular.rgb, dielectricSpecular.a);
-  let metal = environmentScatteringFromDfg(ab, metallicF0, dielectricSpecular.a);
+  let metal = environmentScatteringFromDfg(ab, metallicF0, 1.0);
   let single = mix(dielectric.single, metal.single, metallic);
   let multi = mix(dielectric.multi, metal.multi, metallic);
   let kD = max(vec3<f32>(0.0), vec3<f32>(1.0) - dielectric.single - dielectric.multi) * (1.0 - metallic);
@@ -264,6 +288,9 @@ fn evaluateStandardDirectLobes(
 #ifdef SHEEN_AVAILABLE
   sheen : SheenLayer,
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+  clearcoat : ClearcoatLayer,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -277,6 +304,9 @@ fn evaluateStandardDirectLobes(
 #endif
 #ifdef SHEEN_AVAILABLE
     sheen,
+#endif
+#ifdef CLEARCOAT_AVAILABLE
+    clearcoat,
 #endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
@@ -303,6 +333,9 @@ fn evaluateStandardDirectLobes(
 #ifdef SHEEN_AVAILABLE
     sheen,
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+    clearcoat,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
 #endif
@@ -326,6 +359,9 @@ fn evaluateStandardDirect(
 #ifdef SHEEN_AVAILABLE
   sheen : SheenLayer,
 #endif
+#ifdef CLEARCOAT_AVAILABLE
+  clearcoat : ClearcoatLayer,
+#endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
   directDfgLut: texture_2d<f32>, directDfgSampler: sampler,
 #endif
@@ -336,6 +372,9 @@ fn evaluateStandardDirect(
 #endif
 #ifdef SHEEN_AVAILABLE
     sheen,
+#endif
+#ifdef CLEARCOAT_AVAILABLE
+    clearcoat,
 #endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,
@@ -365,6 +404,9 @@ fn evaluateStandardDirectSplit(
 #endif
 #ifdef SHEEN_AVAILABLE
     SheenLayer(),
+#endif
+#ifdef CLEARCOAT_AVAILABLE
+    ClearcoatLayer(),
 #endif
 #ifdef DIRECT_DFG_LUT_AVAILABLE
     directDfgLut, directDfgSampler,

@@ -254,3 +254,33 @@ macro_rules! qual_name {
         }
     };
 }
+
+/// Portable profiling timer that measures elapsed microseconds on native targets
+/// without calling `std::time::Instant::now()` (which panics) or adding JS host
+/// time imports on `wasm32-unknown-unknown`.
+pub(crate) struct PerfTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl PerfTimer {
+    #[inline]
+    pub(crate) fn now() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn elapsed_us_u32(&self) -> u32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_micros().min(u32::MAX as u128) as u32
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+}

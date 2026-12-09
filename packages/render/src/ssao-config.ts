@@ -1,21 +1,12 @@
 // @forgeax/engine-render - SSAO parameter authority.
 
-import {
-  type CompactGBufferLayout,
-  err,
-  type MaterialGBufferLayout,
-  ok,
-  type RenderPipelineAsset,
-  type Result,
-} from '@forgeax/engine-types';
+import { err, ok, type RenderPipelineAsset, type Result } from '@forgeax/engine-types';
 import { PostProcessError } from './post-process-errors.js';
 
 export const SSAO_DEFAULT_RADIUS = 2;
 export const SSAO_DEFAULT_BIAS = 3;
 export const SSAO_DEFAULT_INTENSITY = 0.5;
 export const DEFAULT_AMBIENT_OCCLUSION_METHOD = 'ssao';
-
-export type DeferredAoNormalLayout = MaterialGBufferLayout | CompactGBufferLayout;
 
 export type AmbientOcclusionSettings = NonNullable<
   NonNullable<RenderPipelineAsset['config']>['ambientOcclusion']
@@ -92,18 +83,6 @@ const AO_APPEARANCE_KEYS = Object.keys(
 
 export const GTAO_HISTORY_PARAMETER_COUNT =
   1 + AO_APPEARANCE_KEYS.length + GTAO_PARAMETER_KEYS.length;
-
-export function writeGtaoHistoryParameters(
-  out: Float64Array,
-  settings: AmbientOcclusionSettings | undefined,
-): void {
-  out[0] = ssaoQualityPermutation(settings);
-  let index = 1;
-  for (const key of AO_APPEARANCE_KEYS)
-    out[index++] = settings?.[key] ?? AO_APPEARANCE_DEFAULTS[key];
-  for (const key of GTAO_PARAMETER_KEYS)
-    out[index++] = Number(settings?.gtao?.[key] ?? GTAO_DEFAULTS[key]);
-}
 
 function getGtaoParameters(config: SsaoParameterConfig['gtao']): ResolvedSsaoParameters['gtao'] {
   const out: Record<string, unknown> = { ...GTAO_DEFAULTS };
@@ -281,10 +260,6 @@ function permutationForQuality(effective: number): number {
   );
 }
 
-export function ssaoQualityPermutation(config: SsaoParameterConfig | undefined): number {
-  return permutationForQuality(effectiveSsaoQuality(config));
-}
-
 /** Shader permutation, spatial level count and graphics preset limit are distinct. */
 export function resolveSsaoQuality(config: SsaoParameterConfig | undefined) {
   const effective = effectiveSsaoQuality(config);
@@ -313,27 +288,6 @@ const STANDARD_AO_FIELDS = [
   'gtao',
 ] as const satisfies readonly (keyof AmbientOcclusionSettings)[];
 const STANDARD_AO_KEYS = new Set<string>(STANDARD_AO_FIELDS);
-
-function sameKeys<T extends object>(
-  a: T | undefined,
-  b: T | undefined,
-  keys: readonly (keyof T)[],
-): boolean {
-  if (a === b) return true;
-  return a !== undefined && b !== undefined && keys.every((key) => a[key] === b[key]);
-}
-
-export function sameAmbientOcclusionSettings(
-  previous: AmbientOcclusionSettings | undefined,
-  current: AmbientOcclusionSettings | undefined,
-): boolean {
-  if (previous === current) return true;
-  if (previous === undefined || current === undefined) return false;
-  return (
-    STANDARD_AO_FIELDS.every((key) => key === 'gtao' || previous[key] === current[key]) &&
-    sameKeys(previous.gtao, current.gtao, GTAO_PARAMETER_KEYS)
-  );
-}
 
 const GTAO_KEYS = new Set<string>(GTAO_PARAMETER_KEYS);
 
@@ -383,17 +337,4 @@ export function migrateSavedAmbientOcclusion(value: unknown, oldRoute = false): 
   if (settings.quality === 'medium') settings.quality = 50;
   if (settings.quality === 'high') settings.quality = 100;
   return settings;
-}
-
-/** Optional Engine shader publications may omit the AO family. */
-export function hasScreenAoPrograms(
-  pipeline: { readonly perPassResources?: Readonly<Record<string, unknown>> } | null,
-  depth: unknown,
-): boolean {
-  return (
-    pipeline?.perPassResources?.ssaoScreenPipeline !== undefined &&
-    typeof depth === 'object' &&
-    depth !== null &&
-    'seed' in depth
-  );
 }

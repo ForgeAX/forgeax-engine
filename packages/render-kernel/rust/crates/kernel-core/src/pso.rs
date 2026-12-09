@@ -11,12 +11,31 @@ pub const BGL_SLOT_INSTANCES: u32 = 3;
 /// Explicit fixed 4-BGL scene layout family (`[view, material, scene-objects+lights, instance-rows]`).
 pub const LAYOUT_FAMILY_SCENE_4BGL: u16 = 2;
 
+/// Explicit 4-BGL deferred lighting layout family (`[view, deferred-gbuffer, scene-objects+lights, instance-rows]`).
+pub const LAYOUT_FAMILY_DEFERRED_LIGHTING: u16 = 3;
+
+/// Explicit 4-BGL forward screen-shadow receiver layout (`[view+screenShadow+skylight+cookie, material, scene+prefilter, instances]`).
+pub const LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW: u16 = 10;
+
+/// Explicit 4-BGL position-only depth prepass layout (`[view, material-ubo, objects-only, instances]` — zero texture views).
+pub const LAYOUT_FAMILY_DEPTH_POSITION_ONLY: u16 = 11;
+
+/// Explicit 2-BGL forward shadow projection layout (`[view+lights+shadowAtlas+projUniform, sceneDepth]`).
+pub const LAYOUT_FAMILY_FORWARD_SHADOW_PROJECT: u16 = 12;
+
+/// Explicit 4-BGL deferred visible-surface layout (`[view, material, scene, instances+prevObjects+temporalView+visibleSurfaceRows]`).
+pub const LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE: u16 = 13;
+
 /// Reserved SurfaceId targeting the attached native swapchain surface directly.
 pub const SURFACE_SWAPCHAIN_HANDLE: u32 = 0x7FFF_FFFF;
 
+/// Reserved SurfaceId targeting the attached external depth swapchain (e.g. OpenXR
+/// `XR_KHR_composition_layer_depth` per-eye depth image) directly.
+pub const SURFACE_DEPTH_SWAPCHAIN_HANDLE: u32 = 0x7FFF_FFFE;
+
 /// Canonical View UBO sizing from `packages/render/src/record/view-ubo.ts`.
-pub const VIEW_UNIFORM_BYTES: u32 = 1392;
-pub const VIEW_UNIFORM_SLOT_STRIDE: u32 = 1536;
+pub const VIEW_UNIFORM_BYTES: u32 = 1920;
+pub const VIEW_UNIFORM_SLOT_STRIDE: u32 = 2048;
 
 /// Pass tag constants (8-bit).
 pub const PASS_TAG_FORWARD_OPAQUE: u8 = 0;
@@ -28,6 +47,10 @@ pub const PASS_TAG_VELOCITY: u8 = 5;
 pub const PASS_TAG_CUSTOM: u8 = 16;
 
 /// 128-bit integer PSO lookup key: zero strings, zero heap allocations.
+///
+/// `lo = shader_program_id:32 << 32 | vertex_layout_id:8 << 24 | pass_attachment_id:16 << 8 |
+/// pass_tag:8`. The shader field holds the whole handle, generation included, so a program
+/// in a reused slot is never mistaken for the one that held the slot before.
 #[repr(C)]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
 pub struct PsoKey {
@@ -47,14 +70,20 @@ impl PsoKey {
         render_state_bits: u32,
         variant_flags: u16,
     ) -> Self {
-        let lo = (((shader_program_id & 0x00FF_FFFF) as u64) << 40)
-            | ((vertex_layout_id as u64) << 24)
+        let lo = ((shader_program_id as u64) << 32)
+            | (((vertex_layout_id & 0xFF) as u64) << 24)
             | ((pass_attachment_id as u64) << 8)
             | (pass_tag as u64);
         let hi = ((layout_family_id as u64) << 48)
             | ((render_state_bits as u64) << 16)
             | (variant_flags as u64);
         Self { lo, hi }
+    }
+
+    /// The shader program handle packed into key words `[w0, w1, w2, w3]`.
+    #[inline]
+    pub const fn shader_program_id(words: [u32; 4]) -> u32 {
+        words[1]
     }
 
     #[inline]

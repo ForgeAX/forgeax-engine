@@ -4,8 +4,6 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
-import { createRenderKernel } from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform, WaterBodyInstance } from '@forgeax/engine-scene';
 import {
   WATER_SYSTEM_RESOURCE,
@@ -20,6 +18,7 @@ import { DirectionalLight } from '../../components/directional-light';
 import { renderFeatureTextureSource } from '../../features/texture-source';
 import { Materials } from '../../materials';
 import { KernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture';
 
 const N = 32;
 const NOISE = '019ffa97-7000-7000-8000-000000000003';
@@ -65,14 +64,7 @@ function halfToFloat(bits: number): number {
 }
 
 async function createScene() {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',
@@ -183,14 +175,7 @@ async function surfacePicture(
     readonly target?: readonly [number, number, number];
   } = {},
 ): Promise<Uint8Array> {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
+  const kernel = await createOwnedHeadlessKernel();
   const host = KernelRenderHost.create(kernel, {
     headless: true,
     outputFormat: 'rgba8unorm',

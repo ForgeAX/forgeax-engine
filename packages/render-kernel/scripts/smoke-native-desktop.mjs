@@ -41,7 +41,7 @@ const addonPathArg = process.argv.find((a) => a.startsWith('--addon='));
 const addonPath = addonPathArg ? addonPathArg.slice('--addon='.length) : undefined;
 
 if (!isNativeRenderKernelAvailable(addonPath)) {
-  console.error('[render-kernel-desktop] Native addon not found. Build with: pnpm --filter @forgeax/engine-render-kernel build:native');
+  console.error('[render-kernel-desktop] Native addon not found. Build with: pnpm --filter @forgeax/engine-native-runtime build:native');
   process.exit(1);
 }
 

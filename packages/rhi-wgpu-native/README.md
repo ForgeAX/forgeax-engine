@@ -83,12 +83,10 @@ Why this crate and not an existing device:
 
 Shape. The addon does not grow a second RHI. `src/gpu.ts` + `src/encoder.ts` are a
 W3C-WebGPU-shaped `GPU` (adapter, device, queue, resources, encoders, error scopes,
-`uncapturederror`, `lost`) whose calls lower to the addon. `rhi` is the existing
-`@forgeax/engine-rhi-webgpu` shim with adapters requested from that `GPU`, so validation,
-error mapping, render-graph lowering and RHI Debug recording are the same code as the
-browser and Dawn paths. An earlier design had a TypeScript shell implement `RhiDevice`
-directly. That design was rejected: it would duplicate the rhi-webgpu shim, and the Dawn
-test roster could not run unchanged over it.
+`uncapturederror`, `lost`) whose calls lower to the addon. The package exports no RHI device:
+a renderer's kernel owns its device on this `GPU` after `installNavigatorGpu`, and RHI Debug
+records that device through the renderer's `gpuDeviceObserver`, the same code as the browser
+and Dawn paths.
 
 - Objects cross as numeric table ids. A `FinalizationRegistry` drops collected entries, and
   `destroy()` drops them eagerly. Id 0 is the invalid object of a failed creation; its error
@@ -112,7 +110,7 @@ test roster could not run unchanged over it.
 - Uncaptured errors and device loss are drained on `setImmediate` after each mutating call.
 - GPU objects serialize to `{}` like W3C objects, because RHI Debug snapshots descriptors
   with `JSON.stringify`.
-- Ray Query is the wgpu extension shape that `@forgeax/engine-rhi-webgpu`'s
+- Ray Query is the wgpu extension shape that `@forgeax/engine-rhi-debug/webgpu-adapter`'s
   `WebGpuAccelerationStructures` consumes:
   - device `createBlas` / `createTlas`, plus encoder `buildAccelerationStructures`;
   - the feature `wgpu-ray-query` (`RAY_QUERY_FEATURE`) and the four `RhiRayQueryLimits`
@@ -149,8 +147,8 @@ test roster could not run unchanged over it.
 Delivery and failure. The addon is an opt-in local build. Nothing in `pnpm build:engine`, the
 public SDK build or the default test roster compiles or requires it, and no `.node` binary
 is committed (`native/` and `node/target/` are gitignored). Without the binary, every entry
-returns `adapter-unavailable`, never a throw: `createGpu`, `createNativeWindow`, `installNavigatorGpu` and
-`rhi.requestAdapter`. `nativeWgpuVersion()` returns `null`.
+returns `adapter-unavailable`, never a throw: `createGpu`, `createNativeWindow` and
+`installNavigatorGpu`. `nativeWgpuVersion()` returns `null`.
 
 ```sh
 pnpm --filter @forgeax/engine-rhi-wgpu-native build:native   # cargo build --release -> native/*.node
@@ -224,7 +222,7 @@ it automatically.
 Example run under Lavapipe (Mesa 25.2.8, Vulkan llvmpipe):
 
 ```sh
-FORGEAX_WEBGPU_NODE=wgpu-native with-lavapipe pnpm exec vitest run --project @forgeax/engine-rhi-webgpu <file>.dawn.test.ts
+FORGEAX_WEBGPU_NODE=wgpu-native with-lavapipe pnpm exec vitest run --project @forgeax/engine-rhi-debug/webgpu-adapter <file>.dawn.test.ts
 FORGEAX_WEBGPU_NODE=wgpu-native with-lavapipe node apps/hello/gi/scripts/smoke-dawn.mjs
 ```
 
@@ -239,8 +237,7 @@ Known differences from Dawn are listed below. Each is visible as data, never as 
 RhiError>`. Call it on Node's main thread. `presentMode` optionally selects a wgpu surface
 presentation mode (`fifo`, `fifo-relaxed`, `mailbox`, `immediate`, `auto-vsync`, `auto-no-vsync`);
 when omitted, the surface uses the platform default. It creates a real winit window and
-wgpu Surface; `window.gpu` requests only Surface-compatible adapters and
-`window.rhi` uses the existing WebGPU shim. Install `window.gpu` with
+wgpu Surface; `window.gpu` requests only Surface-compatible adapters. Install `window.gpu` with
 `installNavigatorGpu(window.gpu)` before constructing a Renderer over `window.canvas`.
 The canvas is a small native context target, with no DOM identity, HTML canvas,
 Rust World, per-draw async IPC or readback presentation.

@@ -1,6 +1,5 @@
 import { encodeBase64 } from '@forgeax/engine/types';
-import { buildFrameModel, decodeTape, imageStats, openReplay, readbackImage, replayDeviceRequest, tapeDigest, toRgba8 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildFrameModel, decodeTape, imageStats, openReplay, readbackImage, requestReplayBackend, tapeDigest, toRgba8 } from '@forgeax/engine-rhi-debug';
 import { VFX_PARTICLE_CORE_LAYOUT, vfxParticleCoreField } from '@forgeax/engine-vfx';
 
 /** Diagnostic carrier only: call after disposing the original App. */
@@ -13,9 +12,8 @@ export async function replaySdfEvidence(bytes: Uint8Array, collision: boolean) {
   const particle = update.bindings.find(binding => binding.binding === 0)?.resourceId;
   const sdf = update.bindings.find(binding => binding.binding === 15)?.resourceId;
   if (particle == null || (sdf != null) !== collision) throw new Error('Captured binding contract mismatch');
-  const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))).unwrap();
-  const replay = (await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })).unwrap();
+  const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+  const replay = (await openReplay(tape, device)).unwrap();
   try {
     const read = (await replay.readResourceAtWork(particle, update.workIndex)).unwrap();
     const { stride, fingerprint } = VFX_PARTICLE_CORE_LAYOUT;
@@ -46,6 +44,6 @@ export async function replaySdfEvidence(bytes: Uint8Array, collision: boolean) {
         display: { exposure: 1, range: [0, 1], tonemap: 'clamp' } } };
   } finally {
     (await replay.dispose()).unwrap();
-    webgpu._internal_getRawDevice(device)?.destroy();
+    device.dispose();
   }
 }

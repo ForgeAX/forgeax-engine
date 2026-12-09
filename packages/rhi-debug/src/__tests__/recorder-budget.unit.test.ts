@@ -1,6 +1,6 @@
 import type { RhiInstance } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it, vi } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import { wrap } from '../recorder';
 import { recorderDeviceIdentity, snapshotResourceBytes } from '../recorder/core';
 import {

@@ -1,5 +1,5 @@
 import { type Buffer, err, RhiError } from '@forgeax/engine-rhi';
-import { rhi } from '@forgeax/engine-rhi-null';
+import { rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { GpuInputArena, type GpuInputPreparation } from '../gpu-input-arena';
 

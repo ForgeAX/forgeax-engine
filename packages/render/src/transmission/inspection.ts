@@ -7,11 +7,6 @@ export type TransmissionLifecycleState = 'inactive' | 'preparing' | 'active' | '
 
 export type TransmissionRecoveryState = 'steady' | 'rebuilding' | 'fallback' | 'device-lost';
 
-export interface TransmissionCandidateAdmissionInspection {
-  readonly status: string;
-  readonly [key: string]: unknown;
-}
-
 export type TransmissionCapabilityFact =
   | 'format'
   | 'renderAttachment'

@@ -93,7 +93,7 @@ function ensureRenderTarget(device, format) {
   renderTarget ??= device.createTexture({
     size: { width, height, depthOrArrayLayers: 1 },
     format,
-    usage: 0x10 | 0x01,
+    usage: 0x10 | 0x01 | 0x02,
     viewFormats: ['rgba8unorm-srgb'],
   });
   return renderTarget;

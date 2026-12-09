@@ -333,7 +333,7 @@ export default definePack({
         metallic: 0.1,
         roughness: 0.25,
         emissive: Materials.srgb([1.0, 0.76, 0.36]),
-        emissiveIntensity: 2.2,
+        emissiveIntensity: 1.35,
       }),
     }),
 });

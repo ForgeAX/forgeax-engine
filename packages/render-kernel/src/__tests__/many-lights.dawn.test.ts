@@ -1,10 +1,8 @@
 // Local-light scalability acceptance on a real device: every light in a table far larger than
 // the former 48-light view-uniform limit shades its own patch, through light-table changes.
 
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
 import { describe, expect, it } from 'vitest';
 import {
-  createRenderKernel,
   type KernelStandardLightInput,
   KernelStandardSceneRenderer,
   kernelMat4LookAt,
@@ -12,6 +10,7 @@ import {
   kernelMat4Perspective,
   packKernelMeshVertices,
 } from '../index.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 const GRID = 16;
 const SPACING = 1.25;
@@ -92,16 +91,7 @@ function pixelAt(
 
 describe('standard renderer local lights beyond the former fixed limit', () => {
   it('shades each of 256 point lights on its own patch and follows table changes', async () => {
-    const adapter = await webgpuRhi.requestAdapter();
-    if (!adapter.ok) throw new Error(`adapter failed: ${adapter.error.message}`);
-    const device = await adapter.value.requestDevice();
-    if (!device.ok) throw new Error(`device failed: ${device.error.message}`);
-    const kernel = (
-      await createRenderKernel({
-        device: device.value,
-        createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-      })
-    ).unwrap();
+    const kernel = await createOwnedHeadlessKernel();
     const renderer = KernelStandardSceneRenderer.create(kernel, {
       headless: true,
       outputFormat: 'rgba8unorm',

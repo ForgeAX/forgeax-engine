@@ -1,5 +1,5 @@
 import { createApp } from '@forgeax/engine-app/browser';
-import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
+import { decodeKernelJournal } from '../../render-kernel/src/wasm-wgpu-journal';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';
 
@@ -38,9 +38,10 @@ it('keeps WebGL2 available with the recorder in the actual Render Worker', async
         return result.value.bytes;
       `);
       expect(captured).toBeInstanceOf(Uint8Array);
-      const decoded = decodeTape(captured as Uint8Array);
-      if (!decoded.ok) throw decoded.error;
-      expect(buildFrameModel(decoded.value).works.length).toBeGreaterThan(0);
+      // No WebGPU here: the capture is the kernel journal that `forgeax rhi` re-executes.
+      const decoded = decodeKernelJournal(captured as Uint8Array);
+      if (!decoded.ok) throw new Error(decoded.reason);
+      expect(decoded.journal.calls.some((call) => call.name === 'submit_frame_words')).toBe(true);
       expect(app.execution.report().fault).toBeNull();
     } finally { await app.dispose(); }
   } finally {
@@ -109,9 +110,9 @@ it('replaces the Render Worker after actual presentation GL loss and resumes com
       if (!result.ok) throw result.error;
       return result.value.bytes;
     `);
-    const decoded = decodeTape(captured as Uint8Array);
-    if (!decoded.ok) throw decoded.error;
-    expect(buildFrameModel(decoded.value).works.length).toBeGreaterThan(0);
+    const decoded = decodeKernelJournal(captured as Uint8Array);
+    if (!decoded.ok) throw new Error(decoded.reason);
+    expect(decoded.journal.calls.some((call) => call.name === 'submit_frame_words')).toBe(true);
   } finally {
     await app.dispose();
     channel.close();

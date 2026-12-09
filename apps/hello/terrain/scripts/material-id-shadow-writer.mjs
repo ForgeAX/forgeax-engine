@@ -16,15 +16,13 @@ import {
   MeshRenderer,
   ShadowParticipation,
 } from '@forgeax/engine-render';
-import { RhiError } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
+  kernelDeviceRecorder,
+  requestReplayBackend,
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-webgpu';
 import { Mobility, MobilityKindValue, Transform } from '@forgeax/engine-scene';
 import { Terrain } from '@forgeax/engine-terrain';
 import { derive, projectMaterialParameterSchema } from '@forgeax/engine-types';
@@ -50,7 +48,7 @@ writeFileSync(
 try {
   for (const encoding of ['weights', 'ids']) {
     let rejectSubmit = false;
-    const recorder = attachRecorder(backend).unwrap();
+    const recording = kernelDeviceRecorder();
     const h = await terrainHarness({
       width: 960,
       height: 540,
@@ -58,16 +56,12 @@ try {
       rootGuid: materialTerrainGuid(encoding),
       appOptions: {
         standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath: 'forward' },
-        rhi: recorder.backend.rhi,
-        rhiInstrumentation: {
+        gpuDeviceObserver: recording.observer,
+        deviceFaults: {
           beforeSubmit() {
             if (!rejectSubmit) return undefined;
             rejectSubmit = false;
-            return new RhiError({
-              code: 'webgpu-runtime-error',
-              expected: 'terrain writer one-shot static submit rejection',
-              hint: 'retry the unchanged static caster and receiver family',
-            });
+            return { code: 'webgpu-runtime-error', hint: 'retry the unchanged static caster and receiver family' };
           },
         },
       },
@@ -180,10 +174,10 @@ try {
           'terrain writer one-shot static submit rejection',
         );
         h.errors.length = 0;
-        const pending = recorder.captureFrame();
-        (await recorder.frameBoundary()).unwrap();
+        const pending = recording.recorder.captureFrame();
+        (await recording.recorder.frameBoundary()).unwrap();
         await h.frame();
-        (await recorder.frameBoundary()).unwrap();
+        (await recording.recorder.frameBoundary()).unwrap();
         const artifact = (await pending).unwrap();
         const name = `forward-${encoding}-${receiverCount}-roots-static-lod0-proof`;
         writeFileSync(resolve(dir, `${name}.rhitape`), artifact.bytes);
@@ -345,11 +339,8 @@ try {
         // bytes, rather than bootstrap seeds or predicted copy outcomes.
         const { create } = await import('@forgeax/engine-dawn-node');
         const replayProvider = create(['backend=metal']);
-        const adapter = (await backend.requestAdapterFrom(replayProvider)).unwrap();
-        const device = (
-          await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-        ).unwrap();
-        const nativeReplayDevice = device.nativeDevice().unwrap();
+        const device = (await requestReplayBackend(tape, replayProvider)).unwrap();
+        const nativeReplayDevice = device.gpuDevice;
         const replayErrors = [];
         nativeReplayDevice.addEventListener('uncapturederror', (event) =>
           replayErrors.push(event.error.message),
@@ -363,7 +354,7 @@ try {
         };
         try {
           replay = (
-            await openReplay(tape, { device, createShaderModule: backend.createShaderModule })
+            await openReplay(tape, device)
           ).unwrap();
           const finalWork = model.works.at(-1);
           const requests = Array.from({ length: cascades }, (_, cascade) => ({
@@ -482,10 +473,10 @@ try {
           }),
         );
         assert.deepEqual(h.errors, []);
-        const stablePending = recorder.captureFrame();
-        (await recorder.frameBoundary()).unwrap();
+        const stablePending = recording.recorder.captureFrame();
+        (await recording.recorder.frameBoundary()).unwrap();
         await h.frame();
-        (await recorder.frameBoundary()).unwrap();
+        (await recording.recorder.frameBoundary()).unwrap();
         const stableArtifact = (await stablePending).unwrap();
         writeFileSync(resolve(dir, `${name}-stable-cache.rhitape`), stableArtifact.bytes);
         writeFileSync(
@@ -511,7 +502,7 @@ try {
       }
     } finally {
       await h.dispose();
-      (await recorder.dispose()).unwrap();
+      await recording.dispose();
     }
   }
   writeFileSync(

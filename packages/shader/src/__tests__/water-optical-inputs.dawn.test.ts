@@ -550,10 +550,12 @@ it('SLW capture selects its source direction through real PMREM and probe fallba
   const capture = color.slice(captureStart, captureEnd);
   expect(capture.length).toBeGreaterThan(100);
   const standardEnvironment = functionSource(standard, 'evaluateStandardEnvironment');
+  const standardBody = standardEnvironment.slice(standardEnvironment.indexOf('{') + 1);
   // Compare the radiance lookup before the Standard BRDF weights its result.
-  const standardLookup = /^ {2}let reflectionDirection =[^;]+;\s+let specular =[^;]+;/m.exec(
-    standardEnvironment,
-  )?.[0];
+  const standardLookup =
+    /(?:^#ifdef ANISOTROPY_AVAILABLE[\s\S]*?^#else\s+)?^ {2}let reflectionDirection =[^;]+;\s+(?:^#endif\s+)?^ {2}let specular =[^;]+;/m.exec(
+      standardBody,
+    )?.[0];
   if (standardLookup === undefined) throw new Error('Missing Standard reflection radiance lookup');
   const standardImport = /#import forgeax_pbr::standard_lighting::\{([^}]+)\}/.exec(water)?.[1];
   const code = await compose(`
@@ -593,9 +595,9 @@ ${standardLookup}
   sky.diffuseRotation = vec4<f32>(0.0, 0.70710678118, 0.0, 0.70710678118);
   let normal = vec3<f32>(0.0, 1.0, 0.0);
   let toCamera = vec3<f32>(0.8, 0.6, 0.0);
-  // Water golden directions at r=0, 0.6, 1. Standard retains its separate direction.
+  // UE 5.8.1 off-specular peak golden directions at r=0, 0.6, 1 (Standard normalizes the mix).
   let waterDirection = array<vec3<f32>, 3>(vec3<f32>(-0.8, 0.6, 0.0), vec3<f32>(-0.59392, 0.70304, 0.0), normal)[select(index, 1u, probe)];
-  let standardGolden = array<vec3<f32>, 3>(vec3<f32>(-0.8, 0.6, 0.0), normalize(vec3<f32>(-0.69632, 0.65184, 0.0)), normal)[select(index, 1u, probe)];
+  let standardGolden = array<vec3<f32>, 3>(vec3<f32>(-0.8, 0.6, 0.0), normalize(vec3<f32>(-0.59392, 0.70304, 0.0)), normal)[select(index, 1u, probe)];
   let skyScale = select(vec3<f32>(1.6, 1.2, 0.8), sky.diffuseScale.xyz, probe);
   result[id.x * 4u] = capture(sky, normal, toCamera, roughness, position);
   result[id.x * 4u + 1u] = vec4<f32>(standardCapture(sky, normal, toCamera, roughness, position, mediumPrefilterMap, mediumPrefilterSampler), 1.0);

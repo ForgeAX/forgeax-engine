@@ -205,6 +205,7 @@ export class DirectTslPostController {
       name: TSL_POST_FEATURE_NAME,
       stage: 'post',
       enabled: false,
+      replacesTonemap: true,
       install: (builder, targets) => this.installPasses(builder, targets),
     };
   }
@@ -824,8 +825,7 @@ export class DirectTslPostController {
         getProjection: (frame) => frame.camera.proj,
         getView: (frame) => frame.camera.view,
         getScreenSize: (frame) => [frame.width, frame.height],
-        isMsaaDepth: (frame) =>
-          frame.camera.sampleCount === 4 && frame.outputTextureIds === undefined,
+        isMsaaDepth: (frame) => frame.sampleCount === 4,
       });
     }
     if (compiledPass.plan.kind === 'builtin-bloom' && compiledPass.bloomResources !== undefined) {
@@ -856,7 +856,9 @@ export class DirectTslPostController {
     targets: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[1],
   ): ReturnType<KernelRenderFeature<KernelStandardPipelineFrame>['install']> {
     const prog = this.activeProgram;
-    const sceneColor = targets.sceneColor;
+    // Read `targets.currentColor` so `'after-transparent'` features (e.g. `scene.fogNode` and
+    // volumetric fog) feed directly into TSL `RenderPipeline` `scenePass` color output.
+    const sceneColor = targets.currentColor ?? targets.sceneColor;
     const outputTarget = targets.outputTarget;
     if (prog === undefined || sceneColor === undefined || outputTarget === undefined) {
       return ok(undefined);
@@ -934,7 +936,7 @@ export class DirectTslPostController {
             preparedSceneDraws.length = 0;
             return;
           }
-          const isMsaa = frame.camera.sampleCount === 4 && frame.outputTextureIds === undefined;
+          const isMsaa = frame.sampleCount === 4;
           const plan = live.plan;
           if (plan.kind === 'scene-pass') {
             this.prepareScenePassDraws(
@@ -1003,10 +1005,7 @@ export class DirectTslPostController {
             return;
           }
           if (bgId === 0) return;
-          const isMsaa =
-            live.shaderMsaaId !== undefined &&
-            frame.camera.sampleCount === 4 &&
-            frame.outputTextureIds === undefined;
+          const isMsaa = live.shaderMsaaId !== undefined && frame.sampleCount === 4;
           pass.drawFullscreen(isMsaa ? live.shaderMsaaId : live.shaderId, bgId as BindingSetId);
         },
       });

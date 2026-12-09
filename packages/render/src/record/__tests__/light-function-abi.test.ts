@@ -14,10 +14,10 @@ import {
   LIGHT_FUNCTION_INFO_STRIDE_BYTES,
   LIGHT_FUNCTION_INFO_STRIDE_FLOATS,
   lightFunctionInfoBufferLightCapacity,
+  packAtlasMinUvPair,
   packLightFunctionBakeUniforms,
   packLightFunctionInfoBuffer,
   packLightFunctionInfoParamsY,
-  packUnorm16Pair,
 } from '../light-function-atlas';
 
 function transformPoint(
@@ -86,9 +86,65 @@ describe('Light Function atlas GPU ABI', () => {
     // Half-texel inset minUv for slot (gridX=3, gridY=2) on 512x512 atlas (128px slot)
     const minU = (3 * 128 + 0.5) / 512;
     const minV = (2 * 128 + 0.5) / 512;
-    const packedUv = packUnorm16Pair(minU, minV);
-    expect((packedUv & 0xffff) / 65535).toBeCloseTo(minU, 4);
-    expect((packedUv >>> 16) / 65535).toBeCloseTo(minV, 4);
+    const packedUv = packAtlasMinUvPair(minU, minV);
+    expect((packedUv & 0xffff) / 65536).toBe(minU);
+    expect(((packedUv >>> 16) & 0xffff) / 65536).toBe(minV);
+  });
+
+  it('encodes exact zero-error /65536 minUv up to 32768x32768 pow2 atlases and keeps non-pow2 shapes inside safe-zone bounds', () => {
+    const slotResolutions = [64, 128, 256] as const;
+
+    // 1. Exact zero-error round-trip for every power-of-two atlas resolution 128..32768 (UE5 parity).
+    for (const atlasResolution of [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768] as const) {
+      for (const slotResolution of slotResolutions) {
+        if (atlasResolution < slotResolution) continue;
+        const edgeSize = atlasResolution / slotResolution;
+        const uvScale = (slotResolution - 1) / atlasResolution;
+        const uvScaleF32 = Math.fround(uvScale);
+
+        for (let grid = 0; grid < edgeSize; grid += 1) {
+          const origin = grid * slotResolution;
+          const lo = (origin + 0.5) / atlasResolution;
+          const hi = (origin + slotResolution - 0.5) / atlasResolution;
+
+          const packed = packAtlasMinUvPair(lo, lo);
+          const qU = packed & 0xffff;
+          const qV = (packed >>> 16) & 0xffff;
+          const unpackedU = qU / 65536;
+          const unpackedF32 = Math.fround(qU * (1 / 65536));
+
+          expect(qV).toBe(qU);
+          expect(unpackedU).toBe(lo);
+          expect(unpackedF32).toBe(lo);
+          expect(Math.fround(unpackedF32 + uvScaleF32)).toBe(hi);
+        }
+      }
+    }
+
+    // 2. Strict safe-zone bounds for every non-power-of-two edgeSize (3, 5, 6, 7, 9..15).
+    for (const edgeSize of [3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15] as const) {
+      for (const slotResolution of slotResolutions) {
+        const atlasResolution = edgeSize * slotResolution;
+        const uvScale = Math.max(0, (slotResolution - 1) / atlasResolution - 2 / 65536);
+        const uvScaleF32 = Math.fround(uvScale);
+
+        for (let grid = 0; grid < edgeSize; grid += 1) {
+          const origin = grid * slotResolution;
+          const lo = (origin + 0.5) / atlasResolution;
+          const hi = (origin + slotResolution - 0.5) / atlasResolution;
+
+          const packed = packAtlasMinUvPair(lo, lo);
+          const qU = packed & 0xffff;
+          const unpackedU = qU / 65536;
+          const unpackedF32 = Math.fround(qU * (1 / 65536));
+
+          expect(unpackedU).toBeGreaterThanOrEqual(lo);
+          expect(unpackedU + uvScale).toBeLessThanOrEqual(hi);
+          expect(unpackedF32).toBeGreaterThanOrEqual(lo);
+          expect(Math.fround(unpackedF32 + uvScaleF32)).toBeLessThanOrEqual(hi);
+        }
+      }
+    }
   });
 
   it('packs 80B/light LightFunctionAtlasLightInfo SSBO with zero sentinel at index 0 and 32-light step capacity', () => {
@@ -140,7 +196,7 @@ describe('Light Function atlas GPU ABI', () => {
     expect(words[base + 1]).toBe(
       packLightFunctionInfoParamsY(LightFunctionAtlasLightType.SPOT, 1, 0.5),
     );
-    expect(words[base + 2]).toBe(packUnorm16Pair(record.minU, record.minV));
+    expect(words[base + 2]).toBe(packAtlasMinUvPair(record.minU, record.minV));
     expect(packed.floats[base + 3]).toBeCloseTo(1.0, 5);
     expect(Array.from(packed.floats.subarray(base + 4, base + 20))).toEqual(Array.from(mat));
   });

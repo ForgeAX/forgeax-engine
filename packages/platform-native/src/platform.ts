@@ -81,3 +81,63 @@ export class NativePlatform implements Platform {
 export function createNativePlatform(options: NativePlatformOptions): NativePlatform {
   return new NativePlatform(options);
 }
+
+/**
+ * Minimal structural OpenXR frame-pacing controller accepted by
+ * `createOpenXrHostPlatform` so `@forgeax/engine-platform-native` stays decoupled
+ * from `@forgeax/engine-xr`.
+ */
+export interface OpenXrFramePacer<TTransport = unknown> {
+  readonly transport: TTransport;
+  readonly displayRefreshRateHz: number;
+  readonly eyeWidth: number;
+  readonly eyeHeight: number;
+  readonly scheduleFrame?: (callback: () => void) => () => void;
+}
+
+export interface OpenXrHostPlatformOptions<TTransport = unknown> {
+  readonly spi: NativeHostSpi;
+  readonly xr: OpenXrFramePacer<TTransport>;
+}
+
+export interface OpenXrHostPlatform<TTransport = unknown> extends NativePlatform {
+  readonly xrTransport: TTransport;
+  readonly xrRefreshRateHz: number;
+}
+
+/**
+ * Creates a native `Platform` whose `requestFrame` cadence is driven by the
+ * OpenXR 1.1 runtime (`xrWaitFrame`) rather than a flat-screen `Choreographer`
+ * or `60Hz` timer, exposing the bound `xrTransport` cleanly for `@forgeax/engine-xr`.
+ */
+export function createOpenXrHostPlatform<TTransport>(
+  options: OpenXrHostPlatformOptions<TTransport>,
+): OpenXrHostPlatform<TTransport> {
+  const periodMs = Math.max(1, 1000 / Math.max(1, options.xr.displayRefreshRateHz));
+  const platform = new NativePlatform({
+    spi: options.spi,
+    initialDisplay: {
+      width: options.xr.eyeWidth,
+      height: options.xr.eyeHeight,
+      pixelRatio: 1,
+      safeArea: {
+        x: 0,
+        y: 0,
+        width: options.xr.eyeWidth,
+        height: options.xr.eyeHeight,
+      },
+      drawingWidth: options.xr.eyeWidth,
+      drawingHeight: options.xr.eyeHeight,
+    },
+    requestHostFrame:
+      options.xr.scheduleFrame ??
+      ((cb) => {
+        const timer = setTimeout(cb, periodMs);
+        return () => clearTimeout(timer);
+      }),
+  });
+  return Object.assign(platform, {
+    xrTransport: options.xr.transport,
+    xrRefreshRateHz: options.xr.displayRefreshRateHz,
+  });
+}

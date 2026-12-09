@@ -8,7 +8,6 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
-import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
 import {
   buildFrameModel,
   decodeTape,
@@ -18,6 +17,7 @@ import {
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import type { RendererHostAssembly } from '../internal-renderer-host-shim';
 import { compactTape } from './compact-tape.fixture';
 import { testAssets } from './helpers/runtime-assets';
 

@@ -547,6 +547,7 @@ impl ElementData {
         }
 
         if hint.has_replacements() {
+            #[cfg(feature = "gecko")]
             debug_assert!(
                 !hint.has_animation_hint(),
                 "Animation only restyle hint should have already processed"

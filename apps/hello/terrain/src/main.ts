@@ -16,7 +16,6 @@ import { AssetGuid } from '@forgeax/engine-pack/source';
 import { Terrain } from '@forgeax/engine-terrain';
 import { materialTerrainGuid, terrainGuid } from './identity.ts';
 import { buildTerrainWorld } from './scene.ts';
-import { RhiError } from '@forgeax/engine-rhi';
 import { err } from '@forgeax/engine-types';
 import { Transform } from '@forgeax/engine-scene';
 import { installTerrainWalker } from './walker.ts';
@@ -33,7 +32,7 @@ function value<T>(
   if (!result.ok) throw result.error;
   return result.value;
 }
-const submitRejectionExpected = 'the terrain fixture deliberately rejects before queue acceptance';
+const submitRejectionHint = 'the terrain fixture deliberately rejects before queue acceptance';
 const canvas = document.querySelector<HTMLCanvasElement>('#app');
 if (!canvas) throw new Error('missing terrain canvas');
 async function start() {
@@ -50,15 +49,11 @@ async function start() {
       canvas!,
       {
         plugins: [physics3d],
-        rhiInstrumentation: {
+        deviceFaults: {
           beforeSubmit() {
-            if (!window.__terrainRejectNextSubmit) return;
+            if (!window.__terrainRejectNextSubmit) return undefined;
             window.__terrainRejectNextSubmit = false;
-            return new RhiError({
-              code: 'webgpu-runtime-error',
-              expected: submitRejectionExpected,
-              hint: 'retry the next normal frame',
-            });
+            return { code: 'webgpu-runtime-error', hint: submitRejectionHint };
           },
         },
         gpuPassTiming: {},
@@ -90,8 +85,7 @@ if (app.assets === undefined) throw new Error('This scene requires the App asset
     if (
       error.code === 'frame-submit-rejected' ||
       (error.code === 'device-operation-failed' &&
-        error.detail.cause.code === 'webgpu-runtime-error' &&
-        error.detail.cause.expected === submitRejectionExpected)
+        JSON.stringify(error).includes(submitRejectionHint))
     ) {
       rejections.push({
         error,

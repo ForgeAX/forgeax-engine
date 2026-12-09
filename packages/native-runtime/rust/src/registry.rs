@@ -4,9 +4,14 @@
 //! handle in this registry. Cross-module calls (e.g. `canvas2d_upload_to_kernel`,
 //! `ui_paint_into_kernel`, `FXU1 SYNC_CANVAS_NODE`) resolve handles safely without raw pointers.
 
-use crate::abi_generated::{
-    HANDLE_TAG_CANVAS2D, HANDLE_TAG_KERNEL, HANDLE_TAG_UIDOC, HANDLE_TAG_VIDEO,
-};
+#[cfg(feature = "canvas2d")]
+use crate::abi_generated::HANDLE_TAG_CANVAS2D;
+#[cfg(feature = "render")]
+use crate::abi_generated::HANDLE_TAG_KERNEL;
+#[cfg(feature = "ui")]
+use crate::abi_generated::HANDLE_TAG_UIDOC;
+#[cfg(feature = "video")]
+use crate::abi_generated::HANDLE_TAG_VIDEO;
 use crate::handle_table::HandleTable;
 use std::collections::HashMap;
 use std::sync::{mpsc, OnceLock};
@@ -166,8 +171,34 @@ impl UiEntry {
 }
 
 #[cfg(feature = "canvas2d")]
+enum CanvasSlot {
+    Lazy { width: u32, height: u32 },
+    Ready(Canvas2D),
+}
+
+#[cfg(feature = "canvas2d")]
 pub struct CanvasEntry {
-    pub inner: Canvas2D,
+    slot: CanvasSlot,
+}
+
+#[cfg(feature = "canvas2d")]
+impl CanvasEntry {
+    pub fn lazy(width: u32, height: u32) -> Self {
+        Self {
+            slot: CanvasSlot::Lazy { width, height },
+        }
+    }
+
+    #[inline]
+    pub fn ensure(&mut self) -> &mut Canvas2D {
+        if let CanvasSlot::Lazy { width, height } = self.slot {
+            self.slot = CanvasSlot::Ready(Canvas2D::new(width, height));
+        }
+        match &mut self.slot {
+            CanvasSlot::Ready(c) => c,
+            CanvasSlot::Lazy { .. } => unreachable!(),
+        }
+    }
 }
 
 #[cfg(feature = "video")]

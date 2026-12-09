@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { RhiDevice, Texture, TextureFormat, TextureView } from '@forgeax/engine-rhi';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-webgpu';
+import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { describe, expect, it } from 'vitest';
 import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {

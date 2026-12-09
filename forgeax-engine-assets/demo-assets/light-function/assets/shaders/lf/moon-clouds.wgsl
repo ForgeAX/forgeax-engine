@@ -7,9 +7,11 @@
 // Samples seamless periodic 2D FBM density channels at two orthogonal velocities.
 fn evaluate_light_function(input: LightFunctionInput) -> vec3<f32> {
     let t = input.frameTime * material.driftSpeed;
-    // Pass continuous unwrapped UVs to repeat sampler to avoid fract() derivative seams.
+    // Pass continuous unwrapped UVs with integer scales (1x, 2x) to the repeat sampler so
+    // the baked [0, 1] LightFunctionAtlas tile stays strictly periodic (f(0) == f(1)) with
+    // zero tile-boundary seams (matching UE5 LightFunctionAtlas.cpp SvPositionToUVScaleBias).
     let uvA = input.uv + vec2<f32>(t * 0.018, t * 0.011);
-    let uvB = input.uv * 1.75 + vec2<f32>(-t * 0.013, t * 0.022);
+    let uvB = input.uv * 2.0 + vec2<f32>(0.37 - t * 0.013, 0.61 + t * 0.022);
 
     let layerA = textureSample(cloudTex, cloudTex_sampler, uvA).r;
     let layerB = textureSample(cloudTex, cloudTex_sampler, uvB).g;

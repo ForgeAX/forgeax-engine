@@ -9,7 +9,9 @@ const debug = await import(pathToFileURL(resolve(root, 'packages/rhi-debug/dist/
 const native = await import(
   pathToFileURL(resolve(root, 'packages/rhi-wgpu-native/dist/index.mjs'))
 );
-const gpu = await import(pathToFileURL(resolve(root, 'packages/rhi-webgpu/dist/index.mjs')));
+const gpu = await import(
+  pathToFileURL(resolve(root, 'packages/rhi-debug/dist/webgpu-adapter/index.mjs'))
+);
 native.installNavigatorGpu().unwrap();
 const output = resolve(directory, 'motion-replay');
 await mkdir(output, { recursive: true });

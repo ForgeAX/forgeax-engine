@@ -58,12 +58,9 @@ import type {
   RhiError,
   SamplerDescriptor,
   Texture,
-  TextureFormat,
-  TextureViewDescriptor,
 } from '@forgeax/engine-rhi';
 import { err, ok } from '@forgeax/engine-rhi';
 import type { DeviceScope } from './device/device-scope';
-import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_UNIFORM } from './gpu-usage';
 
 /**
  * Runtime wrapper around an RHI `Buffer` opaque handle that exposes
@@ -171,24 +168,6 @@ export function samplerDescriptor(
   });
 }
 
-/** Shared single-mip, single-layer 2D texture view descriptor. */
-export function textureView2dDescriptor(
-  label: string,
-  format?: TextureFormat,
-  aspect: 'all' | 'depth-only' = 'all',
-): TextureViewDescriptor {
-  return definedProps({
-    label,
-    format,
-    dimension: '2d' as const,
-    aspect,
-    baseMipLevel: 0,
-    mipLevelCount: 1,
-    baseArrayLayer: 0,
-    arrayLayerCount: 1,
-  });
-}
-
 type DefinedKey<T, K extends keyof T> = undefined extends T[K] ? never : K;
 type OptionalKey<T, K extends keyof T> = undefined extends T[K] ? K : never;
 
@@ -208,16 +187,6 @@ export function definedProps<T extends object>(source: T): DefinedProps<T> {
   return out as DefinedProps<T>;
 }
 
-/** Shared uniform buffer descriptor (UNIFORM | COPY_DST, unmapped). */
-export function uniformBufferDescriptor(label: string, size: number) {
-  return {
-    label,
-    size,
-    usage: GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_COPY_DST,
-    mappedAtCreation: false as const,
-  };
-}
-
 /** Run a Result-returning sequence, short-circuiting on the first Err without touching unrelated throws. */
 export function tryResult<T, E>(run: (u: <V>(result: Result<V, E>) => V) => T): Result<T, E> {
   const sentinel = {};
@@ -225,28 +194,6 @@ export function tryResult<T, E>(run: (u: <V>(result: Result<V, E>) => V) => T): 
   try {
     return ok(
       run((result) => {
-        if (!result.ok) {
-          failed = result.error;
-          throw sentinel;
-        }
-        return result.value;
-      }),
-    );
-  } catch (thrown) {
-    if (thrown === sentinel) return err(failed as E);
-    throw thrown;
-  }
-}
-
-/** Async counterpart of `tryResult`, short-circuiting on the first Err without catching unrelated throws. */
-export async function tryResultAsync<T, E>(
-  run: (u: <V>(result: Result<V, E>) => V) => Promise<T>,
-): Promise<Result<T, E>> {
-  const sentinel = {};
-  let failed: E | undefined;
-  try {
-    return ok(
-      await run((result) => {
         if (!result.ok) {
           failed = result.error;
           throw sentinel;

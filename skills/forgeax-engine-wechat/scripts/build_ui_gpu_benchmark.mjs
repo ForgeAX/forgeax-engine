@@ -181,7 +181,7 @@ const { build } = createRequire(
 const aliases = {
   '@probe/rhi-backend':
     values.backend === 'webgpu'
-      ? 'packages/rhi-webgpu/src/index.ts'
+      ? 'packages/rhi-debug/src/webgpu-adapter/index.ts'
       : 'packages/rhi-wgpu/src/index.ts',
   '@forgeax/engine-rhi-wgpu/wasm-runtime': 'packages/rhi-wgpu/src/wasm-browser.ts',
   '@forgeax/engine-wgpu-wasm': 'packages/wgpu-wasm/src/index.ts',

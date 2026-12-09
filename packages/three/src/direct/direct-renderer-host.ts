@@ -7,11 +7,10 @@
 import {
   type BindingSetId,
   type CompiledKernelGraphInfo,
-  createRenderKernel,
   type FrameSubmitReceipt,
   gpuTextureFormatToCode,
   type KernelAssetApi,
-  type KernelCreateShaderModuleImmediate,
+  type KernelGpuDeviceObserver,
   type KernelOwnedAssetApi,
   type KernelReadbackResult,
   type KernelRenderFeature,
@@ -21,16 +20,17 @@ import {
   type KernelStandardPlanarCaptureInput,
   KernelStandardSceneRenderer,
   type KernelStandardSceneStats,
-  type RenderKernel,
   type RenderKernelExecutionTarget,
   type SamplerId,
   type ShaderProgramId,
+  SURFACE_SWAPCHAIN_TARGET,
   type SurfaceId,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureId,
   type TextureOrTempId,
+  type WasmWgpuKernelModule,
+  WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
-import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import {
   type BufferGeometry,
   type Camera,
@@ -97,16 +97,6 @@ export type {
   DirectPlanarCaptureSpec,
   DirectRenderPassContext,
 } from './direct-pass-context';
-
-type DirectRhiDevice = Parameters<typeof createRenderKernel>[0]['device'];
-type DirectRhiInstance = RecorderAttachment['backend']['rhi'];
-type DirectRhiCanvasTarget = Parameters<NonNullable<DirectRhiInstance['acquireCanvasContext']>>[0];
-type DirectRhiCanvasContext =
-  ReturnType<NonNullable<DirectRhiInstance['acquireCanvasContext']>> extends infer R
-    ? R extends { readonly ok: true; readonly value: infer V }
-      ? V
-      : never
-    : never;
 
 const GPU_TEX_COPY_SRC = 0x01;
 const GPU_TEX_COPY_DST = 0x02;
@@ -204,12 +194,19 @@ export interface DirectKernelHostOptions {
   /** Allocates an isolated kernel and presentation binding owned by this renderer. */
   readonly createCanvasTarget?: (() => DirectCanvasTarget) | undefined;
   readonly presentCanvas?: ((frame: DirectCanvasFrame | null) => void) | undefined;
-  /** Optional pre-created execution target (e.g., NativeRenderKernel, WasmRenderKernel, WasmWgpuRenderKernel). */
+  /** Optional pre-created execution target (e.g., NativeRenderKernel, WasmWgpuRenderKernel). */
   readonly kernel?: RenderKernelExecutionTarget | undefined;
-  /** Direct RHI instance used to bootstrap a WebGPU/Dawn RenderKernel without recorder overhead. */
-  readonly rhi?: DirectRhiInstance | undefined;
-  /** Optional recorder attachment used when RHI debug recording is explicitly opted in. */
-  readonly recorder?: RecorderAttachment | undefined;
+  /**
+   * Bootstraps a kernel that creates its own device on `backend` and presents to `canvas`
+   * itself. Takes precedence over `rhi` and `recorder`.
+   */
+  readonly owningKernel?:
+    | {
+        readonly module: WasmWgpuKernelModule;
+        readonly backend: 'webgpu' | 'webgl2';
+        readonly gpuDeviceObserver?: KernelGpuDeviceObserver | undefined;
+      }
+    | undefined;
   readonly canvas?: HTMLCanvasElement | OffscreenCanvas | undefined;
   readonly alpha?: boolean | undefined;
   readonly headless?: boolean | undefined;
@@ -254,11 +251,11 @@ export interface DirectKernelInspectResult {
 export class ThreeDirectKernelHost {
   private kernel: RenderKernelExecutionTarget | undefined;
   private canvasTarget: DirectCanvasTarget | undefined;
-  private ownedKernel: RenderKernel | undefined;
-  private ownedDevice: DirectRhiDevice | undefined;
+  /** The kernel this host created on a device the kernel owns. */
+  private owningKernel: WasmWgpuRenderKernel | undefined;
+  /** The WebGPU device behind `owningKernel`; absent on WebGL2. */
+  private gpuDevice: GPUDevice | undefined;
   private ownedDeviceFeatures: ReadonlySet<string> = new Set();
-  private canvasContext: DirectRhiCanvasContext | undefined;
-  private canvasSurfaceId: SurfaceId | undefined;
   private canvasFrame: DirectCanvasFrame | undefined;
   private envRotateShaderId: ShaderProgramId | undefined;
   private envRotateSamplerId: SamplerId | undefined;
@@ -569,7 +566,11 @@ export class ThreeDirectKernelHost {
     let outputFormat = this.options.outputFormat ?? 'rgba8unorm';
 
     if (target === undefined) {
-      const boot = await this.bootstrapRhiKernel(headless, outputFormat);
+      const boot = await this.bootstrapOwningKernel(
+        this.requireOwningKernelOptions(),
+        headless,
+        outputFormat,
+      );
       target = boot.target;
       headless = boot.headless;
       outputFormat = boot.outputFormat;
@@ -579,9 +580,12 @@ export class ThreeDirectKernelHost {
 
     const isNativeTarget =
       typeof (target as { getThreadStats?: unknown }).getThreadStats === 'function';
-    const requestedHdrFormat: GPUTextureFormat | undefined = isNativeTarget
-      ? 'rgba16float'
-      : undefined;
+    // A kernel that owns its device reports whether it renders and filters half-float colour;
+    // WebGL2 with the half-float extensions keeps the linear intermediate out of 8 bits.
+    const requestedHdrFormat: GPUTextureFormat | undefined =
+      isNativeTarget || this.owningKernel?.supportsHdrColorTargets() === true
+        ? 'rgba16float'
+        : undefined;
     const rendererRes = KernelStandardSceneRenderer.create(target, {
       headless,
       outputFormat,
@@ -640,13 +644,22 @@ export class ThreeDirectKernelHost {
       const regRes = renderer.registerFeature(feature);
       if (!regRes.ok) throw regRes.error;
     }
-    const volFog = DirectVolumetricFogController.create(assetsApi, this.hdrFormat);
+    const volFog = DirectVolumetricFogController.create(
+      assetsApi,
+      this.hdrFormat,
+      renderer.historyPool,
+    );
     if (volFog !== undefined) {
       const vReg = renderer.registerFeature(volFog.feature);
       if (!vReg.ok) throw vReg.error;
       this.volumetricFog = volFog;
     }
-    const fogNodeCtrl = new DirectFogNodeController(assetsApi, this.hdrFormat);
+    const fogNodeCtrl = new DirectFogNodeController(assetsApi, this.hdrFormat, (tex) => {
+      const entry = this.assetCache?.ensureTexture(tex);
+      return entry === undefined
+        ? undefined
+        : { textureId: entry.textureId, isDepthTexture: entry.isDepthTexture };
+    });
     const fnReg = renderer.registerFeature(fogNodeCtrl.feature);
     if (!fnReg.ok) throw fnReg.error;
     this.fogNodeCtrl = fogNodeCtrl;
@@ -689,9 +702,12 @@ export class ThreeDirectKernelHost {
     const ctrl = this.tslPost;
     if (ctrl === undefined) return false;
     const state = ctrl.sync(plan, camera, toneMapping, exposure);
-    if (state.enabled !== this.tslPostFeatureEnabled || state.topologyChanged) {
+    if (state.enabled !== this.tslPostFeatureEnabled) {
       this.tslPostFeatureEnabled = state.enabled;
       renderer.setFeatureEnabled(TSL_POST_FEATURE_NAME, state.enabled);
+    }
+    if (state.topologyChanged) {
+      renderer.invalidateFeatureGraph();
     }
     return state.enabled;
   }
@@ -699,13 +715,15 @@ export class ThreeDirectKernelHost {
   private syncVolumetricFogFeature(
     renderer: KernelStandardSceneRenderer,
     activeMedia: readonly ThreeVolumetricFogOptions[] | undefined,
+    width: number,
+    height: number,
   ): void {
     if (this.volumetricFog === undefined) return;
-    if (this.volumetricFog.setActiveMedia(activeMedia)) {
-      renderer.setFeatureEnabled(
-        this.volumetricFog.featureName,
-        activeMedia !== undefined && activeMedia.length > 0,
-      );
+    const extentChanged = this.volumetricFog.configureExtent(width, height);
+    const activeChanged = this.volumetricFog.setActiveMedia(activeMedia);
+    const enabled = activeMedia !== undefined && activeMedia.length > 0;
+    if (activeChanged || (extentChanged && enabled)) {
+      renderer.setFeatureEnabled(this.volumetricFog.featureName, enabled);
     }
   }
 
@@ -718,8 +736,8 @@ export class ThreeDirectKernelHost {
     const ctrl = this.fogNodeCtrl;
     if (ctrl === undefined) return false;
     const rawScene = scene as { readonly fog?: unknown; readonly fogNode?: object | null };
-    const activeFogNode =
-      allowPostEffects && rawScene.fog == null ? (rawScene.fogNode ?? undefined) : undefined;
+    // Three.js WebGPU precedence: `scene.fogNode` overrides `scene.fog` whenever both are set.
+    const activeFogNode = allowPostEffects ? (rawScene.fogNode ?? undefined) : undefined;
     const state = ctrl.sync(activeFogNode, scene, camera);
     if (state.enabled !== this.fogNodeEnabled || state.changed) {
       this.fogNodeEnabled = state.enabled;
@@ -728,7 +746,20 @@ export class ThreeDirectKernelHost {
     return state.enabled;
   }
 
-  private async bootstrapRhiKernel(
+  private requireOwningKernelOptions(): NonNullable<DirectKernelHostOptions['owningKernel']> {
+    const owning = this.options.owningKernel;
+    if (owning === undefined) {
+      throw new ThreeCompatibilityError(
+        'renderer-not-ready',
+        'ThreeDirectKernelHost.init',
+        'Provide forgeax.kernel, forgeax.createCanvasTarget, or let the renderer create its kernel.',
+      );
+    }
+    return owning;
+  }
+
+  private async bootstrapOwningKernel(
+    owning: NonNullable<DirectKernelHostOptions['owningKernel']>,
     requestedHeadless: boolean,
     requestedFormat: GPUTextureFormat,
   ): Promise<{
@@ -736,79 +767,56 @@ export class ThreeDirectKernelHost {
     readonly headless: boolean;
     readonly outputFormat: GPUTextureFormat;
   }> {
-    const rhi = this.options.rhi ?? this.options.recorder?.backend.rhi;
-    if (rhi === undefined) {
-      throw new ThreeCompatibilityError(
-        'renderer-not-ready',
-        'ThreeDirectKernelHost.init',
-        'Provide forgeax.kernel or a valid WebGPU backend.',
-      );
-    }
-    const adapterRes = await rhi.requestAdapter({});
-    if (!adapterRes.ok) throw adapterRes.error;
-    const adapter = adapterRes.value;
-    const optionalFeatures = [
-      'texture-compression-bc',
-      'texture-compression-etc2',
-      'texture-compression-astc',
-      'float32-filterable',
-      'float32-blendable',
-      'rg11b10ufloat-renderable',
-      'depth-clip-control',
-      'indirect-first-instance',
-      'shader-f16',
-    ] as const;
-    const requiredFeatures = optionalFeatures.filter((f) => adapter.features.has(f));
-    const deviceRes = await adapter.requestDevice(
-      requiredFeatures.length > 0 ? { requiredFeatures: [...requiredFeatures] } : {},
+    const canvas = requestedHeadless ? null : (this.options.canvas ?? null);
+    const kernel = await WasmWgpuRenderKernel.createForCanvas(
+      owning.module,
+      canvas,
+      owning.backend,
+      {
+        surfaceAlphaMode: this.options.alpha === false ? 'opaque' : 'premultiplied',
+        ...(owning.gpuDeviceObserver === undefined
+          ? {}
+          : { gpuDeviceObserver: owning.gpuDeviceObserver }),
+      },
     );
-    if (!deviceRes.ok) throw deviceRes.error;
-    const device = deviceRes.value;
-    this.ownedDevice = device;
-    this.ownedDeviceFeatures = new Set(requiredFeatures);
-    this.adapterInfo = adapterRes.value.info ?? device.adapterInfo;
-    this.backendKind = device.caps.backendKind;
-    this.attachDeviceEventForwarders(device);
-
-    const rhiWithImmediate = rhi as typeof rhi & {
-      readonly createShaderModuleImmediate?: KernelCreateShaderModuleImmediate;
-      readonly getPreferredCanvasFormat?: () => GPUTextureFormat;
-    };
-    const createShaderModuleImmediate = rhiWithImmediate.createShaderModuleImmediate?.bind(rhi);
-    const kernelRes = await createRenderKernel({
-      device,
-      ...(createShaderModuleImmediate === undefined ? {} : { createShaderModuleImmediate }),
-      backend: 'auto',
-    });
-    if (!kernelRes.ok) throw kernelRes.error;
-    this.ownedKernel = kernelRes.value;
-
-    let headless = requestedHeadless;
-    let outputFormat = requestedFormat;
-    if (this.options.canvas !== undefined && !headless && rhi.acquireCanvasContext !== undefined) {
-      const ctxRes = rhi.acquireCanvasContext(
-        this.options.canvas as unknown as DirectRhiCanvasTarget,
-      );
-      if (ctxRes.ok) {
-        const pref = rhiWithImmediate.getPreferredCanvasFormat?.() ?? 'bgra8unorm';
-        const cfgRes = ctxRes.value.configure({
-          device,
-          format: pref,
-          alphaMode: this.options.alpha === false ? 'opaque' : 'premultiplied',
-          usage: GPU_TEX_RENDER_ATTACHMENT | GPU_TEX_COPY_SRC | GPU_TEX_COPY_DST,
+    this.owningKernel = kernel;
+    this.backendKind = owning.backend === 'webgpu' ? 'webgpu' : 'wgpu-webgl2';
+    const device = (kernel.assets as KernelAssetApi).nativeGpuDevice?.();
+    this.gpuDevice = device;
+    if (device === undefined) {
+      // WebGL2 has no device object; the kernel reports the context's loss.
+      void kernel.deviceLost?.then((info) => {
+        this.deviceLostFlag = true;
+        if (this.deviceLostNotified || this.disposed) return;
+        this.deviceLostNotified = true;
+        this.options.onDeviceLost?.({
+          api: 'WebGPU',
+          reason: info.reason,
+          message: info.message,
+          originalEvent: info as unknown as GPUDeviceLostInfo,
         });
-        if (cfgRes.ok) {
-          this.canvasContext = ctxRes.value;
-          outputFormat = pref;
-          headless = false;
-        } else {
-          headless = true;
-        }
-      } else {
-        headless = true;
+      });
+    } else {
+      this.ownedDeviceFeatures = new Set(device.features as ReadonlySet<string>);
+      const info = (device as GPUDevice & { readonly adapterInfo?: GPUAdapterInfo }).adapterInfo;
+      if (info !== undefined) {
+        this.adapterInfo = {
+          vendor: info.vendor,
+          architecture: info.architecture,
+          device: info.device,
+          description: info.description,
+          isFallbackAdapter:
+            (info as GPUAdapterInfo & { readonly isFallbackAdapter?: boolean })
+              .isFallbackAdapter === true,
+        };
       }
+      this.forwardDeviceEvents(device);
     }
-    return { target: kernelRes.value, headless, outputFormat };
+    return {
+      target: kernel,
+      headless: canvas === null,
+      outputFormat: canvas === null ? requestedFormat : (kernel.surfaceFormat() ?? requestedFormat),
+    };
   }
 
   registerFeature(feature: KernelRenderFeature<KernelStandardPipelineFrame>): void {
@@ -1031,8 +1039,11 @@ export class ThreeDirectKernelHost {
       rtEntry !== undefined
         ? [...rtEntry.textureIds]
         : (() => {
-            const surf = this.acquireCanvasSurfaceId(width, height);
-            return surf === undefined ? [] : [surf];
+            // A kernel that owns its device clears its own surface.
+            if (this.owningKernel !== undefined) {
+              return this.headless ? [] : [SURFACE_SWAPCHAIN_TARGET];
+            }
+            return [];
           })();
     if (colorTargets.length === 0) return;
 
@@ -1077,7 +1088,8 @@ export class ThreeDirectKernelHost {
               texture: rtEntry.depthTextureId,
               loadOp: clearDepth ? 'clear' : 'load',
               storeOp: 'store',
-              clearDepth: 1.0,
+              // Scene rendering uses Reverse-Z (near = 1.0, far = 0.0, greater-equal compare).
+              clearDepth: 0.0,
             },
           }
         : {}),
@@ -1092,42 +1104,6 @@ export class ThreeDirectKernelHost {
       calls: this.lastSyncStats?.objectCount ?? 0,
       triangles: this.lastSyncStats?.triangleCount ?? 0,
     };
-  }
-
-  private acquireCanvasSurfaceId(width: number, height: number): TextureOrTempId | undefined {
-    if (
-      this.canvasContext === undefined ||
-      this.ownedDevice === undefined ||
-      this.ownedKernel === undefined
-    ) {
-      return undefined;
-    }
-    const texRes = this.canvasContext.getCurrentTexture();
-    if (!texRes.ok) return undefined;
-    const viewRes = this.ownedDevice.createTextureView(texRes.value, {});
-    if (!viewRes.ok) return undefined;
-    if (
-      this.canvasSurfaceId !== undefined &&
-      this.ownedKernel.assets.updateExternalSurface !== undefined
-    ) {
-      this.ownedKernel.assets.updateExternalSurface(
-        this.canvasSurfaceId,
-        texRes.value,
-        viewRes.value,
-        width,
-        height,
-        this.outputFormat,
-      );
-      return this.canvasSurfaceId;
-    }
-    this.canvasSurfaceId = this.ownedKernel.assets.registerExternalSurface(
-      texRes.value,
-      viewRes.value,
-      width,
-      height,
-      this.outputFormat,
-    );
-    return this.canvasSurfaceId;
   }
 
   private ensureCanvasFrame(width: number, height: number): DirectCanvasFrame {
@@ -1162,10 +1138,7 @@ export class ThreeDirectKernelHost {
       (this.canvasTarget !== undefined || this.options.presentCanvas !== undefined)
         ? this.ensureCanvasFrame(width, height)
         : undefined;
-    const surfaceId =
-      rtEntry === undefined && canvasFrame === undefined
-        ? this.acquireCanvasSurfaceId(width, height)
-        : undefined;
+    const surfaceId = undefined;
     return resolveDirectPassContext(
       options,
       rtEntry,
@@ -1719,11 +1692,21 @@ export class ThreeDirectKernelHost {
         camera,
         passCtx.allowPostEffects,
       );
-      const fogInput = fogNodeActive ? undefined : extractDirectFogInput(scene, this.compatLedger);
+      const rawSceneFogNode = (scene as { readonly fog?: unknown; readonly fogNode?: unknown })
+        .fogNode;
+      const suppressOffscreenFogNodeDiag = !passCtx.allowPostEffects && rawSceneFogNode != null;
+      const fogInput = fogNodeActive
+        ? undefined
+        : extractDirectFogInput(
+            scene,
+            suppressOffscreenFogNodeDiag ? undefined : this.compatLedger,
+          );
       const bgFields = this.resolveSceneBackground(scene);
       this.syncVolumetricFogFeature(
         renderer,
         passCtx.allowPostEffects ? options.volumetricFog : undefined,
+        passCtx.width,
+        passCtx.height,
       );
 
       const skipShadowRender = passCtx.shadowAutoUpdate === false || sync.skipShadowRender;
@@ -1761,7 +1744,7 @@ export class ThreeDirectKernelHost {
       }
     }
     if (passCtx.kind === 'main') {
-      const displayId = passCtx.canvasFrame?.id ?? this.canvasSurfaceId;
+      const displayId = passCtx.canvasFrame?.id;
       if (displayId !== undefined) {
         this.lastDisplayTarget = { id: displayId, width: passCtx.width, height: passCtx.height };
       }
@@ -1850,13 +1833,7 @@ export class ThreeDirectKernelHost {
     return this.assetCache?.hasUploadedGeometry(geometry) ?? false;
   }
 
-  private attachDeviceEventForwarders(device: DirectRhiDevice): void {
-    const devHolder = device as unknown as {
-      readonly nativeDevice?: () => { readonly ok: boolean; readonly value?: GPUDevice };
-    };
-    const nativeRes = devHolder.nativeDevice?.();
-    const nativeDev = nativeRes?.ok ? nativeRes.value : undefined;
-    if (nativeDev === undefined) return;
+  private forwardDeviceEvents(nativeDev: GPUDevice): void {
     const notifyLost = (originalEvent: GPUDeviceLostInfo) => {
       this.deviceLostFlag = true;
       if (this.deviceLostNotified || this.disposed) return;
@@ -1898,11 +1875,7 @@ export class ThreeDirectKernelHost {
       this.assetCache.ensureTexture(texture);
       return;
     }
-    const devHolder = this.ownedDevice as unknown as
-      | { readonly nativeDevice?: () => { readonly ok: boolean; readonly value?: GPUDevice } }
-      | undefined;
-    const nativeRes = devHolder?.nativeDevice?.();
-    const nativeDev = nativeRes?.ok ? nativeRes.value : undefined;
+    const nativeDev = this.gpuDevice;
     if (nativeDev === undefined) return;
     const gpuTex = ext.sourceTexture;
     const width = Math.max(1, gpuTex.width | 0);
@@ -2069,8 +2042,8 @@ export class ThreeDirectKernelHost {
     if (commands && !commands.ok) throw commands.error;
     await this.waitForPendingShaders();
     flushDirectTslTemplateDiskCache();
-    if (this.ownedDevice !== undefined) {
-      await this.ownedDevice.queue.onSubmittedWorkDone();
+    if (this.gpuDevice !== undefined) {
+      await this.gpuDevice.queue.onSubmittedWorkDone();
     } else {
       const native = this.kernel?.flush?.();
       if (native && !native.ok) throw native.error;
@@ -2081,14 +2054,8 @@ export class ThreeDirectKernelHost {
     if (this.nativeMaxTextureArrayLayersValue !== undefined) {
       return { maxTextureArrayLayers: this.nativeMaxTextureArrayLayersValue };
     }
-    const owned = (
-      this.ownedDevice as
-        | { readonly limits?: { readonly maxTextureArrayLayers?: number } }
-        | undefined
-    )?.limits?.maxTextureArrayLayers;
-    if (typeof owned === 'number' && owned > 0) {
-      return { maxTextureArrayLayers: owned };
-    }
+    const layers = this.gpuDevice?.limits.maxTextureArrayLayers;
+    if (layers !== undefined && layers > 0) return { maxTextureArrayLayers: layers };
     return undefined;
   }
 
@@ -2098,8 +2065,7 @@ export class ThreeDirectKernelHost {
       if (name === 'texture-compression-etc2') return this.nativeCompressionCaps.etc2;
       if (name === 'texture-compression-astc') return this.nativeCompressionCaps.astc;
     }
-    if (this.ownedDeviceFeatures.has(name)) return true;
-    return this.ownedDevice?.features?.has(name as GPUFeatureName) ?? false;
+    return this.ownedDeviceFeatures.has(name);
   }
 
   inspect(): DirectKernelInspectResult {
@@ -2157,14 +2123,12 @@ export class ThreeDirectKernelHost {
     this.standardRenderer?.dispose();
     this.canvasTarget?.dispose();
     this.canvasTarget = undefined;
-    this.ownedKernel?.dispose();
-    this.canvasContext?.unconfigure();
+    this.owningKernel?.dispose();
+    this.owningKernel = undefined;
+    this.gpuDevice = undefined;
     this.sceneSink = undefined;
     this.assetCache = undefined;
     this.standardRenderer = undefined;
-    this.ownedKernel = undefined;
-    this.canvasContext = undefined;
-    this.ownedDevice = undefined;
     this.kernel = undefined;
   }
 

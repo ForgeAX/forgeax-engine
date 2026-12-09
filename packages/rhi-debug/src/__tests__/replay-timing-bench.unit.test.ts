@@ -1,6 +1,6 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import type { Tape } from '../protocol/types';
 import { openReplay, type ReplayBackend, type ReplayBenchmarkOptions } from '../replay/session';
 import { matchPasses } from '../replay/timing-compare';

@@ -89,6 +89,8 @@ mod wire_descriptors {
         pub sample_count: u32,
         #[serde(default)]
         pub dimension: Option<String>,
+        #[serde(default)]
+        pub update_texture_id: Option<u32>,
         pub label: Option<String>,
     }
 
@@ -128,6 +130,15 @@ mod wire_descriptors {
     pub struct JsVertexBufferLayout {
         pub array_stride: u64,
         pub step_mode: Option<String>,
+        pub attributes: Vec<JsVertexAttribute>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsMeshVertexStreamDesc {
+        pub offset: u64,
+        pub size: u64,
+        pub array_stride: u64,
         pub attributes: Vec<JsVertexAttribute>,
     }
 
@@ -206,6 +217,70 @@ mod wire_descriptors {
         pub kind: String,
     }
 
+    /// One entry of a program's declared bind group layout, in WebGPU's
+    /// `GPUBindGroupLayoutEntry` shape. Exactly one of the four members is present.
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsBindGroupLayoutEntry {
+        pub binding: u32,
+        /// `GPUShaderStage` flags. Absent: every stage of the program.
+        #[serde(default)]
+        pub visibility: Option<u32>,
+        #[serde(default)]
+        pub buffer: Option<JsLayoutBuffer>,
+        #[serde(default)]
+        pub sampler: Option<JsLayoutSampler>,
+        #[serde(default)]
+        pub texture: Option<JsLayoutTexture>,
+        #[serde(default)]
+        pub storage_texture: Option<JsLayoutStorageTexture>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsLayoutBuffer {
+        /// `uniform` (default), `storage` or `read-only-storage`.
+        #[serde(default, rename = "type")]
+        pub ty: Option<String>,
+        #[serde(default)]
+        pub has_dynamic_offset: bool,
+        #[serde(default)]
+        pub min_binding_size: Option<u64>,
+        #[serde(default)]
+        pub size: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsLayoutSampler {
+        /// `filtering` (default), `non-filtering` or `comparison`.
+        #[serde(default, rename = "type")]
+        pub ty: Option<String>,
+    }
+
+    #[derive(Debug, Clone, Default, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsLayoutTexture {
+        /// `float` (default), `unfilterable-float`, `depth`, `sint` or `uint`.
+        #[serde(default)]
+        pub sample_type: Option<String>,
+        #[serde(default)]
+        pub view_dimension: Option<String>,
+        #[serde(default)]
+        pub multisampled: Option<bool>,
+    }
+
+    #[derive(Debug, Clone, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct JsLayoutStorageTexture {
+        /// `write-only` (default), `read-only` or `read-write`.
+        #[serde(default)]
+        pub access: Option<String>,
+        pub format: String,
+        #[serde(default)]
+        pub view_dimension: Option<String>,
+    }
+
     #[derive(Debug, Clone, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct JsCustomMaterialBinding {
@@ -215,6 +290,9 @@ mod wire_descriptors {
         pub texture_id: Option<u32>,
         #[serde(default)]
         pub cube_view: Option<bool>,
+        /// Id of an imported external texture, for bindings of kind `external-texture`.
+        #[serde(default)]
+        pub external_id: Option<u32>,
         #[serde(default)]
         pub sampler_id: Option<u32>,
         #[serde(default)]
@@ -235,12 +313,21 @@ mod wire_descriptors {
         pub layout_family_id: u32,
         #[serde(default)]
         pub custom_material_layout: Option<Vec<JsCustomMaterialLayoutEntry>>,
+        /// Declared layout of every bind group, for programs outside the scene layout family.
+        /// Absent: the pipeline derives its layout from the bindings its entry points
+        /// statically use.
+        #[serde(default)]
+        pub bind_group_layouts: Option<Vec<Vec<JsBindGroupLayoutEntry>>>,
         #[serde(default)]
         pub vertex_buffer_layouts: Vec<JsVertexBufferLayout>,
         #[serde(default)]
         pub color_formats: Vec<String>,
         #[serde(default)]
         pub color_targets: Vec<JsColorTargetDesc>,
+        /// The program declared an empty colour list: it writes depth only. An absent list
+        /// instead means the default single target.
+        #[serde(default)]
+        pub no_color_targets: bool,
         pub depth_format: Option<String>,
         #[serde(default)]
         pub depth_stencil: Option<JsDepthStencilDesc>,
@@ -295,6 +382,7 @@ mod wire_descriptors {
 pub use wire_descriptors::{
     JsBlendComponent as NativeBlendComponent, JsBlendState as NativeBlendState,
     JsBufferDesc as NativeBufferDesc, JsColorTargetDesc as NativeColorTargetDesc,
+    JsBindGroupLayoutEntry as NativeBindGroupLayoutEntry,
     JsCustomMaterialBinding as NativeCustomMaterialBinding,
     JsCustomMaterialLayoutEntry as NativeCustomMaterialLayoutEntry,
     JsDepthStencilDesc as NativeDepthStencilDesc, JsMaterialDesc as NativeMaterialDesc,
@@ -302,6 +390,7 @@ pub use wire_descriptors::{
     JsShaderProgramDesc as NativeShaderProgramDesc, JsStencilFaceState as NativeStencilFaceState,
     JsSubmeshDesc as NativeSubmeshDesc,
     JsTextureDesc as NativeTextureDesc, JsVertexAttribute as NativeVertexAttribute,
+    JsMeshVertexStreamDesc as NativeMeshVertexStreamDesc,
     JsVertexBufferLayout as NativeVertexBufferLayout,
 };
 
@@ -454,6 +543,10 @@ pub fn decode_format_code(code: u8) -> wgpu::TextureFormat {
             block: wgpu::AstcBlock::B6x6,
             channel: wgpu::AstcChannel::UnormSrgb,
         },
+        39 => wgpu::TextureFormat::Depth32FloatStencil8,
+        40 => wgpu::TextureFormat::R32Uint,
+        41 => wgpu::TextureFormat::Rg32Uint,
+        42 => wgpu::TextureFormat::Rgba32Uint,
         _ => wgpu::TextureFormat::Rgba8Unorm,
     }
 }
@@ -471,12 +564,16 @@ pub fn parse_texture_format(name: &str) -> wgpu::TextureFormat {
         "depth32float" => wgpu::TextureFormat::Depth32Float,
         "depth24plus" => wgpu::TextureFormat::Depth24Plus,
         "depth24plus-stencil8" => wgpu::TextureFormat::Depth24PlusStencil8,
+        "depth32float-stencil8" => wgpu::TextureFormat::Depth32FloatStencil8,
         "r8unorm" => wgpu::TextureFormat::R8Unorm,
         "rg8unorm" => wgpu::TextureFormat::Rg8Unorm,
         "r16float" => wgpu::TextureFormat::R16Float,
         "rg16float" => wgpu::TextureFormat::Rg16Float,
         "r32float" => wgpu::TextureFormat::R32Float,
         "rg32float" => wgpu::TextureFormat::Rg32Float,
+        "r32uint" => wgpu::TextureFormat::R32Uint,
+        "rg32uint" => wgpu::TextureFormat::Rg32Uint,
+        "rgba32uint" => wgpu::TextureFormat::Rgba32Uint,
         "bc7-rgba-unorm" => wgpu::TextureFormat::Bc7RgbaUnorm,
         "bc7-rgba-unorm-srgb" => wgpu::TextureFormat::Bc7RgbaUnormSrgb,
         "bc5-rg-unorm" => wgpu::TextureFormat::Bc5RgUnorm,
@@ -527,12 +624,16 @@ pub fn format_to_webgpu_str(format: wgpu::TextureFormat) -> &'static str {
         wgpu::TextureFormat::Depth32Float => "depth32float",
         wgpu::TextureFormat::Depth24Plus => "depth24plus",
         wgpu::TextureFormat::Depth24PlusStencil8 => "depth24plus-stencil8",
+        wgpu::TextureFormat::Depth32FloatStencil8 => "depth32float-stencil8",
         wgpu::TextureFormat::R8Unorm => "r8unorm",
         wgpu::TextureFormat::Rg8Unorm => "rg8unorm",
         wgpu::TextureFormat::R16Float => "r16float",
         wgpu::TextureFormat::Rg16Float => "rg16float",
         wgpu::TextureFormat::R32Float => "r32float",
         wgpu::TextureFormat::Rg32Float => "rg32float",
+        wgpu::TextureFormat::R32Uint => "r32uint",
+        wgpu::TextureFormat::Rg32Uint => "rg32uint",
+        wgpu::TextureFormat::Rgba32Uint => "rgba32uint",
         wgpu::TextureFormat::Bc7RgbaUnorm => "bc7-rgba-unorm",
         wgpu::TextureFormat::Bc7RgbaUnormSrgb => "bc7-rgba-unorm-srgb",
         wgpu::TextureFormat::Bc6hRgbUfloat => "bc6h-rgb-ufloat",
@@ -578,12 +679,16 @@ pub fn bytes_per_pixel(format: wgpu::TextureFormat) -> u32 {
         | wgpu::TextureFormat::Rg11b10Ufloat
         | wgpu::TextureFormat::Rgb10a2Unorm
         | wgpu::TextureFormat::R32Float
+        | wgpu::TextureFormat::R32Uint
         | wgpu::TextureFormat::Rg16Float
         | wgpu::TextureFormat::Depth32Float
         | wgpu::TextureFormat::Depth24Plus
         | wgpu::TextureFormat::Depth24PlusStencil8 => 4,
-        wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rg32Float => 8,
-        wgpu::TextureFormat::Rgba32Float => 16,
+        wgpu::TextureFormat::Rgba16Float
+        | wgpu::TextureFormat::Rg32Float
+        | wgpu::TextureFormat::Rg32Uint
+        | wgpu::TextureFormat::Depth32FloatStencil8 => 8,
+        wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba32Uint => 16,
         _ => 4,
     }
 }
@@ -672,6 +777,27 @@ pub fn parse_stencil_operation(name: Option<&str>) -> wgpu::StencilOperation {
         Some("increment-wrap") => wgpu::StencilOperation::IncrementWrap,
         Some("decrement-wrap") => wgpu::StencilOperation::DecrementWrap,
         _ => wgpu::StencilOperation::Keep,
+    }
+}
+
+/// Pipeline stencil state of a shader's depth-stencil descriptor. WebGPU defaults apply to
+/// every omitted member: compare always, every operation keep, both masks all ones.
+pub fn stencil_state(ds: &NativeDepthStencilDesc) -> wgpu::StencilState {
+    let face = |f: &Option<NativeStencilFaceState>| match f {
+        None => wgpu::StencilFaceState::IGNORE,
+        Some(f) => wgpu::StencilFaceState {
+            compare: parse_compare_function(f.compare.as_deref())
+                .unwrap_or(wgpu::CompareFunction::Always),
+            fail_op: parse_stencil_operation(f.fail_op.as_deref()),
+            depth_fail_op: parse_stencil_operation(f.depth_fail_op.as_deref()),
+            pass_op: parse_stencil_operation(f.pass_op.as_deref()),
+        },
+    };
+    wgpu::StencilState {
+        front: face(&ds.stencil_front),
+        back: face(&ds.stencil_back),
+        read_mask: ds.stencil_read_mask.unwrap_or(!0),
+        write_mask: ds.stencil_write_mask.unwrap_or(!0),
     }
 }
 

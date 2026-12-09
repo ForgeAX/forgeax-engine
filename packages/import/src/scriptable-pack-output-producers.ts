@@ -58,6 +58,7 @@ import {
   sha256,
   validateTextureGenerator,
 } from '@forgeax/engine-types';
+import { BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS } from './builtin-scene-components.js';
 import { encodeMeshDistanceFieldProduct } from './distance-field-cooker.js';
 import { defined, errorMessage, isRecord, mergeUniqueRefs, parseAssetGuid } from './pack-value.js';
 import {
@@ -789,17 +790,22 @@ export const textureAssetOutputProducer = createSafeProducer(
   textureProduct,
 );
 
+export { BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS } from './builtin-scene-components.js';
+
 export function createSceneAssetOutputProducer(
   sceneComponents: readonly ScriptablePackSceneComponent[] = [],
 ): AssetOutputProducer {
-  const schemas = new Map(
-    sceneComponents.map((component) => [component.name, component.fields] as const),
-  );
-  return createSafeProducer('scene', 'scene-pack/4', (input) => sceneProduct(input, schemas));
+  const schemas = new Map([
+    ...BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS.map(
+      (component) => [component.name, component.fields] as const,
+    ),
+    ...sceneComponents.map((component) => [component.name, component.fields] as const),
+  ]);
+  return createSafeProducer('scene', 'scene-pack/5', (input) => sceneProduct(input, schemas));
 }
 
 export function createPreExternalizedSceneAssetOutputProducer(): AssetOutputProducer {
-  return createSafeProducer('scene', 'scene-pack/4', preExternalizedSceneProduct);
+  return createSafeProducer('scene', 'scene-pack/5', preExternalizedSceneProduct);
 }
 
 export function createAssetOutputProducerRegistry(

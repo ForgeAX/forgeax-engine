@@ -139,7 +139,7 @@ async function recordFrame(pack: DawnPack): Promise<Tape> {
 
 describe.skipIf(SKIP_DAWN)('ReplaySession.readAtWorks Dawn contract', () => {
   it('matches per-work readback across split render/compute passes, fallbacks and bootstrap reads', async () => {
-    const pack = (await import('@forgeax/engine-rhi-webgpu')) as unknown as DawnPack;
+    const pack = (await import('../webgpu-adapter/index')) as unknown as DawnPack;
     const tape = await recordFrame(pack);
     const adapter = must(await pack.rhi.requestAdapter());
     const device = must(await adapter.requestDevice());
@@ -259,7 +259,7 @@ describe.skipIf(SKIP_DAWN)('ReplaySession.readAtWorks Dawn contract', () => {
   }, 120_000);
 
   it('times every pass with replay-owned timestamps and keeps the frame result', async () => {
-    const pack = (await import('@forgeax/engine-rhi-webgpu')) as unknown as DawnPack;
+    const pack = (await import('../webgpu-adapter/index')) as unknown as DawnPack;
     const tape = await recordFrame(pack);
     const adapter = must(await pack.rhi.requestAdapter());
     const device = must(await adapter.requestDevice({ requiredFeatures: ['timestamp-query'] }));

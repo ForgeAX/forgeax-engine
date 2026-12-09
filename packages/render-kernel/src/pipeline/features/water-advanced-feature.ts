@@ -1,9 +1,10 @@
-// Advanced Water KernelRenderFeature on KernelRenderGraph (R3–R8 parity):
-//   - Single-Layer Water (SLW) Beer-Lambert depth absorption & underwater scattering
-//   - Waterline meniscus transition band when camera straddles the water surface
-//   - Projected dual-layer animated Gerstner/interference caustics on submerged geometry
-//   - Shoreline depth-contact & crest foam overlay with wave spectrum modulation
-// Executes identically across Dawn WebGPU, Native Rust wgpu, and Browser WebGL2 WASM.
+// Underwater View, Meniscus & Analytic Wave-Hessian Caustics KernelRenderFeature on KernelRenderGraph:
+//   - Underwater Beer-Lambert depth absorption & deep-water in-scattering (Reverse-Z: sky <= 0.0)
+//   - Waterline meniscus transition band when camera straddles the wave surface
+//   - Analytic wave-Hessian caustic focusing (`det(I + depth * (1 - 1/1.33) * H)`) driven by
+//     body Gerstner wave spectrum components
+// Primary above-water surface optics & foam belong strictly to Single-Layer Water (`single-layer-water.wgsl`,
+// `water-info-feature.ts`, `fluid-graph.ts`, `slw-graph.ts`) — never faked in post-process.
 
 import type { KernelAssetApi } from '../../contract.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
@@ -22,7 +23,7 @@ export const WATER_ADVANCED_WAVE_FLOATS = 5;
 const BODY_FLOATS = 12 + MAX_WATER_ADVANCED_WAVES * 8;
 const BODIES_OFFSET = 36;
 
-function buildWaterAdvancedWgsl(msaaDepth: boolean): string {
+function buildWaterUnderwaterWgsl(msaaDepth: boolean): string {
   const depthType = msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
   const depthDims = msaaDepth
     ? 'vec2<i32>(textureDimensions(t_depth))'
@@ -49,7 +50,7 @@ struct WaterAdvUniforms {
   scatter_caustics: vec4<f32>,
   // x: foamIntensity, y: unused, z: unused, w: meniscusBand
   wave_foam: vec4<f32>,
-  // xyz: toward-sun dir, w: enabled (1 or 0)
+  // xyz: toward-sun dir, w: 0 = disabled, 1 = full, 2 = underwater/meniscus only (SLW handles above-water)
   sun_enabled: vec4<f32>,
   // Bodies in overlap order; a point belongs to the first body whose bounds contain it.
   bodies: array<WaterAdvBody, ${MAX_WATER_ADVANCED_BODIES}>,
@@ -73,7 +74,7 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
 // Height of a body's surface above its level: the body's own waves, in the phase convention of
 // the surface that is drawn. The Gerstner sideways shift is left out.
 fn eval_wave_height(body: i32, xz: vec2<f32>, t: f32) -> f32 {
-  let count = i32(u_water.bodies[body].surface.z);
+  let count = min(i32(u_water.bodies[body].surface.z), ${MAX_WATER_ADVANCED_WAVES});
   var height = 0.0;
   for (var i = 0; i < count; i += 1) {
     let a = u_water.bodies[body].waves[i * 2];
@@ -83,10 +84,10 @@ fn eval_wave_height(body: i32, xz: vec2<f32>, t: f32) -> f32 {
   return height;
 }
 
-// How much the body's waves concentrate sunlight at a depth below a surface point: the inverse
-// of the area change of the refracted ray map, det(I + depth * n * H), H the height's Hessian.
+// Analytic wave-Hessian caustic focusing: inverse Jacobian determinant of the refracted ray map
+// det(I + depth * (1 - 1/1.33) * H), where H is the height field Hessian.
 fn eval_wave_focus(body: i32, xz: vec2<f32>, t: f32, depth: f32) -> f32 {
-  let count = i32(u_water.bodies[body].surface.z);
+  let count = min(i32(u_water.bodies[body].surface.z), ${MAX_WATER_ADVANCED_WAVES});
   var hxx = 0.0;
   var hxz = 0.0;
   var hzz = 0.0;
@@ -98,15 +99,14 @@ fn eval_wave_focus(body: i32, xz: vec2<f32>, t: f32, depth: f32) -> f32 {
     hxz += curve * a.x * a.y;
     hzz += curve * a.y * a.y;
   }
-  // 1 - 1 / 1.33
-  let e = depth * 0.248;
+  let e = depth * 0.2481203; // 1 - 1/1.33
   let area = (1.0 + e * hxx) * (1.0 + e * hzz) - e * e * hxz * hxz;
   return 1.0 / max(abs(area), 0.25);
 }
 
 // Index of the body covering a world XZ position, or -1.
 fn water_body_at(xz: vec2<f32>) -> i32 {
-  let count = i32(u_water.cam_water.w);
+  let count = min(i32(u_water.cam_water.w), ${MAX_WATER_ADVANCED_BODIES});
   for (var i = 0; i < count; i += 1) {
     let b = u_water.bodies[i].bounds_xz;
     if (xz.x >= b.x && xz.x <= b.z && xz.y >= b.y && xz.y <= b.w) { return i; }
@@ -138,9 +138,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   let d_dims = ${depthDims};
   let dp = clamp(vec2<i32>(in.uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
   let depth = textureLoad(t_depth, dp, 0);
-  let is_sky = depth >= 0.9999;
+  // Reverse-Z depth contract: sky/far plane is depth <= 0.0.
+  let is_sky = depth <= 0.0;
 
-  let ndc = vec4<f32>(in.uv.x * 2.0 - 1.0, (1.0 - in.uv.y) * 2.0 - 1.0, select(depth, 0.999, is_sky), 1.0);
+  let ndc = vec4<f32>(in.uv.x * 2.0 - 1.0, (1.0 - in.uv.y) * 2.0 - 1.0, select(depth, 0.0001, is_sky), 1.0);
   let wp_h = u_water.inv_view_proj * ndc;
   let wp = wp_h.xyz / max(abs(wp_h.w), 1e-5);
 
@@ -211,6 +212,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 export interface WaterAdvancedKernelFeatureOptions {
   readonly name?: string | undefined;
+  readonly passName?: string | undefined;
   readonly stage?: KernelRenderFeatureStage | undefined;
   readonly hdrFormat?: GPUTextureFormat | undefined;
   readonly enabled?: boolean | undefined;
@@ -245,7 +247,6 @@ export interface WaterAdvancedRuntimeParams {
   readonly foamIntensity?: number | undefined;
   readonly meniscusBand?: number | undefined;
   readonly sunDirection?: readonly [number, number, number] | undefined;
-  /** When true, above-water Beer-Lambert optics and foam are rendered by the SLW water surface mesh, so this pass applies only underwater view attenuation, caustics, and waterline meniscus. */
   readonly aboveWaterSurfaceHandled?: boolean | undefined;
 }
 
@@ -293,8 +294,8 @@ function writeWaterAdvancedBodies(
 }
 
 /**
- * Creates the Advanced Water (SLW underwater absorption, waterline meniscus, animated caustics,
- * and shoreline/crest foam) `KernelRenderFeature` on `KernelRenderGraph`.
+ * Creates the Underwater View, Meniscus & Analytic Wave-Hessian Caustics `KernelRenderFeature`
+ * on `KernelRenderGraph`. Above-water surface optics belong strictly to Single-Layer Water.
  */
 export function createWaterAdvancedKernelFeature(
   assets: KernelAssetApi,
@@ -302,9 +303,10 @@ export function createWaterAdvancedKernelFeature(
 ): Result<WaterAdvancedKernelFeatureHandle, KernelError> {
   const hdrFormat = options.hdrFormat ?? 'rgba16float';
   const featureName = options.name ?? 'kernel.water-advanced';
+  const passName = options.passName ?? `${featureName}.optics`;
 
   const shaderRes = assets.registerShaderProgram({
-    code: buildWaterAdvancedWgsl(false),
+    code: buildWaterUnderwaterWgsl(false),
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -313,7 +315,7 @@ export function createWaterAdvancedKernelFeature(
   });
   if (!shaderRes.ok) return shaderRes;
   const msaaRes = assets.registerShaderProgram({
-    code: buildWaterAdvancedWgsl(true),
+    code: buildWaterUnderwaterWgsl(true),
     vertexEntryPoint: 'vs_main',
     fragmentEntryPoint: 'fs_main',
     layoutFamilyId: 0,
@@ -323,6 +325,7 @@ export function createWaterAdvancedKernelFeature(
 
   const passShader: ShaderProgramId = shaderRes.value;
   const passMsaaShader: ShaderProgramId = msaaRes.ok ? msaaRes.value : passShader;
+  const hasSeparateMsaa = msaaRes.ok;
 
   const uboF32 = new Float32Array(BODIES_OFFSET + MAX_WATER_ADVANCED_BODIES * BODY_FLOATS);
   const uboBytes = new Uint8Array(uboF32.buffer);
@@ -333,6 +336,13 @@ export function createWaterAdvancedKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: featureName,
     stage: options.stage ?? 'after-transparent',
+    after: ['kernel.oit', 'kernel.vfx'],
+    before: [
+      'kernel.volumetric-fog',
+      'kernel.depth-of-field',
+      'standard-light-shafts',
+      'kernel.debug-draw',
+    ],
     enabled: options.enabled ?? true,
     install(builder, targets) {
       if (targets.sceneDepth === undefined) return ok(undefined);
@@ -341,8 +351,14 @@ export function createWaterAdvancedKernelFeature(
       const outRes = builder.createTexture(`${featureName}.output`, { format: hdrFormat });
       if (!outRes.ok) return outRes;
 
+      const effectivePassName =
+        options.passName ??
+        (targets.extras?.['water-underwater'] !== undefined
+          ? 'underwater-cooked-post-process'
+          : passName);
+
       let bgId = 0;
-      const passRes = builder.addRasterPass(`${featureName}.optics`, {
+      const passRes = builder.addRasterPass(effectivePassName, {
         reads: [srcColor, depthView],
         colorAttachments: [
           { target: outRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
@@ -410,6 +426,8 @@ export function createWaterAdvancedKernelFeature(
     },
     dispose() {
       params = { active: false, bodies: [] };
+      assets.destroyShaderProgram(passShader);
+      if (hasSeparateMsaa) assets.destroyShaderProgram(passMsaaShader);
     },
   });
 }

@@ -9,6 +9,12 @@ export class UiDocument {
     attach_shadow(id: bigint): bigint;
     attribute(id: bigint, attr: string): string | undefined;
     attribute_names(id: bigint): string[];
+    /**
+     * Resolves layout once and packs 14 `f64` values per requested element:
+     * `[pad_l, pad_t, content_w, content_h, border_w, border_h, vertical,
+     *   layer_x, layer_y, layer_w, layer_h, layer_border_radius, viewport_w, viewport_h]`.
+     */
+    batch_geometry(ids: BigUint64Array): Float64Array;
     can_focus(id: bigint): boolean;
     children(id: bigint): BigUint64Array;
     clone_node(id: bigint, deep: boolean): bigint;
@@ -49,7 +55,17 @@ export class UiDocument {
     layout_version(): number;
     matches(id: bigint, selector: string): boolean;
     namespace_uri(id: bigint): string | undefined;
+    /**
+     * Whether the document requires an immediate frame tick (dirty DOM/style or actively
+     * interpolating non-plateau animation/transition/scroll).
+     */
+    needs_clock_tick(): boolean;
     constructor(html: string, width: number, height: number, scale: number, font: Uint8Array);
+    /**
+     * Earliest host timestamp in milliseconds at which an active animation/transition exits its
+     * current constant plateau or delay window (`f64::INFINITY` when completely idle).
+     */
+    next_animation_wake_ms(): number;
     node_type(id: bigint): number;
     /**
      * User number stepping accepts step=any as a unit increment, as native browsers do.
@@ -79,11 +95,12 @@ export class UiDocument {
     range_pointer(id: bigint, x: number, y: number): void;
     rect(id: bigint): Float64Array;
     remove(id: bigint): void;
-    reset_form(id: bigint): void;
     /**
-     * Returns `[padLeft, padTop, contentWidth, contentHeight, borderWidth, borderHeight, isVertical]`
-     * in one native call after resolving layout at most once per dirty revision.
+     * In-place removal of an inline CSS property (or shorthand's longhands), returning its
+     * previous canonical CSSOM value.
      */
+    remove_style_prop(id: bigint, property: string): string;
+    reset_form(id: bigint): void;
     resize_box_metrics(id: bigint): Float64Array;
     /**
      * Alternating URL/message pairs, drained after each transport batch.
@@ -134,6 +151,11 @@ export class UiDocument {
     set_safe_area_insets(top: number, right: number, bottom: number, left: number): void;
     set_select_index(id: bigint, index: number): void;
     set_style(id: bigint, property: string, value: string, priority: string): void;
+    /**
+     * In-place `PropertyDeclarationBlock` mutation with lazy `style` attribute serialization.
+     * Returns `Ok(true)` if the declaration block actually changed.
+     */
+    set_style_prop(id: bigint, property: string, value: string, priority: string): boolean;
     set_text_content(id: bigint, text: string): void;
     set_time(time_ms: number): void;
     set_viewport(width: number, height: number, scale: number): void;
@@ -141,6 +163,7 @@ export class UiDocument {
     shadow_root(id: bigint): bigint;
     show_modal(id: bigint): boolean;
     show_validation_message(id: bigint, message: string): void;
+    style_priority(id: bigint, property: string): string;
     style_value(id: bigint, property: string): string;
     tag_name(id: bigint): string;
     template_content(id: bigint): bigint;

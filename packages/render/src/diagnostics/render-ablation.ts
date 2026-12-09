@@ -151,66 +151,6 @@ export function parseRenderAblation(
   return ok(Object.freeze(out));
 }
 
-interface AblatableLocalLight {
-  readonly kind: string;
-  readonly shadowed: boolean;
-  readonly source?: unknown;
-}
-
-const unshadowedSources = new WeakMap<object, object>();
-
-/** The same light record without a shadow map; cached so slot uploads stay steady. */
-function withoutShadow(source: object): object {
-  let copy = unshadowedSources.get(source);
-  if (copy === undefined) {
-    copy = Object.freeze({ ...source, shadowAtlasLayer: -1, shadowAtlasTile: -1 });
-    unshadowedSources.set(source, copy);
-  }
-  return copy;
-}
-
-/**
- * Apply `punctualLights` and `shadowSampling` to the Standard local-light
- * corpus. Returns the input unchanged when neither is ablated.
- */
-export function ablateLocalLights<T extends AblatableLocalLight>(
-  local: readonly T[],
-  ablation: RenderAblation | undefined = active,
-): readonly T[] {
-  if (ablation === undefined) return local;
-  const keep = ablation.punctualLights;
-  const sampling = ablation.shadowSampling !== false;
-  if (keep === undefined && sampling) return local;
-  const limit = new Map<string, number>();
-  if (keep !== undefined) {
-    for (const kind of ['point', 'spot']) {
-      const count = local.reduce((total, light) => total + (light.kind === kind ? 1 : 0), 0);
-      limit.set(kind, Math.round(count * keep));
-    }
-  }
-  const out: T[] = [];
-  for (const light of local) {
-    const remaining = limit.get(light.kind);
-    if (remaining !== undefined) {
-      if (remaining <= 0) continue;
-      limit.set(light.kind, remaining - 1);
-    }
-    const punctual = light.kind === 'point' || light.kind === 'spot';
-    if (
-      sampling ||
-      !punctual ||
-      !light.shadowed ||
-      typeof light.source !== 'object' ||
-      light.source === null
-    ) {
-      out.push(light);
-      continue;
-    }
-    out.push({ ...light, shadowed: false, source: withoutShadow(light.source) });
-  }
-  return out;
-}
-
 /** Devtools accessor installed by `installRenderAblationDevtools`. */
 export interface RenderAblationDevtools {
   get(): RenderAblation | undefined;

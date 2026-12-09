@@ -9,7 +9,6 @@ import {
   compileKernelRenderPipeline,
   createKernelStandardPipeline,
   createPipelineTargets,
-  createRenderKernel,
   type KernelRenderFeature,
   type KernelRenderPipeline,
   type KernelStandardFrameInput,
@@ -26,6 +25,8 @@ import {
   computeShadowAtlasLayout,
   resolveEffectiveShadowTileDim,
 } from '../pipeline/standard-renderer-resources.js';
+import type { WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
+import { createOwnedHeadlessKernel } from './owned-kernel.fixture.js';
 
 function makeBoxGeometry(
   halfX: number,
@@ -592,61 +593,29 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
         nativeKernel.dispose();
       }
 
-      // --- 2. Dawn WebGPU (WasmRenderKernel + RhiScene4BglState + RHI Debug Capture) ---
-      let dawnDevice: import('@forgeax/engine-rhi').RhiDevice | undefined;
-      let dawnShaderFactory: import('../contract.js').KernelCreateShaderModuleImmediate | undefined;
-      let getCapturedFrameModel: (() => unknown) | undefined;
+      // --- 2. Dawn WebGPU (the WASM kernel on its own device) ---
+      let wasmKernel: WasmWgpuRenderKernel | undefined;
       try {
         if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
           const dawn = await import('@forgeax/engine-dawn-node');
-          const gpu = dawn.create([]);
           Object.defineProperty(globalThis, 'navigator', {
-            value: { gpu },
+            value: { gpu: dawn.create([]) },
             configurable: true,
             writable: true,
           });
         }
-        const webgpu = await import('@forgeax/engine-rhi-webgpu');
-        const rhiDebug = await import('@forgeax/engine-rhi-debug');
-        const attached = rhiDebug
-          .attachRecorder({
-            rhi: webgpu.webgpuRhi,
-            createShaderModule: webgpu.createShaderModule,
-            createShaderModuleImmediate: webgpu.createShaderModuleImmediate,
-          })
-          .unwrap();
-        const adapterRes = await attached.backend.rhi.requestAdapter();
-        if (adapterRes.ok) {
-          const devRes = await adapterRes.value.requestDevice();
-          if (devRes.ok) {
-            dawnDevice = devRes.value;
-            dawnShaderFactory = attached.backend.createShaderModuleImmediate;
-            getCapturedFrameModel = () => {
-              const cap = attached.controller.captureNextFrame();
-              return cap;
-            };
-          }
-        }
+        wasmKernel = await createOwnedHeadlessKernel();
       } catch {
-        // Dawn optional when unavailable
+        // Dawn is optional for this native-only test.
       }
 
-      if (dawnDevice !== undefined && dawnShaderFactory !== undefined) {
-        const wasmKernel = (
-          await createRenderKernel({
-            device: dawnDevice,
-            createShaderModuleImmediate: dawnShaderFactory,
-            backend: 'wasm',
-          })
-        ).unwrap();
-        expect(wasmKernel.supportsScene4Bgl).toBe(true);
+      if (wasmKernel !== undefined) {
         const dawnRenderer = KernelStandardSceneRenderer.create(wasmKernel, {
           headless: true,
           shadowMapSize: 512,
         }).unwrap();
         try {
           registerAssetsAndFeatures(dawnRenderer, wasmKernel.assets);
-          getCapturedFrameModel?.();
           dawnRenderer.renderFrame(buildSceneFrame('aces', 201, 0.04)).unwrap();
           const dawnRb = (await dawnRenderer.readbackTicket(201)).unwrap();
           expect(dawnRb.width).toBe(W);
@@ -883,5 +852,102 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
       renderer.dispose();
       kernel.dispose();
     }
+  });
+
+  it('registers optional standard shaders lazily and releases only materialized shaders on dispose', () => {
+    const registered: { readonly id: number; readonly label: string }[] = [];
+    const destroyed: number[] = [];
+    let nextShaderId = 1;
+    let rejectTonemap = false;
+    const assets = {
+      createSampler: () => ok(1),
+      destroySampler: () => {},
+      createTexture: () => ok(1),
+      destroyTexture: () => {},
+      createDynamicTexture: () => ok(1),
+      destroyDynamicTexture: () => {},
+      createBuffer: () => ok(1),
+      destroyBuffer: () => {},
+      registerShaderProgram: (desc: { readonly label?: string }) => {
+        if (rejectTonemap && desc.label === 'standard.tonemap-output') {
+          return kernelErr(
+            'kernel-budget-exceeded',
+            'test.lazy-shaders',
+            'available program',
+            'retry creation',
+          );
+        }
+        const id = nextShaderId++;
+        registered.push({ id, label: desc.label ?? '' });
+        return ok(id);
+      },
+      destroyShaderProgram: (id: number) => {
+        destroyed.push(id);
+      },
+    };
+    const kernel = {
+      backendKind: 'webgpu',
+      supportsScene4Bgl: () => true,
+      supportsDepth32FloatStencil8: () => true,
+      supportsRg11b10ufloatRenderable: () => true,
+      assets,
+    } as unknown as Parameters<typeof KernelStandardSceneRenderer.create>[0];
+
+    // Atomic rollback on failed construction must still release every eager shader.
+    rejectTonemap = true;
+    const failed = KernelStandardSceneRenderer.create(kernel, { outputFormat: 'bgra8unorm' });
+    expect(failed.ok).toBe(false);
+    expect(registered.length).toBeGreaterThan(1);
+    expect([...destroyed].sort((a, b) => a - b)).toEqual(
+      registered.map((r) => r.id).sort((a, b) => a - b),
+    );
+
+    registered.length = 0;
+    destroyed.length = 0;
+    rejectTonemap = false;
+
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      outputFormat: 'bgra8unorm',
+    }).unwrap();
+    // Only minimal core shaders are registered eagerly; deferred and WebGL2 fallback shaders stay lazy.
+    expect(registered.map((r) => r.label)).toEqual([
+      'standard.present-blit',
+      'standard.ui-overlay',
+      'standard.debug-lines',
+      'standard.tonemap-output',
+    ]);
+
+    const internal = renderer as unknown as {
+      resources: {
+        shaders: Record<string, number>;
+        materialPrograms: Record<string, number>;
+      };
+      resolveFrameShaders(
+        directTargetOutput: boolean,
+        directMergedPass: boolean,
+        activeSceneFormats: readonly GPUTextureFormat[],
+        forceWitnessRgba8: boolean,
+        hasColorLut: boolean,
+        useAeTex: boolean,
+      ): Record<string, number>;
+    };
+
+    // Overlaying frame shaders must not trigger untouched lazy shader getters.
+    const overlaid = internal.resolveFrameShaders(false, false, [], true, false, false);
+    expect(overlaid.tonemapOutput).toBeGreaterThan(0);
+    expect(registered.some((r) => r.label.includes('deferred'))).toBe(false);
+    expect(registered.some((r) => r.label.includes('uniform-pbr'))).toBe(false);
+
+    // Accessing a shared lazy shader via both materialPrograms and shaders registers it once.
+    const pbrOpaqueA = internal.resources.materialPrograms.pbrOpaque;
+    const pbrOpaqueB = internal.resources.shaders.pbrForwardOpaque;
+    expect(pbrOpaqueA).toBeGreaterThan(0);
+    expect(pbrOpaqueB).toBe(pbrOpaqueA);
+    expect(registered.filter((r) => r.label === 'standard.4bgl-pbr-opaque')).toHaveLength(1);
+
+    renderer.dispose();
+    expect([...destroyed].sort((a, b) => a - b)).toEqual(
+      registered.map((r) => r.id).sort((a, b) => a - b),
+    );
   });
 });

@@ -1,13 +1,12 @@
 import {
-  attachRecorder,
+  attachGpuDeviceRecorder,
   buildFrameModel,
   decodeTape,
   type FrameModel,
-  type openReplay,
+  type GpuReplayBackend,
+  requestReplayBackend,
 } from '@forgeax/engine/rhi-debug';
-import * as webgpu from '@forgeax/engine/rhi-webgpu';
 
-export type ReplayBackend = Parameters<typeof openReplay>[1];
 export type Tape = Extract<ReturnType<typeof decodeTape>, { ok: true }>['value'];
 
 export const TAPE_COLOR = [255, 51, 0, 255] as const;
@@ -26,43 +25,42 @@ const SHADER = `
 }
 @fragment fn fs() -> @location(0) vec4f { return tint; }`;
 
+async function requestDevice(): Promise<GPUDevice> {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (adapter === null) throw new Error('no WebGPU adapter');
+  return adapter.requestDevice();
+}
+
+/** Draws one solid frame with plain WebGPU calls on a recorded device and returns its tape. */
 export async function recordSolidFrame(): Promise<RecordedFrame> {
-  const recorder = attachRecorder(webgpu).unwrap();
-  const device = (
-    await (await recorder.backend.rhi.requestAdapter()).unwrap().requestDevice()
-  ).unwrap();
-  const tint = device.createBuffer({ size: 16, usage: 0x48 }).unwrap();
-  device.queue.writeBuffer(tint, 0, new Float32Array(TAPE_COLOR.map((c) => c / 255))).unwrap();
-  const layout = device
-    .createBindGroupLayout({
-      entries: [{ binding: 0, visibility: 2, buffer: { type: 'uniform' as const } }],
-    })
-    .unwrap();
-  const group = device
-    .createBindGroup({
-      layout,
-      entries: [
-        { binding: 0, resource: { kind: 'buffer' as const, value: { buffer: tint, size: 16 } } },
-      ],
-    })
-    .unwrap();
-  const shader = (await recorder.backend.createShaderModule(device, { code: SHADER })).unwrap();
-  const texture = device
-    .createTexture({ size: { width: 4, height: 4 }, format: 'rgba8unorm', usage: 0x11 })
-    .unwrap();
-  const view = device.createTextureView(texture, {}).unwrap();
-  const pipeline = device
-    .createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }).unwrap(),
-      vertex: { module: shader, entryPoint: 'vs', buffers: [] },
-      fragment: { module: shader, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
-    })
-    .unwrap();
+  const device = await requestDevice();
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
+  const tint = device.createBuffer({ size: 16, usage: 0x48 });
+  device.queue.writeBuffer(tint, 0, new Float32Array(TAPE_COLOR.map((c) => c / 255)));
+  const layout = device.createBindGroupLayout({
+    entries: [{ binding: 0, visibility: 2, buffer: { type: 'uniform' } }],
+  });
+  const group = device.createBindGroup({
+    layout,
+    entries: [{ binding: 0, resource: { buffer: tint, size: 16 } }],
+  });
+  const shader = device.createShaderModule({ code: SHADER });
+  const texture = device.createTexture({
+    size: { width: 4, height: 4 },
+    format: 'rgba8unorm',
+    usage: 0x11,
+  });
+  const view = texture.createView();
+  const pipeline = device.createRenderPipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+    vertex: { module: shader, entryPoint: 'vs', buffers: [] },
+    fragment: { module: shader, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
+  });
   try {
     await device.queue.onSubmittedWorkDone();
     const captured = recorder.captureFrame();
     (await recorder.frameBoundary()).unwrap();
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const encoder = device.createCommandEncoder();
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         { view, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } },
@@ -72,22 +70,23 @@ export async function recordSolidFrame(): Promise<RecordedFrame> {
     pass.setBindGroup(0, group);
     pass.draw(3);
     pass.end();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
     (await recorder.frameBoundary()).unwrap();
     const bytes = (await captured).unwrap().bytes;
     const tape = decodeTape(bytes).unwrap();
     return { tape, bytes, model: buildFrameModel(tape) };
   } finally {
-    device.destroyBuffer(tint).unwrap();
-    device.destroyTexture(texture).unwrap();
+    tint.destroy();
+    texture.destroy();
     (await recorder.dispose()).unwrap();
+    device.destroy();
   }
 }
 
-export async function freshReplayBackend(): Promise<ReplayBackend> {
-  const device = (await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-  return { device, createShaderModule: webgpu.createShaderModule };
+/** A fresh device able to replay `tape`; the caller disposes it. */
+export async function freshReplayBackend(tape: Tape): Promise<GpuReplayBackend> {
+  return (await requestReplayBackend(tape, navigator.gpu)).unwrap();
 }
 
 export function firstPixel(bytes: Uint8Array): readonly number[] {

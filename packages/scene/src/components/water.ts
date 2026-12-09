@@ -21,6 +21,17 @@ export const WaterFluidSimulation = defineComponent('WaterFluidSimulation', {
   resetRevision: { type: 'u32', default: 0 },
 });
 
+/**
+ * Engine-owned: the most recent impulses gameplay gave a `WaterFluidSimulation` whose fluid is
+ * stepped in another World. `sequence` counts every impulse ever written; `rows` holds the
+ * newest ones, oldest first, ten values each: x, y, z, radius, height delta, foam strength, lifetime, kind
+ * (0 direct, 1 splash), start offset and strength-over-life power.
+ */
+export const WaterFluidImpulseStream = defineComponent('WaterFluidImpulseStream', {
+  sequence: { type: 'u32', default: 0 },
+  rows: { type: 'array<f32>' },
+});
+
 export const WaterTerrainProvider = defineComponent('WaterTerrainProvider', {
   terrain: 'asset<terrain>',
 });

@@ -1361,15 +1361,25 @@ export function compileDirectTslPostGraph(
     return undefined;
   }
 
+  const inputKey = (inputs: readonly TslPostTextureSource[]): string =>
+    inputs
+      .map((src) =>
+        src.kind === 'rtt'
+          ? `rtt:${src.passIndex}`
+          : src.kind === 'external-texture'
+            ? `ext:${src.texture.id}`
+            : src.kind,
+      )
+      .join(',');
   const key = `oct:${outputColorTransform ? 1 : 0}|tm:${state.toneMapping ?? 'auto'}|${state.usesGBuffer ? `gbuf:${state.gbufferNormalMode}|` : ''}${state.passes
     .map((p) =>
       p.kind === 'scene-pass'
-        ? `${p.name}:${p.kind}:${p.scale}:${p.format}:${p.draws.length}`
+        ? `${p.name}:${p.kind}:${p.scale}:${p.format}:${p.draws.length}:${inputKey(p.inputs)}`
         : p.kind === 'builtin-mrt-remap'
-          ? `${p.name}:${p.kind}:${p.channelKey}`
+          ? `${p.name}:${p.kind}:${p.channelKey}:${inputKey(p.inputs)}`
           : p.kind === 'builtin-smaa' || p.kind === 'builtin-gtao' || p.kind === 'builtin-bloom'
-            ? `${p.name}:${p.kind}:${p.scale}:${p.format}`
-            : `${p.name}:${p.kind}:${p.scale}:${p.format}:${p.wgsl.length}`,
+            ? `${p.name}:${p.kind}:${p.scale}:${p.format}:${inputKey(p.inputs)}`
+            : `${p.name}:${p.kind}:${p.scale}:${p.format}:${p.wgsl.length}:${inputKey(p.inputs)}`,
     )
     .join('|')}`;
   return {

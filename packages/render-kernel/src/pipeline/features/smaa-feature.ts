@@ -2,6 +2,13 @@
 // Stencil-Masked Area/Search LUT Weight Calculation -> Neighborhood Blending).
 // Executes identically across WebGPU/Dawn and Native Rust wgpu (Metal/DX12/Vulkan/GLES).
 
+import {
+  SMAA_BLEND_ENCODE_WGSL,
+  SMAA_BLEND_PASS_WGSL,
+  SMAA_EDGES_WGSL,
+  SMAA_WEIGHTS_WGSL,
+} from '@forgeax/engine-shader';
+import { COLOR_DOMAIN_LINEAR_LDR } from '../../command-stream.js';
 import type { KernelAssetApi } from '../../contract.js';
 import { TEXTURE_FORMAT_R8_UNORM, TEXTURE_FORMAT_RG8_UNORM } from '../../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
@@ -17,11 +24,8 @@ import {
   buildSmaaLookupData,
   SMAA_AREA_HEIGHT,
   SMAA_AREA_WIDTH,
-  SMAA_BLEND_PASS_WGSL,
-  SMAA_EDGES_WGSL,
   SMAA_SEARCH_HEIGHT,
   SMAA_SEARCH_WIDTH,
-  SMAA_WEIGHTS_WGSL,
 } from './smaa-lut.js';
 
 const GPU_TEX_TEXTURE_BINDING = 0x04;
@@ -34,7 +38,10 @@ export interface SmaaGpuResources {
   readonly edgesShader: ShaderProgramId;
   readonly weightsShader: ShaderProgramId;
   readonly blendShader: ShaderProgramId;
+  readonly linearBlendShader: ShaderProgramId;
+  readonly encodeBlendShader: ShaderProgramId;
   readonly outputFormat: GPUTextureFormat;
+  readonly linearLdrFormat: GPUTextureFormat;
   dispose(): void;
 }
 
@@ -45,6 +52,7 @@ export interface SmaaGpuResources {
 export function createSmaaGpuResources(
   assets: KernelAssetApi,
   outputFormat: GPUTextureFormat = 'rgba8unorm',
+  linearLdrFormat: GPUTextureFormat = 'rgba16float',
 ): Result<SmaaGpuResources, KernelError> {
   const lut = buildSmaaLookupData();
   const areaRes = assets.createTexture(
@@ -148,6 +156,36 @@ export function createSmaaGpuResources(
     return blendRes;
   }
 
+  const linearBlendRes = assets.registerShaderProgram({
+    code: SMAA_BLEND_PASS_WGSL,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_main',
+    layoutFamilyId: 0,
+    colorFormats: [linearLdrFormat],
+    label: 'kernel.smaa.blend-linear',
+  });
+  if (!linearBlendRes.ok) {
+    assets.destroyTexture(areaRes.value);
+    assets.destroyTexture(searchRes.value);
+    assets.destroySampler(samplerRes.value);
+    return linearBlendRes;
+  }
+
+  const encodeBlendRes = assets.registerShaderProgram({
+    code: SMAA_BLEND_ENCODE_WGSL,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: 'fs_smaa_encode',
+    layoutFamilyId: 0,
+    colorFormats: [outputFormat],
+    label: 'kernel.smaa.blend-encode',
+  });
+  if (!encodeBlendRes.ok) {
+    assets.destroyTexture(areaRes.value);
+    assets.destroyTexture(searchRes.value);
+    assets.destroySampler(samplerRes.value);
+    return encodeBlendRes;
+  }
+
   let disposed = false;
   return ok({
     areaTexture: areaRes.value,
@@ -156,7 +194,10 @@ export function createSmaaGpuResources(
     edgesShader: edgesRes.value,
     weightsShader: weightsRes.value,
     blendShader: blendRes.value,
+    linearBlendShader: linearBlendRes.value,
+    encodeBlendShader: encodeBlendRes.value,
     outputFormat,
+    linearLdrFormat,
     dispose() {
       if (disposed) return;
       disposed = true;
@@ -170,8 +211,11 @@ export function createSmaaGpuResources(
 export interface InstallSmaaPassesOptions {
   readonly prefix: string;
   readonly source: KernelGraphTextureHandle;
+  /** Optional pre-tonemap HDR source for edge detection (defaults to `source`). */
+  readonly edgeSource?: KernelGraphTextureHandle | undefined;
   readonly destination: KernelGraphTextureHandle;
   readonly resources: SmaaGpuResources;
+  readonly blendShaderOverride?: ShaderProgramId | undefined;
   readonly scale?: number | undefined;
 }
 
@@ -184,6 +228,7 @@ export function installSmaaPasses<TFrame>(
   options: InstallSmaaPassesOptions,
 ): Result<void, KernelError> {
   const { prefix, source, destination, resources, scale } = options;
+  const edgeSrc = options.edgeSource ?? source;
   const scaleOpt = scale !== undefined && scale !== 1 ? { scale } : {};
 
   const edgesTexRes = builder.createTexture(`${prefix}.edges`, {
@@ -209,7 +254,7 @@ export function installSmaaPasses<TFrame>(
 
   let edgesBg = 0;
   const edgesPass = builder.addRasterPass(`${prefix}.edges-pass`, {
-    reads: [source],
+    reads: [edgeSrc],
     colorAttachments: [
       { target: edgesTex, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
     ],
@@ -224,7 +269,7 @@ export function installSmaaPasses<TFrame>(
     },
     prepare: (_frame, res) => {
       const b = res.beginBindingSet();
-      res.bindTexture(b, 0, source);
+      res.bindTexture(b, 0, edgeSrc);
       edgesBg = b.finish();
     },
     encode: (pass) => {
@@ -273,7 +318,10 @@ export function installSmaaPasses<TFrame>(
       blendBg = b.finish();
     },
     encode: (pass) => {
-      pass.drawFullscreen(resources.blendShader, blendBg as BindingSetId);
+      pass.drawFullscreen(
+        options.blendShaderOverride ?? resources.blendShader,
+        blendBg as BindingSetId,
+      );
     },
   });
 }
@@ -282,6 +330,7 @@ export interface SmaaKernelFeatureOptions {
   readonly name?: string | undefined;
   readonly stage?: KernelRenderFeatureStage | undefined;
   readonly outputFormat?: GPUTextureFormat | undefined;
+  readonly linearLdrFormat?: GPUTextureFormat | undefined;
   readonly enabled?: boolean | undefined;
 }
 
@@ -299,7 +348,8 @@ export function createSmaaKernelFeature(
   options: SmaaKernelFeatureOptions = {},
 ): Result<SmaaKernelFeatureHandle, KernelError> {
   const outputFormat = options.outputFormat ?? 'rgba8unorm';
-  const gpuRes = createSmaaGpuResources(assets, outputFormat);
+  const linearLdrFormat = options.linearLdrFormat ?? 'rgba16float';
+  const gpuRes = createSmaaGpuResources(assets, outputFormat, linearLdrFormat);
   if (!gpuRes.ok) return gpuRes;
   const resources = gpuRes.value;
   const prefix = options.name ?? 'kernel.smaa';
@@ -307,16 +357,38 @@ export function createSmaaKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
     stage: options.stage ?? 'after-tonemap',
+    before: ['kernel.editor-assistance', 'kernel.stereo-composite'],
     enabled: options.enabled ?? true,
     install(builder, targets) {
       const src = targets.currentColor ?? targets.sceneColor;
-      const outRes = builder.createTexture(`${prefix}.output`, { format: outputFormat });
+      const edgeSrc = targets.extras?.['smaa-edge-source'] ?? src;
+      const directDst = targets.extras?.['smaa-direct-output'];
+      if (directDst !== undefined) {
+        const installRes = installSmaaPasses(builder, {
+          prefix,
+          source: src,
+          edgeSource: edgeSrc,
+          destination: directDst,
+          resources,
+          blendShaderOverride: resources.encodeBlendShader,
+        });
+        if (!installRes.ok) return installRes;
+        targets.setCurrentColor?.(directDst);
+        return ok(undefined);
+      }
+      const linearMode = targets.extras?.['smaa-linear-ldr'] !== undefined;
+      const outRes = builder.createTexture(`${prefix}.output`, {
+        format: linearMode ? linearLdrFormat : outputFormat,
+        ...(linearMode ? { colorDomain: COLOR_DOMAIN_LINEAR_LDR } : {}),
+      });
       if (!outRes.ok) return outRes;
       const installRes = installSmaaPasses(builder, {
         prefix,
         source: src,
+        edgeSource: edgeSrc,
         destination: outRes.value,
         resources,
+        blendShaderOverride: linearMode ? resources.linearBlendShader : resources.blendShader,
       });
       if (!installRes.ok) return installRes;
       targets.setCurrentColor?.(outRes.value);

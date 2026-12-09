@@ -9,19 +9,17 @@ import {
   type RenderError,
 } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { scenePlugin, Transform } from '@forgeax/engine-scene';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
 import { compactTape } from './compact-tape.fixture';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';
 
@@ -71,46 +69,37 @@ async function createHarness(label: string) {
   display.width = display.height = SIZE;
   display.style.width = display.style.height = `${SIZE}px`;
   document.body.append(display);
-  const recorder = attachRecorder(webgpu).unwrap();
   const validation: string[] = [];
   const counters = { importExternal: 0, externalCopies: 0 };
   let lose: (() => void) | undefined;
   let rawDevice: GPUDevice | undefined;
+  // The kernel's WASM calls the prototype method, so copies are counted there.
+  const copyExternalImage = GPUQueue.prototype.copyExternalImageToTexture;
+  GPUQueue.prototype.copyExternalImageToTexture = function (...args) {
+    counters.externalCopies += 1;
+    return copyExternalImage.apply(this, args);
+  };
+  const recording = recordKernelDevice(display, 'webgpu', (raw) => {
+    rawDevice = raw;
+    raw.addEventListener('uncapturederror', (event) => {
+      validation.push(event.error.message);
+    });
+    const importExternal = raw.importExternalTexture.bind(raw);
+    raw.importExternalTexture = (descriptor) => {
+      counters.importExternal += 1;
+      return importExternal(descriptor);
+    };
+  });
   const host = renderValue(
     await createKernelCompatRenderer(display, {
-      rhi: recorder.backend.rhi,
+      ...recording.options,
       shaderManifestUrl: '/shaders/manifest.json',
-      rhiInstrumentation: {
-        resolveSurfaceDevice: (device) => {
-          const surfaceDevice = recorder.backend.unwrapDeviceForSurface(device).unwrap();
-          const raw = webgpu._internal_getRawDevice(surfaceDevice);
-          if (raw !== undefined) {
-            rawDevice = raw;
-            raw.addEventListener('uncapturederror', (event) => {
-              validation.push(event.error.message);
-            });
-            const importExternal = raw.importExternalTexture.bind(raw);
-            raw.importExternalTexture = (descriptor) => {
-              counters.importExternal += 1;
-              return importExternal(descriptor);
-            };
-          }
-          return ok(surfaceDevice);
-        },
-        deviceLost(device) {
-          const copy = device.queue.copyExternalImageToTexture.bind(device.queue);
-          device.queue.copyExternalImageToTexture = (...args) => {
-            counters.externalCopies += 1;
-            return copy(...args);
-          };
-          return new Promise((resolve) => {
+      deviceFaults: {
+        deviceLost: () =>
+          new Promise((resolve) => {
             if (lose === undefined)
-              lose = () => {
-                recorder.deviceLost();
-                resolve({ reason: 'unknown', message: `${label} recovery regression` });
-              };
-          });
-        },
+              lose = () => resolve({ reason: 'unknown', message: `${label} recovery regression` });
+          }),
       },
     }),
   );
@@ -216,6 +205,8 @@ async function createHarness(label: string) {
   const dispose = async () => {
     lease.dispose();
     renderValue(await renderer.dispose());
+    await recording.dispose();
+    GPUQueue.prototype.copyExternalImageToTexture = copyExternalImage;
     await owner.fiber.dispose();
     assets.dispose();
     display.remove();
@@ -223,7 +214,7 @@ async function createHarness(label: string) {
   return {
     renderer,
     world,
-    recorder,
+    recorder: () => recording.recorder,
     validation,
     counters,
     errors,
@@ -425,10 +416,10 @@ it('zero-copies a live HTMLVideoElement and per-frame VideoFrames, rejecting an 
     await h.draw(1);
     await h.expectHalves('video-frame', BLUE, RED);
 
-    const liveCapture = h.recorder.captureFrame();
-    (await h.recorder.frameBoundary()).unwrap();
+    const liveCapture = h.recorder().captureFrame();
+    (await h.recorder().frameBoundary()).unwrap();
     await h.draw(1);
-    (await h.recorder.frameBoundary()).unwrap();
+    (await h.recorder().frameBoundary()).unwrap();
     const captured = (await liveCapture).unwrap();
     await save('video-frame.rhitape', compactTape(captured).bytes);
     const livePixels = await h.expectHalves('video-frame-captured', BLUE, RED);
@@ -471,17 +462,12 @@ it('zero-copies a live HTMLVideoElement and per-frame VideoFrames, rejecting an 
         row.bindings.some((b) => b.resourceId !== null && snapshotViews.has(b.resourceId)),
     );
     if (videoDraw === undefined) throw new Error('video draw missing from capture');
-    const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const fresh = (
-      await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-    ).unwrap();
+    const fresh = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
     const replayValidation: string[] = [];
-    webgpu._internal_getRawDevice(fresh)?.addEventListener('uncapturederror', (event) => {
+    fresh.gpuDevice.addEventListener('uncapturederror', (event) => {
       replayValidation.push(event.error.message);
     });
-    const replay = (
-      await openReplay(tape, { device: fresh, createShaderModule: webgpu.createShaderModule })
-    ).unwrap();
+    const replay = (await openReplay(tape, fresh)).unwrap();
     try {
       // Bindings are captured model facts; only presented pixels need GPU replay.
       const last = model.works.at(-1);
@@ -530,7 +516,7 @@ it('zero-copies a live HTMLVideoElement and per-frame VideoFrames, rejecting an 
       expect(replayValidation).toEqual([]);
     } finally {
       (await replay.dispose()).unwrap();
-      webgpu._internal_getRawDevice(fresh)?.destroy();
+      fresh.dispose();
     }
     await saveJson('video-zero-copy.json', {
       htmlVideoFrames: 60,

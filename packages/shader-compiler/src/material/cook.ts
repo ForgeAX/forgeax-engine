@@ -94,7 +94,7 @@ import {
   lowerMaterialProgramVariantContext,
   type MaterialVariantContext,
 } from './variant-context.js';
-import { tokenizeWgsl } from './wgsl-tokens.js';
+import { findWgslStructBody, findWgslVertexEntryOpenParen } from './wgsl-tokens.js';
 
 // Compiler-owned template contracts. Runtime never infers this fact from names
 // or vertex inputs. Unknown entry points and project vertex templates get no proof.
@@ -552,51 +552,8 @@ function firstVertexParameter(parameters: string): string | undefined {
   return undefined;
 }
 
-function findVertexEntryOpenParen(source: string, entry: string): number {
-  const tokens = tokenizeWgsl(source);
-  for (let index = 0; index + 4 < tokens.length; index += 1) {
-    if (
-      tokens[index]?.text === '@' &&
-      tokens[index + 1]?.text === 'vertex' &&
-      tokens[index + 2]?.text === 'fn' &&
-      tokens[index + 3]?.kind === 'identifier' &&
-      tokens[index + 3]?.text === entry &&
-      tokens[index + 4]?.text === '('
-    ) {
-      return tokens[index + 4]?.start ?? -1;
-    }
-  }
-  return -1;
-}
-
-function findStructBody(source: string, structName: string): string | undefined {
-  const tokens = tokenizeWgsl(source);
-  for (let index = 0; index + 2 < tokens.length; index += 1) {
-    if (
-      tokens[index]?.text !== 'struct' ||
-      tokens[index + 1]?.kind !== 'identifier' ||
-      tokens[index + 1]?.text !== structName ||
-      tokens[index + 2]?.text !== '{'
-    ) {
-      continue;
-    }
-    const openBrace = tokens[index + 2];
-    if (openBrace === undefined) return undefined;
-    let depth = 1;
-    for (let cursor = index + 3; cursor < tokens.length; cursor += 1) {
-      const token = tokens[cursor];
-      if (token?.text === '{') depth += 1;
-      else if (token?.text === '}') {
-        depth -= 1;
-        if (depth === 0) return source.slice(openBrace.end, token.start);
-      }
-    }
-  }
-  return undefined;
-}
-
 function selectedVertexInputBody(source: string, entry: string): string | undefined {
-  const open = findVertexEntryOpenParen(source, entry);
+  const open = findWgslVertexEntryOpenParen(source, entry);
   if (open < 0) return undefined;
   let depth = 0;
   let close = -1;
@@ -620,7 +577,7 @@ function selectedVertexInputBody(source: string, entry: string): string | undefi
   // entry with individual location parameters, keep the whole parameter
   // list so every geometry attribute contributes to the published ABI.
   if (type === undefined) return parameters;
-  return findStructBody(source, type) ?? parameters;
+  return findWgslStructBody(source, type) ?? parameters;
 }
 
 function canonicalVertexSemantic(location: number, authoredSemantic: string): string {
@@ -1080,6 +1037,299 @@ export async function cookMaterialAsset(
   let next = work.next();
   while (!next.done) next = work.next(await compile(...next.value));
   return next.value;
+}
+
+interface PreparedMaterialCookItem {
+  readonly resolved: ResolvedMaterial;
+  readonly layerPlan: StandardLayerPlan;
+  readonly passes: readonly PreparedMaterialPass[];
+}
+
+interface MaterialBatchCompileJob {
+  readonly itemIndex: number;
+  readonly passIndex: number;
+  readonly address: 'direct' | 'scene';
+  readonly chunkKey: string;
+  readonly sortKey: string;
+  readonly source: string;
+  readonly options: CompileOptions;
+}
+
+interface MaterialBatchChunk {
+  readonly key: string;
+  readonly jobs: MaterialBatchCompileJob[];
+  next: number;
+  tail: number;
+  claimed: boolean;
+}
+
+type BatchOutcome = PromiseSettledResult<Result<CompileResult, ShaderError>>;
+
+function prepareMaterialCookItem(
+  request: MaterialCookRequest,
+  selectedPasses: readonly string[] | undefined,
+  preparedSurfaces: MaterialSurfacePreparation | undefined,
+): Result<PreparedMaterialCookItem, MaterialCookError> {
+  const prepared = prepareMaterialCookUnit(request, preparedSurfaces);
+  if (!prepared.ok) return prepared;
+  const { unit, resolved, layerPlan } = prepared.value;
+  const selected = selectedPasses === undefined ? undefined : new Set(selectedPasses);
+  if (
+    selected !== undefined &&
+    [...selected].some((name) => !unit.passes.some((pass) => pass.name === name))
+  )
+    return cookCompileError(
+      'selected material passes declared by the resolved material',
+      'material derivative selection contains an undeclared pass',
+      'select derivative passes from the material producer roster',
+    );
+  const preparedPasses: PreparedMaterialPass[] = [];
+  for (const pass of unit.passes) {
+    if (selected !== undefined && !selected.has(pass.name)) continue;
+    const preparedPass = prepareMaterialPass(unit, pass, true);
+    if (!preparedPass.ok) return preparedPass;
+    preparedPasses.push(preparedPass.value);
+  }
+  return ok({ resolved, layerPlan, passes: preparedPasses });
+}
+
+function batchJobSortKey(pass: PreparedMaterialPass): string {
+  const { backend, visibleSurface, inlineReflection, viewClipping, lodCoverage } =
+    pass.cook.context;
+  const vertexColor = pass.cook.unit.request.vertexColorAvailable === true ? '1' : '0';
+  return `${visibleSurface === true ? '1' : '0'}\0${inlineReflection === true ? '1' : '0'}\0${viewClipping === true ? '1' : '0'}\0${lodCoverage === true ? '1' : '0'}\0${vertexColor}\0${backend}`;
+}
+
+function buildBatchCompilePlan(
+  prepared: readonly Result<PreparedMaterialCookItem, MaterialCookError>[],
+) {
+  const chunkMap = new Map<string, MaterialBatchCompileJob[]>();
+  const directOutcomes = new Map<number, BatchOutcome[]>();
+  const sceneOutcomes = new Map<number, BatchOutcome[]>();
+  const pendingCounts = new Int32Array(prepared.length);
+  let totalJobs = 0;
+  const pushJob = (job: MaterialBatchCompileJob): void => {
+    let list = chunkMap.get(job.chunkKey);
+    if (list === undefined) {
+      list = [];
+      chunkMap.set(job.chunkKey, list);
+    }
+    list.push(job);
+    pendingCounts[job.itemIndex] = (pendingCounts[job.itemIndex] ?? 0) + 1;
+    totalJobs++;
+  };
+  for (const [itemIndex, entry] of prepared.entries()) {
+    if (!entry.ok) continue;
+    directOutcomes.set(itemIndex, new Array(entry.value.passes.length));
+    sceneOutcomes.set(itemIndex, new Array(entry.value.passes.length));
+    for (const [passIndex, pass] of entry.value.passes.entries()) {
+      const { capability, geometry } = pass.cook.context;
+      const family = pass.cook.shadowTemplate ? '1' : '0';
+      const sortKey = batchJobSortKey(pass);
+      pushJob({
+        itemIndex,
+        passIndex,
+        address: 'direct',
+        chunkKey: `${family}\0direct\0${capability}\0${geometry}`,
+        sortKey,
+        source: pass.direct.source,
+        options: pass.direct.options,
+      });
+      if (pass.scene !== undefined) {
+        pushJob({
+          itemIndex,
+          passIndex,
+          address: 'scene',
+          chunkKey: `${family}\0scene\0${capability}\0${geometry}`,
+          sortKey,
+          source: pass.scene.program.source,
+          options: pass.scene.program.options,
+        });
+      }
+    }
+  }
+  const chunks: MaterialBatchChunk[] = [];
+  for (const [key, jobs] of chunkMap) {
+    jobs.sort((left, right) => left.sortKey.localeCompare(right.sortKey));
+    chunks.push({ key, jobs, next: 0, tail: jobs.length, claimed: false });
+  }
+  chunks.sort(
+    (left, right) => right.jobs.length - left.jobs.length || left.key.localeCompare(right.key),
+  );
+  return { chunks, directOutcomes, sceneOutcomes, pendingCounts, totalJobs };
+}
+
+function claimBatchChunk(chunks: readonly MaterialBatchChunk[]): MaterialBatchChunk | undefined {
+  for (const chunk of chunks) {
+    if (!chunk.claimed && chunk.next < chunk.tail) {
+      chunk.claimed = true;
+      return chunk;
+    }
+  }
+  return undefined;
+}
+
+// Steal from the tail only when enough jobs remain to amortize a cold composer switch.
+function stealBatchJob(chunks: readonly MaterialBatchChunk[]): MaterialBatchCompileJob | undefined {
+  let best: MaterialBatchChunk | undefined;
+  let bestRemaining = 2;
+  for (const chunk of chunks) {
+    const remaining = chunk.tail - chunk.next;
+    if (remaining > bestRemaining) {
+      bestRemaining = remaining;
+      best = chunk;
+    }
+  }
+  if (best === undefined) return undefined;
+  return best.jobs[--best.tail];
+}
+
+async function runAffinityBatchChunks(
+  chunks: readonly MaterialBatchChunk[],
+  totalJobs: number,
+  concurrency: number,
+  compile: typeof compileShader,
+  onResult: (job: MaterialBatchCompileJob, outcome: BatchOutcome) => void,
+): Promise<void> {
+  if (totalJobs === 0) return;
+  const width = Math.max(1, Math.min(totalJobs, concurrency));
+  await Promise.all(
+    Array.from({ length: width }, async () => {
+      let owned: MaterialBatchChunk | undefined;
+      for (;;) {
+        let job: MaterialBatchCompileJob | undefined;
+        if (owned !== undefined && owned.next < owned.tail) {
+          job = owned.jobs[owned.next++];
+        } else {
+          owned = claimBatchChunk(chunks);
+          job = owned !== undefined ? owned.jobs[owned.next++] : stealBatchJob(chunks);
+        }
+        if (job === undefined) break;
+        let outcome: BatchOutcome;
+        try {
+          outcome = { status: 'fulfilled', value: await compile(job.source, job.options) };
+        } catch (reason) {
+          outcome = { status: 'rejected', reason };
+        }
+        onResult(job, outcome);
+      }
+    }),
+  );
+}
+
+function hasBatchItemRejection(
+  passCount: number,
+  directs: readonly (BatchOutcome | undefined)[],
+  scenes: readonly (BatchOutcome | undefined)[],
+): boolean {
+  for (let passIndex = 0; passIndex < passCount; passIndex++) {
+    if (directs[passIndex]?.status === 'rejected' || scenes[passIndex]?.status === 'rejected')
+      return true;
+  }
+  return false;
+}
+
+function unwrapBatchCompileOutcome(
+  outcome: BatchOutcome | undefined,
+  missingMessage: string,
+  authoredSource: string,
+  diagnosticSource: string,
+): Result<CompileResult, ShaderError> {
+  if (outcome === undefined) throw new Error(missingMessage);
+  if (outcome.status === 'rejected') throw outcome.reason;
+  const compiled = outcome.value;
+  return compiled.ok
+    ? compiled
+    : err(mapCookErrorToAuthoredSource(compiled.error, authoredSource, diagnosticSource));
+}
+
+function finalizeBatchItem(
+  item: PreparedMaterialCookItem,
+  directs: readonly (BatchOutcome | undefined)[],
+  scenes: readonly (BatchOutcome | undefined)[],
+): Result<MaterialCookedAsset, MaterialCookError> {
+  const cooked: MaterialCookedPass[] = [];
+  for (const [passIndex, pass] of item.passes.entries()) {
+    const direct = unwrapBatchCompileOutcome(
+      directs[passIndex],
+      'material batch omitted direct compilation',
+      pass.cook.sourceRecord.source,
+      pass.direct.source,
+    );
+    if (!direct.ok) return direct;
+    let sceneCompiled: CompileResult | undefined;
+    if (pass.scene !== undefined) {
+      const scene = unwrapBatchCompileOutcome(
+        scenes[passIndex],
+        'material batch omitted scene-index compilation',
+        pass.cook.sourceRecord.source,
+        pass.scene.diagnosticSource,
+      );
+      if (!scene.ok) return scene;
+      sceneCompiled = scene.value;
+    }
+    const published = publishCompiledMaterialPass(pass, direct.value, sceneCompiled, 'direct');
+    if (!published.ok) return published;
+    cooked.push(published.value);
+  }
+  return ok({ resolved: item.resolved, passes: cooked, layerPlan: item.layerPlan });
+}
+
+/**
+ * Cook a wave of material variant requests while partitioning compilations into
+ * homogeneous template/address/capability chunks so each compiler Worker retains
+ * its warm Naga Oil import prefix across variants instead of thrashing.
+ */
+export async function cookMaterialAssetBatch(
+  requests: readonly {
+    readonly request: MaterialCookRequest;
+    readonly selectedPasses?: readonly string[];
+  }[],
+  compile: typeof compileShader,
+  concurrency: number,
+  preparedSurfaces?: MaterialSurfacePreparation,
+  onItemComplete?: (index: number, result: Result<MaterialCookedAsset, MaterialCookError>) => void,
+): Promise<Result<MaterialCookedAsset, MaterialCookError>[]> {
+  if (requests.length === 0) return [];
+  const prepared = requests.map((entry) =>
+    prepareMaterialCookItem(entry.request, entry.selectedPasses, preparedSurfaces),
+  );
+  const { chunks, directOutcomes, sceneOutcomes, pendingCounts, totalJobs } =
+    buildBatchCompilePlan(prepared);
+  const results = new Array<Result<MaterialCookedAsset, MaterialCookError> | undefined>(
+    prepared.length,
+  );
+  await runAffinityBatchChunks(chunks, totalJobs, concurrency, compile, (job, outcome) => {
+    const target = job.address === 'direct' ? directOutcomes : sceneOutcomes;
+    const row = target.get(job.itemIndex);
+    if (row !== undefined) row[job.passIndex] = outcome;
+    const remaining = (pendingCounts[job.itemIndex] ?? 1) - 1;
+    pendingCounts[job.itemIndex] = remaining;
+    if (remaining !== 0) return;
+    const entry = prepared[job.itemIndex];
+    if (entry === undefined || !entry.ok) return;
+    const directs = directOutcomes.get(job.itemIndex) ?? [];
+    const scenes = sceneOutcomes.get(job.itemIndex) ?? [];
+    if (hasBatchItemRejection(entry.value.passes.length, directs, scenes)) return;
+    const finalized = finalizeBatchItem(entry.value, directs, scenes);
+    results[job.itemIndex] = finalized;
+    onItemComplete?.(job.itemIndex, finalized);
+  });
+  for (const [itemIndex, entry] of prepared.entries()) {
+    if (results[itemIndex] !== undefined) continue;
+    if (!entry.ok) {
+      results[itemIndex] = entry;
+      continue;
+    }
+    const finalized = finalizeBatchItem(
+      entry.value,
+      directOutcomes.get(itemIndex) ?? [],
+      sceneOutcomes.get(itemIndex) ?? [],
+    );
+    results[itemIndex] = finalized;
+    onItemComplete?.(itemIndex, finalized);
+  }
+  return results as Result<MaterialCookedAsset, MaterialCookError>[];
 }
 
 /** Compile only the requested passes under an initialized, portable compiler. */

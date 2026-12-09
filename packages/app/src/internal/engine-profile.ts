@@ -147,6 +147,8 @@ export interface EngineProfileOptions extends Omit<EngineProfileBase, 'renderer'
   readonly inputDispose?: (() => void) | undefined;
   readonly inputMap?: readonly ActionConfig[] | undefined;
   readonly audio?: AudioBackend | undefined;
+  /** Set when a render Worker steps this World's fluid simulations. */
+  readonly waterFluidImpulses?: 'publish' | undefined;
 }
 
 /** Unified Engine plugin profile shared by main-thread and Worker realms. */
@@ -167,7 +169,9 @@ export function engineProfile(options: EngineProfileOptions): Plugin[] {
         ]),
     ...(options.audio === undefined ? [] : [audioBackendPlugin(options.audio)]),
     scenePlugin(),
-    waterScenePlugin(),
+    waterScenePlugin(
+      options.waterFluidImpulses === undefined ? {} : { fluidImpulses: options.waterFluidImpulses },
+    ),
     animationPlugin(options.animation),
     statePlugin(),
     ...(options.onDebugDrawReady === undefined || options.rendererDebugDrawHost === undefined

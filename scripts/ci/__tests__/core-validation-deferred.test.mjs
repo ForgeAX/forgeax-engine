@@ -6,9 +6,11 @@ import {
   coreDeferredCoverageFiles,
   coreValidationFiles,
   dailyModelingStressFiles,
+  localModelingShowcases,
 } from '../core-validation.mjs';
 import deferred from '../core-validation-deferred.json' with { type: 'json' };
 import { browserFileWeight, browserTestFiles } from '../run-split-vitest-browser.mjs';
+import { coverageGroups } from '../run-split-vitest-coverage.mjs';
 
 const core = { FORGEAX_CI_CORE_VALIDATION: '1' };
 
@@ -96,5 +98,82 @@ test('Browser core profile retains ~75-85% of measured work while deduplicating 
       selected.includes(`packages/three/src/__tests__/${suffix}.browser.test.ts`),
       `Missing Three browser owner: ${suffix}`,
     );
+  }
+});
+
+test('localModelingShowcases stay unique, exist on disk, and exclude WIP maid-whale showcases across core and full Nightly profiles while preserving core modeling algorithms', () => {
+  assert.equal(
+    new Set(localModelingShowcases).size,
+    localModelingShowcases.length,
+    'localModelingShowcases must not contain duplicates',
+  );
+  for (const file of localModelingShowcases) {
+    assert.ok(
+      file.startsWith('packages/modeling/examples/'),
+      `localModelingShowcases must only defer authored examples, never core src/** tests: ${file}`,
+    );
+    if (existsSync('packages/modeling/package.json')) {
+      assert.ok(existsSync(file), `localModelingShowcases entry does not exist on disk: ${file}`);
+    }
+  }
+
+  for (const requiredShowcase of [
+    'packages/modeling/examples/maid-whale/__tests__/g5-attach.unit.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/g6-back-hair.unit.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/g6-faceted.import.integration.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/g6-faceting.unit.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/g6-hair-tags.unit.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/turnaround-structure.unit.test.ts',
+    'packages/modeling/examples/mech-gt/__tests__/s7-motion.engine.integration.test.ts',
+    'packages/modeling/examples/mech-gt/__tests__/s7-motion.unit.test.ts',
+  ]) {
+    assert.ok(
+      localModelingShowcases.includes(requiredShowcase),
+      `Missing WIP maid-whale showcase exclusion: ${requiredShowcase}`,
+    );
+  }
+
+  for (const retainedExample of [
+    'packages/modeling/examples/maid-whale/__tests__/g1.unit.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/g2-body.unit.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/g3.unit.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/g4.unit.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/g5.unit.test.ts',
+    'packages/modeling/examples/maid-whale/__tests__/turnaround.unit.test.ts',
+    'packages/modeling/examples/mech-gt/__tests__/s6.unit.test.ts',
+    'packages/modeling/examples/transforming-limb/__tests__/limb.engine.integration.test.ts',
+  ]) {
+    assert.ok(
+      !localModelingShowcases.includes(retainedExample),
+      `Passing maid-whale stage test must remain active in full Nightly: ${retainedExample}`,
+    );
+  }
+
+  for (const environment of [{ FORGEAX_CI_CORE_VALIDATION: '0' }, core]) {
+    const isolateFiles = true;
+    const groups = coverageGroups(['@forgeax/engine-modeling'], 8, {
+      environment,
+      isolateFiles,
+    });
+    const partitioned = groups.filter((group) => group.shard);
+    assert.ok(partitioned.length > 0);
+    for (const file of localModelingShowcases) {
+      assert.ok(!groups.some((group) => group.files.includes(file)), file);
+      assert.ok(
+        partitioned.every((group) => group.excludes.includes(file)),
+        `Expected ${file} excluded for profile=${environment.FORGEAX_CI_CORE_VALIDATION} isolateFiles=${isolateFiles}`,
+      );
+    }
+    for (const coreAlgorithmTest of [
+      'packages/modeling/src/__tests__/ops.unit.test.ts',
+      'packages/modeling/src/__tests__/repair.unit.test.ts',
+      'packages/modeling/src/brep/__tests__/brep-ops.unit.test.ts',
+      'packages/modeling/src/quad/__tests__/quad-remesh.unit.test.ts',
+    ]) {
+      assert.ok(
+        !partitioned[0].excludes.includes(coreAlgorithmTest),
+        `Core modeling algorithm test must never be excluded in Nightly: ${coreAlgorithmTest}`,
+      );
+    }
   }
 });

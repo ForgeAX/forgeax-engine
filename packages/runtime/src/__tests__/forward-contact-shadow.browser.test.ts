@@ -1,7 +1,3 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
-import * as wgpu from '@forgeax/engine-rhi-wgpu';
-import { ok } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
@@ -9,6 +5,7 @@ import { CONTACT_SHADOW_SIZE } from './contact-shadow.fixture';
 import { verifyForwardContactShadow } from './helpers/forward-contact-shadow';
 import { base64Bytes } from './helpers/forward-gtao-capture';
 import { describeForwardGtaoFailure } from './helpers/forward-gtao-failure';
+import { recordKernelDevice } from './helpers/kernel-device-recording';
 
 it.each([
   'webgpu',
@@ -19,17 +16,13 @@ it.each([
   const canvas = document.createElement('canvas');
   canvas.width = canvas.height = CONTACT_SHADOW_SIZE;
   document.body.append(canvas);
-  const recorder = attachRecorder(backend === 'webgpu' ? webgpu : wgpu).unwrap();
+  const recording = recordKernelDevice(canvas, backend);
   const created = await createKernelCompatRenderer(canvas, {
-    rhi: recorder.backend.rhi,
-    rhiInstrumentation: {
-      resolveSurfaceDevice: (device) =>
-        ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()),
-    },
+    ...recording.options,
   });
   if (!created.ok) {
     canvas.remove();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     throw created.error;
   }
   try {
@@ -54,14 +47,14 @@ it.each([
           `artifacts/webgl2-six/contact/${backend}-failure.json`,
           JSON.stringify(describeForwardGtaoFailure(cause)),
         );
-        const pending = recorder.captureFrame();
-        (await recorder.frameBoundary()).unwrap();
+        const pending = recording.recorder.captureFrame();
+        (await recording.recorder.frameBoundary()).unwrap();
         try {
           await draw();
         } catch {
           /* Retain the actual failing frame's work. */
         }
-        (await recorder.frameBoundary()).unwrap();
+        (await recording.recorder.frameBoundary()).unwrap();
         const tape = await pending;
         if (tape.ok)
           await commands.writeFile(
@@ -77,7 +70,7 @@ it.each([
     );
   } finally {
     await created.value.renderer.dispose();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     canvas.remove();
   }
 });

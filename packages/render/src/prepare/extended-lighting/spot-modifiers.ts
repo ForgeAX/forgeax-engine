@@ -254,16 +254,3 @@ export function prepareCookieProjection(asset: TextureAsset): CookieProjection |
   COOKIE_PROJECTION_CACHE.set(asset, projection);
   return projection;
 }
-
-/** Create the deterministic identity payload used for unused Cookie slices. */
-export function createCookieProjectionMatrixData(count: number): Float32Array {
-  const data = new Float32Array(count * 16);
-  for (let index = 0; index < count; index += 1) {
-    const base = index * 16;
-    data[base] = 1;
-    data[base + 5] = 1;
-    data[base + 10] = 1;
-    data[base + 15] = 1;
-  }
-  return data;
-}

@@ -25,7 +25,6 @@
       "packages": [
         "@forgeax/engine-assets-runtime",
         "@forgeax/engine-ecs",
-        "@forgeax/engine-rhi-wgpu",
         "@forgeax/engine-runtime",
         "@forgeax/engine-state"
       ],

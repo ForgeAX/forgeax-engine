@@ -115,12 +115,6 @@ function bindingContexts(versions: BindingVersions, overrides: Overrides): Bindi
   return contexts;
 }
 
-/** Bounds-only versions retain their already prepared immutable binding table. */
-export function retainMeshMaterialBindings(previous: MeshGeometry, next: MeshGeometry): void {
-  const table = bindings.get(previous);
-  if (table !== undefined) bindingTable(next).versions = table.versions;
-}
-
 /** An admitted draw addresses one context for its lifetime. Fenced material writes
  * update this context in place. A bounds-only mesh can adopt another versions table. */
 export class BoundMeshMaterials {
@@ -165,28 +159,6 @@ export interface MeshMaterialBindingWrite {
   readonly contexts: BindingContexts;
   readonly geometry: MeshMaterialGeometry;
   readonly value: EffectiveMeshMaterials;
-}
-
-/** Prepare one actual shared Pass expression before any fixed-frame consumers run. */
-export function prepareMeshMaterialBindings(
-  source: Parameters<typeof effectiveMeshMaterials>[0],
-  mesh: MeshGeometry,
-  geometry: MeshMaterialGeometry,
-  resolve: MeshMaterialResolver,
-  pending: MeshMaterialBindingWrite[],
-): EffectiveMeshMaterials {
-  const overrides = source.materialOverrides;
-  if (overrides === undefined) return source;
-  const contexts = bindingContexts(bindingTable(mesh).versions, overrides);
-  return buildMeshMaterials(
-    mesh,
-    geometry,
-    overrides,
-    contexts,
-    contexts[geometry],
-    resolve,
-    pending,
-  );
 }
 
 /** Actual draw/Pass assembly resolves one shared binding against one fixed Mesh version. */

@@ -558,7 +558,12 @@ it('new game-3d defaults to combined workers with visible UI, input, physics and
     try {
       // CI qualifies sixty completed real frames; the 300-frame soak remains
       // available outside CI. Keep the complete interaction and resize journey.
-      const completedFrames = process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1' ? 60 : 300;
+      const completedFrames = [
+        process.env.FORGEAX_BROWSER_CI_LIGHTWEIGHT === '1',
+        process.env.CI === 'true',
+      ].includes(true)
+        ? 60
+        : 300;
       await waitForReadyFrames(page, completedFrames);
     } finally {
       clearInterval(sampleTimer);

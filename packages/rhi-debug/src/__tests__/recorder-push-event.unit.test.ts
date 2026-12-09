@@ -17,8 +17,8 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: test stubs for recorder proxy exercise need mock RHI types at the boundary; RhiCallEvent/RhiRenderPassEncoder/RhiCommandEncoder are structural shapes that vi.fn() stubs cannot type-narrow without any
 // biome-ignore-all lint/style/noNonNullAssertion: test assertions on tape event arrays are guarded by expect.length checks before indexed access
 
-import { createShaderModule } from '@forgeax/engine-rhi-null';
 import { describe, expect, it, vi } from 'vitest';
+import { createShaderModule } from '../null-adapter/index';
 import { type DebugRhiInstance, wrap } from '../recorder';
 import type {
   RhiCallEvent,

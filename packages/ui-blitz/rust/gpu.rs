@@ -4,6 +4,8 @@ use anyrender::filters::{EdgeMode, FilterEffect, FilterId, FilterInput};
 use anyrender::{Filter, Glyph, NormalizedCoord, Paint, PaintRef, PaintScene, RenderContext};
 use glifo::FontEmbolden;
 use std::sync::Arc;
+#[cfg(feature = "gpu-wgpu")]
+use vello_common::kurbo::{BezPath, RoundedRect};
 use vello_common::{
     filter_effects::{Filter as VelloFilter, FilterPrimitive},
     geometry::RectU16,
@@ -291,7 +293,7 @@ fn combine_attenuation_filters(filter: &Filter) -> Option<FilterPrimitive> {
     Some(FilterPrimitive::ColorMatrix { matrix })
 }
 
-fn convert_filter(filter: &Filter) -> Result<Option<VelloFilter>, String> {
+pub(crate) fn convert_filter(filter: &Filter) -> Result<Option<VelloFilter>, String> {
     let nodes = filter.nodes();
     if nodes.is_empty() {
         return Ok(None);
@@ -383,13 +385,13 @@ pub struct DirectGpuImages {
 
 #[cfg(feature = "gpu-wgpu")]
 #[inline]
-fn fp_mix(fp: &mut u64, v: u64) {
+pub(crate) fn fp_mix(fp: &mut u64, v: u64) {
     *fp = (*fp ^ v).wrapping_mul(0x100000001B3);
 }
 
 #[cfg(feature = "gpu-wgpu")]
 #[inline]
-fn fp_affine(fp: &mut u64, a: Affine) {
+pub(crate) fn fp_affine(fp: &mut u64, a: Affine) {
     for c in a.as_coeffs() {
         fp_mix(fp, c.to_bits());
     }
@@ -397,7 +399,7 @@ fn fp_affine(fp: &mut u64, a: Affine) {
 
 #[cfg(feature = "gpu-wgpu")]
 #[inline]
-fn fp_rect(fp: &mut u64, r: Rect) {
+pub(crate) fn fp_rect(fp: &mut u64, r: Rect) {
     fp_mix(fp, r.x0.to_bits());
     fp_mix(fp, r.y0.to_bits());
     fp_mix(fp, r.x1.to_bits());
@@ -405,7 +407,7 @@ fn fp_rect(fp: &mut u64, r: Rect) {
 }
 
 #[cfg(feature = "gpu-wgpu")]
-fn fp_paint_ref(fp: &mut u64, paint: &PaintRef<'_>) {
+pub(crate) fn fp_paint_ref(fp: &mut u64, paint: &PaintRef<'_>) {
     match paint {
         Paint::Solid(c) => {
             fp_mix(fp, 0x11);
@@ -483,12 +485,15 @@ pub struct DirectGpuPainter<'a> {
     resources: &'a mut vello_gpu::Resources,
     cache: &'a mut DirectGpuImageCache,
     images: Vec<DirectGpuImage>,
-    emitted_ids: std::collections::HashSet<u32>,
+    emitted_ids: std::collections::HashSet<u32, FastIntBuildHasher>,
     canvas_textures: Vec<u32>,
     backdrop_blur_rects: Vec<DirectGpuBackdropBlurRect>,
     painted_rects: Vec<Rect>,
+    painted_bounds: Option<Rect>,
     layers: Vec<LayerKind>,
     clip_stack: Vec<Option<Rect>>,
+    path_scratch: vello_common::kurbo::BezPath,
+    glyph_scratch: Vec<glifo::Glyph>,
     viewport_rect: Rect,
     backdrop: bool,
     fingerprint: u64,
@@ -513,12 +518,15 @@ impl<'a> DirectGpuPainter<'a> {
             resources,
             cache,
             images: Vec::new(),
-            emitted_ids: std::collections::HashSet::new(),
+            emitted_ids: std::collections::HashSet::with_hasher(FastIntBuildHasher::default()),
             canvas_textures: Vec::new(),
             backdrop_blur_rects: Vec::new(),
             painted_rects: Vec::new(),
+            painted_bounds: None,
             layers: Vec::new(),
             clip_stack: Vec::new(),
+            path_scratch: vello_common::kurbo::BezPath::new(),
+            glyph_scratch: Vec::with_capacity(64),
             viewport_rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
             backdrop,
             fingerprint,
@@ -645,6 +653,7 @@ impl RenderContext for DirectGpuPainter<'_> {}
 fn push_direct_gpu_layer(
     scene: &mut Scene,
     layers: &mut Vec<LayerKind>,
+    path_scratch: &mut vello_common::kurbo::BezPath,
     fill: Fill,
     blend: BlendMode,
     alpha: f32,
@@ -658,18 +667,26 @@ fn push_direct_gpu_layer(
         .and_then(|f| convert_filter(f).ok().flatten());
     scene.set_transform(transform);
     scene.set_fill_rule(fill);
-    let path = clip.into_path(0.1);
-    scene.push_clip_path(&path);
     if let Some(backdrop) = backdrop {
-        scene.push_backdrop_layer(&path, blend, alpha, vello_filter, backdrop);
+        path_scratch.truncate(0);
+        path_scratch.extend(clip.path_elements(0.1));
+        scene.push_clip_path(path_scratch);
+        scene.push_backdrop_layer(path_scratch, blend, alpha, vello_filter, backdrop);
     } else {
+        if let Some(rect) = clip.as_rect() {
+            scene.push_clip_rect(&rect);
+        } else {
+            path_scratch.truncate(0);
+            path_scratch.extend(clip.path_elements(0.1));
+            scene.push_clip_path(path_scratch);
+        }
         scene.push_layer(None, Some(blend), Some(alpha), None, vello_filter);
     }
     layers.push(LayerKind::Layer);
 }
 
 #[cfg(feature = "gpu-wgpu")]
-fn transform_axis_aligned_rect(transform: Affine, rect: Rect) -> Option<(Rect, f32)> {
+pub(crate) fn transform_axis_aligned_rect(transform: Affine, rect: Rect) -> Option<(Rect, f32)> {
     let [a, b, c, d, tx, ty] = transform.as_coeffs();
     if b.abs() > 1e-4 || c.abs() > 1e-4 || a <= 1e-4 || d <= 1e-4 {
         return None;
@@ -691,7 +708,7 @@ fn transform_axis_aligned_rect(transform: Affine, rect: Rect) -> Option<(Rect, f
 }
 
 #[cfg(feature = "gpu-wgpu")]
-fn extract_axis_aligned_rounded_rect(shape: &impl Shape) -> Option<(Rect, [f32; 4])> {
+pub(crate) fn extract_axis_aligned_rounded_rect(shape: &impl Shape) -> Option<(Rect, [f32; 4])> {
     if let Some(rect) = shape.as_rect() {
         if rect.width() > 0.5 && rect.height() > 0.5 {
             return Some((rect, [0.0; 4]));
@@ -860,7 +877,7 @@ fn extract_axis_aligned_rounded_rect(shape: &impl Shape) -> Option<(Rect, [f32; 
 }
 
 #[cfg(feature = "gpu-wgpu")]
-fn extract_decoupled_backdrop_filter(filter: &Filter) -> Option<(f32, [[f32; 4]; 3])> {
+pub(crate) fn extract_decoupled_backdrop_filter(filter: &Filter) -> Option<(f32, [[f32; 4]; 3])> {
     let nodes = filter.nodes();
     if nodes.is_empty() || usize::from(filter.output().0) + 1 != nodes.len() {
         return None;
@@ -932,7 +949,7 @@ fn extract_decoupled_backdrop_filter(filter: &Filter) -> Option<(f32, [[f32; 4];
 }
 
 #[cfg(feature = "gpu-wgpu")]
-fn extract_axis_aligned_clip_rect(transform: Affine, clip: &impl Shape) -> Option<Rect> {
+pub(crate) fn extract_axis_aligned_clip_rect(transform: Affine, clip: &impl Shape) -> Option<Rect> {
     if let Some(rect) = clip.as_rect() {
         return transform_axis_aligned_rect(transform, rect).map(|(sr, _)| sr);
     }
@@ -948,7 +965,7 @@ fn extract_axis_aligned_clip_rect(transform: Affine, clip: &impl Shape) -> Optio
 }
 
 #[cfg(feature = "gpu-wgpu")]
-fn paint_ref_is_visible(paint: &PaintRef<'_>) -> bool {
+pub(crate) fn paint_ref_is_visible(paint: &PaintRef<'_>) -> bool {
     match paint {
         PaintRef::Solid(color) => color.components[3] > 0.0,
         _ => true,
@@ -956,7 +973,7 @@ fn paint_ref_is_visible(paint: &PaintRef<'_>) -> bool {
 }
 
 #[cfg(feature = "gpu-wgpu")]
-fn transform_bbox(transform: Affine, bbox: Rect) -> Rect {
+pub(crate) fn transform_bbox(transform: Affine, bbox: Rect) -> Rect {
     let corners = [
         transform * vello_common::kurbo::Point::new(bbox.x0, bbox.y0),
         transform * vello_common::kurbo::Point::new(bbox.x1, bbox.y0),
@@ -982,28 +999,56 @@ fn transform_bbox(transform: Affine, bbox: Rect) -> Rect {
 
 #[cfg(feature = "gpu-wgpu")]
 impl DirectGpuPainter<'_> {
-    fn current_ancestor_clip(&self) -> Option<Rect> {
-        let mut clip = self.viewport_rect;
-        for entry in &self.clip_stack {
-            let rect = (*entry)?;
-            clip = clip.intersect(rect);
-        }
-        Some(clip)
+    fn push_clip_entry(&mut self, entry: Option<Rect>) {
+        let next = match (self.current_ancestor_clip(), entry) {
+            (Some(cur), Some(r)) => Some(cur.intersect(r)),
+            _ => None,
+        };
+        self.clip_stack.push(next);
     }
 
+    #[inline]
+    fn current_ancestor_clip(&self) -> Option<Rect> {
+        match self.clip_stack.last() {
+            Some(entry) => *entry,
+            None => Some(self.viewport_rect),
+        }
+    }
+
+    #[inline]
     fn record_painted_bounds(&mut self, transform: Affine, local_bbox: Rect) {
-        if local_bbox.width() <= 0.0 && local_bbox.height() <= 0.0 {
+        if !self.backdrop || (local_bbox.width() <= 0.0 && local_bbox.height() <= 0.0) {
             return;
         }
         let screen = transform_bbox(transform, local_bbox);
         let clip = self.current_ancestor_clip().unwrap_or(self.viewport_rect);
         let visible = screen.intersect(clip);
         if visible.width() > 0.5 && visible.height() > 0.5 {
+            if let Some(last) = self.painted_rects.last() {
+                if last.x0 <= visible.x0
+                    && last.y0 <= visible.y0
+                    && last.x1 >= visible.x1
+                    && last.y1 >= visible.y1
+                {
+                    return;
+                }
+            }
             self.painted_rects.push(visible);
+            self.painted_bounds = Some(match self.painted_bounds {
+                Some(b) => b.union(visible),
+                None => visible,
+            });
         }
     }
 
     fn has_overlapping_prior_ui(&self, region: Rect) -> bool {
+        let Some(bounds) = self.painted_bounds else {
+            return false;
+        };
+        let b_inter = bounds.intersect(region);
+        if b_inter.width() <= 0.5 || b_inter.height() <= 0.5 {
+            return false;
+        }
         self.painted_rects.iter().any(|prior| {
             let inter = prior.intersect(region);
             inter.width() > 0.5 && inter.height() > 0.5
@@ -1108,15 +1153,20 @@ impl PaintScene for DirectGpuPainter<'_> {
         if decoupled {
             self.scene.set_transform(transform);
             self.scene.set_fill_rule(fill);
-            let path = clip.into_path(0.1);
-            self.scene.push_clip_path(&path);
+            if let Some(rect) = clip.as_rect() {
+                self.scene.push_clip_rect(&rect);
+            } else {
+                self.path_scratch.truncate(0);
+                self.path_scratch.extend(clip.path_elements(0.1));
+                self.scene.push_clip_path(&self.path_scratch);
+            }
             if alpha < 1.0 {
                 self.scene.push_layer(None, Some(blend), Some(alpha), None, None);
                 self.layers.push(LayerKind::Layer);
             } else {
                 self.layers.push(LayerKind::Clip);
             }
-            self.clip_stack.push(clip_entry);
+            self.push_clip_entry(clip_entry);
             return;
         }
         let backdrop = if self.backdrop {
@@ -1127,6 +1177,7 @@ impl PaintScene for DirectGpuPainter<'_> {
         push_direct_gpu_layer(
             self.scene,
             &mut self.layers,
+            &mut self.path_scratch,
             fill,
             blend,
             alpha,
@@ -1135,7 +1186,7 @@ impl PaintScene for DirectGpuPainter<'_> {
             filter,
             backdrop,
         );
-        self.clip_stack.push(clip_entry);
+        self.push_clip_entry(clip_entry);
     }
 
     fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
@@ -1145,9 +1196,15 @@ impl PaintScene for DirectGpuPainter<'_> {
         let clip_entry = extract_axis_aligned_clip_rect(transform, clip);
         self.scene.set_transform(transform);
         self.scene.set_fill_rule(fill);
-        self.scene.push_clip_path(&clip.into_path(0.1));
+        if let Some(rect) = clip.as_rect() {
+            self.scene.push_clip_rect(&rect);
+        } else {
+            self.path_scratch.truncate(0);
+            self.path_scratch.extend(clip.path_elements(0.1));
+            self.scene.push_clip_path(&self.path_scratch);
+        }
         self.layers.push(LayerKind::Clip);
-        self.clip_stack.push(clip_entry);
+        self.push_clip_entry(clip_entry);
     }
 
     fn pop_layer(&mut self) {
@@ -1191,7 +1248,13 @@ impl PaintScene for DirectGpuPainter<'_> {
         self.scene.set_paint(paint);
         self.scene
             .set_paint_transform(brush_transform.unwrap_or(Affine::IDENTITY));
-        self.scene.stroke_path(&shape.into_path(0.1));
+        if let Some(rect) = shape.as_rect() {
+            self.scene.stroke_rect(&rect);
+        } else {
+            self.path_scratch.truncate(0);
+            self.path_scratch.extend(shape.path_elements(0.1));
+            self.scene.stroke_path(&self.path_scratch);
+        }
     }
 
     fn fill<'a>(
@@ -1220,7 +1283,13 @@ impl PaintScene for DirectGpuPainter<'_> {
         self.scene.set_paint(paint);
         self.scene
             .set_paint_transform(brush_transform.unwrap_or(Affine::IDENTITY));
-        self.scene.fill_path(&shape.into_path(0.1));
+        if let Some(rect) = shape.as_rect() {
+            self.scene.fill_rect(&rect);
+        } else {
+            self.path_scratch.truncate(0);
+            self.path_scratch.extend(shape.path_elements(0.1));
+            self.scene.fill_path(&self.path_scratch);
+        }
     }
 
     fn draw_glyphs<'a, 's: 'a>(
@@ -1251,15 +1320,26 @@ impl PaintScene for DirectGpuPainter<'_> {
         let mut gy0 = f64::INFINITY;
         let mut gx1 = f64::NEG_INFINITY;
         let mut gy1 = f64::NEG_INFINITY;
-        for g in glyphs.clone() {
+        let font_size_f64 = f64::from(font_size);
+        let descender = font_size_f64 * 0.35;
+        self.glyph_scratch.clear();
+        for g in glyphs {
             fp_mix(&mut self.fingerprint, u64::from(g.id));
-            fp_mix(&mut self.fingerprint, (u64::from(g.x.to_bits()) << 32) | u64::from(g.y.to_bits()));
+            fp_mix(
+                &mut self.fingerprint,
+                (u64::from(g.x.to_bits()) << 32) | u64::from(g.y.to_bits()),
+            );
             let gx = f64::from(g.x);
             let gy = f64::from(g.y);
             gx0 = gx0.min(gx);
-            gy0 = gy0.min(gy - f64::from(font_size));
-            gx1 = gx1.max(gx + f64::from(font_size));
-            gy1 = gy1.max(gy + f64::from(font_size) * 0.35);
+            gy0 = gy0.min(gy - font_size_f64);
+            gx1 = gx1.max(gx + font_size_f64);
+            gy1 = gy1.max(gy + descender);
+            self.glyph_scratch.push(glifo::Glyph {
+                id: g.id,
+                x: g.x,
+                y: g.y,
+            });
         }
         if brush_alpha > 0.0 && paint_ref_is_visible(&p) && gx0.is_finite() {
             self.record_painted_bounds(transform, Rect::new(gx0, gy0, gx1, gy1));
@@ -1282,11 +1362,7 @@ impl PaintScene for DirectGpuPainter<'_> {
                     .normalized_coords(normalized_coords)
                     .font_embolden(FontEmbolden::new(Diagonal2::new(embolden.x, embolden.y)))
                     .glyph_transform(glyph_transform.unwrap_or_default())
-                    .fill_glyphs(glyphs.map(|g| glifo::Glyph {
-                        id: g.id,
-                        x: g.x,
-                        y: g.y,
-                    }))
+                    .fill_glyphs(self.glyph_scratch.iter().copied())
             }
             StyleRef::Stroke(stroke) => {
                 self.scene.set_stroke(stroke.clone());
@@ -1296,11 +1372,7 @@ impl PaintScene for DirectGpuPainter<'_> {
                     .hint(hint)
                     .normalized_coords(normalized_coords)
                     .glyph_transform(glyph_transform.unwrap_or_default())
-                    .stroke_glyphs(glyphs.map(|g| glifo::Glyph {
-                        id: g.id,
-                        x: g.x,
-                        y: g.y,
-                    }))
+                    .stroke_glyphs(self.glyph_scratch.iter().copied())
             }
         };
         if brush_alpha != 1.0 {
@@ -1333,6 +1405,1377 @@ impl PaintScene for DirectGpuPainter<'_> {
         self.scene.reset_paint_transform();
         self.scene
             .fill_blurred_rounded_rect(&rect, radius as f32, std_dev as f32, false);
+    }
+}
+
+/// Shape recorded on the UI main thread without curve flattening or Vello strip generation.
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Debug, Clone)]
+pub enum RecordedShape {
+    Rect(Rect),
+    RoundedRect(RoundedRect),
+    Path(BezPath),
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl RecordedShape {
+    #[inline]
+    pub(crate) fn from_shape(shape: &impl Shape) -> Self {
+        if let Some(rect) = shape.as_rect() {
+            Self::Rect(rect)
+        } else if let Some(rr) = shape.as_rounded_rect() {
+            Self::RoundedRect(rr)
+        } else {
+            Self::Path(shape.into_path(0.1))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn write_to_scratch(&self, scratch: &mut BezPath) {
+        scratch.truncate(0);
+        match self {
+            Self::Rect(r) => scratch.extend(r.path_elements(0.1)),
+            Self::RoundedRect(rr) => scratch.extend(rr.path_elements(0.1)),
+            Self::Path(p) => scratch.extend(p.elements().iter().copied()),
+        }
+    }
+}
+
+/// Owned glyph paint style stored inside `UiDisplayOp::DrawGlyphs`.
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Debug, Clone)]
+pub enum RecordedGlyphStyle {
+    Fill(Fill),
+    Stroke(Stroke),
+}
+
+/// Immutable retained subtree chunk shared via `Arc` between `SubtreeDisplayCache` and
+/// `UiDisplayList` so replaying unchanged DOM subtrees is an O(1) pointer clone on the main thread.
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Debug)]
+pub struct UiSubtreeChunk {
+    pub(crate) ops: Vec<UiDisplayOp>,
+    pub(crate) glyphs: Vec<glifo::Glyph>,
+    pub(crate) norm_coords: Vec<NormalizedCoord>,
+}
+
+/// Compact `Send` display-list operation recorded on the UI thread and replayed into
+/// `vello_gpu::Scene` on the dedicated UI raster worker thread.
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Debug, Clone)]
+pub enum UiDisplayOp {
+    SubtreeChunk(Arc<UiSubtreeChunk>, (f64, f64)),
+    PushLayer {
+        fill: Fill,
+        blend: BlendMode,
+        alpha: f32,
+        transform: Affine,
+        clip: RecordedShape,
+        filter: Option<VelloFilter>,
+        backdrop: Option<VelloFilter>,
+    },
+    PushClip {
+        fill: Fill,
+        transform: Affine,
+        clip: RecordedShape,
+    },
+    PopLayer,
+    PopClip,
+    Stroke {
+        style: Stroke,
+        transform: Affine,
+        paint: PaintType,
+        brush_transform: Option<Affine>,
+        shape: RecordedShape,
+    },
+    Fill {
+        fill: Fill,
+        transform: Affine,
+        paint: PaintType,
+        brush_transform: Option<Affine>,
+        shape: RecordedShape,
+    },
+    DrawGlyphs {
+        font: FontData,
+        font_size: f32,
+        hint: bool,
+        coords_start: u32,
+        coords_len: u32,
+        embolden: vello_common::kurbo::Vec2,
+        style: RecordedGlyphStyle,
+        paint: PaintType,
+        brush_alpha: f32,
+        transform: Affine,
+        glyph_transform: Option<Affine>,
+        glyphs_start: u32,
+        glyphs_len: u32,
+    },
+    BoxShadow {
+        transform: Affine,
+        rect: Rect,
+        color: Color,
+        radius: f32,
+        std_dev: f32,
+    },
+}
+
+/// Thread-safe (`Send`) UI display list produced on the JS/DOM thread with zero Vello strip
+/// generation or glyph-atlas work. Replayed into `vello_gpu::Scene` on a background worker.
+#[cfg(feature = "gpu-wgpu")]
+pub struct UiDisplayList {
+    pub width: u32,
+    pub height: u32,
+    pub ops: Vec<UiDisplayOp>,
+    pub glyphs: Vec<glifo::Glyph>,
+    pub norm_coords: Vec<NormalizedCoord>,
+    pub has_vello_backdrop_filter: bool,
+    pub images: DirectGpuImages,
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl UiDisplayList {
+    pub(crate) fn replay_ops(
+        ops: &[UiDisplayOp],
+        glyphs_buf: &[glifo::Glyph],
+        norm_coords_buf: &[NormalizedCoord],
+        scene: &mut Scene,
+        resources: &mut vello_gpu::Resources,
+        path_scratch: &mut BezPath,
+        offset: (f64, f64),
+    ) {
+        let has_offset = offset.0 != 0.0 || offset.1 != 0.0;
+        let offset_xf = Affine::translate(offset);
+        for op in ops {
+            match op {
+                UiDisplayOp::SubtreeChunk(chunk, child_off) => {
+                    Self::replay_ops(
+                        &chunk.ops,
+                        &chunk.glyphs,
+                        &chunk.norm_coords,
+                        scene,
+                        resources,
+                        path_scratch,
+                        (offset.0 + child_off.0, offset.1 + child_off.1),
+                    );
+                }
+                UiDisplayOp::PushLayer {
+                    fill,
+                    blend,
+                    alpha,
+                    transform,
+                    clip,
+                    filter,
+                    backdrop,
+                } => {
+                    let xf = if has_offset {
+                        offset_xf * *transform
+                    } else {
+                        *transform
+                    };
+                    scene.set_transform(xf);
+                    scene.set_fill_rule(*fill);
+                    if let Some(backdrop) = backdrop {
+                        clip.write_to_scratch(path_scratch);
+                        scene.push_clip_path(path_scratch);
+                        scene.push_backdrop_layer(
+                            path_scratch,
+                            *blend,
+                            *alpha,
+                            filter.clone(),
+                            backdrop.clone(),
+                        );
+                    } else {
+                        match clip {
+                            RecordedShape::Rect(r) => scene.push_clip_rect(r),
+                            RecordedShape::RoundedRect(rr) => {
+                                path_scratch.truncate(0);
+                                path_scratch.extend(rr.path_elements(0.1));
+                                scene.push_clip_path(path_scratch);
+                            }
+                            RecordedShape::Path(p) => scene.push_clip_path(p),
+                        }
+                        scene.push_layer(None, Some(*blend), Some(*alpha), None, filter.clone());
+                    }
+                }
+                UiDisplayOp::PushClip {
+                    fill,
+                    transform,
+                    clip,
+                } => {
+                    let xf = if has_offset {
+                        offset_xf * *transform
+                    } else {
+                        *transform
+                    };
+                    scene.set_transform(xf);
+                    scene.set_fill_rule(*fill);
+                    match clip {
+                        RecordedShape::Rect(r) => scene.push_clip_rect(r),
+                        RecordedShape::RoundedRect(rr) => {
+                            path_scratch.truncate(0);
+                            path_scratch.extend(rr.path_elements(0.1));
+                            scene.push_clip_path(path_scratch);
+                        }
+                        RecordedShape::Path(p) => scene.push_clip_path(p),
+                    }
+                }
+                UiDisplayOp::PopLayer => {
+                    scene.pop_layer();
+                    scene.pop_clip();
+                }
+                UiDisplayOp::PopClip => {
+                    scene.pop_clip();
+                }
+                UiDisplayOp::Stroke {
+                    style,
+                    transform,
+                    paint,
+                    brush_transform,
+                    shape,
+                } => {
+                    let xf = if has_offset {
+                        offset_xf * *transform
+                    } else {
+                        *transform
+                    };
+                    scene.set_transform(xf);
+                    scene.set_stroke(style.clone());
+                    scene.set_paint(paint.clone());
+                    scene.set_paint_transform(brush_transform.unwrap_or(Affine::IDENTITY));
+                    match shape {
+                        RecordedShape::Rect(r) => scene.stroke_rect(r),
+                        RecordedShape::RoundedRect(rr) => {
+                            path_scratch.truncate(0);
+                            path_scratch.extend(rr.path_elements(0.1));
+                            scene.stroke_path(path_scratch);
+                        }
+                        RecordedShape::Path(p) => scene.stroke_path(p),
+                    }
+                }
+                UiDisplayOp::Fill {
+                    fill,
+                    transform,
+                    paint,
+                    brush_transform,
+                    shape,
+                } => {
+                    let xf = if has_offset {
+                        offset_xf * *transform
+                    } else {
+                        *transform
+                    };
+                    scene.set_transform(xf);
+                    scene.set_fill_rule(*fill);
+                    scene.set_paint(paint.clone());
+                    scene.set_paint_transform(brush_transform.unwrap_or(Affine::IDENTITY));
+                    match shape {
+                        RecordedShape::Rect(r) => scene.fill_rect(r),
+                        RecordedShape::RoundedRect(rr) => {
+                            path_scratch.truncate(0);
+                            path_scratch.extend(rr.path_elements(0.1));
+                            scene.fill_path(path_scratch);
+                        }
+                        RecordedShape::Path(p) => scene.fill_path(p),
+                    }
+                }
+                UiDisplayOp::DrawGlyphs {
+                    font,
+                    font_size,
+                    hint,
+                    coords_start,
+                    coords_len,
+                    embolden,
+                    style,
+                    paint,
+                    brush_alpha,
+                    transform,
+                    glyph_transform,
+                    glyphs_start,
+                    glyphs_len,
+                } => {
+                    let xf = if has_offset {
+                        offset_xf * *transform
+                    } else {
+                        *transform
+                    };
+                    scene.set_paint(paint.clone());
+                    scene.reset_paint_transform();
+                    scene.set_transform(xf);
+                    if *brush_alpha != 1.0 {
+                        scene.push_opacity_layer(*brush_alpha);
+                    }
+                    let c0 = *coords_start as usize;
+                    let c1 = c0 + (*coords_len as usize);
+                    let g0 = *glyphs_start as usize;
+                    let g1 = g0 + (*glyphs_len as usize);
+                    let coords = &norm_coords_buf[c0..c1];
+                    let glyphs = &glyphs_buf[g0..g1];
+                    let _ = match style {
+                        RecordedGlyphStyle::Fill(fill) => {
+                            scene.set_fill_rule(*fill);
+                            scene
+                                .glyph_run(resources, font)
+                                .font_size(*font_size)
+                                .hint(*hint)
+                                .normalized_coords(coords)
+                                .font_embolden(FontEmbolden::new(Diagonal2::new(
+                                    embolden.x, embolden.y,
+                                )))
+                                .glyph_transform(glyph_transform.unwrap_or_default())
+                                .fill_glyphs(glyphs.iter().copied())
+                        }
+                        RecordedGlyphStyle::Stroke(stroke) => {
+                            scene.set_stroke(stroke.clone());
+                            scene
+                                .glyph_run(resources, font)
+                                .font_size(*font_size)
+                                .hint(*hint)
+                                .normalized_coords(coords)
+                                .glyph_transform(glyph_transform.unwrap_or_default())
+                                .stroke_glyphs(glyphs.iter().copied())
+                        }
+                    };
+                    if *brush_alpha != 1.0 {
+                        scene.pop_layer();
+                    }
+                }
+                UiDisplayOp::BoxShadow {
+                    transform,
+                    rect,
+                    color,
+                    radius,
+                    std_dev,
+                } => {
+                    let xf = if has_offset {
+                        offset_xf * *transform
+                    } else {
+                        *transform
+                    };
+                    scene.set_transform(xf);
+                    scene.set_paint(PaintType::Solid(*color));
+                    scene.reset_paint_transform();
+                    scene.fill_blurred_rounded_rect(rect, *radius, *std_dev, false);
+                }
+            }
+        }
+    }
+
+    /// Replays all recorded display ops into `scene` and `resources` on a background thread.
+    pub fn replay_into(&self, scene: &mut Scene, resources: &mut vello_gpu::Resources) {
+        scene.reset_and_resize(self.width as u16, self.height as u16);
+        let mut path_scratch = BezPath::new();
+        Self::replay_ops(
+            &self.ops,
+            &self.glyphs,
+            &self.norm_coords,
+            scene,
+            resources,
+            &mut path_scratch,
+            (0.0, 0.0),
+        );
+        if scene.has_backdrop_filter() {
+            scene.prepend_backdrop_image(vello_gpu::FRAME_BACKDROP_TEXTURE);
+        }
+    }
+}
+
+/// Cached display-list slice for an unchanged DOM element subtree.
+#[cfg(feature = "gpu-wgpu")]
+struct CachedSubtree {
+    key: blitz_paint::SubtreeCacheKey,
+    backdrop: bool,
+    chunk: Arc<UiSubtreeChunk>,
+    images: Vec<(u32, u64, u32, u32)>,
+    canvas_textures: Vec<u32>,
+    backdrop_blur_rects: Vec<DirectGpuBackdropBlurRect>,
+    painted_rects: Vec<Rect>,
+    has_vello_backdrop_filter: bool,
+    subtree_fp: u64,
+}
+
+/// Fast deterministic integer hasher for `node_id` (`u64`) and image `id` (`u32`) tables in
+/// `SubtreeDisplayCache` and `DisplayListRecorder`, avoiding per-lookup SipHash overhead.
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Default)]
+struct FastIntHasher(u64);
+
+#[cfg(feature = "gpu-wgpu")]
+impl std::hash::Hasher for FastIntHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517cc1b727220a95).wrapping_add(u64::from(b));
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+#[cfg(feature = "gpu-wgpu")]
+type FastIntBuildHasher = std::hash::BuildHasherDefault<FastIntHasher>;
+
+#[cfg(feature = "gpu-wgpu")]
+fn empty_subtree_chunk() -> Arc<UiSubtreeChunk> {
+    static EMPTY: std::sync::OnceLock<Arc<UiSubtreeChunk>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| {
+        Arc::new(UiSubtreeChunk {
+            ops: Vec::new(),
+            glyphs: Vec::new(),
+            norm_coords: Vec::new(),
+        })
+    }))
+}
+
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Default)]
+struct RecorderScratch {
+    checkpoints: Vec<SubtreeCheckpoint>,
+    op_fps: Vec<u64>,
+    emitted_ids: std::collections::HashSet<u32, FastIntBuildHasher>,
+    painted_rects: Vec<Rect>,
+    layers: Vec<LayerKind>,
+    clip_stack: Vec<Option<Rect>>,
+}
+
+/// Persistent per-document cache of recorded element subtrees, keyed by `node_id` and
+/// validated by `SubtreeCacheKey` (`paint_version`, layout box, scroll, transform, clip).
+#[cfg(feature = "gpu-wgpu")]
+#[derive(Default)]
+pub struct SubtreeDisplayCache {
+    entries: std::collections::HashMap<u64, CachedSubtree, FastIntBuildHasher>,
+    /// Adaptive high-churn tracker: `node_id -> (last_paint_version, consecutive_changing_frames)`.
+    /// Subtrees whose `paint_version` changes every frame (e.g. `<body>`, `#ui`, `.hud`) skip
+    /// chunk splitting & cloning while churning and re-enable caching as soon as they stabilize.
+    churn: std::collections::HashMap<u64, (u64, u8), FastIntBuildHasher>,
+    scratch: RecorderScratch,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl SubtreeDisplayCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.churn.clear();
+    }
+}
+
+#[cfg(feature = "gpu-wgpu")]
+struct SubtreeCheckpoint {
+    ops_len: usize,
+    glyphs_len: usize,
+    coords_len: usize,
+    images_len: usize,
+    canvases_len: usize,
+    blur_len: usize,
+    painted_len: usize,
+    layers_len: usize,
+    op_fps_len: usize,
+    had_vello_backdrop: bool,
+}
+
+/// Lightweight main-thread `PaintScene` recorder that emits a `UiDisplayList` without running
+/// Vello CPU strip generation or glyph atlas preparation on the JS thread, reusing cached
+/// display-list slices for unchanged DOM subtrees.
+#[cfg(feature = "gpu-wgpu")]
+pub struct DisplayListRecorder<'a> {
+    cache: &'a mut DirectGpuImageCache,
+    subtree_cache: Option<&'a mut SubtreeDisplayCache>,
+    sub_doc_depth: u32,
+    checkpoints: Vec<SubtreeCheckpoint>,
+    width: u32,
+    height: u32,
+    ops: Vec<UiDisplayOp>,
+    op_fps: Vec<u64>,
+    glyphs: Vec<glifo::Glyph>,
+    norm_coords: Vec<NormalizedCoord>,
+    images: Vec<DirectGpuImage>,
+    emitted_ids: std::collections::HashSet<u32, FastIntBuildHasher>,
+    canvas_textures: Vec<u32>,
+    backdrop_blur_rects: Vec<DirectGpuBackdropBlurRect>,
+    painted_rects: Vec<Rect>,
+    painted_bounds: Option<Rect>,
+    layers: Vec<LayerKind>,
+    clip_stack: Vec<Option<Rect>>,
+    viewport_rect: Rect,
+    backdrop: bool,
+    has_vello_backdrop_filter: bool,
+    fingerprint: u64,
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl<'a> DisplayListRecorder<'a> {
+    pub fn new(
+        cache: &'a mut DirectGpuImageCache,
+        mut subtree_cache: Option<&'a mut SubtreeDisplayCache>,
+        width: u32,
+        height: u32,
+        backdrop: bool,
+    ) -> Self {
+        let mut fingerprint = 0xCBF29CE484222325u64;
+        fp_mix(&mut fingerprint, (u64::from(width) << 32) | u64::from(height));
+        fp_mix(&mut fingerprint, u64::from(backdrop));
+        let mut scratch = subtree_cache
+            .as_deref_mut()
+            .map(|sc| std::mem::take(&mut sc.scratch))
+            .unwrap_or_default();
+        scratch.checkpoints.clear();
+        scratch.op_fps.clear();
+        scratch.emitted_ids.clear();
+        scratch.painted_rects.clear();
+        scratch.layers.clear();
+        scratch.clip_stack.clear();
+        Self {
+            cache,
+            subtree_cache,
+            sub_doc_depth: 0,
+            checkpoints: scratch.checkpoints,
+            width,
+            height,
+            ops: Vec::with_capacity(128),
+            op_fps: scratch.op_fps,
+            glyphs: Vec::with_capacity(256),
+            norm_coords: Vec::new(),
+            images: Vec::new(),
+            emitted_ids: scratch.emitted_ids,
+            canvas_textures: Vec::new(),
+            backdrop_blur_rects: Vec::new(),
+            painted_rects: scratch.painted_rects,
+            painted_bounds: None,
+            layers: scratch.layers,
+            clip_stack: scratch.clip_stack,
+            viewport_rect: Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
+            backdrop,
+            has_vello_backdrop_filter: false,
+            fingerprint,
+        }
+    }
+
+    #[inline]
+    fn record_op_fp(&mut self, fp_before: u64) {
+        let delta = self.fingerprint ^ fp_before;
+        self.op_fps.push(delta);
+    }
+
+    pub fn finish(mut self) -> UiDisplayList {
+        while let Some(kind) = self.layers.pop() {
+            match kind {
+                LayerKind::Layer => self.ops.push(UiDisplayOp::PopLayer),
+                LayerKind::Clip => self.ops.push(UiDisplayOp::PopClip),
+            }
+        }
+        self.clip_stack.clear();
+        if self.has_vello_backdrop_filter {
+            fp_mix(&mut self.fingerprint, 0xBD01);
+        }
+        for br in &self.backdrop_blur_rects {
+            fp_mix(&mut self.fingerprint, 0xBD02);
+            for v in [
+                br.x0,
+                br.y0,
+                br.x1,
+                br.y1,
+                br.clip_x0,
+                br.clip_y0,
+                br.clip_x1,
+                br.clip_y1,
+                br.radii[0],
+                br.radii[1],
+                br.radii[2],
+                br.radii[3],
+                br.std_deviation,
+                br.opacity,
+            ] {
+                fp_mix(&mut self.fingerprint, u64::from(v.to_bits()));
+            }
+            for row in &br.color_matrix_rows {
+                for &v in row {
+                    fp_mix(&mut self.fingerprint, u64::from(v.to_bits()));
+                }
+            }
+        }
+        if let Some(sc) = self.subtree_cache {
+            sc.scratch = RecorderScratch {
+                checkpoints: self.checkpoints,
+                op_fps: self.op_fps,
+                emitted_ids: self.emitted_ids,
+                painted_rects: self.painted_rects,
+                layers: self.layers,
+                clip_stack: self.clip_stack,
+            };
+        }
+        UiDisplayList {
+            width: self.width,
+            height: self.height,
+            ops: self.ops,
+            glyphs: self.glyphs,
+            norm_coords: self.norm_coords,
+            has_vello_backdrop_filter: self.has_vello_backdrop_filter,
+            images: DirectGpuImages {
+                bitmaps: self.images,
+                canvas_textures: self.canvas_textures,
+                backdrop_blur_rects: self.backdrop_blur_rects,
+                fingerprint: self.fingerprint,
+            },
+        }
+    }
+
+    fn push_clip_entry(&mut self, entry: Option<Rect>) {
+        let next = match (self.current_ancestor_clip(), entry) {
+            (Some(cur), Some(r)) => Some(cur.intersect(r)),
+            _ => None,
+        };
+        self.clip_stack.push(next);
+    }
+
+    #[inline]
+    fn current_ancestor_clip(&self) -> Option<Rect> {
+        match self.clip_stack.last() {
+            Some(entry) => *entry,
+            None => Some(self.viewport_rect),
+        }
+    }
+
+    #[inline]
+    fn record_painted_bounds(&mut self, transform: Affine, local_bbox: Rect) {
+        if !self.backdrop || (local_bbox.width() <= 0.0 && local_bbox.height() <= 0.0) {
+            return;
+        }
+        let screen = transform_bbox(transform, local_bbox);
+        let clip = self.current_ancestor_clip().unwrap_or(self.viewport_rect);
+        let visible = screen.intersect(clip);
+        if visible.width() > 0.5 && visible.height() > 0.5 {
+            if let Some(last) = self.painted_rects.last() {
+                if last.x0 <= visible.x0
+                    && last.y0 <= visible.y0
+                    && last.x1 >= visible.x1
+                    && last.y1 >= visible.y1
+                {
+                    return;
+                }
+            }
+            self.painted_rects.push(visible);
+            self.painted_bounds = Some(match self.painted_bounds {
+                Some(b) => b.union(visible),
+                None => visible,
+            });
+        }
+    }
+
+    fn has_overlapping_prior_ui(&self, region: Rect) -> bool {
+        let Some(bounds) = self.painted_bounds else {
+            return false;
+        };
+        let b_inter = bounds.intersect(region);
+        if b_inter.width() <= 0.5 || b_inter.height() <= 0.5 {
+            return false;
+        }
+        self.painted_rects.iter().any(|prior| {
+            let inter = prior.intersect(region);
+            inter.width() > 0.5 && inter.height() > 0.5
+        })
+    }
+
+    fn try_decouple_backdrop_blur(
+        &mut self,
+        blend: BlendMode,
+        alpha: f32,
+        transform: Affine,
+        clip: &impl Shape,
+        filter: &Option<Arc<Filter>>,
+        backdrop_filter: &Filter,
+    ) -> bool {
+        if !self.backdrop || filter.is_some() || blend != BlendMode::default() || alpha <= 0.0 {
+            return false;
+        }
+        let Some(ancestor_clip) = self.current_ancestor_clip() else {
+            return false;
+        };
+        let Some((std_dev_local, color_matrix_rows)) =
+            extract_decoupled_backdrop_filter(backdrop_filter)
+        else {
+            return false;
+        };
+        let Some((local_rect, local_radii)) = extract_axis_aligned_rounded_rect(clip) else {
+            return false;
+        };
+        let Some((screen_rect, scale)) = transform_axis_aligned_rect(transform, local_rect) else {
+            return false;
+        };
+        let visible = screen_rect.intersect(ancestor_clip);
+        if visible.width() <= 0.5 || visible.height() <= 0.5 {
+            return true;
+        }
+        if self.has_overlapping_prior_ui(visible) {
+            return false;
+        }
+        let max_r = (0.5 * screen_rect.width().min(screen_rect.height())) as f32;
+        let radii = [
+            (local_radii[0] * scale).clamp(0.0, max_r),
+            (local_radii[1] * scale).clamp(0.0, max_r),
+            (local_radii[2] * scale).clamp(0.0, max_r),
+            (local_radii[3] * scale).clamp(0.0, max_r),
+        ];
+        self.backdrop_blur_rects.push(DirectGpuBackdropBlurRect {
+            x0: screen_rect.x0 as f32,
+            y0: screen_rect.y0 as f32,
+            x1: screen_rect.x1 as f32,
+            y1: screen_rect.y1 as f32,
+            clip_x0: visible.x0 as f32,
+            clip_y0: visible.y0 as f32,
+            clip_x1: visible.x1 as f32,
+            clip_y1: visible.y1 as f32,
+            radii,
+            std_deviation: (std_dev_local * scale).max(0.25),
+            opacity: alpha.clamp(0.0, 1.0),
+            color_matrix_rows,
+        });
+        true
+    }
+
+    fn paint_ref(&mut self, paint: PaintRef<'_>) -> PaintType {
+        match paint {
+            Paint::Solid(color) => PaintType::Solid(color),
+            Paint::Gradient(gradient) => PaintType::Gradient(gradient.clone()),
+            Paint::Image(image) => {
+                let src = image.image;
+                let key = src.data.id();
+                let (id_num, already_uploaded) = self.cache.resolve(key, src.width, src.height);
+                if self.emitted_ids.insert(id_num) {
+                    if already_uploaded {
+                        self.images.push(DirectGpuImage {
+                            id: id_num,
+                            blob_id: key,
+                            width: src.width,
+                            height: src.height,
+                            rgba: Vec::new(),
+                        });
+                    } else if let ImageSource::Pixmap(pixmap) =
+                        ImageSource::from_peniko_image_data(src)
+                    {
+                        self.images.push(DirectGpuImage {
+                            id: id_num,
+                            blob_id: key,
+                            width: src.width,
+                            height: src.height,
+                            rgba: pixmap.data_as_u8_slice().to_vec(),
+                        });
+                    } else {
+                        return PaintType::Solid(Color::TRANSPARENT);
+                    }
+                }
+                PaintType::Image(ImageBrush {
+                    image: ImageSource::external_texture(
+                        vello_common::TextureId(u64::from(id_num)),
+                        RectU16::new(0, 0, src.width as u16, src.height as u16),
+                        true,
+                    ),
+                    sampler: image.sampler,
+                })
+            }
+            Paint::Custom(custom) => {
+                let Some(texture) = custom.downcast_ref::<blitz_paint::CanvasTexture>() else {
+                    return PaintType::Solid(Color::TRANSPARENT);
+                };
+                let id = texture.id as u32;
+                if !self.canvas_textures.contains(&id) {
+                    self.canvas_textures.push(id);
+                }
+                PaintType::Image(ImageBrush {
+                    image: ImageSource::external_texture(
+                        vello_common::TextureId((1u64 << 32) | texture.id),
+                        RectU16::new(0, 0, texture.width as u16, texture.height as u16),
+                        true,
+                    ),
+                    sampler: Default::default(),
+                })
+            }
+            Paint::Resource(_) => PaintType::Solid(Color::TRANSPARENT),
+        }
+    }
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl blitz_paint::SubtreeCacheHook for DisplayListRecorder<'_> {
+    #[inline]
+    fn subtree_cache_enabled(&self) -> bool {
+        self.subtree_cache.is_some() && self.sub_doc_depth == 0
+    }
+
+    fn enter_sub_document(&mut self) {
+        self.sub_doc_depth = self.sub_doc_depth.saturating_add(1);
+    }
+
+    fn exit_sub_document(&mut self) {
+        self.sub_doc_depth = self.sub_doc_depth.saturating_sub(1);
+    }
+
+    fn try_replay_subtree(&mut self, key: &blitz_paint::SubtreeCacheKey) -> bool {
+        let Some(cache) = self.subtree_cache.as_deref_mut() else {
+            return false;
+        };
+        let Some(entry) = cache.entries.get(&key.node_id) else {
+            cache.misses = cache.misses.saturating_add(1);
+            return false;
+        };
+        let exact = entry.key == *key && entry.backdrop == self.backdrop;
+        let offset = if exact {
+            (0.0, 0.0)
+        } else {
+            let compatible_base = entry.backdrop == self.backdrop
+                && entry.key.paint_version == key.paint_version
+                && entry.key.layout_bits == key.layout_bits
+                && entry.key.scroll_bits == key.scroll_bits
+                && entry.key.transform_bits[0..4] == key.transform_bits[0..4]
+                && !entry.chunk.ops.is_empty()
+                && entry.backdrop_blur_rects.is_empty()
+                && !entry.has_vello_backdrop_filter;
+            if !compatible_base {
+                cache.misses = cache.misses.saturating_add(1);
+                return false;
+            }
+            let dx = f64::from_bits(key.transform_bits[4])
+                - f64::from_bits(entry.key.transform_bits[4]);
+            let dy = f64::from_bits(key.transform_bits[5])
+                - f64::from_bits(entry.key.transform_bits[5]);
+            if !dx.is_finite() || !dy.is_finite() {
+                cache.misses = cache.misses.saturating_add(1);
+                return false;
+            }
+            let old_clip = Rect::new(
+                f64::from_bits(entry.key.clip_bits[0]),
+                f64::from_bits(entry.key.clip_bits[1]),
+                f64::from_bits(entry.key.clip_bits[2]),
+                f64::from_bits(entry.key.clip_bits[3]),
+            );
+            let cur_clip = Rect::new(
+                f64::from_bits(key.clip_bits[0]),
+                f64::from_bits(key.clip_bits[1]),
+                f64::from_bits(key.clip_bits[2]),
+                f64::from_bits(key.clip_bits[3]),
+            );
+            let old_b = Rect::new(
+                f64::from_bits(entry.key.bounds_bits[0]),
+                f64::from_bits(entry.key.bounds_bits[1]),
+                f64::from_bits(entry.key.bounds_bits[2]),
+                f64::from_bits(entry.key.bounds_bits[3]),
+            );
+            let cur_b = Rect::new(
+                f64::from_bits(key.bounds_bits[0]),
+                f64::from_bits(key.bounds_bits[1]),
+                f64::from_bits(key.bounds_bits[2]),
+                f64::from_bits(key.bounds_bits[3]),
+            );
+            let old_unclipped = old_b.x0 >= old_clip.x0
+                && old_b.y0 >= old_clip.y0
+                && old_b.x1 <= old_clip.x1
+                && old_b.y1 <= old_clip.y1;
+            let cur_unclipped = cur_b.x0 >= cur_clip.x0
+                && cur_b.y0 >= cur_clip.y0
+                && cur_b.x1 <= cur_clip.x1
+                && cur_b.y1 <= cur_clip.y1;
+            let bounds_shifted = (old_b.x0 + dx - cur_b.x0).abs() <= 1e-3
+                && (old_b.y0 + dy - cur_b.y0).abs() <= 1e-3
+                && (old_b.x1 + dx - cur_b.x1).abs() <= 1e-3
+                && (old_b.y1 + dy - cur_b.y1).abs() <= 1e-3;
+            if !(old_unclipped && cur_unclipped && bounds_shifted) {
+                cache.misses = cache.misses.saturating_add(1);
+                return false;
+            }
+            (dx, dy)
+        };
+        // Respect CSS Filter Effects overlap rule: if a prior UI primitive now overlaps
+        // any cached decoupled backdrop-blur rect, fall back to a fresh paint.
+        if !entry.backdrop_blur_rects.is_empty() && !self.painted_rects.is_empty() {
+            if let Some(bounds) = self.painted_bounds {
+                for br in &entry.backdrop_blur_rects {
+                    let region = Rect::new(
+                        f64::from(br.clip_x0),
+                        f64::from(br.clip_y0),
+                        f64::from(br.clip_x1),
+                        f64::from(br.clip_y1),
+                    );
+                    let b_inter = bounds.intersect(region);
+                    if b_inter.width() > 0.5
+                        && b_inter.height() > 0.5
+                        && self.painted_rects.iter().any(|prior| {
+                            let inter = prior.intersect(region);
+                            inter.width() > 0.5 && inter.height() > 0.5
+                        })
+                    {
+                        cache.misses = cache.misses.saturating_add(1);
+                        return false;
+                    }
+                }
+            }
+        }
+        cache.hits = cache.hits.saturating_add(1);
+        if !entry.chunk.ops.is_empty() {
+            self.ops
+                .push(UiDisplayOp::SubtreeChunk(Arc::clone(&entry.chunk), offset));
+        }
+        for &(id, blob_id, width, height) in &entry.images {
+            if self.emitted_ids.insert(id) {
+                self.images.push(DirectGpuImage {
+                    id,
+                    blob_id,
+                    width,
+                    height,
+                    rgba: Vec::new(),
+                });
+            }
+        }
+        for &cid in &entry.canvas_textures {
+            if !self.canvas_textures.contains(&cid) {
+                self.canvas_textures.push(cid);
+            }
+        }
+        self.backdrop_blur_rects
+            .extend_from_slice(&entry.backdrop_blur_rects);
+        if self.backdrop {
+            let off_vec = vello_common::kurbo::Vec2::new(offset.0, offset.1);
+            if offset.0 == 0.0 && offset.1 == 0.0 {
+                for &r in &entry.painted_rects {
+                    self.painted_bounds = Some(match self.painted_bounds {
+                        Some(b) => b.union(r),
+                        None => r,
+                    });
+                }
+                self.painted_rects.extend_from_slice(&entry.painted_rects);
+            } else {
+                for &r in &entry.painted_rects {
+                    let sr = r + off_vec;
+                    self.painted_bounds = Some(match self.painted_bounds {
+                        Some(b) => b.union(sr),
+                        None => sr,
+                    });
+                    self.painted_rects.push(sr);
+                }
+            }
+        }
+        self.has_vello_backdrop_filter |= entry.has_vello_backdrop_filter;
+        let mut fp = entry.subtree_fp;
+        if offset.0 != 0.0 || offset.1 != 0.0 {
+            fp_mix(&mut fp, offset.0.to_bits());
+            fp_mix(&mut fp, offset.1.to_bits());
+        }
+        fp_mix(&mut self.fingerprint, fp);
+        self.op_fps.push(fp);
+        true
+    }
+
+    fn begin_subtree(&mut self) -> usize {
+        let idx = self.checkpoints.len();
+        self.checkpoints.push(SubtreeCheckpoint {
+            ops_len: self.ops.len(),
+            glyphs_len: self.glyphs.len(),
+            coords_len: self.norm_coords.len(),
+            images_len: self.images.len(),
+            canvases_len: self.canvas_textures.len(),
+            blur_len: self.backdrop_blur_rects.len(),
+            painted_len: self.painted_rects.len(),
+            layers_len: self.layers.len(),
+            op_fps_len: self.op_fps.len(),
+            had_vello_backdrop: self.has_vello_backdrop_filter,
+        });
+        idx
+    }
+
+    fn end_subtree(&mut self, checkpoint: usize, key: blitz_paint::SubtreeCacheKey) {
+        let Some(cp) = self.checkpoints.pop() else {
+            return;
+        };
+        debug_assert_eq!(self.checkpoints.len(), checkpoint);
+        if self.layers.len() != cp.layers_len {
+            return;
+        }
+        let Some(cache) = self.subtree_cache.as_deref_mut() else {
+            return;
+        };
+        let skip_store = {
+            let entry = cache.churn.entry(key.node_id).or_insert((key.paint_version, 0));
+            if entry.0 != key.paint_version {
+                entry.0 = key.paint_version;
+                entry.1 = entry.1.saturating_add(1);
+                entry.1 >= 2
+            } else {
+                entry.1 = 0;
+                false
+            }
+        };
+        if skip_store {
+            cache.entries.remove(&key.node_id);
+            return;
+        }
+        let blur_slice = &self.backdrop_blur_rects[cp.blur_len..];
+        let chunk = if self.ops.len() == cp.ops_len {
+            empty_subtree_chunk()
+        } else {
+            // Move recorded ops/glyphs/coords into an immutable Arc chunk (zero clone even on miss!)
+            // and replace the slice in `self.ops` with a single O(1) `SubtreeChunk` pointer.
+            let glyph_base = cp.glyphs_len as u32;
+            let coord_base = cp.coords_len as u32;
+            let mut ops = self.ops.split_off(cp.ops_len);
+            for op in &mut ops {
+                if let UiDisplayOp::DrawGlyphs {
+                    coords_start,
+                    glyphs_start,
+                    ..
+                } = op
+                {
+                    *coords_start -= coord_base;
+                    *glyphs_start -= glyph_base;
+                }
+            }
+            let glyphs = self.glyphs.split_off(cp.glyphs_len);
+            let norm_coords = self.norm_coords.split_off(cp.coords_len);
+            let chunk = Arc::new(UiSubtreeChunk {
+                ops,
+                glyphs,
+                norm_coords,
+            });
+            self.ops
+                .push(UiDisplayOp::SubtreeChunk(Arc::clone(&chunk), (0.0, 0.0)));
+            chunk
+        };
+        let mut subtree_fp = 0x9E3779B97F4A7C15u64;
+        for &delta in &self.op_fps[cp.op_fps_len..] {
+            fp_mix(&mut subtree_fp, delta);
+        }
+        let images = self.images[cp.images_len..]
+            .iter()
+            .map(|im| (im.id, im.blob_id, im.width, im.height))
+            .collect();
+        if cache.entries.len() >= 2048 && !cache.entries.contains_key(&key.node_id) {
+            cache.entries.clear();
+        }
+        cache.entries.insert(
+            key.node_id,
+            CachedSubtree {
+                key,
+                backdrop: self.backdrop,
+                chunk,
+                images,
+                canvas_textures: self.canvas_textures[cp.canvases_len..].to_vec(),
+                backdrop_blur_rects: blur_slice.to_vec(),
+                painted_rects: self.painted_rects[cp.painted_len..].to_vec(),
+                has_vello_backdrop_filter: self.has_vello_backdrop_filter && !cp.had_vello_backdrop,
+                subtree_fp,
+            },
+        );
+    }
+}
+
+#[cfg(feature = "gpu-wgpu")]
+impl RenderContext for DisplayListRecorder<'_> {}
+
+#[cfg(feature = "gpu-wgpu")]
+impl PaintScene for DisplayListRecorder<'_> {
+    fn reset(&mut self) {
+        self.ops.clear();
+        self.op_fps.clear();
+        self.glyphs.clear();
+        self.norm_coords.clear();
+        self.layers.clear();
+        self.clip_stack.clear();
+        self.backdrop_blur_rects.clear();
+        self.painted_rects.clear();
+        self.painted_bounds = None;
+        self.has_vello_backdrop_filter = false;
+    }
+
+    fn push_layer(
+        &mut self,
+        fill: Fill,
+        blend: impl Into<BlendMode>,
+        alpha: f32,
+        transform: Affine,
+        clip: &impl Shape,
+        filter: Option<Arc<Filter>>,
+        backdrop_filter: Option<Arc<Filter>>,
+    ) {
+        let fp_before = self.fingerprint;
+        let blend: BlendMode = blend.into();
+        fp_mix(&mut self.fingerprint, 0x01);
+        fp_mix(&mut self.fingerprint, u64::from(alpha.to_bits()));
+        fp_affine(&mut self.fingerprint, transform);
+        fp_rect(&mut self.fingerprint, clip.bounding_box());
+        if filter.is_some() {
+            fp_mix(&mut self.fingerprint, 0xF1);
+        }
+        let decoupled = backdrop_filter.as_deref().is_some_and(|bf| {
+            self.try_decouple_backdrop_blur(blend, alpha, transform, clip, &filter, bf)
+        });
+        let clip_entry = extract_axis_aligned_clip_rect(transform, clip);
+        let recorded_clip = RecordedShape::from_shape(clip);
+        if decoupled {
+            if alpha < 1.0 {
+                self.ops.push(UiDisplayOp::PushLayer {
+                    fill,
+                    blend,
+                    alpha,
+                    transform,
+                    clip: recorded_clip,
+                    filter: None,
+                    backdrop: None,
+                });
+                self.layers.push(LayerKind::Layer);
+            } else {
+                self.ops.push(UiDisplayOp::PushClip {
+                    fill,
+                    transform,
+                    clip: recorded_clip,
+                });
+                self.layers.push(LayerKind::Clip);
+            }
+            self.record_op_fp(fp_before);
+            self.push_clip_entry(clip_entry);
+            return;
+        }
+        let vello_filter = filter
+            .as_deref()
+            .and_then(|f| convert_filter(f).ok().flatten());
+        let backdrop = if self.backdrop {
+            backdrop_filter
+                .as_deref()
+                .and_then(|f| convert_filter(f).ok().flatten())
+        } else {
+            None
+        };
+        if backdrop.is_some() {
+            self.has_vello_backdrop_filter = true;
+        }
+        self.ops.push(UiDisplayOp::PushLayer {
+            fill,
+            blend,
+            alpha,
+            transform,
+            clip: recorded_clip,
+            filter: vello_filter,
+            backdrop,
+        });
+        self.record_op_fp(fp_before);
+        self.layers.push(LayerKind::Layer);
+        self.push_clip_entry(clip_entry);
+    }
+
+    fn push_clip_layer(&mut self, fill: Fill, transform: Affine, clip: &impl Shape) {
+        let fp_before = self.fingerprint;
+        fp_mix(&mut self.fingerprint, 0x02);
+        fp_affine(&mut self.fingerprint, transform);
+        fp_rect(&mut self.fingerprint, clip.bounding_box());
+        let clip_entry = extract_axis_aligned_clip_rect(transform, clip);
+        self.ops.push(UiDisplayOp::PushClip {
+            fill,
+            transform,
+            clip: RecordedShape::from_shape(clip),
+        });
+        self.record_op_fp(fp_before);
+        self.layers.push(LayerKind::Clip);
+        self.push_clip_entry(clip_entry);
+    }
+
+    fn pop_layer(&mut self) {
+        let fp_before = self.fingerprint;
+        fp_mix(&mut self.fingerprint, 0x03);
+        let _ = self.clip_stack.pop();
+        match self.layers.pop() {
+            Some(LayerKind::Layer) => self.ops.push(UiDisplayOp::PopLayer),
+            Some(LayerKind::Clip) => self.ops.push(UiDisplayOp::PopClip),
+            None => {}
+        }
+        self.record_op_fp(fp_before);
+    }
+
+    fn stroke<'a>(
+        &mut self,
+        style: &Stroke,
+        transform: Affine,
+        paint: impl Into<PaintRef<'a>>,
+        brush_transform: Option<Affine>,
+        shape: &impl Shape,
+    ) {
+        let fp_before = self.fingerprint;
+        let p = paint.into();
+        fp_mix(&mut self.fingerprint, 0x04);
+        fp_mix(&mut self.fingerprint, style.width.to_bits());
+        fp_affine(&mut self.fingerprint, transform);
+        fp_paint_ref(&mut self.fingerprint, &p);
+        if let Some(bt) = brush_transform {
+            fp_affine(&mut self.fingerprint, bt);
+        }
+        let shape_bbox = shape.bounding_box();
+        fp_rect(&mut self.fingerprint, shape_bbox);
+        if paint_ref_is_visible(&p) && style.width > 0.0 {
+            let pad = 0.5 * style.width;
+            self.record_painted_bounds(transform, shape_bbox.inflate(pad, pad));
+        }
+        let paint = self.paint_ref(p);
+        self.ops.push(UiDisplayOp::Stroke {
+            style: style.clone(),
+            transform,
+            paint,
+            brush_transform,
+            shape: RecordedShape::from_shape(shape),
+        });
+        self.record_op_fp(fp_before);
+    }
+
+    fn fill<'a>(
+        &mut self,
+        fill: Fill,
+        transform: Affine,
+        paint: impl Into<PaintRef<'a>>,
+        brush_transform: Option<Affine>,
+        shape: &impl Shape,
+    ) {
+        let fp_before = self.fingerprint;
+        let p = paint.into();
+        fp_mix(&mut self.fingerprint, 0x05);
+        fp_affine(&mut self.fingerprint, transform);
+        fp_paint_ref(&mut self.fingerprint, &p);
+        if let Some(bt) = brush_transform {
+            fp_affine(&mut self.fingerprint, bt);
+        }
+        let shape_bbox = shape.bounding_box();
+        fp_rect(&mut self.fingerprint, shape_bbox);
+        if paint_ref_is_visible(&p) {
+            self.record_painted_bounds(transform, shape_bbox);
+        }
+        let paint = self.paint_ref(p);
+        self.ops.push(UiDisplayOp::Fill {
+            fill,
+            transform,
+            paint,
+            brush_transform,
+            shape: RecordedShape::from_shape(shape),
+        });
+        self.record_op_fp(fp_before);
+    }
+
+    fn draw_glyphs<'a, 's: 'a>(
+        &'a mut self,
+        font: &'a FontData,
+        font_size: f32,
+        hint: bool,
+        normalized_coords: &'a [NormalizedCoord],
+        embolden: vello_common::kurbo::Vec2,
+        style: impl Into<StyleRef<'a>>,
+        paint: impl Into<PaintRef<'a>>,
+        brush_alpha: f32,
+        transform: Affine,
+        glyph_transform: Option<Affine>,
+        glyphs: impl Iterator<Item = Glyph> + Clone,
+    ) {
+        let fp_before = self.fingerprint;
+        let p = paint.into();
+        fp_mix(&mut self.fingerprint, 0x06);
+        fp_mix(&mut self.fingerprint, font.data.id());
+        fp_mix(&mut self.fingerprint, u64::from(font_size.to_bits()));
+        fp_mix(&mut self.fingerprint, u64::from(brush_alpha.to_bits()));
+        fp_affine(&mut self.fingerprint, transform);
+        fp_paint_ref(&mut self.fingerprint, &p);
+        if let Some(gt) = glyph_transform {
+            fp_affine(&mut self.fingerprint, gt);
+        }
+        let mut gx0 = f64::INFINITY;
+        let mut gy0 = f64::INFINITY;
+        let mut gx1 = f64::NEG_INFINITY;
+        let mut gy1 = f64::NEG_INFINITY;
+        let font_size_f64 = f64::from(font_size);
+        let descender = font_size_f64 * 0.35;
+        let glyphs_start = self.glyphs.len() as u32;
+        for g in glyphs {
+            fp_mix(&mut self.fingerprint, u64::from(g.id));
+            fp_mix(
+                &mut self.fingerprint,
+                (u64::from(g.x.to_bits()) << 32) | u64::from(g.y.to_bits()),
+            );
+            let gx = f64::from(g.x);
+            let gy = f64::from(g.y);
+            gx0 = gx0.min(gx);
+            gy0 = gy0.min(gy - font_size_f64);
+            gx1 = gx1.max(gx + font_size_f64);
+            gy1 = gy1.max(gy + descender);
+            self.glyphs.push(glifo::Glyph {
+                id: g.id,
+                x: g.x,
+                y: g.y,
+            });
+        }
+        let glyphs_len = (self.glyphs.len() as u32) - glyphs_start;
+        if brush_alpha > 0.0 && paint_ref_is_visible(&p) && gx0.is_finite() {
+            self.record_painted_bounds(transform, Rect::new(gx0, gy0, gx1, gy1));
+        }
+        let coords_start = self.norm_coords.len() as u32;
+        self.norm_coords.extend_from_slice(normalized_coords);
+        let coords_len = (self.norm_coords.len() as u32) - coords_start;
+        let paint = self.paint_ref(p);
+        let style = match style.into() {
+            StyleRef::Fill(fill) => RecordedGlyphStyle::Fill(fill),
+            StyleRef::Stroke(stroke) => RecordedGlyphStyle::Stroke(stroke.clone()),
+        };
+        self.ops.push(UiDisplayOp::DrawGlyphs {
+            font: font.clone(),
+            font_size,
+            hint,
+            coords_start,
+            coords_len,
+            embolden,
+            style,
+            paint,
+            brush_alpha,
+            transform,
+            glyph_transform,
+            glyphs_start,
+            glyphs_len,
+        });
+        self.record_op_fp(fp_before);
+    }
+
+    fn draw_box_shadow(
+        &mut self,
+        transform: Affine,
+        rect: Rect,
+        color: Color,
+        radius: f64,
+        std_dev: f64,
+    ) {
+        let fp_before = self.fingerprint;
+        fp_mix(&mut self.fingerprint, 0x07);
+        fp_affine(&mut self.fingerprint, transform);
+        fp_rect(&mut self.fingerprint, rect);
+        for ch in color.components {
+            fp_mix(&mut self.fingerprint, u64::from(ch.to_bits()));
+        }
+        fp_mix(&mut self.fingerprint, radius.to_bits());
+        fp_mix(&mut self.fingerprint, std_dev.to_bits());
+        if color.components[3] > 0.0 {
+            let pad = (std_dev * 3.0).max(0.0);
+            self.record_painted_bounds(transform, rect.inflate(pad, pad));
+        }
+        self.ops.push(UiDisplayOp::BoxShadow {
+            transform,
+            rect,
+            color,
+            radius: radius as f32,
+            std_dev: std_dev as f32,
+        });
+        self.record_op_fp(fp_before);
     }
 }
 
@@ -1485,10 +2928,12 @@ mod tests {
     fn direct_gpu_painter_preserves_blend_mode_for_css_mask_image() {
         let mut scene = Scene::new(120, 40);
         let mut layers = Vec::new();
+        let mut path_scratch = vello_common::kurbo::BezPath::new();
         let rect = Rect::new(0.0, 0.0, 120.0, 28.0);
         push_direct_gpu_layer(
             &mut scene,
             &mut layers,
+            &mut path_scratch,
             Fill::NonZero,
             BlendMode::default(),
             1.0,
@@ -1502,6 +2947,7 @@ mod tests {
         push_direct_gpu_layer(
             &mut scene,
             &mut layers,
+            &mut path_scratch,
             Fill::NonZero,
             BlendMode::from(vello_common::peniko::Compose::DestIn),
             1.0,

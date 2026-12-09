@@ -129,9 +129,6 @@ export type RenderWorkerInput =
       | 'build'
       | 'outputColorSpace'
       | 'renderBackend'
-      | 'pipelineLibrary'
-      | 'backgroundPipelineLibrary'
-      | 'backgroundPipelineLibraryConcurrency'
       | 'viewportHitWarmup'
       | 'dynamicGeometryMeshBudgetBytes'
       | 'staticShadowBudgetBytes'
@@ -148,7 +145,7 @@ export type RenderWorkerInput =
       readonly taskPort?: MessagePort;
       readonly worldIdentity: string;
       readonly rhiCapture?: boolean;
-      readonly gpuStub?: import('@forgeax/engine-rhi-webgpu').WebGpuStubProfile;
+      readonly gpuStub?: import('./webgpu-stub').WebGpuStubProfile;
       readonly gpuPassTiming?: GpuPassTimingOptions;
       /** Default-off receipt-owned CPU shadow workload, without additional GPU operations. */
       readonly shadowWorkload?: boolean;
@@ -189,15 +186,6 @@ export type RenderWorkerInput =
   | { readonly kind: 'bounds'; readonly requestId: number; readonly entity: number }
   | {
       readonly kind: 'inspect';
-      readonly pipelineLibrary?: boolean;
-      readonly pipelineLibraryCollection?: boolean;
-      readonly pipelineLibraryLimits?: NonNullable<
-        NonNullable<
-          Parameters<import('@forgeax/engine-render').Renderer['inspect']>[0]
-        >['pipelineLibraryLimits']
-      >;
-      readonly pipelineLibraryRequestedOnly?: boolean;
-      readonly runtimeRequests?: boolean;
       readonly fields?: readonly (keyof RenderInspection)[];
       readonly requestId: number;
       readonly identity: RenderPublicationIdentity;
@@ -281,6 +269,7 @@ export type RenderWorkerOutput =
       readonly deviceGeneration: number;
       readonly capabilities: import('@forgeax/engine-rhi').RhiCaps;
       readonly limits?: Readonly<Record<string, number>>;
+      readonly gi?: import('@forgeax/engine-render').GiDiagnostics;
     }
   | {
       readonly kind: 'scene-index-demand';
@@ -305,6 +294,7 @@ export type RenderWorkerOutput =
       readonly featureTextureReadbackError?: SerializedRenderError;
       readonly gpuPassTiming?: GpuPassTimingObservation;
       readonly meshConsumption?: CompletedMeshConsumption;
+      readonly gi?: import('@forgeax/engine-render').GiDiagnostics;
     }
   | {
       /** Receipt timing, posted when its readback resolves, after the frame's completion. */

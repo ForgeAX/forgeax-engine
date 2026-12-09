@@ -573,6 +573,39 @@ transport failure. The message labels both attempted backends. Missing WebGPU
 alone does not establish that a WebView cannot run the game. Verify the actual
 host with both backend paths, completed frames, and pixel readback.
 
+The Runtime-selected WebGL2 backend has two executors for the same physical
+command stream. `webgl2Executor: 'wgpu-wasm'` (default) replays it inside
+`wgpu-wasm` in one crossing per frame. `webgl2Executor: 'rhi'` replays it through
+RHI calls. An injected RHI, submit or frame-boundary instrumentation, and timestamp
+timing on a device that supports it keep the RHI executor, because their owners
+observe RHI calls. `KernelRuntimeRenderer.kernelBackendKind` reports the executor
+that actually runs; state it with any WebGL2 profile or capture. The `wgpu-wasm`
+executor has no external-pipeline or light-function binding, no per-frame
+`texture_external` slot resolver, and no RHI Debug capture; select
+`webgl2Executor: 'rhi'` for light-function atlases, `texture_external` material
+slots, or a capture. `webgl2-kernel-executor.browser.test.ts` holds both executors
+to the same canvas pixels on a moving shadowed scene, and
+`webgl2-kernel-executor-resources.browser.test.ts` covers imported external
+textures and in-place index updates on both.
+
+A browser canvas (`HTMLCanvasElement`, or the `OffscreenCanvas` a Worker presents
+to) defaults to `deviceOwner: 'kernel'`: the in-WASM Rust kernel creates the device on
+WebGPU or WebGL2 and presents to the canvas itself, as the native kernel does for its
+window. That renderer has no `RhiDevice` (`KernelRuntimeRenderer.device` is absent).
+It reports device loss, presents Display P3, imports video sources, returns device
+validation errors from the frame that raised them and, on WebGPU, exposes
+`nativeDevice()` and imports a caller `GPUTexture`. A `texture_external` slot samples the
+kernel's copy of its source as an ordinary 2D texture. IES profiles, cooked cookies and
+light-function atlases are kernel resources baked by an ordinary graph pass. `gpuPassTiming`
+times each executed pass with the kernel's own timestamp queries, and `inspect().capabilities`
+reports the kernel's device. Two inputs
+stay at their fallback there: a cookie without a cooked mip chain is identity, and a
+light function with a `texture_external` parameter uses its disabled brightness.
+`deviceOwner: 'rhi'`, an injected `rhi`, `rhiInstrumentation` or
+`webgl2Executor: 'rhi'` selects the route where an `RhiDevice` is created and lent to
+the kernel. `kernel-owned-device.browser.test.ts` holds the kernel-owned device to the
+RHI executor's canvas pixels on both backends.
+
 Always diagnose the final structured error rather than matching the word
 “WebGPU”. Inspect `.code`, `.expected`, `.hint`, and nested backend causes. Asset,
 shader, Pack, permission-policy, and application bootstrap failures belong to

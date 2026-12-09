@@ -40,12 +40,6 @@ export { captureAssetPublication } from './capture-publication.js';
 export * from './catalog-source.js';
 // ─── Runtime image byte decoder (tweak-20260714 M1) ──────────────────────────
 export { decodeImageBytes } from './decode-image-bytes.js';
-// ─── Dynamic per-frame texture store ────────────────────────────────────────
-export {
-  adaptDynamicTextureDevice,
-  type DynamicTextureDevice,
-  DynamicTextureStore,
-} from './dynamic-texture-store.js';
 // ─── Asset cluster error model (closed union + classes) ─────────────────────
 export type {
   AssetRuntimeError,
@@ -105,22 +99,6 @@ export {
   sameMaterialContext,
   selectMaterialPassProgram,
 } from './material/runtime-shader.js';
-// ─── Mipmap generation helpers ──────────────────────────────────────────────
-export {
-  blitMipmapsSync,
-  canEncodeMipmapLevel,
-  configureNativeMipmapCompiler,
-  encodeMipmapLevel,
-  encodeMipmaps,
-  getOrCreateMipmapPipeline,
-  type MipmapEncoderWork,
-  type MipmapShaderModuleFactory,
-  type MipmapTextureDescriptor,
-  mipmapCacheSize,
-  mipmapTemporaryByteLength,
-  type NativeMipmapShaderCompiler,
-  prepareMipmaps,
-} from './mipmap-generator.js';
 // ─── Register-time payload validation ───────────────────────────────────────
 export { type TilesetValidateOptions, validateTilesetPayload } from './payload-validate.js';
 export { assetDecoderPlugin, assetsPlugin } from './plugin.js';

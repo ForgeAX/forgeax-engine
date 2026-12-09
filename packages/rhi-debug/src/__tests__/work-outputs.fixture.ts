@@ -1,5 +1,4 @@
 import type { RhiComputePipelineOps } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import {
   attachRecorder,
@@ -10,6 +9,7 @@ import {
   readbackImage,
 } from '../index';
 import type { Tape } from '../protocol/types';
+import * as webgpu from '../webgpu-adapter/index';
 
 const BUFFER = { COPY_SRC: 0x04, COPY_DST: 0x08, UNIFORM: 0x40, STORAGE: 0x80 };
 const TEXTURE = {

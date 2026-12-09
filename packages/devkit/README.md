@@ -134,7 +134,7 @@ For browser/Tauri platform integrations, author an HTML head fragment and pass `
 
 Browser builds keep the `index.html` entry chunk named `assets/index-*.js`, including asynchronous startup. Internal host and Engine groups retain `engine-*` names and their existing module membership. Platform integrations identify the page entry from HTML; no post-build rename or forwarding module is needed.
 
-`forgeax project check` also dry-cooks authored `*.pack.json` material, texture-generator, particle-effect, cloud-material and cloud-material-instance entries with the real producers, offline, so a mistake such as a `texture2d` parameter type fails with the pack, key and owner hint (`project-assets-invalid`) instead of after a full dev start. `*.pack.ts` packs are reported as skipped. `forgeax asset guid <packageId> <key> [--json]` prints the asset GUID derived for a pack key (UUIDv5 over the package id and key), the same value the cook assigns.
+`forgeax project check` also dry-cooks authored `*.pack.json` material, texture-generator, particle-effect, cloud-material and cloud-material-instance entries with the real producers, offline, so a mistake such as a `texture2d` parameter type fails with the pack, key and owner hint (`project-assets-invalid`) instead of after a full dev start. `*.pack.ts` scene outputs are also validated against built-in and declared `sceneComponents` schemas; non-scene `*.pack.ts` packs that require build-host cookers or plugins are reported in `skipped`. `forgeax asset guid <packageId> <key> [--json]` prints the asset GUID derived for a pack key (UUIDv5 over the package id and key), the same value the cook assigns.
 
 Dev and build provide cloud cookers by default. A cloud Pack supplies its authored
 source and a sibling WGSL file for a program model; DevKit supplies compiler
@@ -1524,8 +1524,8 @@ project.
 `forgeax project package` rebuilds with relative URLs, verifies the complete `forgeax-dist.json` closure,
 and emits a deterministic Web ZIP plus an adjacent SHA-256 file. The archive contains the bundled
 Engine JavaScript/WASM runtime and game assets at its root for HTTPS static or HTML-game hosting;
-it also attaches the project documents `README.md` and `docs/feedback.md` unchanged at those same
-ZIP paths. Both documents are required, so an incomplete game archive fails before the build starts.
+it also attaches `README.md` (and `docs/feedback.md` if present) unchanged at those same
+ZIP paths. `README.md` is required, so a Web ZIP build fails before starting if it is missing.
 It does not contain other author source, `node_modules`, or a local development server. Use
 `forgeax project preview` for local HTTP acceptance. Opening the archived `index.html` through `file://` is
 unsupported.
@@ -1579,11 +1579,11 @@ interfaces, remove variants or require knowledge of the player's device.
 
 #### Compressed delivery documents
 
-Browser build `dist/`, Web ZIP and single HTML store the Catalog, shader manifest, pipeline library and every Pack document
+Browser build `dist/`, Web ZIP and single HTML store the Catalog, shader manifest and every Pack document
 as one zstd frame under its unchanged file name and URL, so any static host serves them
 small without content negotiation. The runtime recognizes the zstd magic bytes where it
 reads these documents from a platform `Response` (Catalog and Pack reads, the
-`ShaderRegistry` manifest fetch, the generated host's pipeline library) and decodes
+`ShaderRegistry` manifest fetch) and decodes
 them before parsing; plain JSON reads unchanged, and a custom `PackageFetcher` keeps
 owning its transport encoding. `forgeax-dist.json` records the stored bytes and hashes.
 `--compress=false` restores plain JSON in either Player format. Single HTML retains the
@@ -1595,7 +1595,7 @@ leaves derived output unverified and must be repaired through the producer and r
 | Web ZIP path | Owner | Purpose |
 |:--|:--|:--|
 | `README.md` | Game project | Human-facing game overview and run instructions |
-| `docs/feedback.md` | Game project | Development issues and Engine/SDK feedback carried with the release |
+| `docs/feedback.md` | Game project (optional) | Optional development notes or feedback, included when present |
 | `index.html`, `forgeax-dist.json`, and declared dist artifacts | DevKit build | Browser runtime and cooked game closure |
 
 `single-html` remains a separate self-contained-file format; the document attachment contract applies
@@ -3318,63 +3318,6 @@ use the backend's current public owner. View operations similarly appear as
 `forgeax view workspace pack reveal` and `forgeax view workspace summary get`.
 Use `--input` for the operation argument object. Stopped or unreachable backends
 leave offline built-ins discoverable; reading help never starts a backend.
-
-## Collect and prepare gameplay pipelines
-
-Run the real gameplay/settings routes through a live dev instance, read its current
-revision with `forgeax dev status --json`, then export the observed device library:
-
-```sh
-forgeax dev pipelines export --revision <revision> --output assets/pipeline-library.json --json
-```
-
-The command uses the existing revision-fenced live inspection channel and writes JSON
-recipes plus an adjacent `.receipt.json` containing source revision, digest, size, frame
-and compilation counters. Missing coverage and failed exports are explicit. Export
-outside a performance timing window because shader text serialization is diagnostic work.
-`dev pipelines export --limits '{"outputBytes":536870912,"temporaryBytes":4294967296,"entries":65536}'`
-changes only that action's finite policy; the receipt records the actual Renderer
-policy. Failure publishes no partial graph and may be retried. Export describes the
-retained live graph; whole-route collection must hold its dependencies throughout
-the route. A final device cache snapshot is not historical coverage.
-
-A session that starts with an installed library compiles every recipe in it, so a
-plain export on top of that library lists them again whether or not the running
-build still asks for them. `dev pipelines export --requested-only` lists only the
-recipes a renderer asked this device for, through pipeline creation or library
-selection; recipes compiled solely by preparation are left out together with
-the shader sources and layouts only they reference. The receipt records the choice
-as `selection`. The default export is unchanged.
-
-Read that JSON in the project's build-root plugin and provide it as
-`devkitAppOptions.pipelineLibrary`. The generated host emits a separate URL asset, loads
-it before `createApp`, and carries it through either execution placement. Renderer
-readiness awaits native asynchronous preparation. Inspect `pipelineLibrary` after loading
-and gameplay to compare prepared work with newly encountered pipelines.
-`devkitAppOptions.backgroundPipelineLibrary` is emitted as a separate
-`background-pipeline-library.json` URL asset. Its fetch starts before the blocking library
-fetch, a load failure only logs a warning, and the renderer compiles it after readiness
-without blocking startup; observe `pipelineLibrary.backgroundWarmup`. The optional
-`backgroundPipelineLibraryConcurrency` integer (1..4) sets how many native requests of that
-background lane stay outstanding; omission keeps the hardware-based default, and a value
-outside that range fails the build configuration instead of being clamped. See the
-[WebGPU library contract](../rhi-webgpu/README.md#device-pipeline-library) for invalidation,
-device compatibility, memory limits and driver-cache constraints.
-
-During cooking, DevKit canonicalizes exact recipe identities even when the input
-already contains `computeEntryModules`: shader source, sorted binding layouts,
-expanded pipeline layouts, entries, constants and all explicit render state.
-Top-level diagnostic labels do not split identity; first occurrence order and
-labels are retained. Dependency indices are rewritten and original-source compute
-entry aliases remain available for later ordinary requests. Distinct variants and
-unique dependency rows are retained, including rows no retained recipe references,
-except dependencies owned by the completed startup library that the remaining
-background recipes and source-entry aliases no longer reference. Those dependencies
-are omitted from the background output and every remaining index is rewritten.
-After startup normalization, exact startup recipes are omitted from the background
-output; their aliases and dependencies remain available. This removes duplicate
-submission work, not gameplay coverage or map/settings combinations. The format
-stays version 1. Driver compilation still runs on the target device.
 
 The carrier provider consumes Tool Runtime’s `CarrierExecutionRequest` and
 `CarrierStateMachine` directly. `createCarrierProviderService` adds the actual

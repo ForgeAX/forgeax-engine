@@ -8,11 +8,10 @@ import {
   openReplay,
   type RecorderAttachment,
   type ReplaySession,
-  replayDeviceRequest,
+  requestReplayBackend,
   type WorkEntry,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { GlobalTransform, MorphWeights } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
@@ -264,16 +263,11 @@ export async function verifySkinnedPicking(
       const objects = deformation.startsWith('morph')
         ? undefined
         : required(work.bindings.find((b) => b.groupIndex === 2 && b.binding === 0));
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (
-        await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-      ).unwrap();
-      const raw = required(webgpu._internal_getRawDevice(device));
+      const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+      const raw = required(device.gpuDevice);
       const validation: string[] = [];
       raw.addEventListener('uncapturederror', (event) => validation.push(event.error.message));
-      const replay = (
-        await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-      ).unwrap();
+      const replay = (await openReplay(tape, device)).unwrap();
       let replayDelta = Infinity;
       const matrices: number[][] = [];
       let falsifierDelta = 0;
@@ -324,18 +318,8 @@ export async function verifySkinnedPicking(
         },
         { compression: 'gzip' },
       ).unwrap();
-      const controlAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const controlDevice = (
-        await controlAdapter.requestDevice(
-          replayDeviceRequest(tape, controlAdapter.features, controlAdapter.limits),
-        )
-      ).unwrap();
-      const control = (
-        await openReplay(decodeTape(removed).unwrap(), {
-          device: controlDevice,
-          createShaderModule: webgpu.createShaderModule,
-        })
-      ).unwrap();
+      const controlDevice = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+      const control = (await openReplay(decodeTape(removed).unwrap(), controlDevice)).unwrap();
       try {
         const image = required(
           (await control.inspectWork(work.workIndex, ['pixels'])).unwrap().attachment,
@@ -344,7 +328,7 @@ export async function verifySkinnedPicking(
         expect(falsifierDelta).toBeGreaterThan(0.5);
       } finally {
         (await control.dispose()).unwrap();
-        webgpu._internal_getRawDevice(controlDevice)?.destroy();
+        controlDevice.dispose();
       }
       expect(validation).toEqual([]);
       const facts = {

@@ -1,5 +1,5 @@
 import type { RhiDevice } from '@forgeax/engine/rhi';
-import { rhi } from '@forgeax/engine/rhi-null';
+import { rhi } from '@forgeax/engine/rhi-debug/null-adapter';
 import { defineFeature } from '../../lab/feature';
 
 const VERTEX = 0x20;

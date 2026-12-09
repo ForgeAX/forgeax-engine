@@ -25,6 +25,8 @@ export type WorkerRendererHostBundlerOptions = RendererHostBundlerOptions | unde
 export interface ConstructWorkerRendererHostParams extends WorkerRendererArchitectureInput {
   readonly canvas: OffscreenCanvas;
   readonly bundler: WorkerRendererHostBundlerOptions;
+  /** Observes the WebGPU device a kernel creates for itself; RHI Debug attaches here. */
+  readonly gpuDeviceObserver?: KernelWorkerCompatOptions['gpuDeviceObserver'];
 }
 
 export interface ConstructedWorkerRendererHost {
@@ -57,20 +59,19 @@ export function createWorkerViewportHitPicker(): KernelCompatViewportHitPicker {
 }
 
 type KernelWorkerCompatOptions = NonNullable<Parameters<typeof createKernelCompatRenderer>[1]> & {
-  readonly rhiInstrumentation?: RendererOptions['rhiInstrumentation'];
   readonly gpuPassTiming?: RendererOptions['gpuPassTiming'];
   readonly profiler?: RendererOptions['profiler'];
 };
 
 function buildKernelWorkerDiagnosticOptions(rendererOptions: RendererOptions) {
   return {
-    ...(rendererOptions.rhiInstrumentation === undefined
-      ? {}
-      : { rhiInstrumentation: rendererOptions.rhiInstrumentation }),
     ...(rendererOptions.gpuPassTiming === undefined
       ? {}
       : { gpuPassTiming: rendererOptions.gpuPassTiming }),
     ...(rendererOptions.profiler === undefined ? {} : { profiler: rendererOptions.profiler }),
+    ...(rendererOptions.deviceFaults === undefined
+      ? {}
+      : { deviceFaults: rendererOptions.deviceFaults }),
     ...(rendererOptions.ssrIdentity === undefined
       ? {}
       : { ssrIdentity: rendererOptions.ssrIdentity }),
@@ -80,18 +81,6 @@ function buildKernelWorkerDiagnosticOptions(rendererOptions: RendererOptions) {
     ...(rendererOptions.shadowWorkload === undefined
       ? {}
       : { shadowWorkload: rendererOptions.shadowWorkload }),
-    ...(rendererOptions.pipelineLibrary === undefined
-      ? {}
-      : { pipelineLibrary: rendererOptions.pipelineLibrary }),
-    ...(rendererOptions.backgroundPipelineLibrary === undefined
-      ? {}
-      : { backgroundPipelineLibrary: rendererOptions.backgroundPipelineLibrary }),
-    ...(rendererOptions.backgroundPipelineLibraryConcurrency === undefined
-      ? {}
-      : {
-          backgroundPipelineLibraryConcurrency:
-            rendererOptions.backgroundPipelineLibraryConcurrency,
-        }),
     ...(rendererOptions.captureReflectionFallbackReadback === undefined
       ? {}
       : {
@@ -121,7 +110,6 @@ function buildKernelWorkerOptions(
 ): KernelWorkerCompatOptions {
   return {
     ...(bundler === undefined ? {} : { bundler }),
-    ...(rendererOptions.rhi === undefined ? {} : { rhi: rendererOptions.rhi }),
     ...(rendererOptions.renderBackend === undefined
       ? {}
       : { renderBackend: rendererOptions.renderBackend }),
@@ -199,10 +187,12 @@ async function createKernelCompatCapturingDevice(
 export async function constructWorkerRendererHost(
   params: ConstructWorkerRendererHostParams,
 ): Promise<ConstructedWorkerRendererHost> {
-  const { compat, capturedDevice } = await createKernelCompatCapturingDevice(
-    params.canvas,
-    buildKernelWorkerOptions(params.canvas, params.rendererOptions, params.bundler),
-  );
+  const { compat, capturedDevice } = await createKernelCompatCapturingDevice(params.canvas, {
+    ...buildKernelWorkerOptions(params.canvas, params.rendererOptions, params.bundler),
+    ...(params.gpuDeviceObserver === undefined
+      ? {}
+      : { gpuDeviceObserver: params.gpuDeviceObserver }),
+  });
   if (!compat.ok) {
     throw compat.error;
   }

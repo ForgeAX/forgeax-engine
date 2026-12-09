@@ -389,19 +389,30 @@ export async function verifyStandardParallax(
         }
         if (recorder !== undefined && capture !== undefined) {
           (await recorder.frameBoundary()).unwrap();
-          const model = buildFrameModel(decodeTape((await capture).unwrap().bytes).unwrap());
+          const capturedBytes = (await capture).unwrap().bytes;
+          await save(`${renderPath}-${entry.name}.rhitape`, capturedBytes);
+          const model = buildFrameModel(decodeTape(capturedBytes).unwrap());
           const marched = model.works.filter((work) =>
-            work.pipeline.shaders.some((shader) =>
-              shader.source?.includes('parallaxSourceUvOffset'),
+            work.pipeline.shaders.some(
+              (shader) =>
+                shader.source?.includes('parallaxSourceUvOffset') ||
+                shader.source?.includes('_px_march_offset'),
             ),
           );
           const evidence: ParallaxPipelineEvidence = {
             sceneIndexParallax: marched.some((work) =>
-              work.pipeline.shaders.some((shader) => shader.entryPoint === 'vs_scene_index'),
+              work.pipeline.shaders.some(
+                (shader) =>
+                  shader.entryPoint === 'vs_scene_index' ||
+                  (shader.entryPoint === 'vs_main' &&
+                    shader.source?.includes('s_objects[s_instance_rows[inst]]')),
+              ),
             ),
             skinParallax: marched.some((work) =>
-              work.pipeline.shaders.some((shader) =>
-                shader.source?.includes('standardSkinVariantIdentity'),
+              work.pipeline.shaders.some(
+                (shader) =>
+                  shader.source?.includes('standardSkinVariantIdentity') ||
+                  shader.source?.includes('s_skin_joints'),
               ),
             ),
             fragmentEntries: [

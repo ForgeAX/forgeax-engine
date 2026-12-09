@@ -52,6 +52,12 @@ enum ThreadCmd {
         tracked_bytes: u64,
         reply: Option<mpsc::Sender<Result<(), NativeKernelError>>>,
     },
+    UpdateTexture {
+        id: u32,
+        desc: NativeTextureDesc,
+        bytes: Option<Vec<u8>>,
+        tracked_bytes: u64,
+    },
     DestroyTexture {
         id: u32,
     },
@@ -101,6 +107,17 @@ enum ThreadCmd {
         canvas_textures: Vec<u32>,
         backdrop_blur_rects: Vec<crate::ui_backdrop_blur::UiBackdropBlurRect>,
         recycle_tx: mpsc::Sender<(vello_gpu::Scene, vello_gpu::Resources)>,
+    },
+    #[cfg(feature = "vello-gpu")]
+    QueueVelloCompositorRaster {
+        revision: u32,
+        pending: Box<crate::ui_compositor::PendingUiCompositorRaster>,
+    },
+    #[cfg(feature = "vello-gpu")]
+    QueueVelloCompositorOnly {
+        id: u32,
+        revision: u32,
+        plan: Box<crate::ui_compositor::UiCompositorPlan>,
     },
     CreateBuffer {
         id: u32,
@@ -738,6 +755,21 @@ impl DedicatedNativeRenderThread {
                                 tel,
                             );
                         }
+                        ThreadCmd::UpdateTexture {
+                            id,
+                            desc,
+                            bytes,
+                            tracked_bytes,
+                        } => {
+                            if tracked_bytes > 0 {
+                                tel.pending_resource_upload_bytes
+                                    .fetch_sub(tracked_bytes, Ordering::Relaxed);
+                            }
+                            if !executor.update_texture_in_place(id, &desc, bytes.as_deref()) {
+                                tel.gpu_memory_bytes
+                                    .store(executor.gpu_memory_bytes(), Ordering::Relaxed);
+                            }
+                        }
                         ThreadCmd::DestroyTexture { id } => {
                             if core.destroy_texture_reserved(id).is_ok() {
                                 executor.destroy_texture(id);
@@ -847,6 +879,30 @@ impl DedicatedNativeRenderThread {
                                     }
                                 }
                             }
+                        }
+                        #[cfg(feature = "vello-gpu")]
+                        ThreadCmd::QueueVelloCompositorRaster { revision, pending } => {
+                            let id = pending.tex_id;
+                            match core.update_dynamic_texture(id, revision, 1, 1) {
+                                Ok(_) => {
+                                    executor.queue_vello_compositor_raster(*pending);
+                                }
+                                Err(err) => {
+                                    let _ = pending
+                                        .recycle_tx
+                                        .send((pending.scene, pending.resources));
+                                    if let Ok(mut slot) = tel.last_async_error.lock() {
+                                        *slot = Some(format!(
+                                            "vello_gpu compositor raster failed: {err:?}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        #[cfg(feature = "vello-gpu")]
+                        ThreadCmd::QueueVelloCompositorOnly { id, revision, plan } => {
+                            let _ = core.update_dynamic_texture(id, revision, 1, 1);
+                            executor.queue_vello_compositor_only_update(id, *plan);
                         }
                         ThreadCmd::CreateBuffer {
                             id,
@@ -1089,6 +1145,7 @@ impl DedicatedNativeRenderThread {
                                 Err(e) => Err(NativeKernelError::CoreError(format!("{e:?}"))),
                                 Ok(stats) => {
                                     let t_exec = Instant::now();
+                                    executor.set_occlusion_plan(core.occlusion_slots, &core.occlusion_draws);
                                     let sync_stats = executor.sync_scene_gpu_buffers(
                                         &mut core.scene,
                                         &core.draw_instance_rows,
@@ -1269,6 +1326,7 @@ impl DedicatedNativeRenderThread {
                                 }
                                 Ok(()) => {
                                     let t_exec = Instant::now();
+                                    executor.set_occlusion_plan(core.occlusion_slots, &core.occlusion_draws);
                                     let sync_stats = executor.sync_scene_gpu_buffers(
                                         &mut core.scene,
                                         &core.draw_instance_rows,
@@ -1662,6 +1720,30 @@ impl DedicatedNativeRenderThread {
         initial_bytes: Option<Vec<u8>>,
     ) -> Result<u32, NativeKernelError> {
         let byte_len = initial_bytes.as_ref().map_or(0, Vec::len) as u64;
+        if let Some(existing_id) = desc.update_texture_id.filter(|&id| id != 0) {
+            if byte_len > 0 {
+                self.telemetry
+                    .pending_resource_upload_bytes
+                    .fetch_add(byte_len, Ordering::Relaxed);
+            }
+            if self
+                .send(ThreadCmd::UpdateTexture {
+                    id: existing_id,
+                    desc,
+                    bytes: initial_bytes,
+                    tracked_bytes: byte_len,
+                })
+                .is_err()
+            {
+                if byte_len > 0 {
+                    self.telemetry
+                        .pending_resource_upload_bytes
+                        .fetch_sub(byte_len, Ordering::Relaxed);
+                }
+                return Err(NativeKernelError::ChannelClosed);
+            }
+            return Ok(existing_id);
+        }
         self.enqueue_resource_create(
             &self.handles.textures,
             byte_len,
@@ -1800,6 +1882,34 @@ impl DedicatedNativeRenderThread {
                 recycle_tx,
             })
             .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
+    #[cfg(feature = "vello-gpu")]
+    pub fn queue_vello_compositor_raster(
+        &self,
+        revision: u32,
+        pending: crate::ui_compositor::PendingUiCompositorRaster,
+    ) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::QueueVelloCompositorRaster {
+            revision,
+            pending: Box::new(pending),
+        })
+        .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
+    #[cfg(feature = "vello-gpu")]
+    pub fn queue_vello_compositor_only(
+        &self,
+        id: u32,
+        revision: u32,
+        plan: crate::ui_compositor::UiCompositorPlan,
+    ) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::QueueVelloCompositorOnly {
+            id,
+            revision,
+            plan: Box::new(plan),
+        })
+        .map_err(|_| NativeKernelError::ChannelClosed)
     }
 
     pub fn create_buffer(
@@ -2244,6 +2354,7 @@ mod opt7_tests {
                         format_code: 1,
                         usage: 0x04 | 0x02,
                         dimension: None,
+                        update_texture_id: None,
                         sample_count: 1,
                         label: None,
                     },

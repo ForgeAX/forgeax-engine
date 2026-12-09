@@ -173,8 +173,8 @@ function formatSliderValue(groupId: LightFunctionGroupId, field: string, value: 
     case 'rectConeAngleDeg':
       return `${Math.round(value)}°`;
     case 'driftSpeed':
-    case 'hdrBoost':
       return `${value.toFixed(1)}×`;
+    case 'hdrBoost':
     case 'gain':
       return `${value.toFixed(2)}×`;
     case 'intensity':

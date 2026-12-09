@@ -1,4 +1,3 @@
-import { isStandardPbrMaterialShader } from '../pbr-shader-ids';
 import type { CameraSnapshot } from '../render-contract';
 /**
  * Consumer-only SSR M0 admission.
@@ -821,46 +820,4 @@ export function admitSsrSpatial(input: {
     work: environment.inline ? INLINE_SPATIAL_WORK : ADMITTED_SPATIAL_WORK,
     ...(environment.inline ? { inline: true as const } : {}),
   });
-}
-
-/** Shared producer admission for the Forward shader resource pair. */
-export function admitsInlineSsr(ssr: SsrSpatialAdmission | undefined): boolean {
-  return ssr?.status === 'admitted' && ssr.inline === true;
-}
-
-/**
- * Shaders whose forward colour program may have an inline-reflection sibling:
- * the stock Standard and terrain programs, and content-addressed Pack programs.
- * A family that publishes no sibling drops the request at resolution.
- */
-export function mayPublishInlineReflection(shader: string): boolean {
-  return (
-    isStandardPbrMaterialShader(shader) ||
-    shader.startsWith('forgeax::standard-terrain') ||
-    !shader.startsWith('forgeax::')
-  );
-}
-
-export function withInlineSsrVariant(variant: string | undefined): string {
-  if (!variant) return 'FORWARD_INLINE_SSR=true';
-  return variant.includes('FORWARD_INLINE_SSR=')
-    ? variant.replace(/FORWARD_INLINE_SSR=(true|false)/, 'FORWARD_INLINE_SSR=true')
-    : `${variant}+FORWARD_INLINE_SSR=true`;
-}
-
-/**
- * One line that names why a camera's requested reflections are not drawn and, when a
- * renderable withholds the scene inputs, which one. Undefined for any other admission.
- */
-export function describeSsrFallback(admission: SsrSpatialAdmission): string | undefined {
-  if (admission.status !== 'fallback-only' || admission.failure === undefined) return undefined;
-  const failure = admission.failure;
-  if (failure.code === 'ssr-config-invalid')
-    return `ScreenSpaceReflection is not drawn (${failure.code}): ${failure.expected}; ${failure.hint}.`;
-  const { lane, reason, required, actual } = failure.detail;
-  const withheld =
-    typeof actual.withheld === 'string'
-      ? ` Withheld by renderable ${actual.renderableIndex ?? '?'} (entity ${actual.entityKey ?? '?'}), material ${actual.materialShader ?? 'unknown'}${typeof actual.surfaceModel === 'string' ? ` (surface model ${actual.surfaceModel})` : ''}: ${actual.withheld}.`
-      : '';
-  return `ScreenSpaceReflection is not drawn on the ${lane} view (${failure.code}: ${reason}); requires ${required.join(', ')}.${withheld} ${failure.hint}; renderer.inspect().ssr.failure carries the same detail.`;
 }

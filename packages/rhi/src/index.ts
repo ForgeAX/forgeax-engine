@@ -903,7 +903,7 @@ export interface RhiCaps {
    *   requires explicit Vulkan/Metal/DX12 barrier commands.
    * - `'wgpu-webgl2'`: wgpu GLES3/WebGL2 backend — GL implicit sync, no
    *   explicit barrier insertion needed (equivalence group with `'webgpu'`).
-   * - `'null'`: headless no-op backend (`@forgeax/engine-rhi-null`) for
+   * - `'null'`: headless no-op backend (`@forgeax/engine-rhi-debug/null-adapter`) for
    *   structural unit tests — no GPU / DOM; records command-stream shape into
    *   a ledger instead of executing it. No barrier insertion needed (the
    *   no-op backend executes nothing); falls into the same no-barrier branch

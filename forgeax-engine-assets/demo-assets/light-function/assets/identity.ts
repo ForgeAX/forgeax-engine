@@ -24,7 +24,6 @@ function parseAssetGuid(guid: string): AssetGuidType {
  */
 export const LF_PACKAGE_IDS = Object.freeze({
   textures: definePackageId('019fc100-1100-7000-8000-000000000000'),
-  materials: definePackageId('019fc100-2100-7000-8000-000000000000'),
 });
 
 // ---------------------------------------------------------------------------
@@ -95,46 +94,4 @@ export const LF_TEXTURE_REFS = Object.freeze({
   cubeLantern: lfAssetGuid(LF_PACKAGE_IDS.textures, LF_TEXTURE_KEYS.cubeLantern),
   curveLut: lfAssetGuid(LF_PACKAGE_IDS.textures, LF_TEXTURE_KEYS.curveLut),
   noise3d: lfAssetGuid(LF_PACKAGE_IDS.textures, LF_TEXTURE_KEYS.noise3d),
-});
-
-// ---------------------------------------------------------------------------
-// Light Function Materials (owned by assets/lf-materials.pack.ts)
-// 10 unique daily showcase slots + 10 unique over-slot eviction stress MICs
-// ---------------------------------------------------------------------------
-
-export const LF_STRESS_LIGHT_COUNT = 10;
-
-export const LF_MATERIAL_KEYS = Object.freeze({
-  moonClouds: 'material/lf-moon-clouds',
-  radialFan: 'material/lf-radial-fan',
-  videoWall: 'material/lf-video-wall',
-  sanhuLogo: 'material/lf-sanhu-logo',
-  cubeLantern: 'material/lf-cube-lantern',
-  rectBlinds: 'material/lf-rect-blinds',
-  rt2dRipple: 'material/lf-rt2d-ripple',
-  volumeNoise3d: 'material/lf-volume-noise-3d',
-  corridorFlickerRoot: 'material/lf-corridor-flicker-root',
-  corridorFlickerMic: 'material/lf-corridor-flicker-mic',
-  orthogonalGrid: 'material/lf-orthogonal-grid',
-  stressRoot: 'material/lf-stress-root',
-  stressMics: Array.from(
-    { length: LF_STRESS_LIGHT_COUNT },
-    (_, i) => `material/lf-stress-mic-${i}` as const,
-  ),
-} as const);
-
-export const LF_MATERIAL_REFS = Object.freeze({
-  moonClouds: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.moonClouds),
-  radialFan: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.radialFan),
-  videoWall: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.videoWall),
-  sanhuLogo: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.sanhuLogo),
-  cubeLantern: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.cubeLantern),
-  rectBlinds: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.rectBlinds),
-  rt2dRipple: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.rt2dRipple),
-  volumeNoise3d: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.volumeNoise3d),
-  corridorFlickerRoot: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.corridorFlickerRoot),
-  corridorFlickerMic: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.corridorFlickerMic),
-  orthogonalGrid: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.orthogonalGrid),
-  stressRoot: lfAssetGuid(LF_PACKAGE_IDS.materials, LF_MATERIAL_KEYS.stressRoot),
-  stressMics: LF_MATERIAL_KEYS.stressMics.map((key) => lfAssetGuid(LF_PACKAGE_IDS.materials, key)),
 });

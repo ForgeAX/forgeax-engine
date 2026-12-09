@@ -9,9 +9,10 @@ and interactive GPU Atlas inspection.
 
 | Library | Source in the Engine checkout | Contents |
 | :-- | :-- | :-- |
-| `@forgeax-assets/light-function` | `forgeax-engine-assets/demo-assets/light-function` | Light Function media projections, WGSL modules (`shaders/lf/`), procedural textures/IES/Cookie/Cube/CurveLUT/3D noise, and Light Function materials |
+| `@forgeax-assets/light-function` | `forgeax-engine-assets/demo-assets/light-function` | Light Function media projections, WGSL modules (`shaders/lf/`), and procedural textures/IES/Cookie/Cube/CurveLUT/3D noise |
+| `@forgeax-assets/light-function-materials` | `forgeax-engine-assets/demo-assets/light-function-materials` | Standalone `domain: 'light-function'` `MaterialRootAsset` and `MaterialChildAsset` packs |
 
-`@forgeax-assets/light-function` is mounted through `forge.json#assetLibraries`.
+Both `@forgeax-assets/light-function` and `@forgeax-assets/light-function-materials` are mounted through `forge.json#assetLibraries`.
 This app retains the architectural courtyard geometry, PBR surface generators,
 scene assembly, live RT2D ripple compute feature, runtime controllers, and HUD.
 

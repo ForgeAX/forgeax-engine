@@ -64,7 +64,6 @@ describe('createApp features passthrough', () => {
       dynamicGeometryMeshBudgetBytes,
       assetBudgetBytes,
       textureMipSkip: 2,
-      backgroundPipelineLibraryConcurrency: 4,
     });
 
     expect(result.ok).toBe(true);
@@ -74,7 +73,6 @@ describe('createApp features passthrough', () => {
       dynamicGeometryMeshBudgetBytes,
       assetBudgetBytes,
       textureMipSkip: 2,
-      backgroundPipelineLibraryConcurrency: 4,
     });
     expect(createKernelCompatRenderer.mock.calls[0]?.[1].features).toBe(features);
   });

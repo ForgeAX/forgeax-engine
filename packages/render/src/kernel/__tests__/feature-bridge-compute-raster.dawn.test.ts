@@ -8,12 +8,7 @@
 //   4. Admission predicates (isKernelAdaptableRenderFeature / Plan / canAdaptRenderFeaturesToKernel).
 
 import { World } from '@forgeax/engine-ecs';
-import {
-  createRenderKernel,
-  type KernelAssetApi,
-  type RenderKernel,
-} from '@forgeax/engine-render-kernel';
-import { createShaderModuleImmediate, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+import type { KernelAssetApi } from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
@@ -29,6 +24,7 @@ import {
   KERNEL_ADAPTABLE_FEATURE_KEY,
 } from '../feature-bridge-predicates';
 import { createKernelRenderHost } from '../kernel-render-host';
+import { createOwnedHeadlessKernelWithDevice } from './owned-kernel.fixture';
 
 const COMPUTE_FILL_WGSL = /* wgsl */ `
 struct FillParams {
@@ -141,22 +137,7 @@ function spawnBasicCameraWorld(): World {
   return world;
 }
 
-async function createDawnKernel(): Promise<{
-  readonly kernel: RenderKernel;
-  readonly native: GPUDevice;
-}> {
-  const adapter = (await webgpuRhi.requestAdapter()).unwrap();
-  const device = (await adapter.requestDevice()).unwrap();
-  const native = device.nativeDevice().unwrap();
-  native.pushErrorScope('validation');
-  const kernel = (
-    await createRenderKernel({
-      device,
-      createShaderModuleImmediate: (d, desc) => createShaderModuleImmediate(d, desc),
-    })
-  ).unwrap();
-  return { kernel, native };
-}
+const createDawnKernel = () => createOwnedHeadlessKernelWithDevice({ validation: true });
 
 describe('General Compute + Multi-Pass RenderFeature Bridge on Metal/Dawn GPU', () => {
   it('executes compute storage-buffer writes followed by custom raster draw and buffer copy/readback', async () => {
@@ -306,9 +287,18 @@ describe('General Compute + Multi-Pass RenderFeature Bridge on Metal/Dawn GPU', 
       expect(passNames).toContain('test.compute-storage-raster.copy-to-readback.copy.0');
       expect(passNames).toContain('test.compute-storage-raster.draw-from-storage');
 
-      // Direct bridge check: steady-state prepareForFrame returns false and resolves buffer readback
+      // Direct bridge check: steady-state prepareForFrame returns false and resolves buffer readback.
+      // Use a dedicated callback so host's async GPU readBuffer callbacks from frames 1-2 do not
+      // mix with the direct bridge readback verification.
+      const directReadbackResults: { readonly tag: unknown; readonly bytes?: Uint8Array }[] = [];
+      const directFeature: RenderFeature<{ readonly color: Float32Array }> = {
+        ...feature,
+        onBufferReadback(_data, result) {
+          directReadbackResults.push(result);
+        },
+      };
       const directAdapted = adaptRenderFeatureToKernel(
-        feature,
+        directFeature,
         kernel.assets as KernelAssetApi,
         'rgba16float',
       );
@@ -321,12 +311,16 @@ describe('General Compute + Multi-Pass RenderFeature Bridge on Metal/Dawn GPU', 
           new Float32Array(mockBytes.buffer).set([0.1, 0.85, 0.2, 1.0, 0.05, 0.425, 0.1, 1.0]);
           return mockBytes;
         });
-        expect(readbackResults).toHaveLength(1);
-        expect(readbackResults[0]?.tag).toBe('palette-v1');
-        expect(readbackResults[0]?.bytes?.byteLength).toBe(32);
+        expect(directReadbackResults).toHaveLength(1);
+        expect(directReadbackResults[0]?.tag).toBe('palette-v1');
+        expect(directReadbackResults[0]?.bytes?.byteLength).toBe(32);
       } finally {
         directAdapted.dispose();
       }
+      // Host also resolves plan.readbacks asynchronously via kernel.assets.readBuffer.
+      await expect.poll(() => readbackResults.length).toBeGreaterThanOrEqual(1);
+      expect(readbackResults[0]?.tag).toBe('palette-v1');
+      expect(readbackResults[0]?.bytes?.byteLength).toBe(32);
     } finally {
       host.dispose();
       kernel.dispose();
@@ -455,11 +449,11 @@ describe('General Compute + Multi-Pass RenderFeature Bridge on Metal/Dawn GPU', 
       expect(rb.pixels[center + 2] ?? 0).toBeLessThan(75);
 
       const passNames = host.inspectGraph()?.passes.map((p) => p.name) ?? [];
-      expect(passNames).toContain('test.multipass-intermediate-rt.pass-1-emit');
+      expect(passNames).toContain('test.multipass-intermediate-rt.main.pass-1-emit');
       expect(passNames).toContain(
-        'test.multipass-intermediate-rt.readback-mid.readback.mid-snapshot',
+        'test.multipass-intermediate-rt.main.readback-mid.readback.mid-snapshot',
       );
-      expect(passNames).toContain('test.multipass-intermediate-rt.pass-2-consume');
+      expect(passNames).toContain('test.multipass-intermediate-rt.main.pass-2-consume');
       expect(await native.popErrorScope()).toBeNull();
     } finally {
       host.dispose();

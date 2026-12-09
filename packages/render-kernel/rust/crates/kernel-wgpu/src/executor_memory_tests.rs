@@ -194,6 +194,7 @@ fn suspended_swapchain_preserves_persistent_depth_and_mipgen_and_inits_depth_to_
             array_layer_count: 1,
             sample_count: 1,
             dimension: None,
+            update_texture_id: None,
             label: Some("test.shadow-depth".to_owned()),
         },
         None,
@@ -375,6 +376,7 @@ return vec4<f32>(lit, lit, lit, 1.0);
             array_layer_count: 1,
             sample_count: 1,
             dimension: None,
+            update_texture_id: None,
             label: Some("test.mipgen-red".to_owned()),
         },
         Some(&red_4x4),
@@ -446,8 +448,10 @@ fn fs_main() -> @location(0) vec4<f32> {
         compute_entry_point: None,
         layout_family_id: LAYOUT_FAMILY_SCENE_4BGL as u32,
         custom_material_layout: None,
+        bind_group_layouts: None,
         vertex_buffer_layouts: Vec::new(),
         color_formats: vec!["rgba8unorm".to_owned()],
+        no_color_targets: false,
         color_targets: Vec::new(),
         depth_format: None,
         depth_stencil: None,
@@ -548,7 +552,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     let mut pso_table = PsoTable::default();
     // Simulate frame 0 observing forward opaque pass and only compiling the in-frustum shader (10).
     let fmts = vec![wgpu::TextureFormat::Rgba8Unorm];
-    exec.observed_opaque_pass = Some((2, 1, fmts.clone()));
+    exec.observed_opaque_pass = Some((2, 1, fmts.clone(), None));
     let vis_key = PsoKey::pack(
         10,
         0,
@@ -568,6 +572,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         vis_pso.slot_id,
         1,
         &fmts,
+        None,
     );
 
     let off_key = PsoKey::pack(
@@ -581,7 +586,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     );
     let off_w = off_key.to_u32x4();
     assert!(
-        !exec.has_compiled_render_pipeline(off_w, u32::MAX, 1, &fmts),
+        !exec.has_compiled_render_pipeline(off_w, u32::MAX, 1, &fmts, None),
         "off-frustum shader must start uncompiled before Flush prewarm"
     );
 
@@ -589,7 +594,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     assert_eq!(compiled, 1, "expected exactly the 1 off-frustum PSO to compile");
     let off_pso = pso_table.get_or_admit(off_key, PsoStatus::Ready);
     assert!(
-        exec.has_compiled_render_pipeline(off_w, off_pso.slot_id, 1, &fmts),
+        exec.has_compiled_render_pipeline(off_w, off_pso.slot_id, 1, &fmts, None),
         "off-frustum PSO must be cached and ready after Flush prewarm"
     );
     assert_eq!(
@@ -641,6 +646,7 @@ fn fs_main() -> @location(0) vec4<f32> {
         front_face: None,
         primitive_topology: Some("triangle-list".to_owned()),
         label: Some(label.to_owned()),
+        ..Default::default()
     };
 
     // Cycle slot 7 across 16 prior generations so its handle crosses bit 24 (gen == 16 -> 0x0100_0007).
@@ -674,9 +680,9 @@ fn fs_main() -> @location(0) vec4<f32> {
     );
     let pso16 = pso_table.get_or_admit(key16, PsoStatus::Ready);
     let w16 = key16.to_u32x4();
-    exec.ensure_render_pipeline(w16[0], w16[1], w16[2], w16[3], pso16.slot_id, 1, &fmts);
+    exec.ensure_render_pipeline(w16[0], w16[1], w16[2], w16[3], pso16.slot_id, 1, &fmts, None);
     assert!(
-        exec.has_compiled_render_pipeline(w16, pso16.slot_id, 1, &fmts),
+        exec.has_compiled_render_pipeline(w16, pso16.slot_id, 1, &fmts, None),
         "PsoKey low-24 lookup must resolve shaders with generation >= 16"
     );
 
@@ -725,7 +731,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     scene.world_aabb_min.push([-1.0; 3]);
     scene.world_aabb_max.push([1.0; 3]);
     scene.draw_params.push([0.0; 8]);
-    exec.observed_opaque_pass = Some((2, 1, fmts.clone()));
+    exec.observed_opaque_pass = Some((2, 1, fmts.clone(), None));
 
     let prewarmed = exec.prewarm_uncompiled_scene_psos(&scene, &mut pso_table);
     assert_eq!(
@@ -736,7 +742,7 @@ fn fs_main() -> @location(0) vec4<f32> {
     // Destroying the gen >= 16 shader must evict its compiled PSO cleanly.
     exec.destroy_shader_program(shader_gen16);
     assert!(
-        !exec.has_compiled_render_pipeline(w16, pso16.slot_id, 1, &fmts),
+        !exec.has_compiled_render_pipeline(w16, pso16.slot_id, 1, &fmts, None),
         "destroy_shader_program must evict PSOs keyed by low-24 shader_id"
     );
 }
@@ -792,6 +798,131 @@ fn pre_reclaim_resizing_pool_textures_frees_old_slots_before_realloc_and_skips_s
         .execute_physical_stream(&cmds_lo, &[])
         .expect("frame lo");
     assert_eq!(exec.pool_memory_bytes(), 2 * 256 * 256 * 8);
+}
+
+#[test]
+fn planned_dynamic_scale_resize_reclaims_old_pool_before_allocating_new() {
+    use forgeax_render_kernel_core::planner::{
+        cmd_header, CMD_ACQUIRE_TEMP_TEX, CMD_BEGIN_RENDER_PASS, CMD_DEF_BINDING_SET,
+        CMD_END_RENDER_PASS, TEMP_TEXTURE_TAG_BIT,
+    };
+    use forgeax_render_kernel_core::RenderKernelCore;
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let mut core = RenderKernelCore::new();
+
+    let build_swapchain_frame = |w: u32, h: u32| -> Vec<u32> {
+        let t1 = TEMP_TEXTURE_TAG_BIT | 1;
+        let t2 = TEMP_TEXTURE_TAG_BIT | 2;
+        let mut cmds = Vec::new();
+        for tid in [t1, t2] {
+            cmds.extend_from_slice(&[
+                cmd_header(CMD_ACQUIRE_TEMP_TEX, 7),
+                tid,
+                5 | (1 << 8), // rgba16float
+                w,
+                h,
+                1 | (1 << 16),
+                0x14,
+            ]);
+        }
+        // Pass 0 writes t1; Pass 1 reads t1 and writes t2; Pass 2 reads t2 into swapchain (0).
+        cmds.extend_from_slice(&[
+            cmd_header(CMD_BEGIN_RENDER_PASS, 11),
+            0,
+            1,
+            t1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        cmds.push(cmd_header(CMD_END_RENDER_PASS, 1));
+        cmds.extend_from_slice(&[
+            cmd_header(CMD_BEGIN_RENDER_PASS, 11),
+            1,
+            1,
+            t2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        cmds.extend_from_slice(&[cmd_header(CMD_DEF_BINDING_SET, 6), 1, 1, 0, t1, 0]);
+        cmds.push(cmd_header(CMD_END_RENDER_PASS, 1));
+        cmds.extend_from_slice(&[
+            cmd_header(CMD_BEGIN_RENDER_PASS, 11),
+            2,
+            1,
+            SURFACE_SWAPCHAIN_HANDLE,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        cmds.extend_from_slice(&[cmd_header(CMD_DEF_BINDING_SET, 6), 2, 1, 0, t2, 0]);
+        cmds.push(cmd_header(CMD_END_RENDER_PASS, 1));
+        cmds
+    };
+
+    // Headless executor has no OS swapchain, so substitute a dummy output texture for the final
+    // swapchain render pass after planning with SURFACE_SWAPCHAIN_HANDLE.
+    exec.create_texture(
+        9001,
+        &NativeTextureDesc {
+            width: 512,
+            height: 512,
+            format_code: 1, // Rgba8Unorm
+            usage: 0x10 | 0x04,
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            dimension: None,
+            update_texture_id: None,
+            label: Some("headless-out".to_owned()),
+        },
+        None,
+    );
+    let substitute_swapchain = |phys: &[u32]| -> Vec<u32> {
+        phys.iter()
+            .map(|&w| if w == SURFACE_SWAPCHAIN_HANDLE { 9001 } else { w })
+            .collect()
+    };
+
+    // Frame 1 at 512x512 (simulating 0.90 scale): 2 * 512 * 512 * 8 = 4 MiB.
+    core.begin_frame(1, 512, 512).unwrap();
+    core.submit_frame(&build_swapchain_frame(512, 512)).unwrap();
+    let _ = exec
+        .execute_physical_stream(&substitute_swapchain(&core.resolved_phys_cmds), &[])
+        .expect("frame 0.90");
+    let bytes_090 = exec.pool_memory_bytes();
+    assert_eq!(bytes_090, 2 * 512 * 512 * 8);
+
+    // Frame 2 switches to 448x448 (simulating 0.80 scale): planner MUST recycle existing slot IDs
+    // so pre_reclaim_resizing_pool_textures frees 100% of bytes_090 BEFORE allocating 448x448.
+    core.begin_frame(2, 448, 448).unwrap();
+    core.submit_frame(&build_swapchain_frame(448, 448)).unwrap();
+    let exec_080 = substitute_swapchain(&core.resolved_phys_cmds);
+    let (reclaimed, freed) = exec.pre_reclaim_resizing_pool_textures(&exec_080);
+    assert_eq!(reclaimed, 2);
+    assert_eq!(freed, bytes_090);
+    assert_eq!(exec.pool_memory_bytes(), 0);
+
+    let _ = exec
+        .execute_physical_stream(&exec_080, &[])
+        .expect("frame 0.80");
+    assert_eq!(exec.pool_memory_bytes(), 2 * 448 * 448 * 8);
 }
 
 #[test]
@@ -1019,6 +1150,7 @@ fn texture_and_buffer_id_replacement_destroys_previous_gpu_resource_before_reall
             array_layer_count: 1,
             sample_count: 1,
             dimension: None,
+            update_texture_id: None,
             label: Some("test.replace-tex.old".to_owned()),
         },
         None,
@@ -1035,6 +1167,7 @@ fn texture_and_buffer_id_replacement_destroys_previous_gpu_resource_before_reall
             array_layer_count: 1,
             sample_count: 1,
             dimension: None,
+            update_texture_id: None,
             label: Some("test.replace-tex.new".to_owned()),
         },
         None,
@@ -1179,12 +1312,14 @@ fn fs_main() -> @location(0) vec4<f32> {
             }),
         is_4bgl: false,
         has_custom_mat_layout: false,
+        custom_mat_layout_idx: None,
         color_formats: vec![wgpu::TextureFormat::Rgba8Unorm],
+        depth_format: None,
         last_used_frame: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(frame)),
     };
 
-    let key_301 = [0, 301u32 << 8, 0, 0];
-    let key_302 = [0, 302u32 << 8, 0, 0];
+    let key_301 = [0, 301u32, 0, 0];
+    let key_302 = [0, 302u32, 0, 0];
     let e301 = mk_pso(10);
     let e302 = mk_pso(100);
     exec.pso_by_key.insert(key_301, e301.clone());
@@ -1244,4 +1379,608 @@ fn should_sync_drain_post_trim_frame_bounds_first_two_mobile_frames_only() {
     assert!(exec.should_sync_drain_post_trim_frame(true));
     assert!(exec.should_sync_drain_post_trim_frame(true));
     assert!(!exec.should_sync_drain_post_trim_frame(true));
+}
+
+#[test]
+fn recycled_pool_slot_reallocates_when_new_usage_adds_texture_binding() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let make_ensure_cmd = |slot_id: u32, usage_bits: u32| -> Vec<u32> {
+        vec![
+            ((7u32) << 16) | (PHYS_ENSURE_POOL_TEX as u32),
+            slot_id,
+            (1u32 << 8) | 1u32, // rgba8unorm (code 1), 1 sample
+            64,
+            64,
+            (1u32 << 16) | 1u32, // 1 mip, 1 layer
+            usage_bits,
+        ]
+    };
+
+    // Frame 1: create slot 7 as render-only (no TEXTURE_BINDING).
+    let render_only = wgpu::TextureUsages::RENDER_ATTACHMENT.bits();
+    let frame1 = make_ensure_cmd(7, render_only);
+    exec.execute_physical_stream(&frame1, &[])
+        .expect("frame1 ensure pool tex");
+    let tex1 = exec.pool_textures.get(&7).expect("slot 7 allocated");
+    assert!(!tex1
+        .texture
+        .usage()
+        .contains(wgpu::TextureUsages::TEXTURE_BINDING));
+
+    // Frame 2: same (w, h, format, samples) recycled in place, now requiring TEXTURE_BINDING.
+    let sampled =
+        (wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING).bits();
+    let frame2 = make_ensure_cmd(7, sampled);
+    let (freed_count, _) = exec.pre_reclaim_resizing_pool_textures(&frame2);
+    assert_eq!(
+        freed_count, 1,
+        "pre_reclaim_resizing_pool_textures must retire stale slot missing TEXTURE_BINDING"
+    );
+    exec.execute_physical_stream(&frame2, &[])
+        .expect("frame2 ensure pool tex with TEXTURE_BINDING");
+    let tex2 = exec.pool_textures.get(&7).expect("slot 7 reallocated");
+    assert!(
+        tex2.texture
+            .usage()
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING),
+        "reallocated pool texture must include TEXTURE_BINDING"
+    );
+
+    // Frame 3: requesting a subset usage (render-only) reuses the existing superset texture in place.
+    let (freed_subset, _) = exec.pre_reclaim_resizing_pool_textures(&frame1);
+    assert_eq!(
+        freed_subset, 0,
+        "subset usage must not thrash superset pool texture"
+    );
+}
+
+#[test]
+fn split_stream_draw_compiles_only_split_pso_and_skips_unused_interleaved_pso() {
+    use crate::types::{NativeMeshVertexStreamDesc, NativeVertexAttribute, NativeVertexBufferLayout};
+    use forgeax_render_kernel_core::planner::{
+        PHYS_BEGIN_RENDER_PASS, PHYS_DRAW, PHYS_END_RENDER_PASS, PHYS_SET_BIND_GROUP,
+        PHYS_SET_PSO, PHYS_SET_VB, TEMP_TEXTURE_TAG_BIT,
+    };
+    use forgeax_render_kernel_core::pso::{
+        BGL_SLOT_MATERIAL, PsoKey, PsoStatus, PsoTable, LAYOUT_FAMILY_SCENE_4BGL,
+        PASS_TAG_FORWARD_OPAQUE,
+    };
+    use forgeax_render_kernel_core::scene::{MaterialMeta, MeshMeta, RetainedRenderScene};
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+
+    const SPLIT_TEST_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec3<f32>,
+};
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>, @location(1) color: vec3<f32>) -> VsOut {
+    var out: VsOut;
+    out.pos = vec4<f32>(pos, 1.0);
+    out.color = color;
+    return out;
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color, 1.0);
+}
+"#;
+
+    let mk_shader = |label: &str| NativeShaderProgramDesc {
+        code: SPLIT_TEST_WGSL.to_owned(),
+        vertex_entry_point: Some("vs_main".to_owned()),
+        fragment_entry_point: Some("fs_main".to_owned()),
+        compute_entry_point: None,
+        layout_family_id: LAYOUT_FAMILY_SCENE_4BGL as u32,
+        custom_material_layout: None,
+        vertex_buffer_layouts: vec![NativeVertexBufferLayout {
+            array_stride: 24,
+            step_mode: Some("vertex".to_owned()),
+            attributes: vec![
+                NativeVertexAttribute {
+                    format: "float32x3".to_owned(),
+                    offset: 0,
+                    shader_location: 0,
+                },
+                NativeVertexAttribute {
+                    format: "float32x3".to_owned(),
+                    offset: 12,
+                    shader_location: 1,
+                },
+            ],
+        }],
+        color_formats: vec!["rgba8unorm".to_owned()],
+        color_targets: Vec::new(),
+        depth_format: None,
+        depth_stencil: None,
+        sample_count: 1,
+        alpha_to_coverage: None,
+        blend_mode: None,
+        blend_state: None,
+        cull_mode: None,
+        front_face: None,
+        primitive_topology: Some("triangle-list".to_owned()),
+        label: Some(label.to_owned()),
+        ..Default::default()
+    };
+
+    exec.register_shader_program(201, mk_shader("test.split.201"))
+        .expect("register shader 201");
+    exec.register_shader_program(202, mk_shader("test.split.202"))
+        .expect("register shader 202");
+    exec.create_material(
+        1,
+        &crate::types::NativeMaterialDesc {
+            shader_program_id: 201,
+            layout_family_id: LAYOUT_FAMILY_SCENE_4BGL as u32,
+            render_state_bits: 0,
+            variant_flags: 0,
+            queue: 1000,
+            base_color_texture_id: None,
+            normal_texture_id: None,
+            metallic_roughness_texture_id: None,
+            emissive_texture_id: None,
+            occlusion_texture_id: None,
+            sampler_id: None,
+            dynamic_texture_ids: Vec::new(),
+            custom_bindings: Vec::new(),
+            label: Some("test.split.mat.1".to_owned()),
+        },
+        &[0u8; 16],
+    );
+
+    // Split-stream mesh 100: stream 0 = fullscreen triangle positions, stream 1 = green color.
+    let split_floats: [f32; 18] = [
+        -1.0, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0, // positions (offset 0, size 36)
+        0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, // green colors (offset 36, size 36)
+    ];
+    let f32s_to_bytes = |vals: &[f32]| -> Vec<u8> {
+        vals.iter().flat_map(|f| f.to_le_bytes()).collect()
+    };
+    let split_bytes = f32s_to_bytes(&split_floats);
+    let make_vb = |ex: &WgpuKernelExecutor, bytes: &[u8], label: &str| {
+        let buf = ex.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        ex.queue.write_buffer(&buf, 0, bytes);
+        buf
+    };
+    let split_streams = vec![
+        NativeMeshVertexStreamDesc {
+            offset: 0,
+            size: 36,
+            array_stride: 12,
+            attributes: vec![NativeVertexAttribute {
+                format: "float32x3".to_owned(),
+                offset: 0,
+                shader_location: 0,
+            }],
+        },
+        NativeMeshVertexStreamDesc {
+            offset: 36,
+            size: 36,
+            array_stride: 12,
+            attributes: vec![NativeVertexAttribute {
+                format: "float32x3".to_owned(),
+                offset: 0,
+                shader_location: 1,
+            }],
+        },
+    ];
+    let vb100 = make_vb(&exec, &split_bytes, "test.split.vb.100");
+    exec.register_mesh_buffers(100, vb100, None);
+    exec.set_mesh_vertex_streams(100, split_streams.clone());
+    let vb101 = make_vb(&exec, &split_bytes, "test.split.vb.101");
+    exec.register_mesh_buffers(101, vb101, None);
+    exec.set_mesh_vertex_streams(101, split_streams);
+
+    // Interleaved mesh 200: pos + red color packed into 24-byte stride.
+    let interleaved_floats: [f32; 18] = [
+        -1.0, -1.0, 0.0, 1.0, 0.0, 0.0, // v0
+        3.0, -1.0, 0.0, 1.0, 0.0, 0.0, // v1
+        -1.0, 3.0, 0.0, 1.0, 0.0, 0.0, // v2
+    ];
+    let interleaved_bytes = f32s_to_bytes(&interleaved_floats);
+    let vb200 = make_vb(&exec, &interleaved_bytes, "test.interleaved.vb.200");
+    exec.register_mesh_buffers(200, vb200, None);
+
+    let mut pso_table = PsoTable::default();
+    let pso_key = PsoKey::pack(
+        201,
+        0,
+        1,
+        PASS_TAG_FORWARD_OPAQUE,
+        LAYOUT_FAMILY_SCENE_4BGL,
+        0,
+        0,
+    );
+    let pso_slot = pso_table.get_or_admit(pso_key, PsoStatus::Ready).slot_id;
+    let w = pso_key.to_u32x4();
+
+    let build_draw_stream = |mesh_id: u32| -> Vec<u32> {
+        let mut cmds: Vec<u32> = Vec::new();
+        let usage =
+            (wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC).bits();
+        cmds.push((7u32 << 16) | (PHYS_ENSURE_POOL_TEX as u32));
+        cmds.push(1); // slot 1
+        cmds.push((1u32 << 8) | 1u32); // rgba8unorm (1), 1 sample
+        cmds.push(8);
+        cmds.push(8);
+        cmds.push((1u32 << 16) | 1u32);
+        cmds.push(usage);
+
+        // PHYS_BEGIN_RENDER_PASS: 1 color attachment (8 words), no depth -> total 11 words.
+        cmds.push((11u32 << 16) | (PHYS_BEGIN_RENDER_PASS as u32));
+        cmds.push(1); // pass_id
+        cmds.push(1); // color_count=1, has_depth=0
+        cmds.push(TEMP_TEXTURE_TAG_BIT | 1); // pool slot 1
+        cmds.push(0); // resolve_handle
+        cmds.push(0); // mip=0, layer=0
+        cmds.push(0); // load=clear, store=store
+        cmds.push(0.0f32.to_bits());
+        cmds.push(0.0f32.to_bits());
+        cmds.push(0.0f32.to_bits());
+        cmds.push(1.0f32.to_bits());
+
+        cmds.push((6u32 << 16) | (PHYS_SET_PSO as u32));
+        cmds.extend_from_slice(&w);
+        cmds.push(pso_slot);
+
+        cmds.push((3u32 << 16) | (PHYS_SET_BIND_GROUP as u32));
+        cmds.push(BGL_SLOT_MATERIAL);
+        cmds.push(1); // material id 1
+
+        cmds.push((4u32 << 16) | (PHYS_SET_VB as u32));
+        cmds.push(0); // slot 0, mesh id
+        cmds.push(mesh_id);
+        cmds.push(0); // offset 0
+
+        cmds.push((5u32 << 16) | (PHYS_DRAW as u32));
+        cmds.push(3); // vertex_count
+        cmds.push(1); // instance_count
+        cmds.push(0); // first_vertex
+        cmds.push(0); // first_instance
+
+        cmds.push((1u32 << 16) | (PHYS_END_RENDER_PASS as u32));
+        cmds
+    };
+
+    // Frame 1: split-stream draw must compile ONLY the split-stream variant, never an interleaved PSO.
+    let split_stream = build_draw_stream(100);
+    let draws = exec
+        .execute_physical_stream(&split_stream, &[])
+        .expect("execute split-stream draw");
+    assert_eq!(draws, 1, "split-stream draw must execute");
+    assert_eq!(
+        exec.compiled_psos_this_frame, 1,
+        "split-stream draw must compile exactly 1 PSO (no unused interleaved copy)"
+    );
+    assert_eq!(
+        exec.live_pso_count(),
+        1,
+        "only the split-stream PSO may exist in executor caches"
+    );
+    let fmts = vec![wgpu::TextureFormat::Rgba8Unorm];
+    assert!(
+        !exec.has_compiled_render_pipeline(w, pso_slot, 1, &fmts, None),
+        "unused interleaved PSO must not be compiled for split-stream-only draws"
+    );
+    assert!(exec.pso_by_key.is_empty() && exec.pso_by_key_fmt.is_empty());
+    assert!(
+        exec.resolve_any_split_stream_pso_for_pass(w[0], w[1], w[2], w[3], 1, &fmts, None)
+            .is_some(),
+        "split-stream PSO variant must be cached"
+    );
+    let (_, _, pixels) = exec
+        .readback_pool_texture(1)
+        .expect("readback split-stream RT");
+    let center = (4 * 8 + 4) * 4;
+    assert!(
+        pixels[center] < 8 && pixels[center + 1] > 240 && pixels[center + 2] < 8,
+        "expected green split-stream pixel, got {:?}",
+        &pixels[center..center + 4]
+    );
+
+    // Flush prewarm on a scene with split-stream meshes must skip the already-compiled split PSO
+    // and prewarm off-frustum split-stream meshes as split PSOs (zero interleaved PSOs).
+    let mut scene = RetainedRenderScene::default();
+    let m100 = scene
+        .meshes
+        .insert(MeshMeta {
+            vertex_layout_id: 0,
+            vertex_count: 3,
+            index_count: 0,
+            is_uint32_index: false,
+            topology: 0,
+            submeshes: Vec::new(),
+        })
+        .expect("insert mesh meta 1");
+    let m101 = scene
+        .meshes
+        .insert(MeshMeta {
+            vertex_layout_id: 0,
+            vertex_count: 3,
+            index_count: 0,
+            is_uint32_index: false,
+            topology: 0,
+            submeshes: Vec::new(),
+        })
+        .expect("insert mesh meta 2");
+    // Align executor split streams with scene mesh handles.
+    let s100 = exec.meshes.vertex_streams.get(&100).cloned().unwrap();
+    let vb_m100 = make_vb(&exec, &split_bytes, "test.scene.vb.m100");
+    exec.register_mesh_buffers(m100, vb_m100, None);
+    exec.set_mesh_vertex_streams(m100, s100.clone());
+    let vb_m101 = make_vb(&exec, &split_bytes, "test.scene.vb.m101");
+    exec.register_mesh_buffers(m101, vb_m101, None);
+    exec.set_mesh_vertex_streams(m101, s100);
+    let mat201 = scene
+        .materials
+        .insert(MaterialMeta {
+            shader_program_id: 201,
+            layout_family_id: LAYOUT_FAMILY_SCENE_4BGL,
+            render_state_bits: 0,
+            variant_flags: 0,
+            queue: 1000,
+            bind_group_generation: 0,
+            dynamic_tex_refs: Vec::new(),
+            param_bytes: Vec::new(),
+            param_dirty: false,
+        })
+        .expect("insert mat201");
+    let mat202 = scene
+        .materials
+        .insert(MaterialMeta {
+            shader_program_id: 202,
+            layout_family_id: LAYOUT_FAMILY_SCENE_4BGL,
+            render_state_bits: 0,
+            variant_flags: 0,
+            queue: 1000,
+            bind_group_generation: 0,
+            dynamic_tex_refs: Vec::new(),
+            param_bytes: Vec::new(),
+            param_dirty: false,
+        })
+        .expect("insert mat202");
+    for (oid, mid, mat_id) in [(1u32, m100, mat201), (2u32, m101, mat202)] {
+        scene.object_ids.push(oid);
+        scene.mesh_ids.push(mid);
+        scene.submesh_start.push(0);
+        scene.submesh_count.push(1);
+        scene.material_ids.push(mat_id);
+        scene.layer_masks.push(1);
+        scene.obj_flags.push(1);
+        scene.skin_slots.push(0);
+        scene.queues.push(1000);
+        scene.entity_orders.push(0);
+        scene.local_aabb_min.push([-1.0; 3]);
+        scene.local_aabb_max.push([1.0; 3]);
+        scene.transforms.push([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+        scene.world_aabb_min.push([-1.0; 3]);
+        scene.world_aabb_max.push([1.0; 3]);
+        scene.draw_params.push([0.0; 8]);
+    }
+    let prewarmed = exec.prewarm_uncompiled_scene_psos(&scene, &mut pso_table);
+    assert_eq!(
+        prewarmed, 1,
+        "prewarm must skip already-compiled split shader 201 and compile only off-frustum split shader 202"
+    );
+    assert!(
+        exec.pso_by_key.is_empty() && exec.pso_by_key_fmt.is_empty(),
+        "prewarm of split-stream scene meshes must not compile unused interleaved PSOs"
+    );
+
+    // Frame 2: drawing an interleaved mesh with the same PSO lazily compiles the interleaved PSO.
+    let interleaved_stream = build_draw_stream(200);
+    let draws2 = exec
+        .execute_physical_stream(&interleaved_stream, &[])
+        .expect("execute interleaved draw");
+    assert_eq!(draws2, 1, "interleaved draw must execute");
+    assert_eq!(
+        exec.compiled_psos_this_frame, 1,
+        "interleaved PSO must compile on first interleaved draw"
+    );
+    assert!(
+        exec.has_compiled_render_pipeline(w, pso_slot, 1, &fmts, None),
+        "interleaved PSO must now be cached"
+    );
+    let (_, _, pixels2) = exec
+        .readback_pool_texture(1)
+        .expect("readback interleaved RT");
+    assert!(
+        pixels2[center] > 240 && pixels2[center + 1] < 8 && pixels2[center + 2] < 8,
+        "expected red interleaved pixel, got {:?}",
+        &pixels2[center..center + 4]
+    );
+}
+
+#[test]
+fn upload_frame_uniforms_ring_growth_invalidates_forward_shadow_project_view_bgs() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let initial = vec![0u8; 3072];
+    exec.upload_frame_uniforms_ring(&initial);
+    if let Some(ref mut s4) = exec.scene_4bgl {
+        s4.upload_frame_uniforms(&exec.device, &mut exec.frame_uploads, None, &initial);
+    }
+    let idx = {
+        let Some(ref mut s4) = exec.scene_4bgl else {
+            return;
+        };
+        let u_buf = exec
+            .frame_uniform_buffer
+            .as_ref()
+            .expect("frame_uniform_buffer initialized");
+        s4.get_or_create_forward_shadow_project_view_bg_idx(&exec.device, 1, None, u_buf, 256)
+    };
+    assert!(idx.is_some(), "forward shadow project view bg should cache");
+    assert_eq!(
+        exec.scene_4bgl
+            .as_ref()
+            .expect("scene_4bgl")
+            .forward_shadow_project_view_bg_count(),
+        1
+    );
+
+    // Cross 4096 bytes so `kernel.frame-uniform-ring` destroys and reallocates its buffer while
+    // `scene_4bgl.frame_uniform_buf` (which already grew past 4096 due to VIEW_BINDING_SIZE
+    // headroom) does NOT reallocate.
+    let grown = vec![0u8; 4608];
+    exec.upload_frame_uniforms_ring(&grown);
+    if let Some(ref mut s4) = exec.scene_4bgl {
+        s4.upload_frame_uniforms(&exec.device, &mut exec.frame_uploads, None, &grown);
+    }
+    assert_eq!(
+        exec.scene_4bgl
+            .as_ref()
+            .expect("scene_4bgl")
+            .forward_shadow_project_view_bg_count(),
+        0,
+        "growing kernel.frame-uniform-ring must invalidate cached forward_shadow_project_view_bgs"
+    );
+    exec.frame_uploads.flush_via_queue(&exec.queue);
+}
+
+#[test]
+fn frame_batch_defers_view_ring_destruction_until_end_frame_batch() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    if exec.scene_4bgl.is_none() {
+        return;
+    }
+
+    // Begin a nested frame batch and execute sub-frame 1 with a small uniform payload that
+    // fits within the initial 4096-byte `kernel.4bgl.view-ring` buffer. Sub-frame 1's recorded
+    // CommandBuffer stages a copy into that initial buffer.
+    exec.begin_frame_batch();
+    exec.begin_frame_batch();
+    let small_uniforms = vec![1u8; 512];
+    exec.execute_physical_stream(&[], &small_uniforms)
+        .expect("sub-frame 1 inside batch");
+    assert_eq!(exec.frame_batch.command_buffers.len(), 1);
+    assert!(
+        exec.frame_batch.deferred_destroy_buffers.is_empty(),
+        "initial sub-frame should not have replaced view-ring"
+    );
+
+    // Sub-frame 2 grows `uniform_data` past `kernel.4bgl.view-ring`'s initial 4096-byte capacity
+    // (and `kernel.frame-uniform-ring`), forcing both buffers to reallocate. Their old buffers
+    // MUST be deferred rather than destroyed while sub-frame 1's CommandBuffer is still pending.
+    let large_uniforms = vec![2u8; 8192];
+    exec.execute_physical_stream(&[], &large_uniforms)
+        .expect("sub-frame 2 inside batch");
+    assert_eq!(exec.frame_batch.command_buffers.len(), 2);
+    assert!(
+        exec.frame_batch.deferred_destroy_buffers.len() >= 2,
+        "expected both kernel.frame-uniform-ring and kernel.4bgl.view-ring replacements to be deferred, got {}",
+        exec.frame_batch.deferred_destroy_buffers.len()
+    );
+
+    // Inner `end_frame_batch` decrements depth without submitting or destroying deferred buffers.
+    exec.end_frame_batch();
+    assert_eq!(exec.frame_batch.depth, 1);
+    assert_eq!(exec.frame_batch.command_buffers.len(), 2);
+    assert!(exec.frame_batch.deferred_destroy_buffers.len() >= 2);
+
+    // Outer `end_frame_batch` submits both command buffers cleanly without validation errors
+    // (no "used in submit while destroyed"), then destroys and drains deferred buffers.
+    let val_scope = exec
+        .device
+        .push_error_scope(wgpu::ErrorFilter::Validation);
+    exec.end_frame_batch();
+    exec.poll_device_sync();
+    let validation_err = pollster::block_on(val_scope.pop());
+    assert!(
+        validation_err.is_none(),
+        "end_frame_batch submit must not raise GPU validation errors after view-ring growth: {validation_err:?}"
+    );
+    assert_eq!(exec.frame_batch.depth, 0);
+    assert!(exec.frame_batch.command_buffers.is_empty());
+    assert!(exec.frame_batch.deferred_destroy_buffers.is_empty());
+}
+
+#[test]
+fn update_texture_in_place_preserves_bind_groups_and_reallocates_on_resize() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    let desc_same = NativeTextureDesc {
+        width: 16,
+        height: 16,
+        format_code: 1, // Rgba8Unorm
+        usage: 0x04 | 0x02,
+        mip_level_count: 1,
+        array_layer_count: 1,
+        sample_count: 1,
+        dimension: None,
+        update_texture_id: Some(777),
+        label: Some("test.inplace-tex".to_owned()),
+    };
+    let red = [255u8, 0, 0, 255].repeat(256);
+    exec.create_texture(777, &desc_same, Some(&red));
+    let before_destroy = exec.pending_destroy_bytes;
+
+    // Seed a dummy frame bind-group cache entry so we can detect invalidation.
+    let dummy_bgl = exec
+        .device
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("test.inplace-bgl"),
+            entries: &[],
+        });
+    let dummy_bg = exec.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("test.inplace-bg"),
+        layout: &dummy_bgl,
+        entries: &[],
+    });
+    exec.frame_bg_cache.push(dummy_bg);
+    assert_eq!(exec.gpu_resource_counts().frame_bg_cache_len, 1);
+
+    // Same-descriptor update must upload in place with zero GPU destroy and zero BG invalidation.
+    let green = [0u8, 255, 0, 255].repeat(256);
+    assert!(
+        exec.update_texture_in_place(777, &desc_same, Some(&green)),
+        "matching descriptor must update texture in-place"
+    );
+    assert_eq!(
+        exec.pending_destroy_bytes, before_destroy,
+        "in-place texture update must not destroy old GPU texture"
+    );
+    assert_eq!(
+        exec.gpu_resource_counts().frame_bg_cache_len,
+        1,
+        "in-place texture update must not invalidate frame_bg_cache"
+    );
+    let tex_after = exec.textures.get(&777).expect("tex 777 still live");
+    assert!(tex_after.avg_linear_rgb[1] > 0.5 && tex_after.avg_linear_rgb[0] < 0.1);
+
+    // Resized descriptor must fall back to reallocation, invalidating frame_bg_cache cleanly.
+    let desc_resized = NativeTextureDesc {
+        width: 32,
+        height: 16,
+        ..desc_same
+    };
+    let blue = [0u8, 0, 255, 255].repeat(512);
+    assert!(
+        !exec.update_texture_in_place(777, &desc_resized, Some(&blue)),
+        "resized descriptor must reallocate"
+    );
+    assert_eq!(
+        exec.gpu_resource_counts().frame_bg_cache_len,
+        0,
+        "reallocated texture must invalidate frame_bg_cache"
+    );
+    assert!(exec.pending_destroy_bytes > before_destroy);
+    assert_eq!(exec.textures.get(&777).unwrap().width, 32);
 }

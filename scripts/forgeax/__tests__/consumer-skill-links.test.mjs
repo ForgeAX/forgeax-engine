@@ -3,9 +3,10 @@ import test from 'node:test';
 import { consumerSkillLinks, packageSkillLinks } from '../engine-package-lib.mjs';
 
 const members = {
+  engine: { name: '@forgeax/engine', files: ['dist', 'examples', 'README.md'] },
   render: { name: '@forgeax/engine-render', files: ['dist', 'src', 'README.md'] },
 };
-const present = new Set(['README.md', 'src/plan.ts']);
+const present = new Set(['README.md', 'src/plan.ts', 'examples/ecs-basics.ts']);
 const member = (directory) =>
   members[directory] && { ...members[directory], has: (path) => present.has(path) };
 const staged = (path) => path === 'skills/other/SKILL.md';
@@ -44,4 +45,13 @@ test('member links are stored one level deeper inside the Engine package', () =>
     ),
     'See [ECS](../../../node_modules/@forgeax/engine-ecs/README.md#world) and [CLI](../forgeax-engine-cli/SKILL.md).',
   );
+});
+
+test('retargets shipped @forgeax/engine examples for consumer and package layouts', () => {
+  const consumer = link('[ECS example](../../packages/engine/examples/ecs-basics.ts)');
+  assert.equal(
+    consumer,
+    '[ECS example](../../node_modules/@forgeax/engine/examples/ecs-basics.ts)',
+  );
+  assert.equal(packageSkillLinks(consumer), '[ECS example](../../../examples/ecs-basics.ts)');
 });

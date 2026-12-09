@@ -22,6 +22,7 @@ pub const OP_UPDATE_MATERIAL_BINDINGS: u16 = 0x07;
 pub const OP_SET_LIGHTS: u16 = 0x08;
 pub const OP_SET_ENVIRONMENT: u16 = 0x09;
 pub const OP_SET_INSTANCES: u16 = 0x0A;
+pub const OP_SET_CLUSTER_DATA: u16 = 0x0B;
 
 /// Flags encoded in the upper 16 bits of `OP_SET_INSTANCES` `word0`.
 pub const INSTANCE_FLAG_HAS_COLORS: u16 = 1 << 0;
@@ -56,6 +57,7 @@ pub const OBJ_FLAG_FRUSTUM_CULLED: u32 = 1 << 3;
 pub const OBJ_FLAG_TRANSPARENT: u32 = 1 << 4;
 pub const OBJ_FLAG_MASKED: u32 = 1 << 5;
 pub const OBJ_FLAG_GPU_DRIVEN: u32 = 1 << 6;
+pub const OBJ_FLAG_STATIC: u32 = 1 << 7;
 
 pub const LIGHT_KIND_DIRECTIONAL: u8 = 0;
 pub const LIGHT_KIND_POINT: u8 = 1;
@@ -203,6 +205,9 @@ pub struct RetainedRenderScene {
     pub materials: SlotTable<MaterialMeta>,
     pub lights: Vec<LightRecord>,
     pub lights_dirty: bool,
+    /// Packed clustered-lighting u32 buffer `[header(16) | dirIndices | grid | lightIndexList]`.
+    pub cluster_data: Vec<u32>,
+    pub cluster_data_dirty: bool,
     pub environment: EnvironmentState,
     /// Flat GPU joint palette storage updated incrementally by `OP_SET_SKIN_JOINTS`.
     pub skin_joints: Vec<[f32; 16]>,
@@ -258,6 +263,8 @@ impl RetainedRenderScene {
             materials: SlotTable::with_capacity(256),
             lights: Vec::with_capacity(64),
             lights_dirty: false,
+            cluster_data: Vec::new(),
+            cluster_data_dirty: false,
             environment: EnvironmentState::default(),
             skin_joints: Vec::with_capacity(64),
             skin_dirty_ranges: Vec::with_capacity(16),
@@ -553,6 +560,8 @@ impl RetainedRenderScene {
             self.clear_objects();
             self.lights.clear();
             self.lights_dirty = true;
+            self.cluster_data.clear();
+            self.cluster_data_dirty = true;
         }
 
         self.epoch = epoch;
@@ -943,6 +952,20 @@ impl RetainedRenderScene {
                     }
                     cursor += aligned;
                 }
+                OP_SET_CLUSTER_DATA => {
+                    let word_count = count_or_len;
+                    let needed = word_count.saturating_mul(4);
+                    if cursor + needed > end {
+                        return Err(DeltaError::MalformedPayload);
+                    }
+                    self.cluster_data.clear();
+                    self.cluster_data.reserve(word_count);
+                    for w in 0..word_count {
+                        self.cluster_data.push(read_u32(bytes, cursor + w * 4));
+                    }
+                    self.cluster_data_dirty = true;
+                    cursor += needed;
+                }
                 _ => return Err(DeltaError::MalformedPayload),
             }
         }
@@ -987,6 +1010,10 @@ impl RetainedRenderScene {
             self.local_aabb_min[row] = local_min;
             self.local_aabb_max[row] = local_max;
             let (wmin, wmax) = transform_aabb(local_min, local_max, &self.transforms[row]);
+            // GPU copies of the bounds follow the dirty rows.
+            if self.world_aabb_min[row] != wmin || self.world_aabb_max[row] != wmax {
+                self.mark_row_dirty(row);
+            }
             self.world_aabb_min[row] = wmin;
             self.world_aabb_max[row] = wmax;
             return;

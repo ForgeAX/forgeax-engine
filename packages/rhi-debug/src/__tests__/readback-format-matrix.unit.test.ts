@@ -1,5 +1,5 @@
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
 import { describe, expect, it } from 'vitest';
+import { createShaderModule, rhi } from '../null-adapter/index';
 import type { BootstrapResource, Tape } from '../protocol/types';
 import type { ReplayReadbackResult } from '../replay/readback';
 import type { TextureSubresource } from '../replay/session';

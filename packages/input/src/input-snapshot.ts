@@ -122,6 +122,45 @@ export interface VirtualAxisSample {
   readonly y: number;
 }
 
+export type XrInputHand = 'left' | 'right';
+
+export interface XrPoseSnapshot {
+  readonly valid: boolean;
+  readonly position: readonly [number, number, number];
+  readonly quaternion: readonly [number, number, number, number];
+}
+
+export interface XrControllerInputSample {
+  readonly connected: boolean;
+  readonly grip: XrPoseSnapshot;
+  readonly aim: XrPoseSnapshot;
+  readonly trigger: number;
+  readonly squeeze: number;
+  readonly thumbstick: readonly [number, number];
+  readonly buttonsPressed: number;
+  readonly buttonsTouched: number;
+}
+
+export interface XrHandInputSample {
+  readonly tracked: boolean;
+  readonly pinchStrength: number;
+  readonly pinchPosition: readonly [number, number, number];
+}
+
+export interface XrInputSample {
+  readonly connected: boolean;
+  readonly head: XrPoseSnapshot;
+  readonly controllers?: Readonly<Partial<Record<XrInputHand, XrControllerInputSample>>>;
+  readonly hands?: Readonly<Partial<Record<XrInputHand, XrHandInputSample>>>;
+}
+
+export interface XrInputReader {
+  readonly connected: boolean;
+  readonly head: XrPoseSnapshot;
+  controller(hand: XrInputHand): XrControllerInputSample;
+  hand(hand: XrInputHand): XrHandInputSample;
+}
+
 /**
  * Configuration for an on-screen virtual joystick (M3). Consumed by
  * attachBrowserInputBackend and passed through to deriveVirtualAxes.
@@ -313,6 +352,12 @@ export interface InputSnapshot {
    */
   readonly gestureEvents: readonly GestureEvent[];
   /**
+   * Read-only XR 6DoF head, controller, and hand tracking device cluster.
+   * Returns frozen neutral defaults (`connected=false`, identity pose, `0` axes)
+   * when no OpenXR session is attached (charter P3: empty signal is the signal).
+   */
+  readonly xr: XrInputReader;
+  /**
    * Action mapping readpoint. Returns a frozen reader for the named action.
    * When `name` is registered in the InputMap, `isPressed()` / `justPressed()`
    * / `justReleased()` / `strength` reflect the derived state. Unregistered
@@ -426,6 +471,8 @@ export interface InputBackendSample {
   /** Physical code press edges latched since the previous frame-start scan. */
   readonly pressedCodes?: ReadonlySet<string>;
   readonly buttons: readonly [boolean, boolean, boolean];
+  /** Optional XR 6DoF head/controller/hand sample populated by OpenXR runtime. */
+  readonly xr?: XrInputSample;
   /** Mouse button press edges latched since the previous frame-start scan. */
   readonly pressedButtons?: readonly [boolean, boolean, boolean];
   /** Mouse button release edges latched since the previous frame-start scan. */
@@ -528,6 +575,86 @@ const EMPTY_POINTER: PointerSample = Object.freeze({
   pointerType: 'mouse' as PointerType,
   delta: EMPTY_AXIS,
 });
+const EMPTY_XR_POSE: XrPoseSnapshot = Object.freeze({
+  valid: false,
+  position: Object.freeze([0, 0, 0] as const),
+  quaternion: Object.freeze([0, 0, 0, 1] as const),
+});
+const DISCONNECTED_XR_CONTROLLER: XrControllerInputSample = Object.freeze({
+  connected: false,
+  grip: EMPTY_XR_POSE,
+  aim: EMPTY_XR_POSE,
+  trigger: 0,
+  squeeze: 0,
+  thumbstick: Object.freeze([0, 0] as const),
+  buttonsPressed: 0,
+  buttonsTouched: 0,
+});
+const UNTRACKED_XR_HAND: XrHandInputSample = Object.freeze({
+  tracked: false,
+  pinchStrength: 0,
+  pinchPosition: Object.freeze([0, 0, 0] as const),
+});
+const DISCONNECTED_XR_READER: XrInputReader = Object.freeze({
+  connected: false,
+  head: EMPTY_XR_POSE,
+  controller: () => DISCONNECTED_XR_CONTROLLER,
+  hand: () => UNTRACKED_XR_HAND,
+});
+
+function freezeXrPose(pose: XrPoseSnapshot | undefined): XrPoseSnapshot {
+  if (!pose) return EMPTY_XR_POSE;
+  return Object.freeze({
+    valid: pose.valid,
+    position: Object.freeze([pose.position[0], pose.position[1], pose.position[2]] as const),
+    quaternion: Object.freeze([
+      pose.quaternion[0],
+      pose.quaternion[1],
+      pose.quaternion[2],
+      pose.quaternion[3],
+    ] as const),
+  });
+}
+
+function buildXrReader(sample: XrInputSample | undefined): XrInputReader {
+  if (!sample?.connected) return DISCONNECTED_XR_READER;
+  const head = freezeXrPose(sample.head);
+  const freezeCtrl = (c: XrControllerInputSample | undefined): XrControllerInputSample =>
+    c?.connected
+      ? Object.freeze({
+          connected: true,
+          grip: freezeXrPose(c.grip),
+          aim: freezeXrPose(c.aim),
+          trigger: c.trigger,
+          squeeze: c.squeeze,
+          thumbstick: Object.freeze([c.thumbstick[0], c.thumbstick[1]] as const),
+          buttonsPressed: c.buttonsPressed,
+          buttonsTouched: c.buttonsTouched,
+        })
+      : DISCONNECTED_XR_CONTROLLER;
+  const freezeHand = (h: XrHandInputSample | undefined): XrHandInputSample =>
+    h?.tracked
+      ? Object.freeze({
+          tracked: true,
+          pinchStrength: h.pinchStrength,
+          pinchPosition: Object.freeze([
+            h.pinchPosition[0],
+            h.pinchPosition[1],
+            h.pinchPosition[2],
+          ] as const),
+        })
+      : UNTRACKED_XR_HAND;
+  const leftCtrl = freezeCtrl(sample.controllers?.left);
+  const rightCtrl = freezeCtrl(sample.controllers?.right);
+  const leftHand = freezeHand(sample.hands?.left);
+  const rightHand = freezeHand(sample.hands?.right);
+  return Object.freeze({
+    connected: true,
+    head,
+    controller: (hand: XrInputHand) => (hand === 'left' ? leftCtrl : rightCtrl),
+    hand: (hand: XrInputHand) => (hand === 'left' ? leftHand : rightHand),
+  });
+}
 
 function indexBy<T, K, V>(
   samples: readonly T[] | undefined,
@@ -685,6 +812,7 @@ export function snapshotFromSample(
     pointerEvents: pointerEvts,
     gesture,
     gestureEvents: gestureEvts,
+    xr: buildXrReader(sample.xr),
   };
   return Object.freeze(snapshot);
 }

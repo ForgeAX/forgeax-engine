@@ -200,14 +200,14 @@ impl LayoutPassState<'_> {
     /// physical coordinates and round it into `final_layout`. Mirrors `taffy::round_layout`,
     /// which it replaces: rounding is applied to cumulative physical positions so that adjacent
     /// boxes never gain gaps or overlaps.
-    pub(crate) fn physicalise_and_round_layout(&mut self, root: NodeId) {
+    pub(crate) fn physicalise_and_round_layout(&mut self, root: NodeId) -> bool {
         let viewport = self.stylist.device().au_viewport_size();
         let viewport = Size {
             width: viewport.width.to_f32_px(),
             height: viewport.height.to_f32_px(),
         };
         let root_wm = self.layout_wm_of(dom_node_id(root));
-        self.physicalise_and_round_inner(root, root_wm, viewport, Point::ZERO, Point::ZERO);
+        self.physicalise_and_round_inner(root, root_wm, viewport, Point::ZERO, Point::ZERO)
     }
 
     fn physicalise_and_round_inner(
@@ -217,8 +217,44 @@ impl LayoutPassState<'_> {
         placer_size: Size<f32>,
         parent_pos: Point<f32>,
         rounded_parent_pos: Point<f32>,
-    ) {
+    ) -> bool {
         let unrounded = physical_layout(self.get_unrounded_layout(node_id), placer_wm, placer_size);
+        let dom_id = dom_node_id(node_id);
+        let round_sig = {
+            let n = &self.nodes[dom_id];
+            let mut h = 0xCBF29CE484222325u64 ^ n.paint_version;
+            for v in [
+                placer_wm.bits() as u64,
+                placer_size.width.to_bits() as u64,
+                placer_size.height.to_bits() as u64,
+                parent_pos.x.to_bits() as u64,
+                parent_pos.y.to_bits() as u64,
+                rounded_parent_pos.x.to_bits() as u64,
+                rounded_parent_pos.y.to_bits() as u64,
+                unrounded.location.x.to_bits() as u64,
+                unrounded.location.y.to_bits() as u64,
+                unrounded.size.width.to_bits() as u64,
+                unrounded.size.height.to_bits() as u64,
+                unrounded.scrollable_overflow_rect.left.to_bits() as u64,
+                unrounded.scrollable_overflow_rect.top.to_bits() as u64,
+                unrounded.scrollable_overflow_rect.right.to_bits() as u64,
+                unrounded.scrollable_overflow_rect.bottom.to_bits() as u64,
+            ] {
+                h ^= v;
+                h = h.wrapping_mul(0x100000001B3);
+            }
+            h
+        };
+        {
+            let n = &self.nodes[dom_id];
+            if !n.has_damaged_descendants()
+                && !n.is_anonymous()
+                && n.damage().is_none_or(|d| d.is_empty())
+                && n.cached_round_sig == Some(round_sig)
+            {
+                return false;
+            }
+        }
 
         let pos = Point {
             x: parent_pos.x + unrounded.location.x,
@@ -266,6 +302,13 @@ impl LayoutPassState<'_> {
             bottom: from_top(overflow.bottom),
         };
 
+        let prev = *self.nodes[dom_id].final_layout();
+        let mut changed = self.nodes[dom_id].cached_round_sig.is_none()
+            || prev.location != layout.location
+            || prev.size != layout.size
+            || prev.padding != layout.padding
+            || prev.border != layout.border;
+
         // `unrounded_layout` is left in the placer's writing mode: Taffy's cache may skip re-placing
         // this node on a later layout, and only `final_layout` is read downstream.
         self.set_final_layout(node_id, &layout);
@@ -277,13 +320,15 @@ impl LayoutPassState<'_> {
         for index in 0..self.child_count(node_id) {
             let child = self.get_child_id(node_id, index);
             if !self.is_out_of_flow(child) {
-                self.physicalise_and_round_inner(child, wm, size, pos, rounded_pos);
+                changed |= self.physicalise_and_round_inner(child, wm, size, pos, rounded_pos);
             }
         }
         for index in 0..self.hoisted_child_count(node_id) {
             let child = self.get_hoisted_child_id(node_id, index);
-            self.physicalise_and_round_inner(child, wm, size, pos, rounded_pos);
+            changed |= self.physicalise_and_round_inner(child, wm, size, pos, rounded_pos);
         }
+        self.nodes[dom_id].cached_round_sig = Some(round_sig);
+        changed
     }
 }
 

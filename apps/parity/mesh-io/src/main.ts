@@ -14,19 +14,19 @@ import {
 
 import { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer, perspective, renderComponentsPlugin } from '@forgeax/engine-render';
 import {
-  attachRecorder,
+  attachGpuDeviceRecorder,
   buildFrameModel,
   decodeTape,
   encodeTape,
   openReplay,
-  replayDeviceRequest,
   type WorkEntry,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { buildKernelVerticesFromMeshAsset } from '@forgeax/engine-render/kernel';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { skinningPlugin } from '@forgeax/engine-skinning';
 import { propagateTransforms, Transform, scenePlugin } from '@forgeax/engine-scene';
-import { type MeshAsset, ok } from '@forgeax/engine-types';
+import type { MeshAsset } from '@forgeax/engine-types';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { fixtures } from 'virtual:mesh-io-fixtures';
 import { MESH_IO_LOGICAL_FRAMES, meshIoFrameIndices } from './frame-profile';
@@ -63,22 +63,25 @@ function drawnIndexBytes(draw: WorkEntry, bytes: Uint8Array, byteLength: number)
   return bytes.subarray(start, start + byteLength);
 }
 
-function drawnVertexBytes(mesh: MeshAsset, draw: WorkEntry, page: Uint8Array): Uint8Array | undefined {
+function drawnVertexBytes(draw: WorkEntry, page: Uint8Array, byteLength: number): Uint8Array | undefined {
   const start = drawnVertexStart(draw);
-  if (start === undefined || start + mesh.vertices.byteLength > page.length) return undefined;
-  return page.subarray(start, start + mesh.vertices.byteLength);
+  if (start === undefined || start + byteLength > page.length) return undefined;
+  return page.subarray(start, start + byteLength);
+}
+
+// The renderer draws an imported mesh from the kernel vertex its asset sync uploads: twelve
+// floats (a mesh with vertex colors carries them in the tangent lane) plus the skin lanes.
+function uploadedVertices(mesh: MeshAsset, draw: WorkEntry): Float32Array {
+  return draw.vertexBuffers.length === 1 ? buildKernelVerticesFromMeshAsset(mesh).vertices : mesh.vertices;
 }
 
 function matchesImportedVertices(mesh: MeshAsset, draw: WorkEntry, page: Uint8Array): boolean {
   const bindings = draw.vertexBuffers;
   const position = bindings[0];
-  const bytes = drawnVertexBytes(mesh, draw, page);
+  const expected = uploadedVertices(mesh, draw);
+  const bytes = drawnVertexBytes(draw, page, expected.byteLength);
   if (position === undefined || bytes === undefined) return false;
-  const source = new Uint8Array(
-    mesh.vertices.buffer,
-    mesh.vertices.byteOffset,
-    mesh.vertices.byteLength,
-  );
+  const source = new Uint8Array(expected.buffer, expected.byteOffset, expected.byteLength);
   if (bindings.length === 1)
     return (position.size ?? bytes.length) >= bytes.length && difference(bytes, source) === 0;
 
@@ -130,6 +133,24 @@ Object.assign(window, { meshIoReadFile: (name: string, offset: number) => {
   return encodeBase64(file.bytes.subarray(offset, offset + 1024 * 1024));
 } });
 
+// The recorder attaches to the device the renderer's kernel creates.
+async function createRecordedRenderer(canvas: HTMLCanvasElement) {
+  let attached: Awaited<ReturnType<typeof attachGpuDeviceRecorder>> | undefined;
+  const host = value(await createKernelCompatRenderer(canvas, {
+    surfaceAlphaMode: 'premultiplied',
+    gpuPassTiming: {},
+    gpuDeviceObserver: {
+      async deviceCreated(device) {
+        attached = await attachGpuDeviceRecorder(device, { surface: canvas.getContext('webgpu') as GPUCanvasContext });
+      },
+    },
+    bundler: { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },
+  }));
+  const reported = attached as Awaited<ReturnType<typeof attachGpuDeviceRecorder>> | undefined;
+  if (reported === undefined) throw new Error('the renderer reported no GPU device to record');
+  return { host, recorder: reported.unwrap() };
+}
+
 async function run() {
   const info = (await navigator.gpu.requestAdapter())?.info;
   const hardware = info === undefined ? null : { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description };
@@ -146,14 +167,7 @@ async function run() {
     panel.innerHTML = `<h2>${fixture.label}</h2><canvas width="320" height="240"></canvas><div class="status">Loading Catalog…</div>`;
     document.querySelector('#grid')!.append(panel);
     const canvas = panel.querySelector('canvas')!;
-    const recorder = attachRecorder(webgpu).unwrap();
-    const host = value(await createKernelCompatRenderer(canvas, {
-      surfaceAlphaMode: 'premultiplied',
-      gpuPassTiming: {},
-      rhi: recorder.backend.rhi,
-      rhiInstrumentation: { resolveSurfaceDevice: (device) => ok(recorder.backend.unwrapDeviceForSurface(device).unwrap()) },
-      bundler: { ...forgeaxBundlerAdapter(), importTransport: createRuntimeAssetImportTransport(runtimeBinding) },
-    }));
+    const { host, recorder } = await createRecordedRenderer(canvas);
     // This driver creates these devices. Preserve the submitted image before
     // retiring the renderer; the gallery must not retain per-scene GPU timing pools.
     const liveNative = value(host.renderer.nativeDevice());
@@ -273,11 +287,10 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
     const selected = draws.at(-1)!;
     const resource = selected.attachments!.colorResolveViewHandleIds[0] ?? selected.attachments!.colorViewHandleIds[0];
     if (resource === undefined) throw new Error('missing drawn scene target');
-    const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const device = (await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))).unwrap();
-    const replayNative = device.nativeDevice().unwrap();
+    const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+    const replayNative = device.gpuDevice;
     replayNative.pushErrorScope('validation');
-    const replay = (await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })).unwrap();
+    const replay = (await openReplay(tape, device)).unwrap();
     let replayChangedBytes = -1;
     let inspection: unknown;
     const geometryChecks: unknown[] = [];
@@ -298,7 +311,7 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
               meshBytes: loadedMeshes.map((mesh) => mesh.vertices.byteLength),
             })}`,
           );
-        const vertexRead = { bytes: drawnVertexBytes(match, draw, vertexPage.bytes)! };
+        const vertexRead = { bytes: drawnVertexBytes(draw, vertexPage.bytes, uploadedVertices(match, draw).byteLength)! };
         const indexRead = { bytes: drawnIndexBytes(draw, indexPage.bytes, match.indices.byteLength) };
         const indexDelta = difference(indexRead.bytes, new Uint8Array(match.indices.buffer, match.indices.byteOffset, match.indices.byteLength));
         if (indexDelta !== 0) throw new Error(`GPU index bytes differ from imported mesh: ${indexDelta}`);
@@ -334,11 +347,10 @@ if (!(sceneAssets instanceof AssetRegistry)) throw new Error('Scene requires its
     }) }).unwrap();
     save(`${fixture.id}/missing-draw.rhitape`, falsified);
     const falsifierTape = decodeTape(falsified).unwrap();
-    const controlAdapter = (await webgpu.rhi.requestAdapter()).unwrap();
-    const controlDevice = (await controlAdapter.requestDevice(replayDeviceRequest(falsifierTape, controlAdapter.features, controlAdapter.limits))).unwrap();
-    const control = (await openReplay(falsifierTape, { device: controlDevice, createShaderModule: webgpu.createShaderModule })).unwrap();
+    const controlDevice = (await requestReplayBackend(falsifierTape, navigator.gpu)).unwrap();
+    const control = (await openReplay(falsifierTape, controlDevice)).unwrap();
     let falsifierChangedBytes = 0;
-    const controlNative = controlDevice.nativeDevice().unwrap();
+    const controlNative = controlDevice.gpuDevice;
     controlNative.pushErrorScope('validation');
     try {
       const read = (await control.readResourceAtWork(resource, model.works.at(-1)!.workIndex)).unwrap();

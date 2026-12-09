@@ -101,6 +101,9 @@ export function publicationFrameDependencies(
     | 'volumetricFog'
     | 'projectedDecals'
     | 'cloudLayer'
+    | 'waterBodies'
+    | 'waterZones'
+    | 'terrains'
   >,
 ): number[] {
   const handles = new Set<number>();
@@ -114,6 +117,15 @@ export function publicationFrameDependencies(
   }
   if (frame.cloudLayer?.status === 'sampled')
     for (const texture of frame.cloudLayer.textures) add(texture.handle);
+  for (const body of frame.waterBodies ?? []) {
+    add(body.body);
+    for (const extra of body.extraAssetHandles ?? []) add(extra);
+  }
+  for (const zone of frame.waterZones ?? []) add(zone.zone);
+  for (const terrain of frame.terrains ?? []) {
+    add(terrain.asset);
+    for (const extra of terrain.extraAssetHandles ?? []) add(extra);
+  }
   add(frame.skylight?.equirectHandle);
   add(frame.skybox?.equirectHandle);
   for (const camera of [...frame.cameras, ...frame.auxiliaryCameras]) add(camera.output?.colorLut);

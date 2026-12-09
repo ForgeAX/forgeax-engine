@@ -11,7 +11,7 @@ import {
   replayDeviceRequest,
   tapeDigest,
 } from '../../packages/rhi-debug/dist/index.mjs';
-import * as backend from '../../packages/rhi-webgpu/dist/index.mjs';
+import * as backend from '../../packages/rhi-debug/dist/webgpu-adapter/index.mjs';
 
 const [input, destination] = process.argv.slice(2);
 assert(

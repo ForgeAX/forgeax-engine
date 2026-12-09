@@ -11,7 +11,6 @@ import {
   MeshRenderer,
   renderPublicationTransfers,
 } from '@forgeax/engine-render';
-import { rhi } from '@forgeax/engine-rhi-webgpu';
 import { Transform } from '@forgeax/engine-scene';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
@@ -147,7 +146,7 @@ it.each([
     const renderer = (
       await createRenderer(
         canvas,
-        { rhi, publicationSource: identity, shadowWorkload: true },
+        { publicationSource: identity, shadowWorkload: true },
         { shaderManifestUrl: manifestUrl },
       )
     ).unwrap();

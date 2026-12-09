@@ -23,20 +23,6 @@ export const VolumetricFogSamplingValue = {
 
 export type VolumetricFogSampling = 'noise' | 'density' | 'density-albedo' | 'uniform';
 
-const VOLUMETRIC_SAMPLING_LANES: Readonly<Record<VolumetricFogSampling, number>> = {
-  noise: VolumetricFogSamplingValue.noise,
-  density: VolumetricFogSamplingValue.density,
-  'density-albedo': VolumetricFogSamplingValue.densityAlbedo,
-  uniform: VolumetricFogSamplingValue.uniform,
-};
-
-/** Shader lane value of a sampling mode (`VolumetricFogSamplingValue` in authoring order). */
-export function volumetricFogSamplingLane(sampling: VolumetricFogSampling | undefined): number {
-  return sampling === undefined
-    ? VolumetricFogSamplingValue.noise
-    : (VOLUMETRIC_SAMPLING_LANES[sampling] ?? VolumetricFogSamplingValue.noise);
-}
-
 export interface VolumeDensityBinding {
   readonly guid: string;
   readonly generation: number;

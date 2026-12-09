@@ -1,11 +1,11 @@
 import type { PipelineLibraryManifest } from '@forgeax/engine-rhi';
 import { PipelineRecipeState } from '@forgeax/engine-rhi';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
 import { expect } from 'vitest';
 import { buildFrameModel } from '../frame-model';
 import { decodeTape } from '../protocol/codec';
 import { attachRecorder } from '../recorder/session';
 import { openReplay } from '../replay/session';
+import * as webgpu from '../webgpu-adapter/index';
 
 const vertex = `@vertex fn vs(@builtin(vertex_index) i:u32)->@builtin(position) vec4f {
   let p=array<vec2f,3>(vec2f(-1,-1),vec2f(3,-1),vec2f(-1,3)); return vec4f(p[i],0,1);

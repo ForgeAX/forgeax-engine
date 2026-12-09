@@ -54,6 +54,10 @@ export interface ThreePerfEvidence {
   processedCubeCount: number;
   cameraRotationRadians: number;
   frameIntervalsMs: number[];
+  /** Per frame: from the start of its update to the device finishing all work submitted by then. */
+  frameCompletionSamplesMs: number[];
+  /** `?serial=1` only. One frame outstanding at a time: frame start to the device finishing it. */
+  serialFrameSamplesMs: number[];
   cubeUpdateSamplesMs: number[];
   renderSamplesMs: number[];
   frameErrors: string[];
@@ -204,6 +208,8 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
     processedCubeCount: 0,
     cameraRotationRadians: 0,
     frameIntervalsMs: [],
+    frameCompletionSamplesMs: [],
+    serialFrameSamplesMs: [],
     cubeUpdateSamplesMs: [],
     renderSamplesMs: [],
     frameErrors: [],
@@ -212,6 +218,7 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
   };
   window.__threePerf = evidence;
 
+  const serial = params.get('serial') === '1';
   let elapsed = 0;
   let lastFrameAt: number | undefined;
   const animate = async (): Promise<void> => {
@@ -243,6 +250,14 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
       const renderStart = performance.now();
       renderer.render(scene, camera);
       evidence.renderSamplesMs.push(performance.now() - renderStart);
+      const device = (renderer as unknown as { backend?: { device?: GPUDevice } }).backend?.device;
+      if (serial && device !== undefined) {
+        await device.queue.onSubmittedWorkDone();
+        evidence.serialFrameSamplesMs.push(performance.now() - frameAt);
+      } else
+        void device?.queue.onSubmittedWorkDone().then(() => {
+          evidence.frameCompletionSamplesMs.push(performance.now() - frameAt);
+        });
       evidence.frameProgress += 1;
       evidence.processedCubeCount = processed;
       evidence.rendererInfo = renderer.info;
@@ -251,9 +266,13 @@ async function bootstrap(target: HTMLCanvasElement, options: WorkloadOptions): P
       evidence.frameErrors.push(message);
       console.error(`[three-10k-cubes-lights] frame error: ${message}`);
     }
-    if (evidence.frameProgress < MAX_FRAMES) requestAnimationFrame(() => void animate());
+    if (evidence.frameProgress >= MAX_FRAMES) return;
+    // Serial control: no rAF, one submission outstanding.
+    if (serial) setTimeout(() => void animate(), 0);
+    else requestAnimationFrame(() => void animate());
   };
-  requestAnimationFrame(() => void animate());
+  if (serial) setTimeout(() => void animate(), 0);
+  else requestAnimationFrame(() => void animate());
 }
 
 function checksumPositions(positions: ArrayLike<number>): string {

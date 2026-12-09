@@ -263,7 +263,7 @@ test('frame/window/clock admission is required even without credit inference', (
 });
 
 test('analysis and fixture modules import from stdin without running their CLI', () => {
-  const urls = ['../analyze_phone_completion.mjs', '../build_completion_timing_fixture.mjs'].map(
+  const urls = ['../analyze_phone_completion.mjs'].map(
     (path) => new URL(path, import.meta.url).href,
   );
   assert.equal(

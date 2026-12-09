@@ -117,6 +117,52 @@ export default definePack({
   },
 });
 `;
+let drawn = '';
+// A unit box with a front outline drawn 30 percent too large: only the opt-in drawing check sees it.
+const DRAWN = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
+import { model } from '@forgeax/engine-modeling';
+export default definePack({
+  schemaVersion: '2.0.0',
+  packageId: definePackageId('01900000-0000-7000-8000-00000000a0e8'),
+  build() {
+    const m = model();
+    m.box({ size: [1, 1, 1] });
+    m.uv.project({ mode: 'box', scale: 1 });
+    m.drawing({
+      name: 'sheet',
+      views: [{ id: 'front', ortho: 'front' }],
+      items: [
+        {
+          id: 'outline',
+          view: 'front',
+          role: 'silhouette',
+          kind: 'curve',
+          closed: true,
+          curve: { kind: 'polyline', points: [[-0.65, -0.65], [0.65, -0.65], [0.65, 0.65], [-0.65, 0.65]] },
+        },
+      ],
+    });
+    return m.finish({ key: 'drawn' });
+  },
+});
+`;
+let crossed = '';
+// Two closed boxes appended through each other and one resting clear of them.
+const CROSSED = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
+import { model } from '@forgeax/engine-modeling';
+export default definePack({
+  schemaVersion: '2.0.0',
+  packageId: definePackageId('01900000-0000-7000-8000-00000000a0e9'),
+  build() {
+    const m = model();
+    m.box({ size: [1, 1, 1] });
+    m.box({ size: [1, 1, 1], center: [0.5, 0.25, 0.25] });
+    m.box({ size: [1, 1, 1], center: [4, 0, 0] });
+    m.uv.project({ mode: 'box', scale: 1 });
+    return m.finish({ key: 'crossed' });
+  },
+});
+`;
 let slow = '';
 // uv1 is written on the top face only at the 'decal' checkpoint, then completed.
 const DECAL = `import { definePack, definePackageId } from '@forgeax/engine-pack/source';
@@ -187,6 +233,10 @@ beforeAll(async () => {
   slow = relative(root, join(directory, 'slow.pack.ts'));
   await writeFile(join(directory, 'uvless.pack.ts'), UVLESS);
   uvless = relative(root, join(directory, 'uvless.pack.ts'));
+  await writeFile(join(directory, 'crossed.pack.ts'), CROSSED);
+  crossed = relative(root, join(directory, 'crossed.pack.ts'));
+  await writeFile(join(directory, 'drawn.pack.ts'), DRAWN);
+  drawn = relative(root, join(directory, 'drawn.pack.ts'));
 });
 afterAll(async () => {
   await rm(directory, { recursive: true, force: true });
@@ -225,6 +275,7 @@ describe('model.* tools', () => {
       'model interference',
       'model synthesize',
       'model bake',
+      'model reference',
       'model compare',
       'model microscope',
       'model turntable',
@@ -340,6 +391,47 @@ describe('model.* tools', () => {
     // Flat export normals make every edge hard; the fixture's continuous uv0 crosses them.
     expect(plain.has('bake')).toBe(false);
     expect((await codes({ bake: { normals: { mode: 'flat' } } })).has('bake')).toBe(true);
+  });
+
+  it('validate checks the session drawings only when asked', { timeout: 60000 }, async () => {
+    const codes = async (args: Record<string, unknown>) => {
+      const result = await tools()('model.validate', { source: drawn, ...args });
+      expect(result.ok).toBe(true);
+      expect(toolJsonSchema(MODEL_VALIDATE_REPORT_SCHEMA).parse(result.value).ok).toBe(true);
+      const report = result.value as { sessions: { issues: { code: string }[] }[] };
+      return new Set(report.sessions[0]?.issues.map((issue) => issue.code));
+    };
+    expect((await codes({})).has('drawing')).toBe(false);
+    expect((await codes({ drawing: true })).has('drawing')).toBe(true);
+  });
+
+  it('validate counts crossings between appended parts only when asked', {
+    timeout: 60000,
+  }, async () => {
+    const issues = async (args: Record<string, unknown>) => {
+      const result = await tools()('model.validate', { source: crossed, ...args });
+      expect(result.ok).toBe(true);
+      expect(toolJsonSchema(MODEL_VALIDATE_REPORT_SCHEMA).parse(result.value).ok).toBe(true);
+      const report = result.value as {
+        sessions: { issues: { code: string; detail?: Record<string, unknown> }[] }[];
+      };
+      return report.sessions[0]?.issues ?? [];
+    };
+    const plain = await issues({});
+    expect(plain.some((issue) => issue.code === 'shell-overlap')).toBe(false);
+    const total = plain.find((issue) => issue.code === 'self-intersection')?.detail?.crossings;
+    expect(total).toBeGreaterThan(0);
+    const split = await issues({ shells: true });
+    const overlap = split.find((issue) => issue.code === 'shell-overlap');
+    // Every crossing of this model lies between two components, none inside one.
+    expect(overlap?.detail?.crossings).toBe(total);
+    const counted = (await issues({ shells: { expected: 2 } })).filter(
+      (issue) => issue.code === 'shell-overlap',
+    );
+    expect(counted.map((issue) => issue.detail?.reason).sort()).toEqual([
+      'component-count',
+      'crossing',
+    ]);
   });
 
   it('validate locates issues on faces and on the source line that created them', {

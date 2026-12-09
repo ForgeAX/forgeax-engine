@@ -15,6 +15,7 @@ it('renders the Standard anisotropic lobe and isolated environment response on D
   const renderer = new WebGPURenderer({
     canvas: surface.canvas as unknown as OffscreenCanvas,
     forgeax: {
+      headless: true,
       bundler: { shaderManifestUrl: shaderManifestUrl(await buildEngineShaderTemplateManifest()) },
     },
   });

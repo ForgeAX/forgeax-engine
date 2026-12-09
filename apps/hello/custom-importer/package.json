@@ -26,7 +26,6 @@
         "@forgeax/engine-assets-runtime",
         "@forgeax/engine-ecs",
         "@forgeax/engine-pack",
-        "@forgeax/engine-rhi-wgpu",
         "@forgeax/engine-runtime",
         "@forgeax/engine-vite-plugin-pack"
       ],

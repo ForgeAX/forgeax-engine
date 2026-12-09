@@ -1198,6 +1198,7 @@ describe('DevKit workspace provider', () => {
       root: canonicalRoot,
       name: 'Workspace Game',
       assetRoots: ['assets'],
+      assetLibraries: [],
     });
     const target = opened.testWorldTarget;
     if (target === undefined) throw new Error('provider fixture did not return a target');

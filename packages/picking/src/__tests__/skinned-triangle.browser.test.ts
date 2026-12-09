@@ -1,5 +1,4 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-webgpu';
+import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
 import { it } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { createKernelCompatRenderer } from '../../../runtime/src/createKernelCompatRenderer';
@@ -15,10 +14,10 @@ it('matches live Browser WebGPU skin pixels to exact picks and fresh RHI replay'
   surface.style.cssText = 'position:relative;width:512px;height:512px;';
   surface.append(canvas);
   document.body.append(surface);
-  const recorder = attachRecorder(webgpu).unwrap();
+  const recording = kernelDeviceRecorder(canvas.getContext('webgpu') ?? undefined);
   const host = renderValue(
     await createKernelCompatRenderer(canvas, {
-      rhi: recorder.backend.rhi,
+      gpuDeviceObserver: recording.observer,
       surfaceAlphaMode: 'premultiplied',
       width: SKIN_PICK_SIZE,
       height: SKIN_PICK_SIZE,
@@ -40,7 +39,7 @@ it('matches live Browser WebGPU skin pixels to exact picks and fresh RHI replay'
   try {
     await verifySkinnedPicking(
       host.renderer,
-      recorder,
+      recording.recorder,
       save,
       async (name, pixels) => {
         const overlay = document.createElement('div');
@@ -67,7 +66,7 @@ it('matches live Browser WebGPU skin pixels to exact picks and fresh RHI replay'
     );
   } finally {
     await host.renderer.dispose();
-    (await recorder.dispose()).unwrap();
+    await recording.dispose();
     surface.remove();
   }
 });

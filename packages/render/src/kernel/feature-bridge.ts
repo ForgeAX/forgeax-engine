@@ -16,8 +16,11 @@ import {
   type SamplerId,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
+import { DirectionalLight } from '../components/directional-light';
 import { Fog } from '../components/fog';
 import { PostProcessParams } from '../components/post-process-params';
+import { Skylight } from '../components/skylight';
+import { renderMaterialContext } from '../extract/material-context';
 import type {
   RenderFeatureFullscreenProgramDeclaration,
   RenderFeaturePassDeclaration,
@@ -30,14 +33,18 @@ import type {
   RenderFeatureDiagnostics,
   RenderFeaturePlacement,
 } from '../features/types';
+import { createSceneDataCatalog } from '../temporal/scene-data-catalog';
 import {
   type AdaptedTextureReadbackTicket,
   type CompiledFullscreenProgramState,
   installFullscreenProgramPass,
   installGeneralFeatureWork,
+  installPreShadowFeatureWork,
+  installShadowCasterFeatureWork,
   type LiveFeatureFogState,
   type LiveGeneralPlanState,
   passScopeKey,
+  planHasShadowCasters,
   resolvePlanReadbackBuffers,
 } from './feature-bridge-passes';
 import {
@@ -47,19 +54,68 @@ import {
   isKernelAdaptableRenderFeature,
   isKernelAdaptableRenderFeaturePlan,
   KERNEL_ADAPTABLE_FEATURE_KEY,
+  type MaterialParamSchemaEntryLike,
+  resolveMaterialManifestInfoFromRegistry,
   resolveShaderFromRegistry,
   type WorldShaderRegistryLike,
 } from './feature-bridge-predicates';
 import {
   FeatureBridgeResourceRegistry,
   preparedGraphTextureAlias,
+  scopedResourceKey,
+  workScopeKey,
 } from './feature-bridge-resources';
+
+export interface AdaptedFeatureSelectedView {
+  readonly position: Float32Array;
+  readonly right: Float32Array;
+  readonly up: Float32Array;
+  readonly viewProjection: Float32Array;
+  readonly cullMask?: number | undefined;
+}
+
+export interface AdaptedFeatureBatchView {
+  readonly identity: string;
+  readonly render: boolean;
+  readonly width: number;
+  readonly height: number;
+  readonly selectedView?: AdaptedFeatureSelectedView | undefined;
+}
+
+export interface AdaptedFeatureFrameViewContext {
+  readonly viewIdentity?: string | undefined;
+  readonly renderView?: boolean | undefined;
+  readonly selectedView?: AdaptedFeatureSelectedView | undefined;
+  readonly publishedData?: unknown;
+}
 
 export interface AdaptedRenderFeatureRuntime {
   readonly identity: string;
   readonly stage: KernelRenderFeatureStage;
   readonly kernelFeature: KernelRenderFeature<KernelStandardPipelineFrame>;
-  prepareForFrame(world: World, frameNumber: number, width: number, height: number): boolean;
+  readonly preShadowFeature?: KernelRenderFeature<KernelStandardPipelineFrame> | undefined;
+  readonly shadowCasterFeature?: KernelRenderFeature<KernelStandardPipelineFrame> | undefined;
+  hasShadowCasters?(): boolean;
+  prepareForFrame(
+    world: World,
+    frameNumber: number,
+    width: number,
+    height: number,
+    viewContext?: AdaptedFeatureFrameViewContext,
+  ): boolean;
+  prepareForBatch?(
+    world: World,
+    frameNumber: number,
+    views: readonly AdaptedFeatureBatchView[],
+    publishedData?: unknown,
+  ): boolean;
+  selectExecution?(runFrameScope: boolean, activeViewIdentity: string | undefined): void;
+  getSourceFeedback?():
+    | {
+        readonly feedback: unknown;
+        readonly submission: import('../features/types').RenderFeatureSubmission;
+      }
+    | undefined;
   notifySubmitted(): void;
   isFailed(): boolean;
   getDiagnostics(order: number): RenderFeatureDiagnostics;
@@ -71,42 +127,16 @@ export interface AdaptedRenderFeatureRuntime {
   dispose(): void;
 }
 
-function rewriteDepthReadsToReverseZ(source: string): string {
-  const decl = /var\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*texture_depth_2d\b/.exec(source);
-  if (decl === null || decl[1] === undefined) return source;
-  const depthVar = decl[1];
-  const callRe = new RegExp(
-    `\\b(textureSample|textureSampleLevel|textureLoad)\\s*\\(\\s*${depthVar}\\s*,`,
-    'g',
+function hasUsedSamplerSlot(source: string): boolean {
+  return /@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*1\s*\)\s*var\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*sampler\b/.test(
+    source,
   );
-  let out = '';
-  let cursor = 0;
-  let match = callRe.exec(source);
-  while (match !== null) {
-    const start = match.index;
-    const openParen = source.indexOf('(', start);
-    let depth = 1;
-    let i = openParen + 1;
-    while (i < source.length && depth > 0) {
-      const ch = source[i];
-      if (ch === '(') depth += 1;
-      else if (ch === ')') depth -= 1;
-      i += 1;
-    }
-    if (depth !== 0) break;
-    out += `${source.slice(cursor, start)}(1.0 - ${source.slice(start, i)})`;
-    cursor = i;
-    callRe.lastIndex = i;
-    match = callRe.exec(source);
-  }
-  return cursor === 0 ? source : out + source.slice(cursor);
 }
 
 function normalizeFullscreenShaderGroups(source: string): string {
-  const withGroups = /@group\s*\(\s*0\s*\)/.test(source)
+  return /@group\s*\(\s*0\s*\)/.test(source)
     ? source
     : source.replace(/@group\s*\(\s*1\s*\)/g, '@group(0)');
-  return rewriteDepthReadsToReverseZ(withGroups);
 }
 
 function hasUsedDepthSamplerSlot(source: string): boolean {
@@ -159,6 +189,7 @@ function mapPlacementToKernelStage(
 function resolveStageColorFormat(
   stage: KernelRenderFeatureStage,
   hdrFormat: GPUTextureFormat,
+  outputFormat: GPUTextureFormat,
 ): GPUTextureFormat {
   if (
     stage === 'environment' ||
@@ -173,7 +204,7 @@ function resolveStageColorFormat(
   ) {
     return hdrFormat;
   }
-  return 'rgba8unorm';
+  return outputFormat;
 }
 
 function extractFullscreenDeclarations(
@@ -196,18 +227,26 @@ function planSignatureForFullscreen(
 
 function passStructuralSignature(pass: RenderFeaturePassDeclaration): string {
   if (pass.kind === 'compute') {
-    return `compute:${pass.name}:${pass.program}:${pass.bindings}:${pass.dispatches.length}`;
+    const extraBindings = new Set<string>();
+    const indirectBufs = new Set<string>();
+    for (const d of pass.dispatches) {
+      if (d.bindings !== undefined) extraBindings.add(d.bindings);
+      if (d.kind === 'indirect') indirectBufs.add(d.resource);
+    }
+    return `compute:${pass.name}:${pass.program}:${pass.bindings}:[${[...extraBindings].sort().join(',')}]:[${[...indirectBufs].sort().join(',')}]`;
   }
   if (pass.kind === 'copy') {
-    const copies = pass.copies.map((c) => `${c.source}->${c.destination}:${c.size}`).join(',');
+    const copies = pass.copies.map((c) => `${c.source}->${c.destination}`).join(',');
     const rbs = (pass.textureReadbacks ?? []).map((r) => `${r.name}@${r.target}`).join(',');
     return `copy:${pass.name}:${copies}:${rbs}`;
   }
   if (pass.kind === 'raster') {
     const ca = pass.colorAttachments.map((a) => `${a.target}:${a.loadOp}:${a.storeOp}`).join(',');
     const da = pass.depthStencilAttachment?.target ?? '';
-    const draws = pass.draws.map((d) => `${d.program}:${d.draw.kind}`).join(',');
-    return `raster:${pass.name}:[${ca}]:${da}:[${draws}]`;
+    return `raster:${pass.name}:[${ca}]:${da}`;
+  }
+  if (pass.kind === 'deformation-texture') {
+    return `deformation-texture:${pass.name}:${pass.width}x${pass.height}:${pass.vertexCount}:${pass.volume ? 1 : 0}:${pass.bindings}->${pass.destination}`;
   }
   return `${pass.kind}:${pass.name}`;
 }
@@ -237,6 +276,8 @@ function buildGeneralPlanTopologySignature(
         if (target !== undefined) parts.push(`alias:${r.name}->${target}`);
       } else if (r.kind === 'scene-sdf') {
         parts.push(`sdf:${r.name}`);
+      } else if (r.kind === 'scene-depth') {
+        parts.push(`sd:${r.name}`);
       }
     }
     for (const p of work.passes) {
@@ -266,18 +307,25 @@ function buildLivePlanMaps(
     Extract<RenderFeatureResourceDeclaration, { readonly kind: 'graphics-program' }>
   >();
   const passesByKey = new Map<string, RenderFeaturePassDeclaration>();
+  const passWorkScopeByKey = new Map<string, RenderFeatureWork['scope']>();
   for (let wi = 0; wi < works.length; wi += 1) {
     const work = works[wi];
     if (work === undefined) continue;
+    const scopeKey = workScopeKey(work.scope);
     for (const r of work.resources) {
-      if (r.kind === 'compute-bindings') computeBindings.set(r.name, r);
-      else if (r.kind === 'graphics-bindings') graphicsBindings.set(r.name, r);
-      else if (r.kind === 'compute-program') computePrograms.set(r.name, r);
-      else if (r.kind === 'graphics-program') graphicsPrograms.set(r.name, r);
+      const key = scopedResourceKey(scopeKey, r.name);
+      if (r.kind === 'compute-bindings') computeBindings.set(key, r);
+      else if (r.kind === 'graphics-bindings') graphicsBindings.set(key, r);
+      else if (r.kind === 'compute-program') computePrograms.set(key, r);
+      else if (r.kind === 'graphics-program') graphicsPrograms.set(key, r);
     }
     for (let pi = 0; pi < work.passes.length; pi += 1) {
       const p = work.passes[pi];
-      if (p !== undefined) passesByKey.set(passScopeKey(wi, pi, p.name), p);
+      if (p !== undefined) {
+        const key = passScopeKey(wi, pi, p.name);
+        passesByKey.set(key, p);
+        passWorkScopeByKey.set(key, work.scope);
+      }
     }
   }
   return {
@@ -287,6 +335,7 @@ function buildLivePlanMaps(
     computePrograms,
     graphicsPrograms,
     passesByKey,
+    passWorkScopeByKey,
   };
 }
 
@@ -307,6 +356,64 @@ function readWorldFeatureFog(world: World): LiveFeatureFogState | undefined {
   return out;
 }
 
+function readWorldFeatureLighting(world: World): LiveGeneralPlanState['lighting'] {
+  let directional:
+    | {
+        readonly direction: readonly [number, number, number];
+        readonly color: readonly [number, number, number];
+        readonly intensity: number;
+        readonly lightingChannels: number;
+      }
+    | undefined;
+  const dq = world.query({ read: [DirectionalLight] });
+  if (dq.ok) {
+    dq.value.forEach((row) => {
+      if (directional !== undefined) return;
+      const d = row.get(DirectionalLight);
+      const dx = d.direction[0] ?? 0;
+      const dy = d.direction[1] ?? -1;
+      const dz = d.direction[2] ?? 0;
+      const len = Math.hypot(dx, dy, dz) || 1;
+      directional = {
+        direction: [dx / len, dy / len, dz / len],
+        color: [d.color[0] ?? 1, d.color[1] ?? 1, d.color[2] ?? 1],
+        intensity: d.intensity,
+        lightingChannels: 0xffff_ffff,
+      };
+    });
+  }
+  let skylight:
+    | {
+        readonly color: readonly [number, number, number];
+        readonly intensity: number;
+        readonly rotation: readonly [number, number, number, number];
+        readonly hasEquirect: boolean;
+      }
+    | undefined;
+  const sq = world.query({ read: [Skylight] });
+  if (sq.ok) {
+    sq.value.forEach((row) => {
+      if (skylight !== undefined) return;
+      const s = row.get(Skylight);
+      const rot = s.rotation;
+      const rx = rot?.[0] ?? 0;
+      const ry = rot?.[1] ?? 0;
+      const rz = rot?.[2] ?? 0;
+      const rw = rot?.[3] ?? 1;
+      const rlen = Math.hypot(rx, ry, rz, rw) || 1;
+      skylight = {
+        color: [s.color[0] ?? 1, s.color[1] ?? 1, s.color[2] ?? 1],
+        intensity: s.intensity,
+        rotation: [rx / rlen, ry / rlen, rz / rlen, rw / rlen],
+        hasEquirect: Number(s.equirect) > 0,
+      };
+    });
+  }
+  return directional !== undefined || skylight !== undefined
+    ? { directional, skylight }
+    : undefined;
+}
+
 function resolveShaderFromWorldAssets(world: World, identifier: string): string | undefined {
   const reg = (world.assets as { readonly shaderRegistry?: WorldShaderRegistryLike } | undefined)
     ?.shaderRegistry;
@@ -316,6 +423,7 @@ function resolveShaderFromWorldAssets(world: World, identifier: string): string 
 function validateFeatureWorkPlan(
   works: readonly RenderFeatureWork[],
   resolveShaderSource: (identifier: string) => string | undefined,
+  world: World,
 ):
   | {
       readonly code: string;
@@ -325,17 +433,75 @@ function validateFeatureWorkPlan(
     }
   | undefined {
   const declaredGraphics = new Set<string>();
+  const programUsesSceneDepth = new Map<string, boolean>();
+  const worldAssets = world.assets as
+    | {
+        readonly read?: (h: number) => {
+          readonly ok: boolean;
+          readonly value?: { readonly kind?: string };
+        };
+        readonly resolveSourceAsset?: (
+          h: number,
+          revision?: number,
+        ) => {
+          readonly ok: boolean;
+          readonly value?: { readonly kind?: string };
+        };
+      }
+    | undefined;
   for (const w of works) {
     for (const r of w.resources) {
       if (r.kind !== 'graphics-program') continue;
       declaredGraphics.add(r.name);
       const inline = r.program.shader.includes('@vertex') || r.program.shader.includes('@fragment');
-      if (!inline && resolveShaderSource(r.program.shader) === undefined) {
+      const resolved = inline ? r.program.shader : resolveShaderSource(r.program.shader);
+      if (resolved === undefined) {
         return {
           code: 'material-shader-not-found',
           shader: r.program.shader,
           message: `material shader not found: ${r.program.shader}`,
         };
+      }
+      programUsesSceneDepth.set(
+        r.name,
+        /@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*\d+\s*\)\s*var\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*texture_depth_2d\b/.test(
+          resolved,
+        ),
+      );
+    }
+    for (const r of w.resources) {
+      if (r.kind !== 'graphics-bindings') continue;
+      const vals = r.values as Readonly<Record<string, unknown>>;
+      const group = typeof vals.group === 'number' ? vals.group : 0;
+      if (
+        (typeof vals.sceneDepthBinding === 'number' ||
+          (group === 0 && programUsesSceneDepth.get(r.program) === true)) &&
+        r.logicalTargets?.sceneDepth === undefined
+      ) {
+        return {
+          code: 'render-feature-preparation-failed',
+          program: r.program,
+          message: `graphics-bindings '${r.name}' requires sceneDepth logical target`,
+        };
+      }
+      const matRef = vals.material;
+      if (typeof matRef === 'object' && matRef !== null && 'handle' in matRef) {
+        const handle = (matRef as { readonly handle?: unknown }).handle;
+        if (typeof handle !== 'number' || handle <= 0) {
+          return {
+            code: 'render-feature-preparation-failed',
+            program: r.program,
+            message: `graphics-bindings '${r.name}' references missing material handle`,
+          };
+        }
+        const readRes = worldAssets?.resolveSourceAsset?.(handle) ?? worldAssets?.read?.(handle);
+        if (!readRes?.ok || readRes.value?.kind !== 'material') {
+          return {
+            code: 'render-feature-preparation-failed',
+            program: r.program,
+            message: `graphics-bindings '${r.name}' material asset ${handle} is missing`,
+          };
+        }
       }
     }
     for (const p of w.passes) {
@@ -360,8 +526,42 @@ function resolvePlanStage(
   fullscreenDecls: readonly RenderFeatureFullscreenProgramDeclaration[],
 ): KernelRenderFeatureStage {
   const workPlacement = works.find((w) => w.placement !== undefined)?.placement;
+  const effectivePlacement = workPlacement ?? featurePlacement;
+  if (effectivePlacement === 'after-tonemap') {
+    let writesSwapchainOnly = false;
+    let writesColor = false;
+    for (const w of works) {
+      for (const p of w.passes) {
+        if (p.kind !== 'raster') continue;
+        for (const ca of p.colorAttachments) {
+          if (ca.target === 'swapchain' || ca.target === 'output') writesSwapchainOnly = true;
+          else writesColor = true;
+        }
+      }
+    }
+    if (!writesColor && (writesSwapchainOnly || works.length === 0)) {
+      return 'after-post';
+    }
+  }
+  if (effectivePlacement === undefined && fullscreenDecls.length === 0 && works.length > 0) {
+    let writesSceneTarget = false;
+    let writesSwapchain = false;
+    for (const w of works) {
+      for (const p of w.passes) {
+        if (p.kind !== 'raster') continue;
+        if (p.depthStencilAttachment !== undefined) writesSceneTarget = true;
+        for (const ca of p.colorAttachments) {
+          if (ca.target === 'swapchain' || ca.target === 'output') writesSwapchain = true;
+          else if (ca.target === 'color' || ca.target === 'scene-color') writesSceneTarget = true;
+        }
+      }
+    }
+    if (writesSceneTarget && !writesSwapchain) {
+      return 'scene';
+    }
+  }
   const firstStage = fullscreenDecls[0]?.stage;
-  return mapPlacementToKernelStage(workPlacement ?? featurePlacement, firstStage);
+  return mapPlacementToKernelStage(effectivePlacement, firstStage);
 }
 
 /**
@@ -377,7 +577,9 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
   options?: AdaptRenderFeatureOptions,
 ): AdaptedRenderFeatureRuntime {
   let activeStage = mapPlacementToKernelStage(feature.placement);
+  let activeNeedsOutputDepth = false;
   let lastData: FrameData | undefined;
+  let lastWasPublished = false;
   let lastSourceFeedback: unknown;
   let lastFullscreenSignature = '';
   let lastGeneralSignature = '';
@@ -385,6 +587,7 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
   let latestError: unknown;
   let lastPlanReadbacks: readonly { readonly resource: string; readonly tag: unknown }[] = [];
   const outputFormat: GPUTextureFormat = options?.outputFormat ?? 'bgra8unorm';
+  const depthFormat: GPUTextureFormat = options?.depthFormat ?? 'depth32float';
   const compiledPrograms = new Map<string, CompiledFullscreenProgramState>();
   let orderedPrograms: CompiledFullscreenProgramState[] = [];
   const registry = new FeatureBridgeResourceRegistry(assets);
@@ -396,6 +599,7 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
     graphicsPrograms: new Map(),
     passesByKey: new Map(),
     textureReadbacks: [],
+    depthFormat,
   };
 
   let nearestDepthSampler: SamplerId | undefined;
@@ -449,6 +653,7 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
           name: d.name,
           shaderId: reg.value,
           decl: d,
+          hasSamplerSlot: hasUsedSamplerSlot(normalizedCode),
           hasDepthSamplerSlot: hasUsedDepthSamplerSlot(normalizedCode),
           frameParams: worldParams ?? d.frameParams ?? d.params?.defaultValue,
         };
@@ -462,25 +667,52 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
     return true;
   };
 
+  const retainedViewWorks = new Map<string, RenderFeatureWork>();
+
   const syncPlan = (
     plan: RenderFeaturePlan,
     worldParams: Uint8Array | undefined,
     world: World,
+    heldViewScopes?: ReadonlySet<string>,
   ): boolean => {
-    const works = plan.work;
+    const presentScopes = new Set<string>();
+    for (const w of plan.work) {
+      const sk = workScopeKey(w.scope);
+      presentScopes.add(sk);
+      if (sk !== 'frame') retainedViewWorks.set(sk, w);
+    }
+    const works: RenderFeatureWork[] = [...plan.work];
+    if (heldViewScopes !== undefined) {
+      for (const heldScope of heldViewScopes) {
+        if (!presentScopes.has(heldScope)) {
+          const prev = retainedViewWorks.get(heldScope);
+          if (prev !== undefined) works.push(prev);
+        }
+      }
+    }
+    for (const sk of [...retainedViewWorks.keys()]) {
+      if (!presentScopes.has(sk) && heldViewScopes?.has(sk) !== true) {
+        retainedViewWorks.delete(sk);
+      }
+    }
     const fsDecls = extractFullscreenDeclarations(plan);
     const nextStage = resolvePlanStage(feature.placement, works, fsDecls);
-    const targetFormat = resolveStageColorFormat(nextStage, hdrFormat);
+    const targetFormat = resolveStageColorFormat(nextStage, hdrFormat, outputFormat);
     const stageChanged = nextStage !== activeStage;
 
+    const fsByName = new Map<string, string>();
+    for (const d of fsDecls) fsByName.set(d.name, d.source);
     const resolveShaderSource = (identifier: string): string | undefined =>
-      options?.resolveShaderSource?.(identifier) ?? resolveShaderFromWorldAssets(world, identifier);
-    const planError = validateFeatureWorkPlan(works, resolveShaderSource);
+      fsByName.get(identifier) ??
+      options?.resolveShaderSource?.(identifier) ??
+      resolveShaderFromWorldAssets(world, identifier);
+    const planError = validateFeatureWorkPlan(works, resolveShaderSource, world);
     if (planError !== undefined) {
       const wasFailed = featureFailed;
       featureFailed = true;
       latestError = planError;
       orderedPrograms = [];
+      retainedViewWorks.clear();
       liveGeneral.works = [];
       options?.onError?.({
         code: 'device-operation-failed',
@@ -492,12 +724,22 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
     const recovered = featureFailed;
     featureFailed = false;
     latestError = undefined;
-    const fsChanged = syncFullscreen(fsDecls, nextStage, targetFormat, worldParams);
-    const resChanged = registry.sync(works, {
+    const graphicsShaderRefs = new Set<string>();
+    for (const w of works) {
+      for (const r of w.resources) {
+        if (r.kind === 'graphics-program') graphicsShaderRefs.add(r.program.shader);
+      }
+    }
+    const implicitFsDecls = works.some((w) => w.passes.length > 0)
+      ? fsDecls.filter((d) => !graphicsShaderRefs.has(d.name))
+      : fsDecls;
+    const fsChanged = syncFullscreen(implicitFsDecls, nextStage, targetFormat, worldParams);
+    const resChanged = registry.sync(plan.work, {
       featureIdentity: feature.identity,
       defaultColorFormat: targetFormat,
       resolveShaderSource,
       world,
+      retainScopes: heldViewScopes,
     });
     const nextGeneralSig = buildGeneralPlanTopologySignature(works, feature.identity);
     const generalChanged = nextGeneralSig !== lastGeneralSignature;
@@ -511,19 +753,81 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
     liveGeneral.computePrograms = liveMaps.computePrograms;
     liveGeneral.graphicsPrograms = liveMaps.graphicsPrograms;
     liveGeneral.passesByKey = liveMaps.passesByKey;
+    liveGeneral.passWorkScopeByKey = liveMaps.passWorkScopeByKey;
     liveGeneral.fog = readWorldFeatureFog(world);
+    liveGeneral.lighting = readWorldFeatureLighting(world);
     liveGeneral.resolveMaterial = (handle: number) => {
       const assetsObj = world.assets as
         | {
+            readonly shaderRegistry?: WorldShaderRegistryLike;
+            readonly resolveSourceAsset?: (
+              h: number,
+              revision?: number,
+            ) => {
+              readonly ok: boolean;
+              readonly value?: {
+                readonly values?: Record<string, unknown>;
+                readonly parameters?: readonly MaterialParamSchemaEntryLike[];
+                readonly passes?: readonly {
+                  readonly program?: { readonly module?: string };
+                }[];
+              };
+            };
+            readonly resolveSourceHandle?: (h: number) => number | undefined;
             readonly read?: (h: number) => {
               readonly ok: boolean;
-              readonly value?: { readonly values?: Record<string, unknown> };
+              readonly value?: {
+                readonly values?: Record<string, unknown>;
+                readonly parameters?: readonly MaterialParamSchemaEntryLike[];
+                readonly passes?: readonly {
+                  readonly program?: { readonly module?: string };
+                }[];
+              };
             };
           }
         | undefined;
-      const res = assetsObj?.read?.(handle);
+      const res = assetsObj?.resolveSourceAsset?.(handle) ?? assetsObj?.read?.(handle);
       if (!res?.ok || res.value?.values === undefined) return undefined;
       const v = res.value.values;
+      const programModule = res.value.passes?.[0]?.program?.module;
+      const manifestInfo =
+        programModule !== undefined
+          ? resolveMaterialManifestInfoFromRegistry(assetsObj?.shaderRegistry, programModule)
+          : undefined;
+      const paramSchema =
+        manifestInfo?.paramSchema ??
+        (Array.isArray(res.value.parameters) && res.value.parameters.length > 0
+          ? res.value.parameters
+          : undefined);
+      let textures: (TextureId | undefined)[] | undefined;
+      let texturesByName: Record<string, TextureId | undefined> | undefined;
+      if (paramSchema !== undefined) {
+        textures = [];
+        texturesByName = {};
+        for (const param of paramSchema) {
+          if (param.type !== 'texture2d' && param.type !== 'texture') continue;
+          const raw = v[param.name];
+          const texHandle =
+            typeof raw === 'number'
+              ? raw
+              : typeof raw === 'object' &&
+                  raw !== null &&
+                  'texture' in raw &&
+                  typeof (raw as { readonly texture?: unknown }).texture === 'number'
+                ? (raw as { readonly texture: number }).texture
+                : undefined;
+          const mappedTexHandle =
+            texHandle !== undefined
+              ? (assetsObj?.resolveSourceHandle?.(texHandle) ?? texHandle)
+              : undefined;
+          const resolvedTex =
+            mappedTexHandle !== undefined
+              ? registry.resolveAssetTexture(world, mappedTexHandle)
+              : undefined;
+          textures.push(resolvedTex);
+          texturesByName[param.name] = resolvedTex;
+        }
+      }
       return {
         baseColor: Array.isArray(v.baseColor) ? (v.baseColor as number[]) : undefined,
         metallic: typeof v.metallic === 'number' ? v.metallic : undefined,
@@ -531,12 +835,42 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
         emissive: Array.isArray(v.emissive) ? (v.emissive as number[]) : undefined,
         emissiveIntensity:
           typeof v.emissiveIntensity === 'number' ? v.emissiveIntensity : undefined,
+        ...(paramSchema === undefined ? {} : { paramSchema }),
+        rawValues: v,
+        ...(textures === undefined || textures.length === 0 ? {} : { textures }),
+        ...(texturesByName === undefined ? {} : { texturesByName }),
       };
     };
     lastPlanReadbacks = plan.readbacks ?? [];
     lastSourceFeedback = plan.sourceFeedback;
+    let nextNeedsOutputDepth = false;
+    for (const w of liveGeneral.works) {
+      for (const r of w.resources) {
+        if (
+          r.kind === 'graphics-bindings' &&
+          Object.values(r.logicalTargets ?? {}).includes('output-depth')
+        ) {
+          nextNeedsOutputDepth = true;
+        }
+        if (
+          r.kind === 'fullscreen-program' &&
+          (r.reads ?? []).some((rd) => (typeof rd === 'string' ? rd : rd.key) === 'output-depth')
+        ) {
+          nextNeedsOutputDepth = true;
+        }
+      }
+      for (const p of w.passes) {
+        if (p.kind === 'raster' && (p.sampledTargets ?? []).includes('output-depth')) {
+          nextNeedsOutputDepth = true;
+        }
+      }
+    }
+    const outputDepthChanged = nextNeedsOutputDepth !== activeNeedsOutputDepth;
+    activeNeedsOutputDepth = nextNeedsOutputDepth;
 
-    return recovered || stageChanged || fsChanged || resChanged || generalChanged;
+    return (
+      recovered || stageChanged || outputDepthChanged || fsChanged || resChanged || generalChanged
+    );
   };
 
   const resolveBufferReadbacks = async (reader: FeatureBridgeBufferReader): Promise<void> => {
@@ -546,17 +880,44 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
     for (const entry of entries) {
       try {
         const bytes = await reader(entry.bufferId, entry.size);
-        feature.onBufferReadback(data, { tag: entry.tag, bytes });
+        if (bytes !== undefined) {
+          feature.onBufferReadback(data, { tag: entry.tag, bytes });
+        }
       } catch (error) {
         feature.onBufferReadback(data, { tag: entry.tag, error });
       }
     }
   };
 
+  const preShadowFeature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    name: `${feature.identity}.pre-shadow`,
+    stage: 'before-shadow',
+    install(builder, targets) {
+      return installPreShadowFeatureWork(feature.identity, liveGeneral, registry, builder, targets);
+    },
+  };
+
+  const shadowCasterFeature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    name: `${feature.identity}.shadow-caster`,
+    stage: 'after-shadow',
+    install(builder, targets) {
+      return installShadowCasterFeatureWork(
+        feature.identity,
+        liveGeneral,
+        registry,
+        builder,
+        targets,
+      );
+    },
+  };
+
   const kernelFeature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: feature.identity,
     get stage() {
       return activeStage;
+    },
+    get needsOutputDepth() {
+      return activeNeedsOutputDepth;
     },
     ...(feature.dependencies === undefined ? {} : { dependencies: feature.dependencies }),
     install(builder, targets) {
@@ -571,7 +932,7 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
         );
         if (!genRes.ok) return genRes;
       }
-      const targetFormat = resolveStageColorFormat(activeStage, hdrFormat);
+      const targetFormat = resolveStageColorFormat(activeStage, hdrFormat, outputFormat);
       for (const prog of orderedPrograms) {
         const res = installFullscreenProgramPass(
           feature.identity,
@@ -587,76 +948,254 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
     },
   };
 
+  const buildSubmissionSummary = (): import('../features/types').RenderFeatureSubmission => ({
+    works: liveGeneral.works.map((w) => ({
+      scope: w.scope,
+      passes: w.passes
+        .filter((p) => p.enabled !== false)
+        .map((p) => {
+          if (p.kind === 'compute') {
+            let dispatches = 0;
+            for (const d of p.dispatches) {
+              if (d.kind === 'indirect') dispatches += 1;
+              else if (
+                d.workgroups[0] > 0 &&
+                (d.workgroups[1] ?? 1) > 0 &&
+                (d.workgroups[2] ?? 1) > 0
+              ) {
+                dispatches += 1;
+              }
+            }
+            return { name: p.name, resolvedGpuComputeDispatchCount: dispatches };
+          }
+          if (p.kind === 'raster') {
+            return {
+              name: p.name,
+              graphics: {
+                draws: p.draws
+                  .filter((d) => d.enabled !== false)
+                  .map((d) => ({ kind: d.draw.kind })),
+              },
+            };
+          }
+          return { name: p.name };
+        }),
+    })),
+  });
+
+  const prepareForBatch = (
+    world: World,
+    frameNumber: number,
+    views: readonly AdaptedFeatureBatchView[],
+    publishedData?: unknown,
+  ): boolean => {
+    const extractedAssetVersions = new Map<string, unknown>();
+    let frameData: FrameData;
+    if (publishedData !== undefined) {
+      frameData = publishedData as FrameData;
+      lastWasPublished = true;
+    } else {
+      lastWasPublished = false;
+      const extRes = feature.extract({
+        world,
+        frameNumber,
+        views: views.map(
+          (v) =>
+            ({
+              identity: v.identity,
+              render: v.render,
+              frameSize: { width: v.width, height: v.height },
+              ...(v.selectedView === undefined ? {} : { selectedView: v.selectedView }),
+            }) as never,
+        ),
+        referenceAssetVersion(entry) {
+          extractedAssetVersions.set(`${entry.handle}:${entry.revision}`, entry.value);
+        },
+      });
+      if (!extRes.ok) return false;
+      frameData = extRes.value;
+    }
+    lastData = frameData;
+    const resolveShader = (identifier: string): string | undefined =>
+      options?.resolveShaderSource?.(identifier) ?? resolveShaderFromWorldAssets(world, identifier);
+    const worldAssets = world.assets as
+      | {
+          readonly read?: (handle: number) => unknown;
+          readonly resolveSourceAsset?: (handle: number, revision?: number) => unknown;
+        }
+      | undefined;
+    const deviceGen = Math.max(1, (options?.getDeviceGeneration?.() ?? 1) | 0);
+    const rhiCaps = options?.caps;
+    const planCaps = {
+      compute: rhiCaps?.compute ?? true,
+      storageBuffer: rhiCaps?.storageBuffer ?? true,
+      indirectDrawing: rhiCaps?.indirectDrawing ?? true,
+      multiDrawIndirect: rhiCaps?.multiDrawIndirect ?? false,
+      timestampQuery: rhiCaps?.timestampQuery ?? false,
+      float32Filterable: rhiCaps?.float32Filterable ?? false,
+      textureCompressionBc: rhiCaps?.textureCompressionBc ?? false,
+      textureCompressionEtc2: rhiCaps?.textureCompressionEtc2 ?? false,
+      textureCompressionAstc: rhiCaps?.textureCompressionAstc ?? false,
+      rayQuery: rhiCaps?.rayQuery ?? false,
+      backendKind: (rhiCaps?.backendKind ?? 'webgpu') as 'webgpu' | 'wgpu-webgl2' | 'null',
+    };
+    const planRes = feature.plan(frameData, {
+      frameNumber,
+      frame: { frameNumber },
+      generation: deviceGen,
+      deviceGeneration: deviceGen,
+      caps: planCaps,
+      ...renderMaterialContext(planCaps),
+      resolveAsset: (handle: number, revision?: number) => {
+        if (revision !== undefined) {
+          const captured = extractedAssetVersions.get(`${handle}:${revision}`);
+          if (captured !== undefined) return ok(captured);
+        }
+        return typeof worldAssets?.resolveSourceAsset === 'function'
+          ? worldAssets.resolveSourceAsset(handle, revision)
+          : typeof worldAssets?.read === 'function'
+            ? worldAssets.read(handle)
+            : err({ code: 'asset-missing', message: `missing asset ${handle}` });
+      },
+      getFeatureShaderSource: resolveShader,
+      materialShaderBindingContract: (shaderId: string) => {
+        const reg = (
+          world.assets as { readonly shaderRegistry?: WorldShaderRegistryLike } | undefined
+        )?.shaderRegistry;
+        const info = resolveMaterialManifestInfoFromRegistry(reg, shaderId);
+        if (info?.receipt?.bindings !== undefined) {
+          return {
+            bindings: info.receipt.bindings,
+            ...(info.receipt.sceneDepth === undefined
+              ? {}
+              : { sceneDepth: info.receipt.sceneDepth }),
+          };
+        }
+        const wgsl = resolveShader(shaderId);
+        if (wgsl !== undefined && /@group\s*\(\s*1\s*\)/.test(wgsl)) {
+          const hasDepth0 =
+            /@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*0\s*\)\s*var\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*texture_depth_2d\b/.test(
+              wgsl,
+            );
+          if (hasDepth0) return { bindings: 'render-material-with-scene-depth' };
+          const hasDepth1 = /@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*1\s*\)/.test(wgsl);
+          return { bindings: hasDepth1 ? 'render-material-and-scene-depth' : 'render-material' };
+        }
+        return { bindings: 'view-and-scene-depth' };
+      },
+      views: views.map((v) => ({
+        identity: v.identity,
+        render: v.render,
+        width: v.width,
+        height: v.height,
+        frame: { frameNumber, width: v.width, height: v.height },
+        ...(v.selectedView === undefined ? {} : { selectedView: v.selectedView }),
+        sceneData: createSceneDataCatalog({
+          featureIdentity: feature.identity,
+          viewIdentity: v.identity,
+          deviceGeneration: deviceGen - 1,
+          generation: deviceGen,
+          planIdentity: `kernel-plan-${frameNumber}`,
+          lane: 'direct',
+          rgba16floatRenderable: true,
+          producerPresent: true,
+          coverageComplete: true,
+          surfaceAdmissionRevision: 1,
+          surfaceAdmission: {
+            identity: `kernel-surface-${v.identity}`,
+            viewIdentity: v.identity,
+            generation: deviceGen,
+            deviceGeneration: deviceGen - 1,
+            lane: 'direct',
+            renderPath: 'forward',
+            status: 'available',
+            producer: 'standard-forward-surface-pass',
+            missingContributorIds: [],
+          },
+        }),
+        targets: [
+          { name: 'color', kind: 'color', format: hdrFormat, width: v.width, height: v.height },
+          { name: 'depth', kind: 'depth', format: depthFormat, width: v.width, height: v.height },
+          {
+            name: 'swapchain',
+            kind: 'swapchain',
+            format: outputFormat,
+            width: v.width,
+            height: v.height,
+          },
+        ],
+      })),
+    } as never);
+    if (!planRes.ok) {
+      const wasFailed = featureFailed;
+      featureFailed = true;
+      latestError = planRes.error;
+      orderedPrograms = [];
+      retainedViewWorks.clear();
+      liveGeneral.works = [];
+      options?.onError?.({
+        code: 'device-operation-failed',
+        message:
+          typeof (planRes.error as { message?: unknown })?.message === 'string'
+            ? (planRes.error as { message: string }).message
+            : 'render feature plan failed',
+        detail: { cause: planRes.error },
+      });
+      return !wasFailed;
+    }
+    const heldViewScopes = new Set<string>();
+    for (const v of views) {
+      if (!v.render) heldViewScopes.add(`view:${v.identity}`);
+    }
+    const worldParams = readWorldPostProcessParams(world, feature.identity);
+    return syncPlan(planRes.value, worldParams, world, heldViewScopes);
+  };
+
   return {
     identity: feature.identity,
     get stage() {
       return activeStage;
     },
     kernelFeature,
-    prepareForFrame(world: World, frameNumber: number, width: number, height: number): boolean {
-      const extRes = feature.extract({
+    preShadowFeature,
+    shadowCasterFeature,
+    hasShadowCasters(): boolean {
+      return planHasShadowCasters(liveGeneral);
+    },
+    prepareForFrame(
+      world: World,
+      frameNumber: number,
+      width: number,
+      height: number,
+      viewContext?: AdaptedFeatureFrameViewContext,
+    ): boolean {
+      const viewIdentity = viewContext?.viewIdentity ?? 'main';
+      const renderView = viewContext?.renderView ?? true;
+      liveGeneral.runFrameScope = true;
+      liveGeneral.activeViewIdentity = renderView ? viewIdentity : undefined;
+      return prepareForBatch(
         world,
         frameNumber,
-        views: [{ identity: 'main', render: true, frameSize: { width, height } }],
-      });
-      if (!extRes.ok) return false;
-      lastData = extRes.value;
-      const resolveShader = (identifier: string): string | undefined =>
-        options?.resolveShaderSource?.(identifier) ??
-        resolveShaderFromWorldAssets(world, identifier);
-      const worldAssets = world.assets as
-        | { readonly read?: (handle: number) => unknown }
-        | undefined;
-      const planRes = feature.plan(extRes.value, {
-        frameNumber,
-        frame: { frameNumber },
-        generation: 1,
-        deviceGeneration: 1,
-        caps: {
-          compute: true,
-          storageBuffer: true,
-          indirectDraw: true,
-          multiDrawIndirect: false,
-          timestampQuery: false,
-          depthClipControl: false,
-          float32Filterable: false,
-          textureCompressionBC: false,
-          textureCompressionETC2: false,
-          textureCompressionASTC: false,
-          rayQuery: false,
-          backendKind: 'webgpu',
-        },
-        resolveAsset: (handle: number) =>
-          typeof worldAssets?.read === 'function'
-            ? worldAssets.read(handle)
-            : err({ code: 'asset-missing', message: `missing asset ${handle}` }),
-        getFeatureShaderSource: resolveShader,
-        materialShaderBindingContract: (shaderId: string) => {
-          const wgsl = resolveShader(shaderId);
-          if (wgsl !== undefined && /@group\s*\(\s*1\s*\)/.test(wgsl)) {
-            const hasDepth = /@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*1\s*\)/.test(wgsl);
-            return { bindings: hasDepth ? 'render-material-and-scene-depth' : 'render-material' };
-          }
-          return { bindings: 'view-and-scene-depth' };
-        },
-        views: [
+        [
           {
-            identity: 'main',
-            render: true,
+            identity: viewIdentity,
+            render: renderView,
             width,
             height,
-            frame: { frameNumber, width, height },
-            targets: [
-              { name: 'color', kind: 'color', format: hdrFormat, width, height },
-              { name: 'depth', kind: 'depth', format: 'depth32float', width, height },
-              { name: 'swapchain', kind: 'swapchain', format: outputFormat, width, height },
-            ],
+            selectedView: viewContext?.selectedView,
           },
         ],
-      } as never);
-      if (!planRes.ok) return false;
-      const worldParams = readWorldPostProcessParams(world, feature.identity);
-      return syncPlan(planRes.value, worldParams, world);
+        viewContext?.publishedData,
+      );
+    },
+    prepareForBatch,
+    selectExecution(runFrameScope: boolean, activeViewIdentity: string | undefined): void {
+      liveGeneral.runFrameScope = runFrameScope;
+      liveGeneral.activeViewIdentity = activeViewIdentity;
+    },
+    getSourceFeedback() {
+      if (featureFailed || lastData === undefined) return undefined;
+      return { feedback: lastSourceFeedback, submission: buildSubmissionSummary() };
     },
     isFailed(): boolean {
       return featureFailed;
@@ -672,7 +1211,9 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
     notifySubmitted(): void {
       if (lastData !== undefined) {
         feature.onFrameSubmitted?.(lastData);
-        feature.onSourceFrameSubmitted?.(lastData, lastSourceFeedback);
+        if (!lastWasPublished) {
+          feature.onSourceFrameSubmitted?.(lastData, lastSourceFeedback, buildSubmissionSummary());
+        }
         if (options?.readBuffer !== undefined && lastPlanReadbacks.length > 0) {
           void resolveBufferReadbacks(options.readBuffer);
         }
@@ -703,6 +1244,7 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
       registry.dispose();
       compiledPrograms.clear();
       orderedPrograms = [];
+      retainedViewWorks.clear();
       liveGeneral.works = [];
       liveGeneral.textureReadbacks = [];
       lastPlanReadbacks = [];

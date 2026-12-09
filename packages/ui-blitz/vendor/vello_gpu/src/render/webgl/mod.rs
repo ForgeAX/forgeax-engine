@@ -405,14 +405,17 @@ impl WebGlRenderer {
             / MAX_GRADIENT_LUT_SIZE as u32;
         let gradient_cache = GradientRampCache::new(max_gradient_cache_size, settings.level);
         let layer_config = settings.memory_settings.layers_config;
-        let init = WebGlRendererInit {
-            programs: PendingWebGlPrograms::new(
+        let programs = resources.with_inner(|inner| {
+            PendingWebGlPrograms::new(
                 gl.clone(),
-                &resources.image_cache,
+                &inner.image_cache,
                 layer_config,
                 resource_texture_dimension_2d,
                 use_depth_buffer,
-            )?,
+            )
+        })?;
+        let init = WebGlRendererInit {
+            programs,
             gl,
             gradient_cache,
             layers_config: layer_config,
@@ -451,44 +454,44 @@ impl WebGlRenderer {
             "Render size must match drawing buffer size"
         );
 
-        #[cfg(feature = "text")]
-        resources.before_render(
-            self,
-            |renderer, glyph_renderer, atlas_count, atlas_config, atlas_id| {
-                renderer.render_to_atlas(
-                    glyph_renderer,
-                    atlas_count,
-                    atlas_config,
-                    atlas_id,
-                    texture_bindings,
-                )
-            },
-            |renderer, image_cache, upload, dst_x, dst_y| {
-                renderer.write_to_atlas(
-                    image_cache,
-                    upload.image_id,
-                    &upload.pixmap,
-                    Some([dst_x, dst_y]),
-                )
-            },
-        )?;
+        resources.with_inner_mut(|inner| -> Result<(), WebGlError> {
+            #[cfg(feature = "text")]
+            inner.before_render(
+                self,
+                |renderer, glyph_renderer, atlas_count, atlas_config, atlas_id| {
+                    renderer.render_to_atlas(
+                        glyph_renderer,
+                        atlas_count,
+                        atlas_config,
+                        atlas_id,
+                        texture_bindings,
+                    )
+                },
+                |renderer, image_cache, upload, dst_x, dst_y| {
+                    renderer.write_to_atlas(
+                        image_cache,
+                        upload.image_id,
+                        &upload.pixmap,
+                        Some([dst_x, dst_y]),
+                    )
+                },
+            )?;
 
-        self.render_scene(
-            scene,
-            &resources.image_cache,
-            render_size,
-            TargetInit::Clear(ClearSettings::Viewport { color: clear_color }),
-            RootTarget::UserSurface,
-            texture_bindings,
-            None,
-        )?;
+            self.render_scene(
+                scene,
+                &inner.image_cache,
+                render_size,
+                TargetInit::Clear(ClearSettings::Viewport { color: clear_color }),
+                RootTarget::UserSurface,
+                texture_bindings,
+                None,
+            )?;
 
-        #[cfg(feature = "text")]
-        // TODO: We should sort the rectangles once by atlas
-        // page and then clear per atlas page instead of per rect.
-        resources.after_render(self, clear_atlas_region)?;
+            #[cfg(feature = "text")]
+            inner.after_render(self, clear_atlas_region)?;
 
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Render a `scene` directly into an atlas layer.
@@ -718,7 +721,7 @@ impl WebGlRenderer {
         resources: &mut Resources,
         writer: &T,
     ) -> Result<ImageId, WebGlError> {
-        self.upload_image_with(&mut resources.image_cache, writer, IMAGE_PADDING)
+        resources.with_inner_mut(|inner| self.upload_image_with(&mut inner.image_cache, writer, IMAGE_PADDING))
     }
 
     pub(crate) fn upload_image_with<T: WebGlAtlasWriter>(
@@ -782,7 +785,8 @@ impl WebGlRenderer {
         resources: &mut Resources,
         image_id: ImageId,
     ) -> Result<(), WebGlError> {
-        if let Some(image_resource) = resources.image_cache.get(image_id) {
+        let deallocated = resources.with_inner_mut(|inner| inner.image_cache.deallocate(image_id));
+        if let Some(image_resource) = deallocated {
             let padding = image_resource.padding;
             self.clear_atlas_region(
                 image_resource.atlas_id,
@@ -793,8 +797,6 @@ impl WebGlRenderer {
                 image_resource.width + padding * 2,
                 image_resource.height + padding * 2,
             )?;
-
-            let _ = resources.image_cache.deallocate(image_id);
         }
 
         Ok(())

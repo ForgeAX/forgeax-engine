@@ -68,7 +68,7 @@ export class KernelDisplayCameraViews {
           textures.push(texture.value);
         }
         const bindings: BindingSetId[] = [];
-        const composited = builder.addRasterPass(CAMERA_VIEW_COMPOSITE, {
+        const composited = builder.addRasterPass('camera-view-composite', {
           when: () => this.active,
           reads: textures,
           colorAttachments: [
@@ -76,7 +76,7 @@ export class KernelDisplayCameraViews {
               target: targets.outputTarget,
               loadOp: 'clear',
               storeOp: 'store',
-              clearColor: [0, 0, 0, 0],
+              clearColor: [0, 0, 0, 1],
             },
           ],
           prepare(_frame, resources) {

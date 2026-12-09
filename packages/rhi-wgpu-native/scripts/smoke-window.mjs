@@ -22,10 +22,9 @@ const { createPrimitiveMesh } = await import('../../geometry/dist/index.mjs');
 const { halfFloat } = await import('../../math/dist/index.mjs');
 const adapter = await window.gpu.requestAdapter();
 assert(adapter, 'native Surface requires an actual compatible adapter');
-const recording = process.env.NATIVE_WINDOW_RHI_CAPTURE === '1'
-  ? (await import('../../rhi-debug/dist/index.mjs')).attachRecorder({
-    ...await import('@forgeax/engine-rhi-webgpu'), rhi: window.rhi,
-  }).unwrap() : undefined;
+// RHI Debug records the device the renderer's kernel creates for itself.
+const captureRequested = process.env.NATIVE_WINDOW_RHI_CAPTURE === '1';
+let recording;
 const clearColor = [0.025, 0.055, 0.1, 1];
 let world;
 let renderer;
@@ -38,12 +37,16 @@ const checkpoint = async (name, frameId) => {
   if (hold > 0) await delay(hold);
 };
 try {
-  const constructed = await createKernelCompatRenderer(window.canvas, {
-    rhi: recording?.backend.rhi ?? window.rhi,
-    ...(recording ? { rhiInstrumentation: {
-      resolveSurfaceDevice: (device) => recording.backend.unwrapDeviceForSurface(device),
-    } } : {}),
-  });
+  const constructed = await createKernelCompatRenderer(window.canvas, captureRequested ? {
+    gpuDeviceObserver: {
+      async deviceCreated(device) {
+        const debug = await import('../../rhi-debug/dist/index.mjs');
+        recording = (await debug.attachGpuDeviceRecorder(device, {
+          surface: window.canvas.getContext('webgpu'),
+        })).unwrap();
+      },
+    },
+  } : {});
   if (!constructed.ok) throw constructed.error;
   const host = constructed.value;
   renderer = host.renderer;

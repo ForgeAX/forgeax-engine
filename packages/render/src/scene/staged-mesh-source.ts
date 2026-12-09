@@ -1,5 +1,5 @@
 import type { SceneRosterObservation } from '@forgeax/engine-scene/internal';
-import { err, type Result } from '@forgeax/engine-types';
+import type { Result } from '@forgeax/engine-types';
 import type { PreparedMeshSource } from './prepared-mesh-source';
 
 export type StagedMeshSourceFailure =
@@ -72,44 +72,4 @@ export interface MeshSourceStageInput {
   >;
   stopped(): boolean;
   dispose(): void;
-}
-
-export class MeshSourceStage<TInput extends MeshSourceStageInput = MeshSourceStageInput> {
-  readonly group: unknown = undefined;
-  readonly hasRasterRows = false;
-
-  constructor(protected readonly input: TInput) {}
-
-  protected transitionSource(_run: (input: TInput) => void): Result<void, StagedMeshSourceError> {
-    return err(new StagedMeshSourceError({ reason: 'closed' }));
-  }
-
-  step(): Result<StagedMeshSourceStatus, StagedMeshSourceError> {
-    return err(new StagedMeshSourceError({ reason: 'closed' }));
-  }
-
-  isActive(): boolean {
-    return false;
-  }
-
-  setActive(_active: boolean): Result<void, StagedMeshSourceError> {
-    return err(new StagedMeshSourceError({ reason: 'closed' }));
-  }
-
-  isCurrent(): boolean {
-    return this.input.isCurrent();
-  }
-
-  retireStep(): Result<StagedMeshSourceStatus, StagedMeshSourceError> {
-    return err(new StagedMeshSourceError({ reason: 'closed' }));
-  }
-
-  inspect(): StagedMeshSourceStatus {
-    return {
-      phase: 'retired',
-      members: this.input.members.length,
-      admitted: 0,
-      reserved: 0,
-    };
-  }
 }

@@ -54,10 +54,8 @@ export interface WaterGraphPassInspection {
   readonly accesses: readonly WaterGraphPassAccess[];
 }
 
-export interface WaterCompiledGraphInfo {
-  readonly generation: number;
-  readonly passes: readonly WaterGraphPassInspection[];
-  readonly resources: readonly WaterGraphResourceInspection[];
+export interface WaterFluidDescriptorInspection {
+  readonly [key: string]: unknown;
 }
 
 export interface WaterRenderGraphInspection {
@@ -70,43 +68,7 @@ export interface WaterRenderGraphInspection {
     graph: WaterRenderGraphInspection;
   }>;
   readonly waterInfo?: readonly WaterInfoPublicationInspection[];
-}
-
-/** Preserve actual resource descriptors and dependency edges, including imported owner bytes. */
-export function inspectWaterRenderGraph(
-  graph: WaterCompiledGraphInfo | undefined,
-  shared?: Readonly<{ frameId: number; deviceGeneration: number; graph: WaterCompiledGraphInfo }>,
-  waterInfo?: readonly WaterInfoPublicationInspection[],
-): WaterRenderGraphInspection | undefined {
-  if (graph === undefined) return undefined;
-  const names = new Set(
-    graph.passes.filter((pass) => pass.name.includes('water-')).map((pass) => pass.name),
-  );
-  for (const name of names)
-    for (const dependency of graph.passes.find((pass) => pass.name === name)?.dependencies ?? [])
-      names.add(dependency);
-  const passes = graph.passes.filter((pass) => names.has(pass.name));
-  const used = new Set(passes.flatMap((pass) => pass.accesses.map((access) => access.resource)));
-  const sharedGraph = shared === undefined ? undefined : inspectWaterRenderGraph(shared.graph);
-  return {
-    generation: graph.generation,
-    passes: structuredClone(passes),
-    resources: structuredClone(
-      graph.resources.filter(
-        (resource) => resource.label.includes('water-') || used.has(resource.label),
-      ),
-    ),
-    ...(sharedGraph === undefined || shared === undefined
-      ? {}
-      : {
-          shared: {
-            frameId: shared.frameId,
-            deviceGeneration: shared.deviceGeneration,
-            graph: sharedGraph,
-          },
-        }),
-    ...(waterInfo === undefined ? {} : { waterInfo: structuredClone(waterInfo) }),
-  };
+  readonly fluidDescriptors?: readonly WaterFluidDescriptorInspection[];
 }
 
 /** Actual submitted graph composition, independent of RHI hardware facts. */
@@ -379,3 +341,66 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
 }
 
 export type WaterRenderCapabilities = ReturnType<typeof inspectWaterRenderCapabilities>;
+
+/**
+ * Derives a real `WaterRenderGraphInspection` directly from a compiled `KernelRenderGraph`
+ * and optional `WaterInfoPublicationInspection` entries (never synthesized or mocked).
+ */
+export function inspectWaterGraphFromKernel(
+  graphInfo: Readonly<{
+    readonly generation?: number;
+    readonly passes: readonly Readonly<{
+      readonly name: string;
+      readonly kind: string;
+      readonly index: number;
+      readonly reads?: readonly string[];
+      readonly writes?: readonly string[];
+    }>[];
+    readonly resources: readonly Readonly<{
+      readonly name: string;
+      readonly origin: string;
+      readonly format: string;
+      readonly width: number;
+      readonly height: number;
+      readonly derivedUsage: number;
+    }>[];
+  }>,
+  waterInfo: readonly WaterInfoPublicationInspection[] = [],
+  fluidDescriptors?: readonly WaterFluidDescriptorInspection[],
+): WaterRenderGraphInspection {
+  const passes: WaterGraphPassInspection[] = graphInfo.passes.map((pass) => {
+    const accesses: WaterGraphPassAccess[] = [];
+    for (const r of pass.reads ?? []) {
+      accesses.push({ resource: r, usage: 'sampled-read' });
+    }
+    for (const w of pass.writes ?? []) {
+      accesses.push({
+        resource: w,
+        usage: pass.kind === 'compute' ? 'storage-write' : 'color-attachment',
+      });
+    }
+    return {
+      name: pass.name,
+      kind: pass.kind,
+      executionIndex: pass.index,
+      accesses,
+    };
+  });
+  const resources: WaterGraphResourceInspection[] = graphInfo.resources.map((res) => ({
+    label: res.name,
+    origin: res.origin,
+    descriptor: {
+      kind: 'texture',
+      format: res.format,
+      usage: res.derivedUsage,
+      size: { width: res.width, height: res.height },
+    },
+  }));
+  return {
+    generation: graphInfo.generation ?? 0,
+    passes,
+    resources,
+    waterInfo,
+    ...(fluidDescriptors === undefined ? {} : { fluidDescriptors }),
+  };
+}

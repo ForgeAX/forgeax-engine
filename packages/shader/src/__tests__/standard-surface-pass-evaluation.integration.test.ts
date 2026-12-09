@@ -46,7 +46,8 @@ describe('Standard Surface pass evaluation', () => {
         expect(sampling).toBeGreaterThan(0);
         expect(rejection).toBeGreaterThan(sampling);
         expect(lighting).toBeGreaterThan(rejection);
-        expect(preparation).toContain('shadingNormalSpread(surface.normalWS)');
+        expect(preparation).toContain('geometricNormalSpread(safeWorldNormal)');
+        expect(preparation).not.toContain('shadingNormalSpread(surface.normalWS)');
         expect(preparation).not.toContain('discard;');
         expect(body).not.toContain('alphaTestSurface(surface)');
       } else expect(body).toContain('alphaTestSurface(surface)');

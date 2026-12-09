@@ -1,5 +1,5 @@
 import { encodeTape, tapeDigest, type V7Tape } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-null';
+import { createShaderModule, rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {

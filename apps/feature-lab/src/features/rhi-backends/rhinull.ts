@@ -1,4 +1,4 @@
-import { type RhiNullDevice, rhi } from '@forgeax/engine/rhi-null';
+import { type RhiNullDevice, rhi } from '@forgeax/engine/rhi-debug/null-adapter';
 import { defineFeature } from '../../lab/feature';
 
 export default defineFeature({

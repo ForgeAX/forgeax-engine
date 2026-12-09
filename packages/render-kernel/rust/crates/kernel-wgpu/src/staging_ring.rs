@@ -45,6 +45,7 @@ pub struct FrameUploadStaging {
     pending_remap_slot: Option<usize>,
     fallback_buf: Option<wgpu::Buffer>,
     fallback_cap: u64,
+    batch_fallback_offset: u64,
 }
 
 #[inline]
@@ -107,6 +108,11 @@ impl FrameUploadStaging {
         });
     }
 
+    /// Resets the per-batch fallback staging cursor after the batch submits or aborts.
+    pub fn reset_batch(&mut self) {
+        self.batch_fallback_offset = 0;
+    }
+
     /// Encodes all staged writes into `encoder` before render/compute passes begin.
     /// Returns the ring slot index (if a mapped ring slot was used) which MUST be passed to
     /// [`Self::finish_submit`] immediately after `queue.submit(...)` (or on early error exit)
@@ -117,6 +123,20 @@ impl FrameUploadStaging {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
     ) -> Option<usize> {
+        self.encode_into_batched(device, queue, encoder, false, None)
+    }
+
+    /// Variant of [`Self::encode_into`] that preserves earlier sub-frames' staged uploads in the
+    /// same frame batch by advancing a bump cursor within `fallback_buf` instead of overwriting
+    /// offset 0 before `queue.submit(...)`.
+    pub fn encode_into_batched(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        batched: bool,
+        deferred_buffers: Option<&mut Vec<wgpu::Buffer>>,
+    ) -> Option<usize> {
         if self.pending_copies.is_empty() {
             self.reset_pending();
             return None;
@@ -124,8 +144,10 @@ impl FrameUploadStaging {
         let total_len = self.pending_bytes.len() as u64;
 
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(abandoned) = self.pending_remap_slot.take() {
-            self.finish_submit(Some(abandoned));
+        if !batched {
+            if let Some(abandoned) = self.pending_remap_slot.take() {
+                self.finish_submit(Some(abandoned));
+            }
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -158,7 +180,9 @@ impl FrameUploadStaging {
                 };
                 if mapped_ok {
                     self.reset_pending();
-                    self.pending_remap_slot = Some(slot_idx);
+                    if !batched {
+                        self.pending_remap_slot = Some(slot_idx);
+                    }
                     return Some(slot_idx);
                 }
             }
@@ -166,12 +190,20 @@ impl FrameUploadStaging {
 
         // Fallback (wasm32, rare >4 MiB initial bulk upload, or all 4 ring slots in flight):
         // coalesce all pending writes into a single queue.write_buffer + copy_buffer_to_buffer.
-        if total_len <= MAX_RING_SLOT_BYTES {
-            if self.fallback_buf.is_none() || self.fallback_cap < total_len {
+        // Inside a frame batch, advance `batch_fallback_offset` so earlier sub-frames' staged
+        // slices in `fallback_buf` remain intact until `queue.submit(...)` runs on batch end.
+        let base_offset = if batched { self.batch_fallback_offset } else { 0 };
+        let end_offset = base_offset.saturating_add(total_len);
+        if end_offset <= MAX_RING_SLOT_BYTES {
+            if base_offset == 0 && (self.fallback_buf.is_none() || self.fallback_cap < end_offset) {
                 if let Some(old) = self.fallback_buf.take() {
-                    old.destroy();
+                    if let Some(list) = deferred_buffers {
+                        list.push(old);
+                    } else {
+                        old.destroy();
+                    }
                 }
-                let cap = total_len
+                let cap = end_offset
                     .next_power_of_two()
                     .clamp(MIN_RING_SLOT_BYTES, MAX_RING_SLOT_BYTES);
                 self.fallback_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -182,11 +214,37 @@ impl FrameUploadStaging {
                 }));
                 self.fallback_cap = cap;
             }
-            if let Some(ref src) = self.fallback_buf {
-                queue.write_buffer(src, 0, &self.pending_bytes);
+            if let Some(src) = self
+                .fallback_buf
+                .as_ref()
+                .filter(|_| self.fallback_cap >= end_offset)
+            {
+                queue.write_buffer(src, base_offset, &self.pending_bytes);
                 for copy in &self.pending_copies {
                     encoder.copy_buffer_to_buffer(
                         src,
+                        base_offset + copy.src_offset,
+                        &copy.dst,
+                        copy.dst_offset,
+                        copy.len,
+                    );
+                }
+                if batched {
+                    self.batch_fallback_offset = (end_offset + 3) & !3;
+                }
+            } else {
+                // Earlier sub-frames in this batch already referenced `fallback_buf`; allocate a
+                // transient buffer so we neither destroy nor overwrite an in-flight staging slice.
+                let transient = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("kernel.frame-upload.batch-overflow"),
+                    size: total_len,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                queue.write_buffer(&transient, 0, &self.pending_bytes);
+                for copy in &self.pending_copies {
+                    encoder.copy_buffer_to_buffer(
+                        &transient,
                         copy.src_offset,
                         &copy.dst,
                         copy.dst_offset,

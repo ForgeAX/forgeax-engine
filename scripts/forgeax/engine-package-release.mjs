@@ -29,14 +29,20 @@ const namePath = `/${encodeURIComponent(name)}`;
 const sha = (algorithm, bytes, encoding = 'hex') =>
   createHash(algorithm).update(bytes).digest(encoding);
 
-function assertPackageProducerIdentity(manifest, authoring, receipt, expected) {
-  const { version, source, byteLength, sha256 } = expected;
+function assertManifestAndAuthoringIdentity(manifest, authoring, version, source) {
+  const authoringVersion = authoring.engineVersion ?? authoring.sdkVersion;
   if (
     manifest.name !== name ||
     manifest.version !== version ||
     authoring.engineCommit !== source ||
-    (authoring.engineVersion ?? authoring.sdkVersion) !== version ||
-    (authoring.sdkVersion !== undefined && authoring.sdkVersion !== version) ||
+    authoringVersion !== version ||
+    (authoring.sdkVersion !== undefined && authoring.sdkVersion !== version)
+  )
+    throw new Error('engine-release-producer-identity-mismatch');
+}
+
+function assertPackageReceiptIdentity(receipt, version, source, byteLength, sha256) {
+  if (
     receipt.ok !== true ||
     receipt.package !== name ||
     receipt.version !== version ||
@@ -45,6 +51,12 @@ function assertPackageProducerIdentity(manifest, authoring, receipt, expected) {
     receipt.sha256 !== sha256
   )
     throw new Error('engine-release-producer-identity-mismatch');
+}
+
+function assertArchiveIdentity(manifest, authoring, receipt, expected) {
+  const { version, source, byteLength, sha256 } = expected;
+  assertManifestAndAuthoringIdentity(manifest, authoring, version, source);
+  assertPackageReceiptIdentity(receipt, version, source, byteLength, sha256);
 }
 
 async function packageArchive(directory, version, source) {
@@ -66,7 +78,7 @@ async function packageArchive(directory, version, source) {
   const manifest = JSON.parse(await readMember('package/package.json'));
   const authoring = JSON.parse(await readMember('package/authoring/engine-authoring.json'));
   const receipt = JSON.parse(await readFile(resolve(directory, 'engine-package.json'), 'utf8'));
-  assertPackageProducerIdentity(manifest, authoring, receipt, {
+  assertArchiveIdentity(manifest, authoring, receipt, {
     version,
     source,
     byteLength: bytes.length,
@@ -151,6 +163,39 @@ async function startRegistry(item) {
   };
 }
 
+async function assertFreshTemplateInstallDocs(project, template) {
+  for (const guide of [
+    'AGENTS.md',
+    'AGENTS.zh-CN.md',
+    'README.md',
+    'skills/forgeax-engine-authoring/SKILL.md',
+    'skills/forgeax-engine-authoring/SKILL.zh-CN.md',
+  ]) {
+    const content = await readFile(resolve(project, guide), 'utf8');
+    if (/\bforgeax-engine-sdk\b|@forgeax\/engine-sdk|forgeax sdk install/.test(content))
+      throw new Error(`engine-release-stale-install-doc: ${template}/${guide}`);
+  }
+}
+
+async function verifyConsumerTemplateView(run, cli, project) {
+  try {
+    const view = JSON.parse(await run(cli, ['project', 'view', '--json'], project, true));
+    if (view.ok !== true)
+      throw new Error(`engine-release-view-failed: ${JSON.stringify(view.error)}`);
+    const status = view.value.view;
+    if (status?.phase !== 'ready' || typeof status.url !== 'string')
+      throw new Error('engine-release-view-ready-url-required');
+    const viewUrl = new URL(status.url);
+    if (
+      !['localhost', '127.0.0.1', '[::1]'].includes(viewUrl.hostname) ||
+      !(await fetch(viewUrl, { signal: AbortSignal.timeout(10_000) })).ok
+    )
+      throw new Error('engine-release-view-http-failed');
+  } finally {
+    await run(cli, ['backend', 'stop', '--json'], project);
+  }
+}
+
 async function consumer(item, local) {
   const work = await mkdtemp(resolve(tmpdir(), 'forgeax-engine-consumer-'));
   const proxy = local ? await startRegistry(item) : undefined;
@@ -207,37 +252,10 @@ async function consumer(item, local) {
       const game = JSON.parse(await readFile(resolve(project, 'package.json'), 'utf8'));
       if (game.dependencies?.[name] !== item.version || game.dependencies?.['@forgeax/engine-sdk'])
         throw new Error('engine-release-generated-dependency-mismatch');
-      for (const guide of [
-        'AGENTS.md',
-        'AGENTS.zh-CN.md',
-        'README.md',
-        'skills/forgeax-engine-authoring/SKILL.md',
-        'skills/forgeax-engine-authoring/SKILL.zh-CN.md',
-      ]) {
-        const content = await readFile(resolve(project, guide), 'utf8');
-        if (/\bforgeax-engine-sdk\b|@forgeax\/engine-sdk|forgeax sdk install/.test(content))
-          throw new Error(`engine-release-stale-install-doc: ${template}/${guide}`);
-      }
+      await assertFreshTemplateInstallDocs(project, template);
       await run(cli, ['project', 'check', '--json'], project);
       await run(cli, ['project', 'build', '--json'], project);
-      if (template === 'game-3d') {
-        try {
-          const view = JSON.parse(await run(cli, ['project', 'view', '--json'], project, true));
-          if (view.ok !== true)
-            throw new Error(`engine-release-view-failed: ${JSON.stringify(view.error)}`);
-          const status = view.value.view;
-          if (status?.phase !== 'ready' || typeof status.url !== 'string')
-            throw new Error('engine-release-view-ready-url-required');
-          const viewUrl = new URL(status.url);
-          if (
-            !['localhost', '127.0.0.1', '[::1]'].includes(viewUrl.hostname) ||
-            !(await fetch(viewUrl, { signal: AbortSignal.timeout(10_000) })).ok
-          )
-            throw new Error('engine-release-view-http-failed');
-        } finally {
-          await run(cli, ['backend', 'stop', '--json'], project);
-        }
-      }
+      if (template === 'game-3d') await verifyConsumerTemplateView(run, cli, project);
     }
     return {
       ok: true,

@@ -1,5 +1,4 @@
-import { type RhiCanvasTarget, RhiError, type RhiInstance } from '@forgeax/engine-rhi';
-import { type GpuLike, requestAdapterFrom, rhi as webgpuRhi } from '@forgeax/engine-rhi-webgpu';
+import { type RhiCanvasTarget, RhiError } from '@forgeax/engine-rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { NativeWindowBinding } from './binding';
 import { NativeGPU, NativeGPUDevice } from './gpu';
@@ -200,7 +199,6 @@ export interface NativeWindowCanvas extends RhiCanvasTarget {
 /** Host-owned native window. Renderer borrows its canvas and owns its ordinary GPU device. */
 export class NativeWindow {
   readonly gpu: NativeGPU;
-  readonly rhi: typeof webgpuRhi & RhiInstance;
   readonly canvas: NativeWindowCanvas;
   private readonly context: NativeCanvasContext;
   private closed = false;
@@ -216,10 +214,6 @@ export class NativeWindow {
       },
       hidden,
     );
-    this.rhi = {
-      ...webgpuRhi,
-      requestAdapter: (options) => requestAdapterFrom(this.gpu as unknown as GpuLike, options),
-    };
     const context = new NativeCanvasContext(native);
     this.context = context;
     this.canvas = {

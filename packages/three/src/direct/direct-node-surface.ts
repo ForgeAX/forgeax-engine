@@ -3,6 +3,7 @@
 // using Three.js's official `WGSLNodeBuilder` as the single TSL -> WGSL authority.
 
 import {
+  buildKernel4BglCustomGBufferWgsl,
   buildKernel4BglCustomShadowWgsl,
   buildKernel4BglCustomSurfaceWgsl,
   type Kernel4BglCustomVarying,
@@ -216,6 +217,8 @@ export interface DirectNodeSurfacePlan {
   readonly shadowShaderKey?: string | undefined;
   readonly shadowWgsl?: string | undefined;
   readonly shadowHasFragment?: boolean | undefined;
+  readonly gbufferShaderKey?: string | undefined;
+  readonly gbufferWgsl?: string | undefined;
   readonly extraVec4Count: number;
   readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
   readonly textureBindings: readonly DirectNodeSurfaceTextureBinding[];
@@ -3303,6 +3306,24 @@ function buildCustomLightingSurfaceHooks(customLighting: CompiledCustomLightingM
   };
 }
 
+function needsCustomGBufferShader(
+  slots: AuthoredSlotMap,
+  resMapped: MappedResourcesResult,
+  alphaTestActive: boolean,
+): boolean {
+  return (
+    slots.hasColor ||
+    slots.normalSlot >= 0 ||
+    slots.hasRoughness ||
+    slots.hasMetalness ||
+    slots.hasAo ||
+    slots.hasCustomFrag ||
+    slots.hasPosition ||
+    alphaTestActive ||
+    resMapped.hijackedStdSlots.some(Boolean)
+  );
+}
+
 function assembleCustomSurfaceWgsl(
   skinned: boolean,
   materialAlphaTest: number,
@@ -3321,6 +3342,7 @@ function assembleCustomSurfaceWgsl(
   readonly wgsl: string;
   readonly shadowWgsl?: string | undefined;
   readonly shadowHasFragment: boolean;
+  readonly gbufferWgsl?: string | undefined;
 } {
   const helperWgsl = buildCustomSurfaceHelperParts(
     decls,
@@ -3389,7 +3411,18 @@ function assembleCustomSurfaceWgsl(
         fsShadowWgsl,
       })}`
     : undefined;
-  return { wgsl, shadowWgsl, shadowHasFragment: alphaTestActive };
+  const gbufferWgsl = needsCustomGBufferShader(slots, resMapped, alphaTestActive)
+    ? `${diagPrefix}${buildKernel4BglCustomGBufferWgsl({
+        ...surfaceOptions,
+        skipStdSamples: {
+          albedo: resMapped.hijackedStdSlots[0],
+          normal: resMapped.hijackedStdSlots[1],
+          mr: resMapped.hijackedStdSlots[2],
+          occlusion: resMapped.hijackedStdSlots[4],
+        },
+      })}`
+    : undefined;
+  return { wgsl, shadowWgsl, shadowHasFragment: alphaTestActive, gbufferWgsl };
 }
 
 function shouldSkipSurfaceUpdateNode(n: object, uniforms: UniformPackPlan): boolean {
@@ -3446,6 +3479,11 @@ function finalizeDirectNodeSurfacePlan(params: {
     shadowWgsl !== undefined
       ? `three-wgsl-shadow:${skinned ? 's' : 'r'}:${hashString(shadowWgsl)}`
       : undefined;
+  const gbufferWgsl = assembled.gbufferWgsl;
+  const gbufferShaderKey =
+    gbufferWgsl !== undefined
+      ? `three-wgsl-gbuffer:${skinned ? 's' : 'r'}:${hashString(gbufferWgsl)}`
+      : undefined;
   const updateNodes = filterSurfaceUpdateNodes(params.rawUpdateNodes, uniforms);
   const flatUniformPlan = compileFlatUniformPlan(
     updateNodes,
@@ -3471,6 +3509,8 @@ function finalizeDirectNodeSurfacePlan(params: {
     ...(shadowWgsl === undefined
       ? {}
       : { shadowWgsl, shadowHasFragment: assembled.shadowHasFragment }),
+    ...(gbufferShaderKey === undefined ? {} : { gbufferShaderKey }),
+    ...(gbufferWgsl === undefined ? {} : { gbufferWgsl }),
     extraVec4Count: uniforms.extraVec4Count,
     ...(resMapped.customMaterialLayout === undefined
       ? {}

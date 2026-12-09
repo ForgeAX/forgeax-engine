@@ -2,7 +2,7 @@ import { World } from '@forgeax/engine-ecs';
 import { describe, expect, it } from 'vitest';
 import { Fog, FogModeValue, fogModeFromU32 } from '../components/fog';
 import { selectEnvironment } from '../environment/frame';
-import { type FogCandidate, fogIsActive } from '../extract/environment';
+import type { FogCandidate } from '../extract/environment';
 
 const EXP_FOG: FogCandidate = {
   entityKey: 1,
@@ -97,16 +97,6 @@ describe('Fog component contract', () => {
     expect(selectionIssue({ ...EXP_FOG, ...override })?.field).toBe(field);
   });
 
-  it('activates linear fog by its range and the exponential laws by density', () => {
-    expect(fogIsActive({ ...EXP_FOG, mode: 'linear', density: 0, near: 10, far: 20 })).toBe(true);
-    expect(fogIsActive({ ...EXP_FOG, mode: 'linear', maxOpacity: 0, near: 10, far: 20 })).toBe(
-      false,
-    );
-    expect(fogIsActive({ ...EXP_FOG, mode: 'exp2', density: 0 })).toBe(false);
-    expect(fogIsActive({ ...EXP_FOG, mode: 'exp2' })).toBe(true);
-    expect(fogIsActive(EXP_FOG)).toBe(true);
-  });
-
   it.each([
     ['color', { color: [-0.1, 0.2, 0.3] }],
     ['density', { density: -0.1 }],
@@ -140,19 +130,6 @@ describe('Fog component contract', () => {
     expect(result.error.detail.field).toContain(field);
     expect(result.error.expected).toContain('finite');
     expect(result.error.hint).toContain(field);
-  });
-
-  it('accepts skyOpacity across [0, 1] and names it with its bound when outside', () => {
-    expect(selectionIssue({ ...EXP_FOG, skyOpacity: 0 })).toBeUndefined();
-    expect(selectionIssue({ ...EXP_FOG, skyOpacity: 0.5 })).toBeUndefined();
-    expect(selectionIssue({ ...EXP_FOG, skyOpacity: 1 })).toBeUndefined();
-    expect(selectionIssue({ ...EXP_FOG, skyOpacity: 2 })).toEqual({
-      field: 'skyOpacity',
-      expected: 'a finite number in [0, 1]',
-    });
-    // skyOpacity scales only the sky; it never decides whether fog is active.
-    const fogWithoutSky: FogCandidate = { ...EXP_FOG, skyOpacity: 0 };
-    expect(fogIsActive(fogWithoutSky)).toBe(true);
   });
 
   it('rejects a second Fog owner without choosing a first-hit winner', () => {

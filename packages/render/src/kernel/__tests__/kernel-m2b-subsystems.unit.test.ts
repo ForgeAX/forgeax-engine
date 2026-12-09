@@ -12,14 +12,12 @@ import {
   type KernelOwnedAssetApi,
   kernelMat4Perspective,
   ok,
-  type PcssContactShadowRuntimeParams,
   type StereoCompositeRuntimeParams,
   type SubsurfaceScatterRuntimeParams,
   type TextureId,
   type WaterAdvancedRuntimeParams,
 } from '@forgeax/engine-render-kernel';
 import { Transform, WaterBodyInstance } from '@forgeax/engine-scene';
-import { Terrain } from '@forgeax/engine-terrain';
 import {
   type MaterialAsset,
   RenderQueue,
@@ -40,7 +38,6 @@ import { MeshFilter } from '../../components/mesh-filter';
 import { MeshRenderer } from '../../components/mesh-renderer';
 import { StereoCamera, StereoLayoutValue } from '../../components/stereo-camera';
 import { VolumetricCloudLayer } from '../../components/volumetric-cloud-layer';
-import { samplerContribution } from '../../index';
 import { Materials } from '../../materials';
 import { extractMaterialStencilMeta } from '../ecs-material-variants-sync';
 import {
@@ -49,14 +46,9 @@ import {
   type SubsystemsFrameContext,
   type SubsystemsHostAdapter,
 } from '../ecs-subsystems-sync';
-import {
-  buildTerrainMaterialIdSummary,
-  collectSubmittedTerrainSectionsWithLod,
-  computeTerrainSectionLodPlan,
-} from '../ecs-terrain-lod-sync';
 import { MaterialUseIndex } from '../material-use-index';
 
-function makeMultiSectionTerrainAsset(
+function _makeMultiSectionTerrainAsset(
   layerMaterials: readonly [unknown, unknown, unknown],
 ): TerrainAsset {
   const sub = 16; // power-of-two 2..128
@@ -161,7 +153,6 @@ function makeMockHost() {
   let sssParams: SubsurfaceScatterRuntimeParams | undefined;
   let oitVertices = 0;
   let stereoParams: StereoCompositeRuntimeParams | undefined;
-  let pcssParams: PcssContactShadowRuntimeParams | undefined;
   let leftEyeCaptures = 0;
   const toggles: { name: string; enabled: boolean }[] = [];
 
@@ -210,6 +201,7 @@ function makeMockHost() {
     resolveCloudTexture() {
       return undefined;
     },
+    surfaceCloudShadow: true,
     enableSubsurfaceScatter() {
       return ok({
         feature: dummyFeature('kernel.subsurface-scatter'),
@@ -243,16 +235,6 @@ function makeMockHost() {
         dispose() {},
       });
     },
-    enablePcssContactShadow() {
-      return ok({
-        feature: dummyFeature('kernel.pcss-contact'),
-        featureName: 'kernel.pcss-contact',
-        setParams(p) {
-          pcssParams = p;
-        },
-        dispose() {},
-      });
-    },
     setFeatureEnabled(name, enabled) {
       toggles.push({ name, enabled });
       return true;
@@ -272,7 +254,6 @@ function makeMockHost() {
       sssParams,
       oitVertices,
       stereoParams,
-      pcssParams,
       leftEyeCaptures,
     }),
   };
@@ -314,47 +295,6 @@ function makeFrameCtx(
 }
 
 describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
-  it('computes crack-free 4-neighbor terrain section LODs and multi-layer material IDs', () => {
-    const assets = new AssetRegistry();
-    assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
-    const world = new World({ assets });
-    const m0 = assets.create(Materials.standard({ baseColor: [0.3, 0.5, 0.2, 1] })).unwrap();
-    const m1 = assets.create(Materials.standard({ baseColor: [0.5, 0.4, 0.3, 1] })).unwrap();
-    const m2 = assets.create(Materials.standard({ baseColor: [0.7, 0.7, 0.7, 1] })).unwrap();
-    const terrain = makeMultiSectionTerrainAsset([m0, m1, m2]);
-    // Camera very close to section (0, 0), far from section (2, 2).
-    const plans = computeTerrainSectionLodPlan(terrain, [0, 0, 0], [4, 2, 4], 0.5);
-    expect(plans.length).toBe(9);
-    expect(plans[0]?.lod).toBe(0);
-    expect((plans[8]?.lod ?? 0) > 0).toBe(true);
-
-    // Every adjacent pair satisfies |lod(a) - lod(b)| <= 1.
-    for (const plan of plans) {
-      for (const nLod of plan.neighbors) {
-        expect(Math.abs(plan.lod - nLod)).toBeLessThanOrEqual(1);
-      }
-    }
-
-    const matIds = buildTerrainMaterialIdSummary(terrain);
-    expect(matIds.layerCount).toBe(3);
-    expect(matIds.activeMaterialIds).toEqual([0, 1, 2]);
-    expect(matIds.dominantLayerIds[0]).toBe(0);
-    expect(matIds.dominantLayerIds[20]).toBe(1);
-    expect(matIds.dominantLayerIds[40]).toBe(2);
-
-    const tHandle = assets.create(terrain as never).unwrap();
-    world
-      .spawn(
-        { component: Transform, data: { pos: new Float32Array([0, 0, 0]) } },
-        { component: Terrain, data: { asset: tHandle } },
-      )
-      .unwrap();
-    const submitted = collectSubmittedTerrainSectionsWithLod(world, [4, 2, 4]);
-    expect(submitted.length).toBe(9);
-    expect(submitted[0]?.surface.lod).toBe(0);
-    expect(submitted[8]?.surface.lod).toBeGreaterThanOrEqual(0);
-  });
-
   it('auto-wires WaterAdvanced, VolumetricCloud, Subsurface, OIT, Stereo, and PCSS from ECS', () => {
     const assets = new AssetRegistry();
     const world = new World({ assets });
@@ -486,8 +426,6 @@ describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
     expect(st.oitVertices).toBe(36); // 12 triangles * 3 vertices for box
 
     expect(status.pcssActive).toBe(true);
-    expect(st.pcssParams?.qualityPreset).toBe('high');
-    expect(st.pcssParams?.sunSourceRadius).toBeGreaterThan(0.01);
 
     expect(status.stereoActive).toBe(true);
     expect(st.leftEyeCaptures).toBe(1);

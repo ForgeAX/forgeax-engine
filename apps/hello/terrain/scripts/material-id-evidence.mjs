@@ -5,13 +5,12 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
-  attachRecorder,
+  kernelDeviceRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
-  replayDeviceRequest,
+  requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-webgpu';
 import { DEFAULT_STANDARD_PROFILE } from '@forgeax/engine-render';
 import { summarizeGpuPassTimingIntervals } from '@forgeax/engine-render/internal';
 import { quat } from '@forgeax/engine-math';
@@ -169,10 +168,10 @@ function inventory(h, encoding) {
   };
 }
 async function capture(h, recorder, encoding, renderPath, root, caseName) {
-  const pending = recorder.captureFrame();
-  (await recorder.frameBoundary()).unwrap();
+  const pending = recorder.recorder.captureFrame();
+  (await recorder.recorder.frameBoundary()).unwrap();
   await h.frame();
-  (await recorder.frameBoundary()).unwrap();
+  (await recorder.recorder.frameBoundary()).unwrap();
   const artifact = (await pending).unwrap();
   const name = caseName ?? `${renderPath}-${encoding}-auto`;
   writeFileSync(resolve(dir, `${name}.rhitape`), artifact.bytes);
@@ -286,14 +285,11 @@ async function capture(h, recorder, encoding, renderPath, root, caseName) {
   );
   if (encoding === 'ids')
     assert.equal(arrayIds.size, 4, 'all section draws must bind exactly one shared array set');
-  const adapter = (await backend.rhi.requestAdapter()).unwrap();
-  const device = (
-    await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-  ).unwrap();
+  const device = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
   let replay;
   let comparison;
   try {
-    replay = (await openReplay(tape, { device, createShaderModule: backend.createShaderModule })).unwrap();
+    replay = (await openReplay(tape, device)).unwrap();
     const read = (await replay.inspectWork(model.works.at(-1).workIndex, ['pixels'])).unwrap()
       .attachment;
     assert(read?.bytes && read.width === 960 && read.height === 540);
@@ -311,7 +307,7 @@ async function capture(h, recorder, encoding, renderPath, root, caseName) {
     try {
       if (replay !== undefined) (await replay.dispose()).unwrap();
     } finally {
-      device.nativeDevice().unwrap().destroy();
+      device.dispose();
     }
   }
   const report = {
@@ -350,7 +346,7 @@ try {
         ? ['weights', 'ids']
         : Array.from({ length: 3 }, () => ['weights', 'ids', 'ids', 'weights']).flat();
     for (const [run, encoding] of sequence.entries()) {
-      const recorder = mode === 'effects' ? attachRecorder(backend).unwrap() : undefined;
+      const recorder = mode === 'effects' ? kernelDeviceRecorder() : undefined;
       const start = performance.now();
       const h = await terrainHarness({
         width: 960,
@@ -359,7 +355,7 @@ try {
         rootGuid: materialTerrainGuid(encoding),
         appOptions: {
           standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath },
-          ...(recorder ? { rhi: recorder.backend.rhi } : {}),
+          ...(recorder ? { gpuDeviceObserver: recorder.observer } : {}),
         },
       });
       const startupMs = performance.now() - start;
@@ -517,7 +513,7 @@ try {
         }
       } finally {
         await h.dispose();
-        if (recorder) (await recorder.dispose()).unwrap();
+        if (recorder) await recorder.dispose();
       }
     }
   }

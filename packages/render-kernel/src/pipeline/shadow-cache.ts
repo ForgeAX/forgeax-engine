@@ -77,8 +77,15 @@ export function admitStaticShadowAtlas(
 /**
  * Extracts 6 normalized Gribb-Hartmann frustum planes (`[nx, ny, nz, d]` x 6) from a
  * column-major WebGPU (`z in [0, 1]`) view-projection matrix into `out24`.
+ * When `dropNearPlane` is true (Reverse-Z directional ortho casters), plane 5 (`row3 - row2`,
+ * Reverse-Z near `z <= w`) is replaced with `(0, 0, 0, 1)` so upstream blockers behind the near
+ * plane are admitted for vertex pancaking (`9f09ae2490~1:packages/render/src/shadow-frustum.ts`).
  */
-export function extractFrustumPlanes(vp: ArrayLike<number>, out24: Float32Array): void {
+export function extractFrustumPlanes(
+  vp: ArrayLike<number>,
+  out24: Float32Array,
+  dropNearPlane = false,
+): void {
   const m0 = vp[0] as number;
   const m1 = vp[1] as number;
   const m2 = vp[2] as number;
@@ -104,10 +111,17 @@ export function extractFrustumPlanes(vp: ArrayLike<number>, out24: Float32Array)
   writePlane(out24, 8, m3 + m1, m7 + m5, m11 + m9, m15 + m13);
   // Top: row3 - row1
   writePlane(out24, 12, m3 - m1, m7 - m5, m11 - m9, m15 - m13);
-  // Near (WebGPU z >= 0): row2
+  // Reverse-Z Far (z >= 0): row2
   writePlane(out24, 16, m2, m6, m10, m14);
-  // Far (WebGPU z <= w): row3 - row2
-  writePlane(out24, 20, m3 - m2, m7 - m6, m11 - m10, m15 - m14);
+  // Reverse-Z Near (z <= w): row3 - row2 (disabled for 5-plane directional ortho culling)
+  if (dropNearPlane) {
+    out24[20] = 0;
+    out24[21] = 0;
+    out24[22] = 0;
+    out24[23] = 1;
+  } else {
+    writePlane(out24, 20, m3 - m2, m7 - m6, m11 - m10, m15 - m14);
+  }
 }
 
 function writePlane(
@@ -625,7 +639,7 @@ export class KernelShadowCacheController {
         !untrackedContentChange &&
         (input.staticChanges.hasChanges || input.dynamicChanges.hasChanges);
       if (needPlaneTest) {
-        extractFrustumPlanes(vp, this.frustumScratch);
+        extractFrustumPlanes(vp, this.frustumScratch, c < dirCount);
       }
 
       const staticHit =
@@ -740,5 +754,191 @@ export class KernelShadowCacheController {
       cadenceFrame: this.cadenceFrame,
       slots,
     };
+  }
+}
+
+/** Minimum array layer count so wgpu GLES never downgrades `2d-array` views to `2d`. */
+export const MIN_SHADOW_ARRAY_LAYERS = 2;
+export const MAX_CSM_ARRAY_LAYERS = 4;
+export const MAX_SPOT_SHADOW_LAYERS_4BGL = 8;
+export const MAX_SPOT_SHADOW_LAYERS_COMPAT = 4;
+export const MAX_POINT_SHADOW_CUBES = 4;
+export const POINT_SHADOW_FACES_PER_CUBE = 6;
+export const MAX_POINT_SHADOW_FACES = MAX_POINT_SHADOW_CUBES * POINT_SHADOW_FACES_PER_CUBE;
+
+export interface TypedShadowArrayShapeRequest {
+  readonly cascadeCount: number;
+  readonly spotCount: number;
+  readonly pointCount: number;
+  readonly supportsScene4Bgl: boolean;
+  readonly supportsCubeArrayDepth: boolean;
+}
+
+export interface TypedShadowArrayShapes {
+  readonly activeCsmLayers: number;
+  readonly csmArrayLayers: number;
+  readonly activeSpotLayers: number;
+  readonly spotArrayLayers: number;
+  readonly activePointCubes: number;
+  readonly activePointFaces: number;
+  /** `0` until a point shadow caster is active AND `supportsCubeArrayDepth` is true (lazy 24-face allocation). */
+  readonly pointCubeArrayLayers: number;
+}
+
+/** Resolves exact array layer counts for CSM `2d-array`, Spot `2d-array`, and lazy Point `cube-array`. */
+export function resolveTypedShadowArrayShapes(
+  req: TypedShadowArrayShapeRequest,
+): TypedShadowArrayShapes {
+  const activeCsmLayers = Math.max(0, Math.min(MAX_CSM_ARRAY_LAYERS, req.cascadeCount | 0));
+  const csmArrayLayers = Math.max(MIN_SHADOW_ARRAY_LAYERS, activeCsmLayers);
+  const maxSpots = req.supportsScene4Bgl
+    ? MAX_SPOT_SHADOW_LAYERS_4BGL
+    : MAX_SPOT_SHADOW_LAYERS_COMPAT;
+  const activeSpotLayers = Math.max(0, Math.min(maxSpots, req.spotCount | 0));
+  const spotArrayLayers = Math.max(MIN_SHADOW_ARRAY_LAYERS, activeSpotLayers);
+  const activePointCubes = req.supportsCubeArrayDepth
+    ? Math.max(0, Math.min(MAX_POINT_SHADOW_CUBES, req.pointCount | 0))
+    : 0;
+  const activePointFaces = activePointCubes * POINT_SHADOW_FACES_PER_CUBE;
+  const pointCubeArrayLayers = activePointCubes > 0 ? MAX_POINT_SHADOW_FACES : 0;
+  return {
+    activeCsmLayers,
+    csmArrayLayers,
+    activeSpotLayers,
+    spotArrayLayers,
+    activePointCubes,
+    activePointFaces,
+    pointCubeArrayLayers,
+  };
+}
+
+export interface TypedShadowLayerEvalInput {
+  readonly activeLayers: number;
+  readonly allocatedLayers: number;
+  readonly layerDim: number;
+  readonly vps: readonly Float32Array[];
+  readonly layerMasks: Uint32Array;
+  readonly changes: ChangedShadowBoundsTracker;
+  readonly forceRebuildAll?: boolean | undefined;
+}
+
+export interface TypedShadowLayerEvalResult {
+  readonly dirtyLayerMask: number;
+  readonly dirtyCount: number;
+  readonly reallocated: boolean;
+  readonly activeLayers: number;
+  readonly allocatedLayers: number;
+}
+
+/**
+ * Zero-allocation per-layer dirty tracker for one typed shadow depth array
+ * (CSM `2d-array`, Spot `2d-array`, or Point `cube-array`).
+ */
+export class TypedShadowLayerTracker {
+  private readonly maxLayers: number;
+  private readonly dropNearPlane: boolean;
+  private readonly lastVps: readonly Float32Array[];
+  private readonly lastLayerMasks: Uint32Array;
+  private readonly renderedOnce: Uint8Array;
+  private readonly frustumScratch = new Float32Array(24);
+  private lastLayerDim = 0;
+  private lastAllocatedLayers = 0;
+
+  constructor(maxLayers: number, dropNearPlane: boolean) {
+    this.maxLayers = Math.max(1, Math.min(31, maxLayers | 0));
+    this.dropNearPlane = dropNearPlane;
+    this.lastVps = Array.from({ length: this.maxLayers }, () => new Float32Array(16));
+    this.lastLayerMasks = new Uint32Array(this.maxLayers).fill(0xffff_ffff);
+    this.renderedOnce = new Uint8Array(this.maxLayers);
+  }
+
+  invalidateAll(): void {
+    this.renderedOnce.fill(0);
+    this.lastLayerDim = 0;
+    this.lastAllocatedLayers = 0;
+  }
+
+  evaluate(input: TypedShadowLayerEvalInput): TypedShadowLayerEvalResult {
+    const active = Math.max(0, Math.min(this.maxLayers, input.activeLayers | 0));
+    const allocated = Math.max(0, Math.min(this.maxLayers, input.allocatedLayers | 0));
+    const reallocated =
+      allocated > 0 &&
+      (input.layerDim !== this.lastLayerDim || allocated !== this.lastAllocatedLayers);
+    if (reallocated) {
+      this.renderedOnce.fill(0);
+      this.lastLayerDim = input.layerDim;
+      this.lastAllocatedLayers = allocated;
+    }
+    if (active === 0 || allocated === 0) {
+      return {
+        dirtyLayerMask: 0,
+        dirtyCount: 0,
+        reallocated,
+        activeLayers: active,
+        allocatedLayers: allocated,
+      };
+    }
+
+    let dirtyMask = 0;
+    let dirtyCount = 0;
+    const forceAll = input.forceRebuildAll === true || reallocated;
+    for (let layer = 0; layer < active; layer++) {
+      if (this.isLayerDirty(layer, input, forceAll)) {
+        dirtyMask |= (1 << layer) >>> 0;
+        dirtyCount += 1;
+      }
+    }
+    return {
+      dirtyLayerMask: dirtyMask >>> 0,
+      dirtyCount,
+      reallocated,
+      activeLayers: active,
+      allocatedLayers: allocated,
+    };
+  }
+
+  private isLayerDirty(
+    layer: number,
+    input: TypedShadowLayerEvalInput,
+    forceAll: boolean,
+  ): boolean {
+    const vp = input.vps[layer] as Float32Array;
+    const lastVp = this.lastVps[layer] as Float32Array;
+    const mask = (input.layerMasks[layer] ?? 0xffff_ffff) >>> 0;
+    const unrendered = this.renderedOnce[layer] === 0;
+    const viewChanged = unrendered || !sameMat4(lastVp, vp) || this.lastLayerMasks[layer] !== mask;
+    if (forceAll || viewChanged) {
+      lastVp.set(vp, 0);
+      this.lastLayerMasks[layer] = mask;
+      this.renderedOnce[layer] = 1;
+      return true;
+    }
+    if (!input.changes.hasChanges) return false;
+    extractFrustumPlanes(vp, this.frustumScratch, this.dropNearPlane);
+    return input.changes.intersectsFrustum(this.frustumScratch);
+  }
+}
+
+/** Combined per-layer cache state for CSM `2d-array`, Spot `2d-array`, and lazy Point `cube-array`. */
+export class KernelTypedShadowArrayCache {
+  readonly csm = new TypedShadowLayerTracker(MAX_CSM_ARRAY_LAYERS, true);
+  readonly spot = new TypedShadowLayerTracker(MAX_SPOT_SHADOW_LAYERS_4BGL, false);
+  readonly point = new TypedShadowLayerTracker(MAX_POINT_SHADOW_FACES, false);
+  private pointAllocated = false;
+
+  get isPointCubeArrayAllocated(): boolean {
+    return this.pointAllocated;
+  }
+
+  invalidateAll(): void {
+    this.csm.invalidateAll();
+    this.spot.invalidateAll();
+    this.point.invalidateAll();
+    this.pointAllocated = false;
+  }
+
+  markPointCubeArrayAllocated(allocated: boolean): void {
+    if (!allocated) this.point.invalidateAll();
+    this.pointAllocated = allocated;
   }
 }

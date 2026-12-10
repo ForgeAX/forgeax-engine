@@ -54,6 +54,8 @@ export interface KernelGraphTextureDesc {
   /** Explicit depth slice count when `dimension === '3d'`. */
   readonly depth?: number;
   readonly colorDomain?: number;
+  /** Optional extra `GPUTextureUsageFlags` preserved on the created texture (e.g., `COPY_SRC`). */
+  readonly usage?: number;
 }
 
 export interface KernelGraphImportedTextureDesc {
@@ -62,6 +64,7 @@ export interface KernelGraphImportedTextureDesc {
   readonly height?: number | undefined;
   readonly depth?: number | undefined;
   readonly dimension?: '2d' | '3d' | undefined;
+  readonly sampleCount?: 1 | 4 | undefined;
   readonly arrayLayerCount?: number | undefined;
   readonly mipLevelCount?: number | undefined;
 }
@@ -280,7 +283,7 @@ export interface KernelGraphCopyTexturePassDesc<Frame> {
   readonly destination: KernelGraphTextureRef;
   readonly width?: number | ((frame: Frame) => number);
   readonly height?: number | ((frame: Frame) => number);
-  readonly depth?: number;
+  readonly depth?: number | ((frame: Frame) => number);
   /** Texel origin of the copied region in the source and in the destination; the default is 0. */
   readonly origin?: (frame: Frame) => KernelGraphCopyTextureOrigin | undefined;
   readonly when?: (frame: Frame) => boolean;
@@ -361,18 +364,51 @@ export interface KernelGraphResourceInfo {
   readonly estimatedBytes: number;
 }
 
+export interface KernelGraphColorAttachmentInfo {
+  readonly target: string;
+  readonly resolveTarget?: string | undefined;
+  readonly resolveOmitted: boolean;
+  readonly loadOp: 'clear' | 'load' | 'dynamic';
+  readonly storeOp: 'store' | 'discard';
+  readonly requestedStoreOp: KernelGraphColorStoreOp;
+}
+
+export interface KernelGraphDepthAttachmentInfo {
+  readonly target: string;
+  readonly loadOp: 'clear' | 'load' | 'dynamic';
+  readonly storeOp: 'store' | 'discard';
+  readonly readOnly: boolean;
+  readonly stencilLoadOp?: 'clear' | 'load' | 'dynamic' | undefined;
+  readonly stencilStoreOp?: 'store' | 'discard' | undefined;
+  readonly stencilReadOnly: boolean;
+}
+
+export interface KernelGraphRasterBatchInfo {
+  readonly batchId: number;
+  readonly first: number;
+  readonly last: number;
+  readonly name: string;
+  readonly names: readonly string[];
+  readonly colorAttachments: readonly KernelGraphColorAttachmentInfo[];
+  readonly depthAttachment?: KernelGraphDepthAttachmentInfo | undefined;
+}
+
 export interface KernelGraphPassInfo {
   readonly name: string;
   readonly kind: KernelGraphPassKind;
   readonly index: number;
   readonly rasterBatch: number;
+  readonly rasterBatchNames?: readonly string[] | undefined;
   readonly autoDiscardedAttachments: readonly string[];
+  readonly colorAttachments?: readonly KernelGraphColorAttachmentInfo[] | undefined;
+  readonly depthAttachment?: KernelGraphDepthAttachmentInfo | undefined;
 }
 
 export interface CompiledKernelGraphInfo {
   readonly surfaceSize: { readonly width: number; readonly height: number };
   readonly resources: readonly KernelGraphResourceInfo[];
   readonly passes: readonly KernelGraphPassInfo[];
+  readonly rasterBatches: readonly KernelGraphRasterBatchInfo[];
   readonly dependencies: readonly KernelGraphDependencyInfo[];
   readonly installedFeatures: readonly {
     readonly name: string;
@@ -408,10 +444,14 @@ export interface KernelPipelineTargets {
   /** Single-sample resolved depth (`depth32float`) when `sceneDepth` is multisampled (4x MSAA). */
   readonly resolvedDepth?: KernelGraphTextureHandle;
   readonly shadowMap?: KernelGraphTextureHandle;
+  /** Number of 2D array layers on `shadowMap` (`> 1` for typed CSM `2d-array` targets). */
+  readonly shadowMapArrayLayers?: number | undefined;
   readonly ldrColor?: KernelGraphTextureHandle;
   /** Active color texture in the ping-pong chain (defaults to `sceneColor`). */
   readonly currentColor?: KernelGraphTextureHandle;
   readonly outputTarget: KernelGraphTextureHandle;
+  /** Effective linear HDR format chosen for this view (`'rgba16float'` or `'rg11b10ufloat'`). */
+  readonly hdrFormat?: GPUTextureFormat | undefined;
   /** Render-domain resolution scale relative to `outputTarget` (e.g. `0.5..1.0` for TSR). */
   readonly sceneScale?: number;
   /** Aligned render-domain extent when `sceneScale < 1` (matches `render-extent.ts` 8-px alignment). */
@@ -438,6 +478,7 @@ export interface MutableKernelPipelineTargets extends KernelPipelineTargets {
   ldrColor?: KernelGraphTextureHandle;
   currentColor: KernelGraphTextureHandle;
   outputTarget: KernelGraphTextureHandle;
+  hdrFormat?: GPUTextureFormat | undefined;
   readonly sceneScale?: number;
   readonly sceneExtent?: { readonly width: number; readonly height: number };
   readonly extras: Record<string, KernelGraphTextureHandle>;

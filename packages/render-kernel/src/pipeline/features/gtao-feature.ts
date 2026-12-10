@@ -15,10 +15,32 @@ import type {
   KernelRenderFeature,
   KernelRenderFeatureStage,
   KernelRenderGraphBuilderLike,
+  MutableKernelPipelineTargets,
 } from '../../graph/types.js';
 import type { BindingSetId, ShaderProgramId } from '../../handles.js';
+import {
+  addKernelDepthPyramidPasses,
+  buildKernelDepthPyramidPlan,
+  createKernelDepthPyramidShaders,
+  destroyKernelDepthPyramidShaders,
+  invertKernelProjectionMat4,
+  type KernelDepthPyramidGraphOutput,
+  type KernelDepthPyramidShaders,
+  readKernelDepthPyramidPlan,
+  SHARED_VIEW_HZB_EXTRA_KEY,
+  standardAoHzbLevels,
+} from '../depth-pyramid.js';
+import {
+  FORWARD_SCREEN_DATA_EXTRA_KEY,
+  FORWARD_SCREEN_SURFACE_EXTRA_KEY,
+} from '../forward-screen-data.js';
+import {
+  addKernelDeferredGtaoPasses,
+  FORWARD_SCREEN_AO_EXTRA_KEY,
+  type KernelHdrpAoShaders,
+} from '../hdrp-ao.js';
 import { packViewUnprojectParams } from '../math.js';
-import type { KernelStandardPipelineFrame } from '../types.js';
+import type { KernelStandardFrameInput, KernelStandardPipelineFrame } from '../types.js';
 
 const GTAO_FULLSCREEN_VS = /* wgsl */ `
 struct GtaoVsOut {
@@ -623,42 +645,9 @@ fn fs_main(in: GtaoVsOut) -> @location(0) vec4<f32> {
 `;
 }
 
-/** Computes inverse of a column-major 4x4 projection matrix (standard perspective or ortho). */
+/** Computes inverse of a column-major 4x4 projection matrix (finite/infinite Reverse-Z, jittered perspective, or ortho). */
 export function invertProjectionMat4(proj: Float32Array | undefined, out: Float32Array): void {
-  out.fill(0);
-  if (proj === undefined || proj.length < 16) {
-    // Default ~55 deg perspective fallback
-    out[0] = 0.52;
-    out[5] = 0.52;
-    out[10] = 0;
-    out[11] = -10.0;
-    out[14] = -1;
-    out[15] = 10.0;
-    return;
-  }
-  const a = proj[0] ?? 1;
-  const b = proj[5] ?? 1;
-  const c = proj[10] ?? -1;
-  const d = proj[14] ?? -0.1;
-  const e = proj[11] ?? -1;
-  const f = proj[15] ?? 0;
-  if (Math.abs(e) > 1e-6 && Math.abs(f) < 1e-6) {
-    // Perspective projection
-    out[0] = Math.abs(a) > 1e-6 ? 1 / a : 1;
-    out[5] = Math.abs(b) > 1e-6 ? 1 / b : 1;
-    out[11] = Math.abs(d) > 1e-6 ? 1 / d : -10;
-    out[14] = 1 / e;
-    out[15] = Math.abs(d) > 1e-6 ? -c / (d * e) : 10;
-    return;
-  }
-  // Orthographic projection
-  out[0] = Math.abs(a) > 1e-6 ? 1 / a : 1;
-  out[5] = Math.abs(b) > 1e-6 ? 1 / b : 1;
-  out[10] = Math.abs(c) > 1e-6 ? 1 / c : -1;
-  out[12] = -(proj[12] ?? 0) * out[0];
-  out[13] = -(proj[13] ?? 0) * out[5];
-  out[14] = -d * out[10];
-  out[15] = 1;
+  invertKernelProjectionMat4(proj, out);
 }
 
 export interface GtaoGpuResources {
@@ -677,6 +666,7 @@ export function createGtaoGpuResources(
   assets: KernelAssetApi,
   outputFormat: GPUTextureFormat = 'rgba16float',
   applyFormat: GPUTextureFormat = 'rgba16float',
+  supportsMsaaDepth = true,
 ): Result<GtaoGpuResources, KernelError> {
   const horizonRes = assets.registerShaderProgram({
     code: buildGtaoHorizonWgsl(false),
@@ -687,16 +677,6 @@ export function createGtaoGpuResources(
     label: 'kernel.gtao.horizon',
   });
   if (!horizonRes.ok) return horizonRes;
-
-  const horizonMsaaRes = assets.registerShaderProgram({
-    code: buildGtaoHorizonWgsl(true),
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: ['rg16float'],
-    label: 'kernel.gtao.horizon.msaa',
-  });
-  if (!horizonMsaaRes.ok) return horizonMsaaRes;
 
   const denoiseHRes = assets.registerShaderProgram({
     code: GTAO_DENOISE_H_WGSL,
@@ -728,23 +708,57 @@ export function createGtaoGpuResources(
   });
   if (!applyRes.ok) return applyRes;
 
-  const applyMsaaRes = assets.registerShaderProgram({
-    code: buildGtaoApplyWgsl(true),
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [applyFormat],
-    label: 'kernel.gtao.apply.msaa',
-  });
-  if (!applyMsaaRes.ok) return applyMsaaRes;
+  // Register MSAA (`texture_depth_multisampled_2d`) variants lazily so WebGL2 init never fails.
+  let horizonMsaaId: ShaderProgramId | undefined;
+  let horizonMsaaAttempted = false;
+  let applyMsaaId: ShaderProgramId | undefined;
+  let applyMsaaAttempted = false;
+
+  const resolveHorizonMsaa = (): ShaderProgramId => {
+    if (!supportsMsaaDepth) return horizonRes.value;
+    if (!horizonMsaaAttempted) {
+      horizonMsaaAttempted = true;
+      const res = assets.registerShaderProgram({
+        code: buildGtaoHorizonWgsl(true),
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        colorFormats: ['rg16float'],
+        label: 'kernel.gtao.horizon.msaa',
+      });
+      if (res.ok) horizonMsaaId = res.value;
+    }
+    return horizonMsaaId ?? horizonRes.value;
+  };
+
+  const resolveApplyMsaa = (): ShaderProgramId => {
+    if (!supportsMsaaDepth) return applyRes.value;
+    if (!applyMsaaAttempted) {
+      applyMsaaAttempted = true;
+      const res = assets.registerShaderProgram({
+        code: buildGtaoApplyWgsl(true),
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        colorFormats: [applyFormat],
+        label: 'kernel.gtao.apply.msaa',
+      });
+      if (res.ok) applyMsaaId = res.value;
+    }
+    return applyMsaaId ?? applyRes.value;
+  };
 
   return ok({
     horizonShader: horizonRes.value,
-    horizonMsaaShader: horizonMsaaRes.value,
+    get horizonMsaaShader(): ShaderProgramId {
+      return resolveHorizonMsaa();
+    },
     denoiseHShader: denoiseHRes.value,
     denoiseShader: denoiseRes.value,
     applyShader: applyRes.value,
-    applyMsaaShader: applyMsaaRes.value,
+    get applyMsaaShader(): ShaderProgramId {
+      return resolveApplyMsaa();
+    },
     outputFormat,
     applyFormat,
     dispose() {
@@ -1108,14 +1122,34 @@ export function installGtaoPasses<TFrame>(
   return installGtaoTemporalDenoise(builder, options, rawAo, scale);
 }
 
+export type GtaoKernelFeatureMode = 'bridge' | 'hdrp-prelighting' | 'legacy-after-opaque';
+
 export interface GtaoKernelFeatureOptions extends GtaoPassConfig {
   readonly name?: string | undefined;
   readonly stage?: KernelRenderFeatureStage | undefined;
+  /**
+   * Execution mode for `createGtaoKernelFeature`:
+   * - `'bridge'` (forced automatically whenever `stage` is `'before-post' | 'after-transparent' | 'post'`):
+   *   retires post-transparent hand-written GTAO into a zero-pass config carrier feeding pre-lighting / pre-opaque HDRP GTAO.
+   * - `'hdrp-prelighting'`: bridges pre-lighting `deferredAo` directly into `addKernelDeferredGtaoPasses`.
+   * - `'legacy-after-opaque'`: standalone `after-opaque` fallback when unified HDRP AO is absent.
+   */
+  readonly mode?: GtaoKernelFeatureMode | undefined;
   readonly hdrFormat?: GPUTextureFormat | undefined;
   readonly strength?: number | undefined;
   /** Enable UE 5.x / Jimenez 2016 MultiBounceAO colored crevice lift (default: true). */
   readonly multiBounce?: boolean | undefined;
   readonly historyPool?: TemporalHistoryPool | undefined;
+  /** Whether backend supports `texture_depth_multisampled_2d` (false on WebGL2). */
+  readonly supportsMsaaDepth?: boolean | undefined;
+  /** Whether backend supports compute shaders when bridging into unified HDRP GTAO. */
+  readonly supportsCompute?: boolean | undefined;
+  /** True when Deferred GBuffer uses compact `standard-gbuffer/4` (`r32uint` `gbuffer-a`). */
+  readonly compactGbuffer?: boolean | undefined;
+  /** Optional pre-registered HDRP AO shaders for direct pre-lighting HDRP GTAO bridging. */
+  readonly hdrpAoShaders?: KernelHdrpAoShaders | undefined;
+  /** Optional pre-registered HZB shaders for direct pre-lighting HDRP GTAO bridging. */
+  readonly hzbShaders?: KernelDepthPyramidShaders | undefined;
   readonly enabled?: boolean | undefined;
 }
 
@@ -1137,8 +1171,14 @@ export type GtaoDynamicConfig = Pick<
 
 export interface GtaoKernelFeatureHandle {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
+  /** True when post-transparent GTAO was retired into a config bridge / no-op. */
+  readonly isRetiredPostTransparent?: boolean | undefined;
   setParams(params: GtaoRuntimeParams): void;
   setConfig?(next: GtaoDynamicConfig): void;
+  /** Translates live GTAO config into unified pre-lighting HDRP Deferred GTAO settings. */
+  toHdrpDeferredAoConfig?(): NonNullable<KernelStandardFrameInput['deferredAo']>;
+  /** Translates live GTAO config into unified pre-opaque Forward AO settings. */
+  toForwardAoConfig?(): NonNullable<KernelStandardPipelineFrame['forwardAoConfig']>;
   dispose(): void;
 }
 
@@ -1146,49 +1186,355 @@ export interface GtaoKernelFeatureHandle {
 // relative depth-disocclusion rejection while keeping temporal rounding well below 1/255.
 const GTAO_VISIBILITY_FORMAT: GPUTextureFormat = 'rgba16float';
 
+function isRetiredPostTransparentStage(stage: KernelRenderFeatureStage | undefined): boolean {
+  return stage === 'before-post' || stage === 'after-transparent' || stage === 'post';
+}
+
+function isUnifiedAoAlreadyOwned(
+  extras: Readonly<Record<string, KernelGraphTextureHandle>> | undefined,
+): boolean {
+  if (extras === undefined) return false;
+  return (
+    extras.deferredAoWritten !== undefined ||
+    extras[FORWARD_SCREEN_AO_EXTRA_KEY] !== undefined ||
+    extras[FORWARD_SCREEN_DATA_EXTRA_KEY] !== undefined ||
+    extras[FORWARD_SCREEN_SURFACE_EXTRA_KEY] !== undefined ||
+    extras['forward-screen-data'] !== undefined ||
+    extras['forward-directional-shadow'] !== undefined
+  );
+}
+
+/** Translates a `GtaoKernelFeatureOptions` config into unified pre-lighting HDRP Deferred GTAO settings. */
+export function toHdrpDeferredAoConfig(
+  config: GtaoKernelFeatureOptions,
+): NonNullable<KernelStandardFrameInput['deferredAo']> {
+  const radius = config.radius ?? 0.65;
+  const thickness = config.thickness ?? 1.5;
+  const temporalBlend = config.temporalBlend ?? 0.25;
+  return {
+    enabled: config.enabled !== false,
+    method: 'gtao',
+    radius,
+    falloffEnd: radius,
+    intensity: config.intensity ?? 1.25,
+    fadeDistance: config.fadeDistance ?? 80.0,
+    fadeRadius: config.fadeRadius ?? 50.0,
+    thicknessBlend: Math.max(0, Math.min(1, thickness * 0.35)),
+    spatialFilter: config.spatialFilter !== false,
+    temporalFilter: temporalBlend > 0,
+    temporalBlendWeight: Math.max(0.02, Math.min(1, 1 - temporalBlend)),
+    downsample: (config.scale ?? 1) <= 0.55,
+    useNormals: config.useGBufferNormal !== false,
+    execution: config.supportsCompute === false ? 'fragment' : 'compute',
+  };
+}
+
+/** Translates a `GtaoKernelFeatureOptions` config into pre-opaque Forward AO settings. */
+export function toForwardAoConfig(
+  config: GtaoKernelFeatureOptions,
+): NonNullable<KernelStandardPipelineFrame['forwardAoConfig']> {
+  return {
+    radius: config.radius ?? 0.65,
+    intensity: config.intensity ?? 1.25,
+    thickness: config.thickness ?? 1.5,
+    method: 'gtao',
+  };
+}
+
+function applyGtaoRuntimeParams(
+  liveConfig: { -readonly [K in keyof GtaoKernelFeatureOptions]: GtaoKernelFeatureOptions[K] },
+  params: GtaoRuntimeParams,
+): void {
+  if (params.radius !== undefined) liveConfig.radius = params.radius;
+  if (params.thickness !== undefined) liveConfig.thickness = params.thickness;
+  if (params.intensity !== undefined) liveConfig.intensity = params.intensity;
+  if (params.strength !== undefined) liveConfig.strength = params.strength;
+  if (params.temporalBlend !== undefined) liveConfig.temporalBlend = params.temporalBlend;
+  if (params.spatialFilter !== undefined) liveConfig.spatialFilter = params.spatialFilter;
+  if (params.sliceCount !== undefined) liveConfig.sliceCount = params.sliceCount;
+  if (params.stepsPerSide !== undefined) liveConfig.stepsPerSide = params.stepsPerSide;
+  if (params.useGBufferNormal !== undefined) liveConfig.useGBufferNormal = params.useGBufferNormal;
+}
+
+function installUnifiedDeferredGtaoBridge(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  targets: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[1],
+  ensureHzbShaders: () => Result<KernelDepthPyramidShaders, KernelError>,
+  liveConfig: GtaoKernelFeatureOptions,
+  deferredAo: KernelGraphTextureHandle,
+  sourceDepth: KernelGraphTextureHandle,
+  normalPacked: KernelGraphTextureHandle,
+  hdrpAoShaders: KernelHdrpAoShaders,
+): Result<void, KernelError> {
+  const supportsCompute = liveConfig.supportsCompute ?? false;
+  const extent = targets.sceneExtent;
+  const width = extent?.width ?? 64;
+  const height = extent?.height ?? 64;
+  const existingHzbTex = targets.extras?.[SHARED_VIEW_HZB_EXTRA_KEY];
+  let hzb: KernelDepthPyramidGraphOutput;
+  if (existingHzbTex !== undefined) {
+    const plan =
+      readKernelDepthPyramidPlan(targets) ??
+      buildKernelDepthPyramidPlan(width, height, {
+        paddedView: true,
+        mipLevelLimit: standardAoHzbLevels({ renderPath: 'deferred', aoMethod: 'gtao' }),
+      });
+    const levelViews = plan.levels.map((l) =>
+      builder.view(existingHzbTex, { baseMipLevel: l.level, mipLevelCount: 1 }),
+    );
+    hzb = {
+      texture: existingHzbTex,
+      pyramidView: builder.view(existingHzbTex, {
+        baseMipLevel: 0,
+        mipLevelCount: plan.mipLevelCount,
+      }),
+      levelViews,
+      plan,
+      reduction: 'furthest',
+      execution: supportsCompute ? 'compute' : 'fragment',
+    };
+  } else {
+    const hzbShadersRes = ensureHzbShaders();
+    if (!hzbShadersRes.ok) return hzbShadersRes;
+    const hzbRes = addKernelDepthPyramidPasses(builder, {
+      label: SHARED_VIEW_HZB_EXTRA_KEY,
+      depth: sourceDepth,
+      width,
+      height,
+      paddedView: true,
+      mipLevelLimit: standardAoHzbLevels({ renderPath: 'deferred', aoMethod: 'gtao' }),
+      supportsCompute,
+      shaders: hzbShadersRes.value,
+      targets: targets as MutableKernelPipelineTargets,
+    });
+    if (!hzbRes.ok) return hzbRes;
+    hzb = hzbRes.value;
+    targets.setExtra?.(SHARED_VIEW_HZB_EXTRA_KEY, hzb.texture);
+  }
+
+  const sceneTemporal =
+    targets.extras?.deferredGbufTemporal ??
+    targets.extras?.deferredTemporal ??
+    targets.extras?.sceneTemporal ??
+    targets.extras?.sceneVelocity;
+  const gtaoRes = addKernelDeferredGtaoPasses(builder, {
+    mainDepth: sourceDepth,
+    normalPacked,
+    sceneTemporal,
+    destination: deferredAo,
+    hzb,
+    width,
+    height,
+    compactGbuffer: liveConfig.compactGbuffer,
+    spatialFilter: liveConfig.spatialFilter,
+    temporalFilter: (liveConfig.temporalBlend ?? 0.25) > 0 && liveConfig.historyPool !== undefined,
+    downsample: (liveConfig.scale ?? 1) <= 0.55,
+    useNormals: liveConfig.useGBufferNormal !== false,
+    useCompute: supportsCompute,
+    historyPool: liveConfig.historyPool,
+    shaders: hdrpAoShaders,
+  });
+  if (!gtaoRes.ok) return gtaoRes;
+  targets.setExtra?.('deferredAoWritten', deferredAo);
+  return ok(undefined);
+}
+
 /**
- * Creates a self-contained Horizon-Based GTAO `KernelRenderFeature` (with optional temporal
- * accumulation via `TemporalHistoryPool`) that modulates `targets.currentColor` at `before-post`.
+ * Creates a GTAO `KernelRenderFeature` bridging into unified pre-lighting / pre-opaque HDRP GTAO.
+ * Post-transparent (`stage: 'before-post' | 'after-transparent' | 'post'`) and `'bridge'` modes
+ * are retired into a zero-pass config carrier (`E-P0-6`); when unified HDRP GTAO or Forward Screen
+ * AO already owns AO, installation is a clean no-op.
  */
 export function createGtaoKernelFeature(
   assets: KernelAssetApi,
   options: GtaoKernelFeatureOptions = {},
 ): Result<GtaoKernelFeatureHandle, KernelError> {
-  const hdrFormat = options.hdrFormat ?? 'rgba16float';
-  const gpuRes = createGtaoGpuResources(assets, GTAO_VISIBILITY_FORMAT, hdrFormat);
-  if (!gpuRes.ok) return gpuRes;
-  const resources = gpuRes.value;
   const prefix = options.name ?? 'kernel.gtao';
-  const applyUboF32 = new Float32Array(20); // inv_proj(16) + params(4) = 80 bytes
-  const applyUboBytes = new Uint8Array(applyUboF32.buffer);
+  const stage = options.stage ?? 'after-opaque';
+  const retiredPostTransparent =
+    options.mode === 'bridge' || isRetiredPostTransparentStage(options.stage);
   const liveConfig: {
     -readonly [K in keyof GtaoKernelFeatureOptions]: GtaoKernelFeatureOptions[K];
   } = {
     ...options,
   };
 
+  if (retiredPostTransparent) {
+    const bridgeFeature: KernelRenderFeature<KernelStandardPipelineFrame> & {
+      readonly isZeroPassBridge: true;
+    } = {
+      name: prefix,
+      stage,
+      enabled: options.enabled ?? true,
+      samplesSceneColorOnly: true,
+      isZeroPassBridge: true,
+      install() {
+        // Post-transparent hand-written GTAO is retired (`E-P0-6`): unified pre-lighting /
+        // pre-opaque HDRP GTAO consumes `toHdrpDeferredAoConfig()` / `toForwardAoConfig()`.
+        return ok(undefined);
+      },
+    };
+    return ok({
+      feature: bridgeFeature,
+      isRetiredPostTransparent: true,
+      setParams(params) {
+        applyGtaoRuntimeParams(liveConfig, params);
+      },
+      setConfig(next: GtaoDynamicConfig) {
+        Object.assign(liveConfig, next);
+      },
+      toHdrpDeferredAoConfig: () => toHdrpDeferredAoConfig(liveConfig),
+      toForwardAoConfig: () => toForwardAoConfig(liveConfig),
+      dispose() {
+        // Bridge mode allocates zero GPU resources.
+      },
+    });
+  }
+
+  const hdrFormat = options.hdrFormat ?? 'rgba16float';
+  const gpuRes = createGtaoGpuResources(
+    assets,
+    GTAO_VISIBILITY_FORMAT,
+    hdrFormat,
+    options.supportsMsaaDepth !== false,
+  );
+  if (!gpuRes.ok) return gpuRes;
+  const resources = gpuRes.value;
+  let ownedHzbShaders: KernelDepthPyramidShaders | undefined;
+  const ensureHzbShaders = (): Result<KernelDepthPyramidShaders, KernelError> => {
+    if (liveConfig.hzbShaders !== undefined) return ok(liveConfig.hzbShaders);
+    if (ownedHzbShaders !== undefined) return ok(ownedHzbShaders);
+    const created = createKernelDepthPyramidShaders(
+      assets,
+      liveConfig.supportsCompute ?? false,
+      liveConfig.supportsCompute ?? false,
+      liveConfig.supportsMsaaDepth !== false,
+    );
+    if (!created.ok) return created;
+    ownedHzbShaders = created.value;
+    return created;
+  };
+  const applyUboF32 = new Float32Array(20); // inv_proj(16) + params(4) = 80 bytes
+  const applyUboBytes = new Uint8Array(applyUboF32.buffer);
+
+  const resolveGtaoEffectiveScale = (
+    sceneScaleInput: number | undefined,
+  ): {
+    readonly sceneScale: number;
+    readonly aoScale: number;
+    readonly gtaoConfig: GtaoKernelFeatureOptions;
+  } => {
+    const sceneScale =
+      sceneScaleInput !== undefined && sceneScaleInput < 0.999
+        ? Math.max(0.5, Math.min(1, sceneScaleInput))
+        : 1;
+    const aoScale = (liveConfig.scale ?? 1) * sceneScale;
+    const gtaoConfig = sceneScale < 0.999 ? { ...liveConfig, scale: aoScale } : liveConfig;
+    return { sceneScale, aoScale, gtaoConfig };
+  };
+
+  const installGtaoApplyPass = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[1],
+    colorIn: KernelGraphTextureHandle,
+    aoOut: KernelGraphTextureHandle,
+    rawAoForApply: KernelGraphTextureHandle,
+    depthView: KernelGraphTextureRef,
+    opaqueDepth: KernelGraphTextureHandle | undefined,
+    sceneScale: number,
+  ): Result<void, KernelError> => {
+    const colorOutRes = builder.createTexture(`${prefix}.lit`, {
+      format: hdrFormat,
+      ...(sceneScale < 0.999 ? { scale: sceneScale } : {}),
+    });
+    if (!colorOutRes.ok) return colorOutRes;
+
+    const gbufDiffuse = targets.extras?.gbufDiffuse;
+    const diffuseForApply = gbufDiffuse ?? colorIn;
+    const applyReads: KernelGraphTextureRef[] = [colorIn, aoOut, rawAoForApply, depthView];
+    if (gbufDiffuse !== undefined) applyReads.push(gbufDiffuse);
+    let applyBg = 0;
+    const applyPass = builder.addRasterPass(`${prefix}.apply`, {
+      reads: applyReads,
+      colorAttachments: [
+        {
+          target: colorOutRes.value,
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearColor: [0, 0, 0, 1],
+        },
+      ],
+      prepare: (frame, res) => {
+        invertProjectionMat4(frame.camera.proj, applyUboF32);
+        applyUboF32[16] =
+          frame.camera.skipAmbientOcclusion === true ? 0 : (liveConfig.strength ?? 1.0);
+        applyUboF32[17] = liveConfig.depthSensitivity ?? 12.0;
+        applyUboF32[18] = liveConfig.multiBounce !== false ? 1 : 0;
+        applyUboF32[19] = gbufDiffuse !== undefined ? 1 : 0;
+        const uboSlice = res.writeUniform(applyUboBytes);
+        const b = res.beginBindingSet();
+        b.bindUniformSlice(0, uboSlice.offset, uboSlice.length);
+        res.bindTexture(b, 1, colorIn);
+        res.bindTexture(b, 2, aoOut);
+        res.bindTexture(b, 3, rawAoForApply);
+        res.bindTexture(b, 4, depthView);
+        res.bindTexture(b, 5, diffuseForApply);
+        applyBg = b.finish();
+      },
+      encode: (pass, frame) => {
+        const shader =
+          opaqueDepth === undefined && frame.sampleCount === 4 && frame.supportsScene4Bgl
+            ? resources.applyMsaaShader
+            : resources.applyShader;
+        pass.drawFullscreen(shader, applyBg as BindingSetId);
+      },
+    });
+    if (!applyPass.ok) return applyPass;
+
+    targets.setCurrentColor?.(colorOutRes.value);
+    return ok(undefined);
+  };
+
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
-    stage: options.stage ?? 'after-opaque',
+    stage,
+    ...(stage === 'after-opaque'
+      ? {
+          after: ['kernel.projected-decals'],
+          before: ['kernel.ssr', 'kernel.opaque-fog', 'kernel.volumetric-cloud'],
+        }
+      : {}),
     enabled: options.enabled ?? true,
     install(builder, targets) {
-      const opaqueDepth = targets.extras?.['opaque-depth'];
+      if (isUnifiedAoAlreadyOwned(targets.extras)) {
+        return ok(undefined);
+      }
+      const opaqueDepth =
+        targets.extras?.['opaque-depth'] ?? targets.resolvedDepth ?? targets.extras?.resolvedDepth;
       const sourceDepth = opaqueDepth ?? targets.sceneDepth;
       if (sourceDepth === undefined) {
         return ok(undefined);
       }
+      const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
+      const { sceneScale, aoScale, gtaoConfig } = resolveGtaoEffectiveScale(targets.sceneScale);
+      const isMsaaDepth = (frame: KernelStandardPipelineFrame) =>
+        opaqueDepth === undefined && frame.sampleCount === 4 && frame.supportsScene4Bgl;
+
       const deferredAo = targets.extras?.deferredAo;
       if (deferredAo !== undefined) {
-        if (targets.extras?.deferredAoWritten !== undefined) {
-          return ok(undefined);
+        const packedNormal = targets.extras?.deferredGbufNormalPacked;
+        if (options.hdrpAoShaders !== undefined && packedNormal !== undefined) {
+          return installUnifiedDeferredGtaoBridge(
+            builder,
+            targets,
+            ensureHzbShaders,
+            liveConfig,
+            deferredAo,
+            sourceDepth,
+            packedNormal,
+            options.hdrpAoShaders,
+          );
         }
-        const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
-        const sceneScale =
-          targets.sceneScale !== undefined && targets.sceneScale < 0.999
-            ? Math.max(0.5, Math.min(1, targets.sceneScale))
-            : 1;
-        const aoScale = (liveConfig.scale ?? 1) * sceneScale;
-        const gtaoConfig = sceneScale < 0.999 ? { ...liveConfig, scale: aoScale } : liveConfig;
         const gtaoRes = installGtaoPasses<KernelStandardPipelineFrame>(builder, {
           prefix,
           depthView,
@@ -1200,7 +1546,7 @@ export function createGtaoKernelFeature(
           getProjection: (frame) => frame.camera.proj,
           getView: (frame) => frame.camera.view,
           getScreenSize: (frame) => [frame.width, frame.height],
-          isMsaaDepth: (frame) => opaqueDepth === undefined && frame.sampleCount === 4,
+          isMsaaDepth,
           isTemporalJitterActive: (frame) => frame.camera.jitterNdc !== undefined,
           historyPool: options.historyPool,
           historyKey: `${prefix}.history`,
@@ -1209,12 +1555,11 @@ export function createGtaoKernelFeature(
         targets.setExtra?.('deferredAoWritten', deferredAo);
         return ok(undefined);
       }
-      const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
-      const sceneScale =
-        targets.sceneScale !== undefined && targets.sceneScale < 0.999
-          ? Math.max(0.5, Math.min(1, targets.sceneScale))
-          : 1;
-      const aoScale = (liveConfig.scale ?? 1) * sceneScale;
+
+      if (options.mode === 'hdrp-prelighting') {
+        return ok(undefined);
+      }
+
       const aoOutRes = builder.createTexture(`${prefix}.ao`, {
         format: GTAO_VISIBILITY_FORMAT,
         ...(aoScale < 0.999 ? { scale: aoScale } : {}),
@@ -1222,7 +1567,6 @@ export function createGtaoKernelFeature(
       if (!aoOutRes.ok) return aoOutRes;
 
       const colorIn = targets.currentColor ?? targets.sceneColor;
-      const gtaoConfig = sceneScale < 0.999 ? { ...liveConfig, scale: aoScale } : liveConfig;
       let rawAoHandle: KernelGraphTextureHandle | undefined;
       const gtaoRes = installGtaoPasses<KernelStandardPipelineFrame>(builder, {
         prefix,
@@ -1235,7 +1579,7 @@ export function createGtaoKernelFeature(
         getProjection: (frame) => frame.camera.proj,
         getView: (frame) => frame.camera.view,
         getScreenSize: (frame) => [frame.width, frame.height],
-        isMsaaDepth: (frame) => opaqueDepth === undefined && frame.sampleCount === 4,
+        isMsaaDepth,
         isTemporalJitterActive: (frame) => frame.camera.jitterNdc !== undefined,
         historyPool: options.historyPool,
         historyKey: `${prefix}.history`,
@@ -1246,81 +1590,35 @@ export function createGtaoKernelFeature(
       if (!gtaoRes.ok) return gtaoRes;
       const rawAoForApply = rawAoHandle ?? aoOutRes.value;
 
-      const colorOutRes = builder.createTexture(`${prefix}.lit`, {
-        format: hdrFormat,
-        ...(sceneScale < 0.999 ? { scale: sceneScale } : {}),
-      });
-      if (!colorOutRes.ok) return colorOutRes;
-
-      const gbufDiffuse = targets.extras?.gbufDiffuse;
-      const diffuseForApply = gbufDiffuse ?? colorIn;
-      const applyReads: KernelGraphTextureRef[] = [
+      return installGtaoApplyPass(
+        builder,
+        targets,
         colorIn,
         aoOutRes.value,
         rawAoForApply,
         depthView,
-      ];
-      if (gbufDiffuse !== undefined) applyReads.push(gbufDiffuse);
-      let applyBg = 0;
-      const applyPass = builder.addRasterPass(`${prefix}.apply`, {
-        reads: applyReads,
-        colorAttachments: [
-          {
-            target: colorOutRes.value,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearColor: [0, 0, 0, 1],
-          },
-        ],
-        prepare: (frame, res) => {
-          invertProjectionMat4(frame.camera.proj, applyUboF32);
-          applyUboF32[16] =
-            frame.camera.skipAmbientOcclusion === true ? 0 : (liveConfig.strength ?? 1.0);
-          applyUboF32[17] = liveConfig.depthSensitivity ?? 12.0;
-          applyUboF32[18] = liveConfig.multiBounce !== false ? 1 : 0;
-          applyUboF32[19] = gbufDiffuse !== undefined ? 1 : 0;
-          const uboSlice = res.writeUniform(applyUboBytes);
-          const b = res.beginBindingSet();
-          b.bindUniformSlice(0, uboSlice.offset, uboSlice.length);
-          res.bindTexture(b, 1, colorIn);
-          res.bindTexture(b, 2, aoOutRes.value);
-          res.bindTexture(b, 3, rawAoForApply);
-          res.bindTexture(b, 4, depthView);
-          res.bindTexture(b, 5, diffuseForApply);
-          applyBg = b.finish();
-        },
-        encode: (pass, frame) => {
-          const shader =
-            frame.sampleCount === 4 ? resources.applyMsaaShader : resources.applyShader;
-          pass.drawFullscreen(shader, applyBg as BindingSetId);
-        },
-      });
-      if (!applyPass.ok) return applyPass;
-
-      targets.setCurrentColor?.(colorOutRes.value);
-      return ok(undefined);
+        opaqueDepth,
+        sceneScale,
+      );
     },
   };
 
   return ok({
     feature,
+    isRetiredPostTransparent: false,
     setParams(params) {
-      if (params.radius !== undefined) liveConfig.radius = params.radius;
-      if (params.thickness !== undefined) liveConfig.thickness = params.thickness;
-      if (params.intensity !== undefined) liveConfig.intensity = params.intensity;
-      if (params.strength !== undefined) liveConfig.strength = params.strength;
-      if (params.temporalBlend !== undefined) liveConfig.temporalBlend = params.temporalBlend;
-      if (params.spatialFilter !== undefined) liveConfig.spatialFilter = params.spatialFilter;
-      if (params.sliceCount !== undefined) liveConfig.sliceCount = params.sliceCount;
-      if (params.stepsPerSide !== undefined) liveConfig.stepsPerSide = params.stepsPerSide;
-      if (params.useGBufferNormal !== undefined) {
-        liveConfig.useGBufferNormal = params.useGBufferNormal;
-      }
+      applyGtaoRuntimeParams(liveConfig, params);
     },
     setConfig(next: GtaoDynamicConfig) {
       Object.assign(liveConfig, next);
     },
+    toHdrpDeferredAoConfig: () => toHdrpDeferredAoConfig(liveConfig),
+    toForwardAoConfig: () => toForwardAoConfig(liveConfig),
     dispose() {
+      if (ownedHzbShaders !== undefined) {
+        destroyKernelDepthPyramidShaders(assets, ownedHzbShaders);
+        ownedHzbShaders = undefined;
+      }
       resources.dispose();
     },
   });

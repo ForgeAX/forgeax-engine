@@ -1,0 +1,726 @@
+import {
+  STANDARD_OUTPUT_V2_DITHER_POLICY,
+  STANDARD_OUTPUT_V2_GAMUT,
+  STANDARD_OUTPUT_V2_PARAMS_LAYOUT,
+  TONEMAP_SHADER_MODE,
+} from '@forgeax/engine-shader';
+import { describe, expect, it } from 'vitest';
+import { KernelRenderGraphBuilder } from '../graph/builder.js';
+import type { MutableKernelPipelineTargets } from '../graph/types.js';
+import type { TextureOrTempId } from '../handles.js';
+import {
+  BLOOM_PREFILTER_UBO_FLOATS,
+  BLOOM_QUALITY_HIGH,
+  BLOOM_QUALITY_LOW,
+  BLOOM_QUALITY_MEDIUM,
+  bloomDownsamplePassName,
+  bloomUpsamplePassName,
+  buildBloomDownsampleComputeShader,
+  computeBloomStageWeights,
+  createBloomBlurUboBank,
+  deriveBloomLevelDimensions,
+  packBloomPrefilterUniform,
+  resolveBloomPrefilterInput,
+  resolveBloomQualityLevel,
+  updateBloomBlurParams,
+  WGSL_KERNEL_BLOOM_PREFILTER,
+} from '../pipeline/bloom-kernels.js';
+import {
+  addChromaticAberrationPass,
+  addLensEffectsPass,
+  addPostSceneColorHalfPass,
+  POST_SCENE_COLOR_HALF_WGSL,
+} from '../pipeline/lens-post.js';
+import {
+  createStandardOutputV2ParamsBuffer,
+  DIRECT_OUTPUT_FLAG_DISPLAY_P3,
+  DIRECT_OUTPUT_FLAG_DITHER,
+  DIRECT_OUTPUT_FLAG_PREMULTIPLIED_ALPHA,
+  DIRECT_OUTPUT_UNIFORM_FLOATS,
+  directOutputTonemapMode,
+  directOutputViewControl,
+  encodeDirectOutputColor,
+  FRINGE_SCALE_GREEN,
+  FRINGE_SCALE_RED,
+  needsStandardOutputLinearLdrSeam,
+  packDirectOutputFlags,
+  packDirectOutputUniform,
+  packStandardOutputV2Params,
+  planStandardOutputV2Route,
+  resolvePostSceneColorHalfSource,
+  STANDARD_OUTPUT_V2_UBO_FLOATS,
+  unpackDirectOutputFlags,
+} from '../pipeline/output-effects.js';
+import type { KernelStandardGraphTopology } from '../pipeline/standard-graph-passes.js';
+import { addStandardBloomV2Passes } from '../pipeline/standard-output-v2-passes.js';
+import type { KernelStandardCameraInput, KernelStandardPipelineFrame } from '../pipeline/types.js';
+
+function makeCamera(overrides: Partial<KernelStandardCameraInput> = {}): KernelStandardCameraInput {
+  return {
+    position: [0, 0, 5],
+    viewProj: new Float32Array(16),
+    ...overrides,
+  };
+}
+
+describe('standard-output-v2 routing layout (Cases A / B / C)', () => {
+  it('routes Case A default directly from standard-grade to output surface in 1 pass', () => {
+    const plan = planStandardOutputV2Route({
+      surfaceFormat: 'bgra8unorm',
+      outputDither: true,
+    });
+    expect(plan.caseKind).toBe('direct-grade');
+    expect(plan.needsLinearLdrSeam).toBe(false);
+    expect(plan.linearGrade).toBe(false);
+    expect(plan.finishInGrade).toBe(true);
+    expect(plan.ditherPolicy).toBe(STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish);
+    expect(plan.gradeTargetKind).toBe('surface');
+    expect(plan.gradeEntryPoint).toBe('fs_grade');
+    expect(plan.passNames).toEqual(['standard-grade']);
+
+    const noDither = planStandardOutputV2Route({
+      hasBloom: true,
+      hasColorLut: true,
+      outputDither: false,
+    });
+    expect(noDither.ditherPolicy).toBe(STANDARD_OUTPUT_V2_DITHER_POLICY.off);
+    expect(noDither.gradeEntryPoint).toBe('fs_grade_lut_bloom');
+    expect(noDither.passNames).toEqual(['standard-grade']);
+  });
+
+  it('routes Case B FXAA through compact rgba8unorm or rgba16float intermediate without double dithering', () => {
+    const compact = planStandardOutputV2Route({
+      fxaa: true,
+      surfaceFormat: 'rgba8unorm',
+      hasLensEffects: false,
+      outputDither: true,
+    });
+    expect(compact.caseKind).toBe('grade-final-fxaa');
+    expect(compact.compactFxaaIntermediate).toBe(true);
+    expect(compact.fxaaIntermediateFormat).toBe('rgba8unorm');
+    expect(compact.finishInGrade).toBe(false);
+    expect(compact.ditherPolicy).toBe(STANDARD_OUTPUT_V2_DITHER_POLICY.atEncoding);
+    expect(compact.finalEntryPoint).toBe('fs_final_fxaa');
+    expect(compact.passNames).toEqual(['standard-grade', 'standard-final']);
+
+    const floatIntermediate = planStandardOutputV2Route({
+      fxaa: true,
+      surfaceFormat: 'rgba8unorm',
+      hasLensEffects: true,
+      rgba16floatRenderable: true,
+      outputDither: true,
+    });
+    expect(floatIntermediate.compactFxaaIntermediate).toBe(false);
+    expect(floatIntermediate.fxaaIntermediateFormat).toBe('rgba16float');
+    expect(floatIntermediate.ditherPolicy).toBe(STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish);
+  });
+
+  it('opens Case C linear-LDR seam exclusively for seam consumers and selects smaa-blend vs standard-encode', () => {
+    expect(needsStandardOutputLinearLdrSeam({})).toBe(false);
+    for (const key of [
+      'hasLdrReadback',
+      'editorAssistance',
+      'editorOutline',
+      'selectionOutline',
+      'barrelDistortion',
+      'smaa',
+    ] as const) {
+      expect(needsStandardOutputLinearLdrSeam({ [key]: true }), key).toBe(true);
+    }
+
+    const smaaPlan = planStandardOutputV2Route({
+      smaa: true,
+      rgba16floatRenderable: true,
+      surfaceFormat: 'bgra8unorm',
+      outputDither: true,
+    });
+    expect(smaaPlan.caseKind).toBe('linear-ldr-seam');
+    expect(smaaPlan.linearGrade).toBe(true);
+    expect(smaaPlan.finishInGrade).toBe(true);
+    expect(smaaPlan.linearSeamFormat).toBe('rgba16float');
+    expect(smaaPlan.encodePassName).toBe('smaa-blend');
+    expect(smaaPlan.encodeEntryPoint).toBe('fs_smaa_encode');
+    expect(smaaPlan.passNames).toEqual(['standard-grade', 'smaa-blend']);
+
+    const barrelFxaaFallback = planStandardOutputV2Route({
+      barrelDistortion: true,
+      fxaa: true,
+      rgba16floatRenderable: false,
+      surfaceFormat: 'rgba8unorm',
+      outputDither: true,
+    });
+    expect(barrelFxaaFallback.linearSeamFormat).toBe('rgba8unorm');
+    expect(barrelFxaaFallback.encodePassName).toBe('standard-encode');
+    expect(barrelFxaaFallback.encodeEntryPoint).toBe('fs_encode');
+    expect(barrelFxaaFallback.passNames).toEqual([
+      'standard-grade',
+      'standard-encode',
+      'standard-final',
+    ]);
+  });
+});
+
+describe('160-byte StandardOutputV2Params packing & DirectOutput parity', () => {
+  it('packs every STANDARD_OUTPUT_V2_PARAMS_LAYOUT field at its exact byte offset', () => {
+    expect(STANDARD_OUTPUT_V2_UBO_FLOATS * 4).toBe(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.byteSize);
+    expect(STANDARD_OUTPUT_V2_PARAMS_LAYOUT.byteSize).toBe(160);
+
+    const scratch = createStandardOutputV2ParamsBuffer();
+    const cam = makeCamera({
+      exposure: 1.75,
+      whitePoint: 6.5,
+      outputColorSpace: 'display-p3',
+      bloom: { enabled: true, intensity: 0.45, radius: 0.65 },
+      outputEffects: {
+        temperature: 4500,
+        tint: 0.1,
+        colorLutStrength: 0.8,
+      },
+      lensEffects: {
+        chromaticAberration: 2.0,
+        chromaticAberrationStartOffset: 0.2,
+        vignetteIntensity: 0.4,
+        vignetteRadius: 0.6,
+        vignetteSoftness: 0.3,
+        vignetteColor: [0.1, 0.2, 0.3],
+        grainIntensity: 0.08,
+        grainSize: 1.5,
+      },
+    });
+
+    packStandardOutputV2Params(scratch.f32, scratch.u32, cam, {
+      bloomIntensity: 'camera',
+      tonemapCode: TONEMAP_SHADER_MODE.reinhardExtended,
+      linearGrade: true,
+      ditherPolicy: STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish,
+      finishInGrade: false,
+      premultipliedAlpha: true,
+      sharpen: 0.25,
+      sampleTimeSeconds: 12.5,
+    });
+
+    // exposureTone [0..15]
+    expect(scratch.f32[0]).toBe(1.0);
+    expect(scratch.f32[1]).toBeCloseTo(1.75, 6);
+    expect(scratch.f32[2]).toBeCloseTo(6.5, 6);
+    expect(scratch.f32[3]).toBe(TONEMAP_SHADER_MODE.reinhardExtended);
+
+    // whiteBalanceR/G/B [16..63] — warm adaptation shifts R/B away from identity, w=0
+    expect(scratch.f32[4]).not.toBeCloseTo(1.0, 2);
+    expect(scratch.f32[7]).toBe(0);
+    expect(scratch.f32[11]).toBe(0);
+    expect(scratch.f32[15]).toBe(0);
+
+    // fringeLut [64..79] — exact UE wavelengths
+    const expectedOffset = (2.0 * 0.01) / (1 - 0.2);
+    expect(scratch.f32[16]).toBeCloseTo(expectedOffset * FRINGE_SCALE_RED, 6);
+    expect(scratch.f32[17]).toBeCloseTo(expectedOffset * FRINGE_SCALE_GREEN, 6);
+    expect(scratch.f32[18]).toBeCloseTo(0.2, 6);
+    expect(scratch.f32[19]).toBeCloseTo(0.8, 6);
+
+    // bloom [80..95]
+    expect(scratch.f32[20]).toBeCloseTo(0.45, 6);
+    expect(scratch.f32[21]).toBeCloseTo(0.65, 6);
+    expect(scratch.f32[22]).toBe(0);
+    expect(scratch.f32[23]).toBe(1.0);
+
+    // vignette & vignetteColor [96..127]
+    expect(scratch.f32[24]).toBeCloseTo(0.4, 6);
+    expect(scratch.f32[25]).toBeCloseTo(0.6, 6);
+    expect(scratch.f32[26]).toBeCloseTo(0.3, 6);
+    expect(scratch.f32[28]).toBeCloseTo(0.1, 6);
+    expect(scratch.f32[29]).toBeCloseTo(0.2, 6);
+    expect(scratch.f32[30]).toBeCloseTo(0.3, 6);
+
+    // finish [128..143]
+    expect(scratch.f32[32]).toBeCloseTo(0.08, 6);
+    expect(scratch.f32[33]).toBeCloseTo(1.5, 6);
+    expect(scratch.f32[34]).toBeCloseTo(0.25, 6);
+    expect(scratch.f32[35]).toBeCloseTo(12.5, 6);
+
+    // policy [144..159]
+    expect(scratch.u32[36]).toBe(STANDARD_OUTPUT_V2_GAMUT.displayP3);
+    expect(scratch.u32[37]).toBe(1);
+    expect(scratch.u32[38]).toBe(STANDARD_OUTPUT_V2_DITHER_POLICY.atFinish);
+    expect(scratch.u32[39]).toBe(0);
+  });
+
+  it('packs real whitePoint, Display-P3, dither, and premultipliedAlpha into DirectOutputUniform', () => {
+    const buf = new Float32Array(DIRECT_OUTPUT_UNIFORM_FLOATS);
+    packDirectOutputUniform(buf, 0, {
+      enabled: true,
+      tonemapCode: directOutputTonemapMode('reinhard-extended'),
+      encodeSrgb: true,
+      whitePoint: 2.25,
+      outputColorSpace: 'display-p3',
+      outputDither: true,
+      premultipliedAlpha: true,
+    });
+    expect(buf[0]).toBe(TONEMAP_SHADER_MODE.reinhardExtended + 1);
+    expect(buf[1]).toBe(1);
+    expect(buf[2]).toBeCloseTo(2.25, 6);
+    expect(buf[3]).toBe(
+      DIRECT_OUTPUT_FLAG_DISPLAY_P3 |
+        DIRECT_OUTPUT_FLAG_DITHER |
+        DIRECT_OUTPUT_FLAG_PREMULTIPLIED_ALPHA,
+    );
+    expect(unpackDirectOutputFlags(buf[3] ?? 0)).toEqual({
+      outputGamut: 1,
+      outputDither: true,
+      premultipliedAlpha: true,
+    });
+
+    // CPU reference honors real whitePoint & Display-P3 instead of hardcoding 4.0 / sRGB
+    const wpLow = directOutputViewControl(
+      { tonemap: 'reinhard-extended', exposure: 1.0, whitePoint: 1.5 },
+      'srgb',
+    );
+    const wpHigh = directOutputViewControl(
+      { tonemap: 'reinhard-extended', exposure: 1.0, whitePoint: 8.0 },
+      'srgb',
+    );
+    const cLow = encodeDirectOutputColor([1.5, 1.5, 1.5, 1], wpLow);
+    const cHigh = encodeDirectOutputColor([1.5, 1.5, 1.5, 1], wpHigh);
+    expect(cLow[0]).toBeGreaterThan(cHigh[0]);
+
+    const p3Ctrl = directOutputViewControl({ tonemap: 'none', exposure: 1.0 }, 'display-p3');
+    const srgbCtrl = directOutputViewControl({ tonemap: 'none', exposure: 1.0 }, 'srgb');
+    expect(packDirectOutputFlags(p3Ctrl)).toBe(16 | 32);
+    const redP3 = encodeDirectOutputColor([1, 0, 0, 0.5], p3Ctrl, { premultipliedAlpha: true });
+    const redSrgb = encodeDirectOutputColor([1, 0, 0, 0.5], srgbCtrl, { premultipliedAlpha: true });
+    expect(redP3[0]).toBeLessThan(redSrgb[0]);
+    expect(redP3[1]).toBeGreaterThan(0);
+    expect(redP3[3]).toBe(0.5);
+  });
+});
+
+describe('§2.2 post-scene-color-half priority chain & retired lens-post passes', () => {
+  it('enforces TSR fused half -> SSR half -> single shared post-scene-color-half priority', () => {
+    // 0. No consumer -> none
+    const none = resolvePostSceneColorHalfSource({
+      outputWidth: 1280,
+      outputHeight: 720,
+      autoExposureEnabled: false,
+      bloomEnabled: false,
+      lensFlareEnabled: false,
+      tsrActive: true,
+      tsrUsingCompute: true,
+      taaActive: false,
+      motionBlurActive: false,
+      cameraPostEffectsActive: false,
+      ssrHalfAvailable: true,
+    });
+    expect(none.source).toBe('none');
+    expect(none.emitTsrHalfOutput).toBe(false);
+    expect(none.emitPostSceneColorHalfPass).toBe(false);
+
+    // 1. Priority 1: TSR fused half when compute + no pre-half post mutation
+    const tsrHalf = resolvePostSceneColorHalfSource({
+      outputWidth: 1280,
+      outputHeight: 720,
+      autoExposureEnabled: true,
+      bloomEnabled: true,
+      lensFlareEnabled: false,
+      tsrActive: true,
+      tsrUsingCompute: true,
+      taaActive: false,
+      motionBlurActive: false,
+      cameraPostEffectsActive: false,
+      ssrHalfAvailable: true,
+    });
+    expect(tsrHalf.source).toBe('tsr-half-color');
+    expect(tsrHalf.emitTsrHalfOutput).toBe(true);
+    expect(tsrHalf.emitPostSceneColorHalfPass).toBe(false);
+
+    // 1b. Motion Blur or Camera Post Effects disables TSR fused half -> single post-scene-color-half pass!
+    const tsrWithMb = resolvePostSceneColorHalfSource({
+      outputWidth: 1280,
+      outputHeight: 720,
+      autoExposureEnabled: true,
+      bloomEnabled: true,
+      lensFlareEnabled: false,
+      tsrActive: true,
+      tsrUsingCompute: true,
+      taaActive: false,
+      motionBlurActive: true,
+      cameraPostEffectsActive: false,
+      ssrHalfAvailable: true,
+    });
+    expect(tsrWithMb.emitTsrHalfOutput).toBe(false);
+    expect(tsrWithMb.reuseSsrHalf).toBe(false);
+    expect(tsrWithMb.source).toBe('post-scene-color-half');
+    expect(tsrWithMb.emitPostSceneColorHalfPass).toBe(true);
+
+    // 2. Priority 2: SSR half reused ONLY when !tsr && !taa && !MB && even matched dims
+    const ssrReuse = resolvePostSceneColorHalfSource({
+      outputWidth: 1280,
+      outputHeight: 720,
+      internalWidth: 1280,
+      internalHeight: 720,
+      autoExposureEnabled: true,
+      bloomEnabled: true,
+      lensFlareEnabled: false,
+      tsrActive: false,
+      tsrUsingCompute: false,
+      taaActive: false,
+      motionBlurActive: false,
+      cameraPostEffectsActive: false,
+      ssrHalfAvailable: true,
+      ssrHalfWidth: 640,
+      ssrHalfHeight: 360,
+    });
+    expect(ssrReuse.source).toBe('ssr-half-color');
+    expect(ssrReuse.reuseSsrHalf).toBe(true);
+    expect(ssrReuse.emitPostSceneColorHalfPass).toBe(false);
+
+    // 2b. Odd dimensions or TAA active rejects SSR half -> shared raster downsample
+    const oddFallback = resolvePostSceneColorHalfSource({
+      outputWidth: 1281,
+      outputHeight: 720,
+      autoExposureEnabled: true,
+      bloomEnabled: true,
+      lensFlareEnabled: false,
+      tsrActive: false,
+      tsrUsingCompute: false,
+      taaActive: false,
+      motionBlurActive: false,
+      cameraPostEffectsActive: false,
+      ssrHalfAvailable: true,
+    });
+    expect(oddFallback.source).toBe('post-scene-color-half');
+    expect(oddFallback.halfWidth).toBe(641);
+    expect(oddFallback.halfHeight).toBe(360);
+  });
+
+  it('emits single shared post-scene-color-half pass and keeps retired CA/LensEffects zero-pass', () => {
+    expect(POST_SCENE_COLOR_HALF_WGSL).toContain('textureLoad(scene');
+    const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+    const hdr = builder
+      .importTexture('hdr', { format: 'rgba16float' }, () => 1 as TextureOrTempId)
+      .unwrap();
+    const extras: Record<string, typeof hdr> = {};
+    const targets: MutableKernelPipelineTargets = {
+      sceneColor: hdr,
+      sceneDepth: hdr,
+      currentColor: hdr,
+      hdrFormat: 'rgba16float',
+      outputFormat: 'bgra8unorm',
+      extras,
+      setCurrentColor() {},
+    };
+
+    const half = addPostSceneColorHalfPass(
+      builder,
+      hdr,
+      'rgba16float',
+      129,
+      65,
+      undefined,
+      targets,
+    );
+    expect(half.ok).toBe(true);
+    expect(extras['post-scene-color-half']).toBe(half.ok ? half.value : undefined);
+
+    // Retired CA & LensEffects stubs add zero passes.
+    expect(addChromaticAberrationPass(builder, targets, 'rgba16float').ok).toBe(true);
+    const lensOut = addLensEffectsPass(builder, hdr, 'rgba16float');
+    expect(lensOut.ok).toBe(true);
+    if (lensOut.ok) expect(lensOut.value).toBe(hdr);
+
+    const compiled = builder.compile({ surfaceSize: { width: 129, height: 65 } });
+    expect(compiled.ok).toBe(true);
+    if (compiled.ok) {
+      const info = compiled.value.inspect();
+      expect(info.passes.map((p) => p.name)).toEqual(['post-scene-color-half']);
+      const halfTex = info.resources.find((t) => t.name === 'post-scene-color-half');
+      expect(halfTex).toMatchObject({ width: 65, height: 33, format: 'rgba16float' });
+    }
+  });
+});
+
+describe('Bloom quality tiers (3/4/5), Karis 13-tap prefilter, and half-res texel sizing', () => {
+  it('derives ceil-halving mip levels and preserves convex rg11b10ufloat weights across quality 3, 4, 5', () => {
+    expect(resolveBloomQualityLevel(undefined)).toBe(BLOOM_QUALITY_HIGH);
+    expect(resolveBloomQualityLevel(2)).toBe(BLOOM_QUALITY_LOW);
+    expect(resolveBloomQualityLevel(3)).toBe(BLOOM_QUALITY_LOW);
+    expect(resolveBloomQualityLevel(4)).toBe(BLOOM_QUALITY_MEDIUM);
+    expect(resolveBloomQualityLevel(5)).toBe(BLOOM_QUALITY_HIGH);
+    expect(resolveBloomQualityLevel(8)).toBe(BLOOM_QUALITY_HIGH);
+
+    expect(deriveBloomLevelDimensions(1280, 720, BLOOM_QUALITY_LOW)).toEqual([
+      { width: 640, height: 360 },
+      { width: 320, height: 180 },
+      { width: 160, height: 90 },
+    ]);
+    expect(deriveBloomLevelDimensions(129, 65, BLOOM_QUALITY_MEDIUM)).toEqual([
+      { width: 65, height: 33 },
+      { width: 33, height: 17 },
+      { width: 17, height: 9 },
+      { width: 9, height: 5 },
+    ]);
+
+    for (const quality of [BLOOM_QUALITY_LOW, BLOOM_QUALITY_MEDIUM, BLOOM_QUALITY_HIGH]) {
+      for (const radius of [0, 0.4, 1.0]) {
+        const effectivePacked = new Array<number>(quality).fill(0);
+        const effectiveUnpacked = new Array<number>(quality).fill(0);
+        for (let level = quality - 1; level >= 0; level--) {
+          const p = computeBloomStageWeights(level, quality, radius, true);
+          const u = computeBloomStageWeights(level, quality, radius, false);
+          if (level < quality - 1) {
+            expect(p.weight + p.coarserWeight).toBeCloseTo(1.0, 6);
+          } else {
+            expect(p.coarserWeight).toBe(0);
+            expect(u.coarserWeight).toBe(0);
+          }
+          for (let j = level + 1; j < quality; j++) {
+            effectivePacked[j] = (effectivePacked[j] ?? 0) * p.coarserWeight;
+            effectiveUnpacked[j] = (effectiveUnpacked[j] ?? 0) * u.coarserWeight;
+          }
+          effectivePacked[level] = p.weight;
+          effectiveUnpacked[level] = u.weight;
+        }
+        let sumPacked = 0;
+        for (let i = 0; i < quality; i++) {
+          expect(effectivePacked[i]).toBeCloseTo(effectiveUnpacked[i] ?? 0, 5);
+          sumPacked += effectivePacked[i] ?? 0;
+        }
+        expect(sumPacked).toBeCloseTo(1.0, 5);
+      }
+
+      const bank = createBloomBlurUboBank();
+      updateBloomBlurParams(bank, 0.4, true, quality);
+      expect(bank.vertF32[quality - 1]?.[2]).toBe(0);
+      if (quality < BLOOM_QUALITY_HIGH) {
+        expect(bank.vertF32[quality]?.[1]).toBe(0);
+        expect(bank.vertF32[quality]?.[2]).toBe(0);
+      }
+
+      const computeWgsl = buildBloomDownsampleComputeShader(quality);
+      expect(computeWgsl).toContain(`var level${quality - 1}:`);
+      expect(computeWgsl).not.toContain(`var level${quality}:`);
+    }
+
+    expect(bloomDownsamplePassName(1)).toBe('bloom-downsample-1');
+    expect(bloomUpsamplePassName(0)).toBe('bloom-vertical-0');
+  });
+
+  it('packs Karis 13-tap prefilter uniform with half-res texel size and bloomSmoothWidth soft knee', () => {
+    const halfInput = resolveBloomPrefilterInput(1280, 720, true);
+    expect(halfInput).toEqual({
+      width: 640,
+      height: 360,
+      invWidth: 1 / 640,
+      invHeight: 1 / 360,
+      isHalfRes: true,
+    });
+    const fullInput = resolveBloomPrefilterInput(1280, 720, false);
+    expect(fullInput.width).toBe(1280);
+    expect(fullInput.isHalfRes).toBe(false);
+
+    const ubo = new Float32Array(BLOOM_PREFILTER_UBO_FLOATS);
+    packBloomPrefilterUniform(ubo, {
+      threshold: 1.2,
+      smoothWidth: 0.25,
+      outputWidth: 1280,
+      outputHeight: 720,
+      hasPostSceneColorHalf: true,
+      packed: true,
+      quality: BLOOM_QUALITY_HIGH,
+    });
+    expect(ubo[0]).toBeCloseTo(1.2, 6);
+    expect(ubo[1]).toBeCloseTo(0.25, 6);
+    expect(ubo[2]).toBeCloseTo(1 / 640, 6);
+    expect(ubo[3]).toBeCloseTo(1 / 360, 6);
+    expect(ubo[4]).toBe(1);
+    expect(ubo[5]).toBe(1);
+    expect(ubo[6]).toBe(65504);
+    expect(ubo[7]).toBe(1);
+
+    // Low quality with half-res input disables 13-tap Karis unless explicitly requested
+    packBloomPrefilterUniform(ubo, {
+      threshold: 0.8,
+      smoothWidth: 0,
+      outputWidth: 1280,
+      outputHeight: 720,
+      hasPostSceneColorHalf: true,
+      packed: false,
+      quality: BLOOM_QUALITY_LOW,
+    });
+    expect(ubo[4]).toBe(0);
+    expect(ubo[5]).toBe(0);
+
+    expect(WGSL_KERNEL_BLOOM_PREFILTER).toContain('fn bloomKarisBox(');
+    expect(WGSL_KERNEL_BLOOM_PREFILTER).toContain('bloomAttachmentColor(');
+    expect(WGSL_KERNEL_BLOOM_PREFILTER).toContain(
+      'smoothstep(thresh, thresh + smoothWidth, luminance)',
+    );
+  });
+
+  it('emits authoritative bloom-downsample-1..N-1 (raster) and bloom-downsample (compute) with rgba16float reduction mips and conditional bloom-prefilter', () => {
+    const compileBloom = (opts: {
+      supportsCompute: boolean;
+      supportsStorageTexture: boolean;
+      bloomPrefilter: boolean;
+      bloomQuality: 3 | 4 | 5;
+      width: number;
+      height: number;
+    }) => {
+      const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+      const hdr = builder
+        .importTexture('hdr', { format: 'rgba16float' }, () => 1 as TextureOrTempId)
+        .unwrap();
+      const extras: Record<string, typeof hdr> = {};
+      const targets: MutableKernelPipelineTargets = {
+        sceneColor: hdr,
+        sceneDepth: hdr,
+        currentColor: hdr,
+        hdrFormat: 'rgba16float',
+        outputFormat: 'rgba8unorm',
+        extras,
+        extraBuffers: {},
+        extraBufferResolvers: {},
+        setCurrentColor() {},
+        setExtra(key, tex) {
+          extras[key] = tex;
+        },
+      };
+      const half = addPostSceneColorHalfPass(
+        builder,
+        hdr,
+        'rgba16float',
+        opts.width,
+        opts.height,
+        'post-scene-color-half',
+        targets,
+      ).unwrap();
+      const topology: KernelStandardGraphTopology = {
+        hdrFormat: 'rgba16float',
+        bloomFormat: 'rg11b10ufloat',
+        outputFormat: 'rgba8unorm',
+        headless: true,
+        supportsScene4Bgl: opts.supportsCompute,
+        supportsCompute: opts.supportsCompute,
+        supportsStorageTexture: opts.supportsStorageTexture,
+        hasShadowLight: false,
+        hasSkybox: false,
+        hasTransparent: false,
+        bloomEnabled: true,
+        bloomPrefilter: opts.bloomPrefilter,
+        bloomQuality: opts.bloomQuality,
+        fxaaEnabled: false,
+        hasDebugLines: false,
+        hasUiOverlay: false,
+        hasReadback: false,
+        surfaceWidth: opts.width,
+        surfaceHeight: opts.height,
+      };
+      const res = addStandardBloomV2Passes(builder, topology, targets, half);
+      expect(res.ok).toBe(true);
+      const compiled = builder.compile({ surfaceSize: { width: opts.width, height: opts.height } });
+      expect(compiled.ok).toBe(true);
+      return compiled.unwrap().inspect();
+    };
+
+    // WebGL2 / raster path at odd 65x65 with default bloomThreshold < 0 (bloomPrefilter = false):
+    // skips bloom-prefilter, emits bloom-downsample-1..4 in rgba16float reading post-scene-color-half directly.
+    const webgl2High = compileBloom({
+      supportsCompute: false,
+      supportsStorageTexture: false,
+      bloomPrefilter: false,
+      bloomQuality: 5,
+      width: 65,
+      height: 65,
+    });
+    const webgl2BloomPasses = webgl2High.passes.filter((p) => p.name.startsWith('bloom-'));
+    expect(webgl2BloomPasses.map((p) => p.name)).toEqual([
+      'bloom-downsample-1',
+      'bloom-downsample-2',
+      'bloom-downsample-3',
+      'bloom-downsample-4',
+      'bloom-horizontal-4',
+      'bloom-vertical-4',
+      'bloom-horizontal-3',
+      'bloom-vertical-3',
+      'bloom-horizontal-2',
+      'bloom-vertical-2',
+      'bloom-horizontal-1',
+      'bloom-vertical-1',
+      'bloom-horizontal-0',
+      'bloom-vertical-0',
+    ]);
+    expect(webgl2High.passes.some((p) => p.kind === 'compute')).toBe(false);
+    expect(webgl2BloomPasses).toHaveLength(3 * 5 - 1);
+    expect(
+      [1, 2, 3, 4].map((level) => {
+        const tex = webgl2High.resources.find((r) => r.name === `bloom-downsample-${level}`);
+        return { width: tex?.width, height: tex?.height, format: tex?.format };
+      }),
+    ).toEqual([
+      { width: 17, height: 17, format: 'rgba16float' },
+      { width: 9, height: 9, format: 'rgba16float' },
+      { width: 5, height: 5, format: 'rgba16float' },
+      { width: 3, height: 3, format: 'rgba16float' },
+    ]);
+    // Quality 3 and 4 match raster passCount = 3 * quality - 1
+    for (const quality of [BLOOM_QUALITY_LOW, BLOOM_QUALITY_MEDIUM] as const) {
+      const info = compileBloom({
+        supportsCompute: false,
+        supportsStorageTexture: false,
+        bloomPrefilter: false,
+        bloomQuality: quality,
+        width: 65,
+        height: 65,
+      });
+      expect(info.passes.filter((p) => p.name.startsWith('bloom-'))).toHaveLength(3 * quality - 1);
+    }
+
+    // Compute path without prefilter: single compute pass 'bloom-downsample' + 2N blur passes = 2N + 1
+    const computeNoPre = compileBloom({
+      supportsCompute: true,
+      supportsStorageTexture: true,
+      bloomPrefilter: false,
+      bloomQuality: 4,
+      width: 65,
+      height: 65,
+    });
+    const computeNoPrePasses = computeNoPre.passes.filter((p) => p.name.startsWith('bloom-'));
+    expect(computeNoPrePasses.map((p) => p.name)).toEqual([
+      'bloom-downsample',
+      'bloom-horizontal-3',
+      'bloom-vertical-3',
+      'bloom-horizontal-2',
+      'bloom-vertical-2',
+      'bloom-horizontal-1',
+      'bloom-vertical-1',
+      'bloom-horizontal-0',
+      'bloom-vertical-0',
+    ]);
+    expect(computeNoPre.passes.find((p) => p.name === 'bloom-downsample')?.kind).toBe('compute');
+    expect(computeNoPrePasses).toHaveLength(2 * 4 + 1);
+
+    // Compute path with prefilter (bloomThreshold >= 0): bloom-prefilter + bloom-downsample + 2N blur passes
+    const computeWithPre = compileBloom({
+      supportsCompute: true,
+      supportsStorageTexture: true,
+      bloomPrefilter: true,
+      bloomQuality: 5,
+      width: 128,
+      height: 96,
+    });
+    const computeWithPrePasses = computeWithPre.passes.filter((p) => p.name.startsWith('bloom-'));
+    expect(computeWithPrePasses.map((p) => p.name)).toEqual([
+      'bloom-prefilter',
+      'bloom-downsample',
+      'bloom-horizontal-4',
+      'bloom-vertical-4',
+      'bloom-horizontal-3',
+      'bloom-vertical-3',
+      'bloom-horizontal-2',
+      'bloom-vertical-2',
+      'bloom-horizontal-1',
+      'bloom-vertical-1',
+      'bloom-horizontal-0',
+      'bloom-vertical-0',
+    ]);
+  });
+});

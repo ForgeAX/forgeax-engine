@@ -48,6 +48,7 @@ export interface KernelSceneSourceSyncMeta {
 export interface KernelSceneSourceCommitOptions {
   readonly elapsedSeconds?: number | undefined;
   readonly deltaSeconds?: number | undefined;
+  readonly sortConfigBits?: number | undefined;
   readonly lights?: readonly KernelStandardLightInput[] | undefined;
   readonly meta?: KernelSceneSourceSyncMeta | undefined;
   /**
@@ -67,10 +68,12 @@ export interface KernelSceneSourceIncrementalInput {
   readonly lights?: readonly KernelStandardLightInput[] | undefined;
   readonly elapsedSeconds?: number | undefined;
   readonly deltaSeconds?: number | undefined;
+  readonly sortConfigBits?: number | undefined;
 }
 
 export interface KernelSceneSourceHost {
   readonly supportsScene4Bgl: boolean;
+  readonly supportsForwardExtras?: boolean | undefined;
   allocateRenderObjectId(): RenderObjectId;
   allocateSkinRange(jointCount: number): number;
   releaseSkinRange(offset: number, jointCount: number): void;
@@ -81,6 +84,7 @@ export interface KernelSceneSourceHost {
     options?: {
       readonly elapsedSeconds?: number | undefined;
       readonly deltaSeconds?: number | undefined;
+      readonly sortConfigBits?: number | undefined;
       readonly lights?: readonly KernelStandardLightInput[] | undefined;
       readonly shadowCastersChanged?: boolean | undefined;
       readonly deferCommit?: boolean | undefined;
@@ -197,6 +201,14 @@ export class KernelSceneSource {
     return this.isDisposed;
   }
 
+  get supportsScene4Bgl(): boolean {
+    return this.host.supportsScene4Bgl;
+  }
+
+  get supportsForwardExtras(): boolean {
+    return this.host.supportsForwardExtras ?? this.host.supportsScene4Bgl;
+  }
+
   get ownedObjectCount(): number {
     return this.ownedObjectIds.size;
   }
@@ -227,6 +239,10 @@ export class KernelSceneSource {
 
   get sceneRevision(): number {
     return this.host.getSceneRevision();
+  }
+
+  get internalObjects(): KernelSceneObjects {
+    return this.objects;
   }
 
   /** Re-resolves material IDs for tracked objects whose materials were rebound on the host. */
@@ -445,6 +461,7 @@ export class KernelSceneSource {
     const res = this.host.commitPartitionedDelta(write, {
       elapsedSeconds: options?.elapsedSeconds,
       deltaSeconds: options?.deltaSeconds,
+      sortConfigBits: options?.sortConfigBits,
       lights: options?.lights,
       shadowCastersChanged: options?.meta?.shadowCastersChanged,
       deferCommit: options?.deferCommit,
@@ -498,6 +515,7 @@ export class KernelSceneSource {
     const commitRes = this.commitSceneDelta((writer) => scene.write(writer), {
       elapsedSeconds: input.elapsedSeconds,
       deltaSeconds: input.deltaSeconds,
+      sortConfigBits: input.sortConfigBits,
       lights: input.lights,
       meta,
     });
@@ -597,6 +615,20 @@ export class KernelSceneSource {
     };
   }
 
+  private resolveIncrementalObjectQueue(
+    baseQueue: number,
+    skinned: boolean,
+    transparent: boolean,
+    hasCustomShadow: boolean | undefined,
+  ): number {
+    if (!skinned || transparent || hasCustomShadow === true) return baseQueue;
+    if (baseQueue >= 2451 && baseQueue <= 2490) return baseQueue;
+    if (baseQueue === 2450) return 2490;
+    if (baseQueue === 2346 || baseQueue === 2347) return 2489;
+    if (baseQueue === 2348) return 2488;
+    return Math.max(2451, Math.min(2487, baseQueue));
+  }
+
   private upsertIncrementalObject(obj: KernelStandardRenderObjectInput): void {
     const meshKey = this.resolveResourceKey(obj.meshKey, this.ownedMeshKeys);
     const matKey = this.resolveResourceKey(obj.materialKey, this.ownedMaterialKeys);
@@ -608,16 +640,12 @@ export class KernelSceneSource {
     const skinSlot = obj.skinSlot ?? binding.skinSlotFromKey;
     const baseQueue = obj.queue ?? binding.queue;
     const transparent = binding.transparent || baseQueue > 2500;
-    const queue =
-      binding.skinned && !transparent && binding.hasCustomShadow !== true
-        ? baseQueue === 2450
-          ? 2490
-          : baseQueue === 2347
-            ? 2489
-            : baseQueue === 2348
-              ? 2488
-              : Math.max(2451, Math.min(2487, baseQueue))
-        : baseQueue;
+    const queue = this.resolveIncrementalObjectQueue(
+      baseQueue,
+      binding.skinned,
+      transparent,
+      binding.hasCustomShadow,
+    );
     const row = this.objects.update(
       obj,
       binding.meshId,

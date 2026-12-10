@@ -65,7 +65,9 @@ export function appendCompatShadowPassNames(
       prefix.push(`point-shadow-${layer}-${face}`);
     }
   }
-  const shadowIdx = basePasses.indexOf('standard-shadow-depth');
+  const shadowIdx = basePasses.findIndex(
+    (p) => p === 'standard-shadow-depth' || p.startsWith('standard-shadow-csm-'),
+  );
   if (shadowIdx >= 0) {
     const out: string[] = [];
     for (let i = 0; i < shadowIdx; i++) {

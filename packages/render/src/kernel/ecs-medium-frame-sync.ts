@@ -58,6 +58,8 @@ export class EcsMediumFrameSync {
   private dynRecordsCapBytes = 0;
   private dynRangesBuf: BufferId | undefined;
   private dynRangesCapSlots = 0;
+  private lastWrittenRangeSlots = 0;
+  private lastResolvedRangeCount = 0;
   private mediumFrameUbo: BufferId | undefined;
   private planarUbo: BufferId | undefined;
   private planarFallbackTex: TextureId | undefined;
@@ -72,6 +74,7 @@ export class EcsMediumFrameSync {
 
   // Retained statistics for cost-budget and stability diagnostics.
   private lastPageIdentity = '';
+  private lastPageRef: unknown;
   private lastProjectionRevision = -1;
   private lastRangeSignature = '';
   private surfaceFrameRangeBuilds = 0;
@@ -210,7 +213,7 @@ export class EcsMediumFrameSync {
     }
     if (!this.ensureBaseResources(assets)) return;
 
-    // 1. Upload dirty dynamic-input page bytes and commit upload receipt.
+    // 1. Upload dirty dynamic-input page bytes and project per-member ranges onto GPU slots.
     this.lastUploadedBytes = 0;
     let defaultStart = 0;
     let defaultCount = 0;
@@ -218,156 +221,19 @@ export class EcsMediumFrameSync {
     let hasDynInput = 0;
     if (frame !== undefined) {
       hasDynInput = 1;
-      const page = frame.page;
-      const neededBytes = Math.max(256, (page.bytes.byteLength + 15) & ~15);
-      let fullUploadRequired = false;
-      const pageIdentity = `${page.sourceId}:${page.pageId}:${page.layout.identity}`;
-      if (pageIdentity !== this.lastPageIdentity) {
-        this.lastPageIdentity = pageIdentity;
-        fullUploadRequired = true;
-      }
-      if (this.dynRecordsBuf === undefined || this.dynRecordsCapBytes < neededBytes) {
-        if (this.dynRecordsBuf !== undefined) assets.destroyBuffer(this.dynRecordsBuf);
-        const created = assets.createBuffer({
-          size: neededBytes,
-          usage: BUF_USAGE_STORAGE_COPY_DST,
-          label: 'ecs.medium.dyn-records',
-        });
-        if (created.ok) {
-          this.dynRecordsBuf = created.value;
-          this.dynRecordsCapBytes = neededBytes;
-          fullUploadRequired = true;
-          this.trackBufferPeak();
-        }
-      }
-      const uploadRes = page.beginUpload();
-      if (uploadRes.ok && this.dynRecordsBuf !== undefined) {
-        const receipt = uploadRes.value;
-        if (fullUploadRequired) {
-          const aligned = new Uint8Array(neededBytes);
-          aligned.set(page.bytes);
-          assets.writeBuffer(this.dynRecordsBuf, 0, aligned);
-        } else if (receipt.ranges.length > 0) {
-          for (const dirty of receipt.ranges) {
-            const start = dirty.byteStart & ~3;
-            const end = Math.min(page.bytes.byteLength, (dirty.byteEnd + 3) & ~3);
-            if (end > start) {
-              assets.writeBuffer(this.dynRecordsBuf, start, page.bytes.subarray(start, end));
-            }
-          }
-        }
-        if (receipt.bytes > 0 || fullUploadRequired) {
-          page.commitUpload(receipt);
-        }
-        this.lastUploadedBytes = receipt.bytes;
-      }
-
-      // 2. Project per-member ranges onto GPU object slots only when projection changes.
-      const ranges = frame.ranges ?? [];
-      this.lastRangeCount = ranges.length;
-      const firstRange = ranges[0];
-      if (firstRange !== undefined) {
-        defaultStart = firstRange.recordStart;
-        defaultCount = firstRange.recordCount;
-        defaultInst = firstRange.instanceIndex;
-        const ids: string[] = [];
-        for (const range of ranges) {
-          const m = range.member;
-          ids.push(
-            JSON.stringify([m.worldIdentity, m.entityKey, m.drawItemIndex, m.instanceOrdinal]),
-          );
-        }
-        this.lastMemberIds = Object.freeze(ids);
-      } else {
-        this.lastMemberIds = Object.freeze([]);
-      }
-      const rangeSig = `${pageIdentity}|rev:${frame.projectionRevision}|n:${ranges.length}`;
-      if (
-        frame.projectionRevision !== this.lastProjectionRevision ||
-        rangeSig !== this.lastRangeSignature
-      ) {
-        this.lastProjectionRevision = frame.projectionRevision;
-        this.lastRangeSignature = rangeSig;
-        this.surfaceFrameRangeBuilds += 1;
-        this.surfaceFrameMemberScans += ranges.length;
-
-        let maxObjSlot = 0;
-        const resolved: {
-          readonly slot: number;
-          readonly start: number;
-          readonly count: number;
-          readonly inst: number;
-        }[] = [];
-        for (const range of ranges) {
-          if (range.member.worldIdentity !== world.identity) continue;
-          const objSlot =
-            ecsSource.resolveMemberObjectSlot(
-              range.member.entityKey as EntityHandle,
-              range.member.drawItemIndex,
-              range.member.instanceOrdinal,
-            ) ??
-            (() => {
-              const sceneEntityId = ecsSource.resolveMemberEntityId(
-                range.member.entityKey as EntityHandle,
-                range.member.drawItemIndex,
-                range.member.instanceOrdinal,
-              );
-              return sceneEntityId === undefined
-                ? undefined
-                : renderer.getSceneObjectId(sceneEntityId);
-            })();
-          if (objSlot === undefined) continue;
-          if (objSlot > maxObjSlot) maxObjSlot = objSlot;
-          resolved.push({
-            slot: objSlot,
-            start: range.recordStart,
-            count: range.recordCount,
-            inst: range.instanceIndex,
-          });
-        }
-        this.surfaceFrameRowAllocations += resolved.length;
-        const requiredSlots = Math.max(64, maxObjSlot + 1);
-        if (this.dynRangesBuf === undefined || this.dynRangesCapSlots < requiredSlots) {
-          if (this.dynRangesBuf !== undefined) assets.destroyBuffer(this.dynRangesBuf);
-          let nextCap = Math.max(64, this.dynRangesCapSlots);
-          while (nextCap < requiredSlots) nextCap *= 2;
-          const created = assets.createBuffer({
-            size: nextCap * 16,
-            usage: BUF_USAGE_STORAGE_COPY_DST,
-            label: 'ecs.medium.dyn-ranges',
-          });
-          if (created.ok) {
-            this.dynRangesBuf = created.value;
-            this.dynRangesCapSlots = nextCap;
-            this.trackBufferPeak();
-          }
-        }
-        if (this.dynRangesScratch.length < this.dynRangesCapSlots * 4) {
-          this.dynRangesScratch = new Uint32Array(this.dynRangesCapSlots * 4);
-        }
-        this.dynRangesScratch.fill(0, 0, requiredSlots * 4);
-        for (const r of resolved) {
-          const o = r.slot * 4;
-          this.dynRangesScratch[o] = r.start >>> 0;
-          this.dynRangesScratch[o + 1] = r.count >>> 0;
-          this.dynRangesScratch[o + 2] = r.inst >>> 0;
-          this.dynRangesScratch[o + 3] = 1;
-        }
-        if (this.dynRangesBuf !== undefined) {
-          assets.writeBuffer(
-            this.dynRangesBuf,
-            0,
-            new Uint8Array(
-              this.dynRangesScratch.buffer,
-              this.dynRangesScratch.byteOffset,
-              requiredSlots * 16,
-            ),
-          );
-        }
-      }
-      for (const range of ranges) {
-        page.consume(range, frameId);
-      }
+      const pageIdentity = this.uploadDynamicPage(assets, frame);
+      const defaults = this.syncDynamicRanges(
+        assets,
+        world,
+        ecsSource,
+        renderer,
+        frame,
+        pageIdentity,
+        frameId,
+      );
+      defaultStart = defaults.defaultStart;
+      defaultCount = defaults.defaultCount;
+      defaultInst = defaults.defaultInst;
     }
 
     if (!hasMedium) return;
@@ -380,6 +246,241 @@ export class EcsMediumFrameSync {
     if (!depthRes.ok) return;
 
     // 4. Write MediumFrameUniform (inv_view_proj, frame_meta, range_meta).
+    this.writeMediumFrameUniform(
+      assets,
+      camera,
+      frame,
+      width,
+      height,
+      hasDynInput,
+      defaultStart,
+      defaultCount,
+      defaultInst,
+    );
+
+    // 5. Write PlanarReflectionUniform and bind the 6 medium resources.
+    if (this.planarFallbackTex === undefined) return;
+    const planarTexId = this.writePlanarUniform(assets, activePlanar, this.planarFallbackTex);
+    const bindings = this.buildCustomBindings(depthRes.value, planarTexId);
+    if (bindings !== undefined) ecsSource.setMediumCustomBindings(bindings);
+  }
+
+  private uploadDynamicPage(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    frame: SurfaceDynamicInputFrame,
+  ): string {
+    const page = frame.page;
+    const neededBytes = Math.max(256, (page.bytes.byteLength + 15) & ~15);
+    let fullUploadRequired = false;
+    const pageIdentity = `${page.sourceId}:${page.pageId}:${page.layout.identity}`;
+    if (pageIdentity !== this.lastPageIdentity || page !== this.lastPageRef) {
+      this.lastPageIdentity = pageIdentity;
+      this.lastPageRef = page;
+      fullUploadRequired = true;
+    }
+    if (this.dynRecordsBuf === undefined || this.dynRecordsCapBytes < neededBytes) {
+      if (this.dynRecordsBuf !== undefined) assets.destroyBuffer(this.dynRecordsBuf);
+      const created = assets.createBuffer({
+        size: neededBytes,
+        usage: BUF_USAGE_STORAGE_COPY_DST,
+        label: 'ecs.medium.dyn-records',
+      });
+      if (created.ok) {
+        this.dynRecordsBuf = created.value;
+        this.dynRecordsCapBytes = neededBytes;
+        fullUploadRequired = true;
+        this.trackBufferPeak();
+      }
+    }
+    const uploadRes = page.beginUpload();
+    if (!uploadRes.ok || this.dynRecordsBuf === undefined) return pageIdentity;
+    const receipt = uploadRes.value;
+    if (fullUploadRequired) {
+      const aligned = new Uint8Array(neededBytes);
+      aligned.set(page.bytes);
+      assets.writeBuffer(this.dynRecordsBuf, 0, aligned);
+    } else {
+      for (const dirty of receipt.ranges) {
+        const start = dirty.byteStart & ~3;
+        const end = Math.min(page.bytes.byteLength, (dirty.byteEnd + 3) & ~3);
+        if (end > start) {
+          assets.writeBuffer(this.dynRecordsBuf, start, page.bytes.subarray(start, end));
+        }
+      }
+    }
+    if (receipt.bytes > 0 || fullUploadRequired) {
+      page.commitUpload(receipt);
+    }
+    this.lastUploadedBytes = receipt.bytes;
+    return pageIdentity;
+  }
+
+  private resolveMemberObjectSlotForRange(
+    ecsSource: EcsSceneSource,
+    renderer: KernelStandardSceneRenderer,
+    range: NonNullable<SurfaceDynamicInputFrame['ranges']>[number],
+  ): number | undefined {
+    const directSlot = ecsSource.resolveMemberObjectSlot(
+      range.member.entityKey as EntityHandle,
+      range.member.drawItemIndex,
+      range.member.instanceOrdinal,
+    );
+    if (directSlot !== undefined) return directSlot;
+    const sceneEntityId = ecsSource.resolveMemberEntityId(
+      range.member.entityKey as EntityHandle,
+      range.member.drawItemIndex,
+      range.member.instanceOrdinal,
+    );
+    return sceneEntityId === undefined ? undefined : renderer.getSceneObjectId(sceneEntityId);
+  }
+
+  private rebuildDynamicRangeTable(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    world: World,
+    ecsSource: EcsSceneSource,
+    renderer: KernelStandardSceneRenderer,
+    ranges: NonNullable<SurfaceDynamicInputFrame['ranges']>,
+  ): boolean {
+    let maxObjSlot = 0;
+    let worldRangeCount = 0;
+    const resolved: {
+      readonly slot: number;
+      readonly start: number;
+      readonly count: number;
+      readonly inst: number;
+    }[] = [];
+    for (const range of ranges) {
+      if (range.member.worldIdentity !== world.identity) continue;
+      worldRangeCount += 1;
+      const objSlot = this.resolveMemberObjectSlotForRange(ecsSource, renderer, range);
+      if (objSlot === undefined) continue;
+      if (objSlot > maxObjSlot) maxObjSlot = objSlot;
+      resolved.push({
+        slot: objSlot,
+        start: range.recordStart,
+        count: range.recordCount,
+        inst: range.instanceIndex,
+      });
+    }
+    this.surfaceFrameRowAllocations += resolved.length;
+    this.lastResolvedRangeCount = resolved.length;
+    const requiredSlots = Math.max(64, maxObjSlot + 1);
+    this.ensureDynamicRangesBuffer(assets, requiredSlots);
+    const writeSlots = Math.min(
+      this.dynRangesCapSlots,
+      Math.max(requiredSlots, this.lastWrittenRangeSlots),
+    );
+    this.lastWrittenRangeSlots = requiredSlots;
+    this.dynRangesScratch.fill(0, 0, writeSlots * 4);
+    for (const r of resolved) {
+      const o = r.slot * 4;
+      this.dynRangesScratch[o] = r.start >>> 0;
+      this.dynRangesScratch[o + 1] = r.count >>> 0;
+      this.dynRangesScratch[o + 2] = r.inst >>> 0;
+      this.dynRangesScratch[o + 3] = 1;
+    }
+    if (this.dynRangesBuf !== undefined) {
+      assets.writeBuffer(
+        this.dynRangesBuf,
+        0,
+        new Uint8Array(
+          this.dynRangesScratch.buffer,
+          this.dynRangesScratch.byteOffset,
+          writeSlots * 16,
+        ),
+      );
+    }
+    return resolved.length >= worldRangeCount;
+  }
+
+  private ensureDynamicRangesBuffer(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    requiredSlots: number,
+  ): void {
+    if (this.dynRangesBuf === undefined || this.dynRangesCapSlots < requiredSlots) {
+      if (this.dynRangesBuf !== undefined) assets.destroyBuffer(this.dynRangesBuf);
+      let nextCap = Math.max(64, this.dynRangesCapSlots);
+      while (nextCap < requiredSlots) nextCap *= 2;
+      const created = assets.createBuffer({
+        size: nextCap * 16,
+        usage: BUF_USAGE_STORAGE_COPY_DST,
+        label: 'ecs.medium.dyn-ranges',
+      });
+      if (created.ok) {
+        this.dynRangesBuf = created.value;
+        this.dynRangesCapSlots = nextCap;
+        this.lastWrittenRangeSlots = 0;
+        this.trackBufferPeak();
+      }
+    }
+    if (this.dynRangesScratch.length < this.dynRangesCapSlots * 4) {
+      this.dynRangesScratch = new Uint32Array(this.dynRangesCapSlots * 4);
+    }
+  }
+
+  private syncDynamicRanges(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    world: World,
+    ecsSource: EcsSceneSource,
+    renderer: KernelStandardSceneRenderer,
+    frame: SurfaceDynamicInputFrame,
+    pageIdentity: string,
+    frameId: number,
+  ): {
+    readonly defaultStart: number;
+    readonly defaultCount: number;
+    readonly defaultInst: number;
+  } {
+    const ranges = frame.ranges ?? [];
+    this.lastRangeCount = ranges.length;
+    const firstRange = ranges[0];
+    let defaultStart = 0;
+    let defaultCount = 0;
+    let defaultInst = 0;
+    if (firstRange !== undefined) {
+      defaultStart = firstRange.recordStart;
+      defaultCount = firstRange.recordCount;
+      defaultInst = firstRange.instanceIndex;
+      const ids: string[] = [];
+      for (const range of ranges) {
+        const m = range.member;
+        ids.push(
+          JSON.stringify([m.worldIdentity, m.entityKey, m.drawItemIndex, m.instanceOrdinal]),
+        );
+      }
+      this.lastMemberIds = Object.freeze(ids);
+    } else {
+      this.lastMemberIds = Object.freeze([]);
+    }
+    const rangeSig = `${world.identity}|${pageIdentity}|rev:${frame.projectionRevision}|n:${ranges.length}`;
+    if (
+      frame.projectionRevision !== this.lastProjectionRevision ||
+      rangeSig !== this.lastRangeSignature
+    ) {
+      this.surfaceFrameRangeBuilds += 1;
+      this.surfaceFrameMemberScans += ranges.length;
+      if (this.rebuildDynamicRangeTable(assets, world, ecsSource, renderer, ranges)) {
+        this.lastProjectionRevision = frame.projectionRevision;
+        this.lastRangeSignature = rangeSig;
+      }
+    }
+    for (const range of ranges) {
+      frame.page.consume(range, frameId);
+    }
+    return { defaultStart, defaultCount, defaultInst };
+  }
+
+  private writeMediumFrameUniform(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    camera: KernelStandardCameraInput,
+    frame: SurfaceDynamicInputFrame | undefined,
+    width: number,
+    height: number,
+    hasDynInput: number,
+    defaultStart: number,
+    defaultCount: number,
+    defaultInst: number,
+  ): void {
     kernelMat4Invert(camera.viewProj, this.invVpScratch);
     const isOrtho =
       camera.projection === 'orthographic' ||
@@ -392,14 +493,21 @@ export class EcsMediumFrameSync {
     this.mediumFrameU32[20] = defaultStart >>> 0;
     this.mediumFrameU32[21] = defaultCount >>> 0;
     this.mediumFrameU32[22] = defaultInst >>> 0;
-    this.mediumFrameU32[23] = hasDynInput >>> 0;
+    const hasUnresolvedRanges =
+      (frame?.ranges?.length ?? 0) > 0 && this.lastResolvedRangeCount === 0;
+    const rangeMode = hasDynInput === 0 ? 0 : hasUnresolvedRanges ? 2 : 1;
+    this.mediumFrameU32[23] = rangeMode >>> 0;
     if (this.mediumFrameUbo !== undefined) {
       assets.writeBuffer(this.mediumFrameUbo, 0, this.mediumFrameBytes);
     }
+  }
 
-    // 5. Write PlanarReflectionUniform and select reflection texture.
-    if (this.planarFallbackTex === undefined) return;
-    let planarTexId = this.planarFallbackTex;
+  private writePlanarUniform(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    activePlanar: ActivePlanarReflectionBinding | undefined,
+    fallbackTex: TextureId,
+  ): TextureId {
+    let planarTexId = fallbackTex;
     this.planarUboF32.fill(0);
     if (activePlanar !== undefined) {
       planarTexId = activePlanar.textureId;
@@ -420,10 +528,7 @@ export class EcsMediumFrameSync {
     if (this.planarUbo !== undefined) {
       assets.writeBuffer(this.planarUbo, 0, this.planarUboBytes);
     }
-
-    // 6. Bind the 6 medium resources onto all active single-layer-medium materials.
-    const bindings = this.buildCustomBindings(depthRes.value, planarTexId);
-    if (bindings !== undefined) ecsSource.setMediumCustomBindings(bindings);
+    return planarTexId;
   }
 
   private buildCustomBindings(

@@ -353,5 +353,31 @@ describe('Tide Gate GPU validation regressions [dawn-metal-gpu]', () => {
     expect(inkDeferredRes?.compiledWgsl).toContain('let coverage=select(1.,0.,beyondNib);');
     expect(inkDeferredRes?.compiledWgsl).not.toContain('if(beyondNib){discard;}');
     expect(inkDeferredRes?.compiledWgsl).not.toMatch(/^\s*#/m);
+
+    const compactCaptured = new Map<string, string>();
+    const compactSource = {
+      ...fakeSource,
+      supportsForwardExtras: false,
+      registerCustomShader(key: string, wgsl: string) {
+        compactCaptured.set(key, wgsl);
+        return { ok: true as const, value: 1 };
+      },
+    };
+    const compactSync = new EcsCustomSurfaceSync();
+    const compactRes = compactSync.resolve(
+      compactSource,
+      Materials.standard({
+        surfaceModule: 'tide_gate::recorder_ink',
+        alphaMode: 'mask',
+        parameters: [{ name: 'nibTangent', type: 'vec4<f32>' }],
+        values: { nibTangent: [0, 0, 1, 0] },
+      }) as unknown as MaterialAsset,
+      shaderRegistry,
+    );
+    expect(compactRes?.compiledWgsl).toBeDefined();
+    expect(compactRes?.compiledWgsl).not.toContain('@group(2) @binding(18)');
+    expect(compactRes?.compiledWgsl).not.toContain('@group(2) @binding(21)');
+    expect([...compactCaptured.values()][0]).not.toContain('@group(2) @binding(18)');
+    expect([...compactCaptured.values()][0]).not.toContain('@group(2) @binding(21)');
   });
 });

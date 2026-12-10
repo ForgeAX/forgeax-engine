@@ -301,7 +301,7 @@ describe('feat-20260528-fxaa-post-processing M3 w14: AC-02 zero-overhead pixel t
     expect((await drawPublished(renderer, world)).ok).toBe(true);
     expect((await drawPublished(renderer, world)).ok).toBe(true);
     expect(renderer.inspect().bloom?.state).toBe('on');
-    expect(renderer.inspect().perFramePassNames).toContain('bloom-prefilter');
+    expect(renderer.inspect().perFramePassNames).toContain('bloom-horizontal-0');
     world.set(camera, AmbientOcclusion, { enabled: true }).unwrap();
     expect((await drawPublished(renderer, world)).ok).toBe(true);
     expect((await drawPublished(renderer, world)).ok).toBe(true);

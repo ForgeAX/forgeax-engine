@@ -10,12 +10,43 @@ import {
   STANDARD_TRANSMISSION_WGSL,
   TBN_NORMAL_BUMP_WGSL,
 } from '@forgeax/engine-shader';
+import {
+  KERNEL_LTC_CORE_WGSL,
+  KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
+  KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
+  KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
+  KERNEL_SAMPLE_MATERIAL_BIASED_WGSL,
+  KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL,
+  KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
+  KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  kernelLtcRectAreaWgsl,
+  kernelReverseZTypedShadowWgsl,
+  kernelSolarTransmittanceWgsl,
+  kernelUniformFallbackReverseZShadowWgsl,
+} from './ltc-planar-wgsl.js';
 import type {
   KernelStandardCameraInput,
   KernelStandardFogInput,
   KernelStandardLightInput,
   KernelSurfaceMaterialInput,
 } from './types.js';
+
+export {
+  KERNEL_LTC_CORE_WGSL,
+  KERNEL_PLANAR_REFLECTION_FUNCS_WGSL,
+  KERNEL_PLANAR_REFLECTION_STRUCT_WGSL,
+  KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
+  KERNEL_SAMPLE_MATERIAL_BIASED_WGSL,
+  KERNEL_SHADOW_MANUAL_COMPARE_2D_ARRAY_WGSL,
+  KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
+  KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  kernelLtcRectAreaWgsl,
+  kernelReverseZTypedShadowWgsl,
+  kernelSolarTransmittanceWgsl,
+  kernelUniformFallbackReverseZShadowWgsl,
+};
 
 // Shared shader programs and vertex input layouts for the desktop and Standard pipelines.
 
@@ -260,9 +291,10 @@ export function kernelWgslInlineSsrHelper(samplerIdent: string): string {
   return /* wgsl */ `
 fn kernel_ssr_linear_depth(d: f32, near: f32, far: f32, is_ortho: bool) -> f32 {
   if (is_ortho) {
-    return near + (1.0 - d) * (far - near);
+    return far - d * (far - near);
   }
-  return (near * far) / max(near + d * (far - near), 1e-6);
+  let near_over_far = select(0.0, near / far, far > near && far < 1.0e20);
+  return near / max(d + (1.0 - d) * near_over_far, 1e-7);
 }
 fn kernel_trace_inline_ssr(
   world_pos: vec3<f32>,
@@ -363,17 +395,38 @@ fn kernel_trace_inline_ssr(
 
 export const KERNEL_WGSL_DIRECT_OUTPUT_ENCODE = /* wgsl */ `
 ${STANDARD_TONEMAP_CORE_WGSL}
-fn kernel_encode_direct_output(hdr_in: vec3<f32>, direct_params: vec4<f32>) -> vec3<f32> {
+fn kernel_encode_direct_output_rgba(
+  hdr_in: vec3<f32>,
+  alpha_in: f32,
+  direct_params: vec4<f32>,
+  pixel_pos: vec2<f32>,
+) -> vec4<f32> {
   if (direct_params.x < 0.5) {
-    return hdr_in;
+    return vec4<f32>(hdr_in, alpha_in);
   }
   let mode = u32(direct_params.x + 0.5) - 1u;
+  let white_point = select(4.0, direct_params.z, direct_params.z > 0.0);
+  let flags = u32(max(direct_params.w, 0.0) + 0.5);
+  let gamut = select(OUTPUT_GAMUT_SRGB, OUTPUT_GAMUT_DISPLAY_P3, (flags & 1u) != 0u);
+  let use_dither = (flags & 2u) != 0u;
+  let use_premul = (flags & 4u) != 0u;
   let tone_in = select(max(hdr_in, vec3<f32>(0.0)), hdr_in, mode == 0u || mode == 2u);
-  let ldr = mapTone(tone_in, 1.0, 4.0, mode, OUTPUT_GAMUT_SRGB);
+  let ldr = mapTone(tone_in, 1.0, white_point, mode, gamut);
+  var out_rgb = clamp(toOutputGamut(ldr, gamut), vec3<f32>(0.0), vec3<f32>(1.0));
   if (direct_params.y > 0.5) {
-    return linearToSrgbOetf(clamp(ldr, vec3<f32>(0.0), vec3<f32>(1.0)));
+    out_rgb = linearToSrgbOetf(out_rgb);
   }
-  return clamp(ldr, vec3<f32>(0.0), vec3<f32>(1.0));
+  if (use_dither) {
+    out_rgb = ditherUnorm8(out_rgb, pixel_pos);
+  }
+  if (use_premul) {
+    out_rgb = out_rgb * alpha_in;
+  }
+  return vec4<f32>(out_rgb, alpha_in);
+}
+
+fn kernel_encode_direct_output(hdr_in: vec3<f32>, direct_params: vec4<f32>) -> vec3<f32> {
+  return kernel_encode_direct_output_rgba(hdr_in, 1.0, direct_params, vec2<f32>(0.0)).rgb;
 }
 `;
 
@@ -496,14 +549,14 @@ export const KERNEL_MATERIAL_CLIP_HELPER = /* wgsl */ `fn clippedByMaterialPlane
   return false;
 }`;
 
-// Vertex-only depth=1.0 fullscreen triangle for clearing individual dirty tiles in a
-// persistent tiled shadow atlas without wiping cached neighbor tiles.
+// Vertex-only Reverse-Z depth=0.0 fullscreen triangle for clearing individual dirty tiles in a
+// persistent shadow map without wiping cached neighbor layers or tiles.
 export const WGSL_KERNEL_SHADOW_TILE_CLEAR = /* wgsl */ `
 @vertex
 fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
   let x = f32(i32(idx & 1u) * 4 - 1);
   let y = f32(i32(idx >> 1u) * 4 - 1);
-  return vec4<f32>(x, y, 1.0, 1.0);
+  return vec4<f32>(x, y, 0.0, 1.0);
 }
 `;
 
@@ -522,6 +575,7 @@ struct LightTreeNode {
   box_max: vec3<f32>,
   light: u32,
 };
+${KERNEL_PLANAR_REFLECTION_STRUCT_WGSL}
 
 @group(0) @binding(0) var<uniform> u_view: ViewUniform;
 @group(1) @binding(0) var<uniform> u_mat: MaterialUniform;
@@ -533,14 +587,26 @@ struct LightTreeNode {
 @group(1) @binding(6) var t_occlusion: texture_2d<f32>;
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
 @group(2) @binding(1) var<storage, read> s_lights: array<SceneLightGpu>;
-@group(2) @binding(2) var t_shadow: texture_depth_2d;
+@group(2) @binding(2) var t_shadow_csm: texture_depth_2d_array;
 @group(2) @binding(3) var s_shadow: sampler_comparison;
-@group(2) @binding(14) var<storage, read> s_light_tree: array<LightTreeNode>;`;
+@group(2) @binding(14) var<storage, read> s_light_tree: array<LightTreeNode>;
+@group(2) @binding(22) var t_shadow_spot: texture_depth_2d_array;
+@group(2) @binding(24) var t_ltc_lambert: texture_2d<f32>;
+@group(2) @binding(25) var t_ltc_ggx: texture_2d<f32>;
+@group(2) @binding(26) var t_planar_reflection: texture_2d<f32>;
+@group(2) @binding(27) var<uniform> u_planar_reflection: PlanarReflectionUniform;`;
+
+const KERNEL_POINT_SHADOW_BINDING = /* wgsl */ `
+@group(2) @binding(23) var t_shadow_point: texture_depth_cube_array;`;
 
 const KERNEL_SKIN_BINDING = /* wgsl */ `
 @group(2) @binding(4) var<storage, read> s_skin_joints: array<mat4x4<f32>>;`;
 
-export function kernelPbrBindings(skinned: boolean, extraVec4Count?: number): string {
+export function kernelPbrBindings(
+  skinned: boolean,
+  extraVec4Count?: number,
+  pointShadow = true,
+): string {
   const matStruct =
     extraVec4Count !== undefined && extraVec4Count > 0
       ? `struct MaterialUniform {
@@ -562,8 +628,9 @@ export function kernelPbrBindings(skinned: boolean, extraVec4Count?: number): st
   extra: array<vec4<f32>, ${extraVec4Count}>,
 };`
       : KERNEL_STANDARD_MATERIAL_UNIFORM;
-  const base = `${matStruct}\n${KERNEL_PBR_BINDINGS_BODY}`;
-  return skinned ? `${base}${KERNEL_SKIN_BINDING}` : base;
+  const pointB = pointShadow ? KERNEL_POINT_SHADOW_BINDING : '';
+  const skinB = skinned ? KERNEL_SKIN_BINDING : '';
+  return `${matStruct}\n${KERNEL_PBR_BINDINGS_BODY}${pointB}${skinB}`;
 }
 
 export const KERNEL_STANDARD_TRANSMISSION_WGSL = STANDARD_TRANSMISSION_WGSL;
@@ -659,6 +726,16 @@ fn eval_scene_reflection_probes(
 }
 `;
 
+export const KERNEL_REFLECTION_PROBE_ARRAY_DISABLED_WGSL = /* wgsl */ `
+fn eval_scene_reflection_probes(
+  _world_pos: vec3<f32>,
+  _r_dir: vec3<f32>,
+  _roughness: f32,
+) -> vec4<f32> {
+  return vec4<f32>(0.0);
+}
+`;
+
 export const KERNEL_WGSL_PERTURB_NORMAL_ARB = /* wgsl */ `fn perturb_normal_arb(
   q0: vec3<f32>,
   q1: vec3<f32>,
@@ -693,7 +770,7 @@ fn decode_tangent_normal(
   normal_scale: vec2<f32>,
   geom_n: vec3<f32>,
   world_t: vec4<f32>,
-  world_b: vec3<f32>,
+  _world_b: vec3<f32>,
   dpos_dx: vec3<f32>,
   dpos_dy: vec3<f32>,
   duv_dx: vec2<f32>,
@@ -703,20 +780,16 @@ fn decode_tangent_normal(
   let n_decoded = decodeTangentSpaceNormalRg(n_sample_raw.xy);
   let n_ts = scaleTangentSpaceNormal(n_decoded, normal_scale);
   if (abs(world_t.w) > 1e-4) {
-    let t_len = length(world_t.xyz);
-    if (t_len > 1e-5) {
-      // MikkTSpace convention (matching UE LocalVertexFactory): interpolate vertex-computed bitangent
-      // without per-fragment Gram-Schmidt, and negate (T, B) on backfaces to preserve (-T, -B, -N).
-      // Fall back to cross(geom_n, t_raw) * b_sign if interpolated bitangent vanishes across a mirrored UV seam.
-      let t_raw = world_t.xyz / t_len;
-      let b_len = length(world_b);
+    // Gram-Schmidt re-orthogonalization in FS (V2P-P1-1): project interpolated tangent onto
+    // geom_n's tangent plane and derive B = cross(geom_n, t0) * b_sign so (T, B, N) stays
+    // strictly unit-orthonormal under non-uniform scale and flips cleanly to (-T, -B, -N) on backfaces.
+    let t_proj = world_t.xyz - dot(world_t.xyz, geom_n) * geom_n;
+    let t_len2 = dot(t_proj, t_proj);
+    if (t_len2 > 1e-10) {
+      let t0 = t_proj * inverseSqrt(t_len2);
       let b_sign = select(-1.0, 1.0, world_t.w >= 0.0);
-      let t_vec = select(-t_raw, t_raw, eff_front);
-      let b_vec = select(
-        cross(geom_n, t_raw) * b_sign,
-        select(-world_b, world_b, eff_front) / b_len,
-        b_len > 1e-5,
-      );
+      let t_vec = select(-t0, t0, eff_front);
+      let b_vec = cross(geom_n, t0) * b_sign;
       return normalize(t_vec * n_ts.x + b_vec * n_ts.y + geom_n * n_ts.z);
     }
     return geom_n;
@@ -939,80 +1012,32 @@ fn v_neubelt(ndotv: f32, ndotl: f32) -> f32 {
   return 1.0 / max(4.0 * (ndotl + ndotv - ndotl * ndotv), 0.001);
 }
 
-fn ltc_edge_form_factor(v1: vec3<f32>, v2: vec3<f32>) -> vec3<f32> {
-  let x = dot(v1, v2);
-  let y = abs(x);
-  let a = (0.0145206 * y + 0.4965155) * y + 0.8543985;
-  let b = (y + 4.1616724) * y + 3.4175940;
-  let vv = a / b;
-  let theta_sintheta = select(inverseSqrt(max(1.0 - x * x, 1e-7)) * 0.5 - vv, vv, x > 0.0);
-  return cross(v1, v2) * theta_sintheta;
-}
-
-fn ltc_clipped_form_factor(f: vec3<f32>) -> f32 {
-  let l = length(f);
-  return max((l * l + f.z) / (l + 1.0), 0.0);
-}
+${KERNEL_LTC_CORE_WGSL}
 
 fn eval_rect_area_light(
   n: vec3<f32>,
   v: vec3<f32>,
   p: vec3<f32>,
   base_diff: vec3<f32>,
-  f0: vec3<f32>,
-  spec_f90: f32,
-  roughness: f32,
+  _f0: vec3<f32>,
+  _spec_f90: f32,
+  _roughness: f32,
   metallic: f32,
-  ndotv: f32,
+  _ndotv: f32,
   light_pos: vec3<f32>,
   half_w: vec3<f32>,
   half_h: vec3<f32>,
   light_color: vec3<f32>,
 ) -> vec3<f32> {
-  let p0 = light_pos + half_w - half_h;
-  let p1 = light_pos - half_w - half_h;
-  let p2 = light_pos - half_w + half_h;
-  let p3 = light_pos + half_w + half_h;
-  let light_n = cross(p1 - p0, p3 - p0);
-  if (dot(light_n, p - p0) < 0.0) {
-    return vec3<f32>(0.0);
-  }
-  let t1_raw = v - n * dot(v, n);
-  let t1_len = length(t1_raw);
-  let fallback_axis = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.99);
-  let t1 = select(normalize(cross(fallback_axis, n)), t1_raw / t1_len, t1_len > 1e-4);
-  let t2 = -cross(n, t1);
-  let basis_t = transpose(mat3x3<f32>(t1, t2, n));
-  let d0 = basis_t * (p0 - p);
-  let d1 = basis_t * (p1 - p);
-  let d2 = basis_t * (p2 - p);
-  let d3 = basis_t * (p3 - p);
-  if (max(max(d0.z, d1.z), max(d2.z, d3.z)) <= 0.0) {
-    return vec3<f32>(0.0);
-  }
-  let c0 = normalize(d0);
-  let c1 = normalize(d1);
-  let c2 = normalize(d2);
-  let c3 = normalize(d3);
-  let ff_d =
-    ltc_edge_form_factor(c0, c1) +
-    ltc_edge_form_factor(c1, c2) +
-    ltc_edge_form_factor(c2, c3) +
-    ltc_edge_form_factor(c3, c0);
-  let diff_val = ltc_clipped_form_factor(ff_d);
-  let inv_r = 1.0 / max(roughness, 0.06);
-  let s0 = normalize(vec3<f32>(d0.x * inv_r, d0.y * inv_r, d0.z));
-  let s1 = normalize(vec3<f32>(d1.x * inv_r, d1.y * inv_r, d1.z));
-  let s2 = normalize(vec3<f32>(d2.x * inv_r, d2.y * inv_r, d2.z));
-  let s3 = normalize(vec3<f32>(d3.x * inv_r, d3.y * inv_r, d3.z));
-  let ff_s =
-    ltc_edge_form_factor(s0, s1) +
-    ltc_edge_form_factor(s1, s2) +
-    ltc_edge_form_factor(s2, s3) +
-    ltc_edge_form_factor(s3, s0);
-  let spec_val = ltc_clipped_form_factor(ff_s);
-  let fr = f0 + (vec3<f32>(spec_f90) - f0) * pow(clamp(1.0 - ndotv, 0.0, 1.0), 5.0);
-  return light_color * (base_diff * (1.0 - metallic) * diff_val + fr * spec_val);
+  // Pure Heitz cosine-form-factor fallback for binding-free receivers without 64x64 LTC LUTs.
+  // Full Forward PBR, WebGL2 Uniform PBR, Deferred Lighting, and OIT PBR call eval_rect_area_ltc_standard.
+  let identity = mat3x3<f32>(
+    vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(0.0, 1.0, 0.0),
+    vec3<f32>(0.0, 0.0, 1.0),
+  );
+  let ltc = ltc_evaluate(n, v, p, identity, light_pos, half_w, half_h, false);
+  return light_color * (base_diff * (1.0 - metallic)) * ltc.form_factor;
 }
 
 struct PunctualSpecSource {
@@ -1467,7 +1492,7 @@ export function kernelPbrVertex(
   @location(1) world_n: vec3<f32>,
   @location(2) uv: vec2<f32>,
   @location(3) world_t: vec4<f32>,
-  @location(4) tint: vec4<f32>,${withVertexColor ? '\n  @location(5) v_color: vec3<f32>,\n  @location(6) world_b: vec3<f32>,' : '\n  @location(5) world_b: vec3<f32>,'}
+  @location(4) @interpolate(flat) tint: vec4<f32>,${withVertexColor ? '\n  @location(5) v_color: vec3<f32>,\n  @location(6) world_b: vec3<f32>,' : '\n  @location(5) world_b: vec3<f32>,'}
 };
 
 @vertex
@@ -1695,9 +1720,40 @@ fn kernel_light_modulation(light_index: u32, light: SceneLightGpu, world_pos: ve
 }`;
 }
 
+export interface KernelPbrLightingOptions {
+  /** Emit Wave D 3-typed-array shadow sampling (`t_shadow_csm`, `t_shadow_spot`, gated `t_shadow_point`) + Heitz 64x64 LTC LUTs. */
+  readonly typedShadowArrays?: boolean | undefined;
+  /** Include `@group(2) @binding(23) t_shadow_point` cube-array sampling (default `true`). */
+  readonly pointShadow?: boolean | undefined;
+  /** Use 4-tap manual `textureLoad` bilinear filtering for `64x64 rgba16float` LTC LUTs (`!float16Filterable`). */
+  readonly ltcManualBilinear?: boolean | undefined;
+  /** Sampler identifier for hardware-filtered LTC LUT lookups (default `'s_env_cube'`). */
+  readonly ltcSamplerIdent?: string | undefined;
+  /** Use 4-tap manual `textureLoad` compare on `texture_depth_2d_array` for GLES compatibility. */
+  readonly manualCompare2dArray?: boolean | undefined;
+}
+
 export function kernelPbrLighting(
   compare: 'textureSampleCompareLevel' | 'textureSampleCompare',
+  options?: KernelPbrLightingOptions,
 ): string {
+  if (options?.typedShadowArrays === true) {
+    const typedShadows = kernelReverseZTypedShadowWgsl({
+      compare,
+      pointShadow: options.pointShadow !== false,
+      manualCompare2dArray: options.manualCompare2dArray === true,
+    });
+    const ltcWgsl = kernelLtcRectAreaWgsl({
+      manualBilinear: options.ltcManualBilinear === true,
+      samplerIdent: options.ltcSamplerIdent ?? 's_env_cube',
+    });
+    const solarWgsl = kernelSolarTransmittanceWgsl('u_view');
+    return /* wgsl */ `${KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL}
+${typedShadows}
+${KERNEL_WGSL_PBR_BRDF}
+${ltcWgsl}
+${solarWgsl}`;
+  }
   return /* wgsl */ `${KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL}
 
 fn lightingChannelsMatch(light_mask: u32, receiver_mask: u32) -> bool {
@@ -1765,9 +1821,9 @@ ${
 ) -> f32 {
   let center_px = vec2<f32>(texel_coord) + vec2<f32>(0.5);
   let plane_dz = dot(grad_px, center_px - origin_px);
-  let ref_d = clamp(depth + min(0.0, plane_dz), 0.0, 1.0);
+  let ref_d = clamp(depth + max(0.0, plane_dz), 0.0, 1.0);
   let stored = textureLoad(t_shadow, texel_coord, 0);
-  return select(0.0, 1.0, ref_d < stored || stored >= 1.0);
+  return select(0.0, 1.0, ref_d > stored || stored <= 0.0);
 }
 
 fn shadow_dir_pcss(
@@ -1799,7 +1855,7 @@ fn shadow_dir_pcss(
     if (s == raw_taps) {
       if (blocker_count == 0u) { return 1.0; }
       let avg_blocker = blocker_depth / f32(blocker_count);
-      let world_dist = max(0.0, biased_depth - avg_blocker) * depth_span;
+      let world_dist = max(0.0, avg_blocker - biased_depth) * depth_span;
       let tan_radius = select(0.00872665, u_view.shadow_pcss_params.x, u_view.shadow_pcss_params.x > 0.0);
       let max_penumbra = select(4.0, u_view.shadow_pcss_params.y, u_view.shadow_pcss_params.y > 0.0);
       let penumbra = clamp(world_dist * tan_radius / max(world_texel, 1e-6), 0.0, max_penumbra);
@@ -1815,15 +1871,15 @@ fn shadow_dir_pcss(
     let plane_dz = dot(grad_px, tap_center - origin_px);
     if (is_raw) {
       let raw_d = textureLoad(t_shadow, tap_i, 0);
-      let corr_d = raw_d - min(0.0, plane_dz);
-      if (raw_d >= 0.0 && raw_d < 1.0 && corr_d < biased_depth) {
+      let corr_d = raw_d - max(0.0, plane_dz);
+      if (raw_d > 0.0 && raw_d <= 1.0 && corr_d > biased_depth) {
         blocker_depth = blocker_depth + corr_d;
         blocker_count = blocker_count + 1u;
       }
     } else {
-      let tap_ref = clamp(biased_depth + min(0.0, plane_dz), 0.0, 1.0);
+      let tap_ref = clamp(biased_depth + max(0.0, plane_dz), 0.0, 1.0);
       let stored = textureLoad(t_shadow, tap_i, 0);
-      lit_sum = lit_sum + select(0.0, 1.0, tap_ref < stored || stored >= 1.0);
+      lit_sum = lit_sum + select(0.0, 1.0, tap_ref > stored || stored <= 0.0);
     }
   }
   return lit_sum / f32(compare_taps);
@@ -1849,7 +1905,12 @@ fn sample_cascade_pcf(
   depth_bias: f32,
   normal_bias: f32,
 ) -> vec2<f32> {
-  let shadow_clip = u_view.cascade_vp[cascade_idx] * vec4<f32>(world_pos + n * normal_bias, 1.0);
+  let render_flags = u_view.view_flags.x;
+  let raw_profile = render_flags & 0xfu;
+  let filter_profile = select(raw_profile, 6u, raw_profile == 0u);
+  let projected_receiver = is_directional && (render_flags & 2048u) != 0u && filter_profile == 6u;
+  let effective_normal_bias = select(normal_bias, 0.0, projected_receiver);
+  let shadow_clip = u_view.cascade_vp[cascade_idx] * vec4<f32>(world_pos + n * effective_normal_bias, 1.0);
   let shadow_ndc = shadow_clip.xyz / max(shadow_clip.w, 1e-5);
   let tile_uv = vec2<f32>(shadow_ndc.x * 0.5 + 0.5, 0.5 - shadow_ndc.y * 0.5);
   let in_bounds = tile_uv.x >= 0.002 && tile_uv.x <= 0.998 &&
@@ -1860,7 +1921,7 @@ fn sample_cascade_pcf(
   let min_uv = rect.xy + texel * 1.5;
   let max_uv = rect.xy + rect.zw - texel * 1.5;
   let atlas_uv = clamp(rect.xy + tile_uv * rect.zw, min_uv, max_uv);
-  let cmp_depth = shadow_ndc.z - depth_bias;
+  let cmp_depth = shadow_ndc.z + depth_bias;
   if (!is_directional) {
     let base_d = clamp(cmp_depth, 0.0, 1.0);
     let c_off_x = vec2<f32>(texel.x, 0.0);
@@ -1872,10 +1933,7 @@ fn sample_cascade_pcf(
     s_sum = s_sum + ${compare}(t_shadow, s_shadow, clamp(atlas_uv - c_off_y, min_uv, max_uv), base_d);
     return vec2<f32>(s_sum * 0.2, select(0.0, 1.0, in_bounds));
   }
-  let render_flags = u_view.view_flags.x;
-  let raw_profile = render_flags & 0xfu;
-  let filter_profile = select(raw_profile, 6u, raw_profile == 0u);
-  let use_plane_grad = (render_flags & 16u) == 0u;
+  let use_plane_grad = (render_flags & 16u) == 0u && !projected_receiver;
   let grad = select(vec2<f32>(0.0), calc_receiver_plane_gradient(cascade_idx, n), use_plane_grad);
   let inv_rect = vec2<f32>(1.0) / max(rect.zw, vec2<f32>(1e-5));
   let tile_texel = texel * inv_rect;
@@ -1900,11 +1958,11 @@ fn sample_cascade_pcf(
   let caster_bias = directionalShadowCasterBias(abs_nz_sh, world_texel, depth_span);
   let normal_sep = select(
     0.0,
-    normal_bias * sz_sh / max(abs_nz_sh, 1e-4),
-    abs_nz_sh > 1e-4 && normal_bias > 0.0,
+    effective_normal_bias * sz_sh / max(abs_nz_sh, 1e-4),
+    abs_nz_sh > 1e-4 && effective_normal_bias > 0.0,
   );
   let bias_overlap = select(0.0, min(caster_bias, normal_sep), use_plane_grad);
-  let base_depth = clamp(cmp_depth + bias_overlap, 0.0, 1.0);
+  let base_depth = clamp(cmp_depth - bias_overlap, 0.0, 1.0);
   let tile_min_uv = (tile_lo_px + vec2<f32>(0.5)) / atlas_dims;
   let tile_max_uv = (tile_hi_px + vec2<f32>(0.5)) / atlas_dims;
 ${
@@ -1946,7 +2004,6 @@ ${
   // Unify profile 1 (1-tap plane), profile 2 (3x3), profile 3 (5x5), projected 5-tap Vogel,
   // and default 5-tap Vogel into one dynamic-bound tap loop so compilers do not unroll 45 copies
   // of the 4-texel bilinear plane-compare body into every caller.
-  let projected_receiver = (u_view.view_flags.x & 2048u) != 0u && filter_profile == 6u;
   let transition = max(0.00001, 2.5 * world_texel / max(depth_span, 0.00001));
   let smooth_scale = select(0.0, mix(0.1, 1.0, clamp(abs_nz_sh, 0.0, 1.0)) / transition, projected_receiver);
   let rot = shadow_vogel_rotation(pixel_xy);
@@ -1992,12 +2049,12 @@ ${
     let x_p = vec4<f32>(lo_p.x, hi_p.x, lo_p.x, hi_p.x) + vec4<f32>(0.5);
     let y_p = vec4<f32>(lo_p.y, lo_p.y, hi_p.y, hi_p.y) + vec4<f32>(0.5);
     let plane = grad_px.x * (x_p - vec4<f32>(origin_px.x)) + grad_px.y * (y_p - vec4<f32>(origin_px.y));
-    let reference = clamp(vec4<f32>(base_depth) + min(vec4<f32>(0.0), plane), vec4<f32>(0.0), vec4<f32>(1.0));
-    let lit_hard = select(vec4<f32>(0.0), vec4<f32>(1.0), (reference < stored) | (stored >= vec4<f32>(1.0)));
+    let reference = clamp(vec4<f32>(base_depth) + max(vec4<f32>(0.0), plane), vec4<f32>(0.0), vec4<f32>(1.0));
+    let lit_hard = select(vec4<f32>(0.0), vec4<f32>(1.0), (reference > stored) | (stored <= vec4<f32>(0.0)));
     let lit_proj = select(
-      clamp(vec4<f32>(1.0) + (stored - reference) * smooth_scale, vec4<f32>(0.0), vec4<f32>(1.0)),
+      clamp(vec4<f32>(1.0) + (reference - stored) * smooth_scale, vec4<f32>(0.0), vec4<f32>(1.0)),
       vec4<f32>(1.0),
-      stored >= vec4<f32>(1.0),
+      stored <= vec4<f32>(0.0),
     );
     let lit_v = select(lit_hard, lit_proj, smooth_scale > 0.0);
     let weights = vec4<f32>(
@@ -2020,7 +2077,7 @@ ${
     let off = vec2<f32>(pt.x * rot.x - pt.y * rot.y, pt.x * rot.y + pt.y * rot.x) * texel;
     let tap_uv = clamp(atlas_uv + off, tile_min_uv, tile_max_uv);
     let plane_dz = dot(grad, (tap_uv - atlas_uv) * inv_rect);
-    let tap_d = clamp(base_depth + min(0.0, plane_dz), 0.0, 1.0);
+    let tap_d = clamp(base_depth + max(0.0, plane_dz), 0.0, 1.0);
     sum_v = sum_v + ${compare}(t_shadow, s_shadow, tap_uv, tap_d);
   }
   return vec2<f32>(sum_v * 0.2, select(0.0, 1.0, in_bounds));`
@@ -2098,9 +2155,9 @@ fn sample_spot_shadow_pcf(
   let ue_slope = clamp(sqrt(max(1.0 - nol * nol, 0.0)) / max(nol, 1e-4), 0.0, 2.0);
   let slope_sep = max(2.0 * texel_dz, (0.75 + 0.75 * ue_slope) * texel_dz + 0.00015 * (1.0 + ue_slope));
   let normal_sep = select(0.0, normal_bias * nz_scale, normal_bias > 0.0);
-  let cmp_depth = shadow_ndc.z - depth_bias;
+  let cmp_depth = shadow_ndc.z + depth_bias;
   let receiver_slope_bias = select(0.0, max(slope_sep - normal_sep, 0.0), use_plane_grad);
-  let base_depth = clamp(cmp_depth - receiver_slope_bias, 0.0, 1.0);
+  let base_depth = clamp(cmp_depth + receiver_slope_bias, 0.0, 1.0);
   let c_off_x = vec2<f32>(texel.x, 0.0);
   let c_off_y = vec2<f32>(0.0, texel.y);
   let u0 = atlas_uv;
@@ -2109,10 +2166,10 @@ fn sample_spot_shadow_pcf(
   let u3 = clamp(atlas_uv + c_off_y, min_uv, max_uv);
   let u4 = clamp(atlas_uv - c_off_y, min_uv, max_uv);
   var sum = ${compare}(t_shadow, s_shadow, u0, base_depth);
-  sum = sum + ${compare}(t_shadow, s_shadow, u1, clamp(base_depth + min(0.0, dot(grad, (u1 - atlas_uv) * inv_rect)), 0.0, 1.0));
-  sum = sum + ${compare}(t_shadow, s_shadow, u2, clamp(base_depth + min(0.0, dot(grad, (u2 - atlas_uv) * inv_rect)), 0.0, 1.0));
-  sum = sum + ${compare}(t_shadow, s_shadow, u3, clamp(base_depth + min(0.0, dot(grad, (u3 - atlas_uv) * inv_rect)), 0.0, 1.0));
-  sum = sum + ${compare}(t_shadow, s_shadow, u4, clamp(base_depth + min(0.0, dot(grad, (u4 - atlas_uv) * inv_rect)), 0.0, 1.0));
+  sum = sum + ${compare}(t_shadow, s_shadow, u1, clamp(base_depth + max(0.0, dot(grad, (u1 - atlas_uv) * inv_rect)), 0.0, 1.0));
+  sum = sum + ${compare}(t_shadow, s_shadow, u2, clamp(base_depth + max(0.0, dot(grad, (u2 - atlas_uv) * inv_rect)), 0.0, 1.0));
+  sum = sum + ${compare}(t_shadow, s_shadow, u3, clamp(base_depth + max(0.0, dot(grad, (u3 - atlas_uv) * inv_rect)), 0.0, 1.0));
+  sum = sum + ${compare}(t_shadow, s_shadow, u4, clamp(base_depth + max(0.0, dot(grad, (u4 - atlas_uv) * inv_rect)), 0.0, 1.0));
   return vec2<f32>(sum * 0.2, select(0.0, 1.0, in_bounds));
 }
 
@@ -2189,8 +2246,8 @@ fn sample_point_shadow_pcf(
   let max_uv = rect_xy + rect_zw - texel;
   let atlas_uv = clamp(rect_xy + tile_uv * rect_zw, min_uv, max_uv);
   let safe_z = max(z_eye, near_z);
-  let ndc_z = (far_z * (safe_z - near_z)) / max(safe_z * (far_z - near_z), 1e-5);
-  let cmp_depth = select(ndc_z - depth_bias, clamp(ndc_z - 0.0005, 0.0, 1.0), ecs_bias_mode);
+  let ndc_z = (near_z * (far_z - safe_z)) / max(safe_z * (far_z - near_z), 1e-5);
+  let cmp_depth = select(clamp(ndc_z + depth_bias, 0.0, 1.0), clamp(ndc_z + 0.0005, 0.0, 1.0), ecs_bias_mode);
   var sum = ${compare}(t_shadow, s_shadow, atlas_uv, cmp_depth);
   sum = sum + ${compare}(t_shadow, s_shadow, clamp(atlas_uv + vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
   sum = sum + ${compare}(t_shadow, s_shadow, clamp(atlas_uv - vec2<f32>(texel.x, 0.0), min_uv, max_uv), cmp_depth);
@@ -2212,6 +2269,12 @@ fn eval_dir_shadow_unified(
   if (u_view.light_meta.y == 0u) {
     return 1.0;
   }
+  let vz_row = vec3<f32>(u_view.view_mat[0].z, u_view.view_mat[1].z, u_view.view_mat[2].z);
+  let view_depth = select(
+    cam_dist,
+    max(-(u_view.view_mat * vec4<f32>(world_pos, 1.0)).z, 0.0),
+    dot(vz_row, vz_row) >= 1e-6,
+  );
   var chosen: u32 = fixed_slot;
   var cascade_count: u32 = 1u;
   var want_blend = false;
@@ -2221,11 +2284,11 @@ fn eval_dir_shadow_unified(
     cascade_count = max(1u, min(u_view.light_meta.w, 4u));
     chosen = cascade_count - 1u;
     if (cascade_count > 1u) {
-      if (cam_dist <= u_view.cascade_splits.x) {
+      if (view_depth < u_view.cascade_splits.x) {
         chosen = 0u;
-      } else if (cascade_count > 2u && cam_dist <= u_view.cascade_splits.y) {
+      } else if (cascade_count > 2u && view_depth < u_view.cascade_splits.y) {
         chosen = 1u;
-      } else if (cascade_count > 3u && cam_dist <= u_view.cascade_splits.z) {
+      } else if (cascade_count > 3u && view_depth < u_view.cascade_splits.z) {
         chosen = 2u;
       }
     }
@@ -2241,7 +2304,7 @@ fn eval_dir_shadow_unified(
     }
     let span = max(split_dist - prev_dist, 1e-4);
     blend_start = split_dist - span * blend_frac;
-    want_blend = blend_frac > 0.001 && chosen + 1u < cascade_count && cam_dist > blend_start && cam_dist <= split_dist;
+    want_blend = blend_frac > 0.001 && chosen + 1u < cascade_count && view_depth > blend_start && view_depth <= split_dist;
   }
   var s0 = vec2<f32>(1.0, 0.0);
   var s1 = vec2<f32>(1.0, 0.0);
@@ -2268,7 +2331,7 @@ fn eval_dir_shadow_unified(
   }
   if (s0.y > 0.5) {
     if (want_blend && s1.y > 0.5) {
-      let t = smoothstep(blend_start, split_dist, cam_dist);
+      let t = smoothstep(blend_start, split_dist, view_depth);
       return mix(s0.x, s1.x, t);
     }
     return s0.x;
@@ -2319,7 +2382,16 @@ fn spot_shadow_for(light_idx: u32) -> i32 {
 ${KERNEL_WGSL_PBR_BRDF}`;
 }
 
-const KERNEL_PUNCTUAL_SHADOW = /* wgsl */ `
+function buildKernelPunctualShadowWgsl(typedShadowArrays: boolean): string {
+  const pointCall = typedShadowArrays
+    ? `let p_layer = u32(p_cast.x);
+            let p_sh = sample_point_shadow_pcf(p_layer, light.position_range.xyz, p_near, p_far, _sh_world_pos, geom_n, p_bias, p_nbias, in.pos.xy);`
+    : `let p_slot = u32(p_cast.y);
+            let p_sh = sample_point_shadow_pcf(p_slot, light.position_range.xyz, p_near, p_far, _sh_world_pos, geom_n, p_bias, p_nbias);`;
+  const spotCall = typedShadowArrays
+    ? 'let sp = sample_spot_shadow_pcf(u32(spot_slot), _sh_world_pos, geom_n, l, sp_sh.y, sp_sh.z, in.pos.xy);'
+    : 'let sp = sample_spot_shadow_pcf(u32(spot_slot), _sh_world_pos, geom_n, l, sp_sh.y, sp_sh.z);';
+  return /* wgsl */ `
       if (atten > 0.0 && in.obj_meta.x != 0u && light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
         // Reconstruct pixel-center world position from clip depth to match depth-projected
         // screen shadow passes and avoid 4-bit subpixel vertex-snapping drift on software rasterizers.
@@ -2334,27 +2406,167 @@ const KERNEL_PUNCTUAL_SHADOW = /* wgsl */ `
         if (kind == 1u) {
           let p_cast = point_shadow_for(i);
           if (p_cast.x >= 0.0) {
-            let p_slot = u32(p_cast.y);
             let p_sh_int = clamp(extra.z, 0.0, 1.0);
             let p_near = max(p_cast.z, 0.02);
             let p_far = max(p_cast.w, p_near + 0.5);
             let p_has_bias = light.direction_intensity.z > 0.5;
             let p_bias = select(u_view.ground_color_bias.w, light.direction_intensity.x, p_has_bias);
             let p_nbias = select(0.04, max(light.direction_intensity.y, 0.0), p_has_bias);
-            let p_sh = sample_point_shadow_pcf(p_slot, light.position_range.xyz, p_near, p_far, _sh_world_pos, geom_n, p_bias, p_nbias);
+            ${pointCall}
             atten = atten * mix(1.0, p_sh, p_sh_int);
           }
         } else if (kind == 2u) {
           let spot_slot = spot_shadow_for(i);
           if (spot_slot >= 0) {
             let sp_sh = decode_light_shadow_params(extra);
-            let sp = sample_spot_shadow_pcf(u32(spot_slot), _sh_world_pos, geom_n, l, sp_sh.y, sp_sh.z);
+            ${spotCall}
             if (sp.y > 0.5) {
               atten = atten * mix(1.0, sp.x, sp_sh.x);
             }
           }
         }
       }`;
+}
+
+export type KernelForwardScreenMode = 'none' | 'route-a' | 'route-b';
+
+export interface KernelPbrDirectLightingOptions {
+  /** Use Wave D 3-typed-array shadow signatures (`t_shadow_csm`, `t_shadow_spot`, gated `t_shadow_point`). */
+  readonly typedShadowArrays?: boolean | undefined;
+  /** Evaluate RectArea lights with 64x64 Heitz LTC LUTs (`eval_rect_area_ltc_standard`). */
+  readonly ltcLuts?: boolean | undefined;
+  /** Fused Forward screen-surface consumption mode (`'route-a'` = `fs_forward_sun_shadow`, `'route-b'` = `fs_forward_screen`). */
+  readonly forwardScreenMode?: KernelForwardScreenMode | undefined;
+  /** Apply per-pixel solar transmittance on primary directional sun when `KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE` is set. */
+  readonly solarTransmittance?: boolean | undefined;
+}
+
+function buildKernelRectAreaBranchWgsl(
+  physical: boolean,
+  extendedLights: boolean,
+  ltcLuts: boolean,
+): string {
+  if (!physical || !extendedLights) {
+    return `\n    if (kind == 0u) {`;
+  }
+  const rectCall = ltcLuts
+    ? `eval_rect_area_ltc_standard(
+        n, v, in.world_pos, base * (1.0 - transmission), f0, spec_f90, roughness, metallic,
+        light.position_range.xyz, half_w, half_h, lcol, (light.flags_meta.z & 1u) != 0u,
+      )`
+    : `eval_rect_area_light(
+        n, v, in.world_pos, base * (1.0 - transmission), f0, spec_f90, roughness, metallic, ndotv,
+        light.position_range.xyz, half_w, half_h, lcol,
+      )`;
+  return `
+    if (kind == 3u) {
+      if (!kernel_light_in_range(i, light, in.world_pos)) {
+        continue;
+      }
+      let half_w = light.direction_intensity.xyz * light.position_range.w;
+      let extra_r = light.extra;
+      let half_h = extra_r.xyz * extra_r.w;
+      let lcol = light.color_outer_cos.rgb * light.direction_intensity.w;
+      rect_color = ${rectCall};
+      if (!any(rect_color > vec3<f32>(0.0))) {
+        continue;
+      }
+    } else if (kind == 0u) {`;
+}
+
+function buildKernelDirShadowBranchWgsl(
+  localShadows: boolean,
+  physical: boolean,
+  extendedLights: boolean,
+  forwardScreenMode: KernelForwardScreenMode,
+): string {
+  if (!localShadows) {
+    const legacyContact =
+      physical && extendedLights
+        ? `
+      if (!contact_applied) {
+        contact_applied = true;
+        if ((u_view.view_flags.x & 64u) != 0u && !is_transparent && in.obj_meta.x != 0u) {
+          let c_dims = vec2<i32>(textureDimensions(t_scene_backdrop, 0));
+          let c_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
+          atten = atten * textureLoad(t_scene_backdrop, c_px, 0).r;
+        }
+      }`
+        : '';
+    return `      if (i == shadow_idx && light.flags_meta.y != 0u) {
+        let dir_sh_int = decode_light_shadow_params(light.extra).x;
+        atten = mix(1.0, dir_shadow, dir_sh_int);
+      } else if (
+        in.obj_meta.x != 0u &&
+        light.flags_meta.y != 0u &&
+        light.flags_meta.z > 0u &&
+        u_view.light_meta.y != 0u
+      ) {
+        let dir_slot = min(light.flags_meta.z - 1u, 3u);
+        let dir_sh = decode_light_shadow_params(light.extra);
+        let dir_sp = sample_cascade_pcf(dir_slot, in.world_pos, geom_n, in.pos.xy, true, dir_sh.y, dir_sh.z);
+        if (dir_sp.y > 0.5) {
+          atten = mix(1.0, dir_sp.x, dir_sh.x);
+        }
+      }${legacyContact}`;
+  }
+  const primaryCheck =
+    forwardScreenMode === 'route-a'
+      ? `        if (is_primary_dir && !is_transparent) {
+          let dir_sh = decode_light_shadow_params(light.extra);
+          atten = mix(1.0, _fsd_sun_shadow, dir_sh.x);
+          contact_applied = true;
+        } else if (is_primary_dir || light.flags_meta.z > 0u) {`
+      : `        if (is_primary_dir || light.flags_meta.z > 0u) {`;
+  const contactBlock =
+    forwardScreenMode === 'route-b'
+      ? `
+      if (!contact_applied) {
+        contact_applied = true;
+        if (!is_transparent && in.obj_meta.x != 0u) {
+          atten = atten * _fsd_contact;
+        }
+      }`
+      : forwardScreenMode === 'route-a'
+        ? `
+      if (!contact_applied) {
+        contact_applied = true;
+        if (!is_transparent && in.obj_meta.x != 0u && shadow_idx == 0xffffffffu) {
+          atten = atten * _fsd_sun_shadow;
+        }
+      }`
+        : physical && extendedLights
+          ? `
+      if (!contact_applied) {
+        contact_applied = true;
+        if ((u_view.view_flags.x & 64u) != 0u && !is_transparent && in.obj_meta.x != 0u) {
+          let c_dims = vec2<i32>(textureDimensions(t_scene_backdrop, 0));
+          let c_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
+          atten = atten * textureLoad(t_scene_backdrop, c_px, 0).r;
+        }
+      }`
+          : '';
+  return `      if (in.obj_meta.x != 0u && light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
+        let is_primary_dir = i == shadow_idx;
+${primaryCheck}
+          let dir_sh = decode_light_shadow_params(light.extra);
+          let dir_slot = select(min(light.flags_meta.z - 1u, 3u), 0u, is_primary_dir);
+          let d_bias = select(dir_sh.y, u_view.ground_color_bias.w, is_primary_dir);
+          let n_bias = select(dir_sh.z, u_view.clip_meta.y, is_primary_dir);
+          let d_vis = eval_dir_shadow_unified(
+            in.world_pos,
+            geom_n,
+            cam_dist,
+            in.pos.xy,
+            is_primary_dir,
+            dir_slot,
+            d_bias,
+            n_bias,
+          );
+          atten = mix(1.0, d_vis, dir_sh.x);
+        }
+      }${contactBlock}`;
+}
 
 /**
  * Opens the loop over the lights that can reach `position`, declaring `index` and `light`.
@@ -2386,7 +2598,26 @@ export function kernelPbrDirectLighting(
   extendedLights = false,
   physical = false,
   clustered = false,
+  options?: KernelPbrDirectLightingOptions,
 ): string {
+  const typedShadowArrays = options?.typedShadowArrays === true;
+  const ltcLuts = options?.ltcLuts === true;
+  const forwardScreenMode = options?.forwardScreenMode ?? 'none';
+  const solarTransmittance = options?.solarTransmittance === true;
+  const punctualShadowBlock = localShadows ? buildKernelPunctualShadowWgsl(typedShadowArrays) : '';
+  const rectAreaBranch = buildKernelRectAreaBranchWgsl(physical, extendedLights, ltcLuts);
+  const dirShadowBranch = buildKernelDirShadowBranchWgsl(
+    localShadows,
+    physical,
+    extendedLights,
+    forwardScreenMode,
+  );
+  const solarModBlock = solarTransmittance
+    ? `
+      if ((u_view.view_flags.x & ${KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE}u) != 0u) {
+        dir_solar_trans = kernel_eval_solar_transmittance(in.world_pos, l);
+      }`
+    : '';
   const decayBlock = extendedLights
     ? `      let extra = light.extra;
       let decay = extra.y;
@@ -2404,7 +2635,8 @@ export function kernelPbrDirectLighting(
   let ior_r = (ior - 1.0) / (ior + 1.0);
   let spec_col = max(u_mat.physical3.rgb, vec3<f32>(0.0));
   let f0_dielectric = min(vec3<f32>(ior_r * ior_r) * spec_col, vec3<f32>(1.0)) * clamp(specular_intensity, 0.0, 2.0);
-  let spec_f90 = mix(clamp(specular_intensity, 0.0, 1.0), 1.0, metallic);
+  let dielectric_f90 = clamp(specular_intensity, 0.0, 1.0);
+  let spec_f90 = mix(dielectric_f90, 1.0, metallic);
   let f0 = mix(f0_dielectric, base, metallic);
   let clearcoat = clamp(u_mat.physical0.x, 0.0, 1.0);
   let cc_rough = clamp(u_mat.physical0.y, 0.045, 1.0);
@@ -2605,85 +2837,15 @@ ${channelFilter}    let kind = light.flags_meta.x;
     var l = vec3<f32>(0.0, 1.0, 0.0);
     var spec_l = l;
     var spec_energy = 1.0;
-    var atten = 1.0;${
-      physical && extendedLights
-        ? `
-    if (kind == 3u) {
-      if (!kernel_light_in_range(i, light, in.world_pos)) {
-        continue;
-      }
-      let half_w = light.direction_intensity.xyz * light.position_range.w;
-      let extra_r = light.extra;
-      let half_h = extra_r.xyz * extra_r.w;
-      let lcol = light.color_outer_cos.rgb * light.direction_intensity.w;
-      rect_color = eval_rect_area_light(
-        n, v, in.world_pos, base * (1.0 - transmission), f0, spec_f90, roughness, metallic, ndotv,
-        light.position_range.xyz, half_w, half_h, lcol,
-      );
-      if (!any(rect_color > vec3<f32>(0.0))) {
-        continue;
-      }
-    } else if (kind == 0u) {`
-        : `
-    if (kind == 0u) {`
-    }
+    var atten = 1.0;
+    var dir_solar_trans = vec3<f32>(1.0);${rectAreaBranch}
       let d_len = length(light.direction_intensity.xyz);
       l = select(vec3<f32>(0.0, 1.0, 0.0), -light.direction_intensity.xyz / d_len, d_len > 1e-6);
       if (dot(n, l) <= 0.0) {
         continue;
       }
       spec_l = l;
-${
-  localShadows
-    ? `      if (in.obj_meta.x != 0u && light.flags_meta.y != 0u && u_view.light_meta.y != 0u) {
-        let is_primary_dir = i == shadow_idx;
-        if (is_primary_dir || light.flags_meta.z > 0u) {
-          let dir_sh = decode_light_shadow_params(light.extra);
-          let dir_slot = select(min(light.flags_meta.z - 1u, 3u), 0u, is_primary_dir);
-          let d_bias = select(dir_sh.y, u_view.ground_color_bias.w, is_primary_dir);
-          let n_bias = select(dir_sh.z, u_view.clip_meta.y, is_primary_dir);
-          let d_vis = eval_dir_shadow_unified(
-            in.world_pos,
-            geom_n,
-            cam_dist,
-            in.pos.xy,
-            is_primary_dir,
-            dir_slot,
-            d_bias,
-            n_bias,
-          );
-          atten = mix(1.0, d_vis, dir_sh.x);
-        }
-      }`
-    : `      if (i == shadow_idx && light.flags_meta.y != 0u) {
-        let dir_sh_int = decode_light_shadow_params(light.extra).x;
-        atten = mix(1.0, dir_shadow, dir_sh_int);
-      } else if (
-        in.obj_meta.x != 0u &&
-        light.flags_meta.y != 0u &&
-        light.flags_meta.z > 0u &&
-        u_view.light_meta.y != 0u
-      ) {
-        let dir_slot = min(light.flags_meta.z - 1u, 3u);
-        let dir_sh = decode_light_shadow_params(light.extra);
-        let dir_sp = sample_cascade_pcf(dir_slot, in.world_pos, geom_n, in.pos.xy, true, dir_sh.y, dir_sh.z);
-        if (dir_sp.y > 0.5) {
-          atten = mix(1.0, dir_sp.x, dir_sh.x);
-        }
-      }`
-}${
-  physical && extendedLights
-    ? `
-      if (!contact_applied) {
-        contact_applied = true;
-        if ((u_view.view_flags.x & 64u) != 0u && !is_transparent && in.obj_meta.x != 0u) {
-          let c_dims = vec2<i32>(textureDimensions(t_scene_backdrop, 0));
-          let c_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), c_dims - vec2<i32>(1));
-          atten = atten * textureLoad(t_scene_backdrop, c_px, 0).r;
-        }
-      }`
-    : ''
-}
+${dirShadowBranch}${solarModBlock}
       atten = atten * kernel_cloud_shadow(l, in.world_pos);
     } else {
       let to_light = light.position_range.xyz - in.world_pos;
@@ -2716,7 +2878,7 @@ ${spotBlock}
       }
       if (atten <= 0.0) {
         continue;
-      }${localShadows ? KERNEL_PUNCTUAL_SHADOW : ''}
+      }${punctualShadowBlock}
     }
     let light_mod = kernel_light_modulation(i, light, in.world_pos);
     if (!any(light_mod > vec3<f32>(0.0))) {
@@ -2731,7 +2893,7 @@ ${spotBlock}
         : ''
     }
     if (atten > 0.0) {
-      let radiance = light.color_outer_cos.rgb * light.direction_intensity.w * atten * light_mod;
+      let radiance = light.color_outer_cos.rgb * light.direction_intensity.w * atten * light_mod * dir_solar_trans;
       direct = direct + ${brdfCall} * radiance;
     }
   }`;
@@ -2747,7 +2909,11 @@ fn shadow_transform_normal(m: mat4x4<f32>, n: vec3<f32>) -> vec3<f32> {
   let cof0 = cross(c1, c2);
   let cof1 = cross(c2, c0);
   let cof2 = cross(c0, c1);
-  return cof0 * n.x + cof1 * n.y + cof2 * n.z;
+  let det = dot(c0, cof0);
+  if (abs(det) < 1e-8) {
+    return n;
+  }
+  return (cof0 * n.x + cof1 * n.y + cof2 * n.z) / det;
 }
 
 fn project_shadow_clip(
@@ -2759,8 +2925,9 @@ fn project_shadow_clip(
 ) -> vec4<f32> {
   var clip = light_vp * world_pos;
   if (caster_meta.z > 0.5) {
-    // Clamp upstream directional blockers onto the shadow near plane (Standard-Z z = 0).
-    clip.z = max(clip.z, 0.0);
+    // Reverse-Z ortho near pancaking (shadow-surface.wgsl:26): preserve x/y coverage
+    // for blockers behind the fitted shadow near plane (near = 1.0 -> clip.z <= clip.w).
+    clip.z = min(clip.z, clip.w);
     if (caster_meta.w < 0.5) {
       let n_len_sq = dot(world_n, world_n);
       let n_unit = world_n * inverseSqrt(max(n_len_sq, 1e-12));
@@ -2768,7 +2935,8 @@ fn project_shadow_clip(
       let l_unit = light_dir_pad.xyz * inverseSqrt(max(l_len_sq, 1e-12));
       let cosine = abs(dot(n_unit, l_unit));
       let caster_bias = directionalShadowCasterBias(cosine, caster_meta.x, caster_meta.y);
-      clip.z = clip.z + caster_bias * clip.w;
+      // Reverse-Z caster bias pushes blocker depth away from the light (toward 0.0).
+      clip.z = clip.z - caster_bias * clip.w;
     }
   }
   return clip;
@@ -2799,7 +2967,7 @@ ${isShadow ? KERNEL_SHADOW_CASTER_PROJECT : ''}
 fn vs_shadow(
   @location(0) pos: vec3<f32>,${isShadow ? '\n  @location(1) normal: vec3<f32>,' : ''}${skinned ? KERNEL_SKIN_INPUTS : ''}
   @builtin(instance_index) inst: u32,
-) -> @builtin(position) vec4<f32> {
+) -> @invariant @builtin(position) vec4<f32> {
   let obj = s_objects[s_instance_rows[inst]];${skinned ? KERNEL_SKIN_MATRIX : ''}
   let model_mat = ${skinned ? 'skin_mat' : 'obj.world'};
   let world_pos = model_mat * vec4<f32>(pos, 1.0);
@@ -2817,81 +2985,152 @@ export const WGSL_KERNEL_SHADOW_SKINNED = kernelShadowShader(true, 'light_vp');
 export const WGSL_KERNEL_DEPTH_PREPASS = kernelShadowShader(false, 'view_proj');
 export const WGSL_KERNEL_DEPTH_PREPASS_SKINNED = kernelShadowShader(true, 'view_proj');
 
-function kernelFallbackDepthShader(skinned: boolean, instanced = false): string {
-  const skinBind = skinned
-    ? `
-@group(0) @binding(1) var t_bones: texture_2d<f32>;
+function buildFallbackDepthSkinParts(
+  skinned: boolean,
+  instanced: boolean,
+): { readonly skinBind: string; readonly skinIn: string; readonly skinMat: string } {
+  if (skinned) {
+    return {
+      skinBind: `
+struct SkinUniformTask {
+  joints: array<mat4x4<f32>, 255>,
+  state: vec4<u32>,
+};
+@group(0) @binding(1) var<uniform> u_skin: SkinUniformTask;
 
 fn fb_depth_load_bone(idx: u32) -> mat4x4<f32> {
-  let tx = i32((idx & 63u) * 4u);
-  let ty = i32(idx >> 6u);
-  return mat4x4<f32>(
-    textureLoad(t_bones, vec2<i32>(tx, ty), 0),
-    textureLoad(t_bones, vec2<i32>(tx + 1, ty), 0),
-    textureLoad(t_bones, vec2<i32>(tx + 2, ty), 0),
-    textureLoad(t_bones, vec2<i32>(tx + 3, ty), 0),
-  );
-}`
-    : instanced
-      ? `
-struct FallbackDepthInstancePage {
-  worlds: array<mat4x4<f32>, 128>,
-};
-@group(0) @binding(1) var<uniform> u_instances: FallbackDepthInstancePage;`
-      : '';
-  const skinIn = skinned
-    ? `
+  return u_skin.joints[min(idx, 254u)];
+}`,
+      skinIn: `
   @location(4) joints: vec4<f32>,
-  @location(5) weights: vec4<f32>,`
-    : instanced
-      ? `
-  @builtin(instance_index) inst_idx: u32,`
-      : '';
-  const skinMat = skinned
-    ? `  var model_mat = u_depth.world;
-  let slot_raw = u32(max(u_depth.skin_meta.x, 0.0) + 0.5);
-  if (slot_raw > 0u) {
+  @location(5) weights: vec4<f32>,`,
+      skinMat: `  var model_mat = u_depth.world;
+  let joint_count = min(u_skin.state.x, 255u);
+  if (joint_count > 0u) {
     let wsum = weights.x + weights.y + weights.z + weights.w;
     if (wsum > 1e-5) {
-      let base_j = slot_raw - 1u;
+      let max_j = joint_count - 1u;
       let blended =
-        fb_depth_load_bone(base_j + u32(max(joints.x, 0.0) + 0.5)) * weights.x +
-        fb_depth_load_bone(base_j + u32(max(joints.y, 0.0) + 0.5)) * weights.y +
-        fb_depth_load_bone(base_j + u32(max(joints.z, 0.0) + 0.5)) * weights.z +
-        fb_depth_load_bone(base_j + u32(max(joints.w, 0.0) + 0.5)) * weights.w;
-      if (u_depth.skin_meta.y > 0.5) {
+        fb_depth_load_bone(min(u32(max(joints.x, 0.0) + 0.5), max_j)) * weights.x +
+        fb_depth_load_bone(min(u32(max(joints.y, 0.0) + 0.5), max_j)) * weights.y +
+        fb_depth_load_bone(min(u32(max(joints.z, 0.0) + 0.5), max_j)) * weights.z +
+        fb_depth_load_bone(min(u32(max(joints.w, 0.0) + 0.5), max_j)) * weights.w;
+      if (u_depth.skin_meta.y > 0.5 || u_skin.state.y != 0u) {
         model_mat = u_depth.world * blended;
       } else {
         model_mat = blended;
       }
     }
-  }`
-    : instanced
-      ? `  let model_mat = u_instances.worlds[inst_idx];`
-      : `  let model_mat = u_depth.world;`;
-  return /* wgsl */ `
+  }`,
+    };
+  }
+  if (instanced) {
+    return {
+      skinBind: `
+struct FallbackDepthInstancePage {
+  worlds: array<mat4x4<f32>, 128>,
+};
+@group(0) @binding(1) var<uniform> u_instances: FallbackDepthInstancePage;`,
+      skinIn: `
+  @builtin(instance_index) inst_idx: u32,`,
+      skinMat: `  let model_mat = u_instances.worlds[inst_idx];`,
+    };
+  }
+  return { skinBind: '', skinIn: '', skinMat: `  let model_mat = u_depth.world;` };
+}
+
+function kernelFallbackDepthShader(skinned: boolean, instanced = false, masked = false): string {
+  const { skinBind, skinIn, skinMat } = buildFallbackDepthSkinParts(skinned, instanced);
+  if (!masked) {
+    return /* wgsl */ `
 struct FallbackDepthUniform {
   world: mat4x4<f32>,
   view_proj: mat4x4<f32>,
   skin_meta: vec4<f32>,
+  uv_xform0: vec4<f32>,
+  uv_xform1: vec4<f32>,
+  alpha_meta: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u_depth: FallbackDepthUniform;${skinBind}
 ${KERNEL_SHADOW_CASTER_PROJECT}
 @vertex
 fn vs_shadow(
-  @location(0) pos: vec3<f32>,
-  @location(1) normal: vec3<f32>,${skinIn}
-) -> @builtin(position) vec4<f32> {
+  @location(0) pos: vec3<f32>,${skinIn}
+) -> @invariant @builtin(position) vec4<f32> {
 ${skinMat}
   let world_pos = model_mat * vec4<f32>(pos, 1.0);
-  let _unused_n = normal;
   var clip = u_depth.view_proj * world_pos;
   if (u_depth.skin_meta.z > 0.0 && u_depth.skin_meta.w > 0.0) {
-    // Clamp upstream directional blockers onto the shadow near plane (Standard-Z z = 0).
-    // Slope separation is owned once on the receiver (receiver_slope_bias shared with normalBias).
-    clip.z = max(clip.z, 0.0);
+    // Reverse-Z ortho near pancaking (near = 1.0 -> clip.z <= clip.w).
+    clip.z = min(clip.z, clip.w);
   }
   return clip;
+}
+`;
+  }
+  return /* wgsl */ `
+struct FallbackDepthUniform {
+  world: mat4x4<f32>,
+  view_proj: mat4x4<f32>,
+  skin_meta: vec4<f32>,
+  uv_xform0: vec4<f32>,
+  uv_xform1: vec4<f32>,
+  alpha_meta: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> u_depth: FallbackDepthUniform;${skinBind}
+@group(0) @binding(2) var t_albedo: texture_2d<f32>;
+@group(0) @binding(3) var s_albedo: sampler;
+@group(0) @binding(4) var t_occlusion: texture_2d<f32>;
+
+${kernelWgslTransformUv('u_depth', 'transform_mat_uv')}
+${KERNEL_SHADOW_CASTER_PROJECT}
+
+struct FallbackDepthMaskedVsOut {
+  @invariant @builtin(position) pos: vec4<f32>,
+  @location(0) uv: vec2<f32>,
+  @location(1) v_alpha: f32,
+};
+
+@vertex
+fn vs_shadow(
+  @location(0) pos: vec3<f32>,
+  @location(1) _normal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) tangent: vec4<f32>,${skinIn}
+) -> FallbackDepthMaskedVsOut {
+${skinMat}
+  let world_pos = model_mat * vec4<f32>(pos, 1.0);
+  var clip = u_depth.view_proj * world_pos;
+  if (u_depth.skin_meta.z > 0.0 && u_depth.skin_meta.w > 0.0) {
+    clip.z = min(clip.z, clip.w);
+  }
+  let has_vcolor = tangent.w > 1.5;
+  var out: FallbackDepthMaskedVsOut;
+  out.pos = clip;
+  out.uv = uv;
+  out.v_alpha = select(1.0, select(1.0, clamp(tangent.w - 3.0, 0.0, 1.0), tangent.w >= 2.5), has_vcolor);
+  return out;
+}
+
+@fragment
+fn fs_shadow_masked(in: FallbackDepthMaskedVsOut) {
+  let mat_uv = transform_mat_uv(in.uv);
+  let mat_flags = u32(max(u_depth.alpha_meta.x, 0.0) + 0.5);
+  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), (mat_flags & 16u) != 0u);
+  let tex_a = textureSample(t_albedo, s_albedo, sample_uv).a;
+  let alpha_tex_raw = textureSample(t_occlusion, s_albedo, sample_uv);
+  let alpha_ch = (mat_flags >> 16u) & 3u;
+  let ind_alpha = select(
+    select(alpha_tex_raw.r, alpha_tex_raw.g, alpha_ch == 1u),
+    select(alpha_tex_raw.b, alpha_tex_raw.a, alpha_ch == 3u),
+    alpha_ch >= 2u,
+  );
+  let eff_tex_a = select(tex_a, tex_a * ind_alpha, (mat_flags & 32768u) != 0u);
+  let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
+  let alpha = clamp(eff_tex_a * u_depth.uv_xform1.z * v_a, 0.0, 1.0);
+  if (alpha <= u_depth.uv_xform1.w) {
+    discard;
+  }
 }
 `;
 }
@@ -2899,6 +3138,12 @@ ${skinMat}
 export const WGSL_KERNEL_FALLBACK_DEPTH = kernelFallbackDepthShader(false);
 export const WGSL_KERNEL_FALLBACK_DEPTH_INSTANCED = kernelFallbackDepthShader(false, true);
 export const WGSL_KERNEL_FALLBACK_DEPTH_SKINNED = kernelFallbackDepthShader(true);
+export const WGSL_KERNEL_FALLBACK_DEPTH_MASKED = kernelFallbackDepthShader(false, false, true);
+export const WGSL_KERNEL_FALLBACK_DEPTH_MASKED_SKINNED = kernelFallbackDepthShader(
+  true,
+  false,
+  true,
+);
 
 export const WGSL_KERNEL_CONTACT_SHADOW_MASK = /* wgsl */ `
 struct ContactShadowUniform {
@@ -2916,9 +3161,10 @@ ${KERNEL_FULLSCREEN_TRIANGLE}
 
 fn cs_linear_depth(d: f32, near: f32, far: f32, is_ortho: bool) -> f32 {
   if (is_ortho) {
-    return near + (1.0 - d) * (far - near);
+    return far - d * (far - near);
   }
-  return (near * far) / max(near + d * (far - near), 1e-6);
+  let near_over_far = select(0.0, near / far, far > near && far < 1.0e20);
+  return near / max(d + (1.0 - d) * near_over_far, 1e-7);
 }
 
 fn cs_world_pos(pixel: vec2<i32>, dims: vec2<f32>, d: f32) -> vec3<f32> {
@@ -3052,9 +3298,9 @@ ${ALPHA_HASH_WGSL}
 ${KERNEL_MATERIAL_CLIP_HELPER}
 
 struct ShadowMaskedVsOut {
-  @builtin(position) pos: vec4<f32>,
+  @invariant @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
-  @location(1) alpha_mul: f32,
+  @location(1) @interpolate(flat) alpha_mul: f32,
   @location(2) world_pos: vec3<f32>,
   @location(3) local_pos: vec3<f32>,
   @location(4) v_alpha: f32,
@@ -3201,9 +3447,9 @@ ${ALPHA_HASH_WGSL}
 ${KERNEL_MATERIAL_CLIP_HELPER}
 
 struct ShadowCustomVsOut {
-  @builtin(position) pos: vec4<f32>,
+  @invariant @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
-  @location(1) alpha_mul: f32,
+  @location(1) @interpolate(flat) alpha_mul: f32,
   @location(2) world_pos: vec3<f32>,
   @location(3) local_pos: vec3<f32>,
   @location(4) v_alpha: f32,
@@ -3315,7 +3561,7 @@ fn skybox_fs(in: VsOut) -> @location(0) vec4<f32> {
     col = mix(u_sky.horizon_pad.rgb, u_sky.ground_pad.rgb, pow(clamp(-y, 0.0, 1.0), 0.5));
   }
   let hdr = col * u_sky.zenith_intensity.w * select(1.0, u_sky.direct_params.z, u_sky.direct_params.x > 0.5);
-  return vec4<f32>(kernel_encode_direct_output(hdr, u_sky.direct_params), 1.0);
+  return vec4<f32>(kernel_encode_direct_output_rgba(hdr, 1.0, u_sky.direct_params, in.pos.xy).rgb, 1.0);
 }
 `;
 
@@ -3397,3 +3643,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 }
+
+/** Demand-driven 3-bit WebGL2 Uniform PBR BGL variant flags (base = 11 textures, max all-on = 16/16). */
+export const UNIFORM_PBR_FLAG_INLINE_SSR = 1;
+export const UNIFORM_PBR_FLAG_PLANAR_REFLECTION = 2;
+export const UNIFORM_PBR_FLAG_RECT_AREA_LTC = 4;
+export const UNIFORM_PBR_FLAGS_OIT_ALL =
+  UNIFORM_PBR_FLAG_PLANAR_REFLECTION | UNIFORM_PBR_FLAG_RECT_AREA_LTC;
+export const UNIFORM_PBR_FLAGS_ALL = UNIFORM_PBR_FLAG_INLINE_SSR | UNIFORM_PBR_FLAGS_OIT_ALL;

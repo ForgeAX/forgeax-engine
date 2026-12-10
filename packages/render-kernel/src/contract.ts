@@ -225,6 +225,12 @@ export interface KernelShaderProgramDesc {
    * (e.g. `1` for position-only depth prepass, `2` for shadow caster, `3` for masked depth).
    */
   readonly maxVertexStreamCount?: number;
+  /**
+   * Optional explicit bitmask of split vertex stream indices to bind when a mesh uses
+   * `KernelMeshDesc.vertexStreams` (e.g. `0b101` binds stream 0 + stream 2 while skipping stream 1).
+   * Takes precedence over `maxVertexStreamCount` when set.
+   */
+  readonly vertexStreamMask?: number;
   readonly colorFormats?: readonly GPUTextureFormat[];
   /** Per-target MRT color state descriptors (overrides `colorFormats` when present). */
   readonly colorTargets?: readonly KernelColorTargetDesc[];
@@ -434,6 +440,24 @@ export interface KernelAssetApi extends KernelOwnedAssetApi {
   readonly sceneCulling?: KernelSceneCulling;
   getShaderProgramCode?(id: ShaderProgramId): string | undefined;
   setForwardScreenSkylight?(bytes: Uint8Array): void;
+  setForwardScreenSkySh?(bytes: Uint8Array): void;
+  setForwardScreenPrefilter?(texId: TextureId | undefined): void;
+  /** Binds the scene multi-probe CubeUV PMREM 2D-array texture and 800-byte probe table UBO (`forward_extras`). */
+  setReflectionProbes?(
+    ids: { readonly pmremArray: TextureId; readonly table: BufferId } | undefined,
+  ): void;
+  /** Binds Group 2 typed shadow arrays (`@binding(2)` CSM, `@binding(22)` Spot, `@binding(23)` Point); 0 restores fallback. */
+  setSceneShadowArrays?(
+    csmTexId: TextureId | 0,
+    spotTexId: TextureId | 0,
+    pointTexId: TextureId | 0,
+  ): void;
+  /** Phase-1 compatibility wrapper forwarding single CSM shadow texture id to `setSceneShadowArrays(texId, 0, 0)`. */
+  setSceneShadowMap?(texId: TextureId | 0): void;
+  /** Binds Group 2 Heitz 64x64 `rgba16float` LTC LUT textures (`@binding(24)` Lambert, `@binding(25)` GGX); 0 restores fallback. */
+  setSceneLtcTextures?(lambertTexId: TextureId | 0, ggxTexId: TextureId | 0): void;
+  /** Binds Group 2 inline planar reflection texture (`@binding(26)`) and 112-byte uniform buffer (`@binding(27)`); 0 restores fallback. */
+  setScenePlanarReflection?(reflectionTexId: TextureId | 0, uniformBufId: BufferId | 0): void;
   uploadVisibleSurfaceData?(
     visibleSurfaceRows: Uint32Array,
     prevObjectsBytes: Uint8Array,
@@ -651,12 +675,40 @@ export interface KernelDirectClearDesc {
 export interface RenderKernelExecutionTarget {
   readonly backendKind: KernelBackendKind;
   readonly assets?: Partial<KernelAssetApi>;
+  /** Whether this backend supports compute shaders (`DownlevelFlags::COMPUTE_SHADERS` & non-zero workgroups). */
+  readonly supportsCompute?: boolean | (() => boolean);
   /** Whether this backend supports the fixed 4-BGL storage-buffer scene layout (`LAYOUT_FAMILY_SCENE_4BGL`). */
   readonly supportsScene4Bgl?: boolean | (() => boolean);
+  /** Whether this backend carries forward-extras bindings (`17..=21`: HZB, SSR history, SSAO mask, probes). */
+  readonly supportsForwardExtras?: boolean | (() => boolean);
+  /** Whether this backend carries extended-lighting bindings (`8..=13, 15`: light functions, cookies, IES, cloud shadow). */
+  readonly supportsExtendedLighting?: boolean | (() => boolean);
   readonly supportsDepth32FloatStencil8?: boolean | (() => boolean);
   readonly supportsRg11b10ufloatRenderable?: boolean | (() => boolean);
+  /** Whether the adapter supports `texture_depth_cube_array` (`@binding(23)` point shadows). */
+  readonly supportsCubeArrayDepth?: boolean | (() => boolean);
+  /** Whether `rgba16float` textures support linear filtering (hardware bilinear LTC LUT sampling). */
+  readonly float16Filterable?: boolean | (() => boolean);
+  readonly r16floatRenderable?: boolean | (() => boolean);
+  readonly rg16floatRenderable?: boolean | (() => boolean);
+  readonly rgba16floatRenderable?: boolean | (() => boolean);
+  readonly rgba32floatRenderable?: boolean | (() => boolean);
+  readonly maxColorAttachments?: number | (() => number);
+  readonly maxColorAttachmentBytesPerSample?: number | (() => number);
   /** Whether this backend maintains a hardware-ray-traced scene TLAS (`BINDING_KIND_SCENE_TLAS`). */
   readonly supportsSceneAccel?: boolean | (() => boolean);
+  /** Binds Group 2 typed shadow arrays (`@binding(2)` CSM, `@binding(22)` Spot, `@binding(23)` Point); 0 restores fallback. */
+  setSceneShadowArrays?(
+    csmTexId: TextureId | 0,
+    spotTexId: TextureId | 0,
+    pointTexId: TextureId | 0,
+  ): void;
+  /** Phase-1 compatibility wrapper forwarding single CSM shadow texture id to `setSceneShadowArrays(texId, 0, 0)`. */
+  setSceneShadowMap?(texId: TextureId | 0): void;
+  /** Binds Group 2 Heitz 64x64 `rgba16float` LTC LUT textures (`@binding(24)` Lambert, `@binding(25)` GGX); 0 restores fallback. */
+  setSceneLtcTextures?(lambertTexId: TextureId | 0, ggxTexId: TextureId | 0): void;
+  /** Binds Group 2 inline planar reflection texture (`@binding(26)`) and 112-byte uniform buffer (`@binding(27)`); 0 restores fallback. */
+  setScenePlanarReflection?(reflectionTexId: TextureId | 0, uniformBufId: BufferId | 0): void;
   /**
    * Bytes of device memory the kernel holds in its own meshes, textures, buffers, material
    * uniforms and acceleration structures, as it accounts them. Borrowed textures and graph
@@ -716,10 +768,47 @@ export interface RenderKernelExecutionTarget {
   endFrameBatch?(): Result<void, KernelError>;
   /** Closes every open frame batch after an error; views already submitted stay submitted. */
   abortFrameBatch?(): void;
+  /** Begins an observer frame scope so helper GPU submits coalesce into one `frameSubmitted`. */
+  beginObserverFrame?(): void;
+  /** Ends an observer frame scope and fires `frameSubmitted` once if any GPU work submitted. */
+  endObserverFrame?(): void;
 }
 
 /** Why an injected fault rejects a frame submit; see `RendererOptions.deviceFaults`. */
 export interface KernelSubmitFault {
   readonly code?: string | undefined;
   readonly hint?: string | undefined;
+}
+
+/** Transparent sort mode constants matching Rust `kernel-core::draw_list` and pre-deletion `TransparentSortConfig`. */
+export const TRANSPARENT_SORT_MODE_LAYER_Z = 0;
+export const TRANSPARENT_SORT_MODE_LAYER_Y = 1;
+export const TRANSPARENT_SORT_MODE_LAYER_YZ = 2;
+export const TRANSPARENT_SORT_MODE_DISTANCE = 3;
+export const SORT_CONFIG_ENTITY_ORDER_FIRST = 1 << 4;
+
+/**
+ * Packs `(mode, yzAlpha, renderOrderFirst)` into the FXK1 `SceneDelta` `sortConfigBits` word.
+ * Matches `kernel-core::draw_list::pack_transparent_sort_config_bits_ex` bit-for-bit.
+ */
+export function packTransparentSortConfigBits(
+  mode: 0 | 1 | 2 | 3,
+  yzAlpha = 1.0,
+  renderOrderFirst = true,
+): number {
+  const code =
+    mode === TRANSPARENT_SORT_MODE_LAYER_Z
+      ? 1
+      : mode === TRANSPARENT_SORT_MODE_LAYER_Y
+        ? 2
+        : mode === TRANSPARENT_SORT_MODE_LAYER_YZ
+          ? 3
+          : 4;
+  const clamped = Number.isFinite(yzAlpha) ? Math.max(-31.999, Math.min(31.999, yzAlpha)) : 1.0;
+  const q = Math.round(clamped * 1024) & 0xffff;
+  const orderBit =
+    renderOrderFirst || mode !== TRANSPARENT_SORT_MODE_DISTANCE
+      ? SORT_CONFIG_ENTITY_ORDER_FIRST
+      : 0;
+  return (code | (1 << 3) | orderBit | (q << 16)) >>> 0;
 }

@@ -37,6 +37,27 @@ export const RENDER_STATE_CULL_BACK = 1 << 3;
 export const RENDER_STATE_CULL_FRONT = 2 << 3;
 export const RENDER_STATE_ALPHA_BLEND = 1 << 5;
 export const RENDER_STATE_ADDITIVE_BLEND = 1 << 6;
+export const RENDER_STATE_DEPTH_COMPARE_HI = 1 << 7;
+export const RENDER_STATE_DEPTH_EQUAL = (0 << 1) | (1 << 7);
+export const RENDER_STATE_DEPTH_GREATER = (1 << 1) | (1 << 7);
+export const RENDER_STATE_PREMULTIPLIED_BLEND = 1 << 8;
+export const RENDER_STATE_MULTIPLICATIVE_BLEND = 1 << 9;
+export const RENDER_STATE_ALPHA_TO_COVERAGE = 1 << 10;
+/** Planner metadata flag on MaterialMeta for EZPMM seeded-depth `Equal` promotion. */
+export const RENDER_STATE_SEEDED_EQUAL = 1 << 11;
+/** Flips triangle winding to clockwise (`frontFace: 'cw'`) for mirrored/reflected transforms. */
+export const RENDER_STATE_FRONT_FACE_CW = 1 << 12;
+/** Planner metadata flag indicating bits 16..23 carry a per-material stencil reference (`0..255`). */
+export const RENDER_STATE_HAS_STENCIL_REF = 1 << 13;
+export const RENDER_STATE_STENCIL_REF_SHIFT = 16;
+export const RENDER_STATE_STENCIL_REF_MASK = 0xff << 16;
+
+/** Packs a per-material stencil reference (`0..255`) into `renderStateBits` planner metadata. */
+export function packRenderStateStencilRef(stencilRef: number): number {
+  return (
+    (RENDER_STATE_HAS_STENCIL_REF | ((stencilRef & 0xff) << RENDER_STATE_STENCIL_REF_SHIFT)) >>> 0
+  );
+}
 
 export const VIEW_UNIFORM_BYTES = 1920;
 export const VIEW_UNIFORM_SLOT_STRIDE = 2048;

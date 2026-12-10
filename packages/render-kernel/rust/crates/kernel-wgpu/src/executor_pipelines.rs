@@ -12,9 +12,288 @@ use forgeax_render_kernel_core::pso::{
     LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE, LAYOUT_FAMILY_DEPTH_POSITION_ONLY,
     LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW, LAYOUT_FAMILY_FORWARD_SHADOW_PROJECT,
     LAYOUT_FAMILY_SCENE_4BGL, PASS_TAG_DEPTH_PREPASS, PASS_TAG_FORWARD_OPAQUE,
-    PASS_TAG_FORWARD_TRANSPARENT, PASS_TAG_SHADOW_DEPTH,
+    PASS_TAG_FORWARD_TRANSPARENT, PASS_TAG_SHADOW_DEPTH, RENDER_STATE_ADDITIVE_BLEND,
+    RENDER_STATE_ALPHA_BLEND, RENDER_STATE_ALPHA_TO_COVERAGE, RENDER_STATE_DEPTH_WRITE,
+    RENDER_STATE_FRONT_FACE_CW, RENDER_STATE_MULTIPLICATIVE_BLEND,
+    RENDER_STATE_PLANNER_METADATA_MASK, RENDER_STATE_PREMULTIPLIED_BLEND,
 };
 use forgeax_render_kernel_core::scene::RetainedRenderScene;
+
+/// High-bit tag stored in `NativeShader.max_vertex_stream_count` to select an explicit bitmask of
+/// mesh split vertex stream indices (bits 0..30) instead of a contiguous prefix count.
+/// Example: `SPLIT_STREAM_MASK_TAG_BIT | 0b101` binds mesh streams 0 and 2 while skipping stream 1.
+pub const SPLIT_STREAM_MASK_TAG_BIT: u32 = 0x8000_0000;
+pub(crate) const MAX_SPLIT_VERTEX_STREAMS: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SplitStreamBinding {
+    pub(crate) gpu_slot: u32,
+    pub(crate) stream_index: usize,
+}
+
+#[inline]
+pub(crate) fn decode_render_state_front_face(
+    render_state_bits: u32,
+    shader_front_face: Option<&str>,
+) -> wgpu::FrontFace {
+    if let Some(ff) = shader_front_face {
+        parse_front_face(Some(ff))
+    } else if (render_state_bits & RENDER_STATE_FRONT_FACE_CW) != 0 {
+        wgpu::FrontFace::Cw
+    } else {
+        wgpu::FrontFace::Ccw
+    }
+}
+
+/// Resolves which stream indices from a split mesh a shader consumes, supporting both contiguous
+/// prefix counts (`None` / `Some(count)`) and explicit bitmasks (`Some(SPLIT_STREAM_MASK_TAG_BIT | mask)`).
+#[inline]
+pub(crate) fn select_split_stream_indices(
+    stream_len: usize,
+    selector: Option<u32>,
+) -> ([usize; MAX_SPLIT_VERTEX_STREAMS], usize) {
+    let mut out = [0usize; MAX_SPLIT_VERTEX_STREAMS];
+    let mut count = 0usize;
+    let capped_len = stream_len.min(MAX_SPLIT_VERTEX_STREAMS);
+    match selector {
+        None => {
+            for idx in 0..capped_len {
+                out[count] = idx;
+                count += 1;
+            }
+        }
+        Some(raw) if (raw & SPLIT_STREAM_MASK_TAG_BIT) != 0 => {
+            let mask = raw & !SPLIT_STREAM_MASK_TAG_BIT;
+            for idx in 0..capped_len {
+                if (mask & (1u32 << idx)) != 0 {
+                    out[count] = idx;
+                    count += 1;
+                }
+            }
+        }
+        Some(max_count) => {
+            let n = (max_count as usize).min(capped_len);
+            for idx in 0..n {
+                out[count] = idx;
+                count += 1;
+            }
+        }
+    }
+    (out, count)
+}
+
+/// Computes the GPU vertex buffer slot assignment for a split-stream mesh while preserving every
+/// `step_mode == "instance"` slot declared on the shader at its exact slot index.
+///
+/// Returns `None` when the shader declares no per-vertex buffer slots (e.g., procedural
+/// `@builtin(vertex_index)` or instance-only shaders) or selects zero streams.
+#[inline]
+pub(crate) fn compute_split_stream_bindings(
+    shader_vb_layouts: &[NativeVertexBufferLayout],
+    stream_len: usize,
+    selector: Option<u32>,
+) -> Option<([SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS], usize)> {
+    let has_vertex_slot = shader_vb_layouts
+        .iter()
+        .any(|vb| vb.step_mode.as_deref() != Some("instance"));
+    if !has_vertex_slot {
+        return None;
+    }
+    let (selected, selected_count) = select_split_stream_indices(stream_len, selector);
+    if selected_count == 0 {
+        return None;
+    }
+    let mut bindings = [SplitStreamBinding {
+        gpu_slot: 0,
+        stream_index: 0,
+    }; MAX_SPLIT_VERTEX_STREAMS];
+    let mut next_slot = 0usize;
+    for i in 0..selected_count {
+        while shader_vb_layouts
+            .get(next_slot)
+            .is_some_and(|vb| vb.step_mode.as_deref() == Some("instance"))
+        {
+            next_slot += 1;
+        }
+        bindings[i] = SplitStreamBinding {
+            gpu_slot: next_slot as u32,
+            stream_index: selected[i],
+        };
+        next_slot += 1;
+    }
+    Some((bindings, selected_count))
+}
+
+/// Builds the full `vertex_buffer_layouts` override for a split-stream PSO, placing selected
+/// per-vertex streams into non-instance slots while keeping every shader `step_mode == "instance"`
+/// layout at its original slot index. Empty intermediate slots are left as stride-0/0-attr
+/// sentinels so `compile_render_pipeline_entry` emits `None` in `wgpu::VertexState::buffers`.
+pub(crate) fn build_split_stream_vb_layouts(
+    shader_vb_layouts: &[NativeVertexBufferLayout],
+    streams: &[NativeMeshVertexStreamDesc],
+    selector: Option<u32>,
+) -> Option<(
+    Vec<NativeVertexBufferLayout>,
+    [SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS],
+    usize,
+)> {
+    let (bindings, binding_count) =
+        compute_split_stream_bindings(shader_vb_layouts, streams.len(), selector)?;
+    let max_instance_slot = shader_vb_layouts
+        .iter()
+        .enumerate()
+        .filter(|(_, vb)| vb.step_mode.as_deref() == Some("instance"))
+        .map(|(idx, _)| idx + 1)
+        .max()
+        .unwrap_or(0);
+    let max_vertex_slot = bindings[..binding_count]
+        .iter()
+        .map(|b| (b.gpu_slot as usize) + 1)
+        .max()
+        .unwrap_or(0);
+    let total_slots = max_instance_slot.max(max_vertex_slot);
+    let mut out: Vec<NativeVertexBufferLayout> = (0..total_slots)
+        .map(|_| NativeVertexBufferLayout {
+            array_stride: 0,
+            step_mode: None,
+            attributes: Vec::new(),
+        })
+        .collect();
+    for (idx, vb) in shader_vb_layouts.iter().enumerate() {
+        if vb.step_mode.as_deref() == Some("instance") {
+            out[idx] = vb.clone();
+        }
+    }
+    for b in &bindings[..binding_count] {
+        let st = &streams[b.stream_index];
+        out[b.gpu_slot as usize] = NativeVertexBufferLayout {
+            array_stride: st.array_stride,
+            step_mode: Some("vertex".to_owned()),
+            attributes: st.attributes.clone(),
+        };
+    }
+    Some((out, bindings, binding_count))
+}
+
+pub(crate) fn split_selected_stream_layout_key(
+    streams: &[NativeMeshVertexStreamDesc],
+    bindings: &[SplitStreamBinding],
+) -> String {
+    let is_contiguous_prefix = bindings
+        .iter()
+        .enumerate()
+        .all(|(idx, b)| b.gpu_slot as usize == idx && b.stream_index == idx);
+    if is_contiguous_prefix {
+        return split_vertex_stream_layout_key(&streams[..bindings.len()]);
+    }
+    let mut key = String::with_capacity(bindings.len() * 36);
+    for (idx, b) in bindings.iter().enumerate() {
+        let st = &streams[b.stream_index];
+        if idx > 0 {
+            key.push('|');
+        }
+        key.push_str(&b.gpu_slot.to_string());
+        key.push('=');
+        key.push_str(&st.array_stride.to_string());
+        key.push(':');
+        for (a, at) in st.attributes.iter().enumerate() {
+            if a > 0 {
+                key.push(',');
+            }
+            key.push_str(&at.shader_location.to_string());
+            key.push('@');
+            key.push_str(&at.offset.to_string());
+            key.push(':');
+            key.push_str(&at.format);
+        }
+    }
+    key
+}
+
+#[inline]
+pub(crate) fn decode_render_state_depth_compare(
+    render_state_bits: u32,
+    _pass_tag: u8,
+) -> wgpu::CompareFunction {
+    if render_state_bits == 0 {
+        // Both forward scene depth and Reverse-Z shadow passes default to GreaterEqual.
+        wgpu::CompareFunction::GreaterEqual
+    } else {
+        let cmp = ((render_state_bits >> 1) & 0x3) | (((render_state_bits >> 7) & 0x1) << 2);
+        match cmp {
+            0 => wgpu::CompareFunction::LessEqual,
+            1 => wgpu::CompareFunction::GreaterEqual,
+            2 => wgpu::CompareFunction::Less,
+            3 => wgpu::CompareFunction::Always,
+            4 => wgpu::CompareFunction::Equal,
+            5 => wgpu::CompareFunction::Greater,
+            _ => wgpu::CompareFunction::LessEqual,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn decode_render_state_blend(render_state_bits: u32) -> Option<wgpu::BlendState> {
+    if (render_state_bits & RENDER_STATE_MULTIPLICATIVE_BLEND) != 0 {
+        Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::Src,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Zero,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        })
+    } else if (render_state_bits & RENDER_STATE_PREMULTIPLIED_BLEND) != 0 {
+        Some(wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                operation: wgpu::BlendOperation::Add,
+            },
+        })
+    } else if (render_state_bits & RENDER_STATE_ADDITIVE_BLEND) != 0 {
+        parse_blend_mode(Some("additive"))
+    } else if (render_state_bits & RENDER_STATE_ALPHA_BLEND) != 0 {
+        Some(wgpu::BlendState::ALPHA_BLENDING)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn texture_format_has_alpha(format: wgpu::TextureFormat) -> bool {
+    matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb
+            | wgpu::TextureFormat::Rgba8Snorm
+            | wgpu::TextureFormat::Bgra8Unorm
+            | wgpu::TextureFormat::Bgra8UnormSrgb
+            | wgpu::TextureFormat::Rgb10a2Unorm
+            | wgpu::TextureFormat::Rgba16Float
+            | wgpu::TextureFormat::Rgba32Float
+    )
+}
+
+#[inline]
+pub(crate) fn decode_render_state_alpha_to_coverage(
+    render_state_bits: u32,
+    shader_alpha_to_coverage: Option<bool>,
+    sample_count: u32,
+) -> bool {
+    sample_count > 1
+        && (shader_alpha_to_coverage == Some(true)
+            || (render_state_bits & RENDER_STATE_ALPHA_TO_COVERAGE) != 0)
+}
 
 impl WgpuKernelExecutor {
     #[inline(always)]
@@ -229,14 +508,15 @@ impl WgpuKernelExecutor {
             let Some(shader) = self.shaders.get(&shader_id) else {
                 return false;
             };
-            let stream_count = shader
-                .max_vertex_stream_count
-                .map_or(streams.len(), |m| (m as usize).min(streams.len()));
-            if stream_count == 0 {
+            let Some((vb_override, bindings, binding_count)) = build_split_stream_vb_layouts(
+                &shader.desc.vertex_buffer_layouts,
+                streams,
+                shader.max_vertex_stream_count,
+            ) else {
                 return false;
-            }
-            let slice = &streams[..stream_count];
-            let stream_key = split_vertex_stream_layout_key(slice);
+            };
+            let stream_key =
+                split_selected_stream_layout_key(streams, &bindings[..binding_count]);
             let variant_key = (
                 key,
                 target_samples,
@@ -247,14 +527,6 @@ impl WgpuKernelExecutor {
             if shader.split_pso_variants.contains_key(&variant_key) {
                 return true;
             }
-            let vb_override: Vec<NativeVertexBufferLayout> = slice
-                .iter()
-                .map(|st| NativeVertexBufferLayout {
-                    array_stride: st.array_stride,
-                    step_mode: Some("vertex".to_owned()),
-                    attributes: st.attributes.clone(),
-                })
-                .collect();
             (variant_key, vb_override)
         };
         if let Some(entry) = self.compile_render_pipeline_entry(
@@ -317,18 +589,17 @@ impl WgpuKernelExecutor {
         pass_color_formats: &[wgpu::TextureFormat],
         pass_depth_format: Option<wgpu::TextureFormat>,
         streams: &[NativeMeshVertexStreamDesc],
-    ) -> Option<(&PsoEntry, usize)> {
+    ) -> Option<(&PsoEntry, [SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS], usize)> {
         let key = [w0, w1, w2, w3];
         let target_samples = if pass_sample_count > 1 { 4 } else { 1 };
         let shader_id = Self::shader_map_key(PsoKey::shader_program_id(key));
         let shader = self.shaders.get(&shader_id)?;
-        let stream_count = shader
-            .max_vertex_stream_count
-            .map_or(streams.len(), |m| (m as usize).min(streams.len()));
-        if stream_count == 0 {
-            return None;
-        }
-        let stream_key = split_vertex_stream_layout_key(&streams[..stream_count]);
+        let (bindings, binding_count) = compute_split_stream_bindings(
+            &shader.desc.vertex_buffer_layouts,
+            streams.len(),
+            shader.max_vertex_stream_count,
+        )?;
+        let stream_key = split_selected_stream_layout_key(streams, &bindings[..binding_count]);
         let variant_key = (
             key,
             target_samples,
@@ -338,7 +609,7 @@ impl WgpuKernelExecutor {
         );
         let entry = shader.split_pso_variants.get(&variant_key)?;
         entry.touch(self.executed_frame_count);
-        Some((entry, stream_count))
+        Some((entry, bindings, binding_count))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -575,15 +846,7 @@ impl WgpuKernelExecutor {
             .as_ref()
             .map(parse_custom_blend_state)
             .or_else(|| parse_blend_mode(shader.desc.blend_mode.as_deref()))
-            .or_else(|| {
-                if (render_state_bits & (1 << 6)) != 0 {
-                    parse_blend_mode(Some("additive"))
-                } else if (render_state_bits & (1 << 5)) != 0 {
-                    Some(wgpu::BlendState::ALPHA_BLENDING)
-                } else {
-                    None
-                }
-            });
+            .or_else(|| decode_render_state_blend(render_state_bits));
         let topology = parse_primitive_topology(shader.desc.primitive_topology.as_deref());
         let color_targets: Vec<Option<wgpu::ColorTargetState>> = if is_depth_only {
             Vec::new()
@@ -644,6 +907,19 @@ impl WgpuKernelExecutor {
 
         let effective_vb_layouts: &[NativeVertexBufferLayout] =
             vb_override.unwrap_or(&shader.desc.vertex_buffer_layouts);
+        let device_limits = self.device.limits();
+        let total_vertex_attributes: usize = effective_vb_layouts
+            .iter()
+            .map(|vb| vb.attributes.len())
+            .sum();
+        if effective_vb_layouts.len() as u32 > device_limits.max_vertex_buffers
+            || total_vertex_attributes as u32 > device_limits.max_vertex_attributes
+            || effective_vb_layouts
+                .iter()
+                .any(|vb| vb.array_stride > device_limits.max_vertex_buffer_array_stride as u64)
+        {
+            return None;
+        }
         let owned_attrs: Vec<Vec<wgpu::VertexAttribute>> = effective_vb_layouts
             .iter()
             .map(|vb| {
@@ -661,32 +937,24 @@ impl WgpuKernelExecutor {
             .iter()
             .enumerate()
             .map(|(idx, vb)| {
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: vb.array_stride,
-                    step_mode: match vb.step_mode.as_deref() {
-                        Some("instance") => wgpu::VertexStepMode::Instance,
-                        _ => wgpu::VertexStepMode::Vertex,
-                    },
-                    attributes: &owned_attrs[idx],
-                })
+                if vb.array_stride == 0 && vb.attributes.is_empty() {
+                    None
+                } else {
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: vb.array_stride,
+                        step_mode: match vb.step_mode.as_deref() {
+                            Some("instance") => wgpu::VertexStepMode::Instance,
+                            _ => wgpu::VertexStepMode::Vertex,
+                        },
+                        attributes: &owned_attrs[idx],
+                    })
+                }
             })
             .collect();
 
-        let depth_write = render_state_bits == 0 || (render_state_bits & 1) != 0;
-        let depth_compare = if render_state_bits == 0 {
-            if pass_tag == PASS_TAG_SHADOW_DEPTH {
-                wgpu::CompareFunction::LessEqual
-            } else {
-                wgpu::CompareFunction::GreaterEqual
-            }
-        } else {
-            match (render_state_bits >> 1) & 0x3 {
-                1 => wgpu::CompareFunction::GreaterEqual,
-                2 => wgpu::CompareFunction::Less,
-                3 => wgpu::CompareFunction::Always,
-                _ => wgpu::CompareFunction::LessEqual,
-            }
-        };
+        let depth_write =
+            render_state_bits == 0 || (render_state_bits & RENDER_STATE_DEPTH_WRITE) != 0;
+        let depth_compare = decode_render_state_depth_compare(render_state_bits, pass_tag);
         let cull_mode = shader
             .desc
             .cull_mode
@@ -697,7 +965,10 @@ impl WgpuKernelExecutor {
                 2 => Some(wgpu::Face::Front),
                 _ => None,
             });
-        let front_face = parse_front_face(shader.desc.front_face.as_deref());
+        let front_face = decode_render_state_front_face(
+            render_state_bits,
+            shader.desc.front_face.as_deref(),
+        );
         let depth_stencil = if let Some(ref ds) = shader.desc.depth_stencil {
             Some(wgpu::DepthStencilState {
                 format: pass_depth_format.unwrap_or_else(|| parse_texture_format(&ds.format)),
@@ -844,8 +1115,16 @@ impl WgpuKernelExecutor {
                     multisample: wgpu::MultisampleState {
                         count: msaa_count,
                         mask: !0,
-                        alpha_to_coverage_enabled: msaa_count > 1
-                            && shader.desc.alpha_to_coverage == Some(true),
+                        alpha_to_coverage_enabled: !is_depth_only
+                            && color_targets
+                                .first()
+                                .and_then(|t| t.as_ref())
+                                .is_some_and(|t| texture_format_has_alpha(t.format))
+                            && decode_render_state_alpha_to_coverage(
+                                render_state_bits,
+                                shader.desc.alpha_to_coverage,
+                                msaa_count,
+                            ),
                     },
                     multiview_mask: None,
                     cache: pso_cache,
@@ -1007,21 +1286,22 @@ impl WgpuKernelExecutor {
                 *pass_att_id,
                 pass_tag,
                 mat.layout_family_id,
-                mat.render_state_bits,
+                mat.render_state_bits & !RENDER_STATE_PLANNER_METADATA_MASK,
                 mat.variant_flags,
             );
             let w = key.to_u32x4();
             let split_info: Option<(u32, String)> = if !self.meshes.external_vb.contains_key(&mesh_id)
             {
                 self.meshes.vertex_streams.get(&mesh_id).and_then(|streams| {
-                    let count = shader
-                        .max_vertex_stream_count
-                        .map_or(streams.len(), |m| (m as usize).min(streams.len()));
-                    if count > 0 {
-                        Some((mesh_id, split_vertex_stream_layout_key(&streams[..count])))
-                    } else {
-                        None
-                    }
+                    let (bindings, binding_count) = compute_split_stream_bindings(
+                        &shader.desc.vertex_buffer_layouts,
+                        streams.len(),
+                        shader.max_vertex_stream_count,
+                    )?;
+                    Some((
+                        mesh_id,
+                        split_selected_stream_layout_key(streams, &bindings[..binding_count]),
+                    ))
                 })
             } else {
                 None

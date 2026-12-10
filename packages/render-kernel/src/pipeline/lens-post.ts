@@ -1,29 +1,48 @@
-// LensEffects (chromatic aberration, vignette, film grain, barrel distortion, linear-LDR encoding)
-// and LensFlare (half-scene downsample, guard-band prefilter, Vogel-spiral disc bokeh, 8-ghost
-// optical glare + optional Bloom fusion) shaders, exact-size uniform buffers, and graph passes.
+// Shared `post-scene-color-half` downsample pass (`POST_SCENE_COLOR_HALF_WGSL`),
+// BarrelDistortion (`BARREL_DISTORTION_WGSL`), and LensFlare (guard-band prefilter,
+// Vogel-spiral disc bokeh, 8-ghost optical glare + optional Bloom fusion).
+//
+// Chromatic aberration, vignette, film grain, and output encoding are owned solely by
+// `standard-output-v2.wgsl`; deprecated pass stubs remain only for Phase 2 migration.
 
 import {
   BARREL_DISTORTION_WGSL,
-  buildStandardOutputKernelWgsl,
-  STANDARD_OUTPUT_CORE_WGSL,
+  createNeutralStandardOutputCandidateBytes,
+  POST_SCENE_COLOR_HALF_WGSL,
+  STANDARD_OUTPUT_V2_ENTRY_POINTS,
+  STANDARD_OUTPUT_V2_WGSL,
+  selectStandardOutputV2EntryPoint,
 } from '@forgeax/engine-shader';
 import { COLOR_DOMAIN_LINEAR_HDR, COLOR_DOMAIN_LINEAR_LDR } from '../command-stream.js';
 import type { KernelAssetApi } from '../contract.js';
 import { type KernelError, ok, type Result } from '../errors.js';
 import type {
   KernelGraphBufferHandle,
+  KernelGraphRasterEncoder,
   KernelGraphTextureHandle,
   KernelRenderGraphBuilderLike,
   MutableKernelPipelineTargets,
 } from '../graph/types.js';
 import type { BindingSetId, BufferId, ShaderProgramId, TextureOrTempId } from '../handles.js';
-import { KERNEL_FULLSCREEN_TRIANGLE, kernelFxaaShader } from './shared-shaders.js';
+import {
+  createStandardOutputV2ParamsBuffer,
+  FRINGE_SCALE_GREEN,
+  FRINGE_SCALE_RED,
+} from './output-effects.js';
+import { kernelFxaaShader } from './shared-shaders.js';
 import type {
   KernelStandardCameraInput,
   KernelStandardLensEffectsInput,
   KernelStandardLensFlareInput,
   KernelStandardPipelineFrame,
 } from './types.js';
+
+export { POST_SCENE_COLOR_HALF_WGSL };
+
+const POST_SCENE_COLOR_HALF_STAGE_LABEL = 'post-scene-color-half';
+const V1_CHROMATIC_MARKER_SLOT = 'standard-output-v1-chromatic' as const;
+
+export { V1_CHROMATIC_MARKER_SLOT as V1_CHROMATIC_MARKER_KEY };
 
 const GPU_BUF_UNIFORM = 0x40;
 const GPU_BUF_COPY_DST = 0x08;
@@ -37,10 +56,6 @@ const LENS_FLARE_GHOST_COUNT = 8;
 const LENS_FLARE_PARAMS_BYTES = 32 + LENS_FLARE_GHOST_COUNT * 16;
 const LENS_FLARE_BOKEH_TAPS = 64;
 const LENS_FLARE_GUARD_BAND = 1.25;
-
-// Primary wavelengths in nm (UE PostProcessTonemap.cpp:724-731).
-const FRINGE_SCALE_RED = 0.007 * (611.3 - 464.3);
-const FRINGE_SCALE_GREEN = 0.007 * (549.1 - 464.3);
 
 const GROUP1_FULLSCREEN_VS = /* wgsl */ `
 struct Output {
@@ -120,28 +135,6 @@ fn grain_hash(pixel: vec2<u32>, frame: u32) -> f32 {
 `;
 
 const WGSL_BARREL_DISTORTION = BARREL_DISTORTION_WGSL;
-
-const WGSL_OUTPUT_ENCODING = /* wgsl */ `
-@group(0) @binding(0) var t_lin: texture_2d<f32>;
-@group(0) @binding(1) var s_lin: sampler;
-${KERNEL_FULLSCREEN_TRIANGLE}
-${STANDARD_OUTPUT_CORE_WGSL}
-@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let c = textureSampleLevel(t_lin, s_lin, in.uv, 0.0);
-  let alpha = clamp(c.a, 0.0, 1.0);
-  let srgb = encodeSrgb(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
-  return vec4<f32>(srgb, alpha);
-}
-`;
-
-const WGSL_HALF_SCENE_DOWNSAMPLE = /* wgsl */ `
-@group(0) @binding(0) var t_src: texture_2d<f32>;
-@group(0) @binding(1) var s_src: sampler;
-${KERNEL_FULLSCREEN_TRIANGLE}
-@fragment fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  return vec4<f32>(textureSampleLevel(t_src, s_src, in.uv, 0.0).rgb, 1.0);
-}
-`;
 
 const LENS_FLARE_COMMON = /* wgsl */ `${GROUP1_FULLSCREEN_HEADER}
 const GUARD_BAND: f32 = ${LENS_FLARE_GUARD_BAND};
@@ -256,6 +249,18 @@ const WGSL_LENS_FLARE_WITH_BLOOM = /* wgsl */ `${LENS_FLARE_COMPOSITE_COMMON}
 
 const WGSL_FXAA_LINEAR_HDR = kernelFxaaShader(true);
 
+const NEUTRAL_AE_CANDIDATE_BYTES = createNeutralStandardOutputCandidateBytes();
+const NEUTRAL_V2_ENCODE_BYTES = (() => {
+  const scratch = createStandardOutputV2ParamsBuffer();
+  scratch.f32[0] = 1;
+  scratch.f32[1] = 1;
+  scratch.f32[2] = 4;
+  scratch.f32[4] = 1;
+  scratch.f32[9] = 1;
+  scratch.f32[14] = 1;
+  return scratch.bytes;
+})();
+
 export type LensFlareConsumerKind = 'white-balance' | 'portable' | 'grade';
 
 export function resolveLensFlareConsumer(
@@ -282,38 +287,25 @@ export function resolveLensFlareConsumer(
   }
   return {
     passName: 'standard-grade',
-    entryPoint: 'fs_grade_bloom',
+    entryPoint: STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeBloom,
     glareBinding: 4,
   };
 }
 
-const NEUTRAL_AE_CANDIDATE_BYTES = new Uint8Array(new Float32Array([1, 1, 1, 1]).buffer);
-
-function buildTonemapGlareWgsl(
-  linearLdr: boolean,
-  entryPoint: string,
-  glareBinding: 3 | 4,
-  hasColorLut: boolean,
-  useAeTex: boolean,
-): string {
-  return buildStandardOutputKernelWgsl({
-    withColorLut: hasColorLut,
-    linearLdr,
-    entryPoint,
-    glareBinding,
-    aeCandidateKind: useAeTex ? 'texture' : 'uniform',
-  });
-}
-
 export interface LensPostFrameHandles {
+  /** @deprecated Chromatic aberration is fused into `standard-output-v2.wgsl` `sampleScene`. */
   readonly chromaticShader: ShaderProgramId | 0;
+  /** @deprecated Chromatic aberration uses `StandardOutputV2Params.fringeLut`. */
   readonly chromaticBuf: BufferId | 0;
+  /** @deprecated Vignette and grain are fused into `standard-output-v2.wgsl`. */
   readonly lensEffectsShader: ShaderProgramId | 0;
+  /** @deprecated Vignette and grain use `StandardOutputV2Params`. */
   readonly lensEffectsBuf: BufferId | 0;
   readonly barrelShader: ShaderProgramId | 0;
   readonly barrelBuf: BufferId | 0;
   readonly fxaaHdrShader: ShaderProgramId | 0;
   readonly outputEncodeShader: ShaderProgramId | 0;
+  /** Single shared `POST_SCENE_COLOR_HALF_WGSL` (4-texel clamped box filter) shader program. */
   readonly halfSceneShader: ShaderProgramId | 0;
   readonly flarePrefilterShader: ShaderProgramId | 0;
   readonly flareBlurShader: ShaderProgramId | 0;
@@ -343,8 +335,28 @@ export const EMPTY_LENS_POST_HANDLES: LensPostFrameHandles = Object.freeze({
   tonemapGlareDisplayShader: 0,
 });
 
-function packChromaticBytes(lens: KernelStandardLensEffectsInput, out: Uint8Array): void {
-  const f = new Float32Array(out.buffer, out.byteOffset, 4);
+function buildPortableGlareWgsl(
+  entryPoint: string,
+  glareBinding: 3 | 4,
+  hasColorLut: boolean,
+): string {
+  let code = STANDARD_OUTPUT_V2_WGSL;
+  if (glareBinding === 3) {
+    code = code.replace(
+      /@group\(0\)\s+@binding\(3\)\s+var<uniform>\s+candidate:\s*vec4<f32>;\r?\n@group\(0\)\s+@binding\(4\)\s+var\s+secondaryImage:\s*texture_2d<f32>;/,
+      '@group(0) @binding(3) var secondaryImage: texture_2d<f32>;\n@group(0) @binding(4) var<uniform> candidate: vec4<f32>;',
+    );
+  }
+  const baseEntry = hasColorLut
+    ? STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeLutBloom
+    : STANDARD_OUTPUT_V2_ENTRY_POINTS.gradeBloom;
+  if (entryPoint !== baseEntry) {
+    code = code.replace(`@fragment fn ${baseEntry}(`, `@fragment fn ${entryPoint}(`);
+  }
+  return code;
+}
+
+function packChromaticBytes(lens: KernelStandardLensEffectsInput, f: Float32Array): void {
   const start = lens.chromaticAberrationStartOffset ?? 0;
   const intensity = lens.chromaticAberration ?? 0;
   const offset = start >= 1 ? 0 : (intensity * 0.01) / (1 - start);
@@ -354,30 +366,30 @@ function packChromaticBytes(lens: KernelStandardLensEffectsInput, out: Uint8Arra
   f[3] = 0;
 }
 
-function packLensEffectsBytes(lens: KernelStandardLensEffectsInput, out: Uint8Array): void {
-  const f = new Float32Array(out.buffer, out.byteOffset, 12);
-  const dv = new DataView(out.buffer, out.byteOffset, LENS_EFFECTS_PARAMS_BYTES);
+function packLensEffectsBytes(
+  lens: KernelStandardLensEffectsInput,
+  f: Float32Array,
+  u: Uint32Array,
+): void {
   f[0] = lens.vignetteIntensity ?? 0;
   f[1] = lens.vignetteRadius ?? 0.5;
   f[2] = lens.vignetteSoftness ?? 0.5;
   f[3] = 0;
   f[4] = lens.grainIntensity ?? 0;
   f[5] = lens.grainSize ?? 1;
-  f[6] = 0;
+  u[6] = (lens.frameIndex ?? 0) >>> 0;
   f[7] = 0;
   f[8] = lens.vignetteColor?.[0] ?? 0;
   f[9] = lens.vignetteColor?.[1] ?? 0;
   f[10] = lens.vignetteColor?.[2] ?? 0;
   f[11] = 0;
-  dv.setUint32(24, (lens.frameIndex ?? 0) >>> 0, true);
 }
 
 function packLensFlareBytes(
   flare: KernelStandardLensFlareInput,
   bloomIntensity: number,
-  out: Uint8Array,
+  f: Float32Array,
 ): void {
-  const f = new Float32Array(out.buffer, out.byteOffset, LENS_FLARE_PARAMS_BYTES / 4);
   f.fill(0);
   f[0] = flare.threshold;
   f[1] = flare.bokehSize / 100;
@@ -397,19 +409,46 @@ function packLensFlareBytes(
 export class LensPostResources {
   private readonly assets: KernelAssetApi;
   private readonly hdrFormat: GPUTextureFormat;
+  private readonly linearLdrFormat: GPUTextureFormat;
   private readonly shaders = new Map<string, ShaderProgramId>();
   private chromaticBuf: BufferId | undefined;
   private lensEffectsBuf: BufferId | undefined;
   private barrelBuf: BufferId | undefined;
   private flareBuf: BufferId | undefined;
   private readonly chromaticBytes = new Uint8Array(CHROMATIC_PARAMS_BYTES);
+  private readonly chromaticF32 = new Float32Array(
+    this.chromaticBytes.buffer,
+    this.chromaticBytes.byteOffset,
+    CHROMATIC_PARAMS_BYTES / 4,
+  );
   private readonly lensEffectsBytes = new Uint8Array(LENS_EFFECTS_PARAMS_BYTES);
+  private readonly lensEffectsF32 = new Float32Array(
+    this.lensEffectsBytes.buffer,
+    this.lensEffectsBytes.byteOffset,
+    LENS_EFFECTS_PARAMS_BYTES / 4,
+  );
+  private readonly lensEffectsU32 = new Uint32Array(
+    this.lensEffectsBytes.buffer,
+    this.lensEffectsBytes.byteOffset,
+    LENS_EFFECTS_PARAMS_BYTES / 4,
+  );
   private readonly barrelBytes = new Uint8Array(BARREL_PARAMS_BYTES);
+  private readonly barrelF32 = new Float32Array(
+    this.barrelBytes.buffer,
+    this.barrelBytes.byteOffset,
+    BARREL_PARAMS_BYTES / 4,
+  );
   private readonly flareBytes = new Uint8Array(LENS_FLARE_PARAMS_BYTES);
+  private readonly flareF32 = new Float32Array(
+    this.flareBytes.buffer,
+    this.flareBytes.byteOffset,
+    LENS_FLARE_PARAMS_BYTES / 4,
+  );
 
   constructor(assets: KernelAssetApi, hdrFormat: GPUTextureFormat) {
     this.assets = assets;
     this.hdrFormat = hdrFormat;
+    this.linearLdrFormat = hdrFormat === 'rg11b10ufloat' ? 'rgba16float' : hdrFormat;
   }
 
   private ensureShader(
@@ -443,16 +482,31 @@ export class LensPostResources {
     return res.ok ? res.value : undefined;
   }
 
-  private prepareChromatic(lens: KernelStandardLensEffectsInput | undefined): {
-    readonly shader: ShaderProgramId | 0;
-    readonly buf: BufferId | 0;
-  } {
-    if (lens === undefined || (lens.chromaticAberration ?? 0) <= 0) return { shader: 0, buf: 0 };
+  /** Compile or reuse the single shared `POST_SCENE_COLOR_HALF_WGSL` program for `hdrFormat`. */
+  ensurePostSceneColorHalfShader(
+    hdrFormat: GPUTextureFormat = this.hdrFormat,
+  ): ShaderProgramId | 0 {
+    return this.ensureShader(
+      `post-scene-color-half:${hdrFormat}`,
+      POST_SCENE_COLOR_HALF_WGSL,
+      'fs_main',
+      hdrFormat,
+    );
+  }
+
+  private prepareChromatic(
+    camera: KernelStandardCameraInput,
+    isV1: boolean,
+  ): { readonly shader: ShaderProgramId | 0; readonly buf: BufferId | 0 } {
+    const lens = camera.lensEffects;
+    if (!isV1 || lens === undefined || (lens.chromaticAberration ?? 0) <= 0) {
+      return { shader: 0, buf: 0 };
+    }
     const shader = this.ensureShader(
-      'chromatic-aberration',
+      `chromatic-aberration:${this.linearLdrFormat}`,
       WGSL_CHROMATIC_ABERRATION,
       'fs_main',
-      this.hdrFormat,
+      this.linearLdrFormat,
     );
     this.chromaticBuf = this.ensureBuffer(
       this.chromaticBuf,
@@ -460,54 +514,38 @@ export class LensPostResources {
       'standard.chromatic.params',
     );
     if (this.chromaticBuf === undefined) return { shader, buf: 0 };
-    packChromaticBytes(lens, this.chromaticBytes);
+    packChromaticBytes(lens, this.chromaticF32);
     this.assets.writeBuffer(this.chromaticBuf, 0, this.chromaticBytes);
     return { shader, buf: this.chromaticBuf };
   }
 
-  private prepareLensOutput(
+  private prepareLensEffects(
     camera: KernelStandardCameraInput,
-    outputFormat: GPUTextureFormat,
-  ): {
-    readonly lensEffectsShader: ShaderProgramId | 0;
-    readonly lensEffectsBuf: BufferId | 0;
-    readonly fxaaHdrShader: ShaderProgramId | 0;
-    readonly outputEncodeShader: ShaderProgramId | 0;
-  } {
+    isV1: boolean,
+  ): { readonly shader: ShaderProgramId | 0; readonly buf: BufferId | 0 } {
     const lens = camera.lensEffects;
-    const active =
-      lens !== undefined && ((lens.vignetteIntensity ?? 0) > 0 || (lens.grainIntensity ?? 0) > 0);
-    if (!active) {
-      return { lensEffectsShader: 0, lensEffectsBuf: 0, fxaaHdrShader: 0, outputEncodeShader: 0 };
+    if (
+      !isV1 ||
+      lens === undefined ||
+      ((lens.vignetteIntensity ?? 0) <= 0 && (lens.grainIntensity ?? 0) <= 0)
+    ) {
+      return { shader: 0, buf: 0 };
     }
-    const lensEffectsShader = this.ensureShader(
-      'lens-effects',
+    const shader = this.ensureShader(
+      `lens-effects:${this.linearLdrFormat}`,
       WGSL_LENS_EFFECTS,
       'fs_main',
-      this.hdrFormat,
+      this.linearLdrFormat,
     );
     this.lensEffectsBuf = this.ensureBuffer(
       this.lensEffectsBuf,
       LENS_EFFECTS_PARAMS_BYTES,
       'standard.lens-effects.params',
     );
-    let lensEffectsBuf: BufferId | 0 = 0;
-    if (this.lensEffectsBuf !== undefined) {
-      packLensEffectsBytes(lens, this.lensEffectsBytes);
-      this.assets.writeBuffer(this.lensEffectsBuf, 0, this.lensEffectsBytes);
-      lensEffectsBuf = this.lensEffectsBuf;
-    }
-    const fxaaHdrShader =
-      camera.fxaa === true
-        ? this.ensureShader('fxaa-hdr', WGSL_FXAA_LINEAR_HDR, 'fs_final_fxaa', this.hdrFormat)
-        : 0;
-    const outputEncodeShader = this.ensureShader(
-      `output-encode:${outputFormat}`,
-      WGSL_OUTPUT_ENCODING,
-      'fs_main',
-      outputFormat,
-    );
-    return { lensEffectsShader, lensEffectsBuf, fxaaHdrShader, outputEncodeShader };
+    if (this.lensEffectsBuf === undefined) return { shader, buf: 0 };
+    packLensEffectsBytes(lens, this.lensEffectsF32, this.lensEffectsU32);
+    this.assets.writeBuffer(this.lensEffectsBuf, 0, this.lensEffectsBytes);
+    return { shader, buf: this.lensEffectsBuf };
   }
 
   private prepareBarrel(
@@ -525,10 +563,10 @@ export class LensPostResources {
       return { shader: 0, buf: 0, outputEncodeShader: 0, fxaaHdrShader: 0 };
     }
     const shader = this.ensureShader(
-      'barrel-distortion',
+      `barrel-distortion:${this.linearLdrFormat}`,
       WGSL_BARREL_DISTORTION,
       'fs_main',
-      this.hdrFormat,
+      this.linearLdrFormat,
     );
     this.barrelBuf = this.ensureBuffer(
       this.barrelBuf,
@@ -536,22 +574,27 @@ export class LensPostResources {
       'standard.barrel.params',
     );
     const outputEncodeShader = this.ensureShader(
-      `output-encode:${outputFormat}`,
-      WGSL_OUTPUT_ENCODING,
-      'fs_main',
+      `standard-encode:${outputFormat}`,
+      STANDARD_OUTPUT_V2_WGSL,
+      STANDARD_OUTPUT_V2_ENTRY_POINTS.encode,
       outputFormat,
     );
     const fxaaHdrShader =
       camera.fxaa === true
-        ? this.ensureShader('fxaa-hdr', WGSL_FXAA_LINEAR_HDR, 'fs_final_fxaa', this.hdrFormat)
+        ? this.ensureShader(
+            `fxaa-hdr:${this.linearLdrFormat}`,
+            WGSL_FXAA_LINEAR_HDR,
+            'fs_final_fxaa',
+            this.linearLdrFormat,
+          )
         : 0;
     if (this.barrelBuf === undefined) {
       return { shader, buf: 0, outputEncodeShader, fxaaHdrShader };
     }
-    const centerX = bd?.centerX ?? 0.5;
-    const centerY = bd?.centerY ?? 0.5;
-    const radiusSquared = bd?.radiusSquared ?? 2.0;
-    new Float32Array(this.barrelBytes.buffer).set([strength, centerX, centerY, radiusSquared]);
+    this.barrelF32[0] = strength;
+    this.barrelF32[1] = bd?.centerX ?? 0.5;
+    this.barrelF32[2] = bd?.centerY ?? 0.5;
+    this.barrelF32[3] = bd?.radiusSquared ?? 2.0;
     this.assets.writeBuffer(this.barrelBuf, 0, this.barrelBytes);
     return { shader, buf: this.barrelBuf, outputEncodeShader, fxaaHdrShader };
   }
@@ -561,7 +604,6 @@ export class LensPostResources {
     outputFormat: GPUTextureFormat,
     consumerKind: LensFlareConsumerKind,
     portable: boolean,
-    useAeTex = false,
   ): Pick<
     LensPostFrameHandles,
     | 'halfSceneShader'
@@ -574,7 +616,7 @@ export class LensPostResources {
     | 'tonemapGlareDisplayShader'
   > {
     const flare = camera.lensFlare;
-    if (flare === undefined) {
+    if (flare === undefined || !Number.isFinite(flare.intensity) || flare.intensity <= 0) {
       return {
         halfSceneShader: 0,
         flarePrefilterShader: 0,
@@ -586,12 +628,7 @@ export class LensPostResources {
         tonemapGlareDisplayShader: 0,
       };
     }
-    const halfSceneShader = this.ensureShader(
-      'half-scene',
-      WGSL_HALF_SCENE_DOWNSAMPLE,
-      'fs_main',
-      this.hdrFormat,
-    );
+    const halfSceneShader = this.ensurePostSceneColorHalfShader(this.hdrFormat);
     const flarePrefilterShader = this.ensureShader(
       'lens-flare-prefilter',
       WGSL_LENS_FLARE_PREFILTER,
@@ -624,36 +661,36 @@ export class LensPostResources {
     let flareBuf: BufferId | 0 = 0;
     if (this.flareBuf !== undefined) {
       const bloomIntensity = camera.bloom?.enabled === true ? (camera.bloom.intensity ?? 0) : 0;
-      packLensFlareBytes(flare, bloomIntensity, this.flareBytes);
+      packLensFlareBytes(flare, bloomIntensity, this.flareF32);
       this.assets.writeBuffer(this.flareBuf, 0, this.flareBytes);
       flareBuf = this.flareBuf;
     }
+    const hasColorLut = (camera.colorLutTextureId ?? 0) !== 0;
+    const useCustomGlareConsumer = portable || consumerKind === 'white-balance';
     const consumer = resolveLensFlareConsumer(consumerKind, portable);
-    const hasColorLut = camera.colorLutTextureId !== undefined;
-    const lutTag = hasColorLut ? ':lut' : '';
-    const aeTag = useAeTex ? ':aetex' : '';
+    const gradeEntry = useCustomGlareConsumer
+      ? consumer.entryPoint
+      : selectStandardOutputV2EntryPoint({
+          kind: 'grade',
+          bloom: true,
+          lut: hasColorLut,
+        });
+    const glareWgsl = useCustomGlareConsumer
+      ? buildPortableGlareWgsl(consumer.entryPoint, consumer.glareBinding, hasColorLut)
+      : STANDARD_OUTPUT_V2_WGSL;
+    const keyTag = useCustomGlareConsumer
+      ? `${gradeEntry}:b${consumer.glareBinding}:${hasColorLut ? 'lut' : 'nolut'}`
+      : gradeEntry;
     const tonemapGlareLinearShader = this.ensureShader(
-      `tonemap-glare-linear:${consumer.entryPoint}:b${consumer.glareBinding}${lutTag}${aeTag}`,
-      buildTonemapGlareWgsl(
-        true,
-        consumer.entryPoint,
-        consumer.glareBinding,
-        hasColorLut,
-        useAeTex,
-      ),
-      consumer.entryPoint,
-      this.hdrFormat,
+      `standard-grade-glare-linear:${keyTag}:${this.linearLdrFormat}`,
+      glareWgsl,
+      gradeEntry,
+      this.linearLdrFormat,
     );
     const tonemapGlareDisplayShader = this.ensureShader(
-      `tonemap-glare-display:${consumer.entryPoint}:b${consumer.glareBinding}:${outputFormat}${lutTag}${aeTag}`,
-      buildTonemapGlareWgsl(
-        false,
-        consumer.entryPoint,
-        consumer.glareBinding,
-        hasColorLut,
-        useAeTex,
-      ),
-      consumer.entryPoint,
+      `standard-grade-glare-display:${keyTag}:${outputFormat}`,
+      glareWgsl,
+      gradeEntry,
       outputFormat,
     );
     return {
@@ -668,50 +705,97 @@ export class LensPostResources {
     };
   }
 
+  private hasPendingWork(
+    camera: KernelStandardCameraInput,
+    isV1: boolean,
+    needsOutputEncode: boolean,
+    needsPostSceneColorHalf: boolean,
+  ): boolean {
+    if (needsOutputEncode || needsPostSceneColorHalf) return true;
+    const barrelStrength =
+      camera.barrelDistortion?.strength ?? camera.barrelDistortionStrength ?? 0;
+    if (Math.abs(barrelStrength) > 1e-6) return true;
+    const flare = camera.lensFlare;
+    if (flare !== undefined && Number.isFinite(flare.intensity) && flare.intensity > 0) return true;
+    if (!isV1) return false;
+    const lens = camera.lensEffects;
+    return (
+      (lens?.chromaticAberration ?? 0) > 0 ||
+      (lens?.vignetteIntensity ?? 0) > 0 ||
+      (lens?.grainIntensity ?? 0) > 0
+    );
+  }
+
+  private resolveOutputEncodeShader(
+    barrelEncode: ShaderProgramId | 0,
+    needed: boolean,
+    outputFormat: GPUTextureFormat,
+  ): ShaderProgramId | 0 {
+    if (barrelEncode !== 0) return barrelEncode;
+    if (!needed) return 0;
+    return this.ensureShader(
+      `standard-encode:${outputFormat}`,
+      STANDARD_OUTPUT_V2_WGSL,
+      STANDARD_OUTPUT_V2_ENTRY_POINTS.encode,
+      outputFormat,
+    );
+  }
+
+  private resolveLinearFxaaShader(
+    barrelFxaa: ShaderProgramId | 0,
+    needed: boolean,
+  ): ShaderProgramId | 0 {
+    if (barrelFxaa !== 0) return barrelFxaa;
+    if (!needed) return 0;
+    return this.ensureShader(
+      `fxaa-hdr:${this.linearLdrFormat}`,
+      WGSL_FXAA_LINEAR_HDR,
+      'fs_final_fxaa',
+      this.linearLdrFormat,
+    );
+  }
+
   prepareFrame(
     camera: KernelStandardCameraInput,
     outputFormat: GPUTextureFormat,
     consumerKind: LensFlareConsumerKind,
     portable: boolean,
     needsOutputEncode = false,
-    useAeTex = false,
+    _useAeTex = false,
+    needsPostSceneColorHalf = false,
   ): LensPostFrameHandles {
-    const barrelStrength =
-      camera.barrelDistortion?.strength ?? camera.barrelDistortionStrength ?? 0;
-    const needEncodeOnly = needsOutputEncode === true;
-    if (
-      camera.lensEffects === undefined &&
-      camera.lensFlare === undefined &&
-      Math.abs(barrelStrength) <= 1e-6 &&
-      !needEncodeOnly
-    ) {
+    const isV1 = camera.outputContract === 'standard-output-v1' || portable === true;
+    if (!this.hasPendingWork(camera, isV1, needsOutputEncode, needsPostSceneColorHalf)) {
       return EMPTY_LENS_POST_HANDLES;
     }
-    const chrom = this.prepareChromatic(camera.lensEffects);
-    const out = this.prepareLensOutput(camera, outputFormat);
+    const chromatic = this.prepareChromatic(camera, isV1);
+    const lensEffects = this.prepareLensEffects(camera, isV1);
     const barrel = this.prepareBarrel(camera, outputFormat);
-    const flare = this.prepareFlare(camera, outputFormat, consumerKind, portable, useAeTex);
-    const encodeShader =
-      out.outputEncodeShader ||
-      barrel.outputEncodeShader ||
-      (needEncodeOnly
-        ? this.ensureShader(
-            `output-encode:${outputFormat}`,
-            WGSL_OUTPUT_ENCODING,
-            'fs_main',
-            outputFormat,
-          )
-        : 0);
+    const flare = this.prepareFlare(camera, outputFormat, consumerKind, portable);
+    const needEncode = needsOutputEncode || lensEffects.shader !== 0;
+    const encodeShader = this.resolveOutputEncodeShader(
+      barrel.outputEncodeShader,
+      needEncode,
+      outputFormat,
+    );
+    const fxaaHdrShader = this.resolveLinearFxaaShader(
+      barrel.fxaaHdrShader,
+      isV1 && camera.fxaa === true && needEncode,
+    );
+    const halfSceneShader =
+      flare.halfSceneShader ||
+      (needsPostSceneColorHalf ? this.ensurePostSceneColorHalfShader(this.hdrFormat) : 0);
     return {
-      chromaticShader: chrom.shader,
-      chromaticBuf: chrom.buf,
-      lensEffectsShader: out.lensEffectsShader,
-      lensEffectsBuf: out.lensEffectsBuf,
+      chromaticShader: chromatic.shader,
+      chromaticBuf: chromatic.buf,
+      lensEffectsShader: lensEffects.shader,
+      lensEffectsBuf: lensEffects.buf,
       barrelShader: barrel.shader,
       barrelBuf: barrel.buf,
-      fxaaHdrShader: out.fxaaHdrShader || barrel.fxaaHdrShader,
+      fxaaHdrShader,
       outputEncodeShader: encodeShader,
       ...flare,
+      halfSceneShader,
     };
   }
 
@@ -739,19 +823,98 @@ export class LensPostResources {
   }
 }
 
+/**
+ * Single shared post-temporal / post-motion-blur half-resolution scene-color downsample pass
+ * backed by `POST_SCENE_COLOR_HALF_WGSL` (4-texel `textureLoad` clamped box filter, `hdrFormat`-aware).
+ * Publishes the result onto `targets.extras['post-scene-color-half']` when `targets` is provided.
+ */
+export function addPostSceneColorHalfPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  srcHdr: KernelGraphTextureHandle,
+  hdrFormat: GPUTextureFormat,
+  surfaceWidth: number,
+  surfaceHeight: number,
+  passName = POST_SCENE_COLOR_HALF_STAGE_LABEL,
+  targets?: MutableKernelPipelineTargets,
+): Result<KernelGraphTextureHandle, KernelError> {
+  const halfW = Math.max(1, Math.ceil(surfaceWidth / 2));
+  const halfH = Math.max(1, Math.ceil(surfaceHeight / 2));
+  const dstRes = builder.createTexture(passName, {
+    format: hdrFormat,
+    width: halfW,
+    height: halfH,
+    colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+  });
+  if (!dstRes.ok) return dstRes;
+  let bg1 = 0;
+  const passRes = builder.addRasterPass(passName, {
+    reads: [srcHdr],
+    colorAttachments: [
+      { target: dstRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+    ],
+    prepare(_frame, res) {
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, srcHdr);
+      bg1 = b.finish();
+    },
+    encode(pass, frame) {
+      const shader = frame.lensPost.halfSceneShader || frame.shaders.bloomDownsampleRaster || 0;
+      if (bg1 === 0 || shader === 0) return;
+      pass.setShaderPipeline(shader, 0, 1, 0);
+      pass.setBindGroup(1, bg1 as BindingSetId);
+      pass.draw(3, 1, 0, 0);
+    },
+  });
+  if (!passRes.ok) return passRes;
+  if (targets !== undefined) {
+    targets.extras['post-scene-color-half'] = dstRes.value;
+  }
+  return ok(dstRes.value);
+}
+
+/**
+ * @deprecated Use `addPostSceneColorHalfPass` directly. Retained as a Phase 2 migration wrapper.
+ */
+export function addHalfSceneDownsamplePass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  srcHdr: KernelGraphTextureHandle,
+  hdrFormat: GPUTextureFormat,
+  surfaceWidth: number,
+  surfaceHeight: number,
+): Result<KernelGraphTextureHandle, KernelError> {
+  return addPostSceneColorHalfPass(
+    builder,
+    srcHdr,
+    hdrFormat,
+    surfaceWidth,
+    surfaceHeight,
+    'post-scene-color-half',
+  );
+}
+
+/**
+ * Emits standalone V1 `chromatic-aberration` pass ONLY when `standard-output-v1` requested it
+ * via `targets.extras[V1_CHROMATIC_MARKER_SLOT]`. Under `standard-output-v2`, remains zero-pass
+ * because chromatic aberration is fused into `standard-output-v2.wgsl` (`sampleScene`).
+ */
 export function addChromaticAberrationPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   targets: MutableKernelPipelineTargets,
   hdrFormat: GPUTextureFormat,
 ): Result<void, KernelError> {
+  if (targets.extras[V1_CHROMATIC_MARKER_SLOT] === undefined) {
+    return ok(undefined);
+  }
   const src = targets.currentColor;
+  const fmt: GPUTextureFormat = hdrFormat === 'rg11b10ufloat' ? 'rgba16float' : hdrFormat;
   const dstRes = builder.createTexture('standard-chromatic-aberration', {
-    format: hdrFormat,
+    format: fmt,
     colorDomain: COLOR_DOMAIN_LINEAR_HDR,
   });
   if (!dstRes.ok) return dstRes;
   let bg1 = 0;
   const passRes = builder.addRasterPass('chromatic-aberration', {
+    when: (frame) => !frame.compositeOnly,
     reads: [src],
     colorAttachments: [
       { target: dstRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
@@ -780,37 +943,46 @@ export function addChromaticAberrationPass(
   return ok(undefined);
 }
 
-export function addHalfSceneDownsamplePass(
+/**
+ * Emits standalone V1 `lens-effects` pass (FilmShader vignette + grain) when `emitV1Pass === true`.
+ * Under `standard-output-v2` (default `emitV1Pass === false`), remains zero-pass because vignette
+ * and grain are fused into `standard-output-v2.wgsl`.
+ */
+export function addLensEffectsPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  srcHdr: KernelGraphTextureHandle,
+  src: KernelGraphTextureHandle,
   hdrFormat: GPUTextureFormat,
-  surfaceWidth: number,
-  surfaceHeight: number,
+  emitV1Pass = false,
 ): Result<KernelGraphTextureHandle, KernelError> {
-  const halfW = Math.max(1, Math.ceil(surfaceWidth / 2));
-  const halfH = Math.max(1, Math.ceil(surfaceHeight / 2));
-  const dstRes = builder.createTexture('standard-half-scene', {
+  if (!emitV1Pass) return ok(src);
+  const dstRes = builder.createTexture('standard-lens-effects', {
     format: hdrFormat,
-    width: halfW,
-    height: halfH,
-    colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+    colorDomain: COLOR_DOMAIN_LINEAR_LDR,
   });
   if (!dstRes.ok) return dstRes;
-  let bg0 = 0;
-  const passRes = builder.addRasterPass('standard-half-scene', {
-    reads: [srcHdr],
+  let bg1 = 0;
+  const passRes = builder.addRasterPass('lens-effects', {
+    when: (frame) => !frame.compositeOnly,
+    reads: [src],
     colorAttachments: [
       { target: dstRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
     ],
     prepare(frame, res) {
+      const lp = frame.lensPost;
+      if (lp.lensEffectsShader === 0 || lp.lensEffectsBuf === 0) {
+        bg1 = 0;
+        return;
+      }
       const b = res.beginBindingSet();
-      res.bindTexture(b, 0, srcHdr);
-      b.bindSampler(1, frame.postSampler);
-      bg0 = b.finish();
+      res.bindTexture(b, 0, src);
+      b.bindBuffer(2, lp.lensEffectsBuf, 0);
+      bg1 = b.finish();
     },
     encode(pass, frame) {
-      if (bg0 === 0 || frame.lensPost.halfSceneShader === 0) return;
-      pass.drawFullscreen(frame.lensPost.halfSceneShader, bg0 as BindingSetId);
+      if (bg1 === 0 || frame.lensPost.lensEffectsShader === 0) return;
+      pass.setShaderPipeline(frame.lensPost.lensEffectsShader, 0, 1, 0);
+      pass.setBindGroup(1, bg1 as BindingSetId);
+      pass.draw(3, 1, 0, 0);
     },
   });
   return passRes.ok ? ok(dstRes.value) : passRes;
@@ -946,6 +1118,50 @@ export interface TonemapAutoExposureBinding {
   readonly candidateTexture?: KernelGraphTextureHandle | undefined;
 }
 
+export interface TonemapGlarePassOptions {
+  readonly ditherPolicy?: 0 | 1 | 2 | undefined;
+  readonly finishInGrade?: 0 | 1 | undefined;
+  readonly stripV1InlineLens?: boolean | undefined;
+  readonly preserveOutsidePixels?: boolean | undefined;
+  readonly applyViewportScissor?:
+    | ((pass: KernelGraphRasterEncoder, frame: KernelStandardPipelineFrame) => void)
+    | undefined;
+}
+
+function stampGlareParamsBytes(
+  frame: KernelStandardPipelineFrame,
+  dstBytes: Uint8Array,
+  dstF32: Float32Array,
+  dstU32: Uint32Array,
+  linearLdr: boolean,
+  options?: TonemapGlarePassOptions,
+): void {
+  const srcBytes =
+    frame.standardOutputV2GradeUboBytes ??
+    (frame.tonemapUboBytes.byteLength === dstBytes.byteLength
+      ? frame.tonemapUboBytes
+      : NEUTRAL_V2_ENCODE_BYTES);
+  if (srcBytes.byteLength === dstBytes.byteLength) {
+    dstBytes.set(srcBytes);
+  } else {
+    dstBytes.fill(0);
+    const n = Math.min(srcBytes.byteLength, dstBytes.byteLength);
+    for (let i = 0; i < n; i++) dstBytes[i] = srcBytes[i] ?? 0;
+  }
+  dstU32[37] = linearLdr ? 1 : 0;
+  if (options?.ditherPolicy !== undefined) dstU32[38] = options.ditherPolicy;
+  if (options?.finishInGrade !== undefined) dstU32[39] = options.finishInGrade;
+  if (options?.stripV1InlineLens === true) {
+    dstF32[16] = 0;
+    dstF32[17] = 0;
+    dstF32[18] = 0;
+    dstF32[24] = 0;
+    dstF32[25] = 0;
+    dstF32[26] = 0;
+    dstF32[32] = 0;
+  }
+}
+
 export function addTonemapGlarePass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   passName: string,
@@ -955,46 +1171,77 @@ export function addTonemapGlarePass(
   glareBinding: 3 | 4,
   linearLdr: boolean,
   ae?: TonemapAutoExposureBinding,
+  options?: TonemapGlarePassOptions,
 ): Result<void, KernelError> {
-  const aeTex = ae?.candidateTexture;
-  const aeBuf = aeTex === undefined ? ae?.candidateBuffer : undefined;
+  const aeBuf = ae?.candidateBuffer;
+  const candidateBinding = glareBinding === 3 ? 4 : 3;
+  const passUboBytes = new Uint8Array(NEUTRAL_V2_ENCODE_BYTES.byteLength);
+  const passUboF32 = new Float32Array(
+    passUboBytes.buffer,
+    passUboBytes.byteOffset,
+    passUboBytes.byteLength / 4,
+  );
+  const passUboU32 = new Uint32Array(
+    passUboBytes.buffer,
+    passUboBytes.byteOffset,
+    passUboBytes.byteLength / 4,
+  );
   let bg0 = 0;
+  let bg1 = 0;
   return builder.addRasterPass(passName, {
-    reads: aeTex !== undefined ? [srcHdr, glareTex, aeTex] : [srcHdr, glareTex],
+    when: (frame) => !frame.compositeOnly,
+    reads: [srcHdr, glareTex],
     ...(aeBuf !== undefined ? { bufferReads: [aeBuf] } : {}),
     colorAttachments: [
-      { target: dstTarget, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      {
+        target: dstTarget,
+        loadOp:
+          options?.preserveOutsidePixels === true
+            ? (frame) => (frame.camera.scissor !== undefined ? 'load' : 'clear')
+            : 'clear',
+        storeOp: 'store',
+        clearColor: [0, 0, 0, 1],
+      },
     ],
     prepare(frame, res) {
-      const u = res.writeUniform(frame.tonemapUboBytes);
+      stampGlareParamsBytes(frame, passUboBytes, passUboF32, passUboU32, linearLdr, options);
+      const u = res.writeUniform(passUboBytes);
       const b = res.beginBindingSet();
       res.bindTexture(b, 0, srcHdr);
       b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
-      if (glareBinding === 3) {
-        res.bindTexture(b, 3, glareTex);
+      res.bindTexture(b, glareBinding, glareTex);
+      const aeBufId = ae?.resolveCandidateBufferId?.() ?? (0 as BufferId);
+      const candidateBuf = aeBufId !== 0 ? aeBufId : frame.neutralAutoExposureCandidateBuf;
+      if (candidateBuf !== undefined && candidateBuf !== 0) {
+        b.bindBuffer(candidateBinding, candidateBuf, 0);
       } else {
-        b.bindSampler(3, frame.postSampler);
-        res.bindTexture(b, 4, glareTex);
-      }
-      if (frame.colorLutTextureId !== 0) b.bindTexture(5, frame.colorLutTextureId);
-      if (aeTex !== undefined) {
-        res.bindTexture(b, 6, aeTex);
-      } else {
-        const aeBufId = ae?.resolveCandidateBufferId?.() ?? (0 as BufferId);
-        if (aeBufId !== 0) {
-          b.bindBuffer(6, aeBufId);
-        } else {
-          const neutral = res.writeUniform(NEUTRAL_AE_CANDIDATE_BYTES);
-          b.bindUniformSlice(6, neutral.offset, neutral.length);
-        }
+        const neutral = res.writeUniform(NEUTRAL_AE_CANDIDATE_BYTES);
+        b.bindUniformSlice(candidateBinding, neutral.offset, neutral.length);
       }
       bg0 = b.finish();
+      if (frame.colorLutTextureId > 0) {
+        const lut = res.beginBindingSet();
+        lut.bindTexture(0, frame.colorLutTextureId).bindSampler(1, frame.postSampler);
+        bg1 = lut.finish();
+      } else {
+        bg1 = 0;
+      }
     },
     encode(pass, frame) {
       const shader = linearLdr
         ? frame.lensPost.tonemapGlareLinearShader
         : frame.lensPost.tonemapGlareDisplayShader;
       if (bg0 === 0 || shader === 0) return;
+      if (options?.preserveOutsidePixels === true) {
+        options.applyViewportScissor?.(pass, frame);
+      }
+      if (bg1 !== 0) {
+        pass.setShaderPipeline(shader, 0, 1, 0);
+        pass.setBindGroup(0, bg0 as BindingSetId);
+        pass.setBindGroup(1, bg1 as BindingSetId);
+        pass.draw(3, 1, 0, 0);
+        return;
+      }
       pass.drawFullscreen(shader, bg0 as BindingSetId);
     },
   });
@@ -1070,58 +1317,30 @@ export function addLinearFxaaPass(
   return passRes.ok ? ok(dstRes.value) : passRes;
 }
 
-export function addLensEffectsPass(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  src: KernelGraphTextureHandle,
-  hdrFormat: GPUTextureFormat,
-): Result<KernelGraphTextureHandle, KernelError> {
-  const dstRes = builder.createTexture('standard-lens-effects-out', {
-    format: hdrFormat,
-    colorDomain: COLOR_DOMAIN_LINEAR_LDR,
-  });
-  if (!dstRes.ok) return dstRes;
-  let bg1 = 0;
-  const passRes = builder.addRasterPass('lens-effects', {
-    reads: [src],
-    colorAttachments: [
-      { target: dstRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-    ],
-    prepare(frame, res) {
-      const lp = frame.lensPost;
-      if (lp.lensEffectsShader === 0 || lp.lensEffectsBuf === 0) {
-        bg1 = 0;
-        return;
-      }
-      const b = res.beginBindingSet();
-      res.bindTexture(b, 0, src);
-      b.bindBuffer(2, lp.lensEffectsBuf, 0);
-      bg1 = b.finish();
-    },
-    encode(pass, frame) {
-      if (bg1 === 0 || frame.lensPost.lensEffectsShader === 0) return;
-      pass.setShaderPipeline(frame.lensPost.lensEffectsShader, 0, 1, 0);
-      pass.setBindGroup(1, bg1 as BindingSetId);
-      pass.draw(3, 1, 0, 0);
-    },
-  });
-  return passRes.ok ? ok(dstRes.value) : passRes;
-}
-
+/**
+ * @deprecated Phase 2 `standard-graph.ts` routes linear-LDR encoding directly via `standard-output-v2`
+ * (`standard-encode` / `smaa-blend`). Uses `STANDARD_OUTPUT_V2_WGSL` `fs_encode` directly.
+ */
 export function addOutputEncodingPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   srcLinearLdr: KernelGraphTextureHandle,
   dstOutput: KernelGraphTextureHandle,
 ): Result<void, KernelError> {
   let bg0 = 0;
-  return builder.addRasterPass('standard-output-encoding', {
+  return builder.addRasterPass('standard-encode', {
     reads: [srcLinearLdr],
     colorAttachments: [
       { target: dstOutput, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
     ],
     prepare(frame, res) {
+      const paramsBytes =
+        frame.tonemapUboBytes.byteLength === NEUTRAL_V2_ENCODE_BYTES.byteLength
+          ? frame.tonemapUboBytes
+          : NEUTRAL_V2_ENCODE_BYTES;
+      const u = res.writeUniform(paramsBytes);
       const b = res.beginBindingSet();
       res.bindTexture(b, 0, srcLinearLdr);
-      b.bindSampler(1, frame.postSampler);
+      b.bindSampler(1, frame.postSampler).bindUniformSlice(2, u.offset, u.length);
       bg0 = b.finish();
     },
     encode(pass, frame) {

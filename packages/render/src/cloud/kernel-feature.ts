@@ -3,15 +3,21 @@
 // the passes, their resources and the frame uniform.
 //
 //   before-shadow: Beer shadow map and its 2x2 reductions, when the layer casts or uses one
-//   after-opaque:  quarter-resolution checkerboard trace -> half-resolution reconstruction with
-//                  reprojected history -> depth-aware upsample over the scene color
+//   after-opaque:  half/quarter scene depth min/max pyramid -> quarter-resolution checkerboard
+//                  trace (consuming pre-opaque atmosphere cloud sources) -> half-resolution
+//                  reconstruction with reprojected history -> in-place depth-aware resolve
 
 import {
   type BindingSetBuilder,
   type BindingSetId,
   type KernelAssetApi,
+  type KernelColorTargetDesc,
   type KernelError,
+  type KernelGraphTextureHandle,
+  type KernelGraphTextureRef,
+  type KernelPipelineTargets,
   type KernelRenderFeature,
+  type KernelRenderGraphBuilderLike,
   type KernelStandardCloudShadow,
   type KernelStandardCloudShadowSource,
   type KernelStandardPipelineFrame,
@@ -26,6 +32,7 @@ import {
   type TemporalHistorySlot,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
+import { CLOUD_SHADOW_SPATIAL_PASSES, SkyPass } from '../record/gpu-pass-timing/sky-pass-names';
 import {
   CLOUD_FRAME,
   CLOUD_FRAME_MATERIAL_VEC4S,
@@ -38,8 +45,256 @@ import {
   cloudTraceWgsl,
 } from './kernel-wgsl';
 
-export const CLOUD_KERNEL_FEATURE = 'kernel.cloud-layer';
-export const CLOUD_KERNEL_SHADOW_FEATURE = 'kernel.cloud-layer.shadow';
+export const CLOUD_KERNEL_FEATURE = 'kernel.volumetric-cloud';
+export const CLOUD_KERNEL_SHADOW_FEATURE = 'kernel.volumetric-cloud.shadow';
+const CLOUD_DEPTH_MINMAX_HALF_LABEL = 'cloud-scene-depth-minmax-half';
+
+export { CLOUD_DEPTH_MINMAX_HALF_LABEL as CLOUD_DEPTH_MINMAX_HALF_PASS };
+
+const CLOUD_DEPTH_MINMAX_QUARTER_LABEL = 'cloud-scene-depth-minmax-quarter';
+
+export { CLOUD_DEPTH_MINMAX_QUARTER_LABEL as CLOUD_DEPTH_MINMAX_QUARTER_PASS };
+
+/** Premultiplied transmittance blend for in-place `cloud-layer-resolve` (zero scene color copy). */
+export const CLOUD_IN_PLACE_RESOLVE_BLEND_STATE: GPUBlendState = Object.freeze({
+  color: Object.freeze({
+    operation: 'add' as GPUBlendOperation,
+    srcFactor: 'one' as GPUBlendFactor,
+    dstFactor: 'src-alpha' as GPUBlendFactor,
+  }),
+  alpha: Object.freeze({
+    operation: 'add' as GPUBlendOperation,
+    srcFactor: 'zero' as GPUBlendFactor,
+    dstFactor: 'one' as GPUBlendFactor,
+  }),
+});
+
+export interface StandardCloudInPlaceInput {
+  readonly depthFormat?: GPUTextureFormat | undefined;
+  readonly sampleCount?: 1 | 4 | undefined;
+  readonly samplesMotionInput?: boolean | undefined;
+  readonly transportOnly?: boolean | undefined;
+}
+
+/**
+ * Returns `true` when `cloud-layer-resolve` is transport-only (no `motion-input` sample,
+ * single-sample target, `rgba16float` cloud depth), enabling direct in-place premultiplied
+ * transmittance blending onto `currentColor` without a full-res HDR scene copy.
+ */
+export function standardCloudCompositesInPlace(input: StandardCloudInPlaceInput = {}): boolean {
+  const depthFormat = input.depthFormat ?? 'rgba16float';
+  const sampleCount = input.sampleCount ?? 1;
+  const transportOnly = input.transportOnly !== false;
+  return (
+    depthFormat === 'rgba16float' &&
+    sampleCount === 1 &&
+    transportOnly &&
+    input.samplesMotionInput !== true
+  );
+}
+
+/** Builds the half-res Reverse-Z scene depth min/max reduction shader (`(farZ = minZ, nearZ = maxZ)`). */
+export function buildCloudDepthMinMaxHalfWgsl(msaaDepth: boolean): string {
+  const depthType = msaaDepth ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
+  const dimsExpr = msaaDepth
+    ? 'vec2i(textureDimensions(opaqueDepth))'
+    : 'vec2i(textureDimensions(opaqueDepth, 0))';
+  const sampleBody = msaaDepth
+    ? `    let px = source_pixel(base, tap, last);
+    for (var s = 0; s < 4; s += 1) {
+      let z = textureLoad(opaqueDepth, px, s);
+      farZ = min(farZ, z);
+      nearZ = max(nearZ, z);
+    }`
+    : `    let z = textureLoad(opaqueDepth, source_pixel(base, tap, last), 0);
+    farZ = min(farZ, z);
+    nearZ = max(nearZ, z);`;
+  return /* wgsl */ `
+@group(0) @binding(0) var opaqueDepth: ${depthType};
+
+@vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+  let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn source_pixel(base: vec2i, tap: i32, last: vec2i) -> vec2i {
+  return min(base + vec2i(tap % 2, tap / 2), last);
+}
+
+@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec2f {
+  let base = vec2i(position.xy) * 2;
+  let last = ${dimsExpr} - vec2i(1);
+  var farZ = 1.0;
+  var nearZ = 0.0;
+  for (var tap = 0; tap < 4; tap += 1) {
+${sampleBody}
+  }
+  return vec2f(farZ, nearZ);
+}
+`;
+}
+
+/** Quarter-res Reverse-Z scene depth min/max reduction shader (`(farZ = minZ, nearZ = maxZ)`). */
+export const CLOUD_DEPTH_MINMAX_QUARTER_WGSL = /* wgsl */ `
+@group(0) @binding(1) var halfRange: texture_2d<f32>;
+
+@vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+  let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+fn source_pixel(base: vec2i, tap: i32, last: vec2i) -> vec2i {
+  return min(base + vec2i(tap % 2, tap / 2), last);
+}
+
+@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec2f {
+  let base = vec2i(position.xy) * 2;
+  let last = vec2i(textureDimensions(halfRange, 0)) - vec2i(1);
+  var farZ = 1.0;
+  var nearZ = 0.0;
+  for (var tap = 0; tap < 4; tap += 1) {
+    let z = textureLoad(halfRange, source_pixel(base, tap, last), 0).rg;
+    farZ = min(farZ, z.r);
+    nearZ = max(nearZ, z.g);
+  }
+  return vec2f(farZ, nearZ);
+}
+`;
+
+const CLOUD_TRACE_EXTRA_BINDINGS_WGSL = /* wgsl */ `
+@group(0) @binding(20) var t_depth_minmax: texture_2d<f32>;
+@group(0) @binding(21) var t_atmo_transmittance: texture_2d<f32>;
+@group(0) @binding(22) var t_atmo_distant_sky: texture_2d<f32>;
+
+fn cloud_minmax_z_to_meters(deviceZ: f32, uv: vec2f) -> f32 {
+  if deviceZ <= 0.0 { return CLOUD_UNTRACED_DEPTH_METERS; }
+  let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
+  let world = cloud.inv_view_proj * vec4f(ndc, deviceZ, 1.0);
+  return distance(world.xyz / world.w, cloud.camera.xyz);
+}
+
+fn cloud_minmax_range_meters(deviceZ: vec2f, uv: vec2f) -> vec2f {
+  let nearMeters = cloud_minmax_z_to_meters(deviceZ.g, uv);
+  let farMeters = cloud_minmax_z_to_meters(deviceZ.r, uv);
+  return min(vec2f(nearMeters, farMeters) * 0.001, vec2f(65504.0)) * 1000.0;
+}
+`;
+
+const CLOUD_PROBE_ATMO_BINDINGS_WGSL = /* wgsl */ `
+@group(0) @binding(21) var t_atmo_transmittance: texture_2d<f32>;
+@group(0) @binding(22) var t_atmo_distant_sky: texture_2d<f32>;
+`;
+
+const TRACE_4X4_LOOP_PATTERN =
+  /var range = vec2f\(CLOUD_UNTRACED_DEPTH_METERS, 0\.0\);[\s\S]*?range = vec2f\(min\(range\.x, meters\), max\(range\.y, meters\)\);\s*\}\s*\}/;
+
+function buildCloudTraceEnhancedWgsl(
+  medium: CloudKernelMedium,
+  msaaDepth: boolean,
+  programWgsl?: string,
+  programTextures?: readonly CloudKernelProgramTexture[],
+  programSamplerName?: string,
+): string {
+  const base = cloudTraceWgsl(medium, msaaDepth, programWgsl, programTextures, programSamplerName);
+  return base
+    .replace(
+      '@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;',
+      `@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;\n${CLOUD_TRACE_EXTRA_BINDINGS_WGSL}`,
+    )
+    .replace(
+      't_shadow_map, t_pattern, t_pattern)',
+      't_shadow_map, t_atmo_transmittance, t_atmo_distant_sky)',
+    )
+    .replace(
+      TRACE_4X4_LOOP_PATTERN,
+      `let mm_dims = vec2i(textureDimensions(t_depth_minmax, 0));
+  let mm_px = clamp(vec2i(cell), vec2i(0), mm_dims - vec2i(1));
+  let range = cloud_minmax_range_meters(textureLoad(t_depth_minmax, mm_px, 0).rg, uv);`,
+    );
+}
+
+function buildCloudProbeEnhancedWgsl(
+  medium: CloudKernelMedium,
+  msaaDepth: boolean,
+  programWgsl?: string,
+  programTextures?: readonly CloudKernelProgramTexture[],
+  programSamplerName?: string,
+): string {
+  const base = cloudProbeWgsl(medium, msaaDepth, programWgsl, programTextures, programSamplerName);
+  return base
+    .replace(
+      '@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;',
+      `@group(0) @binding(7) var t_shadow_map: texture_2d<f32>;\n${CLOUD_PROBE_ATMO_BINDINGS_WGSL}`,
+    )
+    .replace(
+      't_shadow_map, t_pattern, t_pattern)',
+      't_shadow_map, t_atmo_transmittance, t_atmo_distant_sky)',
+    );
+}
+
+/** Derives transport-only in-place resolve WGSL (no `t_color` read, premultiplied transmittance blend). */
+export function buildCloudComposeInPlaceWgsl(msaaDepth: boolean): string {
+  return cloudComposeWgsl(msaaDepth)
+    .replace('@group(0) @binding(2) var t_color: texture_2d<f32>;\n', '')
+    .replace(
+      /\s*let color_size = vec2i\(textureDimensions\(t_color\)\);\n\s*let pixel = clamp\(vec2i\(input\.position\.xy\), vec2i\(0\), color_size - vec2i\(1\)\);\n\s*let background = textureLoad\(t_color, pixel, 0\);/,
+      '',
+    )
+    .replace(
+      'if cloud.probe.x == 3.0 { return vec4f(vec3f(transport.a), 1.0); }',
+      'if cloud.probe.x == 3.0 { return vec4f(vec3f(transport.a), 0.0); }',
+    )
+    .replace(
+      'return vec4f(vec3f(select(0.0, 1.0, 1.0 - transport.a > 0.05)), 1.0);',
+      'return vec4f(vec3f(select(0.0, 1.0, 1.0 - transport.a > 0.05)), 0.0);',
+    )
+    .replace(
+      'return vec4f(max(cloud_compose_transport(background.rgb, transport), vec3f(0.0)), background.a);',
+      'return vec4f(max(transport.rgb, vec3f(0.0)), clamp(transport.a, 0.0, 1.0));',
+    );
+}
+
+interface CloudGraphAtmosphereSources {
+  readonly transmittance?: KernelGraphTextureHandle | undefined;
+  readonly multipleScattering?: KernelGraphTextureHandle | undefined;
+  readonly distantSkyLight?: KernelGraphTextureHandle | undefined;
+  readonly getAtmosphereGeometry?:
+    | (() => {
+        readonly planetRadiusMeters: number;
+        readonly atmosphereHeightMeters: number;
+      })
+    | undefined;
+}
+
+const DEFAULT_CLOUD_PLANET_RADIUS_METERS = 6360000;
+const DEFAULT_CLOUD_ATMOSPHERE_HEIGHT_METERS = 60000;
+
+interface CloudAtmosphereFrameState {
+  readonly hasTransmittance: boolean;
+  readonly hasDistantSky: boolean;
+  readonly planetRadiusMeters: number;
+  readonly atmosphereHeightMeters: number;
+}
+
+function readCloudGraphAtmosphereSources(
+  targets: KernelPipelineTargets,
+): CloudGraphAtmosphereSources | undefined {
+  const extras = targets.extras as Record<string, unknown> | undefined;
+  if (extras === undefined) return undefined;
+  const direct = extras.atmosphereCloudSources as Partial<CloudGraphAtmosphereSources> | undefined;
+  if (direct?.transmittance !== undefined || direct?.distantSkyLight !== undefined) {
+    return direct;
+  }
+  const bundle = extras.atmosphere as
+    | { readonly cloudSources?: CloudGraphAtmosphereSources | undefined }
+    | undefined;
+  if (bundle?.cloudSources !== undefined) return bundle.cloudSources;
+  const transmittance = targets.extras?.['atmo-lut-transmittance'];
+  const multipleScattering = targets.extras?.['atmo-lut-multiscatter'];
+  const distantSkyLight = targets.extras?.['atmo-lut-distant'];
+  if (transmittance === undefined && distantSkyLight === undefined) return undefined;
+  return { transmittance, multipleScattering, distantSkyLight };
+}
 
 /** Reference view budget; `viewSampleCountScale` multiplies it. */
 export const CLOUD_BASE_VIEW_SAMPLES = 96;
@@ -73,6 +328,13 @@ export interface CloudKernelShadowMap {
   readonly surfaceStrength: number;
   /** How much of the Beer factor the air below the layer receives; omitted means none. */
   readonly atmosphereStrength?: number | undefined;
+}
+
+/** Pre-opaque atmosphere LUT textures forwarded directly when graph extras are not used. */
+export interface CloudKernelAtmosphereSources {
+  readonly transmittance?: TextureId | undefined;
+  readonly multipleScattering?: TextureId | undefined;
+  readonly distantSkyLight?: TextureId | undefined;
 }
 
 export interface CloudKernelProgramTexture {
@@ -140,6 +402,12 @@ export interface CloudKernelLayer {
   readonly diagnosticMode: number;
   /** Output pixel inspected by diagnostic modes 1 and 2; origin top left. */
   readonly diagnosticPixel?: readonly [number, number] | undefined;
+  /** Optional pre-opaque atmosphere LUT sources for direct solar transmittance & distant skylight. */
+  readonly atmosphereSources?: CloudKernelAtmosphereSources | undefined;
+  /** Optional precomputed ground-level solar transmittance fallback when per-sample LUT lookup is off. */
+  readonly groundSolarTransmittance?: readonly [number, number, number] | undefined;
+  /** When false, uses `groundSolarTransmittance` instead of per-sample `t_atmo_transmittance` lookup. */
+  readonly perSampleTransmittance?: boolean | undefined;
   /** A change discards reconstruction history. */
   readonly historyEpoch: number;
 }
@@ -184,6 +452,18 @@ export interface CloudKernelInspection {
 export interface CloudKernelFeatureOptions {
   readonly historyPool: TemporalHistoryPool;
   readonly hdrFormat?: GPUTextureFormat | undefined;
+  /** Whether backend supports `texture_depth_multisampled_2d` (false on WebGL2). */
+  readonly supportsMsaaDepth?: boolean | undefined;
+  /** Whether backend supports WebGPU compute / `rgba32float` render targets (defaults to `supportsMsaaDepth !== false`). */
+  readonly supportsCompute?: boolean | undefined;
+  /**
+   * When `true` (default when `standardCloudCompositesInPlace` holds), `cloud-layer-resolve`
+   * blends directly onto `currentColor` (`loadOp: 'load'`, premultiplied transmittance blend)
+   * without allocating or copying a full-res HDR scene texture.
+   */
+  readonly inPlaceResolve?: boolean | undefined;
+  /** Set `true` if a caller requires `motion-input` sampling during resolve (disables in-place). */
+  readonly samplesMotionInput?: boolean | undefined;
 }
 
 export interface CloudKernelFeatureHandle {
@@ -227,7 +507,19 @@ export function createCloudKernelFeature(
 ): Result<CloudKernelFeatureHandle, KernelError> {
   const hdrFormat = options.hdrFormat ?? 'rgba16float';
   const historyPool = options.historyPool;
+  const allowMsaaDepth = options.supportsMsaaDepth !== false;
+  const supportsCompute = options.supportsCompute ?? allowMsaaDepth;
+  const probeFormat: GPUTextureFormat = supportsCompute ? 'rgba32float' : 'rgba16float';
+  const probeFormatCode =
+    probeFormat === 'rgba32float' ? TEXTURE_FORMAT_RGBA32_FLOAT : TEXTURE_FORMAT_RGBA16_FLOAT;
   const lane: GPUTextureFormat = 'rgba16float';
+  const inPlaceResolve =
+    options.inPlaceResolve ??
+    standardCloudCompositesInPlace({
+      depthFormat: lane,
+      sampleCount: 1,
+      samplesMotionInput: options.samplesMotionInput,
+    });
 
   const programs = new Map<string, ShaderProgramId>();
   const failedPrograms = new Map<string, Result<ShaderProgramId, KernelError>>();
@@ -235,6 +527,7 @@ export function createCloudKernelFeature(
     key: string,
     code: () => string,
     colorFormats: readonly GPUTextureFormat[],
+    colorTargets?: readonly KernelColorTargetDesc[],
   ): Result<ShaderProgramId, KernelError> => {
     const existing = programs.get(key);
     if (existing !== undefined) return ok(existing);
@@ -246,7 +539,7 @@ export function createCloudKernelFeature(
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
-      colorFormats,
+      ...(colorTargets !== undefined ? { colorTargets } : { colorFormats }),
       label: `${CLOUD_KERNEL_FEATURE}.${key}`,
     });
     if (registered.ok) programs.set(key, registered.value);
@@ -280,10 +573,18 @@ export function createCloudKernelFeature(
     failedPrograms.delete(`shadow.${programMediumKey}`);
     programMediumKey = undefined;
   };
+  // Register only single-sample base shaders eagerly; MSAA (`texture_depth_multisampled_2d`)
+  // variants compile lazily on 4x MSAA WebGPU frames so WebGL2 init never fails.
+  const inPlaceTargets: readonly KernelColorTargetDesc[] = [
+    { format: hdrFormat, blendState: CLOUD_IN_PLACE_RESOLVE_BLEND_STATE },
+  ];
   const fixed = [
+    program('depth-minmax-half', () => buildCloudDepthMinMaxHalfWgsl(false), ['rg16float']),
+    program('depth-minmax-quarter', () => CLOUD_DEPTH_MINMAX_QUARTER_WGSL, ['rg16float']),
     program('reconstruct', cloudReconstructWgsl, lanes),
-    program('compose', () => cloudComposeWgsl(false), [hdrFormat]),
-    program('compose.msaa', () => cloudComposeWgsl(true), [hdrFormat]),
+    inPlaceResolve
+      ? program('compose.in-place', () => buildCloudComposeInPlaceWgsl(false), [], inPlaceTargets)
+      : program('compose', () => cloudComposeWgsl(false), [hdrFormat]),
     program('shadow-filter', cloudShadowFilterWgsl, [lane]),
   ];
   const wrapSampler = assets.createSampler({
@@ -316,6 +617,8 @@ export function createCloudKernelFeature(
     return wrapSampler;
   }
   const wrap: SamplerId = wrapSampler.value;
+  const depthMinMaxHalfProgram = programs.get('depth-minmax-half') as ShaderProgramId;
+  const depthMinMaxQuarterProgram = programs.get('depth-minmax-quarter') as ShaderProgramId;
   const reconstructProgram = programs.get('reconstruct') as ShaderProgramId;
   const filterProgram = programs.get('shadow-filter') as ShaderProgramId;
 
@@ -422,8 +725,89 @@ export function createCloudKernelFeature(
     }
   };
 
+  const writeShadowMapUniform = (
+    cameraPos: readonly [number, number, number],
+    toLight: [number, number, number],
+  ): void => {
+    const map = wantsShadowMap();
+    if (map === undefined) {
+      frameData.fill(0, CLOUD_FRAME.mapOrigin, CLOUD_FRAME.skyAmbient);
+      return;
+    }
+    projectShadowMap(map, cameraPos, toLight);
+    writeVec(
+      CLOUD_FRAME.mapOrigin,
+      shadowOrigin[0],
+      shadowOrigin[1],
+      shadowOrigin[2],
+      map.extentMeters,
+    );
+    writeVec(CLOUD_FRAME.mapRight, shadowRight[0], shadowRight[1], shadowRight[2], map.depthMeters);
+    writeVec(CLOUD_FRAME.mapUp, shadowUp[0], shadowUp[1], shadowUp[2], map.biasMeters);
+    writeVec(CLOUD_FRAME.mapDirection, toLight[0], toLight[1], toLight[2], map.strength);
+    writeVec(
+      CLOUD_FRAME.mapSettings,
+      map.lighting ? 1 : 0,
+      map.cast ? 1 : 0,
+      map.mapSamples,
+      map.surfaceStrength,
+    );
+  };
+
+  const writeLightingUniform = (
+    current: CloudKernelLayer,
+    toLight: readonly [number, number, number],
+    atmoState?: CloudAtmosphereFrameState | undefined,
+  ): void => {
+    const hasDistantSky = atmoState?.hasDistantSky === true;
+    const hasTransmittance = atmoState?.hasTransmittance === true;
+    const atmosphereAvailable = hasDistantSky || hasTransmittance;
+    const perSampleTransmittance = hasTransmittance && current.perSampleTransmittance !== false;
+    const groundSolar = current.groundSolarTransmittance ?? [1, 1, 1];
+    const planetRadiusKm =
+      (atmoState?.planetRadiusMeters ?? DEFAULT_CLOUD_PLANET_RADIUS_METERS) * 0.001;
+    const atmosphereHeightKm =
+      (atmoState?.atmosphereHeightMeters ?? DEFAULT_CLOUD_ATMOSPHERE_HEIGHT_METERS) * 0.001;
+    writeVec(
+      CLOUD_FRAME.skyAmbient,
+      current.skyRadiance[0],
+      current.skyRadiance[1],
+      current.skyRadiance[2],
+      atmosphereAvailable ? 1 : 0,
+    );
+    writeVec(
+      CLOUD_FRAME.environment,
+      perSampleTransmittance ? 1 : 0,
+      current.skyLight ? 1 : 0,
+      historyUsed ? 1 : 0,
+      CLOUD_DISOCCLUSION_LIMIT_METERS,
+    );
+    writeVec(CLOUD_FRAME.sunDirection, toLight[0], toLight[1], toLight[2], 0);
+    writeVec(
+      CLOUD_FRAME.sunIlluminance,
+      current.sunIlluminance[0],
+      current.sunIlluminance[1],
+      current.sunIlluminance[2],
+      0,
+    );
+    writeVec(
+      CLOUD_FRAME.emissive,
+      current.emissivePerMeter[0],
+      current.emissivePerMeter[1],
+      current.emissivePerMeter[2],
+      0,
+    );
+    writeVec(CLOUD_FRAME.groundSolar, groundSolar[0], groundSolar[1], groundSolar[2], 0);
+    writeVec(CLOUD_FRAME.atmosphereOriginRadius, 0, 0, 0, planetRadiusKm);
+    writeVec(CLOUD_FRAME.atmosphereGeometry, atmosphereHeightKm, 0, 0, 0);
+  };
+
   /** Fills the frame uniform from the layer and this view. */
-  const fillFrame = (frame: KernelStandardPipelineFrame, current: CloudKernelLayer): void => {
+  const fillFrame = (
+    frame: KernelStandardPipelineFrame,
+    current: CloudKernelLayer,
+    atmoState?: CloudAtmosphereFrameState | undefined,
+  ): void => {
     const camera = frame.camera;
     kernelMat4Invert(camera.viewProj, inverseViewProj);
     frameData.set(inverseViewProj, CLOUD_FRAME.invViewProj);
@@ -515,64 +899,8 @@ export function createCloudKernelFeature(
     );
 
     const toLight = normalize3(current.directionToLight);
-    const map = wantsShadowMap();
-    if (map !== undefined) {
-      projectShadowMap(map, camera.position, toLight);
-      writeVec(
-        CLOUD_FRAME.mapOrigin,
-        shadowOrigin[0],
-        shadowOrigin[1],
-        shadowOrigin[2],
-        map.extentMeters,
-      );
-      writeVec(
-        CLOUD_FRAME.mapRight,
-        shadowRight[0],
-        shadowRight[1],
-        shadowRight[2],
-        map.depthMeters,
-      );
-      writeVec(CLOUD_FRAME.mapUp, shadowUp[0], shadowUp[1], shadowUp[2], map.biasMeters);
-      writeVec(CLOUD_FRAME.mapDirection, toLight[0], toLight[1], toLight[2], map.strength);
-      writeVec(
-        CLOUD_FRAME.mapSettings,
-        map.lighting ? 1 : 0,
-        map.cast ? 1 : 0,
-        map.mapSamples,
-        map.surfaceStrength,
-      );
-    } else {
-      frameData.fill(0, CLOUD_FRAME.mapOrigin, CLOUD_FRAME.skyAmbient);
-    }
-    writeVec(
-      CLOUD_FRAME.skyAmbient,
-      current.skyRadiance[0],
-      current.skyRadiance[1],
-      current.skyRadiance[2],
-      0,
-    );
-    writeVec(
-      CLOUD_FRAME.environment,
-      0,
-      current.skyLight ? 1 : 0,
-      historyUsed ? 1 : 0,
-      CLOUD_DISOCCLUSION_LIMIT_METERS,
-    );
-    writeVec(CLOUD_FRAME.sunDirection, toLight[0], toLight[1], toLight[2], 0);
-    writeVec(
-      CLOUD_FRAME.sunIlluminance,
-      current.sunIlluminance[0],
-      current.sunIlluminance[1],
-      current.sunIlluminance[2],
-      0,
-    );
-    writeVec(
-      CLOUD_FRAME.emissive,
-      current.emissivePerMeter[0],
-      current.emissivePerMeter[1],
-      current.emissivePerMeter[2],
-      0,
-    );
+    writeShadowMapUniform(camera.position, toLight);
+    writeLightingUniform(current, toLight, atmoState);
   };
 
   const bindMedium = (
@@ -621,7 +949,7 @@ export function createCloudKernelFeature(
         levels.push(imported.value);
       }
       let bindings = 0;
-      const raw = builder.addRasterPass(`${CLOUD_KERNEL_SHADOW_FEATURE}.trace`, {
+      const raw = builder.addRasterPass(SkyPass.cloudShadow, {
         colorAttachments: [
           { target: levels[0] as (typeof levels)[0], loadOp: 'clear', storeOp: 'store' },
         ],
@@ -646,7 +974,9 @@ export function createCloudKernelFeature(
       for (let level = 1; level <= CLOUD_SHADOW_MAX_SPATIAL_PASSES; level++) {
         let filterBindings = 0;
         const source = levels[level - 1] as (typeof levels)[0];
-        const filtered = builder.addRasterPass(`${CLOUD_KERNEL_SHADOW_FEATURE}.reduce${level}`, {
+        const passName =
+          CLOUD_SHADOW_SPATIAL_PASSES[level - 1] ?? `${CLOUD_KERNEL_SHADOW_FEATURE}.reduce${level}`;
+        const filtered = builder.addRasterPass(passName, {
           reads: [source],
           colorAttachments: [
             { target: levels[level] as (typeof levels)[0], loadOp: 'clear', storeOp: 'store' },
@@ -673,27 +1003,271 @@ export function createCloudKernelFeature(
     return map === undefined ? undefined : (chain as ShadowChain).levels[shadowPasses(map)];
   };
 
+  const useMsaaDepthForFrame = (
+    frame: KernelStandardPipelineFrame,
+    resolved1x: KernelGraphTextureHandle | undefined,
+  ): boolean =>
+    resolved1x === undefined &&
+    allowMsaaDepth &&
+    frame.sampleCount === 4 &&
+    frame.supportsScene4Bgl;
+
+  const installDepthMinMaxPyramid = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: KernelPipelineTargets,
+    depthView: KernelGraphTextureRef,
+    sceneScale: number,
+    resolved1x: KernelGraphTextureHandle | undefined,
+    active: () => boolean,
+  ): Result<
+    {
+      readonly half: KernelGraphTextureHandle;
+      readonly quarter: KernelGraphTextureHandle;
+      readonly quarterExtent: { readonly width: number; readonly height: number } | undefined;
+    },
+    KernelError
+  > => {
+    const extent = targets.sceneExtent;
+    let halfDesc: {
+      readonly format: 'rg16float';
+      readonly width?: number;
+      readonly height?: number;
+      readonly scale?: number;
+    };
+    let quarterDesc: {
+      readonly format: 'rg16float';
+      readonly width?: number;
+      readonly height?: number;
+      readonly scale?: number;
+    };
+    let quarterExtent: { readonly width: number; readonly height: number } | undefined;
+    if (extent !== undefined) {
+      const internalW = Math.max(1, extent.width | 0);
+      const internalH = Math.max(1, extent.height | 0);
+      const halfW = Math.max(1, Math.ceil(internalW / 2));
+      const halfH = Math.max(1, Math.ceil(internalH / 2));
+      const quarterW = Math.max(1, Math.ceil(halfW / 2));
+      const quarterH = Math.max(1, Math.ceil(halfH / 2));
+      halfDesc = { format: 'rg16float', width: halfW, height: halfH };
+      quarterDesc = { format: 'rg16float', width: quarterW, height: quarterH };
+      quarterExtent = { width: quarterW, height: quarterH };
+    } else {
+      halfDesc = { format: 'rg16float', scale: sceneScale * 0.5 };
+      quarterDesc = { format: 'rg16float', scale: sceneScale * 0.25 };
+    }
+    const half = builder.createTexture(CLOUD_DEPTH_MINMAX_HALF_LABEL, halfDesc);
+    if (!half.ok) return half;
+    const quarter = builder.createTexture(CLOUD_DEPTH_MINMAX_QUARTER_LABEL, quarterDesc);
+    if (!quarter.ok) return quarter;
+
+    let halfBindings = 0;
+    const halfPass = builder.addRasterPass(CLOUD_DEPTH_MINMAX_HALF_LABEL, {
+      reads: [depthView],
+      colorAttachments: [
+        { target: half.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      ],
+      when: active,
+      prepare: (_frame, resources) => {
+        const set = resources.beginBindingSet();
+        resources.bindTexture(set, 0, depthView);
+        halfBindings = set.finish();
+      },
+      encode: (pass, frame) => {
+        let shader = depthMinMaxHalfProgram;
+        if (useMsaaDepthForFrame(frame, resolved1x)) {
+          const msaaRes = program(
+            'depth-minmax-half.msaa',
+            () => buildCloudDepthMinMaxHalfWgsl(true),
+            ['rg16float'],
+          );
+          if (msaaRes.ok) shader = msaaRes.value;
+        }
+        pass.drawFullscreen(shader, halfBindings as BindingSetId);
+      },
+    });
+    if (!halfPass.ok) return halfPass;
+
+    let quarterBindings = 0;
+    const quarterPass = builder.addRasterPass(CLOUD_DEPTH_MINMAX_QUARTER_LABEL, {
+      reads: [half.value],
+      colorAttachments: [
+        { target: quarter.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      ],
+      when: active,
+      prepare: (_frame, resources) => {
+        const set = resources.beginBindingSet();
+        resources.bindTexture(set, 1, half.value);
+        quarterBindings = set.finish();
+      },
+      encode: (pass) => {
+        pass.drawFullscreen(depthMinMaxQuarterProgram, quarterBindings as BindingSetId);
+      },
+    });
+    if (!quarterPass.ok) return quarterPass;
+
+    targets.setExtra?.(CLOUD_DEPTH_MINMAX_HALF_LABEL, half.value);
+    targets.setExtra?.(CLOUD_DEPTH_MINMAX_QUARTER_LABEL, quarter.value);
+    return ok({ half: half.value, quarter: quarter.value, quarterExtent });
+  };
+
+  const bindCloudAtmosphereSources = (
+    set: BindingSetBuilder,
+    resources: Parameters<
+      NonNullable<
+        Parameters<
+          KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addRasterPass']
+        >[1]['prepare']
+      >
+    >[1],
+    frame: KernelStandardPipelineFrame,
+    current: CloudKernelLayer,
+    atmoSources: CloudGraphAtmosphereSources | undefined,
+  ): void => {
+    if (atmoSources?.transmittance !== undefined) {
+      resources.bindTexture(set, 21, atmoSources.transmittance);
+    } else {
+      set.bindTexture(21, current.atmosphereSources?.transmittance ?? frame.defaultWhiteTexture);
+    }
+    if (atmoSources?.distantSkyLight !== undefined) {
+      resources.bindTexture(set, 22, atmoSources.distantSkyLight);
+    } else {
+      set.bindTexture(22, current.atmosphereSources?.distantSkyLight ?? frame.defaultWhiteTexture);
+    }
+  };
+
+  const installCloudResolvePass = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: KernelPipelineTargets,
+    sourceColor: KernelGraphTextureHandle,
+    depthView: KernelGraphTextureRef,
+    writes: readonly KernelGraphTextureHandle[],
+    sceneScale: number,
+    resolved1x: KernelGraphTextureHandle | undefined,
+    active: () => boolean,
+  ): Result<void, KernelError> => {
+    let composeBindings = 0;
+    const finishResolveFrame = (frame: KernelStandardPipelineFrame) => {
+      previousViewProj.set(frame.camera.viewProj);
+      hasPreviousViewProj = true;
+      frames++;
+      phaseCounter = (lastPhase + 1) & 3;
+    };
+
+    if (inPlaceResolve) {
+      return builder.addRasterPass(SkyPass.cloudResolve, {
+        reads: [depthView, ...writes],
+        colorAttachments: [{ target: sourceColor, loadOp: 'load', storeOp: 'store' }],
+        when: active,
+        prepare: (frame, resources) => {
+          const slice = resources.writeUniform(frameBytes);
+          const set = resources.beginBindingSet();
+          set.bindUniformSlice(0, slice.offset, slice.length);
+          resources.bindTexture(set, 1, depthView);
+          for (let index = 0; index < 3; index++) {
+            resources.bindTexture(set, 3 + index, writes[index] as KernelGraphTextureHandle);
+          }
+          composeBindings = set.finish();
+          finishResolveFrame(frame);
+        },
+        encode: (pass, frame) => {
+          let shader = programs.get('compose.in-place') as ShaderProgramId;
+          if (useMsaaDepthForFrame(frame, resolved1x)) {
+            const msaaRes = program(
+              'compose.in-place.msaa',
+              () => buildCloudComposeInPlaceWgsl(true),
+              [],
+              inPlaceTargets,
+            );
+            if (msaaRes.ok) shader = msaaRes.value;
+          }
+          pass.drawFullscreen(shader, composeBindings as BindingSetId);
+        },
+      });
+    }
+
+    const output = builder.createTexture(`${CLOUD_KERNEL_FEATURE}.output`, {
+      format: hdrFormat,
+      scale: sceneScale,
+    });
+    if (!output.ok) return output;
+    const composed = builder.addRasterPass(SkyPass.cloudResolve, {
+      reads: [sourceColor, depthView, ...writes],
+      colorAttachments: [
+        { target: output.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      ],
+      when: active,
+      prepare: (frame, resources) => {
+        const slice = resources.writeUniform(frameBytes);
+        const set = resources.beginBindingSet();
+        set.bindUniformSlice(0, slice.offset, slice.length);
+        resources.bindTexture(set, 1, depthView);
+        resources.bindTexture(set, 2, sourceColor);
+        for (let index = 0; index < 3; index++) {
+          resources.bindTexture(set, 3 + index, writes[index] as KernelGraphTextureHandle);
+        }
+        composeBindings = set.finish();
+        finishResolveFrame(frame);
+      },
+      encode: (pass, frame) => {
+        let shader = programs.get('compose') as ShaderProgramId;
+        if (useMsaaDepthForFrame(frame, resolved1x)) {
+          const msaaRes = program('compose.msaa', () => cloudComposeWgsl(true), [hdrFormat]);
+          if (msaaRes.ok) shader = msaaRes.value;
+        }
+        pass.drawFullscreen(shader, composeBindings as BindingSetId);
+      },
+    });
+    if (!composed.ok) return composed;
+    targets.setCurrentColor?.(output.value);
+    return ok(undefined);
+  };
+
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: CLOUD_KERNEL_FEATURE,
     stage: 'after-opaque',
+    after: [
+      'kernel.subsurface-scatter',
+      'kernel.ssr',
+      'kernel.atmosphere-sky.aerial',
+      'kernel.opaque-fog',
+    ],
+    before: ['kernel.points-lines', 'kernel.water-advanced'],
     enabled: false,
     install(builder, targets) {
-      if (targets.sceneDepth === undefined) return ok(undefined);
+      const resolved1x = targets.resolvedDepth ?? targets.extras?.resolvedDepth;
+      const sourceDepth = resolved1x ?? targets.sceneDepth;
+      if (sourceDepth === undefined) return ok(undefined);
       const sceneScale = targets.sceneScale ?? 1;
       const traceScale = sceneScale * 0.25;
       const sourceColor = targets.currentColor ?? targets.sceneColor;
-      const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+      const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
+      const atmoSources = readCloudGraphAtmosphereSources(targets);
+      const active = () => layer !== undefined;
 
+      const minmax = installDepthMinMaxPyramid(
+        builder,
+        targets,
+        depthView,
+        sceneScale,
+        resolved1x,
+        active,
+      );
+      if (!minmax.ok) return minmax;
+
+      const quarterExtent = minmax.value.quarterExtent;
       const transient = (name: string, format: GPUTextureFormat, scale: number) =>
-        builder.createTexture(`${CLOUD_KERNEL_FEATURE}.${name}`, { format, scale });
+        builder.createTexture(
+          `${CLOUD_KERNEL_FEATURE}.${name}`,
+          quarterExtent !== undefined
+            ? { format, width: quarterExtent.width, height: quarterExtent.height }
+            : { format, scale },
+        );
       const traceFar = transient('trace-far', lane, traceScale);
       if (!traceFar.ok) return traceFar;
       const traceNear = transient('trace-near', lane, traceScale);
       if (!traceNear.ok) return traceNear;
       const traceDepth = transient('trace-depth', lane, traceScale);
       if (!traceDepth.ok) return traceDepth;
-      const output = transient('output', hdrFormat, sceneScale);
-      if (!output.ok) return output;
 
       const slots: (TemporalHistorySlot | undefined)[] = [undefined, undefined, undefined];
       const slotNames = ['far', 'near', 'depth'] as const;
@@ -701,8 +1275,15 @@ export function createCloudKernelFeature(
       const ensureSlots = (frame: KernelStandardPipelineFrame) => {
         if (slotFrame === frames) return;
         slotFrame = frames;
-        traceWidth = Math.max(1, Math.round(frame.width * traceScale));
-        traceHeight = Math.max(1, Math.round(frame.height * traceScale));
+        if (quarterExtent !== undefined) {
+          traceWidth = quarterExtent.width;
+          traceHeight = quarterExtent.height;
+        } else {
+          const internalW = Math.max(1, Math.round(frame.width * sceneScale));
+          const internalH = Math.max(1, Math.round(frame.height * sceneScale));
+          traceWidth = Math.max(1, Math.ceil(Math.max(1, Math.ceil(internalW / 2)) / 2));
+          traceHeight = Math.max(1, Math.ceil(Math.max(1, Math.ceil(internalH / 2)) / 2));
+        }
         for (let index = 0; index < 3; index++) {
           const acquired = historyPool.acquire(
             `${CLOUD_KERNEL_FEATURE}.history-${slotNames[index]}`,
@@ -730,70 +1311,148 @@ export function createCloudKernelFeature(
         reads.push(read.value);
         writes.push(write.value);
       }
-      const active = () => layer !== undefined;
+
+      const atmoExtraReads: KernelGraphTextureRef[] = [];
+      if (atmoSources?.transmittance !== undefined) atmoExtraReads.push(atmoSources.transmittance);
+      if (atmoSources?.distantSkyLight !== undefined) {
+        atmoExtraReads.push(atmoSources.distantSkyLight);
+      }
 
       let traceBindings = 0;
-      const traced = builder.addRasterPass(`${CLOUD_KERNEL_FEATURE}.trace`, {
-        reads: [depthView],
-        colorAttachments: [traceFar.value, traceNear.value, traceDepth.value].map((target) => ({
+      const traceAttachments = [traceFar.value, traceNear.value, traceDepth.value].map(
+        (target) => ({
           target,
           loadOp: 'clear' as const,
           storeOp: 'store' as const,
           clearColor: [0, 0, 0, 1] as const,
-        })),
-        when: active,
-        prepare: (frame, resources) => {
-          const current = layer as CloudKernelLayer;
-          ensureSlots(frame);
-          const valid = slots.every((slot) => slot?.historyValid === true);
-          const didReset = pendingReset || !valid;
-          if (didReset) {
-            historyResets++;
-            phaseCounter = 0;
-            const reasons = [...pendingResetReasons];
-            if (!valid && !reasons.includes('allocation')) reasons.push('allocation');
-            if (reasons.length === 0) reasons.push('initialization');
-            lastResetReasons = reasons;
-          } else {
-            lastResetReasons = [];
-          }
-          lastPhase = phaseCounter & 3;
-          historyUsed = valid && !pendingReset && hasPreviousViewProj;
-          pendingReset = false;
-          pendingResetReasons = [];
-          fillFrame(frame, current);
-          const slice = resources.writeUniform(frameBytes);
-          const set = resources.beginBindingSet();
-          set.bindUniformSlice(0, slice.offset, slice.length);
-          resources.bindTexture(set, 1, depthView);
-          bindMedium(set, 2, frame, current);
-          set.bindTexture(
-            7,
-            current.shadowMap?.lighting === true
-              ? (publishedShadowTexture() ?? frame.defaultWhiteTexture)
-              : frame.defaultWhiteTexture,
+        }),
+      );
+      const traceReads: KernelGraphTextureRef[] = [
+        depthView,
+        minmax.value.quarter,
+        ...atmoExtraReads,
+      ];
+      const prepareTracePass = (
+        frame: KernelStandardPipelineFrame,
+        resources: Parameters<
+          NonNullable<
+            Parameters<
+              KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addRasterPass']
+            >[1]['prepare']
+          >
+        >[1],
+      ) => {
+        const current = layer as CloudKernelLayer;
+        ensureSlots(frame);
+        const valid = slots.every((slot) => slot?.historyValid === true);
+        const didReset = pendingReset || !valid;
+        if (didReset) {
+          historyResets++;
+          phaseCounter = 0;
+          const reasons = [...pendingResetReasons];
+          if (!valid && !reasons.includes('allocation')) reasons.push('allocation');
+          if (reasons.length === 0) reasons.push('initialization');
+          lastResetReasons = reasons;
+        } else {
+          lastResetReasons = [];
+        }
+        lastPhase = phaseCounter & 3;
+        historyUsed = valid && !pendingReset && hasPreviousViewProj;
+        pendingReset = false;
+        pendingResetReasons = [];
+        const hasAtmoTrans =
+          atmoSources?.transmittance !== undefined ||
+          current.atmosphereSources?.transmittance !== undefined;
+        const hasAtmoDistant =
+          atmoSources?.distantSkyLight !== undefined ||
+          current.atmosphereSources?.distantSkyLight !== undefined;
+        const atmoGeom = atmoSources?.getAtmosphereGeometry?.();
+        fillFrame(frame, current, {
+          hasTransmittance: hasAtmoTrans,
+          hasDistantSky: hasAtmoDistant,
+          planetRadiusMeters: atmoGeom?.planetRadiusMeters ?? DEFAULT_CLOUD_PLANET_RADIUS_METERS,
+          atmosphereHeightMeters:
+            atmoGeom?.atmosphereHeightMeters ?? DEFAULT_CLOUD_ATMOSPHERE_HEIGHT_METERS,
+        });
+        const slice = resources.writeUniform(frameBytes);
+        const set = resources.beginBindingSet();
+        set.bindUniformSlice(0, slice.offset, slice.length);
+        resources.bindTexture(set, 1, depthView);
+        bindMedium(set, 2, frame, current);
+        set.bindTexture(
+          7,
+          current.shadowMap?.lighting === true
+            ? (publishedShadowTexture() ?? frame.defaultWhiteTexture)
+            : frame.defaultWhiteTexture,
+        );
+        bindProgramTextures(set, 8, current);
+        resources.bindTexture(set, 20, minmax.value.quarter);
+        bindCloudAtmosphereSources(set, resources, frame, current, atmoSources);
+        traceBindings = set.finish();
+      };
+      const encodeTracePass = (
+        pass: Parameters<
+          Parameters<
+            KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addRasterPass']
+          >[1]['encode']
+        >[0],
+        frame: KernelStandardPipelineFrame,
+      ) => {
+        const current = layer as CloudKernelLayer;
+        const mKey = mediumKey(current);
+        const baseKey = `trace.${mKey}`;
+        let shader = programs.get(baseKey);
+        if (useMsaaDepthForFrame(frame, resolved1x)) {
+          const wgsl = current.medium === 'program' ? current.program?.wgsl : undefined;
+          const programTextures =
+            current.medium === 'program' ? current.program?.textures : undefined;
+          const programSamplerName =
+            current.medium === 'program' ? current.program?.samplerName : undefined;
+          const msaaRes = program(
+            `${baseKey}.msaa`,
+            () =>
+              buildCloudTraceEnhancedWgsl(
+                current.medium,
+                true,
+                wgsl,
+                programTextures,
+                programSamplerName,
+              ),
+            lanes,
           );
-          bindProgramTextures(set, 8, current);
-          traceBindings = set.finish();
-        },
-        encode: (pass, frame) => {
-          const key = `trace.${mediumKey(layer as CloudKernelLayer)}${frame.sampleCount === 4 ? '.msaa' : ''}`;
-          const shader = programs.get(key);
-          if (shader !== undefined) pass.drawFullscreen(shader, traceBindings as BindingSetId);
-        },
+          if (msaaRes.ok) shader = msaaRes.value;
+        }
+        if (shader !== undefined) pass.drawFullscreen(shader, traceBindings as BindingSetId);
+      };
+      // Emit mutually-exclusive sampled vs analytic trace passes so the executed pass name
+      // reflects the active medium dynamically after `setLayer()` without freezing at `install()`.
+      const tracedSampled = builder.addRasterPass(SkyPass.cloudSampledTrace, {
+        reads: traceReads,
+        colorAttachments: traceAttachments,
+        when: () => layer !== undefined && layer.medium !== 'analytic',
+        prepare: prepareTracePass,
+        encode: encodeTracePass,
       });
-      if (!traced.ok) return traced;
+      if (!tracedSampled.ok) return tracedSampled;
+      const tracedAnalytic = builder.addRasterPass(SkyPass.cloudAnalyticTrace, {
+        reads: traceReads,
+        colorAttachments: traceAttachments,
+        when: () => layer !== undefined && layer.medium === 'analytic',
+        prepare: prepareTracePass,
+        encode: encodeTracePass,
+      });
+      if (!tracedAnalytic.ok) return tracedAnalytic;
 
       // Diagnostic modes 1 and 2: one more ray, into its own texture; the picture is untouched.
       const probeTarget = builder.importTexture(
         `${CLOUD_KERNEL_FEATURE}.probe`,
-        { format: 'rgba32float' },
+        { format: probeFormat },
         (frame) => probeTexture ?? frame.defaultWhiteTexture,
       );
       if (!probeTarget.ok) return probeTarget;
       let probeBindings = 0;
-      const probed = builder.addRasterPass(`${CLOUD_KERNEL_FEATURE}.probe`, {
-        reads: [depthView],
+      const probed = builder.addRasterPass(SkyPass.cloudProbe, {
+        reads: [depthView, ...atmoExtraReads],
         colorAttachments: [
           {
             target: probeTarget.value,
@@ -817,18 +1476,41 @@ export function createCloudKernelFeature(
               : frame.defaultWhiteTexture,
           );
           bindProgramTextures(set, 8, current);
+          bindCloudAtmosphereSources(set, resources, frame, current, atmoSources);
           probeBindings = set.finish();
         },
         encode: (pass, frame) => {
-          const key = `probe.${mediumKey(layer as CloudKernelLayer)}${frame.sampleCount === 4 ? '.msaa' : ''}`;
-          const shader = programs.get(key);
+          const current = layer as CloudKernelLayer;
+          const mKey = mediumKey(current);
+          const baseKey = `probe.${mKey}`;
+          let shader = programs.get(baseKey);
+          if (useMsaaDepthForFrame(frame, resolved1x)) {
+            const wgsl = current.medium === 'program' ? current.program?.wgsl : undefined;
+            const programTextures =
+              current.medium === 'program' ? current.program?.textures : undefined;
+            const programSamplerName =
+              current.medium === 'program' ? current.program?.samplerName : undefined;
+            const msaaRes = program(
+              `${baseKey}.msaa`,
+              () =>
+                buildCloudProbeEnhancedWgsl(
+                  current.medium,
+                  true,
+                  wgsl,
+                  programTextures,
+                  programSamplerName,
+                ),
+              [probeFormat],
+            );
+            if (msaaRes.ok) shader = msaaRes.value;
+          }
           if (shader !== undefined) pass.drawFullscreen(shader, probeBindings as BindingSetId);
         },
       });
       if (!probed.ok) return probed;
 
       let reconstructBindings = 0;
-      const reconstructed = builder.addRasterPass(`${CLOUD_KERNEL_FEATURE}.reconstruct`, {
+      const reconstructed = builder.addRasterPass(SkyPass.cloudReconstruction, {
         reads: [traceFar.value, traceNear.value, traceDepth.value, ...reads],
         colorAttachments: writes.map((target) => ({
           target,
@@ -855,38 +1537,16 @@ export function createCloudKernelFeature(
       });
       if (!reconstructed.ok) return reconstructed;
 
-      let composeBindings = 0;
-      const composed = builder.addRasterPass(`${CLOUD_KERNEL_FEATURE}.compose`, {
-        reads: [sourceColor, depthView, ...writes],
-        colorAttachments: [
-          { target: output.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-        ],
-        when: active,
-        prepare: (frame, resources) => {
-          const slice = resources.writeUniform(frameBytes);
-          const set = resources.beginBindingSet();
-          set.bindUniformSlice(0, slice.offset, slice.length);
-          resources.bindTexture(set, 1, depthView);
-          resources.bindTexture(set, 2, sourceColor);
-          for (let index = 0; index < 3; index++) {
-            resources.bindTexture(set, 3 + index, writes[index] as (typeof writes)[0]);
-          }
-          composeBindings = set.finish();
-          previousViewProj.set(frame.camera.viewProj);
-          hasPreviousViewProj = true;
-          frames++;
-          phaseCounter = (lastPhase + 1) & 3;
-        },
-        encode: (pass, frame) =>
-          pass.drawFullscreen(
-            programs.get(frame.sampleCount === 4 ? 'compose.msaa' : 'compose') as ShaderProgramId,
-            composeBindings as BindingSetId,
-          ),
-      });
-      if (!composed.ok) return composed;
-
-      targets.setCurrentColor?.(output.value);
-      return ok(undefined);
+      return installCloudResolvePass(
+        builder,
+        targets,
+        sourceColor,
+        depthView,
+        writes,
+        sceneScale,
+        resolved1x,
+        active,
+      );
     },
   };
 
@@ -934,12 +1594,8 @@ export function createCloudKernelFeature(
       const registered = [
         program(
           `trace.${key}`,
-          () => cloudTraceWgsl(medium, false, wgsl, programTextures, programSamplerName),
-          lanes,
-        ),
-        program(
-          `trace.${key}.msaa`,
-          () => cloudTraceWgsl(medium, true, wgsl, programTextures, programSamplerName),
+          () =>
+            buildCloudTraceEnhancedWgsl(medium, false, wgsl, programTextures, programSamplerName),
           lanes,
         ),
       ];
@@ -961,20 +1617,16 @@ export function createCloudKernelFeature(
         registered.push(
           program(
             `probe.${key}`,
-            () => cloudProbeWgsl(medium, false, wgsl, programTextures, programSamplerName),
-            ['rgba32float'],
-          ),
-          program(
-            `probe.${key}.msaa`,
-            () => cloudProbeWgsl(medium, true, wgsl, programTextures, programSamplerName),
-            ['rgba32float'],
+            () =>
+              buildCloudProbeEnhancedWgsl(medium, false, wgsl, programTextures, programSamplerName),
+            [probeFormat],
           ),
         );
         if (probeTexture === undefined) {
           const created = assets.createTexture({
             width: 2,
             height: 1,
-            format: TEXTURE_FORMAT_RGBA32_FLOAT,
+            format: probeFormatCode,
             usage: GPU_TEX_COPY_SRC | GPU_TEX_TEXTURE_BINDING | GPU_TEX_RENDER_ATTACHMENT,
             label: `${CLOUD_KERNEL_FEATURE}.probe`,
           });

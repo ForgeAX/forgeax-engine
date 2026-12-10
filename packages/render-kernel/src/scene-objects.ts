@@ -33,6 +33,8 @@ export interface KernelSceneObjectInput {
   /** Optional mobility hint (`'static'` admits the caster to the persistent static shadow layer). */
   readonly mobility?: 'static' | 'dynamic' | undefined;
   readonly lodFade?: number | undefined;
+  /** Optional unsigned 16-bit render-order priority (`[0, 65535]`, defaults to `entityId & 0xffff`). */
+  readonly renderOrder?: number | undefined;
 }
 
 export function sceneObjectFlags(
@@ -101,6 +103,7 @@ type SceneObjectRecord = {
     'submeshCount'
   >]: Required<UpsertObjectInput>[K];
 } & KernelSceneMatrixSlot<Float32Array> & {
+    entityId: number;
     meshKey: string | number;
     materialKey: string | number;
     stamp: number;
@@ -136,6 +139,20 @@ function copyWorldIfChanged(row: SceneTransformRow, src: ArrayLike<number>): boo
 /** Tracks the admitted entity rows for both full and incremental kernel scene publication. */
 // Source ids below this bound are also indexed by position; larger ids stay in the Map only.
 const DENSE_ROW_LIMIT = 1 << 20;
+
+function sameOrderAndSubmesh(
+  row: SceneObjectRecord,
+  entityOrder: number,
+  submeshStart: number,
+): boolean {
+  return row.entityOrder === entityOrder && row.submeshStart === submeshStart;
+}
+
+function resolveSceneObjectEntityOrder(obj: KernelSceneObjectInput): number {
+  return obj.renderOrder !== undefined
+    ? Math.max(0, Math.min(65535, Math.trunc(obj.renderOrder)))
+    : obj.entityId & 0xffff;
+}
 
 export class KernelSceneObjects {
   readonly rows = new Map<number, SceneObjectRecord>();
@@ -229,6 +246,7 @@ export class KernelSceneObjects {
     const { entityId, meshKey, materialKey } = obj;
     const submeshStart = obj.submeshIndex ?? 0;
     const layerMask = (obj.layerMask ?? 0xffff_ffff) >>> 0;
+    const entityOrder = resolveSceneObjectEntityOrder(obj);
     let row = this.rows.get(entityId);
     if (row === undefined) {
       const effectiveFlags =
@@ -246,7 +264,8 @@ export class KernelSceneObjects {
         materialKey,
         localBoundsMin: bounds.boundsMin,
         localBoundsMax: bounds.boundsMax,
-        entityOrder: entityId,
+        entityId,
+        entityOrder,
         submeshStart,
         layerMask,
         objFlags: effectiveFlags,
@@ -293,7 +312,7 @@ export class KernelSceneObjects {
       row.queue !== queue ||
       row.objFlags !== effectiveFlags ||
       row.skinSlot !== skinSlot ||
-      row.submeshStart !== submeshStart ||
+      !sameOrderAndSubmesh(row, entityOrder, submeshStart) ||
       row.layerMask !== layerMask ||
       row.skinned !== skinned;
     const nowShadowCaster = (effectiveFlags & VISIBLE_SHADOW_CASTER) === VISIBLE_SHADOW_CASTER;
@@ -310,6 +329,7 @@ export class KernelSceneObjects {
       row.materialId = materialId;
       row.submeshStart = submeshStart;
       row.layerMask = layerMask;
+      row.entityOrder = entityOrder;
       row.objFlags = effectiveFlags;
       row.queue = queue;
       row.skinSlot = skinSlot;
@@ -459,7 +479,7 @@ export class KernelSceneObjects {
   finishSnapshot(): void {
     if (this.seen === this.rows.size) return;
     for (const row of this.rows.values()) {
-      if (row.stamp !== this.stamp) this.remove(row.entityOrder);
+      if (row.stamp !== this.stamp) this.remove(row.entityId);
     }
   }
 

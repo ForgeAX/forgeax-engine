@@ -14,7 +14,10 @@ import {
   type KernelStandardPipelineFrame,
   kernelMat4Perspective,
   type LightShaftsRuntimeParams,
+  type OitCompositeState,
   ok,
+  resolveOitWeightFormat,
+  type ShaderProgramId,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
@@ -123,14 +126,33 @@ describe('Wave M2B-4 unit parity (MSAA, LightShafts, ShadowTarget, EditorAssista
       surfaceCloudShadow: true,
       enableSubsurfaceScatter: () =>
         ok({ feature: dummyFeature('s'), featureName: 's', setParams() {}, dispose() {} }),
-      enableOit: () =>
-        ok({
+      enableOit: (options) => {
+        const hdrFormat = options?.hdrFormat ?? 'rgba16float';
+        const r16floatRenderable = options?.r16floatRenderable ?? true;
+        let oitState: OitCompositeState = {
+          enabled: options?.enabled ?? false,
+          eligibleCount: 0,
+          r16floatRenderable,
+          hdrFormat,
+        };
+        return ok({
           feature: dummyFeature('o'),
           featureName: 'o',
-          setTriangles() {},
-          clear() {},
+          compositeShader: 1 as ShaderProgramId,
+          weightFormat: resolveOitWeightFormat(r16floatRenderable),
+          hdrFormat,
+          setState(next) {
+            oitState = { ...next };
+          },
+          getState() {
+            return Object.freeze({ ...oitState });
+          },
+          clear() {
+            oitState = { ...oitState, enabled: false, eligibleCount: 0 };
+          },
           dispose() {},
-        }),
+        });
+      },
       enableStereoComposite: () =>
         ok({ feature: dummyFeature('st'), featureName: 'st', setParams() {}, dispose() {} }),
       enableLightShafts: () =>
@@ -235,7 +257,7 @@ describe('Wave M2B-4 unit parity (MSAA, LightShafts, ShadowTarget, EditorAssista
     const targetEntity = world.spawn({ component: Transform, data: {} }).unwrap();
     const ea = editorAssistance(world);
     ea.configure({ enabled: true }).unwrap();
-    ea.contribute('test-gizmo', [
+    ea.contribute({ id: 'test-gizmo' }, [
       {
         kind: 'line',
         start: [-0.5, 0, 0],

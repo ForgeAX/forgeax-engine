@@ -93,6 +93,11 @@ export const DRAW_FLAG_OCCLUSION_CANDIDATES = 1 << 6;
  * indirectly, with instance counts and rows that a GPU pass must fill in the same frame.
  */
 export const DRAW_FLAG_OCCLUSION_INDIRECT = 1 << 7;
+/**
+ * Depth buffer is already prepass-seeded: disables depth writes for depth-writing materials
+ * and promotes EZPMM (`RENDER_STATE_SEEDED_EQUAL`) materials to `RENDER_STATE_DEPTH_EQUAL`.
+ */
+export const DRAW_FLAG_SEEDED_DEPTH = 1 << 8;
 
 export const BINDING_KIND_TEXTURE = 0;
 export const BINDING_KIND_DYNAMIC_TEXTURE = 1;
@@ -118,6 +123,17 @@ export const BINDING_TEX_ASPECT_2D_ARRAY = 3;
 export const BINDING_TEX_SUBRESOURCE_FLAG = 1 << 30;
 export const COPY_TEX_TO_BUFFER_FLAG = 0x8000_0000;
 export const BINDING_TEX_CUBE_VIEW_FLAG = 0x8000_0000;
+
+/** Canonical `extraBindings` texture slot assignments for `LAYOUT_FAMILY_SCENE_4BGL` Group 2 overrides. */
+export const SCENE_EXTRA_SLOT_SHADOW_CSM = 0;
+export const SCENE_EXTRA_SLOT_ENV = 1;
+export const SCENE_EXTRA_SLOT_BACKDROP = 2;
+export const SCENE_EXTRA_SLOT_HZB = 3;
+export const SCENE_EXTRA_SLOT_SSR_HISTORY = 4;
+export const SCENE_EXTRA_SLOT_SSAO_MASK = 5;
+export const SCENE_EXTRA_SLOT_SHADOW_SPOT = 6;
+export const SCENE_EXTRA_SLOT_SHADOW_POINT = 7;
+export const SCENE_EXTRA_SLOT_PLANAR_REFLECTION = 8;
 
 export interface KernelTextureViewSubresource {
   readonly baseMipLevel?: number;
@@ -262,6 +278,32 @@ export class BindingSetBuilder {
     subresource?: KernelTextureViewSubresource,
   ): this {
     return this.push(slot, BINDING_KIND_TEXTURE, tex, packTextureBindingSubresource(subresource));
+  }
+
+  /** Binds per-pass CSM/Spot/Point shadow array overrides onto `LAYOUT_FAMILY_SCENE_4BGL` `extraBindings`. */
+  bindSceneShadowArrays(
+    csmTexId: TextureOrTempId | 0,
+    spotTexId: TextureOrTempId | 0 = 0,
+    pointTexId: TextureOrTempId | 0 = 0,
+  ): this {
+    if (csmTexId !== 0) {
+      this.bindTextureView(SCENE_EXTRA_SLOT_SHADOW_CSM, csmTexId, { dimension: '2d-array' });
+    }
+    if (spotTexId !== 0) {
+      this.bindTextureView(SCENE_EXTRA_SLOT_SHADOW_SPOT, spotTexId, { dimension: '2d-array' });
+    }
+    if (pointTexId !== 0) {
+      this.bindTextureView(SCENE_EXTRA_SLOT_SHADOW_POINT, pointTexId, { dimension: 'cube-array' });
+    }
+    return this;
+  }
+
+  /** Binds a per-pass inline planar reflection texture override onto `extraBindings` slot 8. */
+  bindScenePlanarReflection(reflectionTexId: TextureOrTempId | 0): this {
+    if (reflectionTexId !== 0) {
+      this.bindTexture(SCENE_EXTRA_SLOT_PLANAR_REFLECTION, reflectionTexId);
+    }
+    return this;
   }
 
   bindDynamicTexture(slot: number, tex: number): this {

@@ -43,7 +43,7 @@ const LUMEN_PASS_PREFIX = `${LUMEN_HWRT_FEATURE_IDENTITY}.`;
 
 function readSupportsSceneAccel(kernel: RenderKernelExecutionTarget): boolean | undefined {
   const flag = kernel.supportsSceneAccel;
-  if (typeof flag === 'function') return flag();
+  if (typeof flag === 'function') return flag.call(kernel);
   return flag;
 }
 

@@ -28,22 +28,43 @@ const SHADOW_MAP_SIZE = 128;
 interface DepthWork {
   readonly pipeline: {
     readonly descriptor: unknown;
-    readonly shaders: readonly { readonly stage: string; readonly entryPoint: string }[];
+    readonly shaders: readonly {
+      readonly stage: string;
+      readonly entryPoint: string;
+      readonly source?: string | undefined;
+    }[];
   };
+}
+
+function findMaskedDepthPrepassWork(works: readonly DepthWork[]): DepthWork | undefined {
+  return works.find((work) =>
+    work.pipeline.shaders.some(
+      (shader) =>
+        shader.stage === 'fragment' &&
+        (shader.entryPoint === 'fs_ao_input' || shader.entryPoint === 'fs_depth_masked'),
+    ),
+  );
 }
 
 // A masked draw over the Forward prepass tests `equal` against the seeded
 // depth, so the depth convention comes from the prepass that wrote it.
 function seededDepthIsReverse(works: readonly DepthWork[], color: DepthWork): boolean {
-  const writer =
-    works.find((work) =>
-      work.pipeline.shaders.some(
-        (shader) =>
-          shader.stage === 'fragment' &&
-          (shader.entryPoint === 'fs_ao_input' || shader.entryPoint === 'fs_depth_masked'),
-      ),
-    ) ?? color;
+  const writer = findMaskedDepthPrepassWork(works) ?? color;
   return JSON.stringify(writer.pipeline.descriptor).includes('greater');
+}
+
+// Under EZPMM, the seeded masked prepass evaluates `alphaHash` discard while
+// the equal-depth color pass switches to non-discard `fs_opaque`.
+function hasAlphaHashCoverageWork(works: readonly DepthWork[], color: DepthWork): boolean {
+  const depthPrepass = findMaskedDepthPrepassWork(works);
+  const colorUsesEzpmm =
+    depthPrepass !== undefined &&
+    color.pipeline.shaders.some(
+      (shader) => shader.stage === 'fragment' && shader.entryPoint === 'fs_opaque',
+    ) &&
+    JSON.stringify(color.pipeline.descriptor).includes('"depthCompare":"equal"');
+  const coverageWork = colorUsesEzpmm ? depthPrepass : color;
+  return coverageWork.pipeline.shaders.some((shader) => shader.source?.includes('alphaHash'));
 }
 
 function alphaShadowEvidence(shadowAttachment: ReplayReadbackResult, reverse: boolean) {
@@ -316,9 +337,7 @@ it.each(
         const color = geometry.find((work) => work.attachments?.colorViewHandleIds.length !== 0);
         if (color === undefined) throw new Error('Missing recorded color draw');
         expect(JSON.stringify(color.pipeline.descriptor)).toContain('depthWriteEnabled');
-        expect(color.pipeline.shaders.some((shader) => shader.source?.includes('alphaHash'))).toBe(
-          true,
-        );
+        expect(hasAlphaHashCoverageWork(model.works, color)).toBe(true);
         const shadow = model.works.find((work) =>
           work.pipeline.shaders.some(
             (shader) =>

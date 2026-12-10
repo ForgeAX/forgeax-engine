@@ -4,6 +4,7 @@ import type {
   BufferId,
   KernelDepthStencilDesc,
   KernelStandardMaterialCustomBinding,
+  KernelStandardMaterialInput,
   MaterialId,
   SamplerId,
   TextureId,
@@ -21,7 +22,11 @@ import {
 } from 'three/src/Three.Core.js';
 import { resolveThreeMaterialBlend, resolveThreeMaterialStencil } from './direct-material-blend';
 import type { DirectNodeSurfacePlan } from './direct-node-surface';
-import { type DirectTextureEntry, packTextureUvTransform } from './direct-texture-packing';
+import {
+  type DirectTextureEntry,
+  packTextureUvTransform,
+  type ResolvedDirectEnvCubemap,
+} from './direct-texture-packing';
 
 const tempColor = new Color();
 
@@ -100,6 +105,9 @@ export interface ExtractedMaterialProps {
   depthStencil?: KernelDepthStencilDesc | undefined;
   depthWrite: boolean;
   depthTest: boolean;
+  depthBias?: number | undefined;
+  depthBiasSlopeScale?: number | undefined;
+  depthBiasClamp?: number | undefined;
   baseColor: [number, number, number, number];
   emissive: [number, number, number];
   roughness: number;
@@ -156,13 +164,18 @@ function resolveMaterialCullMode(
   return back !== mirrored ? 'front' : 'back';
 }
 
-function resolveMaterialShadowCullMode(
+/**
+ * Unified Three.js shadow-caster sidedness policy (#4869):
+ * - Native ECS casters preserve authored culling for contact depth; Three.js owns its own default
+ *   independently: `shadowSide == null` reverses single-sided culling (`FrontSide <-> BackSide`)
+ *   while preserving `DoubleSide`, and an explicit `shadowSide` overrides that default.
+ */
+export function resolveMaterialShadowCullMode(
   material: Material,
   mirrored = false,
 ): 'back' | 'front' | 'none' {
-  const sSide = material.shadowSide;
+  const sSide = material.shadowSide ?? null;
   if (sSide === DoubleSide || (sSide === null && material.side === DoubleSide)) return 'none';
-  // Three.js default (shadowSide === null) flips FrontSide <-> BackSide to prevent shadow acne.
   const drawBack = sSide !== null ? sSide === BackSide : material.side !== BackSide;
   return drawBack !== mirrored ? 'front' : 'back';
 }
@@ -233,6 +246,63 @@ export function isTwoPassDoubleSideTransparentMaterial(material: Material): bool
   return material.transparent === true || blend.usesBlending || (m.transmission ?? 0) > 0;
 }
 
+function resolveMaterialDepthBiasUnits(material: Material): number | undefined {
+  if (material.polygonOffset !== true) return undefined;
+  // Three.js polygonOffset follows Standard-Z; Reverse-Z negates hardware depthBias.
+  const raw = Number.isFinite(material.polygonOffsetUnits)
+    ? Math.round(material.polygonOffsetUnits)
+    : 0;
+  return raw !== 0 ? -raw : undefined;
+}
+
+function resolveMaterialDepthBiasSlopeScale(material: Material): number | undefined {
+  if (material.polygonOffset !== true) return undefined;
+  // Three.js polygonOffset follows Standard-Z; Reverse-Z negates hardware slope scale.
+  const raw = Number.isFinite(material.polygonOffsetFactor) ? material.polygonOffsetFactor : 0;
+  return raw !== 0 ? -raw : undefined;
+}
+
+function formatStencilKeyWithBias(
+  stencilKey: string,
+  stencilWrite: boolean,
+  depthBias: number | undefined,
+  depthBiasSlopeScale: number | undefined,
+): string {
+  if (!stencilWrite || (depthBias === undefined && depthBiasSlopeScale === undefined)) {
+    return stencilKey;
+  }
+  return `${stencilKey}:db:${depthBias ?? 0}:${depthBiasSlopeScale ?? 0}`;
+}
+
+function applyDepthBiasToDepthStencil(
+  depthStencil: KernelDepthStencilDesc | undefined,
+  depthBias: number | undefined,
+  depthBiasSlopeScale: number | undefined,
+): KernelDepthStencilDesc | undefined {
+  if (depthStencil === undefined) return undefined;
+  if (depthBias === undefined && depthBiasSlopeScale === undefined) return depthStencil;
+  return {
+    ...depthStencil,
+    ...(depthBias === undefined ? {} : { depthBias }),
+    ...(depthBiasSlopeScale === undefined ? {} : { depthBiasSlopeScale }),
+  };
+}
+
+function isMaterialDoubleSided(
+  material: Material,
+  m: ThreeMaterialLike,
+  cullOverride: 'back' | 'front' | undefined,
+): boolean {
+  if (cullOverride !== undefined) return false;
+  return (
+    material.side === DoubleSide ||
+    m.isSpriteMaterial === true ||
+    m.isLineBasicMaterial === true ||
+    m.isLineDashedMaterial === true ||
+    m.isPointsMaterial === true
+  );
+}
+
 function extractMaterialStateFlags(
   material: Material,
   m: ThreeMaterialLike,
@@ -241,6 +311,19 @@ function extractMaterialStateFlags(
 ) {
   const blend = resolveThreeMaterialBlend(material);
   const stencil = resolveThreeMaterialStencil(material);
+  const depthBias = resolveMaterialDepthBiasUnits(material);
+  const depthBiasSlopeScale = resolveMaterialDepthBiasSlopeScale(material);
+  const depthStencil = applyDepthBiasToDepthStencil(
+    stencil.depthStencil,
+    depthBias,
+    depthBiasSlopeScale,
+  );
+  const stencilKey = formatStencilKeyWithBias(
+    stencil.stencilKey,
+    stencil.stencilWrite,
+    depthBias,
+    depthBiasSlopeScale,
+  );
   const additive = material.blending === AdditiveBlending;
   const transmission = m.transmission ?? 0;
   const transparent = material.transparent === true || blend.usesBlending || transmission > 0;
@@ -248,13 +331,7 @@ function extractMaterialStateFlags(
   const masked = !transparent && alphaCutoff > 0;
   const isNormalMaterial = m.isMeshNormalMaterial === true || m.isMeshNormalNodeMaterial === true;
   const unlit = isMaterialUnlit(m) || isNormalMaterial;
-  const doubleSided =
-    cullOverride === undefined &&
-    (material.side === DoubleSide ||
-      m.isSpriteMaterial === true ||
-      m.isLineBasicMaterial === true ||
-      m.isLineDashedMaterial === true ||
-      m.isPointsMaterial === true);
+  const doubleSided = isMaterialDoubleSided(material, m, cullOverride);
   return {
     alphaCutoff,
     transparent,
@@ -280,10 +357,12 @@ function extractMaterialStateFlags(
     colorWrite: material.colorWrite !== false,
     stencilWrite: stencil.stencilWrite,
     stencilRef: stencil.stencilRef,
-    stencilKey: stencil.stencilKey,
-    ...(stencil.depthStencil === undefined ? {} : { depthStencil: stencil.depthStencil }),
+    stencilKey,
+    ...(depthStencil === undefined ? {} : { depthStencil }),
     depthWrite: material.depthWrite,
     depthTest: material.depthTest,
+    ...(depthBias === undefined ? {} : { depthBias }),
+    ...(depthBiasSlopeScale === undefined ? {} : { depthBiasSlopeScale }),
   };
 }
 
@@ -543,19 +622,15 @@ function existingMaterialRasterStateMatches(
     existing.skinned !== skinned ||
     existing.depthWrite !== m.depthWrite ||
     existing.depthTest !== m.depthTest ||
+    existing.depthBias !== resolveMaterialDepthBiasUnits(m) ||
+    existing.depthBiasSlopeScale !== resolveMaterialDepthBiasSlopeScale(m) ||
     existing.alphaToCoverage !== (m.alphaToCoverage === true) ||
     existing.colorWrite !== (m.colorWrite !== false) ||
     existing.mirroredFrontFace !== mirrored
   ) {
     return false;
   }
-  const doubleSided =
-    cullOverride === undefined &&
-    (m.side === DoubleSide ||
-      m.isSpriteMaterial === true ||
-      m.isLineBasicMaterial === true ||
-      m.isLineDashedMaterial === true ||
-      m.isPointsMaterial === true);
+  const doubleSided = isMaterialDoubleSided(m, m, cullOverride);
   return (
     existing.doubleSided === doubleSided &&
     existing.cullMode === resolveMaterialCullMode(m, doubleSided, mirrored, cullOverride) &&
@@ -615,7 +690,13 @@ function existingMaterialStencilStateMatches(
   return (
     existing.stencilWrite === stencil.stencilWrite &&
     existing.stencilRef === stencil.stencilRef &&
-    existing.stencilKey === stencil.stencilKey
+    existing.stencilKey ===
+      formatStencilKeyWithBias(
+        stencil.stencilKey,
+        stencil.stencilWrite,
+        existing.depthBias,
+        existing.depthBiasSlopeScale,
+      )
   );
 }
 
@@ -771,6 +852,57 @@ function existingMaterialSpecularAndNormalScalarsMatch(
   const nsY = m.normalScale?.y ?? nsX;
   if (existing.normalScale !== nsX || existing.normalScaleY !== nsY) return false;
   return existing.envMapIntensity === resolveEffectiveEnvMapIntensity(m);
+}
+
+export function packAlphaMapUvParams(alphaMap: Texture | undefined): Float32Array {
+  const extraParams = new Float32Array(8);
+  packTextureUvTransform(alphaMap, extraParams, 1);
+  return extraParams;
+}
+
+export function packMaterialExtExtraParams(
+  envCube: ResolvedDirectEnvCubemap | undefined,
+  specMap: Texture | undefined,
+  hasSpecTex: boolean,
+  aoMap: Texture | null | undefined,
+  specScalar: number,
+  hasCustomAoUv: boolean,
+): Float32Array {
+  const extraParams = new Float32Array(hasCustomAoUv ? 20 : hasSpecTex ? 12 : 4);
+  extraParams[0] = envCube !== undefined ? 1.0 : 0.0;
+  extraParams[1] = envCube !== undefined ? Math.max(0, envCube.mipCount - 1) : 0.0;
+  extraParams[2] = envCube?.prefiltered ? 1.0 : 0.0;
+  extraParams[3] = specScalar;
+  if (hasSpecTex) {
+    packTextureUvTransform(specMap, extraParams, 4);
+  }
+  if (hasCustomAoUv) {
+    packTextureUvTransform(aoMap, extraParams, 12);
+  }
+  return extraParams;
+}
+
+export function applyMaterialRasterOverridesToKernelInput(
+  base: KernelStandardMaterialInput,
+  props: ExtractedMaterialProps,
+): KernelStandardMaterialInput {
+  if (
+    props.depthBias === undefined &&
+    props.depthBiasSlopeScale === undefined &&
+    props.depthBiasClamp === undefined &&
+    !props.stencilWrite
+  ) {
+    return base;
+  }
+  return {
+    ...base,
+    ...(props.depthBias === undefined ? {} : { depthBias: props.depthBias }),
+    ...(props.depthBiasSlopeScale === undefined
+      ? {}
+      : { depthBiasSlopeScale: props.depthBiasSlopeScale }),
+    ...(props.depthBiasClamp === undefined ? {} : { depthBiasClamp: props.depthBiasClamp }),
+    ...(props.stencilWrite ? { stencilRef: props.stencilRef } : {}),
+  };
 }
 
 export function existingMaterialScalarsMatch(

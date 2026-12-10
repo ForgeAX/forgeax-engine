@@ -3,6 +3,11 @@
 // through the shared octahedral + Chebyshev moment probe field sampler, with optional
 // half-resolution joint depth+normal bilateral upsampling and exact diffuse Sky SH
 // replacement composited additively onto the HDR scene target.
+// - Upfront `supportsCompute` gate: skips compute/storage allocations and dispatches cleanly
+//   on WebGL2 (`supportsCompute: false`).
+// - Supports full `rg32uint` deferred GBuffer, Wave A compact `r32uint` GBuffer (`gbuffer-a/b/c`),
+//   and float forward GBuffer normal/roughness decoding.
+// - Runs BEFORE `kernel.subsurface-scatter` and `kernel.tsr-opaque` in `after-opaque`.
 
 import { STANDARD_GBUFFER_WGSL } from '@forgeax/engine-shader';
 import type { KernelAssetApi } from '../../contract.js';
@@ -10,6 +15,7 @@ import { type KernelError, ok, type Result } from '../../errors.js';
 import type {
   KernelGraphTextureHandle,
   KernelGraphTextureViewHandle,
+  KernelPipelineTargets,
   KernelRenderFeature,
   KernelRenderFeatureStage,
 } from '../../graph/types.js';
@@ -19,6 +25,7 @@ import { KERNEL_WGSL_IBL_ENERGY_COMP } from '../shared-shaders.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 
 export type BakedFieldResolution = 'full' | 'half';
+export type BakedFieldGBufferMode = 'float' | 'packed-full' | 'packed-compact';
 
 export interface BakedFieldVolumeUpload {
   readonly guid: string;
@@ -36,10 +43,16 @@ export interface BakedFieldKernelFeatureOptions {
   readonly name?: string | undefined;
   readonly stage?: KernelRenderFeatureStage | undefined;
   readonly hdrFormat?: GPUTextureFormat | undefined;
+  /** Whether backend supports GPU compute + storage buffers (default `true`; false on WebGL2). */
+  readonly supportsCompute?: boolean | undefined;
+  /** Explicit override for Wave A compact `r32uint` GBuffer decoding (auto-detected from texture format). */
+  readonly compactGBuffer?: boolean | undefined;
 }
 
 export interface BakedFieldKernelFeatureHandle {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
+  readonly supportsCompute: boolean;
+  isSupported(): boolean;
   setVolume(
     volume: BakedFieldVolumeUpload | undefined,
   ): Result<{ readonly bytes: number }, KernelError>;
@@ -378,20 +391,49 @@ fn sampleIrradianceField(position: vec3<f32>, normal: vec3<f32>, viewDir: vec3<f
 }
 `;
 
-function buildBakedFieldGatherWgsl(packed: boolean): string {
-  const normalDecl = packed
-    ? `${KERNEL_WGSL_STANDARD_GBUFFER}\n@group(0) @binding(6) var gbufferNormalPacked: texture_2d<u32>;`
-    : '@group(0) @binding(6) var gbufferNormal: texture_2d<f32>;';
-  const decodeNormal = packed
-    ? `  let packedN = textureLoad(gbufferNormalPacked, vec2<i32>(pixel), 0).rg;
-  if (!(depth > 0.0 && depth <= 1.0) || !standardGBufferValid(packedN)) { return; }
-  let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
-  let normal = decodeStandardGBufferNormal(packedN).xyz;`
-    : `  let rawN = textureLoad(gbufferNormal, vec2<i32>(pixel), 0);
-  if (!(depth > 0.0 && depth <= 1.0) || rawN.w < 0.5) { return; }
-  let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
-  let normalMode = u32(max(u_baked.cam_pos_normal_mode.w, 0.0) + 0.5);
-  let normal = decodeKernelGBufferNormal(rawN.xyz, normalMode, u_baked.inv_view);`;
+function buildNormalDecl(mode: BakedFieldGBufferMode): string {
+  return mode === 'float'
+    ? '@group(0) @binding(6) var gbufferNormal: texture_2d<f32>;'
+    : `${KERNEL_WGSL_STANDARD_GBUFFER}\n@group(0) @binding(6) var gbufferNormalPacked: texture_2d<u32>;`;
+}
+
+function buildNormalDecodeSnippet(
+  mode: BakedFieldGBufferMode,
+  pixelVar: string,
+  depthVar: string,
+  posVar: string,
+  normalVar: string,
+  abortStmt: string,
+): string {
+  if (mode === 'packed-compact') {
+    return `  let gbA_${pixelVar} = textureLoad(gbufferNormalPacked, vec2<i32>(${pixelVar}), 0).r;
+  if (!(${depthVar} > 0.0 && ${depthVar} <= 1.0) || gbA_${pixelVar} == 0u) { ${abortStmt}; }
+  let ${posVar} = receiverWorldPosition(${pixelVar}, ${depthVar}, extent, u_baked.inv_view_proj);
+  let ${normalVar} = decodeStandardGBufferNormal(vec2<u32>(gbA_${pixelVar}, 0u)).xyz;`;
+  }
+  if (mode === 'packed-full') {
+    return `  let packedN_${pixelVar} = textureLoad(gbufferNormalPacked, vec2<i32>(${pixelVar}), 0).rg;
+  if (!(${depthVar} > 0.0 && ${depthVar} <= 1.0) || !standardGBufferValid(packedN_${pixelVar})) { ${abortStmt}; }
+  let ${posVar} = receiverWorldPosition(${pixelVar}, ${depthVar}, extent, u_baked.inv_view_proj);
+  let ${normalVar} = decodeStandardGBufferNormal(packedN_${pixelVar}).xyz;`;
+  }
+  return `  let rawN_${pixelVar} = textureLoad(gbufferNormal, vec2<i32>(${pixelVar}), 0);
+  if (!(${depthVar} > 0.0 && ${depthVar} <= 1.0) || rawN_${pixelVar}.w < 0.5) { ${abortStmt}; }
+  let ${posVar} = receiverWorldPosition(${pixelVar}, ${depthVar}, extent, u_baked.inv_view_proj);
+  let normalMode_${pixelVar} = u32(max(u_baked.cam_pos_normal_mode.w, 0.0) + 0.5);
+  let ${normalVar} = decodeKernelGBufferNormal(rawN_${pixelVar}.xyz, normalMode_${pixelVar}, u_baked.inv_view);`;
+}
+
+export function buildBakedFieldGatherWgsl(mode: BakedFieldGBufferMode): string {
+  const normalDecl = buildNormalDecl(mode);
+  const decodeNormal = buildNormalDecodeSnippet(
+    mode,
+    'pixel',
+    'depth',
+    'position',
+    'normal',
+    'return',
+  );
   return /* wgsl */ `
 ${WGSL_BAKED_VIEW_STRUCT}
 ${WGSL_BAKED_FIELD_SAMPLER}
@@ -417,29 +459,24 @@ ${decodeNormal}
 `;
 }
 
-function buildBakedFieldUpsampleWgsl(packed: boolean): string {
-  const normalDecl = packed
-    ? `${KERNEL_WGSL_STANDARD_GBUFFER}\n@group(0) @binding(6) var gbufferNormalPacked: texture_2d<u32>;`
-    : '@group(0) @binding(6) var gbufferNormal: texture_2d<f32>;';
-  const decodePixelNormal = packed
-    ? `  let packedN = textureLoad(gbufferNormalPacked, vec2<i32>(pixel), 0).rg;
-  if (!(depth > 0.0 && depth <= 1.0) || !standardGBufferValid(packedN)) { return; }
-  let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
-  let normal = decodeStandardGBufferNormal(packedN).xyz;`
-    : `  let rawN = textureLoad(gbufferNormal, vec2<i32>(pixel), 0);
-  if (!(depth > 0.0 && depth <= 1.0) || rawN.w < 0.5) { return; }
-  let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
-  let normalMode = u32(max(u_baked.cam_pos_normal_mode.w, 0.0) + 0.5);
-  let normal = decodeKernelGBufferNormal(rawN.xyz, normalMode, u_baked.inv_view);`;
-  const decodeSourceNormal = packed
-    ? `    let sourcePackedN = textureLoad(gbufferNormalPacked, vec2<i32>(source), 0).rg;
-    if (!(sourceDepth > 0.0 && sourceDepth <= 1.0) || !standardGBufferValid(sourcePackedN)) { continue; }
-    let sourcePosition = receiverWorldPosition(source, sourceDepth, extent, u_baked.inv_view_proj);
-    let sourceNormal = decodeStandardGBufferNormal(sourcePackedN).xyz;`
-    : `    let sourceRawN = textureLoad(gbufferNormal, vec2<i32>(source), 0);
-    if (!(sourceDepth > 0.0 && sourceDepth <= 1.0) || sourceRawN.w < 0.5) { continue; }
-    let sourcePosition = receiverWorldPosition(source, sourceDepth, extent, u_baked.inv_view_proj);
-    let sourceNormal = decodeKernelGBufferNormal(sourceRawN.xyz, normalMode, u_baked.inv_view);`;
+export function buildBakedFieldUpsampleWgsl(mode: BakedFieldGBufferMode): string {
+  const normalDecl = buildNormalDecl(mode);
+  const decodePixelNormal = buildNormalDecodeSnippet(
+    mode,
+    'pixel',
+    'depth',
+    'position',
+    'normal',
+    'return',
+  );
+  const decodeSourceNormal = buildNormalDecodeSnippet(
+    mode,
+    'source',
+    'sourceDepth',
+    'sourcePosition',
+    'sourceNormal',
+    'continue',
+  );
   return /* wgsl */ `
 ${WGSL_BAKED_VIEW_STRUCT}
 ${WGSL_BAKED_FIELD_SAMPLER}
@@ -490,18 +527,29 @@ ${decodeSourceNormal}
 `;
 }
 
-function buildBakedFieldCompositeWgsl(packed: boolean): string {
-  const gbufBindings = packed
-    ? `${KERNEL_WGSL_STANDARD_GBUFFER}
-@group(0) @binding(3) var gbufferNormalPacked: texture_2d<u32>;
-@group(0) @binding(4) var gbufferAlbedoPacked: texture_2d<u32>;
-@group(0) @binding(5) var gbufferSpecularPacked: texture_2d<u32>;`
-    : `@group(0) @binding(3) var gbufferNormal: texture_2d<f32>;
-@group(0) @binding(4) var gbufferDiffuse: texture_2d<f32>;
-@group(0) @binding(5) var gbufferMetalRough: texture_2d<f32>;
-@group(0) @binding(6) var gbufferRoughness: texture_2d<f32>;`;
-  const decodeSurface = packed
-    ? `  let packedN = textureLoad(gbufferNormalPacked, vec2<i32>(pixel), 0).rg;
+function buildCompositeDecodeSurface(mode: BakedFieldGBufferMode): string {
+  if (mode === 'packed-compact') {
+    return `  let gbA = textureLoad(gbufferNormalPacked, vec2<i32>(pixel), 0).r;
+  let gbB = textureLoad(gbufferSpecularPacked, vec2<i32>(pixel), 0).r;
+  if (!(depth > 0.0 && depth <= 1.0) || gbA == 0u || !compactGBufferLit(gbB)) { return vec4<f32>(0.0); }
+  let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
+  let n = decodeStandardGBufferNormal(vec2<u32>(gbA, 0u)).xyz;
+  let b = unpack4x8unorm(gbB);
+  let c = unpack4x8unorm(textureLoad(gbufferAlbedoPacked, vec2<i32>(pixel), 0).r);
+  let base = decodeCompactBaseColor(c.rgb);
+  let metallic = clamp(b.r, 0.0, 1.0);
+  let roughness = clamp(b.b, 0.04, 1.0);
+  let ao = clamp(c.a, 0.0, 1.0);
+  let toView = u_baked.cam_pos_normal_mode.xyz - position;
+  let vLen2 = dot(toView, toView);
+  if (!(vLen2 > 0.0)) { return vec4<f32>(0.0); }
+  let v = toView * inverseSqrt(vLen2);
+  let ndotv = max(dot(n, v), 0.0);
+  let f0_dielectric = vec3<f32>(b.g * 0.08);
+  let dielectric_f90 = clamp(f0_dielectric.g * 50.0, 0.0, 1.0);`;
+  }
+  if (mode === 'packed-full') {
+    return `  let packedN = textureLoad(gbufferNormalPacked, vec2<i32>(pixel), 0).rg;
   if (!(depth > 0.0 && depth <= 1.0) || !standardGBufferValid(packedN)) { return vec4<f32>(0.0); }
   let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
   let nr = decodeStandardGBufferNormal(packedN);
@@ -519,8 +567,9 @@ function buildBakedFieldCompositeWgsl(packed: boolean): string {
   let metallic = clamp(albedo_metallic.a, 0.0, 1.0);
   let refl = decodeStandardGBufferReflectance(albedo_metallic, textureLoad(gbufferSpecularPacked, vec2<i32>(pixel), 0).r, packedN);
   let f0_dielectric = refl.dielectricSpecular.rgb;
-  let spec_f90 = mix(refl.dielectricSpecular.a, 1.0, metallic);`
-    : `  let rawN = textureLoad(gbufferNormal, vec2<i32>(pixel), 0);
+  let dielectric_f90 = refl.dielectricSpecular.a;`;
+  }
+  return `  let rawN = textureLoad(gbufferNormal, vec2<i32>(pixel), 0);
   if (!(depth > 0.0 && depth <= 1.0) || rawN.w < 0.5) { return vec4<f32>(0.0); }
   let position = receiverWorldPosition(pixel, depth, extent, u_baked.inv_view_proj);
   let normalMode = u32(max(u_baked.cam_pos_normal_mode.w, 0.0) + 0.5);
@@ -539,7 +588,21 @@ function buildBakedFieldCompositeWgsl(packed: boolean): string {
   let f0_scalar = mr.a * 0.16;
   let spec_i = textureLoad(gbufferRoughness, vec2<i32>(pixel), 0).a;
   let f0_dielectric = vec3<f32>(f0_scalar);
-  let spec_f90 = mix(spec_i, 1.0, metallic);`;
+  let dielectric_f90 = clamp(spec_i, 0.0, 1.0);`;
+}
+
+export function buildBakedFieldCompositeWgsl(mode: BakedFieldGBufferMode): string {
+  const gbufBindings =
+    mode === 'float'
+      ? `@group(0) @binding(3) var gbufferNormal: texture_2d<f32>;
+@group(0) @binding(4) var gbufferDiffuse: texture_2d<f32>;
+@group(0) @binding(5) var gbufferMetalRough: texture_2d<f32>;
+@group(0) @binding(6) var gbufferRoughness: texture_2d<f32>;`
+      : `${KERNEL_WGSL_STANDARD_GBUFFER}
+@group(0) @binding(3) var gbufferNormalPacked: texture_2d<u32>;
+@group(0) @binding(4) var gbufferAlbedoPacked: texture_2d<u32>;
+@group(0) @binding(5) var gbufferSpecularPacked: texture_2d<u32>;`;
+  const decodeSurface = buildCompositeDecodeSurface(mode);
   return /* wgsl */ `
 ${WGSL_BAKED_VIEW_STRUCT}
 
@@ -574,7 +637,7 @@ fn fs_ray_diffuse_reconstructed_replace(in: FullscreenOutput) -> @location(0) ve
   }
   let depth = textureLoad(gbufferDepth, vec2<i32>(pixel), 0);
 ${decodeSurface}
-  let kd = eval_dielectric_diffuse_kd(f0_dielectric, spec_f90, roughness, metallic, ndotv);
+  let kd = eval_dielectric_diffuse_kd(f0_dielectric, dielectric_f90, roughness, metallic, ndotv);
 
   let hemi_dir = u_baked.hemi_dir_pad.xyz;
   let hemi_len = length(hemi_dir);
@@ -621,6 +684,68 @@ interface BakedViewBuffers {
   gathered: BufferId | 0;
 }
 
+interface BakedGBufferBinding {
+  readonly mode: BakedFieldGBufferMode;
+  readonly gbufDepth: KernelGraphTextureHandle;
+  readonly normalTex: KernelGraphTextureHandle;
+  readonly deferredAlbedo: KernelGraphTextureHandle | undefined;
+  readonly deferredSpecular: KernelGraphTextureHandle | undefined;
+  readonly gbufDiffuse: KernelGraphTextureHandle | undefined;
+  readonly gbufMetalRough: KernelGraphTextureHandle | undefined;
+  readonly gbufRoughness: KernelGraphTextureHandle | undefined;
+}
+
+function resolveBakedGBufferBinding(
+  targets: KernelPipelineTargets,
+  compactOverride: boolean | undefined,
+): BakedGBufferBinding | undefined {
+  const deferredNormalPacked = targets.extras?.deferredGbufNormalPacked;
+  const deferredAlbedo = targets.extras?.deferredGbufAlbedo;
+  const deferredSpecular = targets.extras?.deferredGbufSpecular;
+  const gbufNormal = targets.extras?.gbufNormal;
+  const gbufDiffuse = targets.extras?.gbufDiffuse;
+  const gbufMetalRough = targets.extras?.gbufMetalRough;
+  const gbufRoughness = targets.extras?.gbufRoughness;
+  const gbufDepth = targets.extras?.gbufDepth ?? targets.sceneDepth;
+  if (gbufDepth === undefined) return undefined;
+
+  if (
+    deferredNormalPacked !== undefined &&
+    deferredAlbedo !== undefined &&
+    deferredSpecular !== undefined
+  ) {
+    const isCompact = compactOverride === true || deferredNormalPacked.format === 'r32uint';
+    return {
+      mode: isCompact ? 'packed-compact' : 'packed-full',
+      gbufDepth,
+      normalTex: deferredNormalPacked,
+      deferredAlbedo,
+      deferredSpecular,
+      gbufDiffuse: undefined,
+      gbufMetalRough: undefined,
+      gbufRoughness: undefined,
+    };
+  }
+  if (
+    gbufNormal !== undefined &&
+    gbufDiffuse !== undefined &&
+    gbufMetalRough !== undefined &&
+    gbufRoughness !== undefined
+  ) {
+    return {
+      mode: 'float',
+      gbufDepth,
+      normalTex: gbufNormal,
+      deferredAlbedo: undefined,
+      deferredSpecular: undefined,
+      gbufDiffuse,
+      gbufMetalRough,
+      gbufRoughness,
+    };
+  }
+  return undefined;
+}
+
 function dispatchDims(elementCount: number): readonly [number, number] {
   const groups = Math.ceil(Math.max(1, elementCount) / 64);
   const gx = Math.min(groups, 65535);
@@ -634,32 +759,36 @@ export function createBakedFieldKernelFeature(
 ): Result<BakedFieldKernelFeatureHandle, KernelError> {
   const name = options.name ?? 'baked-field';
   const stage = options.stage ?? 'after-opaque';
-  const hdrFormat = options.hdrFormat ?? 'rgba16float';
+  const defaultHdrFormat = options.hdrFormat ?? 'rgba16float';
+  const supportsCompute = options.supportsCompute !== false;
 
   interface BakedShaderSet {
     readonly gather: ShaderProgramId;
     readonly upsample: ShaderProgramId;
     readonly composite: ShaderProgramId;
   }
-  let packedShaders: BakedShaderSet | undefined;
-  let floatShaders: BakedShaderSet | undefined;
+  const shaderSets = new Map<string, BakedShaderSet>();
 
-  function ensureShaderSet(packed: boolean): Result<BakedShaderSet, KernelError> {
-    const existing = packed ? packedShaders : floatShaders;
+  function ensureShaderSet(
+    mode: BakedFieldGBufferMode,
+    hdrFormat: GPUTextureFormat,
+  ): Result<BakedShaderSet, KernelError> {
+    const key = `${mode}:${hdrFormat}`;
+    const existing = shaderSets.get(key);
     if (existing !== undefined) return ok(existing);
     const gatherShaderRes = assets.registerShaderProgram({
-      code: buildBakedFieldGatherWgsl(packed),
+      code: buildBakedFieldGatherWgsl(mode),
       computeEntryPoint: 'gatherBakedField',
       layoutFamilyId: 0,
-      label: 'irradiance-field.gather-baked',
+      label: `irradiance-field.gather-baked.${mode}`,
     });
     if (!gatherShaderRes.ok) return gatherShaderRes;
 
     const upsampleShaderRes = assets.registerShaderProgram({
-      code: buildBakedFieldUpsampleWgsl(packed),
+      code: buildBakedFieldUpsampleWgsl(mode),
       computeEntryPoint: 'upsampleBakedField',
       layoutFamilyId: 0,
-      label: 'irradiance-field.upsample-baked',
+      label: `irradiance-field.upsample-baked.${mode}`,
     });
     if (!upsampleShaderRes.ok) {
       assets.destroyShaderProgram(gatherShaderRes.value);
@@ -667,7 +796,7 @@ export function createBakedFieldKernelFeature(
     }
 
     const compositeShaderRes = assets.registerShaderProgram({
-      code: buildBakedFieldCompositeWgsl(packed),
+      code: buildBakedFieldCompositeWgsl(mode),
       vertexEntryPoint: 'vs_ray_diffuse',
       fragmentEntryPoint: 'fs_ray_diffuse_reconstructed_replace',
       layoutFamilyId: 0,
@@ -680,7 +809,7 @@ export function createBakedFieldKernelFeature(
           },
         },
       ],
-      label: 'baked-field.composite',
+      label: `baked-field.composite.${mode}`,
     });
     if (!compositeShaderRes.ok) {
       assets.destroyShaderProgram(gatherShaderRes.value);
@@ -693,8 +822,7 @@ export function createBakedFieldKernelFeature(
       upsample: upsampleShaderRes.value,
       composite: compositeShaderRes.value,
     };
-    if (packed) packedShaders = created;
-    else floatShaders = created;
+    shaderSets.set(key, created);
     return ok(created);
   }
 
@@ -745,6 +873,7 @@ export function createBakedFieldKernelFeature(
   }
 
   function ensureViewBuffers(width: number, height: number): boolean {
+    if (!supportsCompute) return false;
     const half = resolution === 'half';
     const sameExtent =
       viewBufs.output !== 0 && viewBufs.width === width && viewBufs.height === height;
@@ -840,7 +969,7 @@ export function createBakedFieldKernelFeature(
   }
 
   function isActive(frame: KernelStandardPipelineFrame): boolean {
-    return !disposed && enabled && hasVolume && !frame.compositeOnly;
+    return supportsCompute && !disposed && enabled && hasVolume && !frame.compositeOnly;
   }
 
   let uboOffset = 0;
@@ -852,13 +981,11 @@ export function createBakedFieldKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name,
     stage,
-    after: [
-      'kernel.projected-decals',
-      'kernel.capsule-shadow',
-      'kernel.pcss-contact',
-      'kernel.subsurface-scatter',
-    ],
+    after: ['kernel.projected-decals', 'kernel.capsule-shadow', 'kernel.pcss-contact'],
     before: [
+      'kernel.subsurface-scatter',
+      'kernel.tsr-opaque',
+      'kernel.tsr.opaque',
       'kernel.ssr',
       'kernel.planar-reflection',
       'kernel.atmosphere-sky',
@@ -867,50 +994,28 @@ export function createBakedFieldKernelFeature(
       'kernel.points-lines',
     ],
     install(builder, targets) {
-      const deferredNormalPacked = targets.extras?.deferredGbufNormalPacked as
-        | KernelGraphTextureHandle
-        | undefined;
-      const deferredAlbedo = targets.extras?.deferredGbufAlbedo as
-        | KernelGraphTextureHandle
-        | undefined;
-      const deferredSpecular = targets.extras?.deferredGbufSpecular as
-        | KernelGraphTextureHandle
-        | undefined;
-      const gbufNormal = targets.extras?.gbufNormal as KernelGraphTextureHandle | undefined;
-      const gbufDiffuse = targets.extras?.gbufDiffuse as KernelGraphTextureHandle | undefined;
-      const gbufMetalRough = targets.extras?.gbufMetalRough as KernelGraphTextureHandle | undefined;
-      const gbufRoughness = targets.extras?.gbufRoughness as KernelGraphTextureHandle | undefined;
-      const gbufDepth = (targets.extras?.gbufDepth ?? targets.sceneDepth) as
-        | KernelGraphTextureHandle
-        | undefined;
+      if (!supportsCompute) return ok(undefined);
+      const binding = resolveBakedGBufferBinding(targets, options.compactGBuffer);
+      if (binding === undefined) return ok(undefined);
 
-      const usePacked =
-        deferredNormalPacked !== undefined &&
-        deferredAlbedo !== undefined &&
-        deferredSpecular !== undefined &&
-        gbufDepth !== undefined;
-      const useFloat =
-        !usePacked &&
-        gbufNormal !== undefined &&
-        gbufDiffuse !== undefined &&
-        gbufMetalRough !== undefined &&
-        gbufRoughness !== undefined &&
-        gbufDepth !== undefined;
-      if (!usePacked && !useFloat) {
-        return ok(undefined);
-      }
+      const targetColor = targets.currentColor ?? targets.sceneColor;
+      const targetsWithHdr = targets as KernelPipelineTargets & {
+        readonly hdrFormat?: GPUTextureFormat | undefined;
+      };
+      const effectiveHdrFormat =
+        targetsWithHdr.hdrFormat ?? options.hdrFormat ?? targetColor.format ?? defaultHdrFormat;
 
-      const shadersRes = ensureShaderSet(usePacked);
+      const shadersRes = ensureShaderSet(binding.mode, effectiveHdrFormat);
       if (!shadersRes.ok) return shadersRes;
       const shaders = shadersRes.value;
-      const normalTex = (usePacked ? deferredNormalPacked : gbufNormal) as KernelGraphTextureHandle;
-      const depthView: KernelGraphTextureViewHandle = builder.view(gbufDepth, {
+      const usePacked = binding.mode !== 'float';
+      const depthView: KernelGraphTextureViewHandle = builder.view(binding.gbufDepth, {
         aspect: 'depth-only',
       });
 
       const pGather = builder.addComputePass('baked-field.gather', {
         when: (frame) => isActive(frame),
-        textureReads: [depthView, normalTex],
+        textureReads: [depthView, binding.normalTex],
         prepare(frame, res) {
           gatherBg = 0;
           const [rw, rh] = resolveDims(frame);
@@ -928,7 +1033,7 @@ export function createBakedFieldKernelFeature(
           b.bindBuffer(3, volBufs.moments as BufferId);
           b.bindBuffer(4, volBufs.meta as BufferId);
           res.bindTexture(b, 5, depthView);
-          res.bindTexture(b, 6, normalTex);
+          res.bindTexture(b, 6, binding.normalTex);
           b.bindBuffer(7, gatherTarget);
           gatherBg = b.finish();
         },
@@ -946,7 +1051,7 @@ export function createBakedFieldKernelFeature(
 
       const pUpsample = builder.addComputePass('baked-field.upsample', {
         when: (frame) => isActive(frame) && resolution === 'half',
-        textureReads: [depthView, normalTex],
+        textureReads: [depthView, binding.normalTex],
         prepare(_frame, res) {
           upsampleBg = 0;
           if (viewBufs.gathered === 0 || viewBufs.output === 0) return;
@@ -957,7 +1062,7 @@ export function createBakedFieldKernelFeature(
           b.bindBuffer(3, volBufs.moments as BufferId);
           b.bindBuffer(4, volBufs.meta as BufferId);
           res.bindTexture(b, 5, depthView);
-          res.bindTexture(b, 6, normalTex);
+          res.bindTexture(b, 6, binding.normalTex);
           b.bindBuffer(7, viewBufs.gathered);
           b.bindBuffer(8, viewBufs.output);
           upsampleBg = b.finish();
@@ -974,23 +1079,22 @@ export function createBakedFieldKernelFeature(
 
       const compositeReads: readonly (KernelGraphTextureHandle | KernelGraphTextureViewHandle)[] =
         usePacked
-          ? [depthView, deferredNormalPacked, deferredAlbedo, deferredSpecular]
+          ? [
+              depthView,
+              binding.normalTex,
+              binding.deferredAlbedo as KernelGraphTextureHandle,
+              binding.deferredSpecular as KernelGraphTextureHandle,
+            ]
           : [
               depthView,
-              gbufNormal as KernelGraphTextureHandle,
-              gbufDiffuse as KernelGraphTextureHandle,
-              gbufMetalRough as KernelGraphTextureHandle,
-              gbufRoughness as KernelGraphTextureHandle,
+              binding.normalTex,
+              binding.gbufDiffuse as KernelGraphTextureHandle,
+              binding.gbufMetalRough as KernelGraphTextureHandle,
+              binding.gbufRoughness as KernelGraphTextureHandle,
             ];
-      const pComposite = builder.addRasterPass('baked-field.composite', {
+      return builder.addRasterPass('baked-field.composite', {
         when: (frame) => isActive(frame),
-        colorAttachments: [
-          {
-            target: targets.currentColor ?? targets.sceneColor,
-            loadOp: 'load',
-            storeOp: 'store',
-          },
-        ],
+        colorAttachments: [{ target: targetColor, loadOp: 'load', storeOp: 'store' }],
         reads: compositeReads,
         prepare(_frame, res) {
           compositeBg = 0;
@@ -1000,14 +1104,14 @@ export function createBakedFieldKernelFeature(
           b.bindBuffer(1, viewBufs.output);
           res.bindTexture(b, 2, depthView);
           if (usePacked) {
-            res.bindTexture(b, 3, deferredNormalPacked);
-            res.bindTexture(b, 4, deferredAlbedo);
-            res.bindTexture(b, 5, deferredSpecular);
+            res.bindTexture(b, 3, binding.normalTex);
+            res.bindTexture(b, 4, binding.deferredAlbedo as KernelGraphTextureHandle);
+            res.bindTexture(b, 5, binding.deferredSpecular as KernelGraphTextureHandle);
           } else {
-            res.bindTexture(b, 3, gbufNormal as KernelGraphTextureHandle);
-            res.bindTexture(b, 4, gbufDiffuse as KernelGraphTextureHandle);
-            res.bindTexture(b, 5, gbufMetalRough as KernelGraphTextureHandle);
-            res.bindTexture(b, 6, gbufRoughness as KernelGraphTextureHandle);
+            res.bindTexture(b, 3, binding.normalTex);
+            res.bindTexture(b, 4, binding.gbufDiffuse as KernelGraphTextureHandle);
+            res.bindTexture(b, 5, binding.gbufMetalRough as KernelGraphTextureHandle);
+            res.bindTexture(b, 6, binding.gbufRoughness as KernelGraphTextureHandle);
           }
           compositeBg = b.finish();
         },
@@ -1017,17 +1121,20 @@ export function createBakedFieldKernelFeature(
           lastExecutedPasses.push('baked-field.composite');
         },
       });
-      return pComposite;
     },
   };
 
   return ok({
     feature,
+    supportsCompute,
+    isSupported() {
+      return supportsCompute && !disposed;
+    },
     setVolume(
       volume: BakedFieldVolumeUpload | undefined,
     ): Result<{ readonly bytes: number }, KernelError> {
       destroyVolumeBuffers();
-      if (volume === undefined || disposed) {
+      if (!supportsCompute || volume === undefined || disposed) {
         return ok({ bytes: 0 });
       }
       const fieldBytes = packBakedFieldUniform(volume);
@@ -1121,18 +1228,12 @@ export function createBakedFieldKernelFeature(
       enabled = false;
       destroyVolumeBuffers();
       destroyViewBuffers();
-      if (packedShaders !== undefined) {
-        assets.destroyShaderProgram(packedShaders.gather);
-        assets.destroyShaderProgram(packedShaders.upsample);
-        assets.destroyShaderProgram(packedShaders.composite);
-        packedShaders = undefined;
+      for (const set of shaderSets.values()) {
+        assets.destroyShaderProgram(set.gather);
+        assets.destroyShaderProgram(set.upsample);
+        assets.destroyShaderProgram(set.composite);
       }
-      if (floatShaders !== undefined) {
-        assets.destroyShaderProgram(floatShaders.gather);
-        assets.destroyShaderProgram(floatShaders.upsample);
-        assets.destroyShaderProgram(floatShaders.composite);
-        floatShaders = undefined;
-      }
+      shaderSets.clear();
     },
   });
 }

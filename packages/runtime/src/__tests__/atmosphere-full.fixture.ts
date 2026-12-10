@@ -76,7 +76,10 @@ function assertVacuumForeground(vacuum: Uint8Array, off: Uint8Array): void {
 }
 
 /** Real Renderer and production materials on each backend; measurements are completed images, not CPU-rendered references. */
-export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
+export async function fullAtmosphereCases(
+  backend: 'webgpu' | 'wgpu-webgl2',
+  readyFrameOptions?: { readonly stageTimeoutMs?: number; readonly timeoutMs?: number },
+) {
   const canvas = document.createElement('canvas');
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
@@ -221,7 +224,12 @@ export async function fullAtmosphereCases(backend: 'webgpu' | 'wgpu-webgl2') {
     const draw = async (observe = false) => {
       world.update(1 / 60).unwrap();
       propagateTransforms(world).unwrap();
-      return drawReadyFrame(renderer, request, observe ? ['final-display'] : undefined);
+      return drawReadyFrame(
+        renderer,
+        request,
+        observe ? ['final-display'] : undefined,
+        readyFrameOptions,
+      );
     };
     const sample = async (name: string) => {
       const receipt = await draw(true);

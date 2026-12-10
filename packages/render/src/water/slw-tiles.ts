@@ -13,6 +13,7 @@ import { ok, type Result } from '@forgeax/engine-types';
 export const WATER_TILE_SIZE = 8;
 /** [dispatchX, dispatchY, dispatchZ, pad, drawVertices, drawInstances, firstVertex, firstInstance] */
 export const WATER_TILE_INDIRECT_BYTES = 32;
+export const WATER_TILE_COMPUTE_INDIRECT_OFFSET = 0;
 export const WATER_TILE_DRAW_INDIRECT_OFFSET = 16;
 
 const GPU_BUF_STORAGE = 0x80;
@@ -85,7 +86,13 @@ export interface WaterTileClassificationResources {
   readonly tilesY: number;
 }
 
+export interface WaterTileClassifierOptions {
+  /** When `false` (WebGL2), tile classification compute passes are skipped cleanly. */
+  readonly supportsCompute?: boolean | undefined;
+}
+
 export interface WaterTileClassifierState {
+  readonly supportsCompute: boolean;
   ensureShaders(
     compact: boolean,
   ): Result<
@@ -101,7 +108,11 @@ export interface WaterTileClassifierState {
 }
 
 /** Persistent zero-allocation state for UE5 8x8 SingleLayerWater tile classification on `render-kernel`. */
-export function createWaterTileClassifierState(assets: KernelAssetApi): WaterTileClassifierState {
+export function createWaterTileClassifierState(
+  assets: KernelAssetApi,
+  options: WaterTileClassifierOptions = {},
+): WaterTileClassifierState {
+  const supportsCompute = options.supportsCompute !== false;
   let resetShader: ShaderProgramId | undefined;
   let classifyCompactShader: ShaderProgramId | undefined;
   let classifyFullShader: ShaderProgramId | undefined;
@@ -212,22 +223,41 @@ export function createWaterTileClassifierState(assets: KernelAssetApi): WaterTil
     }
   }
 
-  return { ensureShaders, ensureBuffers, trimRetired, dispose };
+  return { supportsCompute, ensureShaders, ensureBuffers, trimRetired, dispose };
+}
+
+export interface WaterTileClassificationInput<Frame = unknown> {
+  readonly state: WaterTileClassifierState;
+  readonly width: number;
+  readonly height: number;
+  readonly compact: boolean;
+  /** Compact reads GBuffer B (ShadingModel ID 10); Full reads GBuffer A (SLW bit 20). */
+  readonly gbufferSource: KernelGraphTextureRef;
+  /** When `false` (WebGL2), skips compute tile classification and returns `ok(undefined)`. */
+  readonly supportsCompute?: boolean | undefined;
+  readonly when?: ((frame: Frame) => boolean) | undefined;
 }
 
 /** Classify 8x8 tiles containing SingleLayerWater pixels and emit indirect trace/draw arguments. */
 export function addWaterTileClassificationPasses<Frame>(
   graph: KernelRenderGraphBuilderLike<Frame>,
-  input: {
-    readonly state: WaterTileClassifierState;
-    readonly width: number;
-    readonly height: number;
-    readonly compact: boolean;
-    /** Compact reads GBuffer B (ShadingModel ID 10); Full reads GBuffer A (SLW bit 20). */
-    readonly gbufferSource: KernelGraphTextureRef;
-    readonly when?: ((frame: Frame) => boolean) | undefined;
-  },
-): Result<WaterTileClassificationResources, KernelError> {
+  input: WaterTileClassificationInput<Frame> & { readonly supportsCompute?: true },
+): Result<WaterTileClassificationResources, KernelError>;
+export function addWaterTileClassificationPasses<Frame>(
+  graph: KernelRenderGraphBuilderLike<Frame>,
+  input: WaterTileClassificationInput<Frame> & { readonly supportsCompute: false },
+): Result<undefined, KernelError>;
+export function addWaterTileClassificationPasses<Frame>(
+  graph: KernelRenderGraphBuilderLike<Frame>,
+  input: WaterTileClassificationInput<Frame>,
+): Result<WaterTileClassificationResources | undefined, KernelError>;
+export function addWaterTileClassificationPasses<Frame>(
+  graph: KernelRenderGraphBuilderLike<Frame>,
+  input: WaterTileClassificationInput<Frame>,
+): Result<WaterTileClassificationResources | undefined, KernelError> {
+  const useCompute = (input.supportsCompute ?? input.state.supportsCompute) !== false;
+  if (!useCompute) return ok(undefined);
+
   const tilesX = Math.max(1, Math.ceil(input.width / WATER_TILE_SIZE));
   const tilesY = Math.max(1, Math.ceil(input.height / WATER_TILE_SIZE));
   const shadersRes = input.state.ensureShaders(input.compact);

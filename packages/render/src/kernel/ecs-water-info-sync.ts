@@ -16,8 +16,10 @@ import {
   WATER_INFO_KERNEL_FEATURE,
   type WaterInfoBed,
   type WaterInfoCapture,
+  type WaterInfoExecutionMode,
   type WaterInfoFrameWork,
   type WaterInfoKernelFeatureHandle,
+  type WaterInfoKernelFeatureOptions,
   type WaterInfoKernelInspection,
   type WaterInfoPublished,
   type WaterInfoRefusal,
@@ -30,8 +32,12 @@ import {
 } from '../water/water-info-publication-work';
 
 export interface WaterInfoSyncHostAdapter {
-  enableWaterInfo(): Result<WaterInfoKernelFeatureHandle, KernelError>;
+  enableWaterInfo(
+    options?: WaterInfoKernelFeatureOptions,
+  ): Result<WaterInfoKernelFeatureHandle, KernelError>;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
+  /** Optional upfront compute capability gate; when `false`, WaterInfo runs 2-MRT raster merge. */
+  readonly supportsCompute?: boolean | undefined;
 }
 
 export type WaterInfoSyncIssue =
@@ -45,6 +51,7 @@ export type WaterInfoSyncIssue =
 
 export interface WaterInfoSyncStatus {
   readonly active: boolean;
+  readonly mode: WaterInfoExecutionMode;
   readonly issues: readonly WaterInfoSyncIssue[];
   /** Zones of the rendered view that have a published picture. */
   readonly publishedZones: readonly string[];
@@ -81,6 +88,7 @@ export class EcsWaterInfoSync {
   private readonly source = createWaterInfoSourceFeature();
   private readonly deviceGeneration = nextDeviceGeneration++;
   private handle: WaterInfoKernelFeatureHandle | undefined;
+  private mode: WaterInfoExecutionMode = 'compute';
   private enabled = false;
   private issues: readonly WaterInfoSyncIssue[] = NO_ISSUES;
   private pending:
@@ -170,10 +178,16 @@ export class EcsWaterInfoSync {
           ...(capture.waterDraws === undefined ? {} : { waterDraws: capture.waterDraws }),
         });
       }
+    if (host.supportsCompute === false) this.mode = 'raster';
     if (captures.length > 0 && this.handle === undefined) {
-      const created = host.enableWaterInfo();
-      if (created.ok) this.handle = created.value;
-      else issues.push({ kind: 'feature-failed', error: created.error });
+      const created =
+        host.supportsCompute === undefined
+          ? host.enableWaterInfo()
+          : host.enableWaterInfo({ supportsCompute: host.supportsCompute });
+      if (created.ok) {
+        this.handle = created.value;
+        this.mode = created.value.mode;
+      } else issues.push({ kind: 'feature-failed', error: created.error });
     }
     const handle = this.handle;
     if (handle === undefined) {
@@ -255,7 +269,9 @@ export class EcsWaterInfoSync {
             { name: `water-info-ground-raster-${index}`, ...draw(encoded.groundDraws) },
             { name: `water-info-water-raster-${index}`, ...draw(encoded.waterDraws) },
             { name: `water-info-dilation-raster-${index}`, ...draw(encoded.dilationDraws) },
-            { name: `water-info-merge-${index}`, ...{ resolvedGpuComputeDispatchCount: 1 } },
+            this.mode === 'raster'
+              ? { name: `water-info-merge-raster-${index}`, ...draw(1) }
+              : { name: `water-info-merge-${index}`, ...{ resolvedGpuComputeDispatchCount: 1 } },
           );
           index++;
         }
@@ -290,6 +306,7 @@ export class EcsWaterInfoSync {
       if (this.handle?.published(key) !== undefined) publishedZones.push(zone);
     return {
       active: this.enabled,
+      mode: this.mode,
       issues: this.issues,
       publishedZones,
       captures: this.captureFacts,

@@ -218,6 +218,118 @@ function nextOpenCluster(next: Int32Array, index: number): number {
   return index;
 }
 
+type ClusterRectLightExtras = KernelStandardLightInput & {
+  readonly twoSided?: boolean | undefined;
+  readonly rectTwoSided?: boolean | undefined;
+  readonly sourceTextureSlot?: number | undefined;
+  readonly rectSourceTextureSlot?: number | undefined;
+};
+
+const ZERO_VEC3: readonly [number, number, number] = [0, 0, 0];
+const DEFAULT_RECT_RIGHT: readonly [number, number, number] = [1, 0, 0];
+const DEFAULT_RECT_HALF_HEIGHT: readonly [number, number, number, number] = [0, 1, 0, 0.5];
+
+function readClusterRectTwoSidedBit(extra: ClusterRectLightExtras): number {
+  return extra.twoSided === true || extra.rectTwoSided === true ? 1 : 0;
+}
+
+function readClusterRectSourceSlot(extra: ClusterRectLightExtras): number {
+  const raw = extra.sourceTextureSlot ?? extra.rectSourceTextureSlot ?? 0;
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) >>> 0 : 0;
+}
+
+function packFallbackTextureRectLight(
+  f32: Float32Array,
+  u32: Uint32Array,
+  base: number,
+  lt: KernelStandardLightInput,
+): void {
+  const pos = lt.position ?? ZERO_VEC3;
+  const dir = lt.direction ?? DEFAULT_RECT_RIGHT;
+  const halfW = lt.range !== undefined && Number.isFinite(lt.range) ? lt.range : 0.5;
+  const rh = lt.rectHalfHeight ?? DEFAULT_RECT_HALF_HEIGHT;
+  const halfH = Number.isFinite(rh[3]) ? rh[3] : 0.5;
+  const extra = lt as ClusterRectLightExtras;
+
+  f32[base] = pos[0];
+  f32[base + 1] = pos[1];
+  f32[base + 2] = pos[2];
+  // Rect lights store half-width in `lt.range`; keep attenuation range unbounded (0) on fallback texture path.
+  f32[base + 3] = 0;
+  // Pack `right * halfW` into direction_intensity.xyz.
+  f32[base + 4] = dir[0] * halfW;
+  f32[base + 5] = dir[1] * halfW;
+  f32[base + 6] = dir[2] * halfW;
+  f32[base + 7] = lt.intensity;
+  f32[base + 8] = lt.color[0];
+  f32[base + 9] = lt.color[1];
+  f32[base + 10] = lt.color[2];
+  f32[base + 11] = halfH;
+  f32[base + 12] = 3; // LIGHT_TYPE_RECT = 3u
+  // Pack `up * halfH` into meta_inner_decay.yzw.
+  f32[base + 13] = rh[0] * halfH;
+  f32[base + 14] = rh[1] * halfH;
+  f32[base + 15] = rh[2] * halfH;
+  u32[base + 16] = (lt.lightingChannels ?? 0xffff_ffff) >>> 0;
+  u32[base + 17] = 0;
+  u32[base + 18] = readClusterRectTwoSidedBit(extra);
+  u32[base + 19] = readClusterRectSourceSlot(extra);
+}
+
+function packFallbackTextureLight(
+  f32: Float32Array,
+  u32: Uint32Array,
+  base: number,
+  lt: KernelStandardLightInput,
+  spotSlot: number | undefined,
+): void {
+  if (lt.kind === 'rect') {
+    packFallbackTextureRectLight(f32, u32, base, lt);
+    return;
+  }
+  const kindCode = lt.kind === 'point' ? 1 : lt.kind === 'spot' ? 2 : 0;
+  const pos = lt.position;
+  if (pos !== undefined) {
+    f32[base] = pos[0];
+    f32[base + 1] = pos[1];
+    f32[base + 2] = pos[2];
+  } else {
+    f32[base] = 0;
+    f32[base + 1] = 0;
+    f32[base + 2] = 0;
+  }
+  f32[base + 3] = lt.range ?? 0;
+  const dir = lt.direction;
+  if (dir !== undefined) {
+    f32[base + 4] = dir[0];
+    f32[base + 5] = dir[1];
+    f32[base + 6] = dir[2];
+  } else {
+    f32[base + 4] = 0;
+    f32[base + 5] = -1;
+    f32[base + 6] = 0;
+  }
+  f32[base + 7] = lt.intensity;
+  f32[base + 8] = lt.color[0];
+  f32[base + 9] = lt.color[1];
+  f32[base + 10] = lt.color[2];
+  const outer = lt.outerConeCos ?? 0.7;
+  f32[base + 11] = outer;
+  f32[base + 12] = kindCode;
+  f32[base + 13] = lt.innerConeCos ?? Math.min(1, outer + 0.1);
+  f32[base + 14] = lt.decay ?? 2.0;
+  if (spotSlot !== undefined) {
+    f32[base + 15] = lt.shadowIntensity ?? 1.0;
+    u32[base + 17] = (spotSlot + 1) >>> 0;
+  } else {
+    f32[base + 15] = 0;
+    u32[base + 17] = 0;
+  }
+  u32[base + 16] = lt.lightingChannels === undefined ? 0xffff_ffff : lt.lightingChannels >>> 0;
+  u32[base + 18] = 0;
+  u32[base + 19] = 0;
+}
+
 /**
  * Reusable zero-steady-state-allocation clustered lighting builder owned by
  * `KernelStandardSceneRenderer`. Bins local lights into the 3D froxel grid
@@ -860,33 +972,13 @@ export class KernelClusterLightingBuilder {
     const f32 = this.fallbackTexF32;
 
     for (let i = 0; i < lightSlotCount; i++) {
-      const lt = lights[i] as KernelStandardLightInput;
-      const base = i * KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS;
-      const kindCode = lt.kind === 'point' ? 1 : lt.kind === 'spot' ? 2 : 0;
-      const pos = lt.position;
-      const dir = lt.direction;
-      f32[base] = pos !== undefined ? pos[0] : 0;
-      f32[base + 1] = pos !== undefined ? pos[1] : 0;
-      f32[base + 2] = pos !== undefined ? pos[2] : 0;
-      f32[base + 3] = lt.range ?? 0;
-      f32[base + 4] = dir !== undefined ? dir[0] : 0;
-      f32[base + 5] = dir !== undefined ? dir[1] : -1;
-      f32[base + 6] = dir !== undefined ? dir[2] : 0;
-      f32[base + 7] = lt.intensity;
-      f32[base + 8] = lt.color[0];
-      f32[base + 9] = lt.color[1];
-      f32[base + 10] = lt.color[2];
-      const outer = lt.outerConeCos ?? 0.7;
-      f32[base + 11] = outer;
-      f32[base + 12] = kindCode;
-      f32[base + 13] = lt.innerConeCos ?? Math.min(1, outer + 0.1);
-      f32[base + 14] = lt.decay ?? 2.0;
-      const spotSlot = spotSlotByLight.get(i);
-      f32[base + 15] = spotSlot !== undefined ? (lt.shadowIntensity ?? 1.0) : 0;
-      u32[base + 16] = lt.lightingChannels === undefined ? 0xffff_ffff : lt.lightingChannels >>> 0;
-      u32[base + 17] = spotSlot !== undefined ? (spotSlot + 1) >>> 0 : 0;
-      u32[base + 18] = 0;
-      u32[base + 19] = 0;
+      packFallbackTextureLight(
+        f32,
+        u32,
+        i * KERNEL_CLUSTER_FALLBACK_LIGHT_WORDS,
+        lights[i] as KernelStandardLightInput,
+        spotSlotByLight.get(i),
+      );
     }
 
     u32.set(this.clusterGrid.subarray(0, gridWordCount), gridWordOffset);

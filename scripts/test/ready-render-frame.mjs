@@ -43,12 +43,20 @@ function receiptPreparation(receipt, waitForReadyPreparation) {
     : receipt.preparationCompleted;
 }
 
-/** The submitter owns packet admission/recycling; retries must not update World. */
-export async function completeReadyFrame(submit, options = {}) {
+function resolveReadyFrameBudgets(options) {
+  const stageTimeoutMs = options.stageTimeoutMs ?? 15_000;
   const timeoutMs = options.timeoutMs ?? 90_000;
-  const preparationTimeoutMs = options.timeoutMs ?? 15_000;
+  const preparationTimeoutMs = options.timeoutMs ?? stageTimeoutMs;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0)
     throw new Error('Ready-frame owner timeout must be a positive safe integer');
+  if (!Number.isSafeInteger(stageTimeoutMs) || stageTimeoutMs <= 0)
+    throw new Error('Ready-frame stage timeout must be a positive safe integer');
+  return { timeoutMs, stageTimeoutMs, preparationTimeoutMs };
+}
+
+/** The submitter owns packet admission/recycling; retries must not update World. */
+export async function completeReadyFrame(submit, options = {}) {
+  const { timeoutMs, stageTimeoutMs, preparationTimeoutMs } = resolveReadyFrameBudgets(options);
   const deadline = Date.now() + timeoutMs;
   let pendingReason;
   let presentation;
@@ -90,7 +98,7 @@ export async function completeReadyFrame(submit, options = {}) {
     preparedColdScene = true;
   }
   for (;;) {
-    const receipt = await bounded(submit, 'submission', 15_000);
+    const receipt = await bounded(submit, 'submission', stageTimeoutMs);
     attempts++;
     presentation = receipt.presentation;
     frameId = receipt.frameId;
@@ -128,11 +136,12 @@ export async function completeReadyFrame(submit, options = {}) {
     }
     // Native software drivers may finish their first-use pipeline work only
     // with this actual GPU completion. Keep it inside the existing owner budget.
-    const gpuBudget = receipt.presentation === 'ready' && preparedColdScene ? timeoutMs : 15_000;
+    const gpuBudget =
+      receipt.presentation === 'ready' && preparedColdScene ? timeoutMs : stageTimeoutMs;
     const completed = await bounded(() => receipt.completed, 'gpu-completion', gpuBudget);
     if (!completed.ok) throw completed.error;
     if (options.onCompleted !== undefined)
-      await bounded(() => options.onCompleted(receipt), 'completion-consumer', 15_000);
+      await bounded(() => options.onCompleted(receipt), 'completion-consumer', stageTimeoutMs);
     if (receipt.presentation === 'ready') return receipt;
     // The real queue/preparation completion admits the next attempt. Every
     // stage shares the owner's deadline; a late signal cannot submit again.

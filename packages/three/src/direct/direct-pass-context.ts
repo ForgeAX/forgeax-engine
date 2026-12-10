@@ -77,6 +77,7 @@ export interface DirectKernelRenderOptions {
   readonly bloom?: KernelStandardCameraInput['bloom'] | undefined;
   readonly fxaa?: boolean | undefined;
   readonly outputEffects?: KernelStandardCameraInput['outputEffects'] | undefined;
+  readonly motionBlur?: KernelStandardCameraInput['motionBlur'] | undefined;
   readonly volumetricFog?: readonly ThreeVolumetricFogOptions[] | undefined;
   readonly tslPostGraph?: DirectTslPostGraphPlan | undefined;
   readonly isReflectorPass?: boolean | undefined;
@@ -258,7 +259,7 @@ function isDirectSwapchainLoad(
   if (options.ao?.enabled === true || options.bloom?.enabled === true || options.fxaa === true) {
     return false;
   }
-  if (options.outputEffects !== undefined) return false;
+  if (options.outputEffects !== undefined || options.motionBlur !== undefined) return false;
   return options.volumetricFog === undefined || options.volumetricFog.length === 0;
 }
 

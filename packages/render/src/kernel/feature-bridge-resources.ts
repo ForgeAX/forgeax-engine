@@ -13,7 +13,6 @@ import {
   type SamplerId,
   type ShaderProgramId,
   TEXTURE_FORMAT_DEPTH32_FLOAT,
-  TEXTURE_FORMAT_R8_UNORM,
   TEXTURE_FORMAT_RGBA8_UNORM,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
@@ -49,32 +48,6 @@ const GPU_TEX_COPY_DST = 0x02;
 const GPU_TEX_TEXTURE_BINDING = 0x04;
 const GPU_TEX_STORAGE_BINDING = 0x08;
 const GPU_TEX_RENDER_ATTACHMENT = 0x10;
-
-const FEATURE_SHADOW_REVERSE_Z_EXTRACT_WGSL = `
-@group(0) @binding(0) var srcShadow: texture_depth_2d;
-@group(0) @binding(1) var<uniform> params: vec4<f32>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
-  let x = f32((vid & 1u) << 2u) - 1.0;
-  let y = f32((vid & 2u) << 1u) - 1.0;
-  return vec4<f32>(x, y, 0.5, 1.0);
-}
-
-@fragment
-fn fs_main(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
-  var local = pos.xy;
-  let dim = params.z;
-  if (params.w > 0.5 && params.w < 1.5) {
-    local.x = dim - local.x;
-  } else if (params.w >= 1.5) {
-    local.y = dim - local.y;
-  }
-  let dims = vec2<i32>(textureDimensions(srcShadow));
-  let texel = clamp(vec2<i32>(params.xy + floor(local)), vec2<i32>(0), dims - vec2<i32>(1));
-  return 1.0 - textureLoad(srcShadow, texel, 0);
-}
-`;
 
 export const FEATURE_MATERIAL_TEXTURE_PREFIX = 'feature-material-texture/';
 
@@ -183,16 +156,6 @@ export interface ViewAtmosphereFallbackResources {
   readonly clusterLightBuf: BufferId;
   readonly clusterGridBuf: BufferId;
   readonly clusterIndexBuf: BufferId;
-  readonly dummyR8Tex: TextureId;
-  readonly shadowExtractShader: ShaderProgramId;
-}
-
-export interface FeatureReverseZShadowTargets {
-  readonly tileDim: number;
-  readonly dirArrayTex: TextureId;
-  readonly pointCubeArrayTex: TextureId;
-  readonly spotArrayTex: TextureId;
-  readonly dummyColorTex: TextureId;
 }
 
 export interface CompiledInlineGeometryBuffer {
@@ -534,15 +497,13 @@ function detectShaderEntryPoint(
 function buildDepthStencilFromState(
   depthFormat: GPUTextureFormat | undefined,
   state: MaterialRenderState | undefined,
-  isShadowDepthOnly = false,
 ): KernelDepthStencilDesc | undefined {
   if (depthFormat === undefined) return undefined;
   return {
     format: depthFormat,
     depthWriteEnabled: state?.depthWriteEnabled ?? true,
-    depthCompare: isShadowDepthOnly
-      ? (state?.depthCompare ?? 'less-equal')
-      : state?.depthCompare === 'less'
+    depthCompare:
+      state?.depthCompare === 'less'
         ? 'greater'
         : state?.depthCompare === 'less-equal'
           ? 'greater-equal'
@@ -572,12 +533,9 @@ function buildGraphicsShaderDesc(
       : prog.colorFormats.length > 0
         ? (prog.colorFormats as readonly GPUTextureFormat[])
         : [defaultColorFormat];
-  const isShadowDepthOnly =
-    !hasFragment && prog.colorFormats.length === 0 && prog.depthFormat === 'depth32float';
   const depthStencil = buildDepthStencilFromState(
     prog.depthFormat as GPUTextureFormat | undefined,
     state,
-    isShadowDepthOnly,
   );
   const topology = (prog.topology ?? 'triangle-list') as NonNullable<
     KernelShaderProgramDesc['primitiveTopology']
@@ -633,7 +591,6 @@ export class FeatureBridgeResourceRegistry {
   readonly sceneDepth: FeatureBridgeSceneDepthManager;
   private readonly assetTextures = new Map<number, TextureId>();
   private viewFallback: ViewAtmosphereFallbackResources | undefined;
-  private revShadowTargets: FeatureReverseZShadowTargets | undefined;
   private deformationClothShader: ShaderProgramId | undefined;
   private deformationFleshShader: ShaderProgramId | undefined;
   private readonly deformationNodesTextures = new Map<
@@ -883,29 +840,7 @@ export class FeatureBridgeResourceRegistry {
       },
       new Uint8Array(1024 * 4),
     );
-    const dummyR8Tex = this.assets.createTexture({
-      width: 1,
-      height: 1,
-      format: TEXTURE_FORMAT_R8_UNORM,
-      usage: GPU_TEX_RENDER_ATTACHMENT,
-      label: 'feature.view-fallback.dummy-r8',
-    });
-    const shadowExtractShader = this.assets.registerShaderProgram({
-      code: FEATURE_SHADOW_REVERSE_Z_EXTRACT_WGSL,
-      vertexEntryPoint: 'vs_main',
-      fragmentEntryPoint: 'fs_main',
-      layoutFamilyId: 0,
-      colorTargets: [{ format: 'r8unorm', writeMask: 0 }],
-      depthFormat: 'depth32float',
-      depthStencil: {
-        format: 'depth32float',
-        depthWriteEnabled: true,
-        depthCompare: 'always',
-      },
-      cullMode: 'none',
-      primitiveTopology: 'triangle-list',
-      label: 'feature.shadow-bridge.revz-extract',
-    });
+
     if (
       !depthArr.ok ||
       !depthCubeArr.ok ||
@@ -919,9 +854,7 @@ export class FeatureBridgeResourceRegistry {
       !sbuf.ok ||
       !clusterLightBuf.ok ||
       !clusterGridBuf.ok ||
-      !clusterIndexBuf.ok ||
-      !dummyR8Tex.ok ||
-      !shadowExtractShader.ok
+      !clusterIndexBuf.ok
     ) {
       return undefined;
     }
@@ -939,75 +872,8 @@ export class FeatureBridgeResourceRegistry {
       clusterLightBuf: clusterLightBuf.value,
       clusterGridBuf: clusterGridBuf.value,
       clusterIndexBuf: clusterIndexBuf.value,
-      dummyR8Tex: dummyR8Tex.value,
-      shadowExtractShader: shadowExtractShader.value,
     };
     return this.viewFallback;
-  }
-
-  ensureReverseZShadowTargets(tileDim: number): FeatureReverseZShadowTargets | undefined {
-    const dim = Math.max(1, tileDim | 0);
-    if (this.revShadowTargets !== undefined && this.revShadowTargets.tileDim === dim) {
-      return this.revShadowTargets;
-    }
-    if (this.revShadowTargets !== undefined) {
-      this.assets.destroyTexture(this.revShadowTargets.dirArrayTex);
-      this.assets.destroyTexture(this.revShadowTargets.pointCubeArrayTex);
-      this.assets.destroyTexture(this.revShadowTargets.spotArrayTex);
-      this.assets.destroyTexture(this.revShadowTargets.dummyColorTex);
-      this.revShadowTargets = undefined;
-    }
-    const usage = GPU_TEX_TEXTURE_BINDING | GPU_TEX_RENDER_ATTACHMENT;
-    const dirRes = this.assets.createTexture({
-      width: dim,
-      height: dim,
-      arrayLayerCount: 4,
-      format: TEXTURE_FORMAT_DEPTH32_FLOAT,
-      usage,
-      label: 'feature.shadow-bridge.dir-revz',
-    });
-    const ptRes = this.assets.createTexture({
-      width: dim,
-      height: dim,
-      arrayLayerCount: 24,
-      format: TEXTURE_FORMAT_DEPTH32_FLOAT,
-      usage,
-      label: 'feature.shadow-bridge.point-revz',
-    });
-    const spRes = this.assets.createTexture({
-      width: dim,
-      height: dim,
-      arrayLayerCount: 4,
-      format: TEXTURE_FORMAT_DEPTH32_FLOAT,
-      usage,
-      label: 'feature.shadow-bridge.spot-revz',
-    });
-    const dummyRes = this.assets.createTexture({
-      width: dim,
-      height: dim,
-      format: TEXTURE_FORMAT_R8_UNORM,
-      usage: GPU_TEX_RENDER_ATTACHMENT,
-      label: 'feature.shadow-bridge.dummy-color',
-    });
-    if (!dirRes.ok || !ptRes.ok || !spRes.ok || !dummyRes.ok) {
-      if (dirRes.ok) this.assets.destroyTexture(dirRes.value);
-      if (ptRes.ok) this.assets.destroyTexture(ptRes.value);
-      if (spRes.ok) this.assets.destroyTexture(spRes.value);
-      if (dummyRes.ok) this.assets.destroyTexture(dummyRes.value);
-      return undefined;
-    }
-    this.revShadowTargets = {
-      tileDim: dim,
-      dirArrayTex: dirRes.value,
-      pointCubeArrayTex: ptRes.value,
-      spotArrayTex: spRes.value,
-      dummyColorTex: dummyRes.value,
-    };
-    return this.revShadowTargets;
-  }
-
-  getReverseZShadowTargets(): FeatureReverseZShadowTargets | undefined {
-    return this.revShadowTargets;
   }
 
   writeClusterBuffers(lights: Uint8Array, grid: Uint8Array, indices: Uint8Array): void {
@@ -1475,8 +1341,7 @@ export class FeatureBridgeResourceRegistry {
   ): boolean {
     let changed = false;
     const isRetained = (key: string): boolean =>
-      activeScopedNames.has(key) ||
-      (retainScopes !== undefined && retainScopes.has(scopeOfResourceKey(key)));
+      activeScopedNames.has(key) || retainScopes?.has(scopeOfResourceKey(key)) === true;
     for (const [key, rec] of this.buffers) {
       if (!isRetained(key)) {
         if (rec.borrowed !== true) {
@@ -1577,16 +1442,7 @@ export class FeatureBridgeResourceRegistry {
       this.assets.destroyBuffer(this.viewFallback.clusterLightBuf);
       this.assets.destroyBuffer(this.viewFallback.clusterGridBuf);
       this.assets.destroyBuffer(this.viewFallback.clusterIndexBuf);
-      this.assets.destroyTexture(this.viewFallback.dummyR8Tex);
-      this.assets.destroyShaderProgram(this.viewFallback.shadowExtractShader);
       this.viewFallback = undefined;
-    }
-    if (this.revShadowTargets !== undefined) {
-      this.assets.destroyTexture(this.revShadowTargets.dirArrayTex);
-      this.assets.destroyTexture(this.revShadowTargets.pointCubeArrayTex);
-      this.assets.destroyTexture(this.revShadowTargets.spotArrayTex);
-      this.assets.destroyTexture(this.revShadowTargets.dummyColorTex);
-      this.revShadowTargets = undefined;
     }
     for (const texId of this.assetTextures.values()) this.assets.destroyTexture(texId);
     this.assetTextures.clear();

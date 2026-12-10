@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { FrameRecorder } from '../command-stream.js';
 import { createNativeRenderKernel, isNativeRenderKernelAvailable } from '../desktop/index.js';
 import { ok } from '../errors.js';
 import {
@@ -416,6 +417,132 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
     expect(info.dependencies.some((d) => d.kind === 'RAW' && d.resource === 'resolved-color')).toBe(
       true,
     );
+
+    // 4. Multi-pass MSAA chain (clear -> load -> load, storeOp:'auto') merges into 1 physical
+    //    beginRenderPass with resolveTarget on the batch, loadOp:'clear', and storeOp:'discard'.
+    const b4 = new KernelRenderGraphBuilder<undefined>();
+    const chainMsaa = b4
+      .createTexture('chain-msaa', { format: 'rgba16float', sampleCount: 4 })
+      .unwrap();
+    const chainResolved = b4.createTexture('chain-resolved', { format: 'rgba16float' }).unwrap();
+    const chainDepth = b4
+      .createTexture('chain-depth', { format: 'depth32float', sampleCount: 4 })
+      .unwrap();
+    for (const [idx, passName] of ['sky', 'opaque', 'transparent'].entries()) {
+      b4.addRasterPass(passName, {
+        colorAttachments: [
+          {
+            target: chainMsaa,
+            resolveTarget: chainResolved,
+            loadOp: idx === 0 ? 'clear' : 'load',
+            storeOp: 'auto',
+          },
+        ],
+        depthAttachment: {
+          target: chainDepth,
+          loadOp: idx === 0 ? 'clear' : 'load',
+          storeOp: 'store',
+          clearDepth: 0,
+        },
+        encode() {},
+      }).unwrap();
+    }
+    const c4 = b4.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
+    const rec4 = new FrameRecorder();
+    const begin4 = vi.spyOn(rec4, 'beginRenderPass');
+    c4.record(rec4, undefined);
+    expect(begin4).toHaveBeenCalledTimes(1);
+    expect(begin4.mock.calls[0]?.[0]?.colorAttachments[0]).toMatchObject({
+      loadOp: 'clear',
+      storeOp: 'discard',
+    });
+    expect(begin4.mock.calls[0]?.[0]?.colorAttachments[0]?.resolveTarget).toBeDefined();
+    const info4 = c4.inspect();
+    expect(info4.rasterBatches).toHaveLength(1);
+    expect(info4.rasterBatches[0]?.name).toBe('sky + opaque + transparent');
+    expect(info4.rasterBatches[0]?.colorAttachments[0]).toMatchObject({
+      loadOp: 'clear',
+      storeOp: 'discard',
+      resolveTarget: 'chain-resolved',
+    });
+    expect(info4.passes[2]?.autoDiscardedAttachments).toEqual(['chain-msaa']);
+
+    // 5. Unmerged multi-pass MSAA chain (separated by an unrelated copy barrier) still resolves
+    //    storeOp:'auto' -> 'discard' on the final loadOp:'load' writer when dead after resolve.
+    const b5 = new KernelRenderGraphBuilder<undefined>();
+    const splitMsaa = b5
+      .createTexture('split-msaa', { format: 'rgba8unorm', sampleCount: 4 })
+      .unwrap();
+    const splitResolved = b5.createTexture('split-resolved', { format: 'rgba8unorm' }).unwrap();
+    const unrelatedSrc = b5.createTexture('unrelated-src', { format: 'rgba8unorm' }).unwrap();
+    const unrelatedDst = b5.createTexture('unrelated-dst', { format: 'rgba8unorm' }).unwrap();
+    b5.addRasterPass('seed-unrelated', {
+      colorAttachments: [{ target: unrelatedSrc, loadOp: 'clear', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    b5.addRasterPass('msaa-first', {
+      colorAttachments: [
+        { target: splitMsaa, resolveTarget: splitResolved, loadOp: 'clear', storeOp: 'auto' },
+      ],
+      encode() {},
+    }).unwrap();
+    b5.addCopyTexturePass('unrelated-barrier', {
+      source: unrelatedSrc,
+      destination: unrelatedDst,
+    }).unwrap();
+    b5.addRasterPass('msaa-final', {
+      colorAttachments: [
+        { target: splitMsaa, resolveTarget: splitResolved, loadOp: 'load', storeOp: 'auto' },
+      ],
+      encode() {},
+    }).unwrap();
+    const c5 = b5.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
+    const rec5 = new FrameRecorder();
+    const begin5 = vi.spyOn(rec5, 'beginRenderPass');
+    c5.record(rec5, undefined);
+    // seed-unrelated (1) + msaa-first (2) + msaa-final (3); barrier prevents batching msaa-first + msaa-final.
+    expect(begin5).toHaveBeenCalledTimes(3);
+    expect(begin5.mock.calls[1]?.[0]?.colorAttachments[0]).toMatchObject({
+      loadOp: 'clear',
+      storeOp: 'store',
+    });
+    expect(begin5.mock.calls[1]?.[0]?.colorAttachments[0]?.resolveTarget).toBeUndefined();
+    expect(begin5.mock.calls[2]?.[0]?.colorAttachments[0]).toMatchObject({
+      loadOp: 'load',
+      storeOp: 'discard',
+    });
+    expect(begin5.mock.calls[2]?.[0]?.colorAttachments[0]?.resolveTarget).toBeDefined();
+
+    // 6. Conditional (`when`) predicates break batching cleanly while unconditional peers stay merged.
+    const b6 = new KernelRenderGraphBuilder<{ readonly runMiddle: boolean }>();
+    const rt6 = b6.createTexture('rt6', { format: 'rgba8unorm' }).unwrap();
+    b6.addRasterPass('p0', {
+      colorAttachments: [{ target: rt6, loadOp: 'clear', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    b6.addRasterPass('p1-cond', {
+      when: (frame) => frame.runMiddle,
+      colorAttachments: [{ target: rt6, loadOp: 'load', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    b6.addRasterPass('p2', {
+      colorAttachments: [{ target: rt6, loadOp: 'load', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    b6.addRasterPass('p3', {
+      colorAttachments: [{ target: rt6, loadOp: 'load', storeOp: 'store' }],
+      encode() {},
+    }).unwrap();
+    const c6 = b6.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
+    expect(c6.inspect().rasterBatches.map((b) => b.name)).toEqual(['p0', 'p1-cond', 'p2 + p3']);
+    const rec6Skip = new FrameRecorder();
+    const begin6Skip = vi.spyOn(rec6Skip, 'beginRenderPass');
+    c6.record(rec6Skip, { runMiddle: false });
+    expect(begin6Skip).toHaveBeenCalledTimes(2);
+    const rec6Run = new FrameRecorder();
+    const begin6Run = vi.spyOn(rec6Run, 'beginRenderPass');
+    c6.record(rec6Run, { runMiddle: true });
+    expect(begin6Run).toHaveBeenCalledTimes(3);
   });
 
   it('tracks both native UI accesses and rejects a backdrop that aliases its output', () => {

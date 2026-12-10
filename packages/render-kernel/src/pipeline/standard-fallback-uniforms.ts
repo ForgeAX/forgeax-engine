@@ -2,8 +2,13 @@ import { TONEMAP_SHADER_MODE } from '@forgeax/engine-shader';
 import type { FrameSubmitReceipt } from '../contract.js';
 import type { MeshId, SamplerId, TextureId } from '../handles.js';
 import type { KernelClusterFallbackTextureMeta } from './cluster-lighting.js';
-import { kernelMat4Invert } from './math.js';
-import { fogModeToCode } from './shared-shaders.js';
+import { hasPositiveLightRadiance, kernelMat4Invert } from './math.js';
+import { packDirectOutputUniform } from './output-effects.js';
+import {
+  fogModeToCode,
+  KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
+  KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+} from './shared-shaders.js';
 import { packAtmosphereAerialUniform } from './standard-renderer-helpers.js';
 import type {
   KernelResourceKey,
@@ -30,6 +35,8 @@ export const FALLBACK_SCENE_UBO_FLOATS = FALLBACK_SCENE_PCSS_OFFSET + 4;
 export const CONTACT_SHADOW_UBO_FLOATS = 40;
 
 const EMPTY_U32 = new Uint32Array(0);
+const SPOT_ATLAS_SLOT_SCRATCH = new Int8Array(MAX_FALLBACK_LIGHTS);
+const SPOT_LOCAL_SLOT_SCRATCH = new Int8Array(MAX_FALLBACK_LIGHTS);
 
 export function buildAsyncExternalReceipt(
   frameId: number,
@@ -140,7 +147,128 @@ function packFallbackFog(out: Float32Array, fog: KernelStandardFrameInput['fog']
   out[39] = 0;
 }
 
+type RectLightFallbackExtras = KernelStandardLightInput & {
+  readonly twoSided?: boolean | undefined;
+  readonly rectTwoSided?: boolean | undefined;
+  readonly sourceTextureSlot?: number | undefined;
+  readonly rectSourceTextureSlot?: number | undefined;
+};
+
+function readRectTwoSidedBit(lt: KernelStandardLightInput): number {
+  const extra = lt as RectLightFallbackExtras;
+  return extra.twoSided === true || extra.rectTwoSided === true ? 1 : 0;
+}
+
+function readRectSourceTextureSlot(lt: KernelStandardLightInput): number {
+  const extra = lt as RectLightFallbackExtras;
+  const raw = extra.sourceTextureSlot ?? extra.rectSourceTextureSlot ?? 0;
+  return Number.isFinite(raw) && raw > 0 ? Math.trunc(raw) >>> 0 : 0;
+}
+
+const ZERO_POS3: readonly [number, number, number] = [0, 0, 0];
+const DEFAULT_RECT_RIGHT3: readonly [number, number, number] = [1, 0, 0];
+const DEFAULT_RECT_UP4: readonly [number, number, number, number] = [0, 1, 0, 0.5];
+
+function packFallbackRectLight(
+  out: Float32Array,
+  offset: number,
+  lt: KernelStandardLightInput,
+): void {
+  const pos = lt.position ?? ZERO_POS3;
+  const dir = lt.direction ?? DEFAULT_RECT_RIGHT3;
+  const halfW = lt.range !== undefined && Number.isFinite(lt.range) ? lt.range : 0.5;
+  const rh = lt.rectHalfHeight ?? DEFAULT_RECT_UP4;
+  const halfH = Number.isFinite(rh[3]) ? rh[3] : 0.5;
+  out[offset] = pos[0];
+  out[offset + 1] = pos[1];
+  out[offset + 2] = pos[2];
+  // Rect lights store half-width in `lt.range`; keep attenuation range unbounded (0) on fallback UBO.
+  out[offset + 3] = 0;
+  // Pack `right * halfW` into direction_intensity.xyz.
+  out[offset + 4] = dir[0] * halfW;
+  out[offset + 5] = dir[1] * halfW;
+  out[offset + 6] = dir[2] * halfW;
+  out[offset + 7] = lt.intensity;
+  out[offset + 8] = lt.color[0];
+  out[offset + 9] = lt.color[1];
+  out[offset + 10] = lt.color[2];
+  out[offset + 11] = halfH;
+  out[offset + 12] = 3; // LIGHT_TYPE_RECT = 3u
+  // Pack `up * halfH` into meta_inner_decay.yzw.
+  out[offset + 13] = rh[0] * halfH;
+  out[offset + 14] = rh[1] * halfH;
+  out[offset + 15] = rh[2] * halfH;
+}
+
+function packFallbackLightChannelRow(
+  out: Float32Array,
+  channelsU32: Uint32Array,
+  index: number,
+  lt: KernelStandardLightInput,
+  atlasSlot: number | undefined,
+  localSlot: number | undefined,
+): void {
+  channelsU32[index * 4] = (lt.lightingChannels ?? 0xffff_ffff) >>> 0;
+  if (lt.kind === 'rect') {
+    channelsU32[index * 4 + 1] = 0;
+    channelsU32[index * 4 + 2] = readRectTwoSidedBit(lt);
+    channelsU32[index * 4 + 3] = readRectSourceTextureSlot(lt);
+    return;
+  }
+  channelsU32[index * 4 + 1] = atlasSlot !== undefined ? (atlasSlot + 1) >>> 0 : 0;
+  channelsU32[index * 4 + 2] = localSlot !== undefined ? localSlot >>> 0 : 0;
+  channelsU32[index * 4 + 3] = 0;
+  out[136 + index * 16 + 15] = atlasSlot !== undefined ? (lt.shadowIntensity ?? 1.0) : 0;
+}
+
+function packFallbackLightRows(
+  out: Float32Array,
+  lights: readonly KernelStandardLightInput[],
+  lightCount: number,
+  spotShadowSlots: readonly { readonly lightIndex: number; readonly slot: number }[] | undefined,
+): void {
+  const channelsU32 = new Uint32Array(
+    out.buffer,
+    out.byteOffset + (136 + MAX_FALLBACK_LIGHTS * 16) * 4,
+    MAX_FALLBACK_LIGHTS * 4,
+  );
+  SPOT_ATLAS_SLOT_SCRATCH.fill(-1, 0, lightCount);
+  SPOT_LOCAL_SLOT_SCRATCH.fill(-1, 0, lightCount);
+  if (spotShadowSlots !== undefined) {
+    for (let s = 0; s < spotShadowSlots.length; s++) {
+      const entry = spotShadowSlots[s];
+      if (entry === undefined || entry.slot < 0 || entry.slot >= 4) continue;
+      if (entry.lightIndex >= 0 && entry.lightIndex < lightCount) {
+        SPOT_ATLAS_SLOT_SCRATCH[entry.lightIndex] = entry.slot;
+        SPOT_LOCAL_SLOT_SCRATCH[entry.lightIndex] = s;
+      }
+      // Encode 1-based local `t_shadow_spot` array layer into `cascade_atlas_rect[atlasSlot].w`
+      // so `fb_sample_spot_shadow(atlasSlot, ...)` resolves the spot layer identically for both
+      // non-clustered (`light_channels`) and clustered (`t_cluster_data`) WebGL2 fallback paths.
+      out[108 + entry.slot * 4 + 3] = s + 1;
+    }
+  }
+  for (let i = 0; i < lightCount; i++) {
+    const lt = lights[i] as KernelStandardLightInput;
+    packFallbackLight(out, 136 + i * 16, lt);
+    const atlasSlotRaw = SPOT_ATLAS_SLOT_SCRATCH[i] ?? -1;
+    const localSlotRaw = SPOT_LOCAL_SLOT_SCRATCH[i] ?? -1;
+    packFallbackLightChannelRow(
+      out,
+      channelsU32,
+      i,
+      lt,
+      atlasSlotRaw >= 0 ? atlasSlotRaw : undefined,
+      localSlotRaw >= 0 ? localSlotRaw : undefined,
+    );
+  }
+}
+
 function packFallbackLight(out: Float32Array, offset: number, lt: KernelStandardLightInput): void {
+  if (lt.kind === 'rect') {
+    packFallbackRectLight(out, offset, lt);
+    return;
+  }
   const kindCode = lt.kind === 'point' ? 1 : lt.kind === 'spot' ? 2 : 0;
   const pos = lt.position;
   const dir = lt.direction;
@@ -189,6 +317,11 @@ export interface FallbackShadowUniformInput {
   readonly ssrThickness?: number | undefined;
   readonly ssrMaxRoughness?: number | undefined;
   readonly hasForwardSsaoMask?: boolean | undefined;
+  readonly externalOpaqueFog?: boolean | undefined;
+  readonly solarTransmittance?: boolean | undefined;
+  readonly surfaceMipBias?: number | undefined;
+  readonly outputDither?: boolean | undefined;
+  readonly premultipliedAlpha?: boolean | undefined;
 }
 
 export function resolveContactShadowLight(
@@ -199,7 +332,7 @@ export function resolveContactShadowLight(
     const lt = input.lights[i] as KernelStandardLightInput;
     if (lt.kind !== 'directional') continue;
     const len = lt.contactShadowLength ?? 0;
-    return Number.isFinite(len) && len > 0 ? lt : undefined;
+    return hasPositiveLightRadiance(lt) && Number.isFinite(len) && len > 0 ? lt : undefined;
   }
   return undefined;
 }
@@ -338,7 +471,7 @@ export function packFallbackSceneUniform(
       out[rectOff] = (c % cols) * invCols;
       out[rectOff + 1] = Math.floor(c / cols) * invRows;
       out[rectOff + 2] = invCols;
-      out[rectOff + 3] = invRows;
+      out[rectOff + 3] = 0;
     }
     if (shadow.cascadeSplits !== undefined) {
       out[124] = shadow.cascadeSplits[0] ?? 1000;
@@ -372,33 +505,12 @@ export function packFallbackSceneUniform(
       out[vpOff + 15] = 1;
       const rectOff = 108 + c * 4;
       out[rectOff + 2] = 1;
-      out[rectOff + 3] = 1;
+      out[rectOff + 3] = 0;
     }
   }
   out[135] = shadow?.hasContactMask === true ? 1.0 : 0.0;
 
-  const channelsU32 = new Uint32Array(
-    out.buffer,
-    out.byteOffset + (136 + MAX_FALLBACK_LIGHTS * 16) * 4,
-    MAX_FALLBACK_LIGHTS * 4,
-  );
-  const spotSlotByLight = new Map<number, number>();
-  if (shadow?.spotShadowSlots !== undefined) {
-    for (const entry of shadow.spotShadowSlots) {
-      if (entry.slot >= 0 && entry.slot < 4) {
-        spotSlotByLight.set(entry.lightIndex, entry.slot);
-      }
-    }
-  }
-  for (let i = 0; i < lightCount; i++) {
-    const lt = input.lights[i] as KernelStandardLightInput;
-    packFallbackLight(out, 136 + i * 16, lt);
-    channelsU32[i * 4] =
-      lt.lightingChannels === undefined ? 0xffff_ffff : lt.lightingChannels >>> 0;
-    const spotSlot = spotSlotByLight.get(i);
-    channelsU32[i * 4 + 1] = spotSlot !== undefined ? (spotSlot + 1) >>> 0 : 0;
-    out[136 + i * 16 + 15] = spotSlot !== undefined ? (lt.shadowIntensity ?? 1.0) : 0;
-  }
+  packFallbackLightRows(out, input.lights, lightCount, shadow?.spotShadowSlots);
   packAtmosphereAerialUniform(out, FALLBACK_SCENE_ATMO_OFFSET, input.atmosphereAerial);
   const vm = input.camera.view;
   if (vm !== undefined && vm.length >= 16) {
@@ -429,11 +541,7 @@ export function packFallbackSceneUniform(
     clusterU32[10] = cm.dirWordOffset >>> 0;
     out[FALLBACK_SCENE_CLUSTER_OFFSET + 27] = cm.viewportHeight;
   }
-  const directOff = FALLBACK_SCENE_DIRECT_OFFSET;
-  out[directOff] = shadow?.directOutputModePlusOne ?? 0;
-  out[directOff + 1] = shadow?.directOutputEncodeSrgb === true ? 1 : 0;
-  out[directOff + 2] = 0;
-  out[directOff + 3] = 0;
+  packFallbackDirectOutputUniform(out, input, shadow);
   const ssrOff = FALLBACK_SCENE_SSR_OFFSET;
   if (shadow?.ssrPrevViewProj !== undefined && shadow.ssrPrevViewProj.length >= 16) {
     out.set(shadow.ssrPrevViewProj.subarray(0, 16), ssrOff);
@@ -449,18 +557,36 @@ export function packFallbackSceneUniform(
   out[ssrOff + 21] = camFar;
   out[ssrOff + 22] = camOrtho ? 1.0 : 0.0;
   out[ssrOff + 23] = shadow?.hasForwardSsaoMask === true ? 1.0 : 0.0;
-  packFallbackShadowPcssParams(out, shadow?.shadowLight);
+  packFallbackShadowPcssParams(out, input, shadow);
+}
+
+function packFallbackDirectOutputUniform(
+  out: Float32Array,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  shadow: FallbackShadowUniformInput | undefined,
+): void {
+  const modePlusOne = shadow?.directOutputModePlusOne ?? 0;
+  packDirectOutputUniform(out, FALLBACK_SCENE_DIRECT_OFFSET, {
+    enabled: modePlusOne > 0,
+    tonemapCode: modePlusOne > 0 ? modePlusOne - 1 : 0,
+    encodeSrgb: shadow?.directOutputEncodeSrgb === true,
+    whitePoint: input.camera.whitePoint,
+    outputColorSpace: input.camera.outputColorSpace,
+    outputDither: shadow?.outputDither ?? input.outputDither ?? input.camera.outputDither ?? true,
+    premultipliedAlpha:
+      shadow?.premultipliedAlpha ??
+      input.premultipliedAlpha ??
+      input.camera.premultipliedAlpha ??
+      false,
+  });
 }
 
 function packFallbackShadowPcssParams(
   out: Float32Array,
-  pcssLight:
-    | {
-        readonly shadowAngularRadius?: number | undefined;
-        readonly shadowMaxPenumbraTexels?: number | undefined;
-      }
-    | undefined,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  shadow: FallbackShadowUniformInput | undefined,
 ): void {
+  const pcssLight = shadow?.shadowLight;
   const pcssOff = FALLBACK_SCENE_PCSS_OFFSET;
   const pcssAngRad =
     pcssLight?.shadowAngularRadius !== undefined &&
@@ -474,10 +600,22 @@ function packFallbackShadowPcssParams(
     pcssLight.shadowMaxPenumbraTexels > 0
       ? pcssLight.shadowMaxPenumbraTexels
       : 4.0;
+  const extOpaqueFog = shadow?.externalOpaqueFog === true;
+  const solarTrans = shadow?.solarTransmittance === true;
+  const extraFlags = (extOpaqueFog ? 1 : 0) | (solarTrans ? 2 : 0);
+  const rawMipBias = shadow?.surfaceMipBias ?? input.surfaceMipBias ?? input.camera.surfaceMipBias;
+  const mipBias = rawMipBias !== undefined && Number.isFinite(rawMipBias) ? rawMipBias : 0;
   out[pcssOff] = Math.tan(pcssAngRad);
   out[pcssOff + 1] = pcssMaxPenumbra;
-  out[pcssOff + 2] = 0;
-  out[pcssOff + 3] = 0;
+  out[pcssOff + 2] = extraFlags;
+  out[pcssOff + 3] = mipBias;
+  if (extOpaqueFog || solarTrans) {
+    const curFlags = Math.round(Math.max(out[134] ?? 0, 0));
+    out[134] =
+      curFlags |
+      (extOpaqueFog ? KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG : 0) |
+      (solarTrans ? KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE : 0);
+  }
 }
 
 export interface FallbackMeshRecordLike {
@@ -519,6 +657,90 @@ function isFallbackClipCapCandidate(mat: FallbackMaterialRecordLike): boolean {
   );
 }
 
+function buildFallbackMaterialDrawState(mat: FallbackMaterialRecordLike, clipCaps: boolean) {
+  const mi = mat.input;
+  const capCandidate = clipCaps && isFallbackClipCapCandidate(mat);
+  return {
+    transparent: mat.transparent,
+    additive: mi.additive === true,
+    ...(mi.blendMode === undefined ? {} : { blendMode: mi.blendMode }),
+    ...(mi.premultipliedAlpha === true ? { premultipliedAlpha: true } : {}),
+    ...(mi.mirroredFrontFace === true ? { mirroredFrontFace: true } : {}),
+    ...(mi.flatShading === true ? { flatShading: true } : {}),
+    masked: mat.masked,
+    alphaCutoff: mi.alphaCutoff,
+    doubleSided: mi.doubleSided === true || capCandidate,
+    cullMode: capCandidate ? ('none' as const) : mi.cullMode,
+    depthWrite: mi.depthWrite,
+    depthTest: mi.depthTest,
+    ...(mi.depthCompare === undefined ? {} : { depthCompare: mi.depthCompare }),
+    ...(mi.depthBias === undefined ? {} : { depthBias: mi.depthBias }),
+    ...(mi.depthBiasSlopeScale === undefined
+      ? {}
+      : { depthBiasSlopeScale: mi.depthBiasSlopeScale }),
+    ...(mi.depthBiasClamp === undefined ? {} : { depthBiasClamp: mi.depthBiasClamp }),
+    hasAlphaTexture: mi.hasAlphaTexture,
+    alphaTextureChannel: mi.alphaTextureChannel,
+    unlit: mat.unlit,
+    fog: mi.fog,
+    vertexColors: mi.vertexColors === true,
+    flipYBaseColor: mi.flipYBaseColor === true,
+    primitiveTopology: mi.primitiveTopology,
+    baseColor: mat.baseColor,
+    emissive: mat.emissive,
+    roughness: mat.roughness,
+    metallic: mat.metallic,
+    normalScale: mi.normalScale,
+    normalScaleY: mi.normalScaleY,
+    ...(mi.specularIntensity === undefined ? {} : { specularIntensity: mi.specularIntensity }),
+    occlusionStrength: mi.occlusionStrength,
+    envMapIntensity: mi.envMapIntensity,
+    uvTransform: mi.uvTransform,
+    baseColorTexId: mat.baseColorTexId,
+    normalTexId: mat.normalTexId,
+    metallicRoughnessTexId: mat.metallicRoughnessTexId,
+    emissiveTexId: mat.emissiveTexId,
+    occlusionTexId: mat.occlusionTexId,
+    samplerId: mat.samplerId,
+  };
+}
+
+function buildUniformFallbackDraw(
+  obj: KernelStandardRenderObjectInput,
+  mesh: FallbackMeshRecordLike,
+  mat: FallbackMaterialRecordLike,
+  sub: FallbackMeshRecordLike['submeshes'][number],
+  clipCaps: boolean,
+  skinJoints: Float32Array | undefined,
+): KernelUniformFallbackDraw {
+  const mi = mat.input;
+  return {
+    layerMask: obj.layerMask,
+    lightingChannels: obj.lightingChannels,
+    entityOrder:
+      obj.renderOrder !== undefined
+        ? Math.max(0, Math.min(65535, Math.trunc(obj.renderOrder)))
+        : obj.entityId & 0xffff,
+    meshId: mesh.meshId,
+    indexCount: sub.indexCount,
+    vertexCount: sub.vertexCount,
+    isUint32Index: mesh.isUint32Index,
+    firstIndex: sub.firstIndex,
+    baseVertex: sub.baseVertex,
+    firstVertex: sub.firstVertex,
+    ...buildFallbackMaterialDrawState(mat, clipCaps),
+    ...(obj.tint === undefined ? {} : { tint: obj.tint }),
+    worldMatrix: obj.worldMatrix,
+    castShadow:
+      obj.castShadow !== false &&
+      (mi.primitiveTopology === undefined || mi.primitiveTopology === 'triangle-list'),
+    receiveShadow: obj.receiveShadow !== false,
+    ...(mesh.skinned ? { skinned: true } : {}),
+    ...(skinJoints === undefined ? {} : { skinJoints }),
+    ...(obj.skinInLocalSpace || obj.skinAffinePoint ? { skinInLocalSpace: true } : {}),
+  };
+}
+
 export function collectUniformFallbackDraws(
   objects: readonly KernelStandardRenderObjectInput[],
   meshes: ReadonlyMap<KernelResourceKey, FallbackMeshRecordLike>,
@@ -541,71 +763,51 @@ export function collectUniformFallbackDraws(
     if (mat.transparent) hasTransparent = true;
     const sub = mesh.submeshes[obj.submeshIndex ?? 0] ?? mesh.submeshes[0];
     if (sub === undefined) continue;
-    const mi = mat.input;
-    const capCandidate = clipCaps && isFallbackClipCapCandidate(mat);
     const skinJoints =
       mesh.skinned && obj.skinKey !== undefined
         ? skinPalettes?.get(obj.skinKey)?.matrices
         : undefined;
     if (mesh.skinned && skinJoints !== undefined) skinnedCount += 1;
-    fallbackDraws.push({
-      layerMask: obj.layerMask,
-      lightingChannels: obj.lightingChannels,
-      entityOrder: obj.entityId & 0xffff,
-      meshId: mesh.meshId,
-      indexCount: sub.indexCount,
-      vertexCount: sub.vertexCount,
-      isUint32Index: mesh.isUint32Index,
-      firstIndex: sub.firstIndex,
-      baseVertex: sub.baseVertex,
-      firstVertex: sub.firstVertex,
-      transparent: mat.transparent,
-      additive: mi.additive === true,
-      masked: mat.masked,
-      alphaCutoff: mi.alphaCutoff,
-      doubleSided: mi.doubleSided === true || capCandidate,
-      cullMode: capCandidate ? 'none' : mi.cullMode,
-      depthWrite: mi.depthWrite,
-      depthTest: mi.depthTest,
-      ...(mi.depthCompare === undefined ? {} : { depthCompare: mi.depthCompare }),
-      ...(mi.depthBias === undefined ? {} : { depthBias: mi.depthBias }),
-      ...(mi.depthBiasSlopeScale === undefined
-        ? {}
-        : { depthBiasSlopeScale: mi.depthBiasSlopeScale }),
-      ...(mi.depthBiasClamp === undefined ? {} : { depthBiasClamp: mi.depthBiasClamp }),
-      hasAlphaTexture: mi.hasAlphaTexture,
-      alphaTextureChannel: mi.alphaTextureChannel,
-      unlit: mat.unlit,
-      fog: mi.fog,
-      vertexColors: mi.vertexColors === true,
-      flipYBaseColor: mi.flipYBaseColor === true,
-      primitiveTopology: mi.primitiveTopology,
-      baseColor: mat.baseColor,
-      ...(obj.tint === undefined ? {} : { tint: obj.tint }),
-      emissive: mat.emissive,
-      roughness: mat.roughness,
-      metallic: mat.metallic,
-      normalScale: mi.normalScale,
-      normalScaleY: mi.normalScaleY,
-      ...(mi.specularIntensity === undefined ? {} : { specularIntensity: mi.specularIntensity }),
-      occlusionStrength: mi.occlusionStrength,
-      envMapIntensity: mi.envMapIntensity,
-      uvTransform: mi.uvTransform,
-      worldMatrix: obj.worldMatrix,
-      castShadow:
-        obj.castShadow !== false &&
-        (mi.primitiveTopology === undefined || mi.primitiveTopology === 'triangle-list'),
-      receiveShadow: obj.receiveShadow !== false,
-      baseColorTexId: mat.baseColorTexId,
-      normalTexId: mat.normalTexId,
-      metallicRoughnessTexId: mat.metallicRoughnessTexId,
-      emissiveTexId: mat.emissiveTexId,
-      occlusionTexId: mat.occlusionTexId,
-      samplerId: mat.samplerId,
-      ...(mesh.skinned ? { skinned: true } : {}),
-      ...(skinJoints === undefined ? {} : { skinJoints }),
-      ...(obj.skinInLocalSpace || obj.skinAffinePoint ? { skinInLocalSpace: true } : {}),
-    });
+    fallbackDraws.push(buildUniformFallbackDraw(obj, mesh, mat, sub, clipCaps, skinJoints));
   }
   return { hasTransparent, skinnedCount, fallbackDraws };
+}
+
+/** Authoritative WebGL2 `SkinUniformTask` UBO layout (`255 * 64 + 16 = 16,336 B <= 16 KiB`). */
+export const SKIN_UNIFORM_TASK_MAX_JOINTS = 255;
+export const SKIN_UNIFORM_TASK_BYTE_LENGTH = SKIN_UNIFORM_TASK_MAX_JOINTS * 64 + 16;
+export const FALLBACK_EMPTY_SKIN_UNIFORM_BYTES = new Uint8Array(SKIN_UNIFORM_TASK_BYTE_LENGTH);
+
+export function packSkinUniformTaskBytes(
+  outBytes: Uint8Array,
+  skinJoints: Float32Array | undefined,
+  skinInLocalSpace = false,
+): Uint8Array {
+  const jointFloats =
+    skinJoints === undefined
+      ? 0
+      : Math.min(skinJoints.length & ~15, SKIN_UNIFORM_TASK_MAX_JOINTS * 16);
+  const jointCount = jointFloats >> 4;
+  if (jointCount <= 0 || skinJoints === undefined) {
+    return FALLBACK_EMPTY_SKIN_UNIFORM_BYTES;
+  }
+  const f32 = new Float32Array(
+    outBytes.buffer,
+    outBytes.byteOffset,
+    SKIN_UNIFORM_TASK_MAX_JOINTS * 16,
+  );
+  f32.set(skinJoints.subarray(0, jointFloats), 0);
+  if (jointFloats < f32.length) {
+    f32.fill(0, jointFloats);
+  }
+  const u32 = new Uint32Array(
+    outBytes.buffer,
+    outBytes.byteOffset + SKIN_UNIFORM_TASK_MAX_JOINTS * 64,
+    4,
+  );
+  u32[0] = jointCount >>> 0;
+  u32[1] = skinInLocalSpace ? 1 : 0;
+  u32[2] = 0;
+  u32[3] = 0;
+  return outBytes;
 }

@@ -36,8 +36,10 @@ import {
   WATER_OCEAN_FFT_KERNEL_FEATURE,
   WATER_OCEAN_VISUAL_KERNEL_FEATURE,
   type WaterOceanDispersiveInput,
+  type WaterOceanFftExecutionMode,
   type WaterOceanFftInspection,
   type WaterOceanFftKernelFeatureHandle,
+  type WaterOceanFftKernelFeatureOptions,
   type WaterOceanFftOutput,
   type WaterOceanFftRefusal,
   type WaterOceanWaveImpulse,
@@ -45,8 +47,13 @@ import {
 import { waterShallowColliders } from './ecs-water-fluid-sync';
 
 export interface WaterOceanSyncHostAdapter {
+  /** Whether the active device supports WebGPU compute shaders; `false` triggers `gerstner-fallback`. */
+  readonly supportsCompute?: boolean | undefined;
   /** `name`: the feature of a second field; omitted, the patch's own. */
-  enableWaterOceanFft(name?: string): Result<WaterOceanFftKernelFeatureHandle, KernelError>;
+  enableWaterOceanFft(
+    name?: string,
+    options?: WaterOceanFftKernelFeatureOptions,
+  ): Result<WaterOceanFftKernelFeatureHandle, KernelError>;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
   /** The uploaded noise texture of a recipe, when the World holds that asset. */
   waterOceanNoise(world: World, guid: string): TextureId | undefined;
@@ -85,10 +92,13 @@ export type WaterOceanSyncIssue =
   /** Opted-in bodies that made no waves: past the column or impulse capacity, or of a shape without a column. */
   | { readonly kind: 'collider-sources-ignored'; readonly capacity: number; readonly shape: number }
   /** The water system rejected a submitted or completed frame as stale. */
-  | { readonly kind: 'receipt-failed'; readonly error: WaterAdvancedError };
+  | { readonly kind: 'receipt-failed'; readonly error: WaterAdvancedError }
+  /** Device lacks compute shaders; FFT ocean skipped cleanly for analytical Gerstner waves. */
+  | { readonly kind: 'gerstner-fallback' };
 
 export interface WaterOceanSyncStatus {
   readonly active: boolean;
+  readonly mode: WaterOceanFftExecutionMode;
   /** Water bodies whose material was given the field in the last frame. */
   readonly consumers: number;
   readonly issues: readonly WaterOceanSyncIssue[];
@@ -113,6 +123,7 @@ type GravityFrame = NonNullable<ReturnType<WaterOceanPatch['frame']>>;
 export class EcsWaterOceanSync {
   private readonly deviceGeneration = nextDeviceGeneration++;
   private handle: WaterOceanFftKernelFeatureHandle | undefined;
+  private mode: WaterOceanFftExecutionMode = 'compute';
   private enabled = false;
   private issues: readonly WaterOceanSyncIssue[] = NO_ISSUES;
   private patch: WaterOceanPatch | undefined;
@@ -168,6 +179,10 @@ export class EcsWaterOceanSync {
       this.retire(host);
       return;
     }
+    if (host.supportsCompute === false) {
+      this.enterGerstnerFallback(host);
+      return;
+    }
     const namesKey = `${patch.recipe.guid}|${world.identity}`;
     if (namesKey !== this.namesKey) {
       const names = waterOceanPatchOutputNames(patch.recipe.guid, world.identity);
@@ -198,15 +213,9 @@ export class EcsWaterOceanSync {
       this.setEnabled(host, false);
       return;
     }
-    if (this.handle === undefined) {
-      const created = host.enableWaterOceanFft();
-      if (!created.ok) {
-        this.issues = [...this.issues, { kind: 'feature-failed', error: created.error }];
-        return;
-      }
-      this.handle = created.value;
-    }
-    const admitted = this.handle.set({
+    const handle = this.ensureHandle(host);
+    if (handle === undefined) return;
+    const admitted = handle.set({
       config,
       displacementScale: config.chopHack,
       timeSeconds: frame.timeSeconds,
@@ -217,9 +226,7 @@ export class EcsWaterOceanSync {
       paused: frame.paused,
     });
     if (!admitted.ok) {
-      this.issues = [...this.issues, { kind: 'refused', reason: admitted.error }];
-      this.allocatedSize = 0;
-      this.setEnabled(host, false);
+      this.handleRefusal(host, admitted.error);
       return;
     }
     patch.retain(frame);
@@ -258,9 +265,15 @@ export class EcsWaterOceanSync {
       this.setVisualEnabled(host, false);
     };
     if (this.visual === undefined) {
-      const created = host.enableWaterOceanFft(WATER_OCEAN_VISUAL_KERNEL_FEATURE);
+      const created = host.enableWaterOceanFft(WATER_OCEAN_VISUAL_KERNEL_FEATURE, {
+        supportsCompute: host.supportsCompute,
+      });
       if (created.ok) this.visual = created.value;
       else failed(created.error.code);
+    }
+    if (this.visual !== undefined && this.visual.mode === 'gerstner-fallback') {
+      failed('gerstner-fallback');
+      return;
     }
     if (this.visual !== undefined) {
       const admitted = this.visual.set({
@@ -399,14 +412,8 @@ export class EcsWaterOceanSync {
     else {
       this.syncVisualDetail(patch, host, detail, detailNoise, frame);
     }
-    if (this.handle === undefined) {
-      const created = host.enableWaterOceanFft();
-      if (!created.ok) {
-        this.issues = [...this.issues, { kind: 'feature-failed', error: created.error }];
-        return;
-      }
-      this.handle = created.value;
-    }
+    const handle = this.ensureHandle(host);
+    if (handle === undefined) return;
     const fresh = frame.generation !== this.waveGeneration || frame.reset;
     this.retireQuietWaves(config, frame.timeSeconds, fresh);
     const own: WaterOceanWaveImpulse[][] = Array.from(
@@ -468,7 +475,7 @@ export class EcsWaterOceanSync {
           }
         : {}),
     };
-    const admitted = this.handle.set({
+    const admitted = handle.set({
       config: {
         fftResolution: config.fftResolution,
         domainLengthM: config.domainLengthM,
@@ -488,12 +495,10 @@ export class EcsWaterOceanSync {
       dispersive,
     });
     if (!admitted.ok) {
-      this.issues = [...this.issues, { kind: 'refused', reason: admitted.error }];
-      this.allocatedSize = 0;
-      this.setEnabled(host, false);
+      this.handleRefusal(host, admitted.error);
       return;
     }
-    const query = tile === undefined ? undefined : this.handle.output()?.query;
+    const query = tile === undefined ? undefined : handle.output()?.query;
     if (query !== undefined) {
       this.queryTicket = this.nextTicket++;
       this.queryReadbacks = [
@@ -644,11 +649,57 @@ export class EcsWaterOceanSync {
   status(): WaterOceanSyncStatus {
     return {
       active: this.enabled,
+      mode: this.handle?.mode ?? this.mode,
       consumers: Math.max(this.consumers, this.servedConsumers),
       issues: this.issues,
       feature: this.handle?.inspect(),
       visualDetail: this.visualEnabled ? this.visual?.inspect() : undefined,
     };
+  }
+
+  private ensureHandle(
+    host: WaterOceanSyncHostAdapter,
+  ): WaterOceanFftKernelFeatureHandle | undefined {
+    if (host.supportsCompute === false) {
+      this.enterGerstnerFallback(host);
+      return undefined;
+    }
+    if (this.handle === undefined) {
+      const created = host.enableWaterOceanFft(undefined, {
+        supportsCompute: host.supportsCompute,
+      });
+      if (!created.ok) {
+        this.issues = [...this.issues, { kind: 'feature-failed', error: created.error }];
+        return undefined;
+      }
+      this.handle = created.value;
+    }
+    if (this.handle.mode === 'gerstner-fallback') {
+      this.enterGerstnerFallback(host);
+      return undefined;
+    }
+    this.mode = 'compute';
+    return this.handle;
+  }
+
+  private handleRefusal(host: WaterOceanSyncHostAdapter, reason: WaterOceanFftRefusal): void {
+    if (reason === 'gerstner-fallback') {
+      this.enterGerstnerFallback(host);
+      return;
+    }
+    this.issues = [...this.issues, { kind: 'refused', reason }];
+    this.allocatedSize = 0;
+    this.setEnabled(host, false);
+  }
+
+  private enterGerstnerFallback(host: WaterOceanSyncHostAdapter): void {
+    this.mode = 'gerstner-fallback';
+    this.allocatedSize = 0;
+    this.visualSize = 0;
+    this.setEnabled(host, false);
+    if (!this.issues.some((issue) => issue.kind === 'gerstner-fallback')) {
+      this.issues = [...this.issues, { kind: 'gerstner-fallback' }];
+    }
   }
 
   private retire(host: WaterOceanSyncHostAdapter): void {

@@ -7,7 +7,8 @@ import { createWorkspaceRequest, VIEW_WORKSPACE_SERVICES } from '@forgeax/view/w
 import { bundlePackProgram, taskPackProgramSources } from './program-bundler.mjs';
 const RESOURCE_BYTE_BUDGET = 256 * 1024 * 1024;
 const HOST_HANDSHAKE_TIMEOUT_MS = 10_000;
-export function createNetworkBroker(config, { bundle, trace = () => {}, hostIdleMs = 10000 } = {}) {
+export const DEFAULT_HOST_IDLE_MS = 30_000;
+export function createNetworkBroker(config, { bundle, trace = () => {}, hostIdleMs = DEFAULT_HOST_IDLE_MS } = {}) {
   const originKey = (url) => {
     const protocol =
       url.protocol === 'ws:' ? 'http:' : url.protocol === 'wss:' ? 'https:' : url.protocol;

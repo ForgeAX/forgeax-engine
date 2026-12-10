@@ -840,7 +840,7 @@ pub(crate) fn plan_and_lower_frame(
                         pass_att_id,
                         pass_tag,
                         mat.layout_family_id,
-                        mat.render_state_bits,
+                        mat.render_state_bits & !crate::pso::RENDER_STATE_PLANNER_METADATA_MASK,
                         mat.variant_flags,
                     );
                     let pso = pso_table.get_or_admit(key, crate::pso::PsoStatus::Ready);

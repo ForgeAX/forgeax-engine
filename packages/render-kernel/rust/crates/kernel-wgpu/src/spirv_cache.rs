@@ -47,6 +47,12 @@ pub const SPV_OPT_SCENE_4BGL: u32 = 1 << 6;
 /// Remaps sparse 4-BGL Group 2 WGSL bindings (e.g. `@group(2) @binding(14)` `s_light_tree`) to the
 /// dense sequential Vulkan descriptor bindings produced by `wgpu-hal`'s Vulkan BGL compaction.
 pub const SPV_OPT_COMPACT_4BGL_BINDINGS: u32 = 1 << 7;
+/// Indicates that `forward_extras` (`@group(2) @binding(17..=21)`) are absent from `bgl_mesh_scene`
+/// (`max_sampled_textures_per_shader_stage < 20`).
+pub const SPV_OPT_NO_FORWARD_EXTRAS: u32 = 1 << 8;
+/// Indicates that `@group(2) @binding(23) t_shadow_point` (`texture_depth_cube_array`) is absent
+/// from `bgl_mesh_scene` (adapter lacks `DownlevelFlags::CUBE_ARRAY_TEXTURES`).
+pub const SPV_OPT_NO_POINT_SHADOW: u32 = 1 << 9;
 
 /// Device capability bits required by an AOT `.spvpack` archive.
 pub const SPV_CAP_NONE: u64 = 0;
@@ -130,13 +136,59 @@ impl SpirvTargetProfile {
     }
 
     pub const fn vulkan_portable_v1_3_for_extended_lighting(extended_lighting: bool) -> Self {
+        Self::vulkan_portable_v1_3_for_scene_layout_full(extended_lighting, true, true)
+    }
+
+    pub const fn vulkan_portable_v1_3_for_scene_layout(
+        extended_lighting: bool,
+        forward_extras: bool,
+    ) -> Self {
+        Self::vulkan_portable_v1_3_for_scene_layout_full(extended_lighting, forward_extras, true)
+    }
+
+    pub const fn vulkan_portable_v1_3_for_scene_layout_full(
+        extended_lighting: bool,
+        forward_extras: bool,
+        point_shadow: bool,
+    ) -> Self {
         let mut profile = Self::vulkan_portable_v1_3();
         if extended_lighting {
-            // Extended lighting adds bindings 8..=13 and 15 to Group 2, making 0..=15 dense
-            // so WGSL @binding(14) maps directly to Vulkan binding 14 without compaction.
+            // Extended lighting adds bindings 8..=13 and 15 to Group 2, making 0..=27 dense
+            // (when forward_extras && point_shadow) so WGSL bindings map directly without compaction.
             profile.options_flags &= !SPV_OPT_COMPACT_4BGL_BINDINGS;
         }
+        if !forward_extras {
+            profile.options_flags |= SPV_OPT_NO_FORWARD_EXTRAS;
+        }
+        if !point_shadow {
+            profile.options_flags |= SPV_OPT_NO_POINT_SHADOW;
+        }
         profile
+    }
+
+    pub const fn vulkan_portable_v1_3_for_limits(limits: &wgpu::Limits) -> Self {
+        Self::vulkan_portable_v1_3_for_caps(None, limits)
+    }
+
+    pub const fn vulkan_portable_v1_3_for_caps(
+        downlevel_flags: Option<wgpu::DownlevelFlags>,
+        limits: &wgpu::Limits,
+    ) -> Self {
+        let extended_lighting =
+            crate::scene_gpu::supports_extended_lighting_for_limits(false, limits);
+        let forward_extras = crate::scene_gpu::supports_forward_extras_for_limits(limits);
+        let point_shadow = match downlevel_flags {
+            Some(flags) => {
+                flags.contains(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES)
+                    && limits.max_texture_array_layers >= 6
+            }
+            None => limits.max_texture_array_layers >= 6,
+        };
+        Self::vulkan_portable_v1_3_for_scene_layout_full(
+            extended_lighting,
+            forward_extras,
+            point_shadow,
+        )
     }
 
     /// Full profile header fingerprint (includes `required_capabilities` for archive integrity).
@@ -782,11 +834,8 @@ impl PersistentSpirvCache {
             return None;
         }
         let limits = device.limits();
-        let extended_lighting = limits.max_sampled_textures_per_shader_stage >= 28
-            && limits.max_storage_buffers_per_shader_stage >= 6
-            && limits.max_texture_array_layers >= 32;
-        let profile =
-            SpirvTargetProfile::vulkan_portable_v1_3_for_extended_lighting(extended_lighting);
+        let downlevel_flags = Some(adapter.get_downlevel_capabilities().flags);
+        let profile = SpirvTargetProfile::vulkan_portable_v1_3_for_caps(downlevel_flags, &limits);
         let supported_caps = SpirvTargetProfile::supported_capabilities_for_device(device);
         let dir = crate::pipeline_cache::resolve_pipeline_cache_dir().map(|d| d.join("spv_v1"));
         let aot_packs = load_default_aot_packs(dir.as_deref(), profile, supported_caps);
@@ -991,11 +1040,25 @@ pub fn compile_wgsl_to_separate_spirv(
     // Drive Naga `spv::BindingMap` from the single-source-of-truth Group 2 binding table so
     // Vulkan `PASSTHROUGH_SHADERS` always match `wgpu-hal/vulkan`'s compressed slot indices `0..len`.
     let mut binding_map = spv::BindingMap::new();
-    let group2_bindings: &[u32] = if (profile.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS) != 0 {
-        crate::scene_gpu::MESH_SCENE_GROUP2_WGSL_BINDINGS
-    } else {
-        crate::scene_gpu::MESH_SCENE_BGL_BINDINGS
-    };
+    let extended_lighting = (profile.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS) == 0;
+    let forward_extras = (profile.options_flags & SPV_OPT_NO_FORWARD_EXTRAS) == 0;
+    let point_shadow = (profile.options_flags & SPV_OPT_NO_POINT_SHADOW) == 0;
+    let group2_bindings = crate::scene_gpu::mesh_scene_group2_bindings(
+        extended_lighting,
+        forward_extras,
+        point_shadow,
+    );
+    if !forward_extras || !point_shadow {
+        let uses_omitted_group2_binding = module.global_variables.iter().any(|(_, var)| {
+            var.binding.is_some_and(|rb| {
+                rb.group == crate::scene_gpu::MESH_SCENE_GROUP_INDEX
+                    && !group2_bindings.contains(&rb.binding)
+            })
+        });
+        if uses_omitted_group2_binding {
+            return Ok(None);
+        }
+    }
     for (dense_idx, &wgsl_binding) in group2_bindings.iter().enumerate() {
         let dense_binding = dense_idx as u32;
         if wgsl_binding != dense_binding {
@@ -1273,9 +1336,10 @@ fn fs_main() -> @location(0) vec4<f32> {
         let wgsl = r#"
 struct Dummy { v: vec4<f32> };
 struct ProbeTable { data: array<vec4<f32>, 50> };
+struct PlanarUniform { vp: mat4x4<f32>, plane: vec4<f32>, params: vec4<f32>, capture: vec4<f32> };
 @group(2) @binding(0) var<storage, read> s_objects: array<Dummy>;
 @group(2) @binding(1) var<storage, read> s_lights: array<Dummy>;
-@group(2) @binding(2) var t_shadow: texture_depth_2d;
+@group(2) @binding(2) var t_shadow_csm: texture_depth_2d_array;
 @group(2) @binding(3) var s_shadow: sampler_comparison;
 @group(2) @binding(4) var<storage, read> s_joints: array<Dummy>;
 @group(2) @binding(5) var t_env: texture_cube<f32>;
@@ -1288,6 +1352,12 @@ struct ProbeTable { data: array<vec4<f32>, 50> };
 @group(2) @binding(19) var t_ssao_mask: texture_2d<f32>;
 @group(2) @binding(20) var t_probe_pmrem_array: texture_2d_array<f32>;
 @group(2) @binding(21) var<uniform> u_probe_table: ProbeTable;
+@group(2) @binding(22) var t_shadow_spot: texture_depth_2d_array;
+@group(2) @binding(23) var t_shadow_point: texture_depth_cube_array;
+@group(2) @binding(24) var t_ltc_lambert: texture_2d<f32>;
+@group(2) @binding(25) var t_ltc_ggx: texture_2d<f32>;
+@group(2) @binding(26) var t_planar_reflection: texture_2d<f32>;
+@group(2) @binding(27) var<uniform> u_planar_reflection: PlanarUniform;
 
 @vertex
 fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
@@ -1297,7 +1367,9 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_main() -> @location(0) vec4<f32> {
-    let sh = textureSampleCompareLevel(t_shadow, s_shadow, vec2<f32>(0.5, 0.5), 0.5);
+    let sh = textureSampleCompareLevel(t_shadow_csm, s_shadow, vec2<f32>(0.5, 0.5), 0, 0.5);
+    let sp = textureSampleCompareLevel(t_shadow_spot, s_shadow, vec2<f32>(0.5, 0.5), 0, 0.5);
+    let pt_sh = textureSampleCompareLevel(t_shadow_point, s_shadow, vec3<f32>(1.0, 0.0, 0.0), 0, 0.5);
     let env = textureSampleLevel(t_env, s_env, vec3<f32>(0.0, 1.0, 0.0), 0.0);
     let bd = textureSampleLevel(t_backdrop, s_env, vec2<f32>(0.5, 0.5), 0.0);
     let lt = s_light_tree[0].v.x;
@@ -1307,8 +1379,12 @@ fn fs_main() -> @location(0) vec4<f32> {
     let ao = textureSampleLevel(t_ssao_mask, s_env, vec2<f32>(0.5, 0.5), 0.0).r;
     let pr = textureSampleLevel(t_probe_pmrem_array, s_env, vec2<f32>(0.5, 0.5), 0, 0.0).r;
     let pt = u_probe_table.data[0].x;
+    let ltc = textureSampleLevel(t_ltc_lambert, s_env, vec2<f32>(0.5, 0.5), 0.0).r
+        + textureSampleLevel(t_ltc_ggx, s_env, vec2<f32>(0.5, 0.5), 0.0).r;
+    let pl = textureSampleLevel(t_planar_reflection, s_env, vec2<f32>(0.5, 0.5), 0.0).r
+        + u_planar_reflection.capture.x;
     let obj = s_objects[0].v.x + s_lights[0].v.x;
-    return vec4<f32>(sh + lt + cl + obj, env.g + hzb + ssr, bd.b + ao + pr + pt, 1.0);
+    return vec4<f32>(sh + sp + pt_sh + lt + cl + obj, env.g + hzb + ssr + ltc, bd.b + ao + pr + pt + pl, 1.0);
 }
 "#;
         let profile = SpirvTargetProfile::vulkan_portable_v1_3_for_extended_lighting(true);
@@ -1365,7 +1441,10 @@ fn fs_main() -> @location(0) vec4<f32> {
 
         let fs_words = compiled.fs_words.as_ref().expect("fragment SPIR-V");
         let fs_g2 = collect_group2_bindings(fs_words);
-        assert_eq!(fs_g2, vec![0, 1, 2, 3, 5, 6, 7, 14, 16, 17, 18, 19, 20, 21]);
+        assert_eq!(
+            fs_g2,
+            vec![0, 1, 2, 3, 5, 6, 7, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]
+        );
         assert!(
             fs_g2.contains(&crate::scene_gpu::MESH_SCENE_CLUSTER_DATA_BINDING),
             "fragment SPIR-V must decorate s_cluster_data at compressed slot {}",
@@ -1377,6 +1456,12 @@ fn fs_main() -> @location(0) vec4<f32> {
         assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_SSAO_MASK_BINDING));
         assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_PROBE_PMREM_ARRAY_BINDING));
         assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_PROBE_TABLE_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_SHADOW_SPOT_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_SHADOW_POINT_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_LTC_LAMBERT_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_LTC_GGX_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_PLANAR_REFLECTION_TEX_BINDING));
+        assert!(fs_g2.contains(&crate::scene_gpu::MESH_SCENE_PLANAR_REFLECTION_UBO_BINDING));
     }
 
     #[cfg(any(target_os = "android", target_os = "linux", feature = "aot-spv-bake"))]
@@ -1442,5 +1527,97 @@ fn fs_main() -> @location(0) vec4<f32> {
         group2_bindings.sort_unstable();
         // s_lights stays at Binding 1; sparse @group(2) @binding(14) s_light_tree compacts to 8.
         assert_eq!(group2_bindings, vec![1, 8]);
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux", feature = "aot-spv-bake"))]
+    #[test]
+    fn spirv_profile_matches_scene_gpu_7_ssbo_and_forward_extras_thresholds() {
+        let mut limits = wgpu::Limits::default();
+        limits.max_sampled_textures_per_shader_stage = 28;
+        limits.max_storage_buffers_per_shader_stage = 6;
+        limits.max_texture_array_layers = 64;
+
+        // 6 SSBOs must keep compaction enabled (extended_lighting == false, matching executor.rs >= 7).
+        let p_6ssbo = SpirvTargetProfile::vulkan_portable_v1_3_for_limits(&limits);
+        assert_ne!(
+            p_6ssbo.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS,
+            0,
+            "6 SSBOs must compact Group 2 bindings identically to Scene4BglState"
+        );
+        assert_eq!(p_6ssbo.options_flags & SPV_OPT_NO_FORWARD_EXTRAS, 0);
+
+        // 7 SSBOs enables extended_lighting (dense 0..=21, no compaction).
+        limits.max_storage_buffers_per_shader_stage = 7;
+        let p_7ssbo = SpirvTargetProfile::vulkan_portable_v1_3_for_limits(&limits);
+        assert_eq!(p_7ssbo.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS, 0);
+        assert_eq!(p_7ssbo.options_flags & SPV_OPT_NO_FORWARD_EXTRAS, 0);
+
+        // < 20 sampled textures disables forward_extras and sets SPV_OPT_NO_FORWARD_EXTRAS.
+        limits.max_sampled_textures_per_shader_stage = 16;
+        let p_low_tex = SpirvTargetProfile::vulkan_portable_v1_3_for_limits(&limits);
+        assert_ne!(p_low_tex.options_flags & SPV_OPT_COMPACT_4BGL_BINDINGS, 0);
+        assert_ne!(p_low_tex.options_flags & SPV_OPT_NO_FORWARD_EXTRAS, 0);
+        assert_ne!(p_low_tex.codegen_fingerprint(), p_6ssbo.codegen_fingerprint());
+
+        // Missing CUBE_ARRAY_TEXTURES sets SPV_OPT_NO_POINT_SHADOW and declines shaders referencing @binding(23).
+        let p_no_point = SpirvTargetProfile::vulkan_portable_v1_3_for_caps(
+            Some(wgpu::DownlevelFlags::empty()),
+            &limits,
+        );
+        assert_ne!(p_no_point.options_flags & SPV_OPT_NO_POINT_SHADOW, 0);
+        let wgsl_with_point = r#"
+@group(2) @binding(3) var s_shadow: sampler_comparison;
+@group(2) @binding(23) var t_shadow_point: texture_depth_cube_array;
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    let v = textureSampleCompareLevel(t_shadow_point, s_shadow, vec3<f32>(1.0, 0.0, 0.0), 0, 0.5);
+    return vec4<f32>(v);
+}
+"#;
+        assert!(
+            compile_wgsl_to_separate_spirv(wgsl_with_point, "vs_main", Some("fs_main"), p_no_point)
+                .expect("point shadow decline")
+                .is_none(),
+            "passthrough SPIR-V must fall back when shader uses @binding(23) under !point_shadow"
+        );
+
+        // Shaders that reference omitted forward_extras bindings (e.g. @group(2) @binding(17))
+        // must decline passthrough SPIR-V compilation when SPV_OPT_NO_FORWARD_EXTRAS is active.
+        let wgsl_with_hzb = r#"
+@group(2) @binding(17) var t_hzb: texture_2d<f32>;
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    return textureLoad(t_hzb, vec2<i32>(0, 0), 0);
+}
+"#;
+        let declined = compile_wgsl_to_separate_spirv(wgsl_with_hzb, "vs_main", Some("fs_main"), p_low_tex)
+            .expect("compile_wgsl_to_separate_spirv should return Ok(None)");
+        assert!(
+            declined.is_none(),
+            "passthrough SPIR-V must fall back when shader uses Group 2 bindings omitted by !forward_extras"
+        );
+
+        // Base Group 2 shader (bindings 1, 14, 16) still compiles cleanly under !forward_extras.
+        let wgsl_base = r#"
+struct Row { v: vec4<f32> };
+@group(2) @binding(1) var<storage, read> s_lights: array<Row>;
+@group(2) @binding(14) var<storage, read> s_light_tree: array<Row>;
+@group(2) @binding(16) var<storage, read> s_cluster_data: array<u32>;
+@vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid), 0.0, 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+    return s_lights[0].v + s_light_tree[0].v + vec4<f32>(f32(s_cluster_data[0]));
+}
+"#;
+        let compiled_base =
+            compile_wgsl_to_separate_spirv(wgsl_base, "vs_main", Some("fs_main"), p_low_tex)
+                .expect("base shader compile")
+                .expect("base shader should compile cleanly with !forward_extras");
+        assert!(compiled_base.fs_words.is_some());
     }
 }

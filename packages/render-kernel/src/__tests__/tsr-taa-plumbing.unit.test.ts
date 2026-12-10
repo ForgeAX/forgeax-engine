@@ -1,9 +1,20 @@
 import { describe, expect, it } from 'vitest';
-import type { KernelOwnedAssetApi } from '../contract.js';
+import {
+  CMD_BEGIN_RENDER_PASS,
+  CMD_RHI_DRAW,
+  CMD_RHI_SET_VB,
+  CMD_SET_SHADER_PIPELINE,
+  FrameRecorder,
+} from '../command-stream.js';
+import type { KernelOwnedAssetApi, KernelShaderProgramDesc } from '../contract.js';
 import { ok } from '../errors.js';
-import { KernelRenderGraphBuilder } from '../graph/builder.js';
+import { compileKernelRenderPipeline, KernelRenderGraphBuilder } from '../graph/builder.js';
 import { TemporalHistoryPool } from '../graph/temporal-history.js';
-import type { KernelGraphTextureHandle, MutableKernelPipelineTargets } from '../graph/types.js';
+import type {
+  KernelGraphBufferHandle,
+  KernelGraphTextureHandle,
+  MutableKernelPipelineTargets,
+} from '../graph/types.js';
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import {
   createSceneVelocityKernelFeature,
@@ -16,12 +27,15 @@ import {
   createTsrKernelFeature,
   TSR_OPAQUE_GUIDE_EXTRA_KEY,
 } from '../pipeline/features/tsr-feature.js';
+import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
+import type { KernelStandardGraphTopology } from '../pipeline/standard-graph-passes.js';
 import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
 
 function createMockAssets() {
   let nextId = 1;
   const events: string[] = [];
   const createdTextures = new Map<number, { label?: string; seeded: boolean }>();
+  const registeredShaders = new Map<number, KernelShaderProgramDesc>();
   const assets = new Proxy(
     {},
     {
@@ -40,7 +54,11 @@ function createMockAssets() {
           };
         }
         if (prop === 'registerShaderProgram') {
-          return () => ok(nextId++ as ShaderProgramId);
+          return (desc: KernelShaderProgramDesc) => {
+            const id = nextId++ as ShaderProgramId;
+            registeredShaders.set(id, desc);
+            return ok(id);
+          };
         }
         if (prop === 'createSampler') {
           return () => ok(nextId++ as SamplerId);
@@ -52,7 +70,7 @@ function createMockAssets() {
       },
     },
   ) as unknown as KernelOwnedAssetApi;
-  return { assets, events, createdTextures };
+  return { assets, events, createdTextures, registeredShaders };
 }
 
 describe('TSR & TAA plumbing fixes (A1–A7)', () => {
@@ -118,14 +136,28 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
     expect(taaOut[1]).toBeCloseTo(-1 / (3 * height), 7);
   });
 
-  it('splits tsr-measure-opaque to before-transparent and avoids duplicate before-post pass (A4)', () => {
-    const { assets } = createMockAssets();
+  it('splits tsr-measure-opaque to after-opaque with authoritative ordering and avoids duplicate before-post pass (A4, P-P0-6)', () => {
+    const { assets, registeredShaders } = createMockAssets();
     const tsr = createTsrKernelFeature(assets, {
       resurrectionInterval: 17,
     }).unwrap();
 
-    expect(tsr.opaqueFeature.stage).toBe('before-transparent');
+    expect(tsr.opaqueFeature.stage).toBe('after-opaque');
+    expect(tsr.opaqueFeature.after).toEqual(['baked-field', 'kernel.subsurface-scatter']);
+    expect(tsr.opaqueFeature.before).toEqual([
+      'kernel.ssr',
+      'kernel.planar-reflection',
+      'kernel.atmosphere-sky.aerial',
+      'kernel.opaque-fog',
+      'kernel.volumetric-cloud',
+      'kernel.water-advanced',
+      'kernel.volumetric-fog',
+    ]);
     expect(tsr.feature.stage).toBe('before-post');
+    // Compute-only exposure sync shaders must not be registered (replaced by addCopyBufferPass).
+    const shaderLabels = [...registeredShaders.values()].map((d) => d.label ?? '');
+    expect(shaderLabels.some((l) => l.includes('syncOpaqueExposure'))).toBe(false);
+    expect(shaderLabels.some((l) => l.includes('syncTsrExposure'))).toBe(false);
 
     const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
     const sceneColor = builder
@@ -143,6 +175,8 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
       })
       .unwrap();
     const extras: Record<string, KernelGraphTextureHandle> = {};
+    const extraBuffers: Record<string, KernelGraphBufferHandle> = {};
+    const extraBufferResolvers: Record<string, () => BufferId> = {};
     const targets: MutableKernelPipelineTargets = {
       sceneColor,
       sceneDepth,
@@ -150,11 +184,17 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
       outputTarget,
       sceneScale: 0.5,
       extras,
+      extraBuffers,
+      extraBufferResolvers,
       setCurrentColor(next) {
         targets.currentColor = next;
       },
       setExtra(key, handle) {
         extras[key] = handle;
+      },
+      setExtraBuffer(key, handle, resolveId) {
+        extraBuffers[key] = handle;
+        if (resolveId !== undefined) extraBufferResolvers[key] = resolveId;
       },
     };
 
@@ -204,17 +244,25 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
           .importTexture('sec', { format: 'rgba8unorm' }, () => 2 as TextureId)
           .unwrap();
       }
+      const extraBuffers: Record<string, KernelGraphBufferHandle> = {};
+      const extraBufferResolvers: Record<string, () => BufferId> = {};
       const targets: MutableKernelPipelineTargets = {
         sceneColor,
         sceneDepth,
         currentColor: sceneColor,
         outputTarget,
         extras,
+        extraBuffers,
+        extraBufferResolvers,
         setCurrentColor(next) {
           targets.currentColor = next;
         },
         setExtra(key, handle) {
           extras[key] = handle;
+        },
+        setExtraBuffer(key, handle, resolveId) {
+          extraBuffers[key] = handle;
+          if (resolveId !== undefined) extraBufferResolvers[key] = resolveId;
         },
       };
       expect(tsr.opaqueFeature.install(builder, targets).ok).toBe(true);
@@ -249,6 +297,8 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
       const sceneDepth = builder.createTexture('scene-depth', { format: 'depth32float' }).unwrap();
       const outputTarget = builder.importSurface('surface', { format: 'bgra8unorm' }).unwrap();
       const extras: Record<string, KernelGraphTextureHandle> = {};
+      const extraBuffers: Record<string, KernelGraphBufferHandle> = {};
+      const extraBufferResolvers: Record<string, () => BufferId> = {};
       const targets: MutableKernelPipelineTargets = {
         sceneColor,
         sceneDepth,
@@ -256,11 +306,17 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
         outputTarget,
         sceneScale: 0.5,
         extras,
+        extraBuffers,
+        extraBufferResolvers,
         setCurrentColor(next) {
           targets.currentColor = next;
         },
         setExtra(key, handle) {
           extras[key] = handle;
+        },
+        setExtraBuffer(key, handle, resolveId) {
+          extraBuffers[key] = handle;
+          if (resolveId !== undefined) extraBufferResolvers[key] = resolveId;
         },
       };
       expect(vel.feature.install(builder, targets).ok).toBe(true);
@@ -312,5 +368,214 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
       'rg32uint',
     );
     vel.dispose();
+  });
+
+  it('splits colorless static standard-depth-prepass from moving-only standard-depth-velocity sharing primed scene-depth (C-P0-5)', () => {
+    const { assets, registeredShaders } = createMockAssets();
+    const vel = createSceneVelocityKernelFeature(assets).unwrap();
+    vel.setActive(true);
+    vel.setEmitCoverage(false);
+
+    // Shader registration contracts: colorless depth prepass + r32uint moving velocity, both Reverse-Z >= & @invariant.
+    const prepassShaderEntry = [...registeredShaders.entries()].find(
+      ([, d]) => d.label === 'kernel.scene-velocity.depth-prepass',
+    );
+    const velShaderEntry = [...registeredShaders.entries()].find(
+      ([, d]) => d.label === 'kernel.scene-velocity.writer',
+    );
+    expect(prepassShaderEntry?.[1].colorFormats).toEqual([]);
+    expect(prepassShaderEntry?.[1].fragmentEntryPoint).toBeUndefined();
+    expect(prepassShaderEntry?.[1].depthStencil).toMatchObject({
+      depthWriteEnabled: true,
+      depthCompare: 'greater-equal',
+    });
+    expect(prepassShaderEntry?.[1].code).toContain('@invariant');
+    expect(velShaderEntry?.[1].colorTargets).toEqual([{ format: 'r32uint' }]);
+    expect(velShaderEntry?.[1].depthStencil).toMatchObject({
+      depthWriteEnabled: true,
+      depthCompare: 'greater-equal',
+    });
+
+    const ident = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const moved = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1]);
+    vel.setDraws([
+      {
+        vertexBuf: 11 as BufferId,
+        vertexCount: 3,
+        indexBuf: undefined,
+        indexCount: 0,
+        isUint32: false,
+        currModel: ident,
+        prevModel: ident,
+        writeVelocity: false,
+        motionValid: true,
+        reactive: 0,
+      },
+      {
+        vertexBuf: 22 as BufferId,
+        vertexCount: 6,
+        indexBuf: undefined,
+        indexCount: 0,
+        isUint32: false,
+        currModel: moved,
+        prevModel: ident,
+        writeVelocity: true,
+        motionValid: true,
+        reactive: 0,
+      },
+    ]);
+
+    const baseTopo: KernelStandardGraphTopology = {
+      hdrFormat: 'rgba16float',
+      outputFormat: 'rgba8unorm',
+      headless: true,
+      supportsScene4Bgl: true,
+      hasShadowLight: false,
+      shadowAtlasDim: 0,
+      hasSkybox: false,
+      hasTransparent: false,
+      bloomEnabled: false,
+      fxaaEnabled: false,
+      hasDebugLines: false,
+      hasUiOverlay: false,
+      hasReadback: false,
+    };
+
+    // 1. Forward 1x: static colorless `standard-depth-prepass` -> moving-only `standard-depth-velocity`
+    //    (loadOp:'load') -> `standard-forward-opaque` (loadOp:'load'), with zero duplicate prepasses.
+    const fwdCompiled = compileKernelRenderPipeline(
+      createKernelStandardPipeline(baseTopo),
+      [vel.feature],
+      { surfaceSize: { width: 128, height: 128 } },
+    ).unwrap();
+    const fwdInfo = fwdCompiled.inspect();
+    const fwdPassNames = fwdInfo.passes.map((p) => p.name);
+    expect(fwdPassNames).toContain('standard-depth-prepass');
+    expect(fwdPassNames).toContain('standard-depth-velocity');
+    expect(fwdPassNames).not.toContain('standard-scene-surface-data');
+    expect(fwdPassNames).not.toContain('standard-forward-depth-prepass');
+    expect(fwdPassNames.indexOf('standard-depth-prepass')).toBeLessThan(
+      fwdPassNames.indexOf('standard-depth-velocity'),
+    );
+    expect(fwdPassNames.indexOf('standard-depth-velocity')).toBeLessThan(
+      fwdPassNames.indexOf('standard-forward-opaque'),
+    );
+
+    const fwdPrepass = fwdInfo.passes.find((p) => p.name === 'standard-depth-prepass');
+    const fwdVel = fwdInfo.passes.find((p) => p.name === 'standard-depth-velocity');
+    const fwdMain = fwdInfo.passes.find((p) => p.name === 'standard-forward-opaque');
+    expect(fwdPrepass?.colorAttachments).toEqual([]);
+    expect(fwdPrepass?.depthAttachment).toMatchObject({
+      target: 'standard-scene-depth',
+      loadOp: 'clear',
+      storeOp: 'store',
+    });
+    expect(fwdVel?.colorAttachments?.map((c) => c.target)).toEqual(['standard-scene-velocity']);
+    expect(fwdVel?.depthAttachment).toMatchObject({
+      target: 'standard-scene-depth',
+      loadOp: 'load',
+      storeOp: 'store',
+    });
+    expect(fwdMain?.depthAttachment).toMatchObject({
+      target: 'standard-scene-depth',
+      loadOp: 'load',
+    });
+
+    // Verify draw split at encode time: static buffer 11 runs ONLY in prepass; moving buffer 22 ONLY in velocity.
+    const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+    const sc = builder.createTexture('scene-color', { format: 'rgba16float' }).unwrap();
+    const sd = builder.createTexture('scene-depth', { format: 'depth32float' }).unwrap();
+    const out = builder.importSurface('surface', { format: 'bgra8unorm' }).unwrap();
+    const extras: Record<string, KernelGraphTextureHandle> = {};
+    vel.feature
+      .install(builder, {
+        sceneColor: sc,
+        sceneDepth: sd,
+        currentColor: sc,
+        outputTarget: out,
+        extras,
+        setCurrentColor() {},
+        setExtra(k, h) {
+          extras[k] = h;
+        },
+      })
+      .unwrap();
+    const splitCompiled = builder.compile({ surfaceSize: { width: 64, height: 64 } }).unwrap();
+    const rec = new FrameRecorder();
+    splitCompiled.record(rec, {
+      width: 64,
+      height: 64,
+      compositeOnly: false,
+      camera: { viewProj: ident, position: [0, 0, 5] },
+    } as unknown as KernelStandardPipelineFrame);
+    const words = rec.commandSlice;
+    const drawnPerPass: { shader: number; vb: number; vertices: number }[][] = [];
+    let activePassDraws: { shader: number; vb: number; vertices: number }[] = [];
+    let currentShader = 0;
+    let currentVb = 0;
+    for (let cursor = 0; cursor < words.length; ) {
+      const hdr = words[cursor] as number;
+      const op = hdr & 0xffff;
+      const len = hdr >>> 16;
+      if (op === CMD_BEGIN_RENDER_PASS) {
+        activePassDraws = [];
+        drawnPerPass.push(activePassDraws);
+      } else if (op === CMD_SET_SHADER_PIPELINE) {
+        currentShader = words[cursor + 1] as number;
+      } else if (op === CMD_RHI_SET_VB) {
+        currentVb = words[cursor + 2] as number;
+      } else if (op === CMD_RHI_DRAW) {
+        activePassDraws.push({
+          shader: currentShader,
+          vb: currentVb,
+          vertices: words[cursor + 1] as number,
+        });
+      }
+      cursor += len;
+    }
+    expect(drawnPerPass).toHaveLength(2);
+    expect(drawnPerPass[0]).toEqual([{ shader: prepassShaderEntry?.[0], vb: 11, vertices: 3 }]);
+    expect(drawnPerPass[1]).toEqual([{ shader: velShaderEntry?.[0], vb: 22, vertices: 6 }]);
+
+    vel.dispose();
+  });
+
+  it('Deferred standard-gbuffer loads velocity-primed hdrp-depth instead of wiping it with loadOp clear (C-P0-5)', () => {
+    const { assets } = createMockAssets();
+    const vel = createSceneVelocityKernelFeature(assets).unwrap();
+    vel.setActive(true);
+    vel.setEmitCoverage(false);
+    try {
+      const defCompiled = compileKernelRenderPipeline(
+        createKernelStandardPipeline({
+          hdrFormat: 'rgba16float',
+          outputFormat: 'rgba8unorm',
+          headless: true,
+          supportsScene4Bgl: true,
+          hasShadowLight: false,
+          shadowAtlasDim: 0,
+          hasSkybox: false,
+          hasTransparent: false,
+          bloomEnabled: false,
+          fxaaEnabled: false,
+          hasDebugLines: false,
+          hasUiOverlay: false,
+          hasReadback: false,
+          deferredPath: true,
+          compactGbuffer: true,
+        }),
+        [vel.feature],
+        { surfaceSize: { width: 128, height: 128 } },
+      ).unwrap();
+      const defInfo = defCompiled.inspect();
+      const defPrepass = defInfo.passes.find((p) => p.name === 'standard-depth-prepass');
+      const defVel = defInfo.passes.find((p) => p.name === 'standard-depth-velocity');
+      const defGbuf = defInfo.passes.find((p) => p.name === 'standard-gbuffer');
+      expect(defPrepass?.depthAttachment).toMatchObject({ target: 'hdrp-depth', loadOp: 'clear' });
+      expect(defVel?.depthAttachment).toMatchObject({ target: 'hdrp-depth', loadOp: 'load' });
+      expect(defGbuf?.depthAttachment).toMatchObject({ target: 'hdrp-depth', loadOp: 'load' });
+    } finally {
+      vel.dispose();
+    }
   });
 });

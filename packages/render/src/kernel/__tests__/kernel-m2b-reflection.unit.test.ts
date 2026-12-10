@@ -60,6 +60,7 @@ function makeMockAssets() {
 
 function makeMockReflectionHost(faceSize = 32) {
   let planarParams: PlanarReflectionRuntimeParams | undefined;
+  let inlineBindingActive = false;
   const captures: { width: number; height: number; ticketId: number | undefined }[] = [];
   const toggles: { name: string; enabled: boolean }[] = [];
   const rgba = new Uint8Array(faceSize * faceSize * 4);
@@ -82,6 +83,12 @@ function makeMockReflectionHost(faceSize = 32) {
         featureName: 'kernel.planar-reflection',
         setReflection(p) {
           planarParams = p;
+        },
+        setInlineBinding(active) {
+          inlineBindingActive = active;
+        },
+        isInlineBindingActive() {
+          return inlineBindingActive;
         },
         dispose() {},
       });

@@ -154,7 +154,7 @@ impl WgpuKernelExecutor {
             self.defer_or_destroy_texture(old.texture);
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {
-                s4.invalidate_shadow_bgs();
+                s4.clear_bound_texture(&self.device, tex_id);
             }
             self.note_destroyed_gpu_bytes(old_bytes);
             true
@@ -193,15 +193,17 @@ impl WgpuKernelExecutor {
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         if initial_bytes.is_none()
             && !is_3d
-            && layers == 1
+            && layers >= 1
             && mips == 1
             && sample_count == 1
             && format.has_depth_aspect()
             && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
         {
-            self.clear_depth_texture_to_one(&view, format);
+            // Clear newly allocated depth targets (including multi-layer CSM/Spot 2D-arrays and
+            // Point cube-arrays) to 0.0 (Reverse-Z far plane -> unshadowed under CompareFunction::Greater).
+            self.clear_depth_texture_layers(&texture, format, layers, 0.0);
         }
-        let cube_view = if !is_3d && layers >= 6 && width == height {
+        let cube_view = if !is_3d && sample_count == 1 && layers >= 6 && width == height {
             Some(texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::Cube),
                 base_array_layer: 0,
@@ -213,7 +215,25 @@ impl WgpuKernelExecutor {
         } else {
             None
         };
-        let array_view = if !is_3d && samples == 1 {
+        let cube_array_view = if !is_3d
+            && sample_count == 1
+            && layers >= 6
+            && layers % 6 == 0
+            && width == height
+            && self.supports_cube_array_depth()
+        {
+            Some(texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::CubeArray),
+                base_array_layer: 0,
+                array_layer_count: Some(layers),
+                base_mip_level: 0,
+                mip_level_count: Some(mips),
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
+        let array_view = if !is_3d && sample_count == 1 {
             Some(texture.create_view(&wgpu::TextureViewDescriptor {
                 dimension: Some(wgpu::TextureViewDimension::D2Array),
                 base_array_layer: 0,
@@ -234,6 +254,7 @@ impl WgpuKernelExecutor {
                 texture,
                 view,
                 cube_view,
+                cube_array_view,
                 array_view,
                 width,
                 height,
@@ -273,6 +294,7 @@ impl WgpuKernelExecutor {
             array_layer_count: 1,
             is_3d: false,
             cube_view: None,
+            cube_array_view: None,
             array_view: None,
             width: width.max(1),
             height: height.max(1),
@@ -299,7 +321,7 @@ impl WgpuKernelExecutor {
     pub(super) fn invalidate_borrowed_texture_consumers(&mut self, tex_id: u32) {
         self.invalidate_frame_bg_cache();
         if let Some(ref mut s4) = self.scene_4bgl {
-            s4.invalidate_shadow_bgs();
+            s4.clear_bound_texture(&self.device, tex_id);
         }
         self.rebuild_materials_referencing_texture(tex_id);
     }
@@ -314,7 +336,7 @@ impl WgpuKernelExecutor {
             self.defer_or_destroy_texture(tex.texture);
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {
-                s4.invalidate_shadow_bgs();
+                s4.clear_bound_texture(&self.device, tex_id);
             }
             self.rebuild_materials_referencing_texture(tex_id);
             self.note_destroyed_gpu_bytes(bytes);
@@ -337,7 +359,13 @@ impl WgpuKernelExecutor {
         );
     }
 
-    pub(super) fn clear_depth_texture_to_one(&mut self, view: &wgpu::TextureView, format: wgpu::TextureFormat) {
+    pub(super) fn clear_depth_texture_layers(
+        &mut self,
+        texture: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+        layers: u32,
+        clear_depth: f32,
+    ) {
         let stencil_ops = if format.has_stencil_aspect() {
             Some(wgpu::Operations {
                 load: wgpu::LoadOp::Clear(0),
@@ -351,14 +379,22 @@ impl WgpuKernelExecutor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kernel.init-depth-tex"),
             });
-        {
+        for layer in 0..layers.max(1) {
+            let layer_view = texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                base_array_layer: layer,
+                array_layer_count: Some(1),
+                ..Default::default()
+            });
             let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("kernel.clear-depth-tex"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view,
+                    view: &layer_view,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
+                        load: wgpu::LoadOp::Clear(clear_depth),
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops,
@@ -420,7 +456,7 @@ impl WgpuKernelExecutor {
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         if format.has_depth_aspect() && usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT) {
-            self.clear_depth_texture_to_one(&view, format);
+            self.clear_depth_texture_layers(&texture, format, 1, 0.0);
         }
         self.dynamic_textures.insert(
             tex_id,
@@ -428,6 +464,7 @@ impl WgpuKernelExecutor {
                 texture,
                 view,
                 cube_view: None,
+                cube_array_view: None,
                 array_view: None,
                 width,
                 height,
@@ -465,7 +502,7 @@ impl WgpuKernelExecutor {
             );
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {
-                s4.invalidate_shadow_bgs();
+                s4.clear_bound_texture(&self.device, tex_id);
             }
             self.rebuild_materials_referencing_texture(tex_id);
         }
@@ -531,7 +568,7 @@ impl WgpuKernelExecutor {
             }
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {
-                s4.invalidate_shadow_bgs();
+                s4.clear_bound_texture(&self.device, tex_id);
             }
             self.rebuild_materials_referencing_texture(tex_id);
             self.note_destroyed_gpu_bytes(bytes);

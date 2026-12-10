@@ -104,7 +104,7 @@ describe('Batch 2 visual parity fixes (tangent+color, custom LightingModel)', ()
     expect(packedSkinned.vertices[8]).toBeCloseTo(51 / 255, 5);
     expect(packedSkinned.vertices[9]).toBeCloseTo(102 / 255, 5);
     expect(packedSkinned.vertices[10]).toBeCloseTo(153 / 255, 5);
-    expect(packedSkinned.vertices[11]).toBe(2);
+    expect(packedSkinned.vertices[11]).toBe(4);
 
     // 3. Tangent-only geometry (no color) still packs tangent unchanged
     const geoTanOnly = new BufferGeometry();

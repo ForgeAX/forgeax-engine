@@ -29,6 +29,7 @@ import {
   ANTIALIAS_FXAA,
   ANTIALIAS_MSAA_FXAA,
   BLOOM_ENABLED,
+  bloomQualityFromF32,
   CAMERA_EXPOSURE_MODE_AUTO,
   CAMERA_EXPOSURE_MODE_AUTO_UE,
   CAMERA_PROJECTION_ORTHOGRAPHIC,
@@ -221,6 +222,8 @@ function extractCameraBloom(cam: {
   readonly bloomThreshold: number;
   readonly bloomIntensity: number;
   readonly bloomRadius: number;
+  readonly bloomSmoothWidth?: number;
+  readonly bloomQuality?: number;
 }) {
   const active =
     cam.postProcessing !== false &&
@@ -232,6 +235,12 @@ function extractCameraBloom(cam: {
     threshold: cam.bloomThreshold,
     intensity: cam.bloomIntensity,
     radius: cam.bloomRadius,
+    ...(typeof cam.bloomSmoothWidth === 'number' && Number.isFinite(cam.bloomSmoothWidth)
+      ? { smoothWidth: cam.bloomSmoothWidth }
+      : {}),
+    ...(typeof cam.bloomQuality === 'number' && Number.isFinite(cam.bloomQuality)
+      ? { quality: bloomQualityFromF32(cam.bloomQuality) }
+      : {}),
   };
 }
 

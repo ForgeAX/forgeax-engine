@@ -20,19 +20,27 @@ import type { KernelRenderFeature } from '../graph/types.js';
 import type { CullId, MaterialId, TextureId, TextureOrTempId } from '../handles.js';
 import { SCENE_DELTA_HEADER_BYTES, type SceneDeltaWriter } from '../scene-delta.js';
 import { quantizeDistSqU16 } from '../scene-objects.js';
+import { resolveBloomQualityLevel } from './bloom-kernels.js';
+import { computePointShadowFaceMatricesReverseZ } from './csm-math.js';
+import { ATMOSPHERE_SKY_FEATURE_NAME } from './features/atmosphere-sky-feature.js';
 import { FEATURE_SCENE_VELOCITY } from './features/scene-velocity-feature.js';
 import type { LensFlareConsumerKind } from './lens-post.js';
 import {
   kernelMat4Invert,
   kernelMat4LookAt,
   kernelMat4Multiply,
-  kernelMat4Ortho,
-  kernelMat4PerspectiveStandard,
+  kernelMat4OrthoReverseZ,
 } from './math.js';
-import type { KernelViewUniform } from './shared-shaders.js';
-import { writeKernelMaterialUniform } from './shared-shaders.js';
-import type { KernelStandardGraphTopology } from './standard-graph.js';
-import { MAX_SPOT_SHADOW_SLOTS, POINT_CUBE_FACES } from './standard-renderer-resources.js';
+import { packDirectOutputUniform, resolveOutputPremultipliedAlpha } from './output-effects.js';
+import {
+  KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG,
+  KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE,
+  KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET,
+  type KernelViewUniform,
+  writeKernelMaterialUniform,
+} from './shared-shaders.js';
+import type { KernelStandardGraphTopology, KernelStandardPrepassMode } from './standard-graph.js';
+import { MAX_SPOT_SHADOW_SLOTS } from './standard-renderer-resources.js';
 import type {
   KernelStandardAtmosphereAerialInput,
   KernelStandardCameraInput,
@@ -180,6 +188,14 @@ export function resolveStandardSampleCount(
   return outputColorFormats.every(isMsaaSupportedColorFormat) ? 4 : 1;
 }
 
+/**
+ * Authoritative LensFlare admission check matching `9f09ae2490~1:components/lens-flare.ts`
+ * (`resolveLensFlare`): zero or non-positive intensity admits no LensFlare work.
+ */
+export function isActiveLensFlareInput(lensFlare: KernelStandardCameraInput['lensFlare']): boolean {
+  return lensFlare !== undefined && Number.isFinite(lensFlare.intensity) && lensFlare.intensity > 0;
+}
+
 function resolveLensPostTopology(
   input: Omit<KernelStandardFrameInput, 'objects'>,
   directTargetOutput: boolean,
@@ -195,7 +211,8 @@ function resolveLensPostTopology(
 > {
   const lens = input.camera.lensEffects;
   const mb = input.camera.motionBlur;
-  const lensFlarePortable = input.camera.lensFlare?.portable === true;
+  const hasLensFlare = !directTargetOutput && isActiveLensFlareInput(input.camera.lensFlare);
+  const lensFlarePortable = hasLensFlare && input.camera.lensFlare?.portable === true;
   const hasWhiteBalance =
     (input.camera.outputEffects?.temperature ?? 6504) !== 6504 ||
     (input.camera.outputEffects?.tint ?? 0) !== 0;
@@ -214,7 +231,7 @@ function resolveLensPostTopology(
       Math.abs(
         input.camera.barrelDistortion?.strength ?? input.camera.barrelDistortionStrength ?? 0,
       ) > 1e-6,
-    hasLensFlare: !directTargetOutput && input.camera.lensFlare !== undefined,
+    hasLensFlare,
     lensFlareConsumerKind,
     lensFlarePortable,
     hasMotionBlur:
@@ -222,63 +239,75 @@ function resolveLensPostTopology(
   };
 }
 
-export function buildStandardTopologyKey(
-  input: Omit<KernelStandardFrameInput, 'objects'>,
-  base: {
-    readonly hdrFormat: GPUTextureFormat;
-    readonly outputFormat: GPUTextureFormat;
-    readonly headless: boolean;
-    readonly supportsScene4Bgl: boolean;
-    readonly hasShadowLight: boolean;
-    readonly hasStaticShadowLayer?: boolean | undefined;
-    readonly shadowAtlasDim: number;
-    readonly shadowAtlasHeight: number;
-    readonly primaryShadowTileDim: number;
-    readonly bloomFormat?: GPUTextureFormat | undefined;
-    readonly hasTransparent: boolean;
-    readonly hasDebugLines: boolean;
-    readonly hasUiOverlay: boolean;
-    readonly directTargetOutput: boolean;
-    readonly outputColorFormats: readonly GPUTextureFormat[];
-    readonly hasExternalOutputTarget: boolean;
-    readonly hasExternalDepthTarget: boolean;
-    readonly hasBackgroundTexture: boolean;
-    readonly hasStencil: boolean;
-    readonly supportsDepth32FloatStencil8: boolean;
-    readonly hasTransmission: boolean;
-    readonly hasContactShadow: boolean;
-    readonly hasOpaqueDepthSnapshot: boolean;
-    readonly hasOpaqueColorSnapshot: boolean;
-    readonly hasSingleLayerMedium?: boolean | undefined;
-    readonly waterUnderwater?: boolean | undefined;
-    readonly hasForwardOnlyDeferred?: boolean | undefined;
-    readonly forwardScreenShadow?:
-      | { readonly format: 'r8unorm' | 'rgba8unorm'; readonly neutral: boolean }
-      | undefined;
-    readonly forwardPositionOnlyDepth?: boolean | undefined;
-    readonly supportsHzbOcclusion?: boolean | undefined;
-  },
-  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
-): { readonly topology: KernelStandardGraphTopology; readonly topoKey: string } {
-  const rawSampleCount = resolveStandardSampleCount(
-    input,
-    base.directTargetOutput,
-    base.outputColorFormats,
+type StandardTopologyBaseInput = {
+  readonly hdrFormat: GPUTextureFormat;
+  readonly outputFormat: GPUTextureFormat;
+  readonly headless: boolean;
+  readonly supportsScene4Bgl: boolean;
+  readonly supportsCompute?: boolean | undefined;
+  readonly compositeOnly?: boolean | undefined;
+  readonly hasShadowLight: boolean;
+  readonly hasStaticShadowLayer?: boolean | undefined;
+  readonly shadowAtlasDim: number;
+  readonly shadowAtlasHeight: number;
+  readonly primaryShadowTileDim: number;
+  readonly bloomFormat?: GPUTextureFormat | undefined;
+  readonly hasTransparent: boolean;
+  readonly hasDebugLines: boolean;
+  readonly hasUiOverlay: boolean;
+  readonly directTargetOutput: boolean;
+  readonly outputColorFormats: readonly GPUTextureFormat[];
+  readonly hasExternalOutputTarget: boolean;
+  readonly hasExternalDepthTarget: boolean;
+  readonly hasBackgroundTexture: boolean;
+  readonly hasStencil: boolean;
+  readonly supportsDepth32FloatStencil8: boolean;
+  readonly hasTransmission: boolean;
+  readonly hasContactShadow: boolean;
+  readonly hasOpaqueDepthSnapshot: boolean;
+  readonly hasOpaqueColorSnapshot: boolean;
+  readonly hasSingleLayerMedium?: boolean | undefined;
+  readonly waterUnderwater?: boolean | undefined;
+  readonly hasForwardOnlyDeferred?: boolean | undefined;
+  readonly forwardScreenShadow?:
+    | { readonly format: 'r8unorm' | 'rgba8unorm'; readonly neutral: boolean }
+    | undefined;
+  readonly forwardPositionOnlyDepth?: boolean | undefined;
+  readonly supportsHzbOcclusion?: boolean | undefined;
+  readonly forwardScreenRoute?: 'none' | 'route-a' | 'route-b' | undefined;
+  readonly hasTypedShadowArrays?: boolean | undefined;
+  readonly csmArrayLayers?: number | undefined;
+  readonly spotArrayLayers?: number | undefined;
+  readonly pointCubeArrayLayers?: number | undefined;
+  readonly supportsCubeArrayDepth?: boolean | undefined;
+  readonly float16Filterable?: boolean | undefined;
+  readonly r16floatRenderable?: boolean | undefined;
+  readonly rg16floatRenderable?: boolean | undefined;
+  readonly rgba16floatRenderable?: boolean | undefined;
+  readonly supportsStorageTexture?: boolean | undefined;
+  readonly hasPlanarReflectionInline?: boolean | undefined;
+};
+
+function isDirectMergedPassBlockingFeature(
+  f: KernelRenderFeature<KernelStandardPipelineFrame>,
+): boolean {
+  return (
+    f.enabled !== false &&
+    (f.stage === 'after-depth' ||
+      f.stage === 'after-opaque' ||
+      f.stage === 'before-medium' ||
+      f.stage === 'before-transparent' ||
+      f.stage === 'after-transparent' ||
+      f.stage === 'scene')
   );
-  // WebGL2 (GLES 3.0) forbids sampling multisampled depth textures (`texture_depth_multisampled_2d`).
-  // Degrade to single-sample when a depth-sampling feature is active on non-4BGL backends.
-  const hasDepthSamplingFeature =
-    !base.supportsScene4Bgl &&
-    !base.directTargetOutput &&
-    features.some(
-      (f) =>
-        f.enabled !== false &&
-        (f.name.includes('decal') ||
-          f.name.includes('gtao') ||
-          f.name.includes('dof') ||
-          f.name.includes('ssr')),
-    );
-  const directOutputMergedPass =
+}
+
+function isDirectOutputMergedPass(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  base: StandardTopologyBaseInput,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): boolean {
+  return (
     base.directTargetOutput === true &&
     input.directOutput === true &&
     base.outputColorFormats.length <= 1 &&
@@ -287,21 +316,57 @@ export function buildStandardTopologyKey(
     !base.hasDebugLines &&
     !base.hasOpaqueDepthSnapshot &&
     !base.hasOpaqueColorSnapshot &&
-    !features.some(
-      (f) =>
-        f.enabled !== false &&
-        (f.stage === 'after-depth' ||
-          f.stage === 'after-opaque' ||
-          f.stage === 'before-medium' ||
-          f.stage === 'before-transparent' ||
-          f.stage === 'after-transparent' ||
-          f.stage === 'scene'),
-    );
-  const deferredPath =
-    !base.directTargetOutput && base.supportsScene4Bgl && input.deferredPath === true;
-  // Standard Deferred uses single-sample GBuffer attachments (1x); enforce sampleCount = 1
-  // so 1x GBuffer can never pair with a 4x MSAA mainDepth attachment.
-  const sampleCount: 1 | 4 = hasDepthSamplingFeature || deferredPath ? 1 : rawSampleCount;
+    !features.some(isDirectMergedPassBlockingFeature)
+  );
+}
+
+function isScreenDepthFeature(f: KernelRenderFeature<KernelStandardPipelineFrame>): boolean {
+  return (
+    f.enabled !== false &&
+    (f.name.includes('decal') ||
+      f.name.includes('gtao') ||
+      f.name.includes('dof') ||
+      f.name.includes('ssr') ||
+      f.name.includes('volumetric') ||
+      f.name.includes('fog') ||
+      f.name.includes('atmosphere') ||
+      f.name.includes('cloud') ||
+      f.name.includes('water') ||
+      f.name.includes('planar'))
+  );
+}
+
+function resolveFeatureTopologyFlags(
+  compositeOnly: boolean,
+  directTargetOutput: boolean,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+) {
+  const activeForScene = !compositeOnly && !directTargetOutput;
+  const hasVelocityFeature =
+    activeForScene &&
+    features.some((f) => f.enabled !== false && f.name === FEATURE_SCENE_VELOCITY);
+  const hasTemporalFeature =
+    activeForScene &&
+    features.some((f) => f.enabled !== false && (f.name.includes('tsr') || f.name.includes('taa')));
+  const hasScreenDepthFeature = activeForScene && features.some(isScreenDepthFeature);
+  const hasUnderwaterPostProcess =
+    !directTargetOutput &&
+    features.some((f) => f.enabled !== false && f.name === 'kernel.water-advanced');
+  return {
+    hasVelocityFeature,
+    hasTemporalFeature,
+    hasScreenDepthFeature,
+    hasUnderwaterPostProcess,
+  };
+}
+
+function resolveDeferredTopology(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  base: StandardTopologyBaseInput,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  deferredPath: boolean,
+  supportsCompute: boolean,
+) {
   const deferredAo = deferredPath && input.deferredAo?.enabled === true;
   const deferredGtao = deferredAo && input.deferredAo?.method === 'gtao';
   const deferredGtaoSpatialFilter = deferredGtao
@@ -315,7 +380,7 @@ export function buildStandardTopologyKey(
   const deferredGtaoCompute = deferredGtao
     ? input.deferredAo?.execution === 'fragment'
       ? false
-      : base.supportsScene4Bgl
+      : supportsCompute
     : undefined;
   const deferredSsr = deferredPath && input.deferredSsr?.enabled === true;
   const deferredSubsurface =
@@ -325,134 +390,270 @@ export function buildStandardTopologyKey(
   const hasDeferredSceneData =
     hasForwardOnlyDeferred &&
     features.some((f) => f.enabled !== false && (f.name.includes('tsr') || f.name.includes('taa')));
-  const hasLabeledSceneDepth =
-    sampleCount === 1 &&
-    !base.hasExternalDepthTarget &&
-    !deferredPath &&
-    features.some((f) => f.enabled !== false && f.name === FEATURE_SCENE_VELOCITY);
   const deferredVisibleSurface = deferredPath && input.visibleSurface !== undefined;
   const deferredVisibleSurfaceTwoPhase = deferredVisibleSurface && input.geometryLane !== 'direct';
-  const opaqueHzbTwoPhase =
+  return {
+    deferredAo,
+    deferredGtao,
+    deferredGtaoSpatialFilter,
+    deferredGtaoTemporalFilter,
+    deferredGtaoDownsample,
+    deferredGtaoUseNormals,
+    deferredGtaoCompute,
+    deferredSsr,
+    deferredSubsurface,
+    hasForwardOnlyDeferred,
+    hasDeferredSceneData,
+    deferredVisibleSurface,
+    deferredVisibleSurfaceTwoPhase,
+  };
+}
+
+function resolveOpaqueHzbTwoPhase(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  base: StandardTopologyBaseInput,
+  deferredPath: boolean,
+  forwardPrepass: boolean,
+  supportsCompute: boolean,
+  sampleCount: 1 | 4,
+  deferredVisibleSurface: boolean,
+  effectiveForwardScreenShadow: StandardTopologyBaseInput['forwardScreenShadow'],
+): boolean {
+  return (
     !deferredVisibleSurface &&
     input.occlusionCulling === true &&
     input.geometryLane !== 'direct' &&
     base.supportsScene4Bgl &&
+    supportsCompute &&
     base.supportsHzbOcclusion !== false &&
     !base.directTargetOutput &&
     !base.hasExternalDepthTarget &&
     sampleCount === 1 &&
-    base.forwardScreenShadow === undefined;
-  const hasWaterSlw = !base.directTargetOutput && input.hasWaterSlw === true;
-  const hasUnderwaterPostProcess =
-    !base.directTargetOutput &&
-    features.some((f) => f.enabled !== false && f.name === 'kernel.water-advanced');
-  const forwardFullDepthSsao =
+    effectiveForwardScreenShadow === undefined &&
+    (deferredPath || forwardPrepass)
+  );
+}
+
+function resolveForwardPostTopology(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  base: StandardTopologyBaseInput,
+  compositeOnly: boolean,
+  deferredPath: boolean,
+  forwardPrepass: boolean,
+  sampleCount: 1 | 4,
+  effectiveForwardScreenShadow: StandardTopologyBaseInput['forwardScreenShadow'],
+) {
+  const forwardPostBase =
+    forwardPrepass &&
+    !compositeOnly &&
     !base.directTargetOutput &&
     !deferredPath &&
-    base.forwardScreenShadow === undefined &&
-    input.forwardFullDepthSsao?.enabled === true;
-  const aoEnabled =
-    !base.directTargetOutput &&
-    !deferredPath &&
-    base.forwardScreenShadow === undefined &&
-    !forwardFullDepthSsao &&
-    input.camera.ao?.enabled === true;
+    effectiveForwardScreenShadow === undefined;
+  const forwardFullDepthSsao = forwardPostBase && input.forwardFullDepthSsao?.enabled === true;
+  const aoEnabled = forwardPostBase && !forwardFullDepthSsao && input.camera.ao?.enabled === true;
+  const forwardInlineSsr = forwardPostBase && input.forwardInlineSsr?.enabled === true;
+  // Retire legacy Forward `mrtGBuffer` SSR: never enable MRT GBuffer for Forward SSR.
   const mrtGBuffer =
-    !base.directTargetOutput &&
-    !deferredPath &&
-    base.forwardScreenShadow === undefined &&
+    forwardPostBase &&
+    !forwardInlineSsr &&
+    sampleCount === 1 &&
     base.supportsScene4Bgl &&
     input.mrtGBuffer === true;
   const compactGbuffer = (mrtGBuffer || deferredPath) && input.compactGbuffer === true;
   const compactGbufferChannels =
     deferredPath && compactGbuffer && input.compactGbufferChannels === true;
-  const lensTopo = resolveLensPostTopology(input, base.directTargetOutput);
-  const forwardInlineSsr =
-    !base.directTargetOutput &&
-    !deferredPath &&
-    base.forwardScreenShadow === undefined &&
-    input.forwardInlineSsr?.enabled === true;
-  const forwardPrepassDepth =
-    forwardInlineSsr ||
-    forwardFullDepthSsao ||
-    (!base.supportsScene4Bgl &&
-      sampleCount === 4 &&
-      !base.directTargetOutput &&
-      lensTopo.hasMotionBlur === true);
-  const renderScale =
-    !base.directTargetOutput && input.renderScale !== undefined && input.renderScale < 0.999
-      ? Math.max(0.5, Math.min(1, Math.round(input.renderScale * 100) / 100))
-      : undefined;
-  const scaledW = Math.max(1, Math.round(input.width * (renderScale ?? 1)));
-  const scaledH = Math.max(1, Math.round(input.height * (renderScale ?? 1)));
-  const hzbMipCount = forwardInlineSsr
-    ? Math.max(1, Math.floor(Math.log2(Math.max(scaledW, scaledH))) + 1)
-    : 0;
-  const topology: KernelStandardGraphTopology = {
-    ...base,
-    directOutputMergedPass,
-    hasSkybox: input.skybox !== undefined,
-    sampleCount,
+  const rawLensTopo = resolveLensPostTopology(input, base.directTargetOutput);
+  // On 4x MSAA with `forwardPrepass: false`, motion blur has no resolved depth source so drop it.
+  const lensTopo =
+    !forwardPrepass && sampleCount === 4 && rawLensTopo.hasMotionBlur === true
+      ? { ...rawLensTopo, hasMotionBlur: false }
+      : rawLensTopo;
+  return {
+    forwardFullDepthSsao,
     aoEnabled,
     mrtGBuffer,
     compactGbuffer,
-    ...(compactGbufferChannels ? { compactGbufferChannels: true } : {}),
-    deferredPath,
-    deferredAo,
-    ...(deferredGtao ? { deferredGtao: true } : {}),
-    ...(deferredGtaoSpatialFilter === undefined ? {} : { deferredGtaoSpatialFilter }),
-    ...(deferredGtaoTemporalFilter === undefined ? {} : { deferredGtaoTemporalFilter }),
-    ...(deferredGtaoDownsample === undefined ? {} : { deferredGtaoDownsample }),
-    ...(deferredGtaoUseNormals === undefined ? {} : { deferredGtaoUseNormals }),
-    ...(deferredGtaoCompute === undefined ? {} : { deferredGtaoCompute }),
-    deferredSsr,
-    forwardPrepassDepth,
+    compactGbufferChannels,
     forwardInlineSsr,
-    forwardFullDepthSsao,
-    hzbMipCount,
-    ...(deferredSubsurface ? { deferredSubsurface: true } : {}),
-    ...(hasForwardOnlyDeferred ? { hasForwardOnlyDeferred: true } : {}),
-    ...(hasDeferredSceneData ? { hasDeferredSceneData: true } : {}),
-    ...(hasLabeledSceneDepth ? { hasLabeledSceneDepth: true } : {}),
-    deferredVisibleSurface,
-    deferredVisibleSurfaceTwoPhase,
-    ...(opaqueHzbTwoPhase ? { opaqueHzbTwoPhase: true } : {}),
-    ...(base.forwardScreenShadow === undefined
-      ? {}
-      : { forwardScreenShadow: base.forwardScreenShadow }),
-    ...(hasWaterSlw ? { hasWaterSlw: true } : {}),
-    ...(hasUnderwaterPostProcess ? { hasUnderwaterPostProcess: true } : {}),
-    ...(base.forwardPositionOnlyDepth === undefined
-      ? {}
-      : { forwardPositionOnlyDepth: base.forwardPositionOnlyDepth }),
-    ...(renderScale === undefined ? {} : { renderScale }),
-    bloomEnabled: !base.directTargetOutput && input.camera.bloom?.enabled === true,
-    bloomPrefilter: (input.camera.bloom?.threshold ?? 1.0) >= 0,
-    ...(base.bloomFormat === undefined ? {} : { bloomFormat: base.bloomFormat }),
-    fxaaEnabled: !base.directTargetOutput && input.camera.fxaa === true,
-    ...lensTopo,
-    surfaceWidth: input.width,
-    surfaceHeight: input.height,
-    hasReadback: input.readbackTicketId !== undefined,
-    hasHdrReadback: input.hdrReadbackTicketId !== undefined,
-    hasLdrReadback: input.ldrReadbackTicketId !== undefined,
-    snapshotCopyCount: input.snapshotCopies?.length ?? 0,
-    extraReadbackFormats: input.extraReadbacks?.map((r) => r.format),
+    lensTopo,
   };
-  const topoKey = [
+}
+
+function isScreenDepthRequiredForForward(params: {
+  readonly aoEnabled: boolean;
+  readonly forwardFullDepthSsao: boolean;
+  readonly effectiveHasContactShadow: boolean;
+  readonly hasForwardScreenShadow: boolean;
+  readonly hasOpaqueDepthSnapshot: boolean;
+  readonly hasMotionBlur: boolean;
+  readonly hasScreenDepthFeature: boolean;
+  readonly sampleCount: 1 | 4;
+  readonly hasDebugLines: boolean;
+  readonly hasVelocityFeature: boolean;
+  readonly msaaTemporal: boolean;
+}): boolean {
+  return (
+    params.aoEnabled ||
+    params.forwardFullDepthSsao ||
+    params.effectiveHasContactShadow ||
+    params.hasForwardScreenShadow ||
+    params.hasOpaqueDepthSnapshot ||
+    params.hasMotionBlur ||
+    params.hasScreenDepthFeature ||
+    (params.sampleCount === 4 && params.hasDebugLines) ||
+    (params.hasVelocityFeature && !params.msaaTemporal)
+  );
+}
+
+function resolvePrepassMode(params: {
+  readonly forwardDepthEligible: boolean;
+  readonly sampleCount: 1 | 4;
+  readonly supportsScene4Bgl: boolean;
+  readonly forwardPositionOnlyDepth: boolean | undefined;
+  readonly hasForwardScreenShadow: boolean;
+  readonly effectiveHasContactShadow: boolean;
+  readonly forwardFullDepthSsao: boolean;
+  readonly forwardInlineSsr: boolean;
+  readonly hasVelocityFeature: boolean;
+  readonly opaqueHzbTwoPhase: boolean;
+  readonly msaaTemporal: boolean;
+  readonly screenDepthRequired: boolean;
+  readonly centerDepthRequired: boolean;
+}): KernelStandardPrepassMode {
+  if (!params.forwardDepthEligible) return 'none';
+  if (params.sampleCount === 1) {
+    const wantsSingleSamplePrepass =
+      params.hasForwardScreenShadow ||
+      params.effectiveHasContactShadow ||
+      params.forwardFullDepthSsao ||
+      params.forwardInlineSsr ||
+      params.hasVelocityFeature ||
+      params.opaqueHzbTwoPhase ||
+      (params.supportsScene4Bgl && params.forwardPositionOnlyDepth !== false);
+    return wantsSingleSamplePrepass ? 'single-sample' : 'none';
+  }
+  if (!params.supportsScene4Bgl && !params.msaaTemporal && params.centerDepthRequired) {
+    return 'msaa-center-only';
+  }
+  if (
+    params.supportsScene4Bgl &&
+    (params.msaaTemporal ||
+      params.screenDepthRequired ||
+      params.forwardInlineSsr ||
+      params.forwardPositionOnlyDepth !== false)
+  ) {
+    return 'msaa-native';
+  }
+  return 'none';
+}
+
+function resolvePrepassTopology(params: {
+  readonly compositeOnly: boolean;
+  readonly directTargetOutput: boolean;
+  readonly deferredPath: boolean;
+  readonly forwardPrepass: boolean;
+  readonly hasExternalDepthTarget: boolean;
+  readonly supportsScene4Bgl: boolean;
+  readonly supportsCompute: boolean;
+  readonly forwardPositionOnlyDepth: boolean | undefined;
+  readonly sampleCount: 1 | 4;
+  readonly hasVelocityFeature: boolean;
+  readonly hasTemporalFeature: boolean;
+  readonly hasScreenDepthFeature: boolean;
+  readonly hasMotionBlur: boolean;
+  readonly aoEnabled: boolean;
+  readonly forwardFullDepthSsao: boolean;
+  readonly forwardInlineSsr: boolean;
+  readonly effectiveHasContactShadow: boolean;
+  readonly hasForwardScreenShadow: boolean;
+  readonly hasOpaqueDepthSnapshot: boolean;
+  readonly hasDebugLines: boolean;
+  readonly opaqueHzbTwoPhase: boolean;
+}) {
+  const forwardDepthEligible =
+    !params.compositeOnly &&
+    !params.directTargetOutput &&
+    !params.deferredPath &&
+    params.forwardPrepass &&
+    !params.hasExternalDepthTarget;
+  const msaaTemporal =
+    forwardDepthEligible &&
+    params.sampleCount === 4 &&
+    params.supportsScene4Bgl &&
+    (params.hasTemporalFeature || params.hasMotionBlur);
+  const screenDepthRequired = isScreenDepthRequiredForForward({
+    aoEnabled: params.aoEnabled,
+    forwardFullDepthSsao: params.forwardFullDepthSsao,
+    effectiveHasContactShadow: params.effectiveHasContactShadow,
+    hasForwardScreenShadow: params.hasForwardScreenShadow,
+    hasOpaqueDepthSnapshot: params.hasOpaqueDepthSnapshot,
+    hasMotionBlur: params.hasMotionBlur,
+    hasScreenDepthFeature: params.hasScreenDepthFeature,
+    sampleCount: params.sampleCount,
+    hasDebugLines: params.hasDebugLines,
+    hasVelocityFeature: params.hasVelocityFeature,
+    msaaTemporal,
+  });
+  const centerDepthRequired =
+    screenDepthRequired || params.forwardInlineSsr || params.hasVelocityFeature;
+  const prepassMode = resolvePrepassMode({
+    forwardDepthEligible,
+    sampleCount: params.sampleCount,
+    supportsScene4Bgl: params.supportsScene4Bgl,
+    forwardPositionOnlyDepth: params.forwardPositionOnlyDepth,
+    hasForwardScreenShadow: params.hasForwardScreenShadow,
+    effectiveHasContactShadow: params.effectiveHasContactShadow,
+    forwardFullDepthSsao: params.forwardFullDepthSsao,
+    forwardInlineSsr: params.forwardInlineSsr,
+    hasVelocityFeature: params.hasVelocityFeature,
+    opaqueHzbTwoPhase: params.opaqueHzbTwoPhase,
+    msaaTemporal,
+    screenDepthRequired,
+    centerDepthRequired,
+  });
+  const needsMsaaDepthResolve =
+    prepassMode === 'msaa-native' &&
+    (screenDepthRequired ||
+      msaaTemporal ||
+      (!params.supportsCompute && (params.aoEnabled || params.forwardInlineSsr)));
+  const hasLabeledSceneDepth =
+    prepassMode === 'single-sample' && !params.hasExternalDepthTarget && params.hasVelocityFeature;
+  const forwardPrepassDepth = prepassMode !== 'none';
+  return {
+    msaaTemporal,
+    prepassMode,
+    needsMsaaDepthResolve,
+    hasLabeledSceneDepth,
+    forwardPrepassDepth,
+  };
+}
+
+function formatTopologyKeyString(
+  topology: KernelStandardGraphTopology,
+  base: StandardTopologyBaseInput,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): string {
+  return [
     topology.hdrFormat,
     topology.outputFormat,
     Number(topology.headless),
+    Number(topology.compositeOnly === true),
+    Number(topology.supportsCompute === true),
+    Number(topology.forwardPrepass === true),
+    topology.prepassMode,
+    Number(topology.msaaTemporal === true),
+    Number(topology.needsMsaaDepthResolve === true),
+    Number(topology.hasVelocityFeature === true),
     Number(base.hasExternalOutputTarget),
     Number(base.directTargetOutput),
-    Number(directOutputMergedPass),
+    Number(topology.directOutputMergedPass === true),
     base.outputColorFormats.join('+'),
     Number(base.hasExternalDepthTarget),
     Number(base.hasBackgroundTexture),
     Number(base.hasStencil),
     Number(base.supportsDepth32FloatStencil8),
     Number(base.hasTransmission),
-    Number(base.hasContactShadow),
+    Number(topology.hasContactShadow === true),
     Number(base.hasOpaqueDepthSnapshot),
     Number(base.hasOpaqueColorSnapshot),
     Number(topology.supportsScene4Bgl),
@@ -461,46 +662,46 @@ export function buildStandardTopologyKey(
     Number(topology.bloomPrefilter === true),
     Number(topology.hasSkybox),
     Number(topology.hasTransparent),
-    sampleCount,
-    Number(aoEnabled),
-    Number(mrtGBuffer),
-    Number(compactGbuffer),
-    Number(compactGbufferChannels),
-    Number(deferredPath),
-    Number(deferredAo),
-    Number(deferredGtao),
-    deferredGtao
-      ? `${Number(deferredGtaoSpatialFilter)}:${Number(deferredGtaoTemporalFilter)}:${Number(deferredGtaoDownsample)}:${Number(deferredGtaoUseNormals)}:${Number(deferredGtaoCompute)}`
+    topology.sampleCount,
+    Number(topology.aoEnabled === true),
+    Number(topology.mrtGBuffer === true),
+    Number(topology.compactGbuffer === true),
+    Number(topology.compactGbufferChannels === true),
+    Number(topology.deferredPath === true),
+    Number(topology.deferredAo === true),
+    Number(topology.deferredGtao === true),
+    topology.deferredGtao === true
+      ? `${Number(topology.deferredGtaoSpatialFilter)}:${Number(topology.deferredGtaoTemporalFilter)}:${Number(topology.deferredGtaoDownsample)}:${Number(topology.deferredGtaoUseNormals)}:${Number(topology.deferredGtaoCompute)}`
       : 0,
-    Number(deferredSsr),
-    Number(forwardPrepassDepth),
-    Number(forwardInlineSsr),
-    Number(forwardFullDepthSsao),
-    hzbMipCount,
-    Number(deferredSubsurface),
-    Number(hasForwardOnlyDeferred),
-    Number(hasDeferredSceneData),
-    Number(hasLabeledSceneDepth),
-    Number(deferredVisibleSurface),
-    Number(deferredVisibleSurfaceTwoPhase),
-    Number(opaqueHzbTwoPhase),
-    base.forwardScreenShadow === undefined
+    Number(topology.deferredSsr === true),
+    Number(topology.forwardPrepassDepth === true),
+    Number(topology.forwardInlineSsr === true),
+    Number(topology.forwardFullDepthSsao === true),
+    topology.hzbMipCount,
+    Number(topology.deferredSubsurface === true),
+    Number(topology.hasForwardOnlyDeferred === true),
+    Number(topology.hasDeferredSceneData === true),
+    Number(topology.hasLabeledSceneDepth === true),
+    Number(topology.deferredVisibleSurface === true),
+    Number(topology.deferredVisibleSurfaceTwoPhase === true),
+    Number(topology.opaqueHzbTwoPhase === true),
+    topology.forwardScreenShadow === undefined
       ? 0
-      : `${base.forwardScreenShadow.format}:${Number(base.forwardScreenShadow.neutral)}`,
-    Number(hasWaterSlw),
+      : `${topology.forwardScreenShadow.format}:${Number(topology.forwardScreenShadow.neutral)}`,
+    Number(topology.hasWaterSlw === true),
     Number(base.hasSingleLayerMedium === true),
     Number(base.waterUnderwater === true),
-    Number(hasUnderwaterPostProcess),
+    Number(topology.hasUnderwaterPostProcess === true),
     Number(base.forwardPositionOnlyDepth !== false),
-    renderScale ?? 1,
+    topology.renderScale ?? 1,
     Number(topology.bloomEnabled),
     Number(topology.fxaaEnabled),
-    Number(lensTopo.hasChromaticAberration === true),
-    Number(lensTopo.hasLensEffectsOutput === true),
-    Number(lensTopo.hasBarrelDistortion === true),
-    Number(lensTopo.hasMotionBlur === true),
-    lensTopo.hasLensFlare === true
-      ? `${lensTopo.lensFlareConsumerKind ?? 'grade'}:${Number(lensTopo.lensFlarePortable === true)}`
+    Number(topology.hasChromaticAberration === true),
+    Number(topology.hasLensEffectsOutput === true),
+    Number(topology.hasBarrelDistortion === true),
+    Number(topology.hasMotionBlur === true),
+    topology.hasLensFlare === true
+      ? `${topology.lensFlareConsumerKind ?? 'grade'}:${Number(topology.lensFlarePortable === true)}`
       : 0,
     Number(topology.hasDebugLines),
     Number(topology.hasUiOverlay),
@@ -508,9 +709,306 @@ export function buildStandardTopologyKey(
     Number(topology.hasLdrReadback === true),
     topology.snapshotCopyCount ?? 0,
     topology.extraReadbackFormats?.join(',') ?? '',
+    formatWaveBcdTopologyKeySuffix(topology),
     encodeFeatureTopologyKey(features),
   ].join(':');
-  return { topology, topoKey };
+}
+
+function formatWaveBcdTopologyKeySuffix(topology: KernelStandardGraphTopology): string {
+  const bcd = [
+    topology.outputContract ?? 'v2',
+    Number(topology.outputDither !== false),
+    topology.outputColorSpace ?? 'srgb',
+    Number(topology.premultipliedAlpha === true),
+    Number(topology.hasColorLut === true),
+    topology.bloomQuality ?? 5,
+    topology.forwardScreenRoute ?? 'none',
+    Number(topology.hasOpaqueFog === true),
+    Number(topology.unfoggedOpaque === true),
+    Number(topology.oitEnabled === true),
+    Number(topology.hasPartialViewport === true),
+    Number(topology.hasTypedShadowArrays === true),
+    topology.csmArrayLayers ?? 0,
+    topology.spotArrayLayers ?? 0,
+    topology.pointCubeArrayLayers ?? 0,
+    Number(topology.supportsCubeArrayDepth !== false),
+    Number(topology.float16Filterable !== false),
+    Number(topology.r16floatRenderable !== false),
+    Number(topology.rg16floatRenderable !== false),
+    Number(topology.rgba16floatRenderable !== false),
+    Number(topology.supportsStorageTexture !== false),
+    Number(topology.hasPlanarReflectionInline === true),
+  ];
+  return bcd.join('.');
+}
+
+function resolveForwardScreenRouteTopology(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  base: StandardTopologyBaseInput,
+  activeScene: boolean,
+  deferredPath: boolean,
+  effectiveForwardScreenShadow: StandardTopologyBaseInput['forwardScreenShadow'],
+): 'none' | 'route-a' | 'route-b' {
+  if (effectiveForwardScreenShadow !== undefined) return 'route-a';
+  const allowRouteB =
+    activeScene && !deferredPath && !base.hasExternalDepthTarget && input.forwardPrepass !== false;
+  if (
+    allowRouteB &&
+    (base.forwardScreenRoute === 'route-b' || input.forwardScreenRoute === 'route-b')
+  ) {
+    return 'route-b';
+  }
+  return 'none';
+}
+
+function resolveWaveBcdOutputFlags(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+): Partial<KernelStandardGraphTopology> {
+  const bloomQuality = resolveBloomQualityLevel(
+    input.camera.bloom?.quality ?? input.camera.bloomQuality,
+  );
+  const lutId = input.camera.colorLutTextureId;
+  const hasColorLut =
+    lutId !== undefined && lutId > 0 && (input.camera.outputEffects?.colorLutStrength ?? 1) > 0;
+  const premultipliedAlpha = resolveOutputPremultipliedAlpha(
+    input.camera,
+    input.premultipliedAlpha,
+  );
+  const rawMipBias = input.surfaceMipBias ?? input.camera.surfaceMipBias;
+  const hasPartialViewport =
+    input.camera.scissor !== undefined || input.camera.viewport !== undefined;
+  return {
+    outputDither: input.outputDither ?? input.camera.outputDither ?? true,
+    outputContract: input.outputContract ?? input.camera.outputContract ?? 'standard-output-v2',
+    outputColorSpace: input.camera.outputColorSpace ?? 'srgb',
+    ...(premultipliedAlpha ? { premultipliedAlpha: true } : {}),
+    ...(hasColorLut ? { hasColorLut: true } : {}),
+    bloomQuality,
+    ...(hasPartialViewport ? { hasPartialViewport: true } : {}),
+    ...(rawMipBias !== undefined && Number.isFinite(rawMipBias)
+      ? { surfaceMipBias: rawMipBias }
+      : {}),
+  };
+}
+
+function resolveWaveBcdTopologyExtras(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  base: StandardTopologyBaseInput,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  compositeOnly: boolean,
+  deferredPath: boolean,
+  effectiveForwardScreenShadow: StandardTopologyBaseInput['forwardScreenShadow'],
+): Partial<KernelStandardGraphTopology> {
+  const aerialAtmoFeature = features.find(
+    (f) => f.name === `${ATMOSPHERE_SKY_FEATURE_NAME}.aerial`,
+  );
+  const hasFullAtmoFeature =
+    features.some((f) => f.enabled !== false && f.name === ATMOSPHERE_SKY_FEATURE_NAME) &&
+    (aerialAtmoFeature === undefined || aerialAtmoFeature.enabled !== false);
+  const activeScene = !compositeOnly && !base.directTargetOutput;
+  const hasAnalyticFog = input.fog !== undefined && input.fog.mode !== 'none';
+  // Authoritative 9f09ae2490~1 (standard-forward-lane.ts:715-722):
+  // Forward without full Atmosphere computes analytic fog inline inside standard-forward-opaque
+  // (`apply_view_fog` / `mat_flags & 64u`); external opaque fog runs only when full Atmosphere
+  // is active (`atmosphere !== undefined && !backgroundOnly`) or on Deferred with analytic fog.
+  const hasOpaqueFog = activeScene && (hasFullAtmoFeature || (deferredPath && hasAnalyticFog));
+  const unfoggedOpaque = hasOpaqueFog && !deferredPath && input.unfoggedOpaque === true;
+  const forwardScreenRoute = resolveForwardScreenRouteTopology(
+    input,
+    base,
+    activeScene,
+    deferredPath,
+    effectiveForwardScreenShadow,
+  );
+  return {
+    ...resolveWaveBcdOutputFlags(input),
+    ...(forwardScreenRoute !== 'none' ? { forwardScreenRoute } : {}),
+    ...(hasOpaqueFog ? { hasOpaqueFog: true } : {}),
+    ...(unfoggedOpaque ? { unfoggedOpaque: true } : {}),
+    ...(activeScene && input.oitEnabled === true ? { oitEnabled: true } : {}),
+  };
+}
+
+function resolveEffectiveForwardShadowTopology(
+  compositeOnly: boolean,
+  deferredPath: boolean,
+  forwardPrepass: boolean,
+  base: StandardTopologyBaseInput,
+): {
+  readonly effectiveForwardScreenShadow: StandardTopologyBaseInput['forwardScreenShadow'];
+  readonly effectiveHasContactShadow: boolean;
+} {
+  if (compositeOnly) {
+    return { effectiveForwardScreenShadow: undefined, effectiveHasContactShadow: false };
+  }
+  const canForwardDepth = !base.hasExternalDepthTarget && forwardPrepass;
+  return {
+    effectiveForwardScreenShadow: canForwardDepth ? base.forwardScreenShadow : undefined,
+    effectiveHasContactShadow: deferredPath
+      ? base.hasContactShadow
+      : canForwardDepth && base.hasContactShadow,
+  };
+}
+
+export function buildStandardTopologyKey(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  base: StandardTopologyBaseInput,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): { readonly topology: KernelStandardGraphTopology; readonly topoKey: string } {
+  const compositeOnly = base.compositeOnly === true || input.compositeOnly === true;
+  const supportsCompute = base.supportsCompute ?? base.supportsScene4Bgl;
+  const forwardPrepass = input.forwardPrepass !== false;
+  const rawSampleCount = resolveStandardSampleCount(
+    input,
+    base.directTargetOutput,
+    base.outputColorFormats,
+  );
+  const directOutputMergedPass = isDirectOutputMergedPass(input, base, features);
+  const deferredPath =
+    !base.directTargetOutput && base.supportsScene4Bgl && input.deferredPath === true;
+  // Standard Deferred uses single-sample GBuffer attachments (1x); Forward preserves 4x MSAA on
+  // all backends (WebGL2 uses Case 3b `msaa-center-only` 1x depth prepass when needed instead of
+  // downgrading main MSAA).
+  const sampleCount: 1 | 4 = deferredPath ? 1 : rawSampleCount;
+  const deferred = resolveDeferredTopology(input, base, features, deferredPath, supportsCompute);
+  const featureFlags = resolveFeatureTopologyFlags(
+    compositeOnly,
+    base.directTargetOutput,
+    features,
+  );
+  const { effectiveForwardScreenShadow, effectiveHasContactShadow } =
+    resolveEffectiveForwardShadowTopology(compositeOnly, deferredPath, forwardPrepass, base);
+  const opaqueHzbTwoPhase = resolveOpaqueHzbTwoPhase(
+    input,
+    base,
+    deferredPath,
+    forwardPrepass,
+    supportsCompute,
+    sampleCount,
+    deferred.deferredVisibleSurface,
+    effectiveForwardScreenShadow,
+  );
+  const hasWaterSlw = !base.directTargetOutput && input.hasWaterSlw === true;
+  const forwardPost = resolveForwardPostTopology(
+    input,
+    base,
+    compositeOnly,
+    deferredPath,
+    forwardPrepass,
+    sampleCount,
+    effectiveForwardScreenShadow,
+  );
+  const prepass = resolvePrepassTopology({
+    compositeOnly,
+    directTargetOutput: base.directTargetOutput,
+    deferredPath,
+    forwardPrepass,
+    hasExternalDepthTarget: base.hasExternalDepthTarget,
+    supportsScene4Bgl: base.supportsScene4Bgl,
+    supportsCompute,
+    forwardPositionOnlyDepth: base.forwardPositionOnlyDepth,
+    sampleCount,
+    hasVelocityFeature: featureFlags.hasVelocityFeature,
+    hasTemporalFeature: featureFlags.hasTemporalFeature,
+    hasScreenDepthFeature: featureFlags.hasScreenDepthFeature,
+    hasMotionBlur: forwardPost.lensTopo.hasMotionBlur === true,
+    aoEnabled: forwardPost.aoEnabled,
+    forwardFullDepthSsao: forwardPost.forwardFullDepthSsao,
+    forwardInlineSsr: forwardPost.forwardInlineSsr,
+    effectiveHasContactShadow,
+    hasForwardScreenShadow: effectiveForwardScreenShadow !== undefined,
+    hasOpaqueDepthSnapshot: base.hasOpaqueDepthSnapshot,
+    hasDebugLines: base.hasDebugLines,
+    opaqueHzbTwoPhase,
+  });
+  const renderScale =
+    !base.directTargetOutput && input.renderScale !== undefined && input.renderScale < 0.999
+      ? Math.max(0.5, Math.min(1, Math.round(input.renderScale * 100) / 100))
+      : undefined;
+  const scaleFactor = renderScale ?? 1;
+  const scaledW = Math.max(1, Math.round(input.width * scaleFactor));
+  const scaledH = Math.max(1, Math.round(input.height * scaleFactor));
+  const hzbMipCount = forwardPost.forwardInlineSsr
+    ? Math.max(1, Math.floor(Math.log2(Math.max(scaledW, scaledH))) + 1)
+    : 0;
+  const topology: KernelStandardGraphTopology = {
+    ...base,
+    supportsCompute,
+    compositeOnly,
+    hasContactShadow: effectiveHasContactShadow,
+    directOutputMergedPass,
+    forwardPrepass,
+    prepassMode: prepass.prepassMode,
+    msaaTemporal: prepass.msaaTemporal,
+    needsMsaaDepthResolve: prepass.needsMsaaDepthResolve,
+    hasVelocityFeature: featureFlags.hasVelocityFeature,
+    hasSkybox: input.skybox !== undefined,
+    sampleCount,
+    aoEnabled: forwardPost.aoEnabled,
+    mrtGBuffer: forwardPost.mrtGBuffer,
+    compactGbuffer: forwardPost.compactGbuffer,
+    ...(forwardPost.compactGbufferChannels ? { compactGbufferChannels: true } : {}),
+    deferredPath,
+    deferredAo: deferred.deferredAo,
+    ...(deferred.deferredGtao ? { deferredGtao: true } : {}),
+    ...(deferred.deferredGtaoSpatialFilter === undefined
+      ? {}
+      : { deferredGtaoSpatialFilter: deferred.deferredGtaoSpatialFilter }),
+    ...(deferred.deferredGtaoTemporalFilter === undefined
+      ? {}
+      : { deferredGtaoTemporalFilter: deferred.deferredGtaoTemporalFilter }),
+    ...(deferred.deferredGtaoDownsample === undefined
+      ? {}
+      : { deferredGtaoDownsample: deferred.deferredGtaoDownsample }),
+    ...(deferred.deferredGtaoUseNormals === undefined
+      ? {}
+      : { deferredGtaoUseNormals: deferred.deferredGtaoUseNormals }),
+    ...(deferred.deferredGtaoCompute === undefined
+      ? {}
+      : { deferredGtaoCompute: deferred.deferredGtaoCompute }),
+    deferredSsr: deferred.deferredSsr,
+    forwardPrepassDepth: prepass.forwardPrepassDepth,
+    forwardInlineSsr: forwardPost.forwardInlineSsr,
+    forwardFullDepthSsao: forwardPost.forwardFullDepthSsao,
+    hzbMipCount,
+    ...(deferred.deferredSubsurface ? { deferredSubsurface: true } : {}),
+    ...(deferred.hasForwardOnlyDeferred ? { hasForwardOnlyDeferred: true } : {}),
+    ...(deferred.hasDeferredSceneData ? { hasDeferredSceneData: true } : {}),
+    ...(prepass.hasLabeledSceneDepth ? { hasLabeledSceneDepth: true } : {}),
+    deferredVisibleSurface: deferred.deferredVisibleSurface,
+    deferredVisibleSurfaceTwoPhase: deferred.deferredVisibleSurfaceTwoPhase,
+    ...(opaqueHzbTwoPhase ? { opaqueHzbTwoPhase: true } : {}),
+    ...(effectiveForwardScreenShadow === undefined
+      ? { forwardScreenShadow: undefined }
+      : { forwardScreenShadow: effectiveForwardScreenShadow }),
+    ...(hasWaterSlw ? { hasWaterSlw: true } : {}),
+    ...(featureFlags.hasUnderwaterPostProcess ? { hasUnderwaterPostProcess: true } : {}),
+    ...(base.forwardPositionOnlyDepth === undefined
+      ? {}
+      : { forwardPositionOnlyDepth: base.forwardPositionOnlyDepth }),
+    ...(renderScale === undefined ? {} : { renderScale }),
+    bloomEnabled: !base.directTargetOutput && input.camera.bloom?.enabled === true,
+    bloomPrefilter: (input.camera.bloom?.threshold ?? 1.0) >= 0,
+    ...(base.bloomFormat === undefined ? {} : { bloomFormat: base.bloomFormat }),
+    fxaaEnabled: !base.directTargetOutput && input.camera.fxaa === true,
+    ...forwardPost.lensTopo,
+    surfaceWidth: input.width,
+    surfaceHeight: input.height,
+    hasReadback: input.readbackTicketId !== undefined,
+    hasHdrReadback: input.hdrReadbackTicketId !== undefined,
+    hasLdrReadback: input.ldrReadbackTicketId !== undefined,
+    snapshotCopyCount: input.snapshotCopies?.length ?? 0,
+    extraReadbackFormats: input.extraReadbacks?.map((r) => r.format),
+    ...resolveWaveBcdTopologyExtras(
+      input,
+      base,
+      features,
+      compositeOnly,
+      deferredPath,
+      effectiveForwardScreenShadow,
+    ),
+  };
+  return { topology, topoKey: formatTopologyKeyString(topology, base, features) };
 }
 
 export const SPOT_SHADOW_LIGHTS_FLOAT_OFFSET = 188;
@@ -561,6 +1059,8 @@ export function encodeStandardViewRenderFlags(
   isMsaa = false,
   temporalActive = false,
   temporalFrameIndex = 0,
+  externalOpaqueFog = false,
+  solarTransmittance = false,
 ): number {
   const filterCode =
     shadowLight?.shadowFilter !== undefined && Number.isFinite(shadowLight.shadowFilter)
@@ -578,11 +1078,12 @@ export function encodeStandardViewRenderFlags(
   if (
     input.deferredPath === true &&
     input.compactGbuffer === true &&
-    input.compactGbufferChannels !== true &&
-    input.deferredSsr?.enabled !== true
+    input.compactGbufferChannels !== true
   ) {
     flags |= 4096;
   }
+  if (externalOpaqueFog) flags |= KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG;
+  if (solarTransmittance) flags |= KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE;
   flags |= (temporalFrameIndex & 0xffff) << 16;
   return flags >>> 0;
 }
@@ -849,6 +1350,13 @@ export function packStandardViewTailUniforms(
     readonly maxRoughness: number;
     readonly hasSsaoMask: boolean;
   },
+  tailExtras?: {
+    readonly externalOpaqueFog?: boolean | undefined;
+    readonly solarTransmittance?: boolean | undefined;
+    readonly surfaceMipBias?: number | undefined;
+    readonly outputDither?: boolean | undefined;
+    readonly premultipliedAlpha?: boolean | undefined;
+  },
 ): void {
   const cp = input.camera.clippingPlane;
   if (cp !== undefined) {
@@ -857,7 +1365,7 @@ export function packStandardViewTailUniforms(
     f[134] = cp[2];
     f[135] = cp[3];
   }
-  if (input.envCubeTextureId !== undefined) {
+  if (input.envCubeTextureId !== undefined || input.envPrefilter2dTextureId !== undefined) {
     f[136] = Math.max(0, input.envCubeIntensity ?? 1.0);
     f[137] = Math.max(0, (input.envCubeMipCount ?? 1) - 1);
     f[138] = input.envCubePrefiltered === true ? 1.0 : 0.0;
@@ -896,7 +1404,7 @@ export function packStandardViewTailUniforms(
   const viewportPacked =
     ((Math.max(1, input.width | 0) & 0xffff) | ((Math.max(1, input.height | 0) & 0xffff) << 16)) >>>
     0;
-  // view_flags: [render flags, packed viewport, 0, 0] at 180..183.
+  // view_flags: [render flags, packed viewport, bitcast(surfaceMipBias), 0] at 180..183.
   const u32 = new Uint32Array(f.buffer, f.byteOffset, f.length);
   u32[viewMatOffset + 24] = encodeStandardViewRenderFlags(
     input,
@@ -905,9 +1413,11 @@ export function packStandardViewTailUniforms(
     isMsaa,
     temporalActive,
     temporalFrameIndex,
+    tailExtras?.externalOpaqueFog === true,
+    tailExtras?.solarTransmittance === true,
   );
   u32[viewMatOffset + 25] = viewportPacked >>> 0;
-  u32[viewMatOffset + 26] = 0;
+  writeStandardViewMipBias(f, u32, input, tailExtras?.surfaceMipBias);
   u32[viewMatOffset + 27] = 0;
   packPointShadowBiasUniform(f, viewMatOffset + 28, input.lights, pointShadows);
   packSpotShadowUniforms(f, spotShadows, activeCascadeVps, atlasCols, atlasRows);
@@ -948,52 +1458,117 @@ export function packStandardViewTailUniforms(
   packAtmosphereAerialUniform(f, atmoAerialOffset, input.atmosphereAerial);
   const directOutOffset = 448;
   if (f.length >= directOutOffset + 4) {
-    f[directOutOffset] = directOutputModePlusOne;
-    f[directOutOffset + 1] = directOutputEncodeSrgb ? 1 : 0;
-    f[directOutOffset + 2] = 0;
-    f[directOutOffset + 3] = 0;
+    packViewDirectOutputUniform(
+      f,
+      directOutOffset,
+      input,
+      directOutputModePlusOne,
+      directOutputEncodeSrgb,
+      tailExtras,
+    );
   }
-  const ssrOffset = 452;
-  if (f.length >= ssrOffset + 24) {
-    if (forwardSsrUniform !== undefined && forwardSsrUniform.prevViewProj.length >= 16) {
-      f.set(forwardSsrUniform.prevViewProj.subarray(0, 16), ssrOffset);
-    } else {
-      f.set(input.camera.viewProj.subarray(0, 16), ssrOffset);
-    }
-    f[ssrOffset + 16] = forwardSsrUniform?.active === true ? 1.0 : 0.0;
-    f[ssrOffset + 17] = forwardSsrUniform?.maxDistance ?? 12.0;
-    f[ssrOffset + 18] = forwardSsrUniform?.thickness ?? 0.2;
-    f[ssrOffset + 19] = forwardSsrUniform?.maxRoughness ?? 0.65;
-    const camNear =
-      input.camera.near !== undefined && input.camera.near > 0 ? input.camera.near : 0.1;
-    const camFar =
-      input.camera.far !== undefined && input.camera.far > camNear ? input.camera.far : 100;
-    const camOrtho =
-      isCameraProjOrtho(input.camera.proj) || input.camera.projection === 'orthographic';
-    f[ssrOffset + 20] = camNear;
-    f[ssrOffset + 21] = camFar;
-    f[ssrOffset + 22] = camOrtho ? 1.0 : 0.0;
-    f[ssrOffset + 23] = forwardSsrUniform?.hasSsaoMask === true ? 1.0 : 0.0;
+  packForwardSsrViewUniform(f, 452, input, forwardSsrUniform);
+  packShadowPcssViewUniform(f, 476, shadowLight);
+}
+
+function writeStandardViewMipBias(
+  f: Float32Array,
+  u32: Uint32Array,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  overrideBias: number | undefined,
+): void {
+  const rawBias = overrideBias ?? input.surfaceMipBias ?? input.camera.surfaceMipBias;
+  if (rawBias !== undefined && Number.isFinite(rawBias) && rawBias !== 0) {
+    f[KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET] = rawBias;
+  } else {
+    u32[KERNEL_VIEW_SURFACE_MIP_BIAS_FLOAT_OFFSET] = 0;
   }
-  const shadowPcssOffset = 476;
-  if (f.length >= shadowPcssOffset + 4) {
-    const pcssAngRad =
-      shadowLight?.shadowAngularRadius !== undefined &&
-      Number.isFinite(shadowLight.shadowAngularRadius) &&
-      shadowLight.shadowAngularRadius > 0
-        ? shadowLight.shadowAngularRadius
-        : 0.00872665;
-    const pcssMaxPenumbra =
-      shadowLight?.shadowMaxPenumbraTexels !== undefined &&
-      Number.isFinite(shadowLight.shadowMaxPenumbraTexels) &&
-      shadowLight.shadowMaxPenumbraTexels > 0
-        ? shadowLight.shadowMaxPenumbraTexels
-        : 4.0;
-    f[shadowPcssOffset + 0] = Math.tan(pcssAngRad);
-    f[shadowPcssOffset + 1] = pcssMaxPenumbra;
-    f[shadowPcssOffset + 2] = 0;
-    f[shadowPcssOffset + 3] = 0;
+}
+
+function packViewDirectOutputUniform(
+  f: Float32Array,
+  offset: number,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  directOutputModePlusOne: number,
+  directOutputEncodeSrgb: boolean,
+  tailExtras?: {
+    readonly outputDither?: boolean | undefined;
+    readonly premultipliedAlpha?: boolean | undefined;
+  },
+): void {
+  packDirectOutputUniform(f, offset, {
+    enabled: directOutputModePlusOne > 0,
+    tonemapCode: directOutputModePlusOne > 0 ? directOutputModePlusOne - 1 : 0,
+    encodeSrgb: directOutputEncodeSrgb,
+    whitePoint: input.camera.whitePoint,
+    outputColorSpace: input.camera.outputColorSpace,
+    outputDither:
+      tailExtras?.outputDither ?? input.outputDither ?? input.camera.outputDither ?? true,
+    premultipliedAlpha:
+      tailExtras?.premultipliedAlpha ??
+      input.premultipliedAlpha ??
+      input.camera.premultipliedAlpha ??
+      false,
+  });
+}
+
+function packForwardSsrViewUniform(
+  f: Float32Array,
+  offset: number,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  forwardSsrUniform?: {
+    readonly prevViewProj: Float32Array;
+    readonly active: boolean;
+    readonly maxDistance: number;
+    readonly thickness: number;
+    readonly maxRoughness: number;
+    readonly hasSsaoMask: boolean;
+  },
+): void {
+  if (f.length < offset + 24) return;
+  if (forwardSsrUniform !== undefined && forwardSsrUniform.prevViewProj.length >= 16) {
+    f.set(forwardSsrUniform.prevViewProj.subarray(0, 16), offset);
+  } else {
+    f.set(input.camera.viewProj.subarray(0, 16), offset);
   }
+  f[offset + 16] = forwardSsrUniform?.active === true ? 1.0 : 0.0;
+  f[offset + 17] = forwardSsrUniform?.maxDistance ?? 12.0;
+  f[offset + 18] = forwardSsrUniform?.thickness ?? 0.2;
+  f[offset + 19] = forwardSsrUniform?.maxRoughness ?? 0.65;
+  const camNear =
+    input.camera.near !== undefined && input.camera.near > 0 ? input.camera.near : 0.1;
+  const camFar =
+    input.camera.far !== undefined && input.camera.far > camNear ? input.camera.far : 100;
+  const camOrtho =
+    isCameraProjOrtho(input.camera.proj) || input.camera.projection === 'orthographic';
+  f[offset + 20] = camNear;
+  f[offset + 21] = camFar;
+  f[offset + 22] = camOrtho ? 1.0 : 0.0;
+  f[offset + 23] = forwardSsrUniform?.hasSsaoMask === true ? 1.0 : 0.0;
+}
+
+function packShadowPcssViewUniform(
+  f: Float32Array,
+  offset: number,
+  shadowLight: KernelStandardLightInput | undefined,
+): void {
+  if (f.length < offset + 4) return;
+  const pcssAngRad =
+    shadowLight?.shadowAngularRadius !== undefined &&
+    Number.isFinite(shadowLight.shadowAngularRadius) &&
+    shadowLight.shadowAngularRadius > 0
+      ? shadowLight.shadowAngularRadius
+      : 0.00872665;
+  const pcssMaxPenumbra =
+    shadowLight?.shadowMaxPenumbraTexels !== undefined &&
+    Number.isFinite(shadowLight.shadowMaxPenumbraTexels) &&
+    shadowLight.shadowMaxPenumbraTexels > 0
+      ? shadowLight.shadowMaxPenumbraTexels
+      : 4.0;
+  f[offset + 0] = Math.tan(pcssAngRad);
+  f[offset + 1] = pcssMaxPenumbra;
+  f[offset + 2] = 0;
+  f[offset + 3] = 0;
 }
 
 export function packAtmosphereAerialUniform(
@@ -1442,7 +2017,15 @@ export function buildSnappedCascadeOrthoVp(
   eyeOut[1] = snappedCenter[1] - dir[1] * pullback;
   eyeOut[2] = snappedCenter[2] - dir[2] * pullback;
   kernelMat4LookAt(eyeOut, snappedCenter, up, viewScratch);
-  kernelMat4Ortho(-radius, radius, -radius, radius, 0.5, pullback + radius * 2, orthoScratch);
+  kernelMat4OrthoReverseZ(
+    -radius,
+    radius,
+    -radius,
+    radius,
+    0.5,
+    pullback + radius * 2,
+    orthoScratch,
+  );
   kernelMat4Multiply(orthoScratch, viewScratch, vpOut);
 }
 
@@ -1627,7 +2210,7 @@ export function computeSingleCascadeMatrix(
   camPosOut[0] = target[0] - dir[0] * baseDist;
   camPosOut[1] = target[1] - dir[1] * baseDist;
   camPosOut[2] = target[2] - dir[2] * baseDist;
-  kernelMat4Ortho(
+  kernelMat4OrthoReverseZ(
     -halfExtent,
     halfExtent,
     -halfExtent,
@@ -1662,23 +2245,26 @@ export function computePointShadowFaces(
     light.shadowDistance ?? (light.range !== undefined && light.range < 1e7 ? light.range : 30),
   );
   const near = Math.max(0.05, Math.min(far * 0.5, light.shadowNear ?? 0.1));
-  kernelMat4PerspectiveStandard(Math.PI * 0.5, 1.0, near, far, shadowOrthoScratch);
+  const faceVps: Float32Array[] = [];
+  for (let f = 0; f < 6; f++) {
+    faceVps.push(cascadeVps[baseSlot + f] as Float32Array);
+  }
+  computePointShadowFaceMatricesReverseZ(
+    pos,
+    near,
+    far,
+    faceVps,
+    shadowViewScratch as Float32Array<ArrayBuffer>,
+    shadowOrthoScratch as Float32Array<ArrayBuffer>,
+  );
   for (let f = 0; f < 6; f++) {
     const slot = baseSlot + f;
     cascadeLayerMasks[slot] = (light.shadowLayerMask ?? 0xffff_ffff) >>> 0;
-    const face = POINT_CUBE_FACES[f] as (typeof POINT_CUBE_FACES)[number];
     const vpOut = cascadeVps[slot] as Float32Array;
     const camPos = cascadeCamPositions[slot] as [number, number, number];
     camPos[0] = pos[0];
     camPos[1] = pos[1];
     camPos[2] = pos[2];
-    const target: readonly [number, number, number] = [
-      pos[0] + face.dir[0],
-      pos[1] + face.dir[1],
-      pos[2] + face.dir[2],
-    ];
-    kernelMat4LookAt(pos, target, face.up, shadowViewScratch);
-    kernelMat4Multiply(shadowOrthoScratch, shadowViewScratch, vpOut);
     const cUbo = cascadeViewUboF32[slot] as Float32Array;
     cUbo.set(camera.viewProj, 0);
     cUbo.set(vpOut, 16);

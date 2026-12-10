@@ -204,7 +204,7 @@ fn suspended_swapchain_preserves_persistent_depth_and_mipgen_and_inits_depth_to_
         let depth_view = &exec.textures.get(&DEPTH_TEX_ID).unwrap().view;
         let cmp_sampler = exec.device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("test.shadow-cmp"),
-            compare: Some(wgpu::CompareFunction::LessEqual),
+            compare: Some(wgpu::CompareFunction::Greater),
             ..Default::default()
         });
         let shader = exec
@@ -350,7 +350,7 @@ return vec4<f32>(lit, lit, lit, 1.0);
     assert_eq!(
         sample_depth_lit(&exec),
         255,
-        "fresh Depth32Float attachment must initialize to 1.0 (unshadowed), not 0.0"
+        "fresh Depth32Float attachment must initialize to 0.0 (Reverse-Z far / unshadowed)"
     );
 
     // 2. Swapchain-only stream while suspended must short-circuit cleanly with 0 passes.
@@ -383,8 +383,8 @@ return vec4<f32>(lit, lit, lit, 1.0);
     );
 
     let mut mixed_stream = Vec::new();
-    // Persistent depth pass clearing shadow texture to 0.25 (< 0.5 -> shadowed).
-    push_phys_render_pass(&mut mixed_stream, &[], Some((DEPTH_TEX_ID, 0.25)));
+    // Persistent depth pass clearing shadow texture to 0.75 (> 0.5 in Reverse-Z -> shadowed).
+    push_phys_render_pass(&mut mixed_stream, &[], Some((DEPTH_TEX_ID, 0.75)));
     // Persistent mipgen on COLOR_MIP_TEX_ID (2 mip passes: mip 1 and mip 2).
     mixed_stream.push((2u32 << 16) | (PHYS_GENERATE_MIPS as u32));
     mixed_stream.push(COLOR_MIP_TEX_ID);
@@ -404,7 +404,7 @@ return vec4<f32>(lit, lit, lit, 1.0);
         "expected 1 persistent depth pass + 2 mipgen passes (swapchain pass skipped)"
     );
 
-    // Verify persistent depth pass actually ran (depth=0.25 -> LessEqual(0.5, 0.25) = 0).
+    // Verify persistent depth pass actually ran (depth=0.75 -> Greater(0.5, 0.75) = 0).
     assert_eq!(
         sample_depth_lit(&exec),
         0,
@@ -1822,7 +1822,17 @@ fn upload_frame_uniforms_ring_growth_invalidates_forward_shadow_project_view_bgs
             .frame_uniform_buffer
             .as_ref()
             .expect("frame_uniform_buffer initialized");
-        s4.get_or_create_forward_shadow_project_view_bg_idx(&exec.device, 1, None, u_buf, 256)
+        s4.get_or_create_forward_shadow_project_view_bg_idx(
+            &exec.device,
+            1,
+            None,
+            0,
+            None,
+            0,
+            None,
+            u_buf,
+            256,
+        )
     };
     assert!(idx.is_some(), "forward shadow project view bg should cache");
     assert_eq!(
@@ -1983,4 +1993,1884 @@ fn update_texture_in_place_preserves_bind_groups_and_reallocates_on_resize() {
     );
     assert!(exec.pending_destroy_bytes > before_destroy);
     assert_eq!(exec.textures.get(&777).unwrap().width, 32);
+}
+
+#[test]
+fn render_state_bits_decode_depth_compare_blend_and_alpha_to_coverage() {
+    use super::executor_pipelines::{
+        decode_render_state_alpha_to_coverage, decode_render_state_blend,
+        decode_render_state_depth_compare, texture_format_has_alpha,
+    };
+    use forgeax_render_kernel_core::pso::{
+        PASS_TAG_FORWARD_OPAQUE, PASS_TAG_SHADOW_DEPTH, RENDER_STATE_ADDITIVE_BLEND,
+        RENDER_STATE_ALPHA_BLEND, RENDER_STATE_ALPHA_TO_COVERAGE, RENDER_STATE_DEPTH_ALWAYS,
+        RENDER_STATE_DEPTH_EQUAL, RENDER_STATE_DEPTH_GREATER, RENDER_STATE_DEPTH_GREATER_EQUAL,
+        RENDER_STATE_DEPTH_LESS, RENDER_STATE_DEPTH_LESS_EQUAL, RENDER_STATE_DEPTH_WRITE,
+        RENDER_STATE_MULTIPLICATIVE_BLEND, RENDER_STATE_PREMULTIPLIED_BLEND,
+    };
+
+    // Legacy 0 default uses Reverse-Z GreaterEqual for both forward and shadow passes.
+    assert_eq!(
+        decode_render_state_depth_compare(0, PASS_TAG_FORWARD_OPAQUE),
+        wgpu::CompareFunction::GreaterEqual
+    );
+    assert_eq!(
+        decode_render_state_depth_compare(0, PASS_TAG_SHADOW_DEPTH),
+        wgpu::CompareFunction::GreaterEqual
+    );
+
+    // Explicit 3-bit depth compare decoding.
+    assert_eq!(
+        decode_render_state_depth_compare(
+            RENDER_STATE_DEPTH_WRITE | RENDER_STATE_DEPTH_LESS_EQUAL,
+            PASS_TAG_FORWARD_OPAQUE
+        ),
+        wgpu::CompareFunction::LessEqual
+    );
+    assert_eq!(
+        decode_render_state_depth_compare(RENDER_STATE_DEPTH_GREATER_EQUAL, PASS_TAG_FORWARD_OPAQUE),
+        wgpu::CompareFunction::GreaterEqual
+    );
+    assert_eq!(
+        decode_render_state_depth_compare(RENDER_STATE_DEPTH_LESS, PASS_TAG_FORWARD_OPAQUE),
+        wgpu::CompareFunction::Less
+    );
+    assert_eq!(
+        decode_render_state_depth_compare(RENDER_STATE_DEPTH_ALWAYS, PASS_TAG_FORWARD_OPAQUE),
+        wgpu::CompareFunction::Always
+    );
+    assert_eq!(
+        decode_render_state_depth_compare(RENDER_STATE_DEPTH_EQUAL, PASS_TAG_FORWARD_OPAQUE),
+        wgpu::CompareFunction::Equal
+    );
+    assert_eq!(
+        decode_render_state_depth_compare(RENDER_STATE_DEPTH_GREATER, PASS_TAG_FORWARD_OPAQUE),
+        wgpu::CompareFunction::Greater
+    );
+
+    // Blend state decoding: none, alpha, additive, premultiplied, multiplicative.
+    assert!(decode_render_state_blend(RENDER_STATE_DEPTH_WRITE).is_none());
+    assert_eq!(
+        decode_render_state_blend(RENDER_STATE_ALPHA_BLEND),
+        Some(wgpu::BlendState::ALPHA_BLENDING)
+    );
+    let additive = decode_render_state_blend(RENDER_STATE_ADDITIVE_BLEND).expect("additive");
+    assert_eq!(additive.color.src_factor, wgpu::BlendFactor::SrcAlpha);
+    assert_eq!(additive.color.dst_factor, wgpu::BlendFactor::One);
+
+    let premul = decode_render_state_blend(RENDER_STATE_PREMULTIPLIED_BLEND).expect("premul");
+    assert_eq!(premul.color.src_factor, wgpu::BlendFactor::One);
+    assert_eq!(premul.color.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
+    assert_eq!(premul.color.operation, wgpu::BlendOperation::Add);
+    assert_eq!(premul.alpha.src_factor, wgpu::BlendFactor::One);
+    assert_eq!(premul.alpha.dst_factor, wgpu::BlendFactor::OneMinusSrcAlpha);
+    assert_eq!(premul.alpha.operation, wgpu::BlendOperation::Add);
+
+    let mult = decode_render_state_blend(RENDER_STATE_MULTIPLICATIVE_BLEND).expect("multiply");
+    assert_eq!(mult.color.src_factor, wgpu::BlendFactor::Zero);
+    assert_eq!(mult.color.dst_factor, wgpu::BlendFactor::Src);
+    assert_eq!(mult.color.operation, wgpu::BlendOperation::Add);
+    assert_eq!(mult.alpha.src_factor, wgpu::BlendFactor::Zero);
+    assert_eq!(mult.alpha.dst_factor, wgpu::BlendFactor::One);
+    assert_eq!(mult.alpha.operation, wgpu::BlendOperation::Add);
+
+    // Alpha-to-coverage requires sample_count > 1 and preserves shader.desc.alpha_to_coverage.
+    assert!(!decode_render_state_alpha_to_coverage(
+        RENDER_STATE_ALPHA_TO_COVERAGE,
+        None,
+        1
+    ));
+    assert!(decode_render_state_alpha_to_coverage(
+        RENDER_STATE_ALPHA_TO_COVERAGE,
+        None,
+        4
+    ));
+    assert!(decode_render_state_alpha_to_coverage(0, Some(true), 4));
+    assert!(!decode_render_state_alpha_to_coverage(0, Some(true), 1));
+
+    // WebGPU requires color target[0] to carry a non-integer alpha channel for alphaToCoverage.
+    assert!(texture_format_has_alpha(wgpu::TextureFormat::Rgba8Unorm));
+    assert!(texture_format_has_alpha(wgpu::TextureFormat::Bgra8Unorm));
+    assert!(texture_format_has_alpha(wgpu::TextureFormat::Rgba16Float));
+    assert!(texture_format_has_alpha(wgpu::TextureFormat::Rgb10a2Unorm));
+    assert!(!texture_format_has_alpha(wgpu::TextureFormat::Rg11b10Ufloat));
+    assert!(!texture_format_has_alpha(wgpu::TextureFormat::R32Uint));
+    assert!(!texture_format_has_alpha(wgpu::TextureFormat::Rgba8Uint));
+    assert!(!texture_format_has_alpha(wgpu::TextureFormat::Depth32Float));
+}
+
+#[test]
+fn supports_compute_and_scene_4bgl_caps_accuracy_on_limited_devices() {
+    let default_limits = wgpu::Limits::default();
+    let webgl2_limits = wgpu::Limits::downlevel_webgl2_defaults();
+    let downlevel_limits = wgpu::Limits::downlevel_defaults();
+
+    // Full WebGPU adapter + limits.
+    assert!(WgpuKernelExecutor::supports_compute_for_caps(
+        Some(wgpu::DownlevelFlags::all()),
+        &default_limits
+    ));
+    assert!(WgpuKernelExecutor::supports_scene_4bgl_for_caps(
+        Some(wgpu::DownlevelFlags::all()),
+        &default_limits,
+        None,
+        None
+    ));
+
+    // WebGL2 adapter (no COMPUTE_SHADERS, max_compute_workgroups_per_dimension == 0).
+    assert!(!WgpuKernelExecutor::supports_compute_for_caps(
+        Some(wgpu::DownlevelFlags::empty()),
+        &webgl2_limits
+    ));
+    // Even without an adapter handle, zero workgroup limit reports supports_compute == false.
+    assert!(!WgpuKernelExecutor::supports_compute_for_caps(
+        None,
+        &webgl2_limits
+    ));
+    // Downlevel missing COMPUTE_SHADERS flag must report false even if limit > 0.
+    assert!(!WgpuKernelExecutor::supports_compute_for_caps(
+        Some(wgpu::DownlevelFlags::VERTEX_STORAGE),
+        &default_limits
+    ));
+
+    // GLES 3.1/3.2: compute supported, vertex storage unsupported -> compute=true, 4bgl=false.
+    assert!(WgpuKernelExecutor::supports_compute_for_caps(
+        Some(wgpu::DownlevelFlags::COMPUTE_SHADERS),
+        &downlevel_limits
+    ));
+    assert!(!WgpuKernelExecutor::supports_scene_4bgl_for_caps(
+        Some(wgpu::DownlevelFlags::COMPUTE_SHADERS | wgpu::DownlevelFlags::FRAGMENT_STORAGE),
+        &default_limits,
+        None,
+        None
+    ));
+
+    // Stage-specific WebGPU compatibility limits: vertex needs >= 3 SSBOs, fragment needs >= 5.
+    assert!(!WgpuKernelExecutor::supports_scene_4bgl_for_caps(
+        Some(wgpu::DownlevelFlags::all()),
+        &default_limits,
+        Some(2),
+        Some(8)
+    ));
+    assert!(WgpuKernelExecutor::supports_scene_4bgl_for_caps(
+        Some(wgpu::DownlevelFlags::all()),
+        &default_limits,
+        Some(3),
+        Some(5)
+    ));
+    assert!(!WgpuKernelExecutor::supports_scene_4bgl_for_caps(
+        Some(wgpu::DownlevelFlags::all()),
+        &default_limits,
+        Some(8),
+        Some(4)
+    ));
+}
+
+#[test]
+fn forward_screen_shadow_binds_real_prefilter_and_uploads_sky_sh() {
+    use forgeax_render_kernel_core::pso::{
+        PsoKey, LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW, PASS_TAG_FORWARD_OPAQUE, VIEW_UNIFORM_BYTES,
+    };
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    if !exec.supports_scene_4bgl() {
+        return;
+    }
+
+    const FSS_PROBE_WGSL: &str = r#"
+struct SkyShPolynomial {
+  coeffs: array<vec4<f32>, 7>,
+};
+struct ViewSkylightScreenShadow {
+  flags: vec4<f32>,
+  channels: array<vec4<u32>, 4>,
+};
+@group(0) @binding(0) var<uniform> u_view: array<vec4<f32>, 120>;
+@group(0) @binding(12) var t_light_cookie: texture_2d_array<f32>;
+@group(0) @binding(29) var forwardScreenSurface: texture_2d<f32>;
+@group(0) @binding(34) var<uniform> skySh: SkyShPolynomial;
+@group(0) @binding(35) var<uniform> u_view_skylight: ViewSkylightScreenShadow;
+
+@group(1) @binding(0) var<uniform> u_mat: vec4<f32>;
+
+@group(2) @binding(0) var<storage, read> s_objects: array<vec4<f32>>;
+@group(2) @binding(1) var<storage, read> s_lights: array<vec4<f32>>;
+@group(2) @binding(6) var s_env_cube: sampler;
+@group(2) @binding(12) var<storage, read> s_light_modifiers: array<vec4<f32>>;
+@group(2) @binding(13) var s_light_modifier: sampler;
+@group(2) @binding(14) var<storage, read> s_light_tree: array<vec4<f32>>;
+@group(2) @binding(32) var prefilterMap: texture_2d<f32>;
+
+@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+  let _r = s_instance_rows[0u];
+  let _o = s_objects[0u].x + u_view[0u].x + u_mat.x;
+  return vec4<f32>(p[vid] + vec2<f32>(_o * 0.0, 0.0), 0.5, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+  let _l = s_lights[0u].x + s_light_modifiers[0u].x + s_light_tree[0u].x;
+  let _c = textureSampleLevel(t_light_cookie, s_light_modifier, vec2<f32>(0.5, 0.5), 0u, 0.0).r;
+  let _m = textureLoad(forwardScreenSurface, vec2<i32>(0, 0), 0).r;
+  let pf = textureSampleLevel(prefilterMap, s_env_cube, vec2<f32>(0.5, 0.5), 0.0);
+  return vec4<f32>(
+    pf.r + (_l + _c + _m) * 0.0,
+    skySh.coeffs[0].w,
+    skySh.coeffs[6].w,
+    u_view_skylight.flags.x,
+  );
+}
+"#;
+
+    const SHADER_ID: u32 = 9001;
+    const MAT_ID: u32 = 9002;
+    const OUT_TEX_ID: u32 = 9003;
+    const PREFILTER_2D_ID: u32 = 9004;
+    const PREFILTER_CUBE_ID: u32 = 9005;
+
+    exec.register_shader_program(
+        SHADER_ID,
+        NativeShaderProgramDesc {
+            code: FSS_PROBE_WGSL.to_owned(),
+            vertex_entry_point: Some("vs_main".to_owned()),
+            fragment_entry_point: Some("fs_main".to_owned()),
+            layout_family_id: LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW as u32,
+            color_formats: vec!["rgba8unorm".to_owned()],
+            label: Some("test.fss-probe".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("register fss probe shader");
+
+    exec.create_material(
+        MAT_ID,
+        &NativeMaterialDesc {
+            shader_program_id: SHADER_ID,
+            layout_family_id: LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW as u32,
+            render_state_bits: 0,
+            variant_flags: 0,
+            queue: 2000,
+            base_color_texture_id: None,
+            normal_texture_id: None,
+            metallic_roughness_texture_id: None,
+            emissive_texture_id: None,
+            occlusion_texture_id: None,
+            sampler_id: None,
+            dynamic_texture_ids: Vec::new(),
+            custom_bindings: Vec::new(),
+            label: None,
+        },
+        &[0u8; 16],
+    );
+
+    exec.create_texture(
+        OUT_TEX_ID,
+        &NativeTextureDesc {
+            width: 4,
+            height: 4,
+            format_code: 1, // Rgba8Unorm
+            usage: 0x01 | 0x04 | 0x10,
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            dimension: None,
+            update_texture_id: None,
+            label: Some("test.fss-out".to_owned()),
+        },
+        None,
+    );
+
+    // 2D prefilter texture with distinctive R ~= 0.25 (64/255), NOT default white (255).
+    let pf2d_pixels = [64u8, 128, 192, 255].repeat(4);
+    exec.create_texture(
+        PREFILTER_2D_ID,
+        &NativeTextureDesc {
+            width: 2,
+            height: 2,
+            format_code: 1,
+            usage: 0x02 | 0x04,
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            dimension: None,
+            update_texture_id: None,
+            label: Some("test.fss-prefilter-2d".to_owned()),
+        },
+        Some(&pf2d_pixels),
+    );
+
+    // 6-layer cubemap texture with distinctive R ~= 0.50 (128/255) on face 0.
+    let cube_pixels = [128u8, 32, 64, 255].repeat(4 * 6);
+    exec.create_texture(
+        PREFILTER_CUBE_ID,
+        &NativeTextureDesc {
+            width: 2,
+            height: 2,
+            format_code: 1,
+            usage: 0x02 | 0x04,
+            mip_level_count: 1,
+            array_layer_count: 6,
+            sample_count: 1,
+            dimension: None,
+            update_texture_id: None,
+            label: Some("test.fss-prefilter-cube".to_owned()),
+        },
+        Some(&cube_pixels),
+    );
+
+    // Upload 80-byte skylight (flags.x = 1.0) and populate ViewUniform with env_sky_sh at float 376.
+    let mut skylight_f32 = [0.0f32; 20];
+    skylight_f32[0] = 1.0;
+    let skylight_bytes: Vec<u8> = skylight_f32
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    exec.set_forward_screen_skylight(&skylight_bytes);
+
+    let mut view_f32 = vec![0.0f32; (VIEW_UNIFORM_BYTES as usize) / 4];
+    view_f32[376 + 3] = 0.5; // skySh.coeffs[0].w
+    view_f32[376 + 27] = 1.0; // skySh.coeffs[6].w (valid flag)
+    let view_bytes: Vec<u8> = view_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    let key = PsoKey::pack(
+        SHADER_ID,
+        0,
+        1,
+        PASS_TAG_FORWARD_OPAQUE,
+        LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
+        0,
+        0,
+    );
+    let w = key.to_u32x4();
+
+    let run_draw_with_env_slot = |exec: &mut WgpuKernelExecutor,
+                                  env_slot: Option<(u32, u32)>,
+                                  ticket: u32,
+                                  uniforms: &[u8]|
+     -> [u8; 4] {
+        let mut cmds = Vec::new();
+        let set_id = if let Some((slot, tex_id)) = env_slot {
+            cmds.push((6u32 << 16) | (PHYS_DEF_BINDING_SET as u32));
+            cmds.push(1); // set_id
+            cmds.push(1); // count
+            cmds.push((BINDING_KIND_TEXTURE << 16) | slot);
+            cmds.push(tex_id);
+            cmds.push(0);
+            1u32
+        } else {
+            0u32
+        };
+        let word_len = 3 + 8;
+        cmds.push(((word_len as u32) << 16) | (PHYS_BEGIN_RENDER_PASS as u32));
+        cmds.push(0);
+        cmds.push(1); // 1 color, 0 depth
+        cmds.push(OUT_TEX_ID);
+        cmds.push(0);
+        cmds.push(0);
+        cmds.push(0); // Clear + Store
+        cmds.push(0f32.to_bits());
+        cmds.push(0f32.to_bits());
+        cmds.push(0f32.to_bits());
+        cmds.push(0f32.to_bits());
+
+        // BGL_SLOT_VIEW (6 words: slot, set_id, dyn_count=2, view_off=0, view_slot_mode=0)
+        cmds.push((6u32 << 16) | (PHYS_SET_BIND_GROUP as u32));
+        cmds.push(BGL_SLOT_VIEW);
+        cmds.push(set_id);
+        cmds.push(2);
+        cmds.push(0);
+        cmds.push(0);
+
+        cmds.push((6u32 << 16) | (PHYS_SET_PSO as u32));
+        cmds.extend_from_slice(&w);
+        cmds.push(1);
+
+        cmds.push((4u32 << 16) | (PHYS_SET_BIND_GROUP as u32));
+        cmds.push(BGL_SLOT_MATERIAL);
+        cmds.push(MAT_ID);
+        cmds.push(0);
+
+        cmds.push((5u32 << 16) | (PHYS_DRAW as u32));
+        cmds.push(3);
+        cmds.push(1);
+        cmds.push(0);
+        cmds.push(0);
+
+        cmds.push((1u32 << 16) | (PHYS_END_RENDER_PASS as u32));
+        cmds.push((4u32 << 16) | (PHYS_REQUEST_READBACK as u32));
+        cmds.push(OUT_TEX_ID);
+        cmds.push(ticket);
+        cmds.push(0);
+
+        exec.execute_physical_stream(&cmds, uniforms)
+            .expect("execute fss probe stream");
+        let (_, _, _, px) = exec.readback_ticket(ticket).expect("fss readback");
+        [px[0], px[1], px[2], px[3]]
+    };
+
+    // Case 1: Explicit 2D prefilter + auto-synced sky_sh from ViewUniform.
+    exec.set_forward_screen_prefilter(Some(PREFILTER_2D_ID));
+    let px_2d = run_draw_with_env_slot(&mut exec, None, 9101, &view_bytes);
+    assert!(
+        (px_2d[0] as i32 - 64).abs() <= 2,
+        "prefilterMap must sample real 2D prefilter (~64), got {:?}",
+        px_2d
+    );
+    assert!(
+        (px_2d[1] as i32 - 128).abs() <= 2,
+        "skySh.coeffs[0].w must be auto-synced from ViewUniform (~128), got {:?}",
+        px_2d
+    );
+    assert_eq!(px_2d[2], 255, "skySh.coeffs[6].w valid flag must be 1.0, got {:?}", px_2d);
+    assert_eq!(px_2d[3], 255, "u_view_skylight.flags.x must be 1.0, got {:?}", px_2d);
+
+    // Case 2: Clear explicit 2D prefilter and pass 6-layer cubemap in extra_bindings slot 1;
+    // executor must extract a valid D2 view instead of failing validation or binding default white.
+    exec.set_forward_screen_prefilter(None);
+    let px_cube = run_draw_with_env_slot(&mut exec, Some((1, PREFILTER_CUBE_ID)), 9102, &view_bytes);
+    assert!(
+        (px_cube[0] as i32 - 128).abs() <= 2,
+        "cubemap in slot 1 must bind valid D2 view (~128), got {:?}",
+        px_cube
+    );
+
+    // Case 3: Combined 192-byte set_forward_screen_skylight overrides sky_sh explicitly.
+    let mut combined = Vec::with_capacity(192);
+    combined.extend_from_slice(&skylight_bytes);
+    let mut sh_override = [0.0f32; 28];
+    sh_override[3] = 0.75; // coeffs[0].w -> ~191
+    sh_override[27] = 1.0; // coeffs[6].w -> 255
+    for v in sh_override {
+        combined.extend_from_slice(&v.to_le_bytes());
+    }
+    exec.set_forward_screen_skylight(&combined);
+    let px_override = run_draw_with_env_slot(&mut exec, Some((6, PREFILTER_2D_ID)), 9103, &view_bytes);
+    assert!((px_override[0] as i32 - 64).abs() <= 2, "slot 6 2D prefilter got {:?}", px_override);
+    assert!(
+        (px_override[1] as i32 - 191).abs() <= 2,
+        "explicit 192-byte skylight+sky_sh must override skySh (~191), got {:?}",
+        px_override
+    );
+}
+
+#[test]
+fn render_state_bits_decode_front_face_cw_and_cull_behavior() {
+    use super::executor_pipelines::decode_render_state_front_face;
+    use forgeax_render_kernel_core::planner::{
+        PHYS_BEGIN_RENDER_PASS, PHYS_DRAW, PHYS_END_RENDER_PASS, PHYS_REQUEST_READBACK,
+        PHYS_SET_PSO,
+    };
+    use forgeax_render_kernel_core::pso::{
+        PsoKey, PASS_TAG_FORWARD_OPAQUE, RENDER_STATE_CULL_BACK, RENDER_STATE_FRONT_FACE_CW,
+    };
+
+    assert_eq!(
+        decode_render_state_front_face(0, None),
+        wgpu::FrontFace::Ccw
+    );
+    assert_eq!(
+        decode_render_state_front_face(RENDER_STATE_FRONT_FACE_CW, None),
+        wgpu::FrontFace::Cw
+    );
+    assert_eq!(
+        decode_render_state_front_face(RENDER_STATE_FRONT_FACE_CW, Some("ccw")),
+        wgpu::FrontFace::Ccw
+    );
+    assert_eq!(
+        decode_render_state_front_face(0, Some("cw")),
+        wgpu::FrontFace::Cw
+    );
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+
+    // Emits a single CW fullscreen triangle in clip space:
+    // (-1,-1) -> (-1,3) -> (3,-1) has negative signed screen area in WebGPU Y-up NDC (CW).
+    const CW_TRI_WGSL: &str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+        vec2<f32>(3.0, -1.0),
+    );
+    return vec4<f32>(pos[vid], 0.5, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+}
+"#;
+    const SHADER_ID: u32 = 889;
+    const OUT_TEX_ID: u32 = 8890;
+
+    exec.register_shader_program(
+        SHADER_ID,
+        NativeShaderProgramDesc {
+            code: CW_TRI_WGSL.to_owned(),
+            vertex_entry_point: Some("vs_main".to_owned()),
+            fragment_entry_point: Some("fs_main".to_owned()),
+            compute_entry_point: None,
+            layout_family_id: 0,
+            color_formats: vec!["rgba8unorm".to_owned()],
+            sample_count: 1,
+            cull_mode: None,
+            front_face: None,
+            primitive_topology: Some("triangle-list".to_owned()),
+            label: Some("test.front-face-cw".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("register front-face test shader");
+
+    exec.create_texture(
+        OUT_TEX_ID,
+        &crate::types::NativeTextureDesc {
+            width: 4,
+            height: 4,
+            format_code: 1,
+            usage: (wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC).bits(),
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            dimension: None,
+            update_texture_id: None,
+            label: Some("test.front-face-out".to_owned()),
+        },
+        None,
+    );
+
+    let run_with_bits = |exec: &mut WgpuKernelExecutor, bits: u32, slot_id: u32, ticket: u32| -> [u8; 4] {
+        let key = PsoKey::pack(SHADER_ID, 0, 1, PASS_TAG_FORWARD_OPAQUE, 0, bits, 0);
+        let w = key.to_u32x4();
+        let mut cmds = Vec::new();
+        cmds.push((11u32 << 16) | (PHYS_BEGIN_RENDER_PASS as u32));
+        cmds.push(0);
+        cmds.push(1);
+        cmds.push(OUT_TEX_ID);
+        cmds.push(0);
+        cmds.push(0);
+        cmds.push(0);
+        cmds.push(0f32.to_bits());
+        cmds.push(0f32.to_bits());
+        cmds.push(0f32.to_bits());
+        cmds.push(0f32.to_bits());
+
+        cmds.push((6u32 << 16) | (PHYS_SET_PSO as u32));
+        cmds.extend_from_slice(&w);
+        cmds.push(slot_id);
+
+        cmds.push((5u32 << 16) | (PHYS_DRAW as u32));
+        cmds.push(3);
+        cmds.push(1);
+        cmds.push(0);
+        cmds.push(0);
+
+        cmds.push((1u32 << 16) | (PHYS_END_RENDER_PASS as u32));
+        cmds.push((4u32 << 16) | (PHYS_REQUEST_READBACK as u32));
+        cmds.push(OUT_TEX_ID);
+        cmds.push(ticket);
+        cmds.push(0);
+
+        exec.execute_physical_stream(&cmds, &[])
+            .expect("execute front-face stream");
+        let (_, _, _, px) = exec.readback_ticket(ticket).expect("front-face readback");
+        [px[0], px[1], px[2], px[3]]
+    };
+
+    // Default frontFace = CCW with CULL_BACK culls the CW triangle -> stays black.
+    let px_ccw = run_with_bits(&mut exec, RENDER_STATE_CULL_BACK, 1, 9201);
+    assert_eq!(px_ccw, [0, 0, 0, 0], "CCW + CULL_BACK must cull CW triangle");
+
+    // RENDER_STATE_FRONT_FACE_CW with CULL_BACK treats CW as front-facing -> renders green!
+    let px_cw = run_with_bits(
+        &mut exec,
+        RENDER_STATE_CULL_BACK | RENDER_STATE_FRONT_FACE_CW,
+        2,
+        9202,
+    );
+    assert_eq!(
+        px_cw,
+        [0, 255, 0, 255],
+        "CW + CULL_BACK must render CW triangle"
+    );
+}
+
+#[test]
+fn split_stream_layouts_preserve_instance_slots_and_support_bitmask() {
+    use super::executor_pipelines::{
+        build_split_stream_vb_layouts, split_selected_stream_layout_key, SplitStreamBinding,
+        SPLIT_STREAM_MASK_TAG_BIT,
+    };
+    use crate::types::{NativeMeshVertexStreamDesc, NativeVertexAttribute, NativeVertexBufferLayout};
+
+    let streams = vec![
+        NativeMeshVertexStreamDesc {
+            offset: 0,
+            size: 36,
+            array_stride: 12,
+            attributes: vec![NativeVertexAttribute {
+                format: "float32x3".to_owned(),
+                offset: 0,
+                shader_location: 0,
+            }],
+        },
+        NativeMeshVertexStreamDesc {
+            offset: 36,
+            size: 36,
+            array_stride: 12,
+            attributes: vec![NativeVertexAttribute {
+                format: "float32x3".to_owned(),
+                offset: 0,
+                shader_location: 1,
+            }],
+        },
+        NativeMeshVertexStreamDesc {
+            offset: 72,
+            size: 24,
+            array_stride: 8,
+            attributes: vec![NativeVertexAttribute {
+                format: "float32x2".to_owned(),
+                offset: 0,
+                shader_location: 2,
+            }],
+        },
+    ];
+
+    let inst_layout = NativeVertexBufferLayout {
+        array_stride: 16,
+        step_mode: Some("instance".to_owned()),
+        attributes: vec![NativeVertexAttribute {
+            format: "float32x4".to_owned(),
+            offset: 0,
+            shader_location: 4,
+        }],
+    };
+    let vtx_layout = NativeVertexBufferLayout {
+        array_stride: 32,
+        step_mode: Some("vertex".to_owned()),
+        attributes: vec![NativeVertexAttribute {
+            format: "float32x3".to_owned(),
+            offset: 0,
+            shader_location: 0,
+        }],
+    };
+
+    // Case 1: [vertex@0, instance@1] + all 3 streams -> instance stays at slot 1,
+    // vertex streams occupy slots 0, 2, 3!
+    let shader_with_inst = vec![vtx_layout.clone(), inst_layout.clone()];
+    let (vbl, bindings, count) =
+        build_split_stream_vb_layouts(&shader_with_inst, &streams, None)
+            .expect("split layouts with instance slot");
+    assert_eq!(count, 3);
+    assert_eq!(vbl.len(), 4);
+    assert_eq!(vbl[0].step_mode.as_deref(), Some("vertex"));
+    assert_eq!(vbl[0].array_stride, 12);
+    assert_eq!(vbl[1].step_mode.as_deref(), Some("instance"));
+    assert_eq!(vbl[1].array_stride, 16);
+    assert_eq!(vbl[2].step_mode.as_deref(), Some("vertex"));
+    assert_eq!(vbl[2].array_stride, 12);
+    assert_eq!(vbl[3].step_mode.as_deref(), Some("vertex"));
+    assert_eq!(vbl[3].array_stride, 8);
+    assert_eq!(
+        &bindings[..count],
+        &[
+            SplitStreamBinding { gpu_slot: 0, stream_index: 0 },
+            SplitStreamBinding { gpu_slot: 2, stream_index: 1 },
+            SplitStreamBinding { gpu_slot: 3, stream_index: 2 },
+        ]
+    );
+
+    // Case 2: Bitmask 0b101 selects streams [0, 2] skipping stream 1 (normal) while keeping instance@1.
+    let (vbl_mask, b_mask, c_mask) = build_split_stream_vb_layouts(
+        &shader_with_inst,
+        &streams,
+        Some(SPLIT_STREAM_MASK_TAG_BIT | 0b101),
+    )
+    .expect("bitmask split layouts with instance slot");
+    assert_eq!(c_mask, 2);
+    assert_eq!(vbl_mask.len(), 3);
+    assert_eq!(vbl_mask[0].array_stride, 12);
+    assert_eq!(vbl_mask[1].step_mode.as_deref(), Some("instance"));
+    assert_eq!(vbl_mask[2].array_stride, 8);
+    assert_eq!(
+        &b_mask[..c_mask],
+        &[
+            SplitStreamBinding { gpu_slot: 0, stream_index: 0 },
+            SplitStreamBinding { gpu_slot: 2, stream_index: 2 },
+        ]
+    );
+    let key_02 = split_selected_stream_layout_key(&streams, &b_mask[..c_mask]);
+    let (_, b_01, c_01) = build_split_stream_vb_layouts(&shader_with_inst, &streams, Some(2))
+        .expect("prefix 2 split layouts");
+    let key_01 = split_selected_stream_layout_key(&streams, &b_01[..c_01]);
+    assert_ne!(key_02, key_01, "stream subsets [0,2] and [0,1] must not collide");
+
+    // Case 3: Gap slot between vertex@0 and instance@2 stays empty (stride 0, 0 attrs).
+    let shader_gap_inst = vec![vtx_layout.clone(), vtx_layout.clone(), inst_layout.clone()];
+    let (vbl_gap, _, c_gap) =
+        build_split_stream_vb_layouts(&shader_gap_inst, &streams, Some(1))
+            .expect("gap instance layout");
+    assert_eq!(c_gap, 1);
+    assert_eq!(vbl_gap.len(), 3);
+    assert_eq!(vbl_gap[0].array_stride, 12);
+    assert_eq!(vbl_gap[1].array_stride, 0);
+    assert!(vbl_gap[1].attributes.is_empty());
+    assert_eq!(vbl_gap[2].step_mode.as_deref(), Some("instance"));
+
+    // Case 4: Procedural ([]) and instance-only ([instance@0]) shaders decline split-stream override.
+    assert!(build_split_stream_vb_layouts(&[], &streams, None).is_none());
+    assert!(build_split_stream_vb_layouts(&[inst_layout], &streams, None).is_none());
+}
+
+#[test]
+fn split_stream_gpu_instanced_bitmask_and_incompatible_fallback_fail_closed() {
+    use super::executor_pipelines::SPLIT_STREAM_MASK_TAG_BIT;
+    use crate::types::{NativeMeshVertexStreamDesc, NativeVertexAttribute, NativeVertexBufferLayout};
+    use forgeax_render_kernel_core::planner::{
+        PHYS_BEGIN_RENDER_PASS, PHYS_DRAW, PHYS_END_RENDER_PASS, PHYS_REQUEST_READBACK,
+        PHYS_SET_PSO, PHYS_SET_VB,
+    };
+    use forgeax_render_kernel_core::pso::{PsoKey, PASS_TAG_FORWARD_OPAQUE};
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+
+    // Shader reads stream 0 (@location(0) pos), stream 2 (@location(2) uv), AND instance slot 1
+    // (@location(4) inst_rg), intentionally skipping stream 1 (@location(1) normal).
+    const INST_MASK_WGSL: &str = r#"
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) rgb: vec3<f32>,
+};
+@vertex
+fn vs_main(
+    @location(0) pos: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(4) inst_rg: vec2<f32>,
+) -> VsOut {
+    var out: VsOut;
+    out.pos = vec4<f32>(pos, 1.0);
+    out.rgb = vec3<f32>(inst_rg.x, inst_rg.y, uv.x);
+    return out;
+}
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.rgb, 1.0);
+}
+"#;
+    const INTERLEAVED_ONLY_WGSL: &str = r#"
+@vertex
+fn vs_main(@location(0) pos: vec3<f32>, @location(1) col: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(pos + col * 0.0, 1.0);
+}
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
+    const SHADER_INST_MASK: u32 = 891;
+    const SHADER_NO_SPLIT: u32 = 892;
+    const MESH_SPLIT_ID: u32 = 8910;
+    const INST_BUF_ID: u32 = 8911;
+    const OUT_TEX_ID: u32 = 8912;
+
+    exec.register_shader_program(
+        SHADER_INST_MASK,
+        NativeShaderProgramDesc {
+            code: INST_MASK_WGSL.to_owned(),
+            vertex_entry_point: Some("vs_main".to_owned()),
+            fragment_entry_point: Some("fs_main".to_owned()),
+            compute_entry_point: None,
+            layout_family_id: 0,
+            vertex_buffer_layouts: vec![
+                NativeVertexBufferLayout {
+                    array_stride: 32,
+                    step_mode: Some("vertex".to_owned()),
+                    attributes: vec![
+                        NativeVertexAttribute {
+                            format: "float32x3".to_owned(),
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        NativeVertexAttribute {
+                            format: "float32x2".to_owned(),
+                            offset: 24,
+                            shader_location: 2,
+                        },
+                    ],
+                },
+                NativeVertexBufferLayout {
+                    array_stride: 8,
+                    step_mode: Some("instance".to_owned()),
+                    attributes: vec![NativeVertexAttribute {
+                        format: "float32x2".to_owned(),
+                        offset: 0,
+                        shader_location: 4,
+                    }],
+                },
+            ],
+            color_formats: vec!["rgba8unorm".to_owned()],
+            sample_count: 1,
+            primitive_topology: Some("triangle-list".to_owned()),
+            label: Some("test.split-inst-mask".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("register instanced bitmask shader");
+    exec.set_shader_max_vertex_stream_count(
+        SHADER_INST_MASK,
+        Some(SPLIT_STREAM_MASK_TAG_BIT | 0b101),
+    );
+
+    exec.register_shader_program(
+        SHADER_NO_SPLIT,
+        NativeShaderProgramDesc {
+            code: INTERLEAVED_ONLY_WGSL.to_owned(),
+            vertex_entry_point: Some("vs_main".to_owned()),
+            fragment_entry_point: Some("fs_main".to_owned()),
+            compute_entry_point: None,
+            layout_family_id: 0,
+            vertex_buffer_layouts: vec![NativeVertexBufferLayout {
+                array_stride: 24,
+                step_mode: Some("vertex".to_owned()),
+                attributes: vec![
+                    NativeVertexAttribute {
+                        format: "float32x3".to_owned(),
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    NativeVertexAttribute {
+                        format: "float32x3".to_owned(),
+                        offset: 12,
+                        shader_location: 1,
+                    },
+                ],
+            }],
+            color_formats: vec!["rgba8unorm".to_owned()],
+            sample_count: 1,
+            primitive_topology: Some("triangle-list".to_owned()),
+            label: Some("test.no-split-interleaved".to_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("register interleaved-only shader");
+    exec.set_shader_max_vertex_stream_count(SHADER_NO_SPLIT, Some(0));
+
+    // Planar 3-stream split mesh:
+    // stream 0: 3 positions (36 B, offset 0)
+    // stream 1: 3 normals (36 B, offset 36) -- intentionally skipped by bitmask 0b101!
+    // stream 2: 3 UVs (24 B, offset 72), u = 0.75 -> blue ~191
+    let mesh_floats: Vec<f32> = vec![
+        -1.0, -1.0, 0.0, 3.0, -1.0, 0.0, -1.0, 3.0, 0.0, // stream 0: pos
+        0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, // stream 1: normal (skipped)
+        0.75, 0.0, 0.75, 0.0, 0.75, 0.0, // stream 2: uv
+    ];
+    let mesh_bytes: Vec<u8> = mesh_floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let vb = exec.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test.split-inst-vb"),
+        size: mesh_bytes.len() as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    exec.queue.write_buffer(&vb, 0, &mesh_bytes);
+    exec.register_mesh_buffers(MESH_SPLIT_ID, vb, None);
+    exec.set_mesh_vertex_streams(
+        MESH_SPLIT_ID,
+        vec![
+            NativeMeshVertexStreamDesc {
+                offset: 0,
+                size: 36,
+                array_stride: 12,
+                attributes: vec![NativeVertexAttribute {
+                    format: "float32x3".to_owned(),
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            },
+            NativeMeshVertexStreamDesc {
+                offset: 36,
+                size: 36,
+                array_stride: 12,
+                attributes: vec![NativeVertexAttribute {
+                    format: "float32x3".to_owned(),
+                    offset: 0,
+                    shader_location: 1,
+                }],
+            },
+            NativeMeshVertexStreamDesc {
+                offset: 72,
+                size: 24,
+                array_stride: 8,
+                attributes: vec![NativeVertexAttribute {
+                    format: "float32x2".to_owned(),
+                    offset: 0,
+                    shader_location: 2,
+                }],
+            },
+        ],
+    );
+
+    // Instance buffer at slot 1: inst_rg = (0.25, 0.5) -> R~64, G~128.
+    let inst_bytes: Vec<u8> = [0.25f32, 0.5f32]
+        .iter()
+        .flat_map(|f| f.to_le_bytes())
+        .collect();
+    exec.create_buffer(
+        INST_BUF_ID,
+        &crate::types::NativeBufferDesc {
+            size: inst_bytes.len() as u32,
+            usage: (wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST).bits(),
+            label: Some("test.split-inst-buf".to_owned()),
+        },
+        Some(&inst_bytes),
+    );
+
+    exec.create_texture(
+        OUT_TEX_ID,
+        &crate::types::NativeTextureDesc {
+            width: 4,
+            height: 4,
+            format_code: 1,
+            usage: (wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC).bits(),
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            dimension: None,
+            update_texture_id: None,
+            label: Some("test.split-inst-out".to_owned()),
+        },
+        None,
+    );
+
+    // Draw 1: Instanced + bitmask 0b101 split-stream draw.
+    let key1 = PsoKey::pack(SHADER_INST_MASK, 1, 1, PASS_TAG_FORWARD_OPAQUE, 0, 0, 0);
+    let w1 = key1.to_u32x4();
+    let mut cmds1 = Vec::new();
+    cmds1.push((11u32 << 16) | (PHYS_BEGIN_RENDER_PASS as u32));
+    cmds1.push(0);
+    cmds1.push(1);
+    cmds1.push(OUT_TEX_ID);
+    cmds1.push(0);
+    cmds1.push(0);
+    cmds1.push(0);
+    cmds1.push(0f32.to_bits());
+    cmds1.push(0f32.to_bits());
+    cmds1.push(0f32.to_bits());
+    cmds1.push(0f32.to_bits());
+
+    cmds1.push((6u32 << 16) | (PHYS_SET_PSO as u32));
+    cmds1.extend_from_slice(&w1);
+    cmds1.push(1);
+
+    cmds1.push((4u32 << 16) | (PHYS_SET_VB as u32));
+    cmds1.push(0);
+    cmds1.push(MESH_SPLIT_ID);
+    cmds1.push(0);
+
+    // Bind instance buffer at slot 1 (raw buffer tag 0x8000_0000 | 1).
+    cmds1.push((4u32 << 16) | (PHYS_SET_VB as u32));
+    cmds1.push(0x8000_0000 | 1);
+    cmds1.push(INST_BUF_ID);
+    cmds1.push(0);
+
+    cmds1.push((5u32 << 16) | (PHYS_DRAW as u32));
+    cmds1.push(3);
+    cmds1.push(1);
+    cmds1.push(0);
+    cmds1.push(0);
+
+    cmds1.push((1u32 << 16) | (PHYS_END_RENDER_PASS as u32));
+    cmds1.push((4u32 << 16) | (PHYS_REQUEST_READBACK as u32));
+    cmds1.push(OUT_TEX_ID);
+    cmds1.push(9211);
+    cmds1.push(0);
+
+    let passes1 = exec
+        .execute_physical_stream(&cmds1, &[])
+        .expect("execute instanced bitmask split-stream draw");
+    assert_eq!(passes1, 1);
+    assert_eq!(exec.last_exec_breakdown.draw_count, 1);
+    let (_, _, _, px1) = exec.readback_ticket(9211).expect("readback 9211");
+    assert!(
+        (px1[0] as i32 - 64).abs() <= 2
+            && (px1[1] as i32 - 128).abs() <= 2
+            && (px1[2] as i32 - 191).abs() <= 2
+            && px1[3] == 255,
+        "expected inst_rg=(64,128) + stream2 uv=(191), got {:?}",
+        px1
+    );
+
+    // Draw 2: Planar 3-stream split mesh drawn against interleaved-only shader (max_vertex_stream_count=Some(0))
+    // must fail closed (0 draws, 0 validation errors) and leave output at clear color.
+    let key2 = PsoKey::pack(SHADER_NO_SPLIT, 1, 1, PASS_TAG_FORWARD_OPAQUE, 0, 0, 0);
+    let w2 = key2.to_u32x4();
+    let mut cmds2 = Vec::new();
+    cmds2.push((11u32 << 16) | (PHYS_BEGIN_RENDER_PASS as u32));
+    cmds2.push(0);
+    cmds2.push(1);
+    cmds2.push(OUT_TEX_ID);
+    cmds2.push(0);
+    cmds2.push(0);
+    cmds2.push(0);
+    cmds2.push(0f32.to_bits());
+    cmds2.push(0f32.to_bits());
+    cmds2.push(0f32.to_bits());
+    cmds2.push(0f32.to_bits());
+
+    cmds2.push((6u32 << 16) | (PHYS_SET_PSO as u32));
+    cmds2.extend_from_slice(&w2);
+    cmds2.push(2);
+
+    cmds2.push((4u32 << 16) | (PHYS_SET_VB as u32));
+    cmds2.push(0);
+    cmds2.push(MESH_SPLIT_ID);
+    cmds2.push(0);
+
+    cmds2.push((5u32 << 16) | (PHYS_DRAW as u32));
+    cmds2.push(3);
+    cmds2.push(1);
+    cmds2.push(0);
+    cmds2.push(0);
+
+    cmds2.push((1u32 << 16) | (PHYS_END_RENDER_PASS as u32));
+    cmds2.push((4u32 << 16) | (PHYS_REQUEST_READBACK as u32));
+    cmds2.push(OUT_TEX_ID);
+    cmds2.push(9212);
+    cmds2.push(0);
+
+    let passes2 = exec
+        .execute_physical_stream(&cmds2, &[])
+        .expect("incompatible planar fallback must fail closed without validation error");
+    assert_eq!(passes2, 1);
+    assert_eq!(
+        exec.last_exec_breakdown.draw_count, 0,
+        "incompatible planar split mesh must skip draw"
+    );
+    let (_, _, _, px2) = exec.readback_ticket(9212).expect("readback 9212");
+    assert_eq!(px2[0..4], [0, 0, 0, 0], "skipped draw must preserve clear color");
+}
+
+#[test]
+fn wave_d_group2_shadow_arrays_ltc_and_planar_reflection_bindings_validate() {
+    use crate::types::{NativeBufferDesc, NativeTextureDesc};
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    if !exec.supports_scene_4bgl() {
+        return;
+    }
+
+    // Verify new capability probes return sensible values without panicking.
+    assert!(exec.max_color_attachments() >= 4);
+    assert!(exec.max_color_attachment_bytes_per_sample() >= 32);
+    let _ = (
+        exec.supports_float16_filterable(),
+        exec.supports_r16float_renderable(),
+        exec.supports_rg16float_renderable(),
+        exec.supports_rgba16float_renderable(),
+        exec.supports_rgba32float_renderable(),
+    );
+
+    // Create CSM 2d-array (4 layers), Spot 2d-array (4 layers), Point cube-array (12 layers = 2 cubes),
+    // LTC 64x64 rgba16float LUTs, and Planar Reflection HDR texture + 112B uniform buffer.
+    const TEX_CSM: u32 = 9401;
+    const TEX_SPOT: u32 = 9402;
+    const TEX_POINT: u32 = 9403;
+    const TEX_LTC_LAMBERT: u32 = 9404;
+    const TEX_LTC_GGX: u32 = 9405;
+    const TEX_PLANAR: u32 = 9406;
+    const BUF_PLANAR_UBO: u32 = 9407;
+    // format codes (`types.rs::decode_format_code`): 5 = Rgba16Float, 6 = Depth32Float
+    const FMT_RGBA16F: u8 = 5;
+    const FMT_DEPTH32: u8 = 6;
+    const USAGE_DEPTH_ARRAY: u32 = 0x04 | 0x10; // TEXTURE_BINDING | RENDER_ATTACHMENT
+    const USAGE_SAMPLED: u32 = 0x04 | 0x02; // TEXTURE_BINDING | COPY_DST
+
+    exec.create_texture(
+        TEX_CSM,
+        &NativeTextureDesc {
+            width: 32,
+            height: 32,
+            format_code: FMT_DEPTH32,
+            usage: USAGE_DEPTH_ARRAY,
+            mip_level_count: 1,
+            array_layer_count: 4,
+            sample_count: 1,
+            label: Some("test.csm.array".to_owned()),
+            dimension: None,
+            update_texture_id: None,
+        },
+        None,
+    );
+    exec.create_texture(
+        TEX_SPOT,
+        &NativeTextureDesc {
+            width: 32,
+            height: 32,
+            format_code: FMT_DEPTH32,
+            usage: USAGE_DEPTH_ARRAY,
+            mip_level_count: 1,
+            array_layer_count: 4,
+            sample_count: 1,
+            label: Some("test.spot.array".to_owned()),
+            dimension: None,
+            update_texture_id: None,
+        },
+        None,
+    );
+    exec.create_texture(
+        TEX_POINT,
+        &NativeTextureDesc {
+            width: 16,
+            height: 16,
+            format_code: FMT_DEPTH32,
+            usage: USAGE_DEPTH_ARRAY,
+            mip_level_count: 1,
+            array_layer_count: 12,
+            sample_count: 1,
+            label: Some("test.point.cube-array".to_owned()),
+            dimension: None,
+            update_texture_id: None,
+        },
+        None,
+    );
+    assert!(exec.textures.get(&TEX_CSM).unwrap().array_view.is_some());
+    assert!(exec.textures.get(&TEX_SPOT).unwrap().array_view.is_some());
+    if exec.supports_cube_array_depth() {
+        assert!(exec.textures.get(&TEX_POINT).unwrap().cube_array_view.is_some());
+    }
+
+    let ltc_zeros = vec![0u8; 64 * 64 * 8];
+    exec.create_texture(
+        TEX_LTC_LAMBERT,
+        &NativeTextureDesc {
+            width: 64,
+            height: 64,
+            format_code: FMT_RGBA16F,
+            usage: USAGE_SAMPLED,
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            label: Some("test.ltc.lambert".to_owned()),
+            dimension: None,
+            update_texture_id: None,
+        },
+        Some(&ltc_zeros),
+    );
+    exec.create_texture(
+        TEX_LTC_GGX,
+        &NativeTextureDesc {
+            width: 64,
+            height: 64,
+            format_code: FMT_RGBA16F,
+            usage: USAGE_SAMPLED,
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            label: Some("test.ltc.ggx".to_owned()),
+            dimension: None,
+            update_texture_id: None,
+        },
+        Some(&ltc_zeros),
+    );
+    exec.create_texture(
+        TEX_PLANAR,
+        &NativeTextureDesc {
+            width: 16,
+            height: 16,
+            format_code: FMT_RGBA16F,
+            usage: USAGE_SAMPLED | 0x10,
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            label: Some("test.planar.refl".to_owned()),
+            dimension: None,
+            update_texture_id: None,
+        },
+        None,
+    );
+    exec.create_buffer(
+        BUF_PLANAR_UBO,
+        &NativeBufferDesc {
+            size: 112,
+            usage: 0x40 | 0x08, // UNIFORM | COPY_DST
+            label: Some("test.planar.ubo".to_owned()),
+        },
+        Some(&[0u8; 112]),
+    );
+
+    // Bind and unbind all three Wave D scene setters cleanly with zero wgpu validation errors.
+    let scope = exec.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    exec.set_scene_shadow_arrays(Some(TEX_CSM), Some(TEX_SPOT), Some(TEX_POINT));
+    exec.set_scene_ltc_textures(Some(TEX_LTC_LAMBERT), Some(TEX_LTC_GGX));
+    exec.set_scene_planar_reflection(Some(TEX_PLANAR), Some(BUF_PLANAR_UBO));
+    exec.set_scene_shadow_map(Some(TEX_CSM));
+    exec.set_scene_shadow_arrays(None, None, None);
+    exec.set_scene_ltc_textures(None, None);
+    exec.set_scene_planar_reflection(None, None);
+    let err = pollster::block_on(scope.pop());
+    assert!(err.is_none(), "Wave D Group 2 bind/unbind must produce zero validation errors: {err:?}");
+}
+
+#[test]
+fn split_vertex_streams_updates_mesh_vertex_stride_for_hwrt_and_face_normals() {
+    use crate::types::{NativeMeshVertexStreamDesc, NativeVertexAttribute};
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    const MESH_ID: u32 = 9201;
+    const MESH_RT_EAGER_ID: u32 = 9202;
+
+    // Planar splitVertexData (3 verts x 48 bytes = 144 bytes):
+    // - Stream 0 (offset 0, stride 12): XY triangle whose exact geometric normal is +Z (0, 0, 1).
+    // - Stream 1 (offset 36, stride 28): skewed floats that would produce a wrong normal at stride 48.
+    // - Stream 2 (offset 120, stride 8): UVs.
+    let mut planar_floats: Vec<f32> = Vec::with_capacity(3 * 12);
+    planar_floats.extend_from_slice(&[
+        0.0, 0.0, 0.0, // v0 pos
+        1.0, 0.0, 0.0, // v1 pos
+        0.0, 1.0, 0.0, // v2 pos
+    ]);
+    for _ in 0..3 {
+        planar_floats.extend_from_slice(&[9.0, -7.0, 3.0, 1.0, 2.0, -5.0, 1.0]);
+    }
+    for _ in 0..3 {
+        planar_floats.extend_from_slice(&[0.5, 0.25]);
+    }
+    assert_eq!(planar_floats.len(), 3 * 12);
+    let planar_bytes: Vec<u8> = planar_floats.iter().flat_map(|f| f.to_le_bytes()).collect();
+    let indices: [u16; 3] = [0, 1, 2];
+    let index_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    let desc = NativeMeshDesc {
+        label: Some("test.split.hwrt".to_owned()),
+        vertex_count: 3,
+        index_count: 3,
+        is_uint32_index: false,
+        topology: 0,
+        vertex_layout_id: 0,
+        submeshes: Vec::new(),
+    };
+    let streams = vec![
+        NativeMeshVertexStreamDesc {
+            offset: 0,
+            size: 36,
+            array_stride: 12,
+            attributes: vec![NativeVertexAttribute {
+                format: "float32x3".to_owned(),
+                offset: 0,
+                shader_location: 0,
+            }],
+        },
+        NativeMeshVertexStreamDesc {
+            offset: 36,
+            size: 84,
+            array_stride: 28,
+            attributes: vec![
+                NativeVertexAttribute {
+                    format: "float32x3".to_owned(),
+                    offset: 0,
+                    shader_location: 1,
+                },
+                NativeVertexAttribute {
+                    format: "float32x4".to_owned(),
+                    offset: 12,
+                    shader_location: 3,
+                },
+            ],
+        },
+        NativeMeshVertexStreamDesc {
+            offset: 120,
+            size: 24,
+            array_stride: 8,
+            attributes: vec![NativeVertexAttribute {
+                format: "float32x2".to_owned(),
+                offset: 0,
+                shader_location: 2,
+            }],
+        },
+    ];
+
+    exec.create_mesh(MESH_ID, &desc, &planar_bytes, Some(&index_bytes));
+    assert_eq!(exec.meshes.get(&MESH_ID).unwrap().vertex_stride, 48);
+    assert_eq!(exec.meshes.get(&MESH_ID).unwrap().raw_vertex_stride, 48);
+
+    exec.set_mesh_vertex_streams(MESH_ID, streams.clone());
+    let mesh = exec.meshes.get(&MESH_ID).unwrap();
+    assert_eq!(
+        mesh.vertex_stride, 12,
+        "set_mesh_vertex_streams must set vertex_stride to Stream 0 position stride (12)"
+    );
+    assert_eq!(mesh.raw_vertex_stride, 48);
+    assert!(mesh.version > 1);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let normals = crate::scene_accel::compute_mesh_face_normals(
+            &planar_bytes,
+            mesh.vertex_count,
+            mesh.vertex_stride,
+            Some(&[0, 1, 2]),
+            mesh.topology,
+        )
+        .expect("split-stream face normals");
+        assert_eq!(normals.len(), 1);
+        assert!(
+            normals[0][0].abs() < 1e-4
+                && normals[0][1].abs() < 1e-4
+                && (normals[0][2] - 1.0).abs() < 1e-4,
+            "expected [0, 0, 1] from Stream 0 stride 12, got {:?}",
+            normals[0]
+        );
+    }
+
+    // Even when scene_accel was already active at create_mesh time, attaching split streams must
+    // invalidate any stale stride-48 face normals and re-hydrate accurately at stride 12.
+    exec.scene_accel_ever_used = true;
+    exec.create_mesh(MESH_RT_EAGER_ID, &desc, &planar_bytes, Some(&index_bytes));
+    exec.set_mesh_vertex_streams(MESH_RT_EAGER_ID, streams);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let eager_mesh = exec.meshes.get(&MESH_RT_EAGER_ID).unwrap();
+        assert_eq!(eager_mesh.vertex_stride, 12);
+        assert!(
+            eager_mesh.rt_face_normals.is_none(),
+            "set_mesh_vertex_streams must invalidate stale pre-split rt_face_normals"
+        );
+        if exec.ray_query_supported() {
+            exec.ensure_rt_mesh_tables(&[MESH_RT_EAGER_ID]);
+            let hydrated = exec
+                .meshes
+                .get(&MESH_RT_EAGER_ID)
+                .unwrap()
+                .rt_face_normals
+                .as_ref()
+                .expect("re-hydrated split-stream normals");
+            assert!(
+                (hydrated[0][2] - 1.0).abs() < 1e-4,
+                "hydrated normal={:?}",
+                hydrated[0]
+            );
+        }
+    }
+
+    // Clearing split streams must restore raw_vertex_stride (48).
+    exec.set_mesh_vertex_streams(MESH_ID, Vec::new());
+    assert_eq!(exec.meshes.get(&MESH_ID).unwrap().vertex_stride, 48);
+}
+
+#[test]
+fn destroying_or_replacing_bound_scene_resources_clears_scene_4bgl_state_to_fallback() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    if !exec.supports_scene_4bgl() {
+        return;
+    }
+
+    const TEX_CSM: u32 = 9301;
+    const TEX_SPOT: u32 = 9302;
+    const TEX_POINT: u32 = 9303;
+    const TEX_LTC_LAMBERT: u32 = 9304;
+    const TEX_LTC_GGX: u32 = 9305;
+    const TEX_PLANAR: u32 = 9306;
+    const BUF_PLANAR_UBO: u32 = 9307;
+    const TEX_PROBE_PMREM: u32 = 9308;
+    const BUF_PROBE_TABLE: u32 = 9309;
+
+    const FMT_RGBA16F: u8 = 5;
+    const FMT_DEPTH32: u8 = 6;
+    const USAGE_DEPTH_ARRAY: u32 = 0x04 | 0x10;
+    const USAGE_SAMPLED: u32 = 0x04 | 0x02;
+
+    let mk_depth = |layers: u32, label: &str| NativeTextureDesc {
+        width: 16,
+        height: 16,
+        format_code: FMT_DEPTH32,
+        usage: USAGE_DEPTH_ARRAY,
+        mip_level_count: 1,
+        array_layer_count: layers,
+        sample_count: 1,
+        label: Some(label.to_owned()),
+        dimension: None,
+        update_texture_id: None,
+    };
+    let mk_rgba16f = |layers: u32, label: &str| NativeTextureDesc {
+        width: 8,
+        height: 8,
+        format_code: FMT_RGBA16F,
+        usage: USAGE_SAMPLED | 0x10,
+        mip_level_count: 1,
+        array_layer_count: layers,
+        sample_count: 1,
+        label: Some(label.to_owned()),
+        dimension: None,
+        update_texture_id: None,
+    };
+
+    exec.create_texture(TEX_CSM, &mk_depth(4, "test.destroy.csm"), None);
+    exec.create_texture(TEX_SPOT, &mk_depth(4, "test.destroy.spot"), None);
+    exec.create_texture(TEX_POINT, &mk_depth(12, "test.destroy.point"), None);
+    exec.create_texture(TEX_LTC_LAMBERT, &mk_rgba16f(1, "test.destroy.ltc-l"), None);
+    exec.create_texture(TEX_LTC_GGX, &mk_rgba16f(1, "test.destroy.ltc-g"), None);
+    exec.create_texture(TEX_PLANAR, &mk_rgba16f(1, "test.destroy.planar"), None);
+    exec.create_texture(TEX_PROBE_PMREM, &mk_rgba16f(2, "test.destroy.probe"), None);
+    exec.create_buffer(
+        BUF_PLANAR_UBO,
+        &NativeBufferDesc {
+            size: 112,
+            usage: 0x40 | 0x08,
+            label: Some("test.destroy.planar-ubo".to_owned()),
+        },
+        Some(&[0u8; 112]),
+    );
+    exec.create_buffer(
+        BUF_PROBE_TABLE,
+        &NativeBufferDesc {
+            size: 800,
+            usage: 0x40 | 0x08,
+            label: Some("test.destroy.probe-ubo".to_owned()),
+        },
+        Some(&[0u8; 800]),
+    );
+
+    exec.set_scene_shadow_arrays(Some(TEX_CSM), Some(TEX_SPOT), Some(TEX_POINT));
+    exec.set_scene_ltc_textures(Some(TEX_LTC_LAMBERT), Some(TEX_LTC_GGX));
+    exec.set_scene_planar_reflection(Some(TEX_PLANAR), Some(BUF_PLANAR_UBO));
+    exec.set_scene_reflection_probes(Some(TEX_PROBE_PMREM), Some(BUF_PROBE_TABLE));
+
+    let expected_point = if exec.supports_cube_array_depth() {
+        Some(TEX_POINT)
+    } else {
+        None
+    };
+    assert_eq!(
+        exec.scene_4bgl.as_ref().unwrap().bound_scene_resource_ids(),
+        [
+            Some(TEX_CSM),
+            Some(TEX_SPOT),
+            expected_point,
+            Some(TEX_LTC_LAMBERT),
+            Some(TEX_LTC_GGX),
+            Some(TEX_PLANAR),
+            Some(BUF_PLANAR_UBO),
+            Some(TEX_PROBE_PMREM),
+            Some(BUF_PROBE_TABLE),
+        ]
+    );
+
+    // Destroy bound textures/buffers and replace two texture IDs in-place via create_texture.
+    exec.destroy_texture(TEX_PLANAR);
+    exec.destroy_buffer(BUF_PLANAR_UBO);
+    exec.destroy_texture(TEX_CSM);
+    exec.destroy_texture(TEX_SPOT);
+    exec.destroy_texture(TEX_POINT);
+    exec.destroy_texture(TEX_LTC_LAMBERT);
+    exec.destroy_buffer(BUF_PROBE_TABLE);
+    exec.create_texture(TEX_LTC_GGX, &mk_rgba16f(1, "test.replaced.ltc-g"), None);
+    exec.create_texture(TEX_PROBE_PMREM, &mk_rgba16f(2, "test.replaced.probe"), None);
+
+    assert_eq!(
+        exec.scene_4bgl.as_ref().unwrap().bound_scene_resource_ids(),
+        [None; 9],
+        "destroying or replacing bound scene resources must immediately clear Scene4BglState slots to None"
+    );
+
+    // Submit a real GPU draw referencing `s4.mesh_scene_bind_group` to prove wgpu validates zero
+    // destroyed textures/buffers are retained in the rebuilt bind group.
+    let scope = exec.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let s4 = exec.scene_4bgl.as_ref().unwrap();
+    let shader = exec
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test.destroy-fallback-draw"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    return vec4<f32>(p[i], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.2, 0.4, 0.6, 1.0);
+}
+"#
+                .into(),
+            ),
+        });
+    let pso = exec
+        .device
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("test.destroy-fallback-pso"),
+            layout: Some(&s4.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+    let out_tex = exec.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test.destroy-fallback-out"),
+        size: wgpu::Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let mat_ubo = exec.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test.destroy-fallback-mat"),
+        size: 64,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let mat_bg = s4.create_material_bind_group(&exec.device, &mat_ubo, None, None, None, None, None, None);
+    let mut enc = exec
+        .device
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("test.destroy-fallback-pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &out_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pso);
+        pass.set_bind_group(0, &s4.view_bind_group, &[0]);
+        pass.set_bind_group(1, &mat_bg, &[]);
+        pass.set_bind_group(2, &s4.mesh_scene_bind_group, &[]);
+        pass.set_bind_group(3, &s4.instances_bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    exec.queue.submit(std::iter::once(enc.finish()));
+    let _ = exec.device.poll(wgpu::PollType::wait_indefinitely());
+    let err = pollster::block_on(scope.pop());
+    assert!(
+        err.is_none(),
+        "submitting Scene4BglState::mesh_scene_bind_group after destroying bound resources must produce zero validation errors: {err:?}"
+    );
+}
+
+#[test]
+fn decode_binding_subresource_view_guards_cube_array_when_unsupported() {
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    const TEX_CUBE6: u32 = 9401;
+    const TEX_CUBE12: u32 = 9402;
+    const PACKED_CUBE_ARRAY: u32 = (1u32 << 31) | (3u32 << 28);
+
+    for (id, layers) in [(TEX_CUBE6, 6u32), (TEX_CUBE12, 12u32)] {
+        exec.create_texture(
+            id,
+            &NativeTextureDesc {
+                width: 8,
+                height: 8,
+                format_code: 6, // Depth32Float
+                usage: 0x04 | 0x10,
+                mip_level_count: 1,
+                array_layer_count: layers,
+                sample_count: 1,
+                label: Some(format!("test.cube-guard.{layers}")),
+                dimension: None,
+                update_texture_id: None,
+            },
+            None,
+        );
+    }
+
+    let scope = exec.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let t6 = exec.textures.get(&TEX_CUBE6).unwrap();
+    let t12 = exec.textures.get(&TEX_CUBE12).unwrap();
+    assert!(decode_binding_subresource_view(t6, PACKED_CUBE_ARRAY, false).is_some());
+    assert!(decode_binding_subresource_view(t12, PACKED_CUBE_ARRAY, false).is_some());
+    if exec.supports_cube_array_depth() {
+        assert!(decode_binding_subresource_view(t6, PACKED_CUBE_ARRAY, true).is_some());
+        assert!(decode_binding_subresource_view(t12, PACKED_CUBE_ARRAY, true).is_some());
+    }
+    let err = pollster::block_on(scope.pop());
+    assert!(
+        err.is_none(),
+        "CubeArray fallback views must produce zero wgpu validation errors: {err:?}"
+    );
+}
+
+#[test]
+fn deferred_visible_surface_occlusion_rows_bind_group_validates_across_sources_and_growth() {
+    use forgeax_render_kernel_core::planner::{
+        cmd_header, PHYS_BEGIN_RENDER_PASS, PHYS_DRAW, PHYS_DRAW_OCCLUDED, PHYS_END_RENDER_PASS,
+        PHYS_REQUEST_READBACK, PHYS_SET_BIND_GROUP, PHYS_SET_IB, PHYS_SET_PSO,
+        PHYS_SET_ROWS_SOURCE, PHYS_SET_VB,
+    };
+    use forgeax_render_kernel_core::pso::{
+        PsoKey, BGL_SLOT_MATERIAL, LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE, PASS_TAG_FORWARD_OPAQUE,
+    };
+
+    let Ok(mut exec) = WgpuKernelExecutor::new_headless() else {
+        return;
+    };
+    if exec.scene_4bgl.is_none() {
+        return;
+    }
+
+    const OUT_TEX_ID: u32 = 9501;
+    const SHADER_ID: u32 = 9502;
+    const MAT_ID: u32 = 9503;
+    const MESH_ID: u32 = 9504;
+
+    exec.create_texture(
+        OUT_TEX_ID,
+        &NativeTextureDesc {
+            width: 2,
+            height: 2,
+            format_code: 1, // Rgba8Unorm
+            usage: 0x01 | 0x04 | 0x10,
+            mip_level_count: 1,
+            array_layer_count: 1,
+            sample_count: 1,
+            label: Some("test.vis-surf-occ.out".to_owned()),
+            dimension: None,
+            update_texture_id: None,
+        },
+        None,
+    );
+
+    const VIS_SURF_WGSL: &str = r#"
+struct TemporalView {
+    prev_view_proj: mat4x4<f32>,
+    curr_view_proj: mat4x4<f32>,
+    params0: vec4<f32>,
+};
+@group(3) @binding(0) var<storage, read> s_rows: array<u32>;
+@group(3) @binding(1) var<storage, read> s_prev_obj: array<vec4<f32>>;
+@group(3) @binding(2) var<uniform> u_temporal_view: TemporalView;
+@group(3) @binding(7) var<storage, read> s_vis_rows: array<u32>;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) tag: f32,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
+    let r = f32(s_rows[0] & 1u) * 0.0 + f32(s_vis_rows[0] & 1u) * 0.0
+          + s_prev_obj[0].x * 0.0 + u_temporal_view.params0.x * 0.0;
+    var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    var out: VsOut;
+    out.pos = vec4<f32>(p[vid % 3u], 0.5, 1.0);
+    out.tag = 1.0 + r;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(0.25 * in.tag, 0.75, 0.5, 1.0);
+}
+"#;
+
+    exec.register_shader_program(
+        SHADER_ID,
+        NativeShaderProgramDesc {
+            code: VIS_SURF_WGSL.to_owned(),
+            vertex_entry_point: Some("vs_main".to_owned()),
+            fragment_entry_point: Some("fs_main".to_owned()),
+            compute_entry_point: None,
+            layout_family_id: LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE as u32,
+            custom_material_layout: None,
+            bind_group_layouts: None,
+            vertex_buffer_layouts: Vec::new(),
+            color_formats: vec!["rgba8unorm".to_owned()],
+            no_color_targets: false,
+            color_targets: Vec::new(),
+            depth_format: None,
+            depth_stencil: None,
+            sample_count: 1,
+            alpha_to_coverage: None,
+            blend_mode: None,
+            blend_state: None,
+            cull_mode: None,
+            front_face: None,
+            primitive_topology: Some("triangle-list".to_owned()),
+            label: Some("test.vis-surf-occ.shader".to_owned()),
+        },
+    )
+    .expect("register DeferredVisibleSurface shader");
+
+    exec.create_material(
+        MAT_ID,
+        &NativeMaterialDesc {
+            shader_program_id: SHADER_ID,
+            layout_family_id: LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE as u32,
+            render_state_bits: 0,
+            variant_flags: 0,
+            queue: 1000,
+            base_color_texture_id: None,
+            normal_texture_id: None,
+            metallic_roughness_texture_id: None,
+            emissive_texture_id: None,
+            occlusion_texture_id: None,
+            sampler_id: None,
+            dynamic_texture_ids: Vec::new(),
+            custom_bindings: Vec::new(),
+            label: Some("test.vis-surf-occ.mat".to_owned()),
+        },
+        &[0u8; 64],
+    );
+
+    let verts = [0u8; 48 * 3]; // layout_id 0 = 48-byte standard vertex
+    let indices: [u16; 3] = [0, 1, 2];
+    let ibytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    exec.create_mesh(
+        MESH_ID,
+        &NativeMeshDesc {
+            vertex_layout_id: 0,
+            vertex_count: 3,
+            index_count: 3,
+            is_uint32_index: false,
+            topology: 0,
+            submeshes: Vec::new(),
+            label: Some("test.vis-surf-occ.mesh".to_owned()),
+        },
+        &verts,
+        Some(&ibytes),
+    );
+
+    let occ_draws = forgeax_render_kernel_core::draw_list::OcclusionDraws {
+        args: vec![3, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+        slot_draw: vec![0; 4],
+    };
+    exec.set_scene_occlusion_draws_enabled(true);
+    exec.upload_visible_surface_data(&[0u32; 4], &[0u8; 112], &[0u8; 144]);
+    exec.set_occlusion_plan([0, 4], &occ_draws);
+
+    let pso_key = PsoKey::pack(
+        SHADER_ID,
+        0,
+        0,
+        PASS_TAG_FORWARD_OPAQUE,
+        LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE,
+        0,
+        0,
+    );
+    let [w0, w1, w2, w3] = [
+        pso_key.lo as u32,
+        (pso_key.lo >> 32) as u32,
+        pso_key.hi as u32,
+        (pso_key.hi >> 32) as u32,
+    ];
+
+    let build_stream = |ticket: u32| -> Vec<u32> {
+        let mut s = Vec::new();
+        s.push(cmd_header(PHYS_BEGIN_RENDER_PASS, 11));
+        s.push(0);
+        s.push(1); // 1 color, 0 depth
+        s.push(OUT_TEX_ID);
+        s.push(0);
+        s.push(0);
+        s.push(0); // Clear + Store
+        s.push(0f32.to_bits());
+        s.push(0f32.to_bits());
+        s.push(0f32.to_bits());
+        s.push(1f32.to_bits());
+
+        s.push(cmd_header(PHYS_SET_PSO, 6));
+        s.extend_from_slice(&[w0, w1, w2, w3, 1]);
+        s.push(cmd_header(PHYS_SET_BIND_GROUP, 3));
+        s.extend_from_slice(&[BGL_SLOT_MATERIAL as u32, MAT_ID]);
+        s.push(cmd_header(PHYS_SET_VB, 4));
+        s.extend_from_slice(&[0, MESH_ID, 0]);
+        s.push(cmd_header(PHYS_SET_IB, 4));
+        s.extend_from_slice(&[MESH_ID, 0, 0]);
+
+        // Source 1 (visible rows) -> occluded draw (phase 0)
+        s.push(cmd_header(PHYS_SET_ROWS_SOURCE, 2));
+        s.push(1);
+        s.push(cmd_header(PHYS_DRAW_OCCLUDED, 3));
+        s.extend_from_slice(&[0, 0]);
+
+        // Source 2 (retest rows) -> occluded draw (phase 1)
+        s.push(cmd_header(PHYS_SET_ROWS_SOURCE, 2));
+        s.push(2);
+        s.push(cmd_header(PHYS_DRAW_OCCLUDED, 3));
+        s.extend_from_slice(&[0, 1]);
+
+        // Source 0 (direct instance rows) -> direct draw
+        s.push(cmd_header(PHYS_SET_ROWS_SOURCE, 2));
+        s.push(0);
+        s.push(cmd_header(PHYS_DRAW, 5));
+        s.extend_from_slice(&[3, 1, 0, 0]);
+
+        s.push(cmd_header(PHYS_END_RENDER_PASS, 1));
+        s.push(cmd_header(PHYS_REQUEST_READBACK, 4));
+        s.extend_from_slice(&[OUT_TEX_ID, ticket, 0]);
+        s
+    };
+
+    let scope1 = exec.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    exec.execute_physical_stream(&build_stream(951), &[])
+        .expect("frame 1 execute");
+    let err1 = pollster::block_on(scope1.pop());
+    assert!(
+        err1.is_none(),
+        "DeferredVisibleSurface + PHYS_SET_ROWS_SOURCE(1/2/0) must produce zero validation errors: {err1:?}"
+    );
+    let (_w, _h, _fmt, rgba1) = exec.readback_ticket(951).expect("readback 951");
+    assert_eq!(&rgba1[0..4], &[64, 191, 128, 255]);
+
+    // Grow both occlusion visible_rows (> 1024) and visible_surface buffers to verify BG invalidation.
+    exec.upload_visible_surface_data(&vec![0u32; 512], &vec![0u8; 4096], &[0u8; 144]);
+    exec.set_occlusion_plan([0, 2048], &occ_draws);
+
+    let scope2 = exec.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    exec.execute_physical_stream(&build_stream(952), &[])
+        .expect("frame 2 execute after buffer growth");
+    let err2 = pollster::block_on(scope2.pop());
+    assert!(
+        err2.is_none(),
+        "DeferredVisibleSurface occlusion rows BG must rebuild cleanly after buffer reallocation: {err2:?}"
+    );
+    let (_w, _h, _fmt, rgba2) = exec.readback_ticket(952).expect("readback 952");
+    assert_eq!(&rgba2[0..4], &[64, 191, 128, 255]);
 }

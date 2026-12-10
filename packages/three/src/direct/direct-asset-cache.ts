@@ -7,7 +7,6 @@ import {
   type KernelAssetApi,
   type KernelPrimitiveTopology,
   type KernelStandardMaterialCustomBinding,
-  type KernelStandardMaterialInput,
   type KernelStandardMeshInput,
   type KernelStandardSceneRenderer,
   prefilterEnvironmentCubemapRgba16f,
@@ -66,15 +65,19 @@ import {
   attrVersion,
   buildGeometrySubmeshes,
   buildPointsBillboardIndices,
+  buildUploadMeshSubmeshes,
   computeCustomAttrsVersions,
   type DirectMeshEntry,
   type DirectMorphMeshState,
   extractGeometryIndices,
+  hasAnyMorphTargets,
   morphBaseVertices,
   morphWeightsMatch,
   packCustomAttrsToFloat32,
   packGeometryVertices,
   packPointsBillboardVertices,
+  resolveInPlaceVertexUpdatePayload,
+  splitMeshInputFields,
   type ThreeAttribute,
 } from './direct-geometry-packing';
 import { NORMAL_MATERIAL_SURFACE_WGSL } from './direct-material-blend';
@@ -87,6 +90,8 @@ import {
   type MaterialTexture,
   type MaterialTextures,
   materialTextureRefsClean,
+  packAlphaMapUvParams,
+  packMaterialExtExtraParams,
   primaryMaterialTexture,
   type ThreeMaterialLike,
 } from './direct-material-packing';
@@ -132,7 +137,6 @@ import {
   buildSamplerSpecForTexture,
   type DirectEnvCubemapEntry,
   type DirectTextureEntry,
-  packTextureUvTransform,
   type ResolvedDirectEnvCubemap,
 } from './direct-texture-packing';
 import {
@@ -939,6 +943,9 @@ export class ThreeDirectAssetCache {
       drawRangeCount,
       refCount: 1,
       lastCheckedEpoch: this.frameEpoch,
+      ...(record.hasSplitStreams === true && input.vertexStreams !== undefined
+        ? { splitStreamCount: input.vertexStreams.length }
+        : {}),
       ...(sharedAttrs === undefined ? {} : { sharedAttrs }),
     };
   }
@@ -1359,13 +1366,21 @@ export class ThreeDirectAssetCache {
       prev.entry.lastCheckedEpoch = this.frameEpoch;
       return prev.entry;
     }
-    const packed = packGeometryVertices(geometry, false, 'triangle-list');
+    const packed = packGeometryVertices(
+      geometry,
+      false,
+      'triangle-list',
+      undefined,
+      0,
+      this.renderer.supportsScene4Bgl,
+    );
     const indices = extractGeometryIndices(geometry, packed.vertexCount, false);
     const key = `three-batched-${this.nextId++}`;
     const entry = this.registerMesh(
       {
         key,
         vertices: packed.vertices,
+        ...splitMeshInputFields(packed),
         skinned: false,
         topology: 'triangle-list',
         indices,
@@ -1418,8 +1433,12 @@ export class ThreeDirectAssetCache {
     ) {
       return undefined;
     }
+    const uploadVerts = resolveInPlaceVertexUpdatePayload(existing, packed);
+    if (uploadVerts === undefined) return undefined;
     existing.stagingVertices = packed.vertices;
-    const upd = this.renderer.updateMeshVertices(existing.key, packed.vertices, packed);
+    existing.stagingSplitVertices =
+      existing.record.hasSplitStreams === true ? packed.splitVertexData : undefined;
+    const upd = this.renderer.updateMeshVertices(existing.key, uploadVerts, packed);
     if (!upd.ok || !upd.value) return undefined;
     existing.posVersion = posVer;
     existing.normVersion = normVer;
@@ -1455,6 +1474,7 @@ export class ThreeDirectAssetCache {
       existing.skinIdxAttr = undefined;
       existing.skinWgtAttr = undefined;
       existing.stagingVertices = undefined;
+      existing.stagingSplitVertices = undefined;
       existing.lastCheckedEpoch = -1;
       this.renderer.removeMesh(existing.key);
     }
@@ -1506,7 +1526,16 @@ export class ThreeDirectAssetCache {
       posAttr.count > 0
         ? this.acquireVertexPackScratch(posAttr.count * (skinned ? 20 : 12))
         : undefined);
-    const packed = packGeometryVertices(geometry, skinned, topology, reuseVertices, uvChannel);
+    const allowSplit = this.renderer.supportsScene4Bgl && !wireframe && !closeLineLoop;
+    const packed = packGeometryVertices(
+      geometry,
+      skinned,
+      topology,
+      reuseVertices,
+      uvChannel,
+      allowSplit,
+      existing?.stagingSplitVertices,
+    );
     const indices = extractGeometryIndices(geometry, packed.vertexCount, closeLineLoop, wireframe);
     const indexCount = indices?.length ?? 0;
 
@@ -1533,18 +1562,14 @@ export class ThreeDirectAssetCache {
       return updated;
     }
 
-    const submeshes =
-      closeLineLoop || wireframe
-        ? [
-            {
-              firstIndex: 0,
-              indexCount,
-              baseVertex: 0,
-              firstVertex: 0,
-              vertexCount: packed.vertexCount,
-            },
-          ]
-        : buildGeometrySubmeshes(geometry, packed.vertexCount, indexCount, grouped);
+    const submeshes = buildUploadMeshSubmeshes(
+      geometry,
+      packed.vertexCount,
+      indexCount,
+      grouped,
+      closeLineLoop,
+      wireframe,
+    );
     const key = `three-mesh-${this.nextId++}`;
     const attrs = geometry.attributes;
     const sharedAttrs =
@@ -1555,6 +1580,7 @@ export class ThreeDirectAssetCache {
       {
         key,
         vertices: packed.vertices,
+        ...splitMeshInputFields(packed),
         skinned,
         topology,
         indices,
@@ -1703,8 +1729,7 @@ export class ThreeDirectAssetCache {
     labelSuffix: string,
     affectsShadow = true,
   ): DirectMeshEntry | undefined {
-    const morphPos = geometry.morphAttributes.position;
-    if (morphPos === undefined || morphPos.length === 0) {
+    if (!hasAnyMorphTargets(geometry)) {
       return this.ensureMesh(geometry, skinned, useGroups);
     }
     const grouped = useGroups && geometry.groups.length > 0;
@@ -1727,7 +1752,7 @@ export class ThreeDirectAssetCache {
       if (updated !== undefined) return updated;
     }
 
-    const packed = packGeometryVertices(geometry, skinned, 'triangle-list');
+    const packed = packGeometryVertices(geometry, skinned, 'triangle-list', undefined, 0, false);
     const staging = packed.vertices;
     const baseVertices = morphBaseVertices(staging, skinned ? 20 : 12, packed.vertexCount);
     applyMorphTargetsToStaging(
@@ -2688,17 +2713,22 @@ export class ThreeDirectAssetCache {
     material: Material,
     skinned: boolean,
     plan: DirectNodeSurfacePlan,
-  ): void {
-    if (
-      plan.shadowShaderKey === undefined ||
-      plan.shadowWgsl === undefined ||
-      this.registeredTslShaders.has(plan.shadowShaderKey)
-    ) {
-      return;
+    props?: ExtractedMaterialProps,
+  ): string | undefined {
+    if (plan.shadowShaderKey === undefined || plan.shadowWgsl === undefined) {
+      return undefined;
     }
-    const matProps = extractMaterialProps(material);
-    const shCol = material.shadowSide !== null ? matProps.shadowCullMode : matProps.cullMode;
-    const shReg = this.renderer.registerCustomShader(plan.shadowShaderKey, plan.shadowWgsl, {
+    const matProps = props ?? extractMaterialProps(material);
+    const mNode = material as { readonly positionNode?: unknown; readonly vertexNode?: unknown };
+    const isFragCutoutOnly =
+      plan.shadowHasFragment === true && mNode.positionNode == null && mNode.vertexNode == null;
+    const shCol =
+      isFragCutoutOnly && material.shadowSide === null
+        ? matProps.cullMode
+        : matProps.shadowCullMode;
+    const shadowKey = `${plan.shadowShaderKey}:${shCol}`;
+    if (this.registeredTslShaders.has(shadowKey)) return shadowKey;
+    const shReg = this.renderer.registerCustomShader(shadowKey, plan.shadowWgsl, {
       skinned,
       colorFormats: [],
       cullMode: shCol,
@@ -2707,11 +2737,11 @@ export class ThreeDirectAssetCache {
       ...(plan.customMaterialLayout === undefined
         ? {}
         : { customMaterialLayout: plan.customMaterialLayout }),
-      label: plan.shadowShaderKey,
+      label: shadowKey,
     });
-    if (shReg.ok) {
-      this.registeredTslShaders.add(plan.shadowShaderKey);
-    }
+    if (!shReg.ok) return undefined;
+    this.registeredTslShaders.add(shadowKey);
+    return shadowKey;
   }
 
   private registerTslPlanShaders(
@@ -2719,7 +2749,7 @@ export class ThreeDirectAssetCache {
     skinned: boolean,
     material: Material,
     props?: ExtractedMaterialProps,
-  ): string | undefined {
+  ): { readonly shaderKey: string; readonly shadowShaderKey?: string | undefined } | undefined {
     const suffix = props !== undefined ? pipelineStateShaderSuffix(props) : '';
     const shaderKey = suffix.length > 0 ? `${plan.shaderKey}${suffix}` : plan.shaderKey;
     if (!this.registeredTslShaders.has(shaderKey)) {
@@ -2746,7 +2776,7 @@ export class ThreeDirectAssetCache {
       }
       this.registeredTslShaders.add(shaderKey);
     }
-    this.registerTslShadowShaderIfNeeded(material, skinned, plan);
+    const shadowShaderKey = this.registerTslShadowShaderIfNeeded(material, skinned, plan, props);
     registerTslGBufferShaderIfNeeded(
       this.renderer,
       this.registeredTslShaders,
@@ -2754,7 +2784,7 @@ export class ThreeDirectAssetCache {
       plan,
       props,
     );
-    return shaderKey;
+    return { shaderKey, ...(shadowShaderKey === undefined ? {} : { shadowShaderKey }) };
   }
 
   /**
@@ -2815,6 +2845,7 @@ export class ThreeDirectAssetCache {
     | {
         readonly plan: DirectNodeSurfacePlan;
         readonly shaderKey: string;
+        readonly shadowShaderKey?: string | undefined;
         readonly extraParams: Float32Array;
         readonly tslTexRefs: readonly (Texture | undefined)[];
         readonly tslTexVers: readonly number[];
@@ -2836,8 +2867,8 @@ export class ThreeDirectAssetCache {
       ? existingPlan
       : this.lookupOrPrepareTslPlan(material, skinned, attrSig, geometry);
     if (plan === undefined) return undefined;
-    const shaderKey = this.registerTslPlanShaders(plan, skinned, material, props);
-    if (shaderKey === undefined) return undefined;
+    const registered = this.registerTslPlanShaders(plan, skinned, material, props);
+    if (registered === undefined) return undefined;
     const extraParams =
       canReusePlan &&
       existingExtraParams !== undefined &&
@@ -2857,7 +2888,16 @@ export class ThreeDirectAssetCache {
     this.lightsOverride.packOverrideInto(material, plan, extraParams);
     const tslTexRefs = readDirectNodeSurfaceTextures(plan, material);
     const tslTexVers = tslTexRefs.map((t) => (t !== undefined ? t.version : -1));
-    return { plan, shaderKey, extraParams, tslTexRefs, tslTexVers };
+    return {
+      plan,
+      shaderKey: registered.shaderKey,
+      ...(registered.shadowShaderKey === undefined
+        ? {}
+        : { shadowShaderKey: registered.shadowShaderKey }),
+      extraParams,
+      tslTexRefs,
+      tslTexVers,
+    };
   }
 
   private cachedTextureId(texture: Texture | undefined): TextureId | undefined {
@@ -3278,12 +3318,6 @@ export class ThreeDirectAssetCache {
     return shaderKey;
   }
 
-  private packAlphaMapUvParams(alphaMap: Texture | undefined): Float32Array {
-    const extraParams = new Float32Array(8);
-    packTextureUvTransform(alphaMap, extraParams, 1);
-    return extraParams;
-  }
-
   private buildMatcapOrAlphaBindings(
     effectiveTextures: MaterialTextures,
     samplerKey: string | undefined,
@@ -3369,7 +3403,7 @@ export class ThreeDirectAssetCache {
     const shadowShaderKey = hasAlpha
       ? this.ensureAlphaMapShadowShader(hasMatcapTex, props.shadowCullMode)
       : undefined;
-    const extraParams = this.packAlphaMapUvParams(alphaMap);
+    const extraParams = packAlphaMapUvParams(alphaMap);
     const customBindings = this.buildMatcapOrAlphaBindings(
       effectiveTextures,
       samplerKey,
@@ -3386,28 +3420,6 @@ export class ThreeDirectAssetCache {
       ...(alphaMap !== undefined ? { alphaMap, alphaMapVer: alphaMap.version } : {}),
       ...(matcapMap !== undefined ? { matcapMap, matcapMapVer: matcapMap.version } : {}),
     };
-  }
-
-  private packMaterialExtExtraParams(
-    envCube: ResolvedDirectEnvCubemap | undefined,
-    specMap: Texture | undefined,
-    hasSpecTex: boolean,
-    aoMap: Texture | null | undefined,
-    specScalar: number,
-    hasCustomAoUv: boolean,
-  ): Float32Array {
-    const extraParams = new Float32Array(hasCustomAoUv ? 20 : hasSpecTex ? 12 : 4);
-    extraParams[0] = envCube !== undefined ? 1.0 : 0.0;
-    extraParams[1] = envCube !== undefined ? Math.max(0, envCube.mipCount - 1) : 0.0;
-    extraParams[2] = envCube?.prefiltered ? 1.0 : 0.0;
-    extraParams[3] = specScalar;
-    if (hasSpecTex) {
-      packTextureUvTransform(specMap, extraParams, 4);
-    }
-    if (hasCustomAoUv) {
-      packTextureUvTransform(aoMap, extraParams, 12);
-    }
-    return extraParams;
   }
 
   private resolveMaterialEnvCubeSetup(
@@ -3459,7 +3471,7 @@ export class ThreeDirectAssetCache {
       specTex,
     );
     const specScalar = m.specularIntensity ?? 1.0;
-    const extraParams = this.packMaterialExtExtraParams(
+    const extraParams = packMaterialExtExtraParams(
       envCube,
       specMap,
       specTex !== undefined,
@@ -3706,11 +3718,11 @@ export class ThreeDirectAssetCache {
       props,
       skinned,
       primitiveTopology,
-      tsl?.plan.shadowShaderKey,
+      tsl?.shadowShaderKey,
       nonTsl?.shadowKey,
     );
     const key = `three-mat-${this.nextId++}`;
-    const input = this.buildMaterialInput(
+    const input = buildKernelMaterialInput(
       key,
       m,
       props,
@@ -3718,6 +3730,7 @@ export class ThreeDirectAssetCache {
       primitiveTopology,
       samplerKey,
       effectiveTextures,
+      this.shouldFlipYExternalBaseColor(effectiveTextures.mapTex),
       tsl?.shaderKey ?? extMat?.shaderKey,
       tsl?.extraParams ?? extMat?.extraParams,
       customBind?.customBindings ??
@@ -4033,9 +4046,9 @@ export class ThreeDirectAssetCache {
     const props = extractMaterialProps(material, mirrored, cullOverride);
     const alphaMap = (material as ThreeMaterialLike).alphaMap ?? undefined;
     if (alphaMap !== undefined && existing.matEnvCubeExtraParams !== undefined) {
-      existing.matEnvCubeExtraParams.set(this.packAlphaMapUvParams(alphaMap));
+      existing.matEnvCubeExtraParams.set(packAlphaMapUvParams(alphaMap));
     }
-    const input = this.buildMaterialInput(
+    const input = buildKernelMaterialInput(
       existing.key,
       material,
       props,
@@ -4043,6 +4056,7 @@ export class ThreeDirectAssetCache {
       primitiveTopology,
       existing.samplerKey,
       tex,
+      this.shouldFlipYExternalBaseColor(tex.mapTex),
       existing.tslShaderKey ?? existing.tslPlan?.shaderKey ?? existing.matEnvCubeShaderKey,
       existing.tslExtraParams ?? existing.matEnvCubeExtraParams,
       existing.tslCustomBindings ?? existing.matEnvCubeBindings,
@@ -4050,42 +4064,13 @@ export class ThreeDirectAssetCache {
       props.transparent ? undefined : existing.tslPlan?.gbufferShaderKey,
     );
     const res = this.renderer.ensureMaterial(input);
-    if (res.ok && res.value !== existing.materialId) {
-      existing.materialId = res.value;
+    if (res.ok) {
+      if (res.value !== existing.materialId) {
+        existing.materialId = res.value;
+      }
       const rec = this.renderer.getMaterialRecord(existing.key);
       if (rec !== undefined) existing.queue = rec.queue;
     }
     applyExtractedMaterialPropsToEntry(existing, props, tex.mapTex?.source.flipY === true);
-  }
-
-  private buildMaterialInput(
-    key: string,
-    material: Material,
-    props: ExtractedMaterialProps,
-    skinned: boolean,
-    primitiveTopology: KernelPrimitiveTopology,
-    samplerKey: string | undefined,
-    tex: MaterialTextures,
-    customShaderKey?: string,
-    extraParams?: Float32Array,
-    customBindings?: readonly KernelStandardMaterialCustomBinding[],
-    customShadowShaderKey?: string,
-    customGBufferShaderKey?: string,
-  ): KernelStandardMaterialInput {
-    return buildKernelMaterialInput(
-      key,
-      material,
-      props,
-      skinned,
-      primitiveTopology,
-      samplerKey,
-      tex,
-      this.shouldFlipYExternalBaseColor(tex.mapTex),
-      customShaderKey,
-      extraParams,
-      customBindings,
-      customShadowShaderKey,
-      customGBufferShaderKey,
-    );
   }
 }

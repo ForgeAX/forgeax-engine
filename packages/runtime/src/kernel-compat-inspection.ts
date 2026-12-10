@@ -55,11 +55,13 @@ import {
   countWorldShadowLaneSplit,
 } from './kernel-compat-extras';
 import {
-  BLOOM_COMPAT_PASS_NAME_MAP,
   type CompatGtaoState,
   type CompatObservationDomain,
-  expandCompatPassNames,
+  collectExecutedCompatPassNames,
   isAmbientOcclusionActive,
+  isBloomGraphPassName,
+  isCompatGpuDrivenLane,
+  mapCompatOutputGraphPassNames,
   readEffectiveAmbientOcclusion,
   type TextureGenerationTracker,
   worldHasActiveSkylightEquirect,
@@ -196,8 +198,7 @@ export function validateCompatGpuPassTimingOptions(
 
 function resolveTimingPassName(labelId: number, passNames: readonly string[]): string {
   const rawName = labelId > 0 ? passNames[labelId - 1] : undefined;
-  if (rawName === undefined) return `kernel.pass.${labelId}`;
-  return BLOOM_COMPAT_PASS_NAME_MAP[rawName] ?? rawName;
+  return rawName ?? `kernel.pass.${labelId}`;
 }
 
 export function buildTimingObservationFromData(
@@ -313,13 +314,12 @@ function buildBloomInspection(
   width: number,
   height: number,
   generation: number,
-  drsActive = false,
   world?: World,
-  raster = false,
+  gpuDriven?: boolean,
 ) {
-  const bloomActive = rawPasses.some((name) => name.startsWith('standard-bloom-'));
-  const perFramePassNames = expandCompatPassNames(rawPasses, drsActive);
-  if (!bloomActive) {
+  const perFramePassNames = collectExecutedCompatPassNames(rawPasses, { gpuDriven });
+  const executedBloomPasses = perFramePassNames.filter(isBloomGraphPassName);
+  if (executedBloomPasses.length === 0) {
     return {
       perFramePassNames,
       bloom: {
@@ -352,8 +352,8 @@ function buildBloomInspection(
         found = true;
         if (
           typeof cam.bloomQuality === 'number' &&
-          cam.bloomQuality >= 1 &&
-          cam.bloomQuality <= 8
+          cam.bloomQuality >= 3 &&
+          cam.bloomQuality <= 5
         ) {
           levelCount = Math.trunc(cam.bloomQuality);
         }
@@ -361,16 +361,16 @@ function buildBloomInspection(
     }
   }
   const levelDimensions: { readonly width: number; readonly height: number }[] = [];
-  let lw = Math.max(1, width >> 1);
-  let lh = Math.max(1, height >> 1);
+  let lw = Math.max(1, Math.ceil(width / 2));
+  let lh = Math.max(1, Math.ceil(height / 2));
   let targetBytes = lw * lh * 8;
   for (let level = 0; level < levelCount; level++) {
     levelDimensions.push({ width: lw, height: lh });
     targetBytes += lw * lh * 8 * 2;
-    lw = Math.max(1, lw >> 1);
-    lh = Math.max(1, lh >> 1);
+    lw = Math.max(1, Math.ceil(lw / 2));
+    lh = Math.max(1, Math.ceil(lh / 2));
   }
-  const passCount = raster ? 3 * levelCount - 1 : 2 * levelCount + Math.ceil(levelCount / 4);
+  const passCount = executedBloomPasses.length;
   return {
     perFramePassNames,
     bloom: {
@@ -385,8 +385,8 @@ function buildBloomInspection(
       resourceCount: levelCount * 2 + 1,
       passCount,
       encodeCount: passCount,
-      bindGroupCount: 12,
-      uploadCount: 12,
+      bindGroupCount: passCount,
+      uploadCount: passCount,
       generation,
     },
   };
@@ -1359,11 +1359,10 @@ export function inspectForwardScreenShadowEligibility(
   if (dirQ.ok) {
     dirQ.value.forEach((row) => {
       const dl = row.get(DirectionalLight);
-      if (dl.castShadow === true && dl.intensity > 0) hasDirectionalShadow = true;
+      if (hasPositiveDirectionalRadiance(dl) && dl.castShadow === true) hasDirectionalShadow = true;
       if (
-        Number.isFinite(dl.contactShadowLength) &&
-        dl.contactShadowLength > 0 &&
-        profile.contactShadows !== false
+        hasPositiveDirectionalRadiance(dl) &&
+        isActiveContactShadowLength(dl.contactShadowLength, profile)
       ) {
         hasDirectionalShadow = true;
       }
@@ -1619,9 +1618,8 @@ function buildDirectionalShadowInspection(
         maxPenumbraTexels = Number.isFinite(dl.maxPenumbraTexels) ? dl.maxPenumbraTexels : 32;
         writerPasses = Math.max(1, Math.min(4, Math.round(dl.cascadeCount || 1)));
         if (
-          Number.isFinite(dl.contactShadowLength) &&
-          dl.contactShadowLength > 0 &&
-          profile.contactShadows !== false
+          hasPositiveDirectionalRadiance(dl) &&
+          isActiveContactShadowLength(dl.contactShadowLength, profile)
         ) {
           contactActive = true;
         }
@@ -1772,18 +1770,15 @@ export function countExplicitlyHiddenEntities(world: World | undefined): number 
   return count;
 }
 
-const AUTO_EXPOSURE_GRAPH_PASS_NAMES = Object.freeze([
-  'auto-exposure-luma',
-  'auto-exposure-downsample',
-  'auto-exposure-histogram',
-  'auto-exposure-reduce',
-  'auto-exposure-adapt',
-]);
-
-function buildAutoExposureInspection(world: World | undefined, frameId: number) {
+function buildAutoExposureInspection(
+  world: World | undefined,
+  frameId: number,
+  executedPasses: readonly string[],
+) {
   if (world === undefined) return undefined;
   const qRes = world.query({ read: [Camera] });
   if (!qRes.ok) return undefined;
+  const aePassCount = executedPasses.filter((name) => name.startsWith('auto-exposure-')).length;
   let result:
     | {
         readonly requested: { readonly kind: 'auto'; readonly fallback: number };
@@ -1807,7 +1802,11 @@ function buildAutoExposureInspection(world: World | undefined, frameId: number) 
       actual: null,
       actualState: 'gpu-resident',
       ueMode: Math.round(cam.exposureMode) === CAMERA_EXPOSURE_MODE_AUTO_UE,
-      cost: { histogramBytes: 1024, passCount: 5, physicalPassCount: 5 },
+      cost: {
+        histogramBytes: 1024,
+        passCount: aePassCount,
+        physicalPassCount: aePassCount,
+      },
       receipt: { committed: frameId > 0 },
     };
   });
@@ -1849,58 +1848,6 @@ function inspectWorldLutAndPostFlags(world: World | undefined): {
   return { lutHandle, hasFxaa, hasDof, hasVolumetricFog };
 }
 
-function collectCompatAutoExposurePasses(
-  out: readonly string[],
-  autoExposureUe: boolean,
-): readonly string[] {
-  const passes: string[] = [];
-  if (
-    autoExposureUe &&
-    !out.includes('post-scene-color-half') &&
-    !out.includes('tsr-reconstruct')
-  ) {
-    passes.push('post-scene-color-half');
-  }
-  passes.push(...AUTO_EXPOSURE_GRAPH_PASS_NAMES);
-  return passes;
-}
-
-function buildCompatOutputGraphPassNames(
-  basePasses: readonly string[],
-  autoExposureActive: boolean,
-  autoExposureUe: boolean,
-  barrelActive: boolean,
-  fxaaActive: boolean,
-  hasObsDomains: readonly CompatObservationDomain[],
-): readonly string[] {
-  const out: string[] = autoExposureActive
-    ? basePasses.filter((name) => !name.startsWith('auto-exposure-'))
-    : [...basePasses];
-  const preGradeInsert: string[] = [];
-  if (autoExposureActive) {
-    preGradeInsert.push(...collectCompatAutoExposurePasses(out, autoExposureUe));
-  }
-  if (hasObsDomains.includes('linear-hdr') && !out.includes('linear-hdr-observation')) {
-    preGradeInsert.push('linear-hdr-observation');
-  }
-  const existingGradeIdx = out.indexOf('standard-grade');
-  if (preGradeInsert.length > 0) {
-    if (existingGradeIdx >= 0) out.splice(existingGradeIdx, 0, ...preGradeInsert);
-    else out.push(...preGradeInsert);
-  }
-  if (existingGradeIdx < 0) out.push('standard-grade');
-  if (hasObsDomains.includes('linear-ldr') && !out.includes('linear-ldr-observation')) {
-    out.push('linear-ldr-observation');
-  }
-  if (barrelActive && !out.includes('barrel-distortion')) out.push('barrel-distortion');
-  if (barrelActive && !out.includes('standard-encode')) out.push('standard-encode');
-  if (fxaaActive && !out.includes('standard-final')) out.push('standard-final');
-  if (hasObsDomains.includes('final-display') && !out.includes('final-display-observation')) {
-    out.push('final-display-observation');
-  }
-  return out;
-}
-
 function buildOutputInspection(params: {
   readonly state: 'alive' | 'device-lost' | 'recovering' | 'disposed';
   readonly surfaceAvailable: boolean;
@@ -1910,17 +1857,12 @@ function buildOutputInspection(params: {
   readonly outputColorSpaceReport: OutputColorSpaceReport;
   readonly passNames: readonly string[];
   readonly world: World | undefined;
-  readonly barrelActive: boolean;
   readonly lastObservationDomains: readonly CompatObservationDomain[];
 }) {
-  const autoExposure = buildAutoExposureInspection(params.world, params.frameId);
+  const autoExposure = buildAutoExposureInspection(params.world, params.frameId, params.passNames);
   const postFlags = inspectWorldLutAndPostFlags(params.world);
-  const graphPassNames = buildCompatOutputGraphPassNames(
+  const graphPassNames = mapCompatOutputGraphPassNames(
     params.passNames,
-    autoExposure !== undefined,
-    autoExposure?.ueMode === true,
-    params.barrelActive,
-    postFlags.hasFxaa,
     params.lastObservationDomains,
   );
   const surfaceStorage = params.outputFormat;
@@ -2093,16 +2035,15 @@ export function createCompatInspection(params: {
   const rawPasses = executed.length > 0 ? executed : (graph?.passes.map((p) => p.name) ?? []);
   const antialias = params.temporalSnapshot?.antialias ?? resolveCameraAntialiasLabel(params.world);
   const temporalState = inspectWorldTemporalState(params.world, antialias);
+  const hostStats = params.host.stats();
   const bloomInfo = buildBloomInspection(
     rawPasses,
     params.width,
     params.height,
     params.graphGeneration,
-    temporalState.drsActive,
     params.world,
-    !capabilities.compute || !capabilities.storageTexture,
+    isCompatGpuDrivenLane(params.lastRequestedLane, hostStats.supportsScene4Bgl),
   );
-  const hostStats = params.host.stats();
   const occlusionStatistics = params.host.occlusionStatistics();
   const subsystems = params.host.getSubsystemsStatus();
   const shadowMeta = collectShadowCastersMeta(params.world);
@@ -2229,7 +2170,6 @@ export function createCompatInspection(params: {
       outputColorSpaceReport: params.outputColorSpaceReport,
       passNames: perFramePassNames,
       world: params.world,
-      barrelActive: (params.lastSubmittedMapping?.strength ?? 0) !== 0,
       lastObservationDomains: params.lastObservationDomains,
     }),
     ...buildOptionalPostEffectInspection(
@@ -2478,4 +2418,24 @@ export function createCompatInspection(params: {
       graph,
     },
   } as unknown as RenderInspection;
+}
+
+function hasPositiveDirectionalRadiance(dl: {
+  readonly intensity: number;
+  readonly color: ArrayLike<number>;
+}): boolean {
+  return (
+    dl.intensity > 0 && ((dl.color[0] ?? 0) > 0 || (dl.color[1] ?? 0) > 0 || (dl.color[2] ?? 0) > 0)
+  );
+}
+
+function isActiveContactShadowLength(
+  contactShadowLength: number,
+  profile: { readonly contactShadows?: boolean | undefined },
+): boolean {
+  return (
+    Number.isFinite(contactShadowLength) &&
+    contactShadowLength > 0 &&
+    profile.contactShadows !== false
+  );
 }

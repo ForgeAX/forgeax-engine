@@ -7,6 +7,11 @@ import {
   prefilterEnvironmentCubemapRgba16f,
   WGSL_KERNEL_4BGL_PBR,
 } from '../index.js';
+import {
+  PMREM_CUBE_UV_MIN_WIDTH_UNIT,
+  PMREM_DEFAULT_FACES_PER_STEP,
+  pmremCubeUvExtent,
+} from '../pipeline/env-pmrem.js';
 
 function makeSolidCubemapU16(
   faceSize: number,
@@ -410,5 +415,14 @@ describe('prefilterEnvironmentCubemapRgba16f (GGX PMREM + cosine irradiance)', (
         expect(scale + bias).toBeLessThanOrEqual(1 + 1e-6);
       }
     }
+  });
+
+  it('matches canonical CubeUV PMREM dimensions (3 * max(cubeSize, 112) x 4 * cubeSize) and 2-face cadence', () => {
+    expect(PMREM_CUBE_UV_MIN_WIDTH_UNIT).toBe(112);
+    expect(PMREM_DEFAULT_FACES_PER_STEP).toBe(2);
+    expect(pmremCubeUvExtent(64)).toEqual({ width: 336, height: 256 });
+    expect(pmremCubeUvExtent(112)).toEqual({ width: 336, height: 448 });
+    expect(pmremCubeUvExtent(128)).toEqual({ width: 384, height: 512 });
+    expect(pmremCubeUvExtent(256)).toEqual({ width: 768, height: 1024 });
   });
 });

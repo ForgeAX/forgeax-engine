@@ -1145,3 +1145,28 @@ test('stalled archive startup preparation retains its fifteen-second stage', asy
   await rejected;
   assert.equal(draws, 0);
 });
+
+test('explicit stageTimeoutMs extends non-signalled software WebGL2 first-frame GPU completion without lifting default stage bounds', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  let finish;
+  const completed = new Promise((resolve) => {
+    finish = resolve;
+  });
+  let settled = false;
+  const result = completeReadyFrame(
+    async () => ({
+      presentation: 'ready',
+      completed,
+    }),
+    { stageTimeoutMs: 45_000, timeoutMs: 90_000 },
+  ).then((frame) => {
+    settled = true;
+    return frame;
+  });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(18_000);
+  await new Promise(setImmediate);
+  assert.equal(settled, false);
+  finish({ ok: true });
+  assert.equal((await result).presentation, 'ready');
+});

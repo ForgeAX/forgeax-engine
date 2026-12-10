@@ -127,7 +127,11 @@ try {
     const streams = await p.evaluate(() => window.deformTrace.passes);
     const main = Object.keys(streams['standard-forward-opaque'] ?? {});
     assert.equal(main.length, 1, JSON.stringify(streams));
-    for (const pass of ['standard-shadow-depth'])
+    const shadowPasses = Object.keys(streams).filter(
+      (pass) => pass === 'standard-shadow-depth' || pass.startsWith('standard-shadow-csm-'),
+    );
+    assert(shadowPasses.length >= 1, JSON.stringify(streams));
+    for (const pass of shadowPasses)
       assert.deepEqual(Object.keys(streams[pass] ?? {}), main, JSON.stringify(streams));
     results.streams = streams;
   }

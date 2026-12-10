@@ -41,6 +41,10 @@ function value<T>(result: { ok: true; value: T } | { ok: false; error: unknown }
 type EvidenceWriter = (name: string, bytes: Uint8Array | string) => Promise<void>;
 const preview = (rgba: Uint8Array) => encodePng(64, 64, rgba);
 
+function expectedLegacyBloomPassCount(raster: boolean, quality: number): number {
+  return raster ? 3 * quality - 1 : 2 * quality + 1;
+}
+
 function findFusedHalfResourceId(model: ReturnType<typeof buildFrameModel>): number | undefined {
   const bindings = model.works.find(({ pipeline }) =>
     pipeline.shaders.some(({ entryPoint }) => entryPoint === 'tsr_reconstruct'),
@@ -315,11 +319,14 @@ export async function verifyTsrRenderer(
     for (const quality of [BLOOM_QUALITY_LOW, BLOOM_QUALITY_MEDIUM]) {
       scene.world.set(camera, Camera, { bloomQuality: quality }).unwrap();
       await scene.drawReady();
-      expect(renderer.inspect().bloom).toMatchObject({
+      const bloomInspection = renderer.inspect();
+      const usesBloomV2 = bloomInspection.perFramePassNames.includes('bloom-down-1');
+      expect(bloomInspection.bloom).toMatchObject({
         graphStatus: 'valid',
         levelCount: quality,
-        // Native Grade combines the portable Bloom result with the scene.
-        passCount: raster ? 3 * quality - 1 : 2 * quality + 1,
+        // Wave C Bloom V2: bloom-prefilter (1) + bloom-down-1..N-1 (N-1) + bloom-up H/V (2N) = 3N.
+        // Legacy Bloom: compute 2N+1, raster 3N-1.
+        passCount: usesBloomV2 ? 3 * quality : expectedLegacyBloomPassCount(raster, quality),
       });
     }
     scene.world.set(camera, Camera, { bloom: BLOOM_DISABLED }).unwrap();
@@ -535,17 +542,36 @@ async function verifyPostDownsampleReplay(
     expect(full?.height).toBe(height);
     verifyBoxReduction(full, half, 'post-scene-color-half');
     const passes = summarizePasses(model);
+    const usesBloomV2 = passes.some((entry) => entry.label === 'bloom-down-1');
     let prior = half;
+    if (usesBloomV2) {
+      const prefilterPass = passes.find((entry) => entry.label === 'bloom-prefilter');
+      const prefilterWork = model.works.find(
+        ({ passIndex }) => passIndex === prefilterPass?.passIndex,
+      );
+      if (!prefilterWork) throw new Error('missing captured bloom-prefilter');
+      const prefiltered = (await replay.inspectWork(prefilterWork.workIndex, ['outputs'])).unwrap();
+      const d0 = prefiltered.outputs?.find(({ name }) => name === 'color0')?.result.unwrap();
+      expect(d0?.width).toBe(half?.width);
+      expect(d0?.height).toBe(half?.height);
+      prior = d0;
+    }
     for (let level = 1; level <= 4; level++) {
-      const label = raster ? `bloom-downsample-${level}` : 'bloom-downsample';
+      const label = usesBloomV2
+        ? `bloom-down-${level}`
+        : raster
+          ? `bloom-downsample-${level}`
+          : 'bloom-downsample';
       const pass = passes.find((entry) => entry.label === label);
       const work = model.works.find(({ passIndex }) => passIndex === pass?.passIndex);
       if (!work) throw new Error(`missing captured ${label}`);
       const reduced = (await replay.inspectWork(work.workIndex, ['outputs'])).unwrap();
       const target = reduced.outputs
-        ?.find(({ name }) => name === (raster ? 'color0' : `@group(0)@binding(${level})`))
+        ?.find(
+          ({ name }) => name === (usesBloomV2 || raster ? 'color0' : `@group(0)@binding(${level})`),
+        )
         ?.result.unwrap();
-      verifyBoxReduction(prior, target, `bloom-downsample-${level}`);
+      verifyBoxReduction(prior, target, label);
       prior = target;
     }
   } catch (error) {
@@ -554,6 +580,73 @@ async function verifyPostDownsampleReplay(
   } finally {
     (await replay.dispose()).unwrap();
   }
+}
+
+function decodeUnsignedFloat(bits: number, mantissaBits: number): number {
+  const mantissaMask = (1 << mantissaBits) - 1;
+  const exponent = (bits >>> mantissaBits) & 31;
+  const mantissa = bits & mantissaMask;
+  if (exponent === 31) return mantissa === 0 ? Number.POSITIVE_INFINITY : Number.NaN;
+  if (exponent === 0) return (mantissa / (1 << mantissaBits)) * 2 ** -14;
+  return (1 + mantissa / (1 << mantissaBits)) * 2 ** (exponent - 15);
+}
+
+function encodeUnsignedFloat(value: number, mantissaBits: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const maxMantissa = (1 << mantissaBits) - 1;
+  const maxValue = (1 + maxMantissa / (1 << mantissaBits)) * 2 ** 15;
+  if (value >= maxValue) return (30 << mantissaBits) | maxMantissa;
+  const exp = Math.floor(Math.log2(value));
+  if (exp < -14) {
+    const sub = Math.round(value * 2 ** (14 + mantissaBits));
+    return Math.min(maxMantissa, Math.max(0, sub));
+  }
+  const scaled = value / 2 ** exp - 1;
+  let mant = Math.round(scaled * (1 << mantissaBits));
+  let biasedExp = exp + 15;
+  if (mant > maxMantissa) {
+    mant = 0;
+    biasedExp += 1;
+  }
+  if (biasedExp >= 31) return (30 << mantissaBits) | maxMantissa;
+  return (biasedExp << mantissaBits) | mant;
+}
+
+function readTexelChannel(
+  view: DataView,
+  format: string | undefined,
+  rowBytes: number,
+  x: number,
+  y: number,
+  c: number,
+): number {
+  if (format === 'rg11b10ufloat') {
+    const word = view.getUint32(y * rowBytes + x * 4, true);
+    if (c === 0) return decodeUnsignedFloat(word & 0x7ff, 6);
+    if (c === 1) return decodeUnsignedFloat((word >>> 11) & 0x7ff, 6);
+    if (c === 2) return decodeUnsignedFloat((word >>> 22) & 0x3ff, 5);
+    return 1;
+  }
+  return halfFloat.f16ToF32(view.getUint16(y * rowBytes + x * 8 + c * 2, true));
+}
+
+function readEncodedChannelUlp(
+  view: DataView,
+  format: string | undefined,
+  rowBytes: number,
+  x: number,
+  y: number,
+  c: number,
+  reference: number,
+): readonly [number, number] {
+  if (format === 'rg11b10ufloat') {
+    const word = view.getUint32(y * rowBytes + x * 4, true);
+    const shift = c === 0 ? 0 : c === 1 ? 11 : 22;
+    const mantissaBits = c === 2 ? 5 : 6;
+    const mask = c === 2 ? 0x3ff : 0x7ff;
+    return [(word >>> shift) & mask, encodeUnsignedFloat(reference, mantissaBits)];
+  }
+  return [view.getUint16(y * rowBytes + x * 8 + c * 2, true), halfFloat.f32ToF16(reference)];
 }
 
 function verifyBoxReduction(
@@ -569,8 +662,7 @@ function verifyBoxReduction(
   const to = new DataView(half.bytes.buffer, half.bytes.byteOffset, half.bytes.byteLength);
   const row = full.bytes.byteLength / full.height;
   const halfRow = half.bytes.byteLength / half.height;
-  const texel = (x: number, y: number, c: number) =>
-    halfFloat.f16ToF32(from.getUint16(y * row + x * 8 + c * 2, true));
+  const channels = half.format === 'rg11b10ufloat' ? 3 : 4;
   let maxUlp = 0;
   let worst:
     | { x: number; y: number; channel: number; expected: number; actual: number }
@@ -579,15 +671,22 @@ function verifyBoxReduction(
     for (let x = 0; x < half.width; x++) {
       const right = Math.min(2 * x + 1, full.width - 1);
       const bottom = Math.min(2 * y + 1, full.height - 1);
-      for (let c = 0; c < 4; c++) {
+      for (let c = 0; c < channels; c++) {
         const reference =
-          (texel(2 * x, 2 * y, c) +
-            texel(right, 2 * y, c) +
-            texel(2 * x, bottom, c) +
-            texel(right, bottom, c)) *
+          (readTexelChannel(from, full.format, row, 2 * x, 2 * y, c) +
+            readTexelChannel(from, full.format, row, right, 2 * y, c) +
+            readTexelChannel(from, full.format, row, 2 * x, bottom, c) +
+            readTexelChannel(from, full.format, row, right, bottom, c)) *
           0.25;
-        const actual = to.getUint16(y * halfRow + x * 8 + c * 2, true);
-        const expected = halfFloat.f32ToF16(reference);
+        const [actual, expected] = readEncodedChannelUlp(
+          to,
+          half.format,
+          halfRow,
+          x,
+          y,
+          c,
+          reference,
+        );
         const difference = Math.abs(actual - expected);
         if (difference > maxUlp) {
           maxUlp = difference;

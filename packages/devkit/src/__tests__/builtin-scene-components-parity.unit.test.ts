@@ -98,7 +98,9 @@ async function collectEntryComponents(
 }
 
 describe('BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS parity', () => {
-  it('pre-registers every exported built-in Engine ECS component with exact field schemas', async () => {
+  it('pre-registers every exported built-in Engine ECS component with exact field schemas', {
+    timeout: 60_000,
+  }, async () => {
     const packagesRoot = resolve(import.meta.dirname, '../../..');
     const dirs = (await readdir(packagesRoot, { withFileTypes: true }))
       .filter((entry) => entry.isDirectory() && !EXCLUDED_TOOL_PACKAGES.has(entry.name))

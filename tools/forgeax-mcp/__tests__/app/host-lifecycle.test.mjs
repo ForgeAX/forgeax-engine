@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { test } from 'node:test';
 import { WebSocketServer } from 'ws';
 import { createHostTransport, attachHostWebSocketServer } from '@forgeax/engine-host/transport';
-import { createNetworkBroker } from '../../src/app/broker.mjs';
+import { createNetworkBroker, DEFAULT_HOST_IDLE_MS } from '../../src/app/broker.mjs';
 
 test('a vanished App reader retires its Node socket while another App keeps polling', async () => {
   const server = new WebSocketServer({ port: 0 });
@@ -97,5 +97,25 @@ test('separate backend brokers cannot reuse each other\'s connection or admitted
     brokers.forEach(broker => broker.close());
     transports.forEach(transport => transport.close());
     await Promise.all(servers.map(server => new Promise(resolve => server.close(resolve))));
+  }
+});
+
+test('default reader idle budget accommodates Lavapipe pipeline-compilation flushes (>12.5s)', async () => {
+  assert.ok(DEFAULT_HOST_IDLE_MS >= 30_000);
+  const server = new WebSocketServer({ port: 0 });
+  await once(server, 'listening');
+  const transport = createHostTransport();
+  server.on('connection', socket => attachHostWebSocketServer(socket, transport));
+  const url = `ws://127.0.0.1:${server.address().port}/`;
+  const broker = createNetworkBroker({ viewUrl: url.replace('ws:', 'http:') });
+  try {
+    const host = await broker.invoke({ action: 'host-open', url, appDocumentId: 'lavapipe-view' });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    const read = await broker.invoke({ action: 'host-read', connectionId: host.connectionId, appDocumentId: 'lavapipe-view' });
+    assert.equal(JSON.parse(Buffer.from(read.base64, 'base64')).closed, false);
+  } finally {
+    broker.close();
+    transport.close();
+    await new Promise(resolve => server.close(resolve));
   }
 });

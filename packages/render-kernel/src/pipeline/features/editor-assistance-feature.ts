@@ -27,6 +27,8 @@ export interface EditorAssistanceKernelFeatureOptions {
   readonly stage?: KernelRenderFeatureStage | undefined;
   readonly outputFormat?: GPUTextureFormat | undefined;
   readonly maxVertices?: number | undefined;
+  /** Whether backend supports `texture_depth_multisampled_2d` (false on WebGL2). */
+  readonly supportsMsaaDepth?: boolean | undefined;
   readonly enabled?: boolean | undefined;
 }
 
@@ -71,6 +73,7 @@ export function createEditorAssistanceKernelFeature(
   const outputFormat = options.outputFormat ?? 'rgba8unorm';
   const featureName = options.name ?? 'kernel.editor-assistance';
   const maxVertices = Math.max(256, options.maxVertices ?? 65536);
+  const allowMsaaDepth = options.supportsMsaaDepth !== false;
 
   const copyRes = assets.registerShaderProgram({
     code: EDITOR_ASSISTANCE_COPY_WGSL,
@@ -98,22 +101,28 @@ export function createEditorAssistanceKernelFeature(
     return occRes;
   }
 
-  const occMsaaRes = assets.registerShaderProgram({
-    code: EDITOR_ASSISTANCE_TRI_OCCLUDED_MSAA_WGSL,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    vertexBufferLayouts: EA_VERTEX_LAYOUT,
-    colorTargets: [{ format: outputFormat, blendState: ALPHA_BLEND_STATE }],
-    cullMode: 'none',
-    primitiveTopology: 'triangle-list',
-    label: `${featureName}.occluded.msaa`,
-  });
-  if (!occMsaaRes.ok) {
-    assets.destroyShaderProgram(copyRes.value);
-    assets.destroyShaderProgram(occRes.value);
-    return occMsaaRes;
-  }
+  // Register MSAA (`texture_depth_multisampled_2d`) shader lazily so WebGL2 init never fails.
+  let occMsaaShader: ShaderProgramId | undefined;
+  let occMsaaAttempted = false;
+  const resolveOccMsaaShader = (frame: KernelStandardPipelineFrame): ShaderProgramId => {
+    if (!allowMsaaDepth || !frame.supportsScene4Bgl) return occShader;
+    if (!occMsaaAttempted) {
+      occMsaaAttempted = true;
+      const res = assets.registerShaderProgram({
+        code: EDITOR_ASSISTANCE_TRI_OCCLUDED_MSAA_WGSL,
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        vertexBufferLayouts: EA_VERTEX_LAYOUT,
+        colorTargets: [{ format: outputFormat, blendState: ALPHA_BLEND_STATE }],
+        cullMode: 'none',
+        primitiveTopology: 'triangle-list',
+        label: `${featureName}.occluded.msaa`,
+      });
+      if (res.ok) occMsaaShader = res.value;
+    }
+    return occMsaaShader ?? occShader;
+  };
 
   const alwaysRes = assets.registerShaderProgram({
     code: EDITOR_ASSISTANCE_TRI_ALWAYS_WGSL,
@@ -129,7 +138,6 @@ export function createEditorAssistanceKernelFeature(
   if (!alwaysRes.ok) {
     assets.destroyShaderProgram(copyRes.value);
     assets.destroyShaderProgram(occRes.value);
-    assets.destroyShaderProgram(occMsaaRes.value);
     return alwaysRes;
   }
 
@@ -141,14 +149,12 @@ export function createEditorAssistanceKernelFeature(
   if (!vbRes.ok) {
     assets.destroyShaderProgram(copyRes.value);
     assets.destroyShaderProgram(occRes.value);
-    assets.destroyShaderProgram(occMsaaRes.value);
     assets.destroyShaderProgram(alwaysRes.value);
     return vbRes;
   }
 
   const copyShader: ShaderProgramId = copyRes.value;
   const occShader: ShaderProgramId = occRes.value;
-  const occMsaaShader: ShaderProgramId = occMsaaRes.value;
   const alwaysShader: ShaderProgramId = alwaysRes.value;
   const vbId: BufferId = vbRes.value;
 
@@ -163,10 +169,10 @@ export function createEditorAssistanceKernelFeature(
     enabled: options.enabled ?? true,
     install(builder, targets) {
       const srcColor = targets.currentColor ?? targets.sceneColor;
+      const resolved1x = targets.resolvedDepth ?? targets.extras?.resolvedDepth;
+      const sourceDepth = resolved1x ?? targets.sceneDepth;
       const depthView =
-        targets.sceneDepth !== undefined
-          ? builder.view(targets.sceneDepth, { aspect: 'depth-only' })
-          : undefined;
+        sourceDepth !== undefined ? builder.view(sourceDepth, { aspect: 'depth-only' }) : undefined;
       const outRes = builder.createTexture(`${featureName}.output`, { format: outputFormat });
       if (!outRes.ok) return outRes;
 
@@ -192,7 +198,11 @@ export function createEditorAssistanceKernelFeature(
         encode: (pass, frame) => {
           pass.drawFullscreen(copyShader, copyBg as BindingSetId);
           if (occludedVertexCount > 0 && depthBg !== 0) {
-            pass.setShaderPipeline(frame.sampleCount === 4 ? occMsaaShader : occShader);
+            pass.setShaderPipeline(
+              resolved1x === undefined && frame.sampleCount === 4
+                ? resolveOccMsaaShader(frame)
+                : occShader,
+            );
             pass.setBindGroup(0, depthBg as BindingSetId);
             pass.setVertexBuffer((0 | VB_SLOT_BUFFER_FLAG) >>> 0, vbId, 0);
             pass.draw(occludedVertexCount, 1, 0, 0);
@@ -241,7 +251,7 @@ export function createEditorAssistanceKernelFeature(
       assets.destroyBuffer(vbId);
       assets.destroyShaderProgram(copyShader);
       assets.destroyShaderProgram(occShader);
-      assets.destroyShaderProgram(occMsaaShader);
+      if (occMsaaShader !== undefined) assets.destroyShaderProgram(occMsaaShader);
       assets.destroyShaderProgram(alwaysShader);
     },
   });

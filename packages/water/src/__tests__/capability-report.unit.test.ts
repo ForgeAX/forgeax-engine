@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { createWaterCapabilityReport, type WaterCapabilityRequest } from '../capability-report.js';
+import {
+  createWaterCapabilityReport,
+  evaluateWaterFluidCapability,
+  type WaterCapabilityRequest,
+} from '../capability-report.js';
 import { estimateWaterResourceBudget, type WaterBudgetResource } from '../resource-budget.js';
 
 const request = (): WaterCapabilityRequest => ({
@@ -227,6 +231,119 @@ describe('Water capability combination', () => {
     expect(createWaterCapabilityReport({ ...input, layers: 257 }).implementation).toBe(
       'unsupported',
     );
+  });
+
+  it('evaluates fluid simulation execution mode across compute, WebGL2 float raster fallback, and disabled', () => {
+    expect(
+      evaluateWaterFluidCapability({
+        supportsCompute: true,
+        supportsStorageTexture: true,
+        rgba32floatRenderable: true,
+        rgba16floatRenderable: true,
+      }),
+    ).toEqual({
+      mode: 'compute',
+      stateFormat: 'rgba32float',
+      status: 'supported',
+      reason: 'compute-storage',
+    });
+
+    expect(
+      evaluateWaterFluidCapability({
+        supportsCompute: false,
+        supportsStorageTexture: false,
+        rgba32floatRenderable: true,
+        rgba16floatRenderable: true,
+      }),
+    ).toEqual({
+      mode: 'raster',
+      stateFormat: 'rgba32float',
+      status: 'supported',
+      reason: 'raster-float32',
+    });
+
+    expect(
+      evaluateWaterFluidCapability({
+        supportsCompute: false,
+        supportsStorageTexture: false,
+        rgba32floatRenderable: false,
+        rgba16floatRenderable: true,
+      }),
+    ).toEqual({
+      mode: 'raster',
+      stateFormat: 'rgba16float',
+      status: 'supported',
+      reason: 'raster-float16',
+    });
+
+    expect(
+      evaluateWaterFluidCapability({
+        supportsCompute: false,
+        supportsStorageTexture: false,
+        rgba32floatRenderable: false,
+        rgba16floatRenderable: false,
+      }),
+    ).toEqual({
+      mode: 'disabled',
+      stateFormat: 'none',
+      status: 'unsupported',
+      reason: 'no-compute-or-float-render-target',
+    });
+
+    const base = request();
+    const rasterFluidReport = createWaterCapabilityReport({
+      ...base,
+      quality: null,
+      configuration: 'fluid-simulation',
+      subfeature: 'fluid-simulation',
+      device: {
+        ...base.device,
+        compute: 'unsupported',
+        formats: {
+          ...base.device.formats,
+          rgba32float: {
+            renderSample: 'unsupported',
+            arrayRenderSample: 'unsupported',
+            storageSample: 'unsupported',
+          },
+          rgba16float: {
+            renderSample: 'supported',
+            arrayRenderSample: 'supported',
+            storageSample: 'unsupported',
+          },
+        },
+      },
+      renderer: { ...base.renderer, fluidSimulation: true },
+    });
+    expect(rasterFluidReport.implementation).toBe('supported');
+    expect(rasterFluidReport.fluidSimulationMode).toBe('raster');
+
+    const disabledFluidReport = createWaterCapabilityReport({
+      ...base,
+      quality: null,
+      configuration: 'fluid-simulation',
+      subfeature: 'fluid-simulation',
+      device: {
+        ...base.device,
+        compute: 'unsupported',
+        formats: {
+          ...base.device.formats,
+          rgba32float: {
+            renderSample: 'unsupported',
+            arrayRenderSample: 'unsupported',
+            storageSample: 'unsupported',
+          },
+          rgba16float: {
+            renderSample: 'unsupported',
+            arrayRenderSample: 'unsupported',
+            storageSample: 'unsupported',
+          },
+        },
+      },
+      renderer: { ...base.renderer, fluidSimulation: true },
+    });
+    expect(disabledFluidReport.implementation).toBe('unsupported');
+    expect(disabledFluidReport.fluidSimulationMode).toBe('disabled');
   });
 });
 

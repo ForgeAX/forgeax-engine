@@ -39,6 +39,7 @@ mod executor_dispatch;
 mod executor_memory;
 #[path = "executor_pipelines.rs"]
 mod executor_pipelines;
+pub use executor_pipelines::SPLIT_STREAM_MASK_TAG_BIT;
 #[path = "executor_readback.rs"]
 mod executor_readback;
 #[path = "executor_rt.rs"]
@@ -494,29 +495,74 @@ impl SharedShaderCompiler {
 }
 
 impl WgpuKernelExecutor {
+    pub(crate) fn supports_compute_for_caps(
+        downlevel_flags: Option<wgpu::DownlevelFlags>,
+        limits: &wgpu::Limits,
+    ) -> bool {
+        let downlevel_ok = downlevel_flags
+            .map(|flags| flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS))
+            .unwrap_or(true);
+        downlevel_ok && limits.max_compute_workgroups_per_dimension > 0
+    }
+
+    pub(crate) fn supports_scene_4bgl_for_caps(
+        downlevel_flags: Option<wgpu::DownlevelFlags>,
+        limits: &wgpu::Limits,
+        max_vertex_ssbos: Option<u32>,
+        max_fragment_ssbos: Option<u32>,
+    ) -> bool {
+        let (vertex_storage, fragment_storage) = downlevel_flags
+            .map(|flags| {
+                (
+                    flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE),
+                    flags.contains(wgpu::DownlevelFlags::FRAGMENT_STORAGE),
+                )
+            })
+            .unwrap_or((true, true));
+        let eff_vertex = max_vertex_ssbos.unwrap_or(limits.max_storage_buffers_per_shader_stage);
+        let eff_fragment =
+            max_fragment_ssbos.unwrap_or(limits.max_storage_buffers_per_shader_stage);
+        vertex_storage
+            && fragment_storage
+            && limits.max_storage_buffers_per_shader_stage
+                >= crate::scene_gpu::SCENE_4BGL_MIN_FRAGMENT_SSBOS
+            && eff_vertex >= crate::scene_gpu::SCENE_4BGL_MIN_VERTEX_SSBOS
+            && eff_fragment >= crate::scene_gpu::SCENE_4BGL_MIN_FRAGMENT_SSBOS
+    }
+
+    pub(crate) fn supports_cube_array_depth_for_caps(
+        downlevel_flags: Option<wgpu::DownlevelFlags>,
+        limits: &wgpu::Limits,
+    ) -> bool {
+        let downlevel_ok = downlevel_flags
+            .map(|flags| flags.contains(wgpu::DownlevelFlags::CUBE_ARRAY_TEXTURES))
+            .unwrap_or(true);
+        downlevel_ok && limits.max_texture_array_layers >= 6
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn init_scene_4bgl(
         adapter: Option<&wgpu::Adapter>,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Option<Scene4BglState> {
-        let vertex_storage = adapter
-            .map(|a| {
-                a.get_downlevel_capabilities()
-                    .flags
-                    .contains(wgpu::DownlevelFlags::VERTEX_STORAGE)
-            })
-            .unwrap_or(true);
+        Self::init_scene_4bgl_with_stage_limits(adapter, device, queue, None, None)
+    }
+
+    fn init_scene_4bgl_with_stage_limits(
+        adapter: Option<&wgpu::Adapter>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        max_vertex_ssbos: Option<u32>,
+        max_fragment_ssbos: Option<u32>,
+    ) -> Option<Scene4BglState> {
+        let downlevel_flags = adapter.map(|a| a.get_downlevel_capabilities().flags);
         let limits = device.limits();
-        // Light functions and light modifiers add two storage buffers (beside object rows, light
-        // rows, the light tree, cluster data and instance rows in one stage) and three textures to
-        // the mesh-scene group, and the cloud shadow map adds a fourth; WebGL2 cannot bind them.
-        let extended_lighting = adapter
-            .map(|a| a.get_info().backend != wgpu::Backend::Gl)
-            .unwrap_or(true)
-            && limits.max_sampled_textures_per_shader_stage >= 28
-            && limits.max_storage_buffers_per_shader_stage >= 7
-            && limits.max_texture_array_layers >= 32;
-        let forward_extras = limits.max_sampled_textures_per_shader_stage >= 16;
+        let is_gl = adapter.is_some_and(|a| a.get_info().backend == wgpu::Backend::Gl);
+        let extended_lighting =
+            crate::scene_gpu::supports_extended_lighting_for_limits(is_gl, &limits);
+        let forward_extras = crate::scene_gpu::supports_forward_extras_for_limits(&limits);
+        let point_shadow = Self::supports_cube_array_depth_for_caps(downlevel_flags, &limits);
         let filterable_f16 = adapter
             .map(|a| {
                 a.get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
@@ -524,12 +570,18 @@ impl WgpuKernelExecutor {
                     .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
             })
             .unwrap_or(true);
-        if vertex_storage && limits.max_storage_buffers_per_shader_stage >= 5 {
+        if Self::supports_scene_4bgl_for_caps(
+            downlevel_flags,
+            &limits,
+            max_vertex_ssbos,
+            max_fragment_ssbos,
+        ) {
             Some(Scene4BglState::new(
                 device,
                 queue,
                 extended_lighting,
                 forward_extras,
+                point_shadow,
                 filterable_f16,
             ))
         } else {
@@ -543,11 +595,73 @@ impl WgpuKernelExecutor {
         adapter_name: String,
         backend_name: String,
     ) -> Self {
-        let scene_4bgl = Self::init_scene_4bgl(None, &device, &queue);
+        Self::from_optional_adapter_device_and_queue(
+            None,
+            device,
+            queue,
+            adapter_name,
+            backend_name,
+            None,
+            None,
+        )
+    }
+
+    pub fn from_adapter_device_and_queue(
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Self {
+        Self::from_adapter_device_and_queue_with_stage_limits(adapter, device, queue, None, None)
+    }
+
+    pub fn from_adapter_device_and_queue_with_stage_limits(
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        max_vertex_ssbos: Option<u32>,
+        max_fragment_ssbos: Option<u32>,
+    ) -> Self {
+        let info = adapter.get_info();
+        Self::from_optional_adapter_device_and_queue(
+            Some(adapter),
+            device,
+            queue,
+            info.name,
+            format!("{:?}", info.backend),
+            max_vertex_ssbos,
+            max_fragment_ssbos,
+        )
+    }
+
+    fn from_optional_adapter_device_and_queue(
+        adapter: Option<wgpu::Adapter>,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_name: String,
+        backend_name: String,
+        max_vertex_ssbos: Option<u32>,
+        max_fragment_ssbos: Option<u32>,
+    ) -> Self {
+        let scene_4bgl = Self::init_scene_4bgl_with_stage_limits(
+            adapter.as_ref(),
+            &device,
+            &queue,
+            max_vertex_ssbos,
+            max_fragment_ssbos,
+        );
         #[cfg(not(target_arch = "wasm32"))]
-        let shader_compiler = std::sync::Arc::new(SharedShaderCompiler::new(device.clone(), None));
+        let pipeline_cache = adapter
+            .as_ref()
+            .and_then(|a| crate::pipeline_cache::PersistentPipelineCache::load(a, &device));
+        #[cfg(not(target_arch = "wasm32"))]
+        let spirv_cache = adapter
+            .as_ref()
+            .and_then(|a| crate::spirv_cache::PersistentSpirvCache::new_for_adapter(a, &device));
+        #[cfg(not(target_arch = "wasm32"))]
+        let shader_compiler =
+            std::sync::Arc::new(SharedShaderCompiler::new(device.clone(), spirv_cache));
         Self {
-            adapter: None,
+            adapter,
             device,
             queue,
             adapter_name,
@@ -607,7 +721,7 @@ impl WgpuKernelExecutor {
             #[cfg(not(target_arch = "wasm32"))]
             in_flight_submissions: VecDeque::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            pipeline_cache: None,
+            pipeline_cache,
             #[cfg(not(target_arch = "wasm32"))]
             shader_compiler,
             #[cfg(feature = "vello-gpu")]
@@ -899,11 +1013,86 @@ impl WgpuKernelExecutor {
             .is_some_and(|scene| scene.supports_extended_lighting())
     }
 
+    /// Whether scene shaders carry the forward-extras bindings (`17..=21`: HZB, SSR history,
+    /// SSAO mask, and reflection probes).
+    pub fn supports_forward_extras(&self) -> bool {
+        self.scene_4bgl
+            .as_ref()
+            .is_some_and(|scene| scene.supports_forward_extras())
+    }
+
+    /// Whether the device supports compute shaders (`DownlevelFlags::COMPUTE_SHADERS` and
+    /// `max_compute_workgroups_per_dimension > 0`).
+    pub fn supports_compute(&self) -> bool {
+        let downlevel_flags = self
+            .adapter
+            .as_ref()
+            .map(|a| a.get_downlevel_capabilities().flags);
+        Self::supports_compute_for_caps(downlevel_flags, &self.device.limits())
+    }
+
+    /// Whether the adapter supports `texture_depth_cube_array` (`DownlevelFlags::CUBE_ARRAY_TEXTURES`
+    /// and `max_texture_array_layers >= 6`).
+    pub fn supports_cube_array_depth(&self) -> bool {
+        let downlevel_flags = self
+            .adapter
+            .as_ref()
+            .map(|a| a.get_downlevel_capabilities().flags);
+        Self::supports_cube_array_depth_for_caps(downlevel_flags, &self.device.limits())
+    }
+
+    /// Whether `rgba16float` textures support linear filtering (hardware bilinear LTC LUTs).
+    pub fn supports_float16_filterable(&self) -> bool {
+        self.adapter
+            .as_ref()
+            .map(|a| {
+                a.get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
+                    .flags
+                    .contains(wgpu::TextureFormatFeatureFlags::FILTERABLE)
+            })
+            .unwrap_or(true)
+    }
+
+    fn format_renderable(&self, fmt: wgpu::TextureFormat) -> bool {
+        self.adapter
+            .as_ref()
+            .map(|a| {
+                a.get_texture_format_features(fmt)
+                    .allowed_usages
+                    .contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+            })
+            .unwrap_or(true)
+    }
+
+    pub fn supports_r16float_renderable(&self) -> bool {
+        self.format_renderable(wgpu::TextureFormat::R16Float)
+    }
+
+    pub fn supports_rg16float_renderable(&self) -> bool {
+        self.format_renderable(wgpu::TextureFormat::Rg16Float)
+    }
+
+    pub fn supports_rgba16float_renderable(&self) -> bool {
+        self.format_renderable(wgpu::TextureFormat::Rgba16Float)
+    }
+
+    pub fn supports_rgba32float_renderable(&self) -> bool {
+        self.format_renderable(wgpu::TextureFormat::Rgba32Float)
+    }
+
+    pub fn max_color_attachments(&self) -> u32 {
+        self.device.limits().max_color_attachments
+    }
+
+    pub fn max_color_attachment_bytes_per_sample(&self) -> u32 {
+        self.device.limits().max_color_attachment_bytes_per_sample
+    }
+
     /// Binds kernel texture `atlas` and buffer `info` as the scene's light-function atlas;
     /// `None` restores the fallback that leaves every light unmodulated.
     pub fn set_scene_light_function_atlas(&mut self, atlas: Option<u32>, info: Option<u32>) {
-        let atlas = atlas.and_then(|id| self.textures.get(&id)).map(|tex| tex.view.clone());
-        let info = info.and_then(|id| self.buffers.get(&id)).cloned();
+        let atlas = atlas.and_then(|id| self.textures.get(&id).map(|tex| (id, tex.view.clone())));
+        let info = info.and_then(|id| self.buffers.get(&id).cloned().map(|buf| (id, buf)));
         if let Some(scene) = self.scene_4bgl.as_mut() {
             scene.set_light_function_atlas(&self.device, atlas, info);
         }
@@ -970,7 +1159,7 @@ impl WgpuKernelExecutor {
     }
 
     pub fn set_scene_cloud_shadow(&mut self, map: Option<u32>) {
-        let map = map.and_then(|id| self.textures.get(&id)).map(|tex| tex.view.clone());
+        let map = map.and_then(|id| self.textures.get(&id).map(|tex| (id, tex.view.clone())));
         if let Some(scene) = self.scene_4bgl.as_mut() {
             scene.set_cloud_shadow(&self.device, map);
         }
@@ -987,13 +1176,17 @@ impl WgpuKernelExecutor {
         info: Option<u32>,
     ) {
         let array_view = |textures: &HashMap<u32, NativeTex>, id: Option<u32>| {
-            id.and_then(|id| textures.get(&id))
-                .and_then(|tex| tex.array_view.clone())
+            id.and_then(|id| {
+                textures
+                    .get(&id)
+                    .and_then(|tex| tex.array_view.clone())
+                    .map(|view| (id, view))
+            })
         };
         let ies = array_view(&self.textures, ies);
         let cookie = array_view(&self.textures, cookie);
-        let sampler = sampler.and_then(|id| self.samplers.get(&id)).cloned();
-        let info = info.and_then(|id| self.buffers.get(&id)).cloned();
+        let sampler = sampler.and_then(|id| self.samplers.get(&id).cloned().map(|s| (id, s)));
+        let info = info.and_then(|id| self.buffers.get(&id).cloned().map(|b| (id, b)));
         if let Some(scene) = self.scene_4bgl.as_mut() {
             scene.set_light_modifiers(&self.device, ies, cookie, sampler, info);
         }
@@ -1007,21 +1200,119 @@ impl WgpuKernelExecutor {
         pmrem_array: Option<u32>,
         table: Option<u32>,
     ) {
-        let pmrem = pmrem_array
-            .and_then(|id| self.textures.get(&id))
-            .and_then(|tex| tex.array_view.clone());
-        let table = table.and_then(|id| self.buffers.get(&id)).cloned();
+        let pmrem = pmrem_array.and_then(|id| {
+            self.textures
+                .get(&id)
+                .and_then(|tex| tex.array_view.clone())
+                .map(|view| (id, view))
+        });
+        let table = table.and_then(|id| self.buffers.get(&id).cloned().map(|b| (id, b)));
         if let Some(scene) = self.scene_4bgl.as_mut() {
             scene.set_reflection_probes(&self.device, pmrem, table);
         }
         self.invalidate_frame_bg_cache();
     }
 
-    /// Uploads the 80-byte forward screen-shadow skylight uniform buffer.
+    fn lookup_scene_tex(&self, id: u32) -> Option<&NativeTex> {
+        if (id & TEMP_TEXTURE_TAG_BIT) != 0 {
+            self.pool_textures.get(&(id & !TEMP_TEXTURE_TAG_BIT))
+        } else {
+            self.textures
+                .get(&id)
+                .or_else(|| self.dynamic_textures.get(&id))
+        }
+    }
+
+    /// Binds the 3 typed shadow arrays (`@binding(2)` CSM `2d-array`, `@binding(22)` Spot `2d-array`,
+    /// `@binding(23)` Point `cube-array` when supported); `None` restores the Reverse-Z `0.0` fallback.
+    pub fn set_scene_shadow_arrays(
+        &mut self,
+        csm_tex_id: Option<u32>,
+        spot_tex_id: Option<u32>,
+        point_tex_id: Option<u32>,
+    ) {
+        let csm = csm_tex_id.and_then(|id| {
+            self.lookup_scene_tex(id)
+                .and_then(|tex| tex.array_view.clone())
+                .map(|view| (id, view))
+        });
+        let spot = spot_tex_id.and_then(|id| {
+            self.lookup_scene_tex(id)
+                .and_then(|tex| tex.array_view.clone())
+                .map(|view| (id, view))
+        });
+        let point = point_tex_id.and_then(|id| {
+            self.lookup_scene_tex(id)
+                .and_then(|tex| tex.cube_array_view.clone())
+                .map(|view| (id, view))
+        });
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_shadow_arrays(&self.device, csm, spot, point);
+        }
+        self.invalidate_frame_bg_cache();
+    }
+
+    /// Phase-1 compatibility wrapper forwarding single CSM shadow map binding to `set_scene_shadow_arrays`.
+    pub fn set_scene_shadow_map(&mut self, tex_id: Option<u32>) {
+        self.set_scene_shadow_arrays(tex_id, None, None);
+    }
+
+    /// Binds the Heitz 64x64 `rgba16float` LTC LUT textures (`@binding(24)` Lambert, `@binding(25)` GGX);
+    /// `None` restores the 1x1 identity fallback.
+    pub fn set_scene_ltc_textures(
+        &mut self,
+        lambert_tex_id: Option<u32>,
+        ggx_tex_id: Option<u32>,
+    ) {
+        let lambert = lambert_tex_id
+            .and_then(|id| self.textures.get(&id).map(|tex| (id, tex.view.clone())));
+        let ggx = ggx_tex_id
+            .and_then(|id| self.textures.get(&id).map(|tex| (id, tex.view.clone())));
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_ltc_textures(&self.device, lambert, ggx);
+        }
+        self.invalidate_frame_bg_cache();
+    }
+
+    /// Binds the inline planar reflection HDR texture (`@binding(26)`) and 112-byte
+    /// `PlanarReflectionUniform` UBO (`@binding(27)`); `None` restores disabled black fallbacks.
+    pub fn set_scene_planar_reflection(
+        &mut self,
+        reflection_tex_id: Option<u32>,
+        uniform_buf_id: Option<u32>,
+    ) {
+        let reflection = reflection_tex_id
+            .and_then(|id| self.lookup_scene_tex(id).map(|tex| (id, tex.view.clone())));
+        let uniform = uniform_buf_id
+            .and_then(|id| self.buffers.get(&id).cloned().map(|b| (id, b)));
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_planar_reflection(&self.device, reflection, uniform);
+        }
+        self.invalidate_frame_bg_cache();
+    }
+
+    /// Uploads the 80-byte forward screen-shadow skylight uniform buffer (plus optional trailing
+    /// 112-byte `SkyShPolynomial` payload when `bytes.len() > 80`).
     pub fn set_forward_screen_skylight(&mut self, bytes: &[u8]) {
         if let Some(scene) = self.scene_4bgl.as_mut() {
             scene.upload_forward_screen_skylight(&self.device, &self.queue, bytes);
         }
+    }
+
+    /// Uploads the 112-byte L2 `SkyShPolynomial` uniform for `LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW`.
+    pub fn set_forward_screen_sky_sh(&mut self, bytes: &[u8]) {
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.upload_forward_screen_sky_sh(&self.device, &self.queue, bytes);
+        }
+    }
+
+    /// Sets the active 2D environment prefilter texture id for `LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW`
+    /// (`@group(2) @binding(32)`). `None` clears the explicit override.
+    pub fn set_forward_screen_prefilter(&mut self, tex_id: Option<u32>) {
+        if let Some(scene) = self.scene_4bgl.as_mut() {
+            scene.set_forward_screen_prefilter_tex_id(tex_id);
+        }
+        self.invalidate_frame_bg_cache();
     }
 
     /// Uploads deferred visible-surface indirection rows, previous-frame object transforms,
@@ -1246,7 +1537,9 @@ impl WgpuKernelExecutor {
         Ok(ticket_id)
     }
 
-    /// Attaches split vertex stream descriptors to a live mesh.
+    /// Attaches split vertex stream descriptors to a live mesh, updating `mesh.vertex_stride`
+    /// to Stream 0's position stride (e.g. `12` bytes for planar `splitVertexData`) so HWRT
+    /// `BlasTriangleGeometry` and `compute_mesh_face_normals` read Stream 0 positions accurately.
     pub fn set_mesh_vertex_streams(
         &mut self,
         mesh_id: u32,
@@ -1254,8 +1547,49 @@ impl WgpuKernelExecutor {
     ) {
         if streams.is_empty() {
             self.meshes.vertex_streams.remove(&mesh_id);
-        } else if self.meshes.get(&mesh_id).is_some() {
+            let mut stride_changed = false;
+            if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
+                if mesh.vertex_stride != mesh.raw_vertex_stride {
+                    mesh.vertex_stride = mesh.raw_vertex_stride;
+                    mesh.version = mesh.version.wrapping_add(1);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        mesh.rt_face_normals = None;
+                    }
+                    stride_changed = true;
+                }
+            }
+            if stride_changed {
+                self.scene_accel.remove_mesh(mesh_id);
+            }
+        } else if let Some(mesh) = self.meshes.get_mut(&mesh_id) {
+            let pos_stride = streams
+                .first()
+                .filter(|s| {
+                    s.offset == 0
+                        && s.array_stride >= 12
+                        && (s.attributes.is_empty()
+                            || s.attributes
+                                .iter()
+                                .any(|a| a.shader_location == 0 && a.offset == 0))
+                })
+                .map(|s| s.array_stride);
+            let mut stride_changed = false;
+            if let Some(stride) = pos_stride {
+                if mesh.vertex_stride != stride {
+                    mesh.vertex_stride = stride;
+                    mesh.version = mesh.version.wrapping_add(1);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        mesh.rt_face_normals = None;
+                    }
+                    stride_changed = true;
+                }
+            }
             self.meshes.vertex_streams.insert(mesh_id, streams);
+            if stride_changed {
+                self.scene_accel.remove_mesh(mesh_id);
+            }
         }
     }
 
@@ -1660,11 +1994,14 @@ impl WgpuKernelExecutor {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn offscreen(&self) -> Self {
-        let mut target = Self::from_device_and_queue(
+        let mut target = Self::from_optional_adapter_device_and_queue(
+            self.adapter.clone(),
             self.device.clone(),
             self.queue.clone(),
             self.adapter_name.clone(),
             self.backend_name.clone(),
+            None,
+            None,
         );
         target.device_generation = self.device_generation;
         target.shader_compiler = std::sync::Arc::clone(&self.shader_compiler);
@@ -1693,6 +2030,9 @@ impl WgpuKernelExecutor {
             let old_bytes = old.size();
             self.defer_or_destroy_buffer(old);
             self.invalidate_frame_bg_cache();
+            if let Some(ref mut s4) = self.scene_4bgl {
+                s4.clear_bound_buffer(&self.device, buf_id);
+            }
             self.note_destroyed_gpu_bytes(old_bytes);
         }
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1747,6 +2087,9 @@ impl WgpuKernelExecutor {
             let bytes = buf.size();
             self.defer_or_destroy_buffer(buf);
             self.invalidate_frame_bg_cache();
+            if let Some(ref mut s4) = self.scene_4bgl {
+                s4.clear_bound_buffer(&self.device, buf_id);
+            }
             self.note_destroyed_gpu_bytes(bytes);
         }
     }
@@ -1779,6 +2122,9 @@ impl WgpuKernelExecutor {
     pub fn destroy_sampler(&mut self, sampler_id: u32) {
         if self.samplers.remove(&sampler_id).is_some() {
             self.invalidate_frame_bg_cache();
+            if let Some(ref mut s4) = self.scene_4bgl {
+                s4.clear_bound_sampler(&self.device, sampler_id);
+            }
         }
     }
 
@@ -2287,11 +2633,14 @@ impl WgpuKernelExecutor {
             return None;
         }
         // Build owned subresource views first so they outlive the `BindGroupEntry` borrows.
+        let supports_cube_array = self.supports_cube_array_depth();
         let mut owned_views: Vec<(usize, wgpu::TextureView)> = Vec::new();
         for (idx, e) in entries_spec.iter().enumerate() {
             if matches!(e.kind, BINDING_KIND_TEXTURE | BINDING_KIND_TEMP_TEXTURE) {
                 if let Some(tex) = self.resolve_tex(e.handle) {
-                    if let Some(view) = decode_binding_subresource_view(tex, e.offset) {
+                    if let Some(view) =
+                        decode_binding_subresource_view(tex, e.offset, supports_cube_array)
+                    {
                         owned_views.push((idx, view));
                     }
                 }
@@ -2488,6 +2837,7 @@ impl WgpuKernelExecutor {
         } else {
             None
         };
+        let supports_cube_array = self.supports_cube_array_depth();
         let s4 = self.scene_4bgl.as_mut()?;
         let mask_tex = backdrop_spec.and_then(|(bh, _)| {
             if (bh & TEMP_TEXTURE_TAG_BIT) != 0 {
@@ -2498,17 +2848,111 @@ impl WgpuKernelExecutor {
                     .or_else(|| self.dynamic_textures.get(&bh))
             }
         });
-        let owned_sub = backdrop_spec
-            .and_then(|(_, packed)| mask_tex.and_then(|t| decode_binding_subresource_view(t, packed)));
+        let owned_sub = backdrop_spec.and_then(|(_, packed)| {
+            mask_tex.and_then(|t| decode_binding_subresource_view(t, packed, supports_cube_array))
+        });
         let mask_view = owned_sub.as_ref().or_else(|| mask_tex.map(|t| &t.view));
         let mask_key = backdrop_spec
             .map(|(h, packed)| h ^ packed.rotate_left(13))
             .unwrap_or(0);
         Some(s4.get_or_create_forward_screen_shadow_view_bg_idx(
             &self.device,
+            &self.queue,
             mask_key,
             mask_view,
         ))
+    }
+
+    fn ensure_fss_scene_bg_for_set(&mut self, set_id: u32) {
+        let (slot6_spec, slot1_spec) = if set_id != 0 {
+            self.frame_binding_sets
+                .get(&set_id)
+                .map(|entries| {
+                    let mut s6 = None;
+                    let mut s1 = None;
+                    for e in entries {
+                        if matches!(
+                            e.kind,
+                            BINDING_KIND_TEXTURE
+                                | BINDING_KIND_DYNAMIC_TEXTURE
+                                | BINDING_KIND_TEMP_TEXTURE
+                        ) {
+                            match e.slot {
+                                6 => s6 = Some((e.handle, e.offset)),
+                                1 => s1 = Some((e.handle, e.offset)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    (s6, s1)
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        let explicit_prefilter = self
+            .scene_4bgl
+            .as_ref()
+            .and_then(|s4| s4.forward_screen_prefilter_tex_id())
+            .map(|id| (id, 0u32));
+        let lookup_prefilter = |spec: Option<(u32, u32)>| -> Option<((u32, u32), &NativeTex)> {
+            let (h, packed) = spec?;
+            let tex = if (h & TEMP_TEXTURE_TAG_BIT) != 0 {
+                self.pool_textures.get(&(h & !TEMP_TEXTURE_TAG_BIT))
+            } else {
+                self.textures
+                    .get(&h)
+                    .or_else(|| self.dynamic_textures.get(&h))
+            }?;
+            if tex.is_3d || tex.format.has_depth_aspect() || tex.samples > 1 {
+                None
+            } else {
+                Some(((h, packed), tex))
+            }
+        };
+        let resolved = lookup_prefilter(slot6_spec)
+            .or_else(|| lookup_prefilter(explicit_prefilter))
+            .or_else(|| lookup_prefilter(slot1_spec));
+        let prefilter_key = match resolved {
+            Some(((h, packed), _)) => (h ^ packed.rotate_left(13)).max(1),
+            None => 0,
+        };
+        let supports_cube_array = self.supports_cube_array_depth();
+        let Some(ref mut s4) = self.scene_4bgl else {
+            return;
+        };
+        if !s4.forward_screen_shadow_scene_bg_needs_rebuild(prefilter_key) {
+            return;
+        }
+        let owned_view = match resolved {
+            Some(((_, packed), tex)) if packed != 0 => {
+                decode_binding_subresource_view(tex, packed, supports_cube_array)
+            }
+            Some((_, tex)) if tex.array_layer_count > 1 => {
+                // Multi-layer / cubemap texture: extract a D2 single-layer view so `@binding(32)`
+                // (`texture_2d<f32>`) always matches `TextureViewDimension::D2` without validation failure.
+                Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("kernel.forward-screen-shadow.prefilter-d2-view"),
+                    format: None,
+                    dimension: Some(wgpu::TextureViewDimension::D2),
+                    usage: None,
+                    aspect: wgpu::TextureAspect::All,
+                    base_mip_level: 0,
+                    mip_level_count: Some(tex.mip_level_count),
+                    base_array_layer: 0,
+                    array_layer_count: Some(1),
+                }))
+            }
+            _ => None,
+        };
+        let prefilter_view = owned_view
+            .as_ref()
+            .or_else(|| resolved.map(|(_, t)| &t.view));
+        s4.ensure_forward_screen_shadow_scene_bg_with_prefilter(
+            &self.device,
+            prefilter_key,
+            prefilter_view,
+        );
     }
 
     /// Ensures all cached BindGroups referenced inside a render pass exist in `self` before
@@ -2526,10 +2970,12 @@ impl WgpuKernelExecutor {
         self.pass_fss_view_bgs.clear();
         self.pass_custom_bgs.clear();
 
+        let supports_cube_array = self.supports_cube_array_depth();
         let mut scan = pass_start;
         let mut scan_pso_cmd: Option<[u32; 5]> = None;
         let mut scan_layout_kind = PsoLayoutKind::Custom;
         let mut scan_last_view_set_id = 0u32;
+        let mut scan_vb0_split_mesh: Option<u32> = None;
         while scan < phys_cmds.len() {
             let shdr = phys_cmds[scan];
             let sop = (shdr & 0xFFFF) as u16;
@@ -2577,9 +3023,6 @@ impl WgpuKernelExecutor {
                         PsoLayoutKind::DepthPositionOnly => {
                             s4.ensure_depth_pos_only_scene_bg(&self.device);
                         }
-                        PsoLayoutKind::ForwardScreenShadow => {
-                            s4.ensure_forward_screen_shadow_scene_bg(&self.device);
-                        }
                         PsoLayoutKind::DeferredVisibleSurface => {
                             s4.ensure_visible_surface_instances_bg(&self.device);
                         }
@@ -2587,6 +3030,7 @@ impl WgpuKernelExecutor {
                     }
                 }
                 if scan_layout_kind == PsoLayoutKind::ForwardScreenShadow {
+                    self.ensure_fss_scene_bg_for_set(scan_last_view_set_id);
                     if let Some(idx) = self.ensure_fss_view_bg_for_set(scan_last_view_set_id) {
                         self.pass_fss_view_bgs.push((scan, idx));
                     }
@@ -2608,36 +3052,41 @@ impl WgpuKernelExecutor {
                 {
                     if set_id != 0 {
                         if slot == 0 {
-                            let (shadow_spec, proj_len) = self
+                            let (csm_spec, spot_spec, point_spec, proj_len) = self
                                 .frame_binding_sets
                                 .get(&set_id)
                                 .map(|entries| {
-                                    let mut sh = None;
+                                    let mut csm = None;
+                                    let mut spot = None;
+                                    let mut point = None;
                                     let mut plen = 0u64;
                                     for e in entries {
-                                        if e.slot == 0
-                                            && matches!(
-                                                e.kind,
-                                                BINDING_KIND_TEXTURE
-                                                    | BINDING_KIND_DYNAMIC_TEXTURE
-                                                    | BINDING_KIND_TEMP_TEXTURE
-                                            )
-                                        {
-                                            sh = Some((e.handle, e.offset));
+                                        if matches!(
+                                            e.kind,
+                                            BINDING_KIND_TEXTURE
+                                                | BINDING_KIND_DYNAMIC_TEXTURE
+                                                | BINDING_KIND_TEMP_TEXTURE
+                                        ) {
+                                            match e.slot {
+                                                0 => csm = Some((e.handle, e.offset)),
+                                                2 => spot = Some((e.handle, e.offset)),
+                                                3 => point = Some((e.handle, e.offset)),
+                                                _ => {}
+                                            }
                                         } else if e.slot == 1
                                             && e.kind == BINDING_KIND_UNIFORM_SLICE
                                         {
                                             plen = e.offset as u64;
                                         }
                                     }
-                                    (sh, plen)
+                                    (csm, spot, point, plen)
                                 })
-                                .unwrap_or((None, 0));
+                                .unwrap_or((None, None, None, 0));
                             if proj_len > 0 {
                                 if let (Some(ref mut s4), Some(ref u_buf)) =
                                     (self.scene_4bgl.as_mut(), self.frame_uniform_buffer.as_ref())
                                 {
-                                    let sh_tex = shadow_spec.and_then(|(sh, _)| {
+                                    let lookup_tex = |sh: u32| {
                                         if (sh & TEMP_TEXTURE_TAG_BIT) != 0 {
                                             self.pool_textures.get(&(sh & !TEMP_TEXTURE_TAG_BIT))
                                         } else {
@@ -2645,21 +3094,62 @@ impl WgpuKernelExecutor {
                                                 .get(&sh)
                                                 .or_else(|| self.dynamic_textures.get(&sh))
                                         }
+                                    };
+                                    let csm_tex = csm_spec.and_then(|(sh, _)| lookup_tex(sh));
+                                    let owned_csm_sub = csm_spec.and_then(|(_, packed)| {
+                                        csm_tex.and_then(|t| {
+                                            decode_binding_subresource_view(
+                                                t,
+                                                packed,
+                                                supports_cube_array,
+                                            )
+                                        })
                                     });
-                                    let owned_sh_sub = shadow_spec.and_then(|(_, packed)| {
-                                        sh_tex
-                                            .and_then(|t| decode_binding_subresource_view(t, packed))
+                                    let csm_view = owned_csm_sub
+                                        .as_ref()
+                                        .or_else(|| csm_tex.and_then(|t| t.array_view.as_ref()));
+
+                                    let spot_tex = spot_spec.and_then(|(sh, _)| lookup_tex(sh));
+                                    let owned_spot_sub = spot_spec.and_then(|(_, packed)| {
+                                        spot_tex.and_then(|t| {
+                                            decode_binding_subresource_view(
+                                                t,
+                                                packed,
+                                                supports_cube_array,
+                                            )
+                                        })
                                     });
-                                    let sh_view =
-                                        owned_sh_sub.as_ref().or_else(|| sh_tex.map(|t| &t.view));
-                                    let sh_key = shadow_spec
-                                        .map(|(h, packed)| h ^ packed.rotate_left(13))
-                                        .unwrap_or(0);
+                                    let spot_view = owned_spot_sub
+                                        .as_ref()
+                                        .or_else(|| spot_tex.and_then(|t| t.array_view.as_ref()));
+
+                                    let point_tex = point_spec.and_then(|(sh, _)| lookup_tex(sh));
+                                    let owned_point_sub = point_spec.and_then(|(_, packed)| {
+                                        point_tex.and_then(|t| {
+                                            decode_binding_subresource_view(
+                                                t,
+                                                packed,
+                                                supports_cube_array,
+                                            )
+                                        })
+                                    });
+                                    let point_view = owned_point_sub.as_ref().or_else(|| {
+                                        point_tex.and_then(|t| t.cube_array_view.as_ref())
+                                    });
+
+                                    let key_of = |spec: Option<(u32, u32)>| {
+                                        spec.map(|(h, packed)| h ^ packed.rotate_left(13))
+                                            .unwrap_or(0)
+                                    };
                                     if let Some(idx) = s4
                                         .get_or_create_forward_shadow_project_view_bg_idx(
                                             &self.device,
-                                            sh_key,
-                                            sh_view,
+                                            key_of(csm_spec),
+                                            csm_view,
+                                            key_of(spot_spec),
+                                            spot_view,
+                                            key_of(point_spec),
+                                            point_view,
                                             u_buf,
                                             proj_len,
                                         )
@@ -2695,8 +3185,9 @@ impl WgpuKernelExecutor {
                                         .get(&dh)
                                         .or_else(|| self.dynamic_textures.get(&dh))
                                 };
-                                let owned_sub =
-                                    d_tex.and_then(|t| decode_binding_subresource_view(t, packed));
+                                let owned_sub = d_tex.and_then(|t| {
+                                    decode_binding_subresource_view(t, packed, supports_cube_array)
+                                });
                                 if let Some(d_view) =
                                     owned_sub.as_ref().or_else(|| d_tex.map(|t| &t.view))
                                 {
@@ -2850,6 +3341,7 @@ impl WgpuKernelExecutor {
                     } else if slot == BGL_SLOT_VIEW {
                         scan_last_view_set_id = set_id;
                         if scan_layout_kind == PsoLayoutKind::ForwardScreenShadow {
+                            self.ensure_fss_scene_bg_for_set(set_id);
                             if let Some(idx) = self.ensure_fss_view_bg_for_set(set_id) {
                                 self.pass_fss_view_bgs.push((scan, idx));
                             }
@@ -2862,6 +3354,9 @@ impl WgpuKernelExecutor {
                             hzb_spec,
                             ssr_spec,
                             ssao_spec,
+                            spot_spec,
+                            point_spec,
+                            planar_spec,
                         ) = self
                             .frame_binding_sets
                             .get(&set_id)
@@ -2872,6 +3367,9 @@ impl WgpuKernelExecutor {
                                 let mut hzb = None;
                                 let mut ssr = None;
                                 let mut ssao = None;
+                                let mut spot = None;
+                                let mut point = None;
+                                let mut planar = None;
                                 for e in entries {
                                     if matches!(
                                         e.kind,
@@ -2886,19 +3384,25 @@ impl WgpuKernelExecutor {
                                             3 => hzb = Some((e.handle, e.offset)),
                                             4 => ssr = Some((e.handle, e.offset)),
                                             5 => ssao = Some((e.handle, e.offset)),
+                                            6 => spot = Some((e.handle, e.offset)),
+                                            7 => point = Some((e.handle, e.offset)),
+                                            8 => planar = Some((e.handle, e.offset)),
                                             _ => {}
                                         }
                                     }
                                 }
-                                (sh, env, backdrop, hzb, ssr, ssao)
+                                (sh, env, backdrop, hzb, ssr, ssao, spot, point, planar)
                             })
-                            .unwrap_or((None, None, None, None, None, None));
+                            .unwrap_or((None, None, None, None, None, None, None, None, None));
                         if shadow_spec.is_some()
                             || env_handle.is_some()
                             || backdrop_spec.is_some()
                             || hzb_spec.is_some()
                             || ssr_spec.is_some()
                             || ssao_spec.is_some()
+                            || spot_spec.is_some()
+                            || point_spec.is_some()
+                            || planar_spec.is_some()
                         {
                             let bg_idx = if let Some(ref mut s4) = self.scene_4bgl {
                                 let lookup_tex = |h: u32| {
@@ -2912,9 +3416,14 @@ impl WgpuKernelExecutor {
                                 };
                                 let sh_tex = shadow_spec.and_then(|(h, _)| lookup_tex(h));
                                 let sh_sub = shadow_spec.and_then(|(_, p)| {
-                                    sh_tex.and_then(|t| decode_binding_subresource_view(t, p))
+                                    sh_tex.and_then(|t| {
+                                        decode_binding_subresource_view(t, p, supports_cube_array)
+                                    })
                                 });
-                                let sh_view = sh_sub.as_ref().or_else(|| sh_tex.map(|t| &t.view));
+                                // `@binding(2) t_shadow_csm` is `texture_depth_2d_array`; default to `array_view`.
+                                let sh_view = sh_sub
+                                    .as_ref()
+                                    .or_else(|| sh_tex.and_then(|t| t.array_view.as_ref()));
 
                                 let env_view = env_handle.and_then(|eh| {
                                     self.textures.get(&eh).and_then(|t| t.cube_view.as_ref())
@@ -2922,30 +3431,66 @@ impl WgpuKernelExecutor {
 
                                 let bd_tex = backdrop_spec.and_then(|(h, _)| lookup_tex(h));
                                 let bd_sub = backdrop_spec.and_then(|(_, p)| {
-                                    bd_tex.and_then(|t| decode_binding_subresource_view(t, p))
+                                    bd_tex.and_then(|t| {
+                                        decode_binding_subresource_view(t, p, supports_cube_array)
+                                    })
                                 });
                                 let bd_view = bd_sub.as_ref().or_else(|| bd_tex.map(|t| &t.view));
 
                                 let hzb_tex = hzb_spec.and_then(|(h, _)| lookup_tex(h));
                                 let hzb_sub = hzb_spec.and_then(|(_, p)| {
-                                    hzb_tex.and_then(|t| decode_binding_subresource_view(t, p))
+                                    hzb_tex.and_then(|t| {
+                                        decode_binding_subresource_view(t, p, supports_cube_array)
+                                    })
                                 });
                                 let hzb_view =
                                     hzb_sub.as_ref().or_else(|| hzb_tex.map(|t| &t.view));
 
                                 let ssr_tex = ssr_spec.and_then(|(h, _)| lookup_tex(h));
                                 let ssr_sub = ssr_spec.and_then(|(_, p)| {
-                                    ssr_tex.and_then(|t| decode_binding_subresource_view(t, p))
+                                    ssr_tex.and_then(|t| {
+                                        decode_binding_subresource_view(t, p, supports_cube_array)
+                                    })
                                 });
                                 let ssr_view =
                                     ssr_sub.as_ref().or_else(|| ssr_tex.map(|t| &t.view));
 
                                 let ssao_tex = ssao_spec.and_then(|(h, _)| lookup_tex(h));
                                 let ssao_sub = ssao_spec.and_then(|(_, p)| {
-                                    ssao_tex.and_then(|t| decode_binding_subresource_view(t, p))
+                                    ssao_tex.and_then(|t| {
+                                        decode_binding_subresource_view(t, p, supports_cube_array)
+                                    })
                                 });
                                 let ssao_view =
                                     ssao_sub.as_ref().or_else(|| ssao_tex.map(|t| &t.view));
+
+                                let spot_tex = spot_spec.and_then(|(h, _)| lookup_tex(h));
+                                let spot_sub = spot_spec.and_then(|(_, p)| {
+                                    spot_tex.and_then(|t| {
+                                        decode_binding_subresource_view(t, p, supports_cube_array)
+                                    })
+                                });
+                                let spot_view = spot_sub
+                                    .as_ref()
+                                    .or_else(|| spot_tex.and_then(|t| t.array_view.as_ref()));
+
+                                let point_tex = point_spec.and_then(|(h, _)| lookup_tex(h));
+                                let point_sub = point_spec.and_then(|(_, p)| {
+                                    point_tex.and_then(|t| {
+                                        decode_binding_subresource_view(t, p, supports_cube_array)
+                                    })
+                                });
+                                let point_view = point_sub
+                                    .as_ref()
+                                    .or_else(|| point_tex.and_then(|t| t.cube_array_view.as_ref()));
+
+                                let pl_tex = planar_spec.and_then(|(h, _)| lookup_tex(h));
+                                let pl_sub = planar_spec.and_then(|(_, p)| {
+                                    pl_tex.and_then(|t| {
+                                        decode_binding_subresource_view(t, p, supports_cube_array)
+                                    })
+                                });
+                                let pl_view = pl_sub.as_ref().or_else(|| pl_tex.map(|t| &t.view));
 
                                 let key_of = |spec: Option<(u32, u32)>| {
                                     spec.map(|(h, p)| h ^ p.rotate_left(13)).unwrap_or(0)
@@ -2956,6 +3501,9 @@ impl WgpuKernelExecutor {
                                     || hzb_view.is_some()
                                     || ssr_view.is_some()
                                     || ssao_view.is_some()
+                                    || spot_view.is_some()
+                                    || point_view.is_some()
+                                    || pl_view.is_some()
                                 {
                                     Some(s4.get_or_create_scene_bg_index_full(
                                         &self.device,
@@ -2971,6 +3519,12 @@ impl WgpuKernelExecutor {
                                         ssr_view,
                                         key_of(ssao_spec),
                                         ssao_view,
+                                        key_of(spot_spec),
+                                        spot_view,
+                                        key_of(point_spec),
+                                        point_view,
+                                        key_of(planar_spec),
+                                        pl_view,
                                     ))
                                 } else {
                                     None
@@ -2991,21 +3545,89 @@ impl WgpuKernelExecutor {
                             .shaders
                             .get(&shader_key)
                             .map(|s| s.dynamic_uniform_sizes.clone());
-                        if let Some(layout) = self
-                            .resolve_pso_for_pass(
-                                w0,
-                                w1,
-                                w2,
-                                w3,
-                                pso_slot,
-                                pass_sample_count,
-                                pass_color_formats,
-                                pass_depth_format,
-                            )
-                            .map(|entry| entry.pipeline.get_bind_group_layout(slot))
-                        {
-                            let msaa_bit = u64::from(pass_sample_count > 1) << 40;
-                            let owner_tag = (1u64 << 32) | msaa_bit | (pso_slot as u64);
+                        let mut effective_split_mesh = scan_vb0_split_mesh;
+                        let mut look = scan + slen;
+                        while look < phys_cmds.len() {
+                            let lhdr = phys_cmds[look];
+                            let lop = (lhdr & 0xFFFF) as u16;
+                            let llen = (lhdr >> 16) as usize;
+                            if llen == 0 || look + llen > phys_cmds.len() {
+                                break;
+                            }
+                            if lop == PHYS_SET_VB && llen >= 4 {
+                                let raw_slot = phys_cmds[look + 1];
+                                if (raw_slot & 0x7fff_ffff) == 0 {
+                                    let is_buf = (raw_slot & 0x8000_0000) != 0;
+                                    let mid = phys_cmds[look + 2];
+                                    effective_split_mesh = if !is_buf
+                                        && !self.meshes.external_vb.contains_key(&mid)
+                                        && self.meshes.vertex_streams.contains_key(&mid)
+                                    {
+                                        Some(mid)
+                                    } else {
+                                        None
+                                    };
+                                    break;
+                                }
+                            } else if matches!(
+                                lop,
+                                PHYS_END_RENDER_PASS
+                                    | PHYS_SET_PSO
+                                    | PHYS_DRAW
+                                    | PHYS_DRAW_INDEXED
+                                    | PHYS_DRAW_INDIRECT
+                                    | PHYS_DRAW_OCCLUDED
+                                    | PHYS_DRAW_FULLSCREEN
+                            ) {
+                                break;
+                            }
+                            look += llen;
+                        }
+                        let resolved_layout_and_owner = effective_split_mesh
+                            .and_then(|mid| self.meshes.vertex_streams.get(&mid))
+                            .and_then(|streams| {
+                                self.resolve_split_stream_pso(
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    pass_sample_count,
+                                    pass_color_formats,
+                                    pass_depth_format,
+                                    streams,
+                                )
+                            })
+                            .map(|(entry, _, _)| {
+                                let ptr_bits = (std::sync::Arc::as_ptr(&entry.last_used_frame)
+                                    as usize as u64)
+                                    & 0x00ff_ffff_ffff_ffff;
+                                (
+                                    entry.pipeline.get_bind_group_layout(slot),
+                                    (4u64 << 56) | ptr_bits,
+                                )
+                            })
+                            .or_else(|| {
+                                self.resolve_pso_for_pass(
+                                    w0,
+                                    w1,
+                                    w2,
+                                    w3,
+                                    pso_slot,
+                                    pass_sample_count,
+                                    pass_color_formats,
+                                    pass_depth_format,
+                                )
+                                .map(|entry| {
+                                    let ptr_bits = (std::sync::Arc::as_ptr(&entry.last_used_frame)
+                                        as usize as u64)
+                                        & 0x00ff_ffff_ffff_ffff;
+                                    (
+                                        entry.pipeline.get_bind_group_layout(slot),
+                                        (1u64 << 56) | ptr_bits,
+                                    )
+                                })
+                            });
+                        if let Some((layout, owner_tag)) = resolved_layout_and_owner {
                             if let Some(idx) = self.get_or_create_frame_bg_slot(
                                 owner_tag,
                                 slot,
@@ -3017,6 +3639,20 @@ impl WgpuKernelExecutor {
                             }
                         }
                     }
+                }
+            } else if sop == PHYS_SET_VB && slen >= 4 {
+                let raw_slot = phys_cmds[scan + 1];
+                if (raw_slot & 0x7fff_ffff) == 0 {
+                    let is_buf = (raw_slot & 0x8000_0000) != 0;
+                    let mid = phys_cmds[scan + 2];
+                    scan_vb0_split_mesh = if !is_buf
+                        && !self.meshes.external_vb.contains_key(&mid)
+                        && self.meshes.vertex_streams.contains_key(&mid)
+                    {
+                        Some(mid)
+                    } else {
+                        None
+                    };
                 }
             } else if sop == PHYS_DRAW_FULLSCREEN && slen >= 3 {
                 scan_pso_cmd = None;

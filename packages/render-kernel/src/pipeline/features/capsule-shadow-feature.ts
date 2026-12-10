@@ -4,9 +4,10 @@
 
 import { CAPSULE_SHADOW_WGSL } from '@forgeax/engine-shader';
 import type { KernelAssetApi } from '../../contract.js';
+import { TEXTURE_FORMAT_RGBA32_FLOAT, TEXTURE_FORMAT_RGBA32_UINT } from '../../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
 import type { KernelRenderFeature, KernelRenderFeatureStage } from '../../graph/types.js';
-import type { BindingSetId, BufferId, ShaderProgramId } from '../../handles.js';
+import type { BindingSetId, BufferId, ShaderProgramId, TextureId } from '../../handles.js';
 import { kernelMat4Invert } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 
@@ -16,6 +17,10 @@ export const CAPSULE_SHADOW_TILE_SIZE = 16;
 export const CAPSULE_SHADOW_MAX_PER_TILE = 32;
 export const CAPSULE_SHADOW_TILE_INDEX_CAPACITY = 65536;
 export const CAPSULE_SHADOW_TILE_COUNT_BITS = 6;
+/** Row width (in texels) of the Route B `capsules` (`rgba32float`) and `capsuleTiles` (`rgba32uint`) textures. */
+export const CAPSULE_SHADOW_TEXTURE_WIDTH = 256;
+export const CAPSULE_SHADOW_ROUTE_B_CAPSULES_FORMAT: GPUTextureFormat = 'rgba32float';
+export const CAPSULE_SHADOW_ROUTE_B_TILES_FORMAT: GPUTextureFormat = 'rgba32uint';
 
 const MAX_REACH = 8;
 const MIN_LIGHT_SIN = 0.25;
@@ -24,6 +29,8 @@ const MAX_CONE = Math.PI / 6;
 
 const GPU_BUFFER_USAGE_STORAGE = 0x0080;
 const GPU_BUFFER_USAGE_COPY_DST = 0x0008;
+const GPU_TEX_USAGE_COPY_DST = 0x02;
+const GPU_TEX_USAGE_TEXTURE_BINDING = 0x04;
 
 export interface CapsuleShadowRuntimeInput {
   readonly active: boolean;
@@ -52,13 +59,64 @@ export interface CapsuleShadowKernelFeatureOptions {
   readonly enabled?: boolean | undefined;
   /** Use uniform-buffer fallback without storage buffers (required for WebGL2). */
   readonly useUniformFallback?: boolean | undefined;
+  /** Whether backend supports `texture_depth_multisampled_2d` (defaults to `!useUniformFallback`). */
+  readonly supportsMsaaDepth?: boolean | undefined;
+  /** When true, suppresses legacy post-opaque Forward HDR color multiplication because Route B consumes capsules pre-opaque. */
+  readonly routeBConsumed?: boolean | undefined;
+}
+
+export interface CapsuleShadowRouteBTextureExtent {
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface CapsuleShadowRouteBPackResult {
+  readonly width: number;
+  readonly capsuleRows: number;
+  readonly tileRows: number;
+  readonly capsuleFloats: Float32Array;
+  readonly tileWordsU32: Uint32Array;
+  readonly capsuleBytes: Uint8Array;
+  readonly tileBytes: Uint8Array;
+  readonly coneHalfAngle: number;
+  readonly tilesX: number;
+  readonly tilesY: number;
+  readonly stats: CapsuleShadowBinningStats;
+}
+
+export interface CapsuleShadowRouteBPrepared {
+  readonly active: boolean;
+  readonly capsulesTextureId: TextureId;
+  readonly capsuleTilesTextureId: TextureId;
+  readonly width: number;
+  readonly capsuleHeight: number;
+  readonly tileHeight: number;
+  readonly coneHalfAngle: number;
+  readonly tilesX: number;
+  readonly tilesY: number;
+  readonly stats: CapsuleShadowBinningStats;
+}
+
+export interface CapsuleShadowRouteBProducer {
+  /** Bins active world capsules into 16x16 screen tiles and uploads `rgba32float` + `rgba32uint` textures for Route B `forward-contact-shadow`. */
+  prepareRouteBTextures(
+    frame: KernelStandardPipelineFrame,
+    width: number,
+    height: number,
+  ): Result<CapsuleShadowRouteBPrepared, KernelError>;
+  /** Returns true when capsule shadows are enabled and have active capsules for pre-opaque Route B shading. */
+  isRouteBActive(): boolean;
+  /** Marks whether Route B (`forward-screen-data`) consumes capsules pre-opaque, suppressing legacy post-opaque HDR multiplication. */
+  setRouteBConsumed(consumed: boolean): void;
+  isRouteBConsumed(): boolean;
 }
 
 const CAPSULE_SHADOW_FALLBACK_MAX_CAPSULES = 64;
 
-export interface CapsuleShadowKernelFeatureHandle {
+export interface CapsuleShadowKernelFeatureHandle extends CapsuleShadowRouteBProducer {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
   setParams(params: CapsuleShadowRuntimeInput): void;
+  getRuntimeInput(): CapsuleShadowRuntimeInput;
   getLastStats(): CapsuleShadowBinningStats;
   setEnabled(enabled: boolean): void;
   /** Reclaims oversized tile buffer & scratch memory (wired into `trimPoolTextures()`). */
@@ -227,6 +285,93 @@ export function capsuleTileTableWords(width: number, height: number): number {
       Math.max(1, Math.ceil(height / CAPSULE_SHADOW_TILE_SIZE)) +
     CAPSULE_SHADOW_TILE_INDEX_CAPACITY
   );
+}
+
+/** 2D `rgba32float` extent for Route B `forward-capsules` (2 texels per capsule, 256 texels per row). */
+export function computeCapsuleShadowTextureExtent(
+  enabled: boolean,
+): CapsuleShadowRouteBTextureExtent {
+  const width = enabled ? CAPSULE_SHADOW_TEXTURE_WIDTH : 1;
+  const height = enabled
+    ? Math.max(1, Math.ceil((CAPSULE_SHADOW_MAX_FRAME_CAPSULES * 2) / width))
+    : 1;
+  return { width, height };
+}
+
+/** 2D `rgba32uint` extent for Route B `forward-capsule-tiles` (4 u32 words per texel, 256 texels per row). */
+export function computeCapsuleShadowTileTextureExtent(
+  targetWidth: number,
+  targetHeight: number,
+  enabled: boolean,
+): CapsuleShadowRouteBTextureExtent {
+  const width = enabled ? CAPSULE_SHADOW_TEXTURE_WIDTH : 1;
+  const height = enabled
+    ? Math.max(1, Math.ceil(capsuleTileTableWords(targetWidth, targetHeight) / (width * 4)))
+    : 1;
+  return { width, height };
+}
+
+/**
+ * Packs a `CapsuleShadowBinResult` into row-major `rgba32float` capsule texels
+ * (2 texels/capsule: `(start.xyz, radius)` and `(end.xyz, reach)`) and `rgba32uint`
+ * 16x16 tile-table texels (4 u32 words/texel) for Route B `forward-contact-shadow`.
+ */
+export function packCapsuleShadowRouteBTextures(
+  binned: CapsuleShadowBinResult,
+  capsuleStaging?: Float32Array,
+  tileStaging?: Uint32Array,
+): CapsuleShadowRouteBPackResult {
+  const width = CAPSULE_SHADOW_TEXTURE_WIDTH;
+  const floatsPerRow = width * 4;
+  const keptFloats = binned.stats.capsuleCount * CAPSULE_SHADOW_WORLD_STRIDE;
+  const capsuleRows = Math.max(1, Math.ceil(keptFloats / floatsPerRow));
+  const tileRows = Math.max(1, Math.ceil(binned.tileWords / floatsPerRow));
+  const neededCapFloats = capsuleRows * floatsPerRow;
+  const neededTileWords = tileRows * floatsPerRow;
+
+  const capsuleFloats =
+    capsuleStaging !== undefined && capsuleStaging.length >= neededCapFloats
+      ? capsuleStaging.subarray(0, neededCapFloats)
+      : new Float32Array(neededCapFloats);
+  const tileWordsU32 =
+    tileStaging !== undefined && tileStaging.length >= neededTileWords
+      ? tileStaging.subarray(0, neededTileWords)
+      : new Uint32Array(neededTileWords);
+
+  if (keptFloats > 0) {
+    capsuleFloats.set(binned.sortedCapsules.subarray(0, keptFloats), 0);
+  }
+  if (keptFloats < neededCapFloats) {
+    capsuleFloats.fill(0, keptFloats, neededCapFloats);
+  }
+  if (binned.tileWords > 0) {
+    tileWordsU32.set(binned.tilesU32.subarray(0, binned.tileWords), 0);
+  }
+  if (binned.tileWords < neededTileWords) {
+    tileWordsU32.fill(0, binned.tileWords, neededTileWords);
+  }
+
+  return {
+    width,
+    capsuleRows,
+    tileRows,
+    capsuleFloats,
+    tileWordsU32,
+    capsuleBytes: new Uint8Array(
+      capsuleFloats.buffer,
+      capsuleFloats.byteOffset,
+      capsuleFloats.byteLength,
+    ),
+    tileBytes: new Uint8Array(
+      tileWordsU32.buffer,
+      tileWordsU32.byteOffset,
+      tileWordsU32.byteLength,
+    ),
+    coneHalfAngle: binned.coneHalfAngle,
+    tilesX: binned.tilesX,
+    tilesY: binned.tilesY,
+    stats: binned.stats,
+  };
 }
 
 /**
@@ -649,6 +794,117 @@ export class CapsuleShadowTileBinner {
   }
 }
 
+interface RouteBTextureState {
+  capsulesTexture: TextureId | undefined;
+  capsuleTilesTexture: TextureId | undefined;
+  capsuleWidth: number;
+  capsuleHeight: number;
+  tileHeight: number;
+  capsuleStaging: Float32Array;
+  tileStaging: Uint32Array;
+  uploadScratch: Uint8Array;
+}
+
+function uploadRouteBTextureRows(
+  assets: KernelAssetApi,
+  state: RouteBTextureState,
+  textureId: TextureId,
+  format: typeof TEXTURE_FORMAT_RGBA32_FLOAT | typeof TEXTURE_FORMAT_RGBA32_UINT,
+  width: number,
+  texHeight: number,
+  rows: number,
+  bytes: Uint8Array,
+  label: string,
+): Result<void, KernelError> {
+  if (assets.writeTextureRegion !== undefined) {
+    return assets.writeTextureRegion(
+      textureId,
+      bytes,
+      { bytesPerRow: width * 16, rowsPerImage: rows },
+      { x: 0, y: 0, z: 0 },
+      { width, height: rows, depthOrArrayLayers: 1 },
+    );
+  }
+  let fullBytes = bytes;
+  if (rows !== texHeight) {
+    const neededBytes = width * texHeight * 16;
+    if (state.uploadScratch.byteLength < neededBytes) {
+      state.uploadScratch = new Uint8Array(neededBytes);
+    }
+    const padded = state.uploadScratch.subarray(0, neededBytes);
+    padded.set(bytes, 0);
+    padded.fill(0, bytes.byteLength);
+    fullBytes = padded;
+  }
+  const updated = assets.createTexture(
+    {
+      width,
+      height: texHeight,
+      format,
+      usage: GPU_TEX_USAGE_COPY_DST | GPU_TEX_USAGE_TEXTURE_BINDING,
+      updateTextureId: textureId,
+      label,
+    },
+    fullBytes,
+  );
+  return updated.ok ? ok(undefined) : updated;
+}
+
+function ensureRouteBCapsuleTextures(
+  assets: KernelAssetApi,
+  state: RouteBTextureState,
+  name: string,
+  targetWidth: number,
+  targetHeight: number,
+): Result<void, KernelError> {
+  const capExtent = computeCapsuleShadowTextureExtent(true);
+  const tileExtent = computeCapsuleShadowTileTextureExtent(targetWidth, targetHeight, true);
+  if (state.capsulesTexture === undefined) {
+    const capRes = assets.createTexture(
+      {
+        width: capExtent.width,
+        height: capExtent.height,
+        format: TEXTURE_FORMAT_RGBA32_FLOAT,
+        usage: GPU_TEX_USAGE_COPY_DST | GPU_TEX_USAGE_TEXTURE_BINDING,
+        label: `${name}.route-b-capsules`,
+      },
+      new Uint8Array(capExtent.width * capExtent.height * 16),
+    );
+    if (!capRes.ok) return capRes;
+    state.capsulesTexture = capRes.value;
+    state.capsuleWidth = capExtent.width;
+    state.capsuleHeight = capExtent.height;
+  }
+  if (state.capsuleTilesTexture === undefined || state.tileHeight < tileExtent.height) {
+    const nextHeight = Math.max(tileExtent.height, state.tileHeight * 2);
+    const tileRes = assets.createTexture(
+      {
+        width: tileExtent.width,
+        height: nextHeight,
+        format: TEXTURE_FORMAT_RGBA32_UINT,
+        usage: GPU_TEX_USAGE_COPY_DST | GPU_TEX_USAGE_TEXTURE_BINDING,
+        label: `${name}.route-b-capsule-tiles`,
+      },
+      new Uint8Array(tileExtent.width * nextHeight * 16),
+    );
+    if (!tileRes.ok) return tileRes;
+    if (state.capsuleTilesTexture !== undefined) {
+      assets.destroyTexture(state.capsuleTilesTexture);
+    }
+    state.capsuleTilesTexture = tileRes.value;
+    state.tileHeight = nextHeight;
+  }
+  const neededCapFloats = state.capsuleWidth * state.capsuleHeight * 4;
+  if (state.capsuleStaging.length < neededCapFloats) {
+    state.capsuleStaging = new Float32Array(neededCapFloats);
+  }
+  const neededTileWords = state.capsuleWidth * state.tileHeight * 4;
+  if (state.tileStaging.length < neededTileWords) {
+    state.tileStaging = new Uint32Array(neededTileWords);
+  }
+  return ok(undefined);
+}
+
 export function createCapsuleShadowKernelFeature(
   assets: KernelAssetApi,
   options: CapsuleShadowKernelFeatureOptions = {},
@@ -657,10 +913,13 @@ export function createCapsuleShadowKernelFeature(
   const stage: KernelRenderFeatureStage = options.stage ?? 'after-opaque';
   const hdrFormat: GPUTextureFormat = options.hdrFormat ?? 'rgba16float';
   const useUniformFallback = options.useUniformFallback === true;
+  const allowMsaaDepth = options.supportsMsaaDepth ?? !useUniformFallback;
   let enabled = options.enabled ?? true;
+  let routeBConsumed = options.routeBConsumed === true;
 
   let shader1x: ShaderProgramId | undefined;
   let shaderMsaa: ShaderProgramId | undefined;
+  let msaaAttempted = false;
   let shaderFallback: ShaderProgramId | undefined;
   let capsuleBuffer: BufferId | undefined;
   let tileBuffer: BufferId | undefined;
@@ -688,17 +947,6 @@ export function createCapsuleShadowKernelFeature(
     });
     if (!shader1xRes.ok) return shader1xRes;
     shader1x = shader1xRes.value;
-
-    const shaderMsaaRes = assets.registerShaderProgram({
-      code: buildCapsuleShadowWgsl(true),
-      vertexEntryPoint: 'vs_main',
-      fragmentEntryPoint: 'fs_main',
-      layoutFamilyId: 0,
-      colorFormats: [hdrFormat],
-      label: `${name}.shader-msaa`,
-    });
-    if (!shaderMsaaRes.ok) return shaderMsaaRes;
-    shaderMsaa = shaderMsaaRes.value;
 
     const capBufferBytes = CAPSULE_SHADOW_MAX_FRAME_CAPSULES * CAPSULE_SHADOW_WORLD_STRIDE * 4;
     const capBufRes = assets.createBuffer(
@@ -746,6 +994,33 @@ export function createCapsuleShadowKernelFeature(
   const invVpScratch = new Float32Array(16);
   const baselineTileWords = 16384 + CAPSULE_SHADOW_TILE_INDEX_CAPACITY;
   const binner = new CapsuleShadowTileBinner(tileBufferCapacityWords);
+  const routeBState: RouteBTextureState = {
+    capsulesTexture: undefined,
+    capsuleTilesTexture: undefined,
+    capsuleWidth: CAPSULE_SHADOW_TEXTURE_WIDTH,
+    capsuleHeight: 0,
+    tileHeight: 0,
+    capsuleStaging: new Float32Array(0),
+    tileStaging: new Uint32Array(0),
+    uploadScratch: new Uint8Array(0),
+  };
+
+  const resolveMsaaShader = (): ShaderProgramId | undefined => {
+    if (!allowMsaaDepth || useUniformFallback) return shader1x;
+    if (!msaaAttempted) {
+      msaaAttempted = true;
+      const shaderMsaaRes = assets.registerShaderProgram({
+        code: buildCapsuleShadowWgsl(true),
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        colorFormats: [hdrFormat],
+        label: `${name}.shader-msaa`,
+      });
+      if (shaderMsaaRes.ok) shaderMsaa = shaderMsaaRes.value;
+    }
+    return shaderMsaa ?? shader1x;
+  };
 
   const ensureTileBufferCapacity = (neededWords: number): void => {
     if (useUniformFallback || tileBuffer === undefined) return;
@@ -784,6 +1059,14 @@ export function createCapsuleShadowKernelFeature(
       return enabled;
     },
     install(builder, targets) {
+      // Suppress legacy post-opaque Forward HDR multiplication when Route B consumes capsules pre-opaque.
+      if (
+        routeBConsumed ||
+        targets.extras?.forwardScreenData !== undefined ||
+        targets.extras?.forwardScreenSurface !== undefined
+      ) {
+        return ok(undefined);
+      }
       const prepassDepth = targets.extras?.['prepass-depth'] ?? targets.extras?.['opaque-depth'];
       const sourceDepth = prepassDepth ?? targets.sceneDepth;
       if (sourceDepth === undefined) return ok(undefined);
@@ -800,6 +1083,7 @@ export function createCapsuleShadowKernelFeature(
 
       let bgId = 0;
       const passRes = builder.addRasterPass('capsule-shadow', {
+        when: () => enabled && !routeBConsumed,
         reads: [srcColor, depthView],
         colorAttachments: [
           {
@@ -902,7 +1186,10 @@ export function createCapsuleShadowKernelFeature(
             }
             return;
           }
-          const shader = !usesPrepassDepth && frame.sampleCount === 4 ? shaderMsaa : shader1x;
+          const shader =
+            !usesPrepassDepth && frame.sampleCount === 4 && allowMsaaDepth
+              ? resolveMsaaShader()
+              : shader1x;
           if (shader !== undefined) {
             pass.drawFullscreen(shader, bgId as BindingSetId);
           }
@@ -914,10 +1201,77 @@ export function createCapsuleShadowKernelFeature(
     },
   };
 
+  const prepareRouteBTextures = (
+    frame: KernelStandardPipelineFrame,
+    width: number,
+    height: number,
+  ): Result<CapsuleShadowRouteBPrepared, KernelError> => {
+    const ensured = ensureRouteBCapsuleTextures(assets, routeBState, name, width, height);
+    if (!ensured.ok) return ensured;
+    const isActive = enabled && params.active && params.capsuleCount > 0;
+    const binned = binner.bin(
+      params.capsules,
+      isActive ? params.capsuleCount : 0,
+      params.lightDirection,
+      params.lightAngularRadius ?? 0,
+      frame.camera.position,
+      frame.camera.viewProj,
+      width,
+      height,
+    );
+    lastStats = binned.stats;
+    const packed = packCapsuleShadowRouteBTextures(
+      binned,
+      routeBState.capsuleStaging,
+      routeBState.tileStaging,
+    );
+    const capId = routeBState.capsulesTexture as TextureId;
+    const tileId = routeBState.capsuleTilesTexture as TextureId;
+    const capUp = uploadRouteBTextureRows(
+      assets,
+      routeBState,
+      capId,
+      TEXTURE_FORMAT_RGBA32_FLOAT,
+      packed.width,
+      routeBState.capsuleHeight,
+      packed.capsuleRows,
+      packed.capsuleBytes,
+      `${name}.route-b-capsules`,
+    );
+    if (!capUp.ok) return capUp;
+    const tileUp = uploadRouteBTextureRows(
+      assets,
+      routeBState,
+      tileId,
+      TEXTURE_FORMAT_RGBA32_UINT,
+      packed.width,
+      routeBState.tileHeight,
+      packed.tileRows,
+      packed.tileBytes,
+      `${name}.route-b-capsule-tiles`,
+    );
+    if (!tileUp.ok) return tileUp;
+    return ok({
+      active: isActive && binned.stats.capsuleCount > 0,
+      capsulesTextureId: capId,
+      capsuleTilesTextureId: tileId,
+      width: packed.width,
+      capsuleHeight: routeBState.capsuleHeight,
+      tileHeight: routeBState.tileHeight,
+      coneHalfAngle: isActive && binned.stats.capsuleCount > 0 ? packed.coneHalfAngle : 0,
+      tilesX: packed.tilesX,
+      tilesY: packed.tilesY,
+      stats: packed.stats,
+    });
+  };
+
   return ok({
     feature,
     setParams(next) {
       params = next;
+    },
+    getRuntimeInput() {
+      return params;
     },
     getLastStats() {
       return lastStats;
@@ -925,8 +1279,23 @@ export function createCapsuleShadowKernelFeature(
     setEnabled(next) {
       enabled = next;
     },
+    isRouteBActive() {
+      return enabled && params.active && params.capsuleCount > 0;
+    },
+    setRouteBConsumed(consumed) {
+      routeBConsumed = consumed;
+    },
+    isRouteBConsumed() {
+      return routeBConsumed;
+    },
+    prepareRouteBTextures,
     trim() {
       binner.trimToBaseline(baselineTileWords);
+      if (routeBState.capsuleStaging.length > 0 && !routeBConsumed) {
+        routeBState.capsuleStaging = new Float32Array(0);
+        routeBState.tileStaging = new Uint32Array(0);
+        routeBState.uploadScratch = new Uint8Array(0);
+      }
       if (
         !useUniformFallback &&
         tileBuffer !== undefined &&
@@ -950,6 +1319,14 @@ export function createCapsuleShadowKernelFeature(
     dispose() {
       if (capsuleBuffer !== undefined) assets.destroyBuffer(capsuleBuffer);
       if (tileBuffer !== undefined) assets.destroyBuffer(tileBuffer);
+      if (routeBState.capsulesTexture !== undefined) {
+        assets.destroyTexture(routeBState.capsulesTexture);
+        routeBState.capsulesTexture = undefined;
+      }
+      if (routeBState.capsuleTilesTexture !== undefined) {
+        assets.destroyTexture(routeBState.capsuleTilesTexture);
+        routeBState.capsuleTilesTexture = undefined;
+      }
       if (shader1x !== undefined) assets.destroyShaderProgram(shader1x);
       if (shaderMsaa !== undefined) assets.destroyShaderProgram(shaderMsaa);
       if (shaderFallback !== undefined) assets.destroyShaderProgram(shaderFallback);

@@ -104,12 +104,22 @@ function createMockHost(outputFormat: GPUTextureFormat = 'rgba8unorm'): {
         setSunDirection(dir) {
           state.sunDirections.push(dir);
         },
+        setParams(params) {
+          if (params.sunDirection !== undefined) {
+            state.sunDirections.push(params.sunDirection);
+          }
+        },
+        setCloudShadowSource() {},
         dispose() {},
       });
     },
     enableGtao(options) {
       state.gtaoOpts = options;
-      return ok({ feature: dummyFeature('kernel.gtao'), dispose() {} });
+      return ok({
+        feature: dummyFeature('kernel.gtao'),
+        setParams() {},
+        dispose() {},
+      });
     },
     enableSsr(options) {
       state.ssrOpts = options;
@@ -125,6 +135,8 @@ function createMockHost(outputFormat: GPUTextureFormat = 'rgba8unorm'): {
         setBlendFactor(blend) {
           state.taaBlends.push(blend);
         },
+        setSceneVelocityProvider() {},
+        getLastResetReason: () => undefined,
         dispose() {},
       });
     },

@@ -55,6 +55,9 @@ import {
 } from '../textures/canvas-texture';
 import { renderTextureSourceKey } from '../textures/source-token';
 import {
+  type CustomSamplerParamBinding,
+  type CustomSurfaceResolution,
+  type CustomTextureParamBinding,
   EcsCustomSurfaceSync,
   type MaterialArtifactLike,
   type ShaderSourceProviderLike,
@@ -1732,6 +1735,61 @@ function readHtmlVideoRgbaSync(source: unknown): DecodedVideoPixels | undefined 
   }
 }
 
+const EMPTY_CUSTOM_SURFACE_FIELDS: Partial<KernelStandardMaterialInput> = Object.freeze({});
+const EMPTY_TEXTURE_PARAM_BINDINGS: readonly CustomTextureParamBinding[] = Object.freeze([]);
+const EMPTY_SAMPLER_PARAM_BINDINGS: readonly CustomSamplerParamBinding[] = Object.freeze([]);
+
+function assembleCustomSurfaceMaterialFields(
+  customSurface: CustomSurfaceResolution,
+  flags: ReturnType<typeof resolveMaterialRenderFlags>,
+  isMedium: boolean,
+  requiresBackdrop: boolean,
+  customBindings: readonly KernelStandardMaterialCustomBinding[] | undefined,
+): Partial<KernelStandardMaterialInput> {
+  const out: {
+    customShaderKey: KernelResourceKey;
+    customShadowShaderKey?: KernelResourceKey;
+    customDepthPrepassShaderKey?: KernelResourceKey;
+    customScreenShadowShaderKey?: KernelResourceKey;
+    customDeferredGbufferShaderKey?: KernelResourceKey;
+    extraParams: Float32Array;
+    skinned?: boolean;
+    transparent?: boolean;
+    alphaMode?: 'blend';
+    noBlending?: boolean;
+    depthWrite?: boolean;
+    queue?: number;
+    customBindings?: readonly KernelStandardMaterialCustomBinding[];
+  } = {
+    customShaderKey: customSurface.customShaderKey,
+    extraParams: customSurface.extraParams,
+  };
+  if (customSurface.customShadowShaderKey !== undefined) {
+    out.customShadowShaderKey = customSurface.customShadowShaderKey;
+  }
+  if (customSurface.customDepthPrepassShaderKey !== undefined) {
+    out.customDepthPrepassShaderKey = customSurface.customDepthPrepassShaderKey;
+  }
+  if (customSurface.customScreenShadowShaderKey !== undefined) {
+    out.customScreenShadowShaderKey = customSurface.customScreenShadowShaderKey;
+  }
+  if (customSurface.customDeferredGbufferShaderKey !== undefined) {
+    out.customDeferredGbufferShaderKey = customSurface.customDeferredGbufferShaderKey;
+  }
+  if (customSurface.skinned === true) out.skinned = true;
+  if (isMedium || requiresBackdrop) {
+    out.transparent = true;
+    out.alphaMode = 'blend';
+    out.noBlending = false;
+    if (isMedium) out.depthWrite = true;
+    out.queue = Math.max(flags.queue ?? 0, RenderQueue.Transparent + 2);
+  } else if (customSurface.preserveAuthoredAlpha === true && !flags.transparent) {
+    out.noBlending = true;
+  }
+  if (customBindings !== undefined) out.customBindings = customBindings;
+  return out;
+}
+
 export class EcsAssetSync {
   private readonly source: KernelSceneSource;
   private readonly customSurfaceSync = new EcsCustomSurfaceSync();
@@ -2684,6 +2742,52 @@ export class EcsAssetSync {
     return h === undefined ? undefined : this.ensureSamplerHandle(registry, h);
   }
 
+  private resolveCustomSurfaceBindings(
+    key: number,
+    values: Readonly<Record<string, MaterialValue | null | undefined>>,
+    registry: AssetRegistryLike,
+    customSurface: CustomSurfaceResolution,
+    isMedium: boolean,
+  ): readonly KernelStandardMaterialCustomBinding[] | undefined {
+    let bindings: KernelStandardMaterialCustomBinding[] | undefined;
+    for (const p of customSurface.customTextureParams ?? EMPTY_TEXTURE_PARAM_BINDINGS) {
+      const texKey = this.resolveMaterialTexture(registry, values[p.name], key);
+      const entry: {
+        binding: number;
+        kind: 'texture';
+        textureKey?: KernelResourceKey;
+        cubeView?: boolean;
+      } = { binding: p.binding, kind: 'texture' };
+      if (texKey !== undefined) entry.textureKey = texKey;
+      if (p.cubeView === true) entry.cubeView = true;
+      bindings ??= [];
+      bindings.push(entry);
+    }
+    for (const p of customSurface.customSamplerParams ?? EMPTY_SAMPLER_PARAM_BINDINGS) {
+      const smpHandle = extractSamplerHandle(values[p.name]);
+      const entry: {
+        binding: number;
+        kind: 'sampler';
+        samplerKey?: KernelResourceKey;
+      } = { binding: p.binding, kind: 'sampler' };
+      if (smpHandle !== undefined) {
+        const smpKey = this.ensureSamplerHandle(registry, smpHandle);
+        if (smpKey !== undefined) entry.samplerKey = smpKey;
+      }
+      bindings ??= [];
+      bindings.push(entry);
+    }
+    if (
+      isMedium &&
+      this.mediumCustomBindings !== undefined &&
+      this.mediumCustomBindings.length > 0
+    ) {
+      if (bindings === undefined) return this.mediumCustomBindings;
+      for (const b of this.mediumCustomBindings) bindings.push(b);
+    }
+    return bindings;
+  }
+
   private resolveCustomSurfaceExtraFields(
     key: number,
     values: Readonly<Record<string, MaterialValue | null | undefined>>,
@@ -2715,29 +2819,24 @@ export class EcsAssetSync {
       this.backdropCustomMaterials.delete(key);
       this.singleLayerMediumMaterials.delete(key);
       this.mediumSurfaceArtifacts.delete(key);
-      return {};
+      return EMPTY_CUSTOM_SURFACE_FIELDS;
     }
-    const requiresBackdrop =
-      'requiresSceneBackdrop' in customSurface && customSurface.requiresSceneBackdrop === true;
+    const requiresBackdrop = customSurface.requiresSceneBackdrop === true;
     if (requiresBackdrop) this.backdropCustomMaterials.add(key);
     else this.backdropCustomMaterials.delete(key);
-    const isMedium =
-      'isSingleLayerMedium' in customSurface && customSurface.isSingleLayerMedium === true;
+    const isMedium = customSurface.isSingleLayerMedium === true;
     if (isMedium) this.singleLayerMediumMaterials.add(key);
     else {
       this.singleLayerMediumMaterials.delete(key);
       this.mediumSurfaceArtifacts.delete(key);
     }
 
-    const compiledWgsl = 'compiledWgsl' in customSurface ? customSurface.compiledWgsl : undefined;
-    const surfaceModuleName =
-      'surfaceModule' in customSurface ? customSurface.surfaceModule : undefined;
-    if (compiledWgsl !== undefined && proj?.specializationKey !== undefined) {
+    if (customSurface.compiledWgsl !== undefined && proj?.specializationKey !== undefined) {
       const artifact = this.registerCompiledSurfaceArtifact(
         registry,
-        compiledWgsl,
+        customSurface.compiledWgsl,
         proj.specializationKey,
-        surfaceModuleName ?? asset.surface?.module ?? 'surface',
+        customSurface.surfaceModule ?? asset.surface?.module ?? 'surface',
         isMedium,
       );
       if (isMedium && artifact !== undefined) {
@@ -2746,69 +2845,20 @@ export class EcsAssetSync {
       }
     }
 
-    const customTextureBindings =
-      'customTextureParams' in customSurface && customSurface.customTextureParams !== undefined
-        ? customSurface.customTextureParams.map((p) => {
-            const texKey = this.resolveMaterialTexture(registry, values[p.name], key);
-            return {
-              binding: p.binding,
-              kind: 'texture' as const,
-              ...(texKey === undefined ? {} : { textureKey: texKey }),
-              ...(p.cubeView === true ? { cubeView: true } : {}),
-            };
-          })
-        : [];
-    const customSamplerBindings =
-      'customSamplerParams' in customSurface && customSurface.customSamplerParams !== undefined
-        ? customSurface.customSamplerParams.map((p) => {
-            const smpHandle = extractSamplerHandle(values[p.name]);
-            const smpKey =
-              smpHandle === undefined ? undefined : this.ensureSamplerHandle(registry, smpHandle);
-            return {
-              binding: p.binding,
-              kind: 'sampler' as const,
-              ...(smpKey === undefined ? {} : { samplerKey: smpKey }),
-            };
-          })
-        : [];
-    const extraMediumBindings =
-      isMedium && this.mediumCustomBindings !== undefined ? this.mediumCustomBindings : [];
-    const mergedCustomBindings =
-      customTextureBindings.length > 0 ||
-      customSamplerBindings.length > 0 ||
-      extraMediumBindings.length > 0
-        ? [...customTextureBindings, ...customSamplerBindings, ...extraMediumBindings]
-        : undefined;
-    const blendOverride = isMedium
-      ? { transparent: true, alphaMode: 'blend' as const, noBlending: false, depthWrite: true }
-      : requiresBackdrop
-        ? { transparent: true, alphaMode: 'blend' as const, noBlending: false }
-        : customSurface.preserveAuthoredAlpha === true && !flags.transparent
-          ? { noBlending: true }
-          : {};
-    return {
-      customShaderKey: customSurface.customShaderKey,
-      ...('customShadowShaderKey' in customSurface &&
-      customSurface.customShadowShaderKey !== undefined
-        ? { customShadowShaderKey: customSurface.customShadowShaderKey }
-        : {}),
-      ...('customDepthPrepassShaderKey' in customSurface &&
-      customSurface.customDepthPrepassShaderKey !== undefined
-        ? { customDepthPrepassShaderKey: customSurface.customDepthPrepassShaderKey }
-        : {}),
-      ...('customScreenShadowShaderKey' in customSurface &&
-      customSurface.customScreenShadowShaderKey !== undefined
-        ? { customScreenShadowShaderKey: customSurface.customScreenShadowShaderKey }
-        : {}),
-      ...('customDeferredGbufferShaderKey' in customSurface &&
-      customSurface.customDeferredGbufferShaderKey !== undefined
-        ? { customDeferredGbufferShaderKey: customSurface.customDeferredGbufferShaderKey }
-        : {}),
-      extraParams: customSurface.extraParams,
-      ...(customSurface.skinned === true ? { skinned: true } : {}),
-      ...blendOverride,
-      ...(mergedCustomBindings === undefined ? {} : { customBindings: mergedCustomBindings }),
-    };
+    const customBindings = this.resolveCustomSurfaceBindings(
+      key,
+      values,
+      registry,
+      customSurface,
+      isMedium,
+    );
+    return assembleCustomSurfaceMaterialFields(
+      customSurface,
+      flags,
+      isMedium,
+      requiresBackdrop,
+      customBindings,
+    );
   }
 
   private buildMaterialExtraFields(
@@ -2889,21 +2939,124 @@ export class EcsAssetSync {
     readonly transparent: boolean;
     readonly alphaMode: 'opaque' | 'mask' | 'blend';
     readonly alphaCutoff: number | undefined;
+    readonly premultipliedAlpha: boolean;
     readonly preserveAuthoredAlpha: boolean;
   } {
     const hasExplicitPasses =
       'passes' in asset && Array.isArray(asset.passes) && asset.passes.length > 0;
-    const isMasked = alphaModeNum === 1 || alphaCutoffVal > 0;
+    // Authoritative MaterialAsset.values.alphaMode encoding (`packages/render/src/materials.ts:514`):
+    //   0 = 'preserve' (keep coverage alpha, straight RGB)
+    //   1 = 'opaque' (force output alpha = 1.0, straight RGB)
+    //   2 = 'premultiplied' (keep coverage alpha, premultiply output RGB by alpha)
+    // Alpha masking is controlled solely by `alphaCutoff > 0`.
+    const isMasked = alphaCutoffVal > 0;
+    const premultipliedAlpha = alphaModeNum === 2;
     const transparent =
-      alphaModeNum === 2 ||
-      flagsTransparent ||
-      (!hasExplicitPasses && baseAlpha < 0.999) ||
-      isStencilOverlay;
+      flagsTransparent || (!hasExplicitPasses && baseAlpha < 0.999) || isStencilOverlay;
     return {
       transparent,
       alphaMode: isMasked ? 'mask' : transparent ? 'blend' : 'opaque',
       alphaCutoff: isMasked ? alphaCutoffVal : undefined,
-      preserveAuthoredAlpha: !transparent && !isMasked && hasExplicitPasses && baseAlpha < 0.999,
+      premultipliedAlpha,
+      preserveAuthoredAlpha:
+        alphaModeNum !== 1 && !transparent && !isMasked && hasExplicitPasses && baseAlpha < 0.999,
+    };
+  }
+
+  private isTransmissionBackPass(
+    asset: MaterialAsset,
+    passIndex: number,
+    transmissive: boolean,
+  ): boolean {
+    if (!transmissive) return false;
+    const passTagLightMode = (
+      ('passes' in asset && Array.isArray(asset.passes)
+        ? asset.passes[passIndex]?.renderState?.tags
+        : undefined) as Readonly<Record<string, unknown>> | undefined
+    )?.LightMode;
+    return passTagLightMode === 'TransmissionBack';
+  }
+
+  private sampleMaterialScalarMap(
+    registry: AssetRegistryLike,
+    val: MaterialValue | null | undefined,
+    channel: number,
+  ): number | undefined {
+    if (val === null || val === undefined || typeof val !== 'object' || !('texture' in val)) {
+      return undefined;
+    }
+    const texHandle = (val as { readonly texture?: unknown }).texture;
+    if (texHandle === undefined || texHandle === null) return undefined;
+    const texAsset = readSnapshotAsset<Record<string, unknown>>(registry, texHandle as AssetHandle);
+    if (texAsset === undefined || texAsset.kind !== 'texture') {
+      return undefined;
+    }
+    const data = texAsset.data;
+    if (data instanceof Uint8Array && data.length > channel) {
+      return (data[channel] ?? 255) / 255;
+    }
+    return undefined;
+  }
+
+  private buildMaterialBlendAndQueueFields(
+    flags: ReturnType<typeof resolveMaterialRenderFlags>,
+    alphaState: ReturnType<EcsAssetSync['classifyMaterialAlphaState']>,
+    transmissive: boolean,
+    isTransmissionBackPass: boolean,
+    isStencilOverlay: boolean,
+  ) {
+    const transmissiveQueue = isTransmissionBackPass
+      ? RenderQueue.Transparent + 1
+      : RenderQueue.Transparent + 2;
+    return {
+      ...(alphaState.preserveAuthoredAlpha ||
+      (transmissive && !alphaState.transparent) ||
+      (isStencilOverlay && !flags.transparent)
+        ? { noBlending: true }
+        : {}),
+      ...(transmissive
+        ? { queue: Math.max(flags.queue ?? 0, transmissiveQueue) }
+        : isStencilOverlay
+          ? { queue: Math.max(flags.queue ?? 0, RenderQueue.Transparent) }
+          : {}),
+      transparent: alphaState.transparent || transmissive,
+      alphaMode: alphaState.alphaMode,
+      alphaCutoff: alphaState.alphaCutoff,
+      ...(alphaState.premultipliedAlpha || flags.premultiplied ? { premultipliedAlpha: true } : {}),
+      ...(flags.premultiplied && !flags.additive ? { blendMode: 'premultiplied' as const } : {}),
+    };
+  }
+
+  private resolveMaterialDetailTextureFields(
+    values: Readonly<Record<string, MaterialValue | null | undefined>>,
+    resolveTex: (val: MaterialValue | null | undefined) => KernelResourceKey | undefined,
+  ) {
+    const normalKey = resolveTex(values.normalTexture);
+    const bumpKey = normalKey === undefined ? resolveTex(values.bumpTexture) : undefined;
+    const bumpScale = bumpKey !== undefined ? extractScalar(values.bumpScale, 1) : undefined;
+    const alphaKey = resolveTex(values.alphaTexture);
+    const usesVertexDispBinding =
+      extractScalar(values.displacementMode, 0) === 0 && values.displacementTexture !== undefined;
+    const rawOccKey = resolveTex(
+      values.occlusionTexture ??
+        (usesVertexDispBinding ? undefined : values.displacementTexture) ??
+        values.heightTexture ??
+        values.diffuseTransmissionTexture,
+    );
+    const useAlphaOnOcc = alphaKey !== undefined && rawOccKey === undefined;
+    return {
+      normalTextureKey: normalKey ?? bumpKey,
+      ...(bumpKey !== undefined ? { hasBumpMap: true, bumpScale } : {}),
+      occlusionTextureKey: rawOccKey ?? (useAlphaOnOcc ? alphaKey : undefined),
+      ...(useAlphaOnOcc
+        ? {
+            hasAlphaTexture: true,
+            alphaTextureChannel: Math.max(
+              0,
+              Math.min(3, Math.round(extractScalar(values.alphaChannel, 3))),
+            ),
+          }
+        : {}),
     };
   }
 
@@ -2917,12 +3070,15 @@ export class EcsAssetSync {
   ): KernelStandardMaterialInput {
     const values = normalizeMaterialValuesToLinear(asset);
     const flags = resolveMaterialRenderFlags(asset, passIndex);
+    const alphaModeNum = extractScalar(values.alphaMode, 0);
     const rawBaseColor = extractColor4(values.baseColor, [1, 1, 1, 1]);
-    const baseColor = unpremultiplyBaseColor(rawBaseColor, flags.premultiplied);
+    const baseColor = unpremultiplyBaseColor(
+      rawBaseColor,
+      flags.premultiplied && alphaModeNum !== 2,
+    );
     const emissiveRaw = extractColor3(values.emissive, [0, 0, 0]);
     const emissiveGain = extractScalar(values.emissiveIntensity, 1);
     const alphaCutoffVal = extractScalar(values.alphaCutoff, 0);
-    const alphaModeNum = extractScalar(values.alphaMode, 0);
     const resolveTex = (val: MaterialValue | null | undefined): KernelResourceKey | undefined =>
       this.resolveMaterialTexture(registry, val, key);
     const isStencilOverlay = passIndex === 0 ? this.recordMaterialStencil(key, asset) : false;
@@ -2938,46 +3094,16 @@ export class EcsAssetSync {
       values.metallicRoughnessTexture ?? values.roughnessTexture ?? values.metallicTexture;
     const physical = extractPhysicalMaterialFields(values);
     const transmissive = (physical.transmission ?? 0) > 0;
-    const passTagLightMode = (
-      ('passes' in asset && Array.isArray(asset.passes)
-        ? asset.passes[passIndex]?.renderState?.tags
-        : undefined) as Readonly<Record<string, unknown>> | undefined
-    )?.LightMode;
-    const isTransmissionBackPass = transmissive && passTagLightMode === 'TransmissionBack';
-    const sampleScalarMap = (
-      val: MaterialValue | null | undefined,
-      channel: number,
-    ): number | undefined => {
-      if (val === null || val === undefined || typeof val !== 'object' || !('texture' in val)) {
-        return undefined;
-      }
-      const texHandle = (val as { readonly texture?: unknown }).texture;
-      if (texHandle === undefined || texHandle === null) return undefined;
-      const texAsset = readSnapshotAsset<Record<string, unknown>>(
-        registry,
-        texHandle as AssetHandle,
-      );
-      if (texAsset === undefined || texAsset.kind !== 'texture') {
-        return undefined;
-      }
-      const data = texAsset.data;
-      if (data instanceof Uint8Array && data.length > channel) {
-        return (data[channel] ?? 255) / 255;
-      }
-      return undefined;
-    };
+    const isTransmissionBackPass = this.isTransmissionBackPass(asset, passIndex, transmissive);
     const transmissionTextureScale = transmissive
-      ? sampleScalarMap(values.transmissionTexture, 0)
+      ? this.sampleMaterialScalarMap(registry, values.transmissionTexture, 0)
       : undefined;
     const thicknessTextureScale = transmissive
-      ? sampleScalarMap(values.thicknessTexture, 1)
+      ? this.sampleMaterialScalarMap(registry, values.thicknessTexture, 1)
       : undefined;
     const extraState =
       (passIndex === 0 ? this.resolveExternalSlotOverride(asset, key) : undefined) ??
       this.buildMaterialExtraFields(key, values, flags, asset, registry, elapsedSeconds, passIndex);
-    const transmissiveQueue = isTransmissionBackPass
-      ? RenderQueue.Transparent + 1
-      : RenderQueue.Transparent + 2;
     return {
       key: resourceKey,
       baseColor,
@@ -2990,19 +3116,16 @@ export class EcsAssetSync {
       ],
       occlusionStrength: extractScalar(values.occlusionStrength, 1),
       ...buildMaterialRenderStateFields(flags),
-      ...(alphaState.preserveAuthoredAlpha ||
-      (transmissive && !alphaState.transparent) ||
-      (isStencilOverlay && !flags.transparent)
-        ? { noBlending: true }
+      ...(this.stencilMaterialRefs.has(key)
+        ? { stencilRef: this.stencilMaterialRefs.get(key) }
         : {}),
-      ...(transmissive
-        ? { queue: Math.max(flags.queue ?? 0, transmissiveQueue) }
-        : isStencilOverlay
-          ? { queue: Math.max(flags.queue ?? 0, RenderQueue.Transparent) }
-          : {}),
-      transparent: alphaState.transparent || transmissive,
-      alphaMode: alphaState.alphaMode,
-      alphaCutoff: alphaState.alphaCutoff,
+      ...this.buildMaterialBlendAndQueueFields(
+        flags,
+        alphaState,
+        transmissive,
+        isTransmissionBackPass,
+        isStencilOverlay,
+      ),
       flatShading: extractScalar(values.flatShading, 0) > 0.5,
       ...extractMaterialClippingFields(values),
       ...extraState,
@@ -3010,36 +3133,7 @@ export class EcsAssetSync {
       ...(transmissionTextureScale === undefined ? {} : { transmissionTextureScale }),
       ...(thicknessTextureScale === undefined ? {} : { thicknessTextureScale }),
       baseColorTextureKey: extraState.baseColorTextureKey ?? resolveTex(values.baseColorTexture),
-      ...(() => {
-        const normalKey = resolveTex(values.normalTexture);
-        const bumpKey = normalKey === undefined ? resolveTex(values.bumpTexture) : undefined;
-        const bumpScale = bumpKey !== undefined ? extractScalar(values.bumpScale, 1) : undefined;
-        const alphaKey = resolveTex(values.alphaTexture);
-        const usesVertexDispBinding =
-          extractScalar(values.displacementMode, 0) === 0 &&
-          values.displacementTexture !== undefined;
-        const rawOccKey = resolveTex(
-          values.occlusionTexture ??
-            (usesVertexDispBinding ? undefined : values.displacementTexture) ??
-            values.heightTexture ??
-            values.diffuseTransmissionTexture,
-        );
-        const useAlphaOnOcc = alphaKey !== undefined && rawOccKey === undefined;
-        return {
-          normalTextureKey: normalKey ?? bumpKey,
-          ...(bumpKey !== undefined ? { hasBumpMap: true, bumpScale } : {}),
-          occlusionTextureKey: rawOccKey ?? (useAlphaOnOcc ? alphaKey : undefined),
-          ...(useAlphaOnOcc
-            ? {
-                hasAlphaTexture: true,
-                alphaTextureChannel: Math.max(
-                  0,
-                  Math.min(3, Math.round(extractScalar(values.alphaChannel, 3))),
-                ),
-              }
-            : {}),
-        };
-      })(),
+      ...this.resolveMaterialDetailTextureFields(values, resolveTex),
       metallicRoughnessTextureKey: resolveTex(mrVal),
       emissiveTextureKey: resolveTex(values.emissiveTexture),
     };
@@ -3119,7 +3213,9 @@ export class EcsAssetSync {
       transparent,
       alphaMode: transparent ? 'blend' : 'opaque',
       depthWrite: flags.depthWrite ?? !transparent,
-      ...(flags.premultiplied ? { premultiplied: true } : {}),
+      ...(flags.premultiplied
+        ? { premultipliedAlpha: true, blendMode: 'premultiplied' as const }
+        : {}),
       ...(flags.noBlending === undefined ? {} : { noBlending: flags.noBlending }),
       ...(flags.queue === undefined ? {} : { queue: flags.queue }),
       fog: true,
@@ -3434,7 +3530,7 @@ export class EcsAssetSync {
     return {
       material: surfaceModule,
       specializationKey: artifactKey,
-      variantSet: templateIdentity,
+      variantSet: undefined,
       layoutIdentity: receipt.reflection.layoutIdentity,
       receiptIdentity: receipt.receiptIdentity,
       receiptGeneration: receipt.generation,

@@ -5,8 +5,13 @@
 // formats/samplers, and Points/Line/Sprite primitives.
 
 import {
+  applyTsrJitterToCamera,
   type BindingSetId,
   type CompiledKernelGraphInfo,
+  commitTemporalViewHistory,
+  createTemporalViewHistorySnapshot,
+  createTsrCameraJitterScratch,
+  evaluateTemporalViewResetReason,
   type FrameSubmitReceipt,
   gpuTextureFormatToCode,
   type KernelAssetApi,
@@ -21,11 +26,15 @@ import {
   KernelStandardSceneRenderer,
   type KernelStandardSceneStats,
   type RenderKernelExecutionTarget,
+  resolveRenderScaledExtent,
   type SamplerId,
+  type SceneVelocityKernelFeatureHandle,
   type ShaderProgramId,
   SURFACE_SWAPCHAIN_TARGET,
   type SurfaceId,
   TEXTURE_FORMAT_RGBA16_FLOAT,
+  type TemporalViewEvaluationInput,
+  type TemporalViewResetReason,
   type TextureId,
   type TextureOrTempId,
   type WasmWgpuKernelModule,
@@ -61,6 +70,7 @@ import {
   extractDirectFogInput,
 } from './direct-camera-env';
 import { DirectCompatibilityLedger, type DirectCompatibilityReport } from './direct-compat-ledger';
+import { DirectComposerAoController } from './direct-composer-ao';
 import { DirectFogNodeController } from './direct-fog-node';
 import {
   type DirectReflectorBaseLike,
@@ -86,8 +96,10 @@ import {
   type DirectSceneSyncOutput,
   ThreeDirectSceneSink,
 } from './direct-scene-sink';
+import { DirectSceneVelocityController } from './direct-scene-velocity';
 import type { DirectTslPostGraphPlan } from './direct-tsl-post-compiler';
 import { DirectTslPostController, TSL_POST_FEATURE_NAME } from './direct-tsl-post-controller';
+import { setSharedWgslBuilderDeviceFeatures } from './direct-tsl-wgsl-host';
 import { DirectVolumetricFogController } from './direct-volumetric-fog';
 
 export type {
@@ -271,10 +283,14 @@ export class ThreeDirectKernelHost {
   private assetCache: ThreeDirectAssetCache | undefined;
   private sceneSink: ThreeDirectSceneSink | undefined;
   private volumetricFog: DirectVolumetricFogController | undefined;
+  private sceneVelocity: DirectSceneVelocityController | undefined;
   private fogNodeCtrl: DirectFogNodeController | undefined;
   private fogNodeEnabled = false;
+  private composerAoCtrl: DirectComposerAoController | undefined;
+  private composerAoEnabled = false;
   private tslPost: DirectTslPostController | undefined;
   private tslPostFeatureEnabled = false;
+  private hasExternalFeatures = false;
   private hdrFormat: GPUTextureFormat = 'rgba16float';
   private outputFormat: GPUTextureFormat = 'rgba8unorm';
   private headless = true;
@@ -292,6 +308,12 @@ export class ThreeDirectKernelHost {
   private uncapturedErrorCleanup: (() => void) | undefined;
   private readonly liveTargetTextureIds = new Set<TextureId>();
   private readonly viewProjScratch = new Float32Array(16);
+  private readonly temporalJitterScratch = createTsrCameraJitterScratch();
+  private readonly temporalHistory = createTemporalViewHistorySnapshot();
+  private temporalJitterFrame = 0;
+  private temporalHistoryVersion = 0;
+  private temporalRenderScale = 1.0;
+  private lastTemporalResetReason: TemporalViewResetReason | undefined;
   private lastSyncStats: DirectSceneSyncOutput['stats'] | undefined;
   private nativeBackendNameValue: string | undefined;
   private nativeCompressionCaps:
@@ -576,6 +598,13 @@ export class ThreeDirectKernelHost {
       outputFormat = boot.outputFormat;
     } else {
       outputFormat = this.applyNativeTargetStats(target, headless, outputFormat);
+      const extDev = (target.assets as KernelAssetApi | undefined)?.nativeGpuDevice?.();
+      if (extDev !== undefined) {
+        this.ownedDeviceFeatures = new Set(extDev.features as ReadonlySet<string>);
+        setSharedWgslBuilderDeviceFeatures(this.ownedDeviceFeatures);
+      } else {
+        setSharedWgslBuilderDeviceFeatures(this.ownedDeviceFeatures);
+      }
     }
 
     const isNativeTarget =
@@ -624,10 +653,15 @@ export class ThreeDirectKernelHost {
       this.assetCache = assetCache;
       this.sceneSink = sceneSink;
     } catch (error) {
+      this.sceneVelocity?.dispose();
+      this.sceneVelocity = undefined;
       this.volumetricFog = undefined;
       this.fogNodeCtrl?.dispose();
       this.fogNodeCtrl = undefined;
       this.fogNodeEnabled = false;
+      this.composerAoCtrl?.dispose();
+      this.composerAoCtrl = undefined;
+      this.composerAoEnabled = false;
       this.tslPost?.dispose();
       this.tslPost = undefined;
       this.tslPostFeatureEnabled = false;
@@ -643,6 +677,17 @@ export class ThreeDirectKernelHost {
     for (const feature of this.options.features ?? []) {
       const regRes = renderer.registerFeature(feature);
       if (!regRes.ok) throw regRes.error;
+      this.hasExternalFeatures = true;
+    }
+    if (renderer.supportsScene4Bgl) {
+      const velCtrl = DirectSceneVelocityController.create(assetsApi, renderer.supportsCompute);
+      if (velCtrl !== undefined) {
+        const velReg = renderer.registerFeature(velCtrl.feature);
+        if (!velReg.ok) throw velReg.error;
+        renderer.setFeatureEnabled(velCtrl.featureName, false);
+        renderer.setMotionBlurVelocityViewProvider(() => velCtrl.getVelocityViewBytes());
+        this.sceneVelocity = velCtrl;
+      }
     }
     const volFog = DirectVolumetricFogController.create(
       assetsApi,
@@ -664,6 +709,16 @@ export class ThreeDirectKernelHost {
     if (!fnReg.ok) throw fnReg.error;
     this.fogNodeCtrl = fogNodeCtrl;
     this.fogNodeEnabled = false;
+    const composerAoCtrl = new DirectComposerAoController(
+      assetsApi,
+      this.hdrFormat,
+      renderer.supportsScene4Bgl,
+    );
+    const aoReg = renderer.registerFeature(composerAoCtrl.feature);
+    if (!aoReg.ok) throw aoReg.error;
+    renderer.setFeatureEnabled(composerAoCtrl.featureName, false);
+    this.composerAoCtrl = composerAoCtrl;
+    this.composerAoEnabled = false;
     const tslPost = new DirectTslPostController(
       assetsApi,
       this.hdrFormat,
@@ -710,6 +765,21 @@ export class ThreeDirectKernelHost {
       renderer.invalidateFeatureGraph();
     }
     return state.enabled;
+  }
+
+  private syncComposerAoFeature(
+    renderer: KernelStandardSceneRenderer,
+    ao: KernelStandardCameraInput['ao'] | undefined,
+    tslPostActive: boolean,
+    allowPostEffects: boolean,
+  ): void {
+    const ctrl = this.composerAoCtrl;
+    if (ctrl === undefined) return;
+    const state = ctrl.sync(!tslPostActive && allowPostEffects ? ao : undefined);
+    if (state.enabled !== this.composerAoEnabled || state.changed) {
+      this.composerAoEnabled = state.enabled;
+      renderer.setFeatureEnabled(ctrl.featureName, state.enabled);
+    }
   }
 
   private syncVolumetricFogFeature(
@@ -784,6 +854,8 @@ export class ThreeDirectKernelHost {
     const device = (kernel.assets as KernelAssetApi).nativeGpuDevice?.();
     this.gpuDevice = device;
     if (device === undefined) {
+      this.ownedDeviceFeatures = new Set();
+      setSharedWgslBuilderDeviceFeatures(undefined);
       // WebGL2 has no device object; the kernel reports the context's loss.
       void kernel.deviceLost?.then((info) => {
         this.deviceLostFlag = true;
@@ -798,6 +870,7 @@ export class ThreeDirectKernelHost {
       });
     } else {
       this.ownedDeviceFeatures = new Set(device.features as ReadonlySet<string>);
+      setSharedWgslBuilderDeviceFeatures(this.ownedDeviceFeatures);
       const info = (device as GPUDevice & { readonly adapterInfo?: GPUAdapterInfo }).adapterInfo;
       if (info !== undefined) {
         this.adapterInfo = {
@@ -823,10 +896,184 @@ export class ThreeDirectKernelHost {
     const renderer = this.requireRenderer();
     const res = renderer.registerFeature(feature);
     if (!res.ok) throw res.error;
+    this.hasExternalFeatures = true;
   }
 
   unregisterFeature(name: string): boolean {
     return this.requireRenderer().unregisterFeature(name);
+  }
+
+  /** Sets internal render scale (`[0.5, 1.0]`) used for TSR/TAA temporal camera jitter in direct mode. */
+  setTemporalRenderScale(scale: number): void {
+    const clamped = Math.max(0.5, Math.min(1.0, Number.isFinite(scale) ? scale : 1.0));
+    if (Math.abs(clamped - this.temporalRenderScale) > 1e-4) {
+      this.temporalRenderScale = clamped;
+    }
+  }
+
+  /** Invalidates accumulated temporal camera history and resets the Halton jitter phase. */
+  resetTemporalHistory(): void {
+    this.temporalHistoryVersion += 1;
+    this.temporalHistory.hasSubmitted = false;
+    this.temporalJitterFrame = 0;
+    this.lastTemporalResetReason = 'discontinuity';
+    this.sceneVelocity?.resetHistory();
+  }
+
+  getSceneVelocityHandle(): SceneVelocityKernelFeatureHandle | undefined {
+    return this.sceneVelocity?.handle;
+  }
+
+  /** Returns the most recently evaluated `TemporalViewResetReason` for direct-mode temporal rendering. */
+  getLastTemporalResetReason(): TemporalViewResetReason | undefined {
+    return this.lastTemporalResetReason;
+  }
+
+  /** Inspects active direct-mode temporal jitter & previous-frame unjittered view-projection state. */
+  getTemporalJitterState(): {
+    readonly mode: 'off' | 'taa' | 'tsr';
+    readonly frameIndex: number;
+    readonly renderScale: number;
+    readonly lastResetReason: TemporalViewResetReason | undefined;
+    readonly prevUnjitteredViewProj: Float32Array;
+    readonly hasSubmitted: boolean;
+  } {
+    const mode =
+      this.standardRenderer !== undefined
+        ? this.detectActiveTemporalMode(this.standardRenderer)
+        : 'off';
+    return {
+      mode,
+      frameIndex: this.temporalJitterFrame,
+      renderScale: this.temporalRenderScale,
+      lastResetReason: this.lastTemporalResetReason,
+      prevUnjitteredViewProj: this.temporalHistory.prevUnjitteredViewProj,
+      hasSubmitted: this.temporalHistory.hasSubmitted,
+    };
+  }
+
+  private syncDirectSceneVelocity(
+    renderer: KernelStandardSceneRenderer,
+    sink: ThreeDirectSceneSink,
+    passCtx: DirectRenderPassContext,
+    temporalMode: 'off' | 'taa' | 'tsr',
+    renderScale: number | undefined,
+    tslPostActive: boolean,
+    camInput: KernelStandardCameraInput,
+    userData: unknown,
+  ): void {
+    if (this.sceneVelocity === undefined) return;
+    const forceVel =
+      (userData as { readonly forceSceneVelocity?: boolean } | undefined)?.forceSceneVelocity ===
+      true;
+    const wantActive =
+      passCtx.kind === 'main' &&
+      passCtx.allowPostEffects &&
+      !tslPostActive &&
+      (temporalMode !== 'off' || camInput.motionBlur !== undefined || forceVel);
+    this.sceneVelocity.sync(
+      renderer,
+      wantActive,
+      temporalMode === 'tsr' && (renderScale ?? 1) < 0.999,
+      (out) => sink.collectVelocityCandidates?.(out),
+    );
+  }
+
+  private detectActiveTemporalMode(renderer: KernelStandardSceneRenderer): 'off' | 'taa' | 'tsr' {
+    if (!this.hasExternalFeatures) return 'off';
+    if (typeof (renderer as { listFeatures?: unknown }).listFeatures !== 'function') {
+      return 'off';
+    }
+    const features = renderer.listFeatures();
+    let taaEnabled = false;
+    for (let i = 0; i < features.length; i++) {
+      const f = features[i];
+      if (f === undefined || !f.enabled) continue;
+      if (
+        f.name === 'kernel.tsr' ||
+        (f.name.startsWith('kernel.tsr.') && !f.name.endsWith('.opaque'))
+      ) {
+        return 'tsr';
+      }
+      if (f.name === 'kernel.taa' || f.name.startsWith('kernel.taa.')) {
+        taaEnabled = true;
+      }
+    }
+    return taaEnabled ? 'taa' : 'off';
+  }
+
+  private applyDirectTemporalJitter(
+    camInput: KernelStandardCameraInput,
+    camera: Camera,
+    passCtx: DirectRenderPassContext,
+    temporalMode: 'off' | 'taa' | 'tsr',
+    tslPostActive: boolean,
+  ): {
+    readonly camera: KernelStandardCameraInput;
+    readonly evalInput: TemporalViewEvaluationInput | undefined;
+    readonly unjitteredViewProj: Float32Array | undefined;
+    readonly renderScale: number | undefined;
+  } {
+    if (
+      temporalMode === 'off' ||
+      tslPostActive ||
+      !passCtx.allowPostEffects ||
+      passCtx.kind !== 'main'
+    ) {
+      return {
+        camera: camInput,
+        evalInput: undefined,
+        unjitteredViewProj: undefined,
+        renderScale: undefined,
+      };
+    }
+    const scale = temporalMode === 'tsr' ? this.temporalRenderScale : 1.0;
+    const { width: internalW, height: internalH } = resolveRenderScaledExtent(
+      passCtx.width,
+      passCtx.height,
+      scale,
+    );
+    const camMeta = camera as Camera & {
+      readonly isOrthographicCamera?: boolean;
+      readonly near?: number;
+      readonly far?: number;
+    };
+    const isOrtho = camMeta.isOrthographicCamera === true;
+    const near =
+      typeof camMeta.near === 'number' && Number.isFinite(camMeta.near) ? camMeta.near : 0.1;
+    const far = typeof camMeta.far === 'number' ? camMeta.far : 1000;
+    const evalInput: TemporalViewEvaluationInput = {
+      viewId: camera.uuid || 'three-direct-default',
+      historyVersion: this.temporalHistoryVersion,
+      projection: isOrtho ? 'orthographic' : 'perspective',
+      near,
+      far,
+      width: internalW,
+      height: internalH,
+    };
+    this.lastTemporalResetReason = evaluateTemporalViewResetReason(evalInput, this.temporalHistory);
+    const jittered = applyTsrJitterToCamera(
+      camInput,
+      this.temporalJitterFrame,
+      internalW,
+      internalH,
+      scale,
+      temporalMode === 'tsr',
+      this.temporalJitterScratch,
+    );
+    // Attach camera temporal metadata in-place on the reusable scratch record (zero extra allocation).
+    const mutableOut = this.temporalJitterScratch.cameraOut;
+    mutableOut.viewHistoryKey = evalInput.viewId;
+    mutableOut.historyVersion = evalInput.historyVersion;
+    mutableOut.projection = evalInput.projection;
+    mutableOut.near = evalInput.near;
+    mutableOut.far = evalInput.far;
+    return {
+      camera: jittered,
+      evalInput,
+      unjitteredViewProj: this.temporalJitterScratch.unjitteredViewProj,
+      renderScale: scale < 0.999 ? scale : undefined,
+    };
   }
 
   private getAssets(): KernelAssetApi {
@@ -1411,6 +1658,29 @@ export class ThreeDirectKernelHost {
     return { capture, rawLayerMask };
   }
 
+  private resolveForwardPrepassOverride(
+    passCtx: DirectRenderPassContext,
+    finalCamInput: KernelStandardCameraInput,
+    options: DirectKernelRenderOptions,
+  ): { readonly forwardPrepass?: false } {
+    const hasVolFog =
+      passCtx.allowPostEffects &&
+      options.volumetricFog !== undefined &&
+      options.volumetricFog.length > 0;
+    const hasTslPost = passCtx.allowPostEffects && options.tslPostGraph !== undefined;
+    const needed =
+      hasTslPost ||
+      this.hasExternalFeatures ||
+      this.sceneVelocity?.isEnabled === true ||
+      this.composerAoEnabled ||
+      finalCamInput.ao?.enabled === true ||
+      finalCamInput.motionBlur !== undefined ||
+      this.fogNodeEnabled ||
+      hasVolFog ||
+      this.assetCache?.usedViewportDepthThisFrame === true;
+    return needed ? {} : { forwardPrepass: false };
+  }
+
   private buildExternalSceneFrameInput(
     passCtx: DirectRenderPassContext,
     finalCamInput: KernelStandardCameraInput,
@@ -1420,13 +1690,17 @@ export class ThreeDirectKernelHost {
     envFields: ReturnType<ThreeDirectKernelHost['resolveEnvironmentCube']>,
     options: DirectKernelRenderOptions,
     skipShadowRender: boolean,
+    renderScale?: number | undefined,
   ) {
     const outputFields = buildDirectPassOutputFields(passCtx);
     const tslPost = passCtx.allowPostEffects ? options.tslPostGraph : undefined;
     const mrtGBuffer = tslPost?.usesGBuffer === true;
+    const forwardPrepass = this.resolveForwardPrepassOverride(passCtx, finalCamInput, options);
     return {
       width: passCtx.width,
+      ...forwardPrepass,
       height: passCtx.height,
+      ...(renderScale === undefined ? {} : { renderScale }),
       camera: finalCamInput,
       skylight: sync.skylight,
       ...(fogInput === undefined ? {} : { fog: fogInput }),
@@ -1436,6 +1710,7 @@ export class ThreeDirectKernelHost {
       ...(sync.skipScene4BglDraw ? { skipScene4BglDraw: true } : {}),
       lights: sync.lights,
       hasTransparent: sync.hasTransparent,
+      unfoggedOpaque: sync.hasUnfoggedOpaque,
       skinnedObjectCount: sync.skinnedObjectCount,
       shadowCastersRevision: sync.shadowCastersRevision,
       ...(skipShadowRender ? { skipShadowRender: true } : {}),
@@ -1480,10 +1755,11 @@ export class ThreeDirectKernelHost {
       toneMapping: options.toneMapping,
       toneMappingExposure: options.toneMappingExposure,
       sampleCount: passCtx.effectiveSampleCount,
-      ao: tslPostActive ? undefined : options.ao,
+      ao: undefined,
       bloom: tslPostActive ? undefined : options.bloom,
       fxaa: tslPostActive ? false : options.fxaa,
       outputEffects: tslPostActive ? undefined : options.outputEffects,
+      motionBlur: tslPostActive ? undefined : options.motionBlur,
       isRenderTarget: passCtx.isOffscreen,
     });
   }
@@ -1507,17 +1783,24 @@ export class ThreeDirectKernelHost {
     return camInput;
   }
 
-  private applyCanvasCustomBlendAlpha(
+  private applyCanvasOutputPolicy(
     camInput: KernelStandardCameraInput,
     isOffscreen: boolean,
     hasCustomBlend: boolean | undefined,
+    hasAlphaReducingBlend: boolean | undefined,
   ): KernelStandardCameraInput {
-    if (isOffscreen || this.options.alpha === false || hasCustomBlend !== true) {
-      return camInput;
+    const outputDither = camInput.outputDither ?? false;
+    if (isOffscreen || this.options.alpha === false) {
+      return camInput.outputDither === outputDither ? camInput : { ...camInput, outputDither };
     }
+    const clearAlpha = camInput.clearColor?.[3] ?? 1.0;
+    const premul = clearAlpha < 0.999 || hasAlphaReducingBlend === true;
+    const propagate = premul || hasCustomBlend === true;
     return {
       ...camInput,
-      outputEffects: { ...camInput.outputEffects, propagateAlpha: true },
+      outputDither,
+      ...(premul ? { premultipliedAlpha: true } : {}),
+      ...(propagate ? { outputEffects: { ...camInput.outputEffects, propagateAlpha: true } } : {}),
     };
   }
 
@@ -1674,16 +1957,36 @@ export class ThreeDirectKernelHost {
     const sync = syncRes.value;
     let receipt: FrameSubmitReceipt;
     try {
-      const baseCamInput = this.applyCanvasCustomBlendAlpha(
+      const baseCamInput = this.applyCanvasOutputPolicy(
         this.applySyncCameraBuckets(camInput, options, sync),
         passCtx.isOffscreen,
         sync.hasCustomBlend,
+        sync.hasAlphaReducingBlend,
       );
-      const finalCamInput = this.withReflectorReceiverCullMask(
+      const unjitteredFinalCam = this.withReflectorReceiverCullMask(
         baseCamInput,
         renderer.supportsScene4Bgl,
         passCtx.kind,
         camera,
+      );
+      const temporalMode = this.detectActiveTemporalMode(renderer);
+      const temporalPlan = this.applyDirectTemporalJitter(
+        unjitteredFinalCam,
+        camera,
+        passCtx,
+        temporalMode,
+        tslPostActive,
+      );
+      const finalCamInput = temporalPlan.camera;
+      this.syncDirectSceneVelocity(
+        renderer,
+        sink,
+        passCtx,
+        temporalMode,
+        temporalPlan.renderScale,
+        tslPostActive,
+        finalCamInput,
+        options.userData,
       );
 
       const fogNodeActive = this.syncFogNodeFeature(
@@ -1702,6 +2005,7 @@ export class ThreeDirectKernelHost {
             suppressOffscreenFogNodeDiag ? undefined : this.compatLedger,
           );
       const bgFields = this.resolveSceneBackground(scene);
+      this.syncComposerAoFeature(renderer, options.ao, tslPostActive, passCtx.allowPostEffects);
       this.syncVolumetricFogFeature(
         renderer,
         passCtx.allowPostEffects ? options.volumetricFog : undefined,
@@ -1719,12 +2023,14 @@ export class ThreeDirectKernelHost {
         envFields,
         options,
         skipShadowRender,
+        temporalPlan.renderScale,
       );
       const submitRes = usePipelinedAsync
         ? renderer.submitExternalSceneFrameAsync(frameInput)
         : renderer.renderExternalSceneFrame(frameInput);
       if (!submitRes.ok) throw submitRes.error;
       receipt = submitRes.value;
+      this.commitDirectTemporalPlan(temporalPlan);
       this.finalizeShadowUpdates(skipShadowRender, sync);
     } catch (err) {
       if (usePipelinedAsync) renderer.flushStagedSceneDelta();
@@ -1733,6 +2039,21 @@ export class ThreeDirectKernelHost {
     this.recordSubmittedDisplay(passCtx, receipt.status);
     this.lastSyncStats = sync.stats;
     return { receipt, syncStats: sync.stats };
+  }
+
+  private commitDirectTemporalPlan(temporalPlan: {
+    readonly evalInput: TemporalViewEvaluationInput | undefined;
+    readonly unjitteredViewProj: Float32Array | undefined;
+  }): void {
+    if (temporalPlan.evalInput === undefined || temporalPlan.unjitteredViewProj === undefined) {
+      return;
+    }
+    commitTemporalViewHistory(
+      this.temporalHistory,
+      temporalPlan.evalInput,
+      temporalPlan.unjitteredViewProj,
+    );
+    this.temporalJitterFrame += 1;
   }
 
   private recordSubmittedDisplay(passCtx: DirectRenderPassContext, status: string): void {
@@ -2111,13 +2432,22 @@ export class ThreeDirectKernelHost {
     }
     this.liveTargetTextureIds.clear();
     this.liveRenderTargetCount = 0;
+    this.temporalHistory.hasSubmitted = false;
+    this.temporalJitterFrame = 0;
+    this.lastTemporalResetReason = undefined;
+    this.sceneVelocity?.dispose();
+    this.sceneVelocity = undefined;
     this.volumetricFog = undefined;
     this.fogNodeCtrl?.dispose();
     this.fogNodeCtrl = undefined;
     this.fogNodeEnabled = false;
+    this.composerAoCtrl?.dispose();
+    this.composerAoCtrl = undefined;
+    this.composerAoEnabled = false;
     this.clearPrimaryShadowProxy();
     this.tslPost = undefined;
     this.tslPostFeatureEnabled = false;
+    this.hasExternalFeatures = false;
     this.sceneSink?.dispose();
     this.assetCache?.dispose();
     this.standardRenderer?.dispose();

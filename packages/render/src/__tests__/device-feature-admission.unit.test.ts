@@ -29,11 +29,19 @@ describe('shared device feature admission', () => {
       limit !== undefined && limit > 8 ? limit : undefined,
     );
   });
-  it('admits available float32 HDR features without requesting legacy subsurface scratch', () => {
+  it('admits available float32 HDR & depth32float-stencil8 features only when advertised by the adapter', () => {
     const full = deriveDeviceFeatureAdmission(
-      adapter(['float32-filterable', 'float32-blendable', 'texture-formats-tier2'], {
-        maxComputeWorkgroupStorageSize: 65536,
-      }),
+      adapter(
+        [
+          'depth32float-stencil8',
+          'float32-filterable',
+          'float32-blendable',
+          'texture-formats-tier2',
+        ],
+        {
+          maxComputeWorkgroupStorageSize: 65536,
+        },
+      ),
     );
     expect(full.requiredFeatures).toEqual([
       'depth32float-stencil8',
@@ -45,10 +53,10 @@ describe('shared device feature admission', () => {
     const minimum = deriveDeviceFeatureAdmission(
       adapter([], { maxComputeWorkgroupStorageSize: 16384 }),
     );
-    expect(minimum.requiredFeatures).toEqual(['depth32float-stencil8']);
+    expect(minimum.requiredFeatures).toEqual([]);
     expect(minimum.requiredLimits).toBeUndefined();
     const partial = deriveDeviceFeatureAdmission(adapter(['float32-filterable']));
-    expect(partial.requiredFeatures).toEqual(['depth32float-stencil8', 'float32-filterable']);
+    expect(partial.requiredFeatures).toEqual(['float32-filterable']);
     expect(partial.requiredLimits).toBeUndefined();
   });
   it('admits visible-surface features only with the complete attachment capability', () => {
@@ -101,7 +109,11 @@ describe('shared device feature admission', () => {
   });
 
   it('admits supported timestamps for a late DRS component and omits unsupported features', () => {
-    const supported = adapter(['timestamp-query', 'texture-compression-bc']);
+    const supported = adapter([
+      'depth32float-stencil8',
+      'timestamp-query',
+      'texture-compression-bc',
+    ]);
     const available = deriveDeviceFeatureAdmission(supported);
     const unsupported = deriveDeviceFeatureAdmission(adapter(['texture-compression-bc']));
 
@@ -110,22 +122,19 @@ describe('shared device feature admission', () => {
       'texture-compression-bc',
       'timestamp-query',
     ]);
-    expect(unsupported.requiredFeatures).toEqual([
-      'depth32float-stencil8',
-      'texture-compression-bc',
-    ]);
+    expect(unsupported.requiredFeatures).toEqual(['texture-compression-bc']);
   });
 
   it('admits adapter-supported indirect-first-instance for two-phase GPU occlusion', () => {
     expect(
       deriveDeviceFeatureAdmission(adapter(['indirect-first-instance'])).requiredFeatures,
-    ).toEqual(['depth32float-stencil8', 'indirect-first-instance']);
+    ).toEqual(['indirect-first-instance']);
   });
 
   it('adds only adapter-supported timestamp-query once for either timing producer', () => {
     const result = deriveDeviceFeatureAdmission(adapter(['timestamp-query']));
 
-    expect(result.requiredFeatures).toEqual(['depth32float-stencil8', 'timestamp-query']);
+    expect(result.requiredFeatures).toEqual(['timestamp-query']);
   });
 
   it.each([
@@ -151,7 +160,7 @@ describe('shared device feature admission', () => {
         adapter([], { maxSampledTexturesPerShaderStage: limit as number }),
       ),
     ).toEqual({
-      requiredFeatures: ['depth32float-stencil8'],
+      requiredFeatures: [],
       ...(requested === undefined
         ? {}
         : { requiredLimits: { maxSampledTexturesPerShaderStage: requested } }),

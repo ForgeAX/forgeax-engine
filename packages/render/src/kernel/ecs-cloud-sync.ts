@@ -15,6 +15,7 @@ import {
 import {
   CLOUD_KERNEL_FEATURE,
   CLOUD_KERNEL_SHADOW_FEATURE,
+  type CloudKernelAtmosphereSources,
   type CloudKernelFeatureHandle,
   type CloudKernelInspection,
   type CloudKernelLayer,
@@ -40,6 +41,9 @@ export interface CloudSyncSun {
   readonly color: readonly [number, number, number];
   readonly intensity: number;
 }
+
+/** Optional pre-opaque atmosphere LUT textures forwarded to `CloudKernelLayer.atmosphereSources`. */
+export type CloudSyncAtmosphereSources = CloudKernelAtmosphereSources;
 
 export type CloudSyncIssue =
   /** The component or its cooked inputs failed the cloud extraction contract. */
@@ -168,8 +172,13 @@ export class EcsCloudSync {
     sun: CloudSyncSun,
     skyRadiance: readonly [number, number, number] | undefined,
     atmosphere?: AtmosphereOptics,
+    atmosphereSources?: CloudSyncAtmosphereSources | undefined,
   ): void {
-    const layer = this.resolveLayer(world, host, sun, skyRadiance, atmosphere);
+    const resolved = this.resolveLayer(world, host, sun, skyRadiance, atmosphere);
+    const layer =
+      resolved !== undefined && atmosphereSources !== undefined
+        ? { ...resolved, atmosphereSources }
+        : resolved;
     if (layer !== undefined && this.handle === undefined) {
       const created = host.enableCloudLayer();
       if (created.ok) this.handle = created.value;

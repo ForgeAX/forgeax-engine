@@ -28,6 +28,7 @@ export * from './pipeline/cluster-lighting.js';
 export * from './pipeline/csm-math.js';
 export * from './pipeline/deferred-visible-surface.js';
 export * from './pipeline/depth-pyramid.js';
+export { linearizeReverseZDepth } from './pipeline/depth-pyramid.js';
 export {
   float32ToHalf,
   halfToFloat32,
@@ -106,7 +107,6 @@ export {
   WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE,
   WGSL_KERNEL_BLOOM_BLUR_H,
   WGSL_KERNEL_BLOOM_BLUR_V,
-  WGSL_KERNEL_BLOOM_COMPOSITE,
   WGSL_KERNEL_BLOOM_EXTRACT_H,
   WGSL_KERNEL_DEBUG_LINES,
   WGSL_KERNEL_ENV_BACKGROUND,

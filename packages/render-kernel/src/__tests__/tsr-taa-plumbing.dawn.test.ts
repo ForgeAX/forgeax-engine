@@ -4,7 +4,131 @@ import {
   TSR_OPAQUE_WGSL,
 } from '@forgeax/engine-shader';
 import { describe, expect, it } from 'vitest';
+import { CMD_COPY_BUFFER, FrameRecorder } from '../command-stream.js';
+import type { KernelOwnedAssetApi, KernelShaderProgramDesc } from '../contract.js';
+import { ok } from '../errors.js';
+import { KernelRenderGraphBuilder } from '../graph/builder.js';
+import type {
+  KernelGraphBufferHandle,
+  KernelGraphTextureHandle,
+  MutableKernelPipelineTargets,
+} from '../graph/types.js';
+import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import { createTsrKernelFeature } from '../pipeline/features/tsr-feature.js';
+import type { KernelStandardPipelineFrame } from '../pipeline/types.js';
+
+interface DawnBufferEntry {
+  readonly id: BufferId;
+  readonly gpuBuf: GPUBuffer;
+  readonly label: string;
+  readonly usage: number;
+}
+
+function createDawnTsrMockAssets(device: GPUDevice) {
+  let nextId = 1;
+  const shaderLabels: string[] = [];
+  const gpuBuffers = new Map<number, DawnBufferEntry>();
+
+  const assets = new Proxy(
+    {},
+    {
+      get: (_target, prop) => {
+        if (prop === 'registerShaderProgram') {
+          return (desc?: KernelShaderProgramDesc) => {
+            if (desc?.label) shaderLabels.push(desc.label);
+            return ok(nextId++ as ShaderProgramId);
+          };
+        }
+        if (prop === 'createBuffer') {
+          return (
+            desc: { readonly size: number; readonly usage: number; readonly label?: string },
+            init?: Uint8Array,
+          ) => {
+            const id = nextId++ as BufferId;
+            const gpuBuf = device.createBuffer({
+              size: Math.max(16, desc.size),
+              usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+            });
+            if (init !== undefined && init.byteLength > 0) {
+              device.queue.writeBuffer(gpuBuf, 0, new Uint8Array(init));
+            }
+            gpuBuffers.set(id, { id, gpuBuf, label: desc.label ?? '', usage: desc.usage });
+            return ok(id);
+          };
+        }
+        if (prop === 'writeBuffer') {
+          return (id: BufferId, offset: number, data: Uint8Array) => {
+            const entry = gpuBuffers.get(id);
+            if (entry !== undefined) {
+              device.queue.writeBuffer(entry.gpuBuf, offset, new Uint8Array(data));
+            }
+            return ok(undefined);
+          };
+        }
+        if (prop === 'destroyBuffer') {
+          return (id: BufferId) => {
+            const entry = gpuBuffers.get(id);
+            if (entry !== undefined) {
+              entry.gpuBuf.destroy();
+              gpuBuffers.delete(id);
+            }
+            return ok(undefined);
+          };
+        }
+        if (prop === 'createTexture') return () => ok(nextId++ as TextureId);
+        if (prop === 'createSampler') return () => ok(nextId++ as SamplerId);
+        return () => ok(undefined);
+      },
+    },
+  ) as unknown as KernelOwnedAssetApi;
+
+  return { assets, shaderLabels, gpuBuffers };
+}
+
+function replayRecordedCopyBuffers(
+  words: Uint32Array,
+  enc: GPUCommandEncoder,
+  buffers: ReadonlyMap<number, GPUBuffer>,
+): number {
+  let copies = 0;
+  for (let cursor = 0; cursor < words.length; ) {
+    const hdr = words[cursor] as number;
+    const op = hdr & 0xffff;
+    const len = hdr >>> 16;
+    if (op === CMD_COPY_BUFFER) {
+      const src = buffers.get(words[cursor + 1] as number);
+      const srcOffset = words[cursor + 2] as number;
+      const dst = buffers.get(words[cursor + 3] as number);
+      const dstOffset = words[cursor + 4] as number;
+      const byteLength = words[cursor + 5] as number;
+      if (src !== undefined && dst !== undefined) {
+        enc.copyBufferToBuffer(src, srcOffset, dst, dstOffset, byteLength);
+        copies += 1;
+      }
+    }
+    cursor += len;
+  }
+  return copies;
+}
+
+async function readGpuFloat32Buffer(
+  device: GPUDevice,
+  src: GPUBuffer,
+  byteLength: number,
+  enc: GPUCommandEncoder,
+): Promise<Float32Array> {
+  const readback = device.createBuffer({
+    size: byteLength,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  enc.copyBufferToBuffer(src, 0, readback, 0, byteLength);
+  device.queue.submit([enc.finish()]);
+  await readback.mapAsync(GPUMapMode.READ);
+  const out = new Float32Array(readback.getMappedRange().slice(0));
+  readback.unmap();
+  readback.destroy();
+  return out;
+}
 
 describe('TSR & TAA GPU regression gates (A2, A3, A7)', () => {
   it('sanitizes IEEE NaN in tsrLinearToGcs on real Dawn GPU (A3)', async () => {
@@ -80,116 +204,183 @@ describe('TSR & TAA GPU regression gates (A2, A3, A7)', () => {
     readback.destroy();
   });
 
-  it('syncs GPU EyeAdaptationBuffer into TsrParams & falls back when invalid (A2)', async () => {
+  it('syncs GPU auto-exposure candidate into TsrParams via zero-compute addCopyBufferPass & falls back cleanly (A2)', async () => {
     const adapter = await navigator.gpu.requestAdapter();
     if (!adapter) throw new Error('Requires Dawn GPU adapter');
     const device = await adapter.requestDevice();
 
-    const sources = new Map<string, string>();
-    let nextId = 1;
-    const mockAssets = new Proxy(
-      {},
-      {
-        get: (_t, prop) => (desc?: { code?: string; label?: string }) => {
-          if (prop === 'registerShaderProgram' && desc?.label && desc?.code) {
-            sources.set(desc.label, desc.code);
-          }
-          return { ok: true, value: nextId++ };
+    const { assets, shaderLabels, gpuBuffers } = createDawnTsrMockAssets(device);
+    const aeCandidateId = 9001 as BufferId;
+    const aeBuf = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    const handle = createTsrKernelFeature(assets).unwrap();
+    try {
+      // Zero compute exposure-sync shaders may be registered (replaced by addCopyBufferPass).
+      expect(shaderLabels.some((label) => label.includes('syncTsrExposure'))).toBe(false);
+      expect(shaderLabels.some((label) => label.includes('syncOpaqueExposure'))).toBe(false);
+
+      const builder = new KernelRenderGraphBuilder<KernelStandardPipelineFrame>();
+      const sceneColor = builder.createTexture('scene-color', { format: 'rgba16float' }).unwrap();
+      const sceneDepth = builder.createTexture('scene-depth', { format: 'depth32float' }).unwrap();
+      const outputTarget = builder.importSurface('surface', { format: 'bgra8unorm' }).unwrap();
+      builder
+        .addRasterPass('opaque-scene', {
+          colorAttachments: [{ target: sceneColor, loadOp: 'clear', storeOp: 'store' }],
+          depthAttachment: { target: sceneDepth, loadOp: 'clear', storeOp: 'store', clearDepth: 0 },
+          encode() {},
+        })
+        .unwrap();
+      const extras: Record<string, KernelGraphTextureHandle> = {};
+      const extraBuffers: Record<string, KernelGraphBufferHandle> = {};
+      const extraBufferResolvers: Record<string, () => BufferId> = {};
+      const targets: MutableKernelPipelineTargets = {
+        sceneColor,
+        sceneDepth,
+        currentColor: sceneColor,
+        outputTarget,
+        extras,
+        extraBuffers,
+        extraBufferResolvers,
+        setCurrentColor(next) {
+          targets.currentColor = next;
         },
-      },
-    ) as unknown as Parameters<typeof createTsrKernelFeature>[0];
-    const handle = createTsrKernelFeature(mockAssets).unwrap();
-    handle.dispose();
+        setExtra(key, texHandle) {
+          extras[key] = texHandle;
+        },
+        setExtraBuffer(key, bufHandle, resolveId) {
+          extraBuffers[key] = bufHandle;
+          if (resolveId !== undefined) extraBufferResolvers[key] = resolveId;
+        },
+      };
+      const aeHandle = builder
+        .importBuffer('auto-exposure-candidate', () => aeCandidateId)
+        .unwrap();
+      targets.setExtraBuffer('auto-exposure-candidate', aeHandle, () => aeCandidateId);
+      handle.opaqueFeature.install(builder, targets).unwrap();
+      handle.feature.install(builder, targets).unwrap();
 
-    const syncTsrCode = sources.get('kernel.tsr.syncTsrExposure');
-    expect(syncTsrCode).toBeDefined();
+      const compiled = builder.compile({ surfaceSize: { width: 8, height: 8 } }).unwrap();
+      const passNames = compiled.inspect().passes.map((p) => p.name);
+      for (const expectedPass of [
+        'tsr-opaque-exposure-sync',
+        'tsr-exposure-sync-current',
+        'tsr-exposure-sync-previous',
+        'tsr-exposure-sync-previous-reset',
+        'tsr-exposure-sync-resurrection-0',
+        'tsr-exposure-sync-resurrection-1',
+        'tsr-exposure-history-shift',
+        'tsr-exposure-resurrection-store-0',
+        'tsr-exposure-resurrection-store-1',
+      ]) {
+        expect(passNames).toContain(expectedPass);
+      }
 
-    const eyeBuf = device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-    const paramsBuf = device.createBuffer({
-      size: 320,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
-    const histBuf = device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
-    const cfgBuf = device.createBuffer({
-      size: 16,
-      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-    });
-    const readback = device.createBuffer({
-      size: 320,
-      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-    });
+      const ident = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+      const findGpuBuf = (suffix: string) => {
+        for (const entry of gpuBuffers.values()) {
+          if (entry.label.endsWith(suffix)) return entry;
+        }
+        throw new Error(`Missing TSR GPU buffer ending with ${suffix}`);
+      };
 
-    const pipe = device.createComputePipeline({
-      layout: 'auto',
-      compute: {
-        module: device.createShaderModule({ code: syncTsrCode ?? '' }),
-        entryPoint: 'sync_tsr_exposure',
-      },
-    });
-    const bg = device.createBindGroup({
-      layout: pipe.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: eyeBuf } },
-        { binding: 1, resource: { buffer: paramsBuf } },
-        { binding: 2, resource: { buffer: histBuf } },
-        { binding: 3, resource: { buffer: cfgBuf } },
-      ],
-    });
+      const runFrame = async (
+        eyeCandidate: number,
+        autoExposure: { readonly mode: 'auto' | 'manual'; readonly fallback?: number } | undefined,
+        exposure: number,
+      ) => {
+        device.queue.writeBuffer(aeBuf, 0, new Float32Array([eyeCandidate, 0, 0.18, 1]));
+        const rec = new FrameRecorder();
+        compiled.record(rec, {
+          width: 8,
+          height: 8,
+          deltaSeconds: 1 / 60,
+          camera: {
+            viewProj: ident,
+            position: [0, 0, 5],
+            near: 0.1,
+            far: 100,
+            exposure,
+            ...(autoExposure !== undefined ? { autoExposure } : {}),
+          },
+        } as unknown as KernelStandardPipelineFrame);
+        const byId = new Map<number, GPUBuffer>([[aeCandidateId, aeBuf]]);
+        for (const entry of gpuBuffers.values()) byId.set(entry.id, entry.gpuBuf);
 
-    const runSync = async (
-      eye: [number, number, number, number],
-      flags: number,
-      fallback: number,
-    ) => {
-      device.queue.writeBuffer(eyeBuf, 0, new Float32Array(eye));
-      const cfgU32 = new Uint32Array(4);
-      const cfgF32 = new Float32Array(cfgU32.buffer);
-      cfgU32[0] = flags >>> 0;
-      cfgF32[1] = fallback;
-      device.queue.writeBuffer(cfgBuf, 0, cfgU32);
-      const enc = device.createCommandEncoder();
-      const pass = enc.beginComputePass();
-      pass.setPipeline(pipe);
-      pass.setBindGroup(0, bg);
-      pass.dispatchWorkgroups(1, 1, 1);
-      pass.end();
-      enc.copyBufferToBuffer(paramsBuf, 0, readback, 0, 320);
-      device.queue.submit([enc.finish()]);
-      await readback.mapAsync(GPUMapMode.READ);
-      const out = new Float32Array(readback.getMappedRange().slice(0));
-      readback.unmap();
-      return out;
-    };
+        const enc = device.createCommandEncoder();
+        const copyCount = replayRecordedCopyBuffers(rec.commandSlice, enc, byId);
+        const paramsEntry = findGpuBuf('.params');
+        const opaqueEntry = findGpuBuf('.opaque-params');
+        const histEntry = findGpuBuf('.exposure-history');
+        // Zero STORAGE flag: copy-buffer exposure sync stays 100% WebGPU & WebGL2 compatible.
+        expect(paramsEntry.usage & GPUBufferUsage.STORAGE).toBe(0);
+        expect(opaqueEntry.usage & GPUBufferUsage.STORAGE).toBe(0);
+        expect(histEntry.usage & GPUBufferUsage.STORAGE).toBe(0);
 
-    // Frame 0: eyeState invalid (y = 0) -> must fall back to fallbackExp = 2.5, store into hist[0] & res[0]
-    // flags: useEye(1) | historyValid(0) | hasRes(0) | resStoreDue(8) | readIdx(1<<4) | writeIdx(0<<5) | resSrc(0) | resStore(0)
-    const f0 = await runSync([0, 0, 0, 0], 1 | 8 | (1 << 4), 2.5);
-    expect(f0[22]).toBeCloseTo(2.5, 5);
-    expect(f0[23]).toBeCloseTo(2.5, 5);
+        const paramsRead = device.createBuffer({
+          size: 320,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        const opaqueRead = device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        enc.copyBufferToBuffer(paramsEntry.gpuBuf, 0, paramsRead, 0, 320);
+        enc.copyBufferToBuffer(opaqueEntry.gpuBuf, 0, opaqueRead, 0, 16);
+        device.queue.submit([enc.finish()]);
+        await Promise.all([
+          paramsRead.mapAsync(GPUMapMode.READ),
+          opaqueRead.mapAsync(GPUMapMode.READ),
+        ]);
+        const params = new Float32Array(paramsRead.getMappedRange().slice(0));
+        const opaque = new Float32Array(opaqueRead.getMappedRange().slice(0));
+        paramsRead.unmap();
+        opaqueRead.unmap();
+        paramsRead.destroy();
+        opaqueRead.destroy();
+        return { params, opaque, copyCount, histBuf: histEntry.gpuBuf };
+      };
 
-    // Frame 1: eyeState valid (x = 4.25, y = 1.0) -> flicker.z = 4.25, flicker.w = 2.5 (from hist[0]), res.y = 2.5 (from res[0])
-    // flags: useEye(1) | historyValid(2) | hasRes(4) | readIdx(0<<4) | writeIdx(1<<5) | resSrc(0<<6)
-    const f1 = await runSync([4.25, 1.0, 1.0, 2.5], 1 | 2 | 4 | (1 << 5), 2.5);
-    expect(f1[22]).toBeCloseTo(4.25, 5);
-    expect(f1[23]).toBeCloseTo(2.5, 5);
-    expect(f1[77]).toBeCloseTo(2.5, 5);
+      // Frame 0 (reset, auto exposure = 4.25): copies candidate -> flicker.z, flicker.w, opaque[0],
+      // exposureHistory[0] (prev), and exposureHistory[1] (resurrection slot 0).
+      const f0 = await runFrame(4.25, { mode: 'auto', fallback: 2.5 }, 1.0);
+      expect(f0.copyCount).toBe(5);
+      expect(f0.opaque[0]).toBeCloseTo(4.25, 5);
+      expect(f0.params[22]).toBeCloseTo(4.25, 5);
+      expect(f0.params[23]).toBeCloseTo(4.25, 5);
+      const hist0 = await readGpuFloat32Buffer(
+        device,
+        f0.histBuf,
+        16,
+        device.createCommandEncoder(),
+      );
+      expect(hist0[0]).toBeCloseTo(4.25, 5);
+      expect(hist0[1]).toBeCloseTo(4.25, 5);
 
-    // Frame 2: eyeState valid (x = 0.75, y = 1.0) -> flicker.z = 0.75, flicker.w = 4.25 (from hist[1])
-    const f2 = await runSync([0.75, 1.0, 1.0, 2.5], 1 | 2 | (1 << 4), 2.5);
-    expect(f2[22]).toBeCloseTo(0.75, 5);
-    expect(f2[23]).toBeCloseTo(4.25, 5);
+      // Frame 1 (valid history, auto exposure = 0.75): flicker.z = 0.75, flicker.w = 4.25 (from history[0]).
+      const f1 = await runFrame(0.75, { mode: 'auto', fallback: 2.5 }, 1.0);
+      expect(f1.opaque[0]).toBeCloseTo(0.75, 5);
+      expect(f1.params[22]).toBeCloseTo(0.75, 5);
+      expect(f1.params[23]).toBeCloseTo(4.25, 5);
 
-    eyeBuf.destroy();
-    paramsBuf.destroy();
-    histBuf.destroy();
-    cfgBuf.destroy();
-    readback.destroy();
+      // Frame 2 (resurrection slot 0 age == 2): flicker.z = 1.5, flicker.w = 0.75, resurrection.y = 4.25.
+      const f2 = await runFrame(1.5, { mode: 'auto', fallback: 2.5 }, 1.0);
+      expect(f2.opaque[0]).toBeCloseTo(1.5, 5);
+      expect(f2.params[22]).toBeCloseTo(1.5, 5);
+      expect(f2.params[23]).toBeCloseTo(0.75, 5);
+      expect(f2.params[77]).toBeCloseTo(4.25, 5);
+
+      // Frame 3 (manual fallback = 2.5): skips current AE copy, uses CPU fallback 2.5 while keeping prev GPU exposure 1.5.
+      const f3 = await runFrame(9.0, { mode: 'manual' }, 2.5);
+      expect(f3.opaque[0]).toBeCloseTo(2.5, 5);
+      expect(f3.params[22]).toBeCloseTo(2.5, 5);
+      expect(f3.params[23]).toBeCloseTo(1.5, 5);
+      expect(f3.params[77]).toBeCloseTo(4.25, 5);
+    } finally {
+      handle.dispose();
+      aeBuf.destroy();
+    }
   });
 
   it('preserves SCENE_VELOCITY_RESPONSIVE_BIT from fs_scene_velocity through rg32uint into sceneTemporalFromVelocity (A7)', async () => {

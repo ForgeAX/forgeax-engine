@@ -1365,7 +1365,6 @@ export class EcsCustomSurfaceSync {
     const res = source.registerCustomShader(SPRITE_LIT_SHADER_KEY, wgsl, {
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'fs_main',
-      blendMode: 'alpha',
       cullMode: 'none',
     });
     if (!res.ok) return undefined;
@@ -1530,8 +1529,10 @@ export class EcsCustomSurfaceSync {
       dynFields?.name === undefined
         ? ''
         : `${dynFields.name}:${(dynFields.fields ?? []).map((f) => `${f.name}@${f.type}`).join(',')}`;
+    const forwardExtras =
+      (source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !== false;
     const rawHash = hashWgslSource(rawWgsl);
-    const sig = `medium:${surfaceModule}|h:${rawHash}|df:${definesKey}|v:${isV2 ? 2 : 1}|s:${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|d:${dynSig}|tm:${Number(usesTime)}`;
+    const sig = `medium:${surfaceModule}|h:${rawHash}|df:${definesKey}|v:${isV2 ? 2 : 1}|s:${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|d:${dynSig}|tm:${Number(usesTime)}|fe:${Number(forwardExtras)}`;
     let shaderKey = this.compiledShaders.get(sig);
     if (shaderKey === undefined) {
       const cleaned = rewriteMaterialParamAccess(preprocessed);
@@ -1544,6 +1545,7 @@ export class EcsCustomSurfaceSync {
           timeExpr: timeSlot !== undefined ? `u_mat.extra[${timeSlot}].x` : '0.0',
           helperBodyWgsl,
           extraGroup1BindingsWgsl: extraTex?.wgsl,
+          forwardExtras,
         }),
       );
       const customMaterialLayout = [
@@ -1610,8 +1612,10 @@ export class EcsCustomSurfaceSync {
     const hasDeformVertex = /\bfn\s+deform_vertex\s*\(/.test(preprocessed);
     const timeSlot = usesTime ? slots.length : undefined;
     const extraVec4Count = Math.max(1, slots.length + (usesTime ? 1 : 0));
+    const forwardExtras =
+      (source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !== false;
     const rawHash = hashWgslSource(rawWgsl);
-    const sig = `${surfaceModule}|h:${rawHash}|d:${definesKey}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|tm:${Number(usesTime)}`;
+    const sig = `${surfaceModule}|h:${rawHash}|d:${definesKey}|${slots.map((s) => `${s.name}:${s.wgslType}`).join(',')}|t:${extraTex?.sig ?? ''}|tm:${Number(usesTime)}|fe:${Number(forwardExtras)}`;
     let shaderKey = this.compiledShaders.get(sig);
     if (shaderKey === undefined) {
       const cleaned = rewriteMaterialParamAccess(preprocessed);
@@ -1620,6 +1624,7 @@ export class EcsCustomSurfaceSync {
       const timeLet = `  let _fx_frame_time = ${timeExpr};\n`;
       const fullWgsl = buildKernel4BglCustomSurfaceWgsl({
         skinned: false,
+        forwardExtras,
         extraVec4Count,
         ...(extraTex === undefined ? {} : { extraGroup1BindingsWgsl: extraTex.wgsl }),
         helperWgsl,

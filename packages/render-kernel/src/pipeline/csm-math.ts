@@ -1,11 +1,32 @@
-// Rotation-invariant, texel/page-snapped Cascaded Shadow Map (CSM) fitting for standard WebGPU [0, 1] Z.
-// Mirrors Direct-RHI `packages/render/src/render-system-extract.ts` PSSM splits, bounding-sphere slice
-// fitting, 16-page texel snapping, and retained cascade hysteresis so camera motion produces zero shadow shimmer.
+// Rotation-invariant, texel/page-snapped Cascaded Shadow Map (CSM) fitting and Spot/Point
+// shadow projection helpers for Reverse-Z WebGPU [1, 0] depth (near -> 1.0, far -> 0.0).
+// Mirrors pre-deletion `9f09ae2490~1:packages/render/src/{render-system-extract,shadow-frustum,capture/cube-views}.ts`
+// PSSM splits, bounding-sphere slice fitting, 16-page texel snapping, 5-plane directional culling,
+// and retained cascade hysteresis so camera motion produces zero shadow shimmer.
 
-import { kernelMat4Invert, kernelMat4LookAt, kernelMat4Multiply, kernelMat4Ortho } from './math.js';
+import {
+  kernelMat4Invert,
+  kernelMat4LookAt,
+  kernelMat4Multiply,
+  kernelMat4OrthoReverseZ,
+  kernelMat4Perspective,
+} from './math.js';
 import type { KernelStandardCameraInput, KernelStandardLightInput } from './types.js';
 
 const DIRECTIONAL_SHADOW_PAGES = 16;
+
+/** WebGPU cubemap face basis `[+X, -X, +Y, -Y, +Z, -Z]` matching `9f09ae2490~1:capture/cube-views.ts`. */
+export const POINT_SHADOW_CUBE_FACES: readonly {
+  readonly direction: readonly [number, number, number];
+  readonly up: readonly [number, number, number];
+}[] = [
+  { direction: [1, 0, 0], up: [0, 1, 0] },
+  { direction: [-1, 0, 0], up: [0, 1, 0] },
+  { direction: [0, 1, 0], up: [0, 0, -1] },
+  { direction: [0, -1, 0], up: [0, 0, 1] },
+  { direction: [0, 0, 1], up: [0, 1, 0] },
+  { direction: [0, 0, -1], up: [0, 1, 0] },
+];
 
 export interface CsmSliceSphere {
   cx: number;
@@ -176,11 +197,12 @@ function retainedCascadeCovers(
   const ry = sphere.radius * sy;
   const rz = sphere.radius * sz;
   const reachZ = casterReach * sz;
+  // Reverse-Z ortho: near (upstream +casterReach) -> 1.0, far (downstream) -> 0.0.
   return (
     Math.abs(cx) + rx <= guard &&
     Math.abs(cy) + ry <= guard &&
-    cz - rz - reachZ >= 0.002 &&
-    cz + rz <= 0.998
+    cz - rz >= 0.002 &&
+    cz + rz + reachZ <= 0.998
   );
 }
 
@@ -220,8 +242,8 @@ function fitSnappedCascadeMatrix(
   const minZ = snappedZ - half;
   const nearZ = snappedZ + half + casterReach;
 
-  // Standard WebGPU [0, 1] Z ortho: z_view = +nearZ -> ndc_z = 0, z_view = +minZ -> ndc_z = 1.
-  kernelMat4Ortho(
+  // Reverse-Z WebGPU [1, 0] ortho: z_view = +nearZ -> ndc_z = 1.0, z_view = +minZ -> ndc_z = 0.0.
+  kernelMat4OrthoReverseZ(
     snappedX - half,
     snappedX + half,
     snappedY - half,
@@ -233,7 +255,9 @@ function fitSnappedCascadeMatrix(
   kernelMat4Multiply(scratch.ortho, lv, scratch.candidateVp);
 
   const retMat = retained.matrices[c] as Float32Array;
-  if (sameLight && retainedCascadeCovers(retMat, scratch.candidateVp, sp, mapSize, casterReach)) {
+  const useRetained =
+    sameLight && retainedCascadeCovers(retMat, scratch.candidateVp, sp, mapSize, casterReach);
+  if (useRetained) {
     vpOut.set(retMat, 0);
   } else {
     vpOut.set(scratch.candidateVp, 0);
@@ -243,18 +267,11 @@ function fitSnappedCascadeMatrix(
   }
 
   // Five-plane directional shadow cull matrix: shares exact L/R/T/B/Far planes with vpOut
-  // while extending the near plane far upstream so distant blockers are never frustum-culled
-  // (the caster vertex shader clamps z < 0 onto the shadow near plane).
-  const cullNearZ = nearZ + Math.max(1e5, 1000 * scratch.fullSphere.radius);
-  const retLeft = -(1 + readMat(vpOut, 12)) / Math.max(readMat(vpOut, 0), 1e-6);
-  const retHalfW = 1 / Math.max(readMat(vpOut, 0), 1e-6);
-  const retBottom = -(1 + readMat(vpOut, 13)) / Math.max(readMat(vpOut, 5), 1e-6);
-  const retHalfH = 1 / Math.max(readMat(vpOut, 5), 1e-6);
-  // Extract exact L/R/T/B from snapped center or retained matrix directly in light-view space:
-  const useRetained =
-    sameLight && retainedCascadeCovers(retMat, scratch.candidateVp, sp, mapSize, casterReach);
+  // while extending the Reverse-Z near plane far upstream so distant blockers are never culled
+  // (the caster vertex shader clamps z > 1.0 onto the Reverse-Z near plane via pancaking).
+  const upstreamPad = Math.max(1e5, 1000 * scratch.fullSphere.radius);
   if (useRetained) {
-    // Recompute light-view bounds from retained matrix translation/scale:
+    // Recompute light-view bounds from retained Reverse-Z matrix (m10 = 1/dSpan, m14 = farV/dSpan).
     const sx = Math.hypot(readMat(vpOut, 0), readMat(vpOut, 4), readMat(vpOut, 8));
     const sy = Math.hypot(readMat(vpOut, 1), readMat(vpOut, 5), readMat(vpOut, 9));
     const sz = Math.hypot(readMat(vpOut, 2), readMat(vpOut, 6), readMat(vpOut, 10));
@@ -263,28 +280,24 @@ function fitSnappedCascadeMatrix(
     const cX = -readMat(vpOut, 12) * hW;
     const cY = -readMat(vpOut, 13) * hH;
     const dSpan = sz > 1e-6 ? 1 / sz : Math.max(1e-5, nearZ - minZ);
-    const farV = (1 - readMat(vpOut, 14)) * dSpan; // = -minZ
-    const nearV = -readMat(vpOut, 14) * dSpan; // = -nearZ
-    kernelMat4Ortho(
+    const farV = readMat(vpOut, 14) * dSpan; // = -minZ
+    const nearV = farV - dSpan; // = -nearZ
+    kernelMat4OrthoReverseZ(
       cX - hW,
       cX + hW,
       cY - hH,
       cY + hH,
-      nearV - Math.max(1e5, 1000 * scratch.fullSphere.radius),
+      nearV - upstreamPad,
       farV,
       scratch.ortho,
     );
   } else {
-    void retLeft;
-    void retHalfW;
-    void retBottom;
-    void retHalfH;
-    kernelMat4Ortho(
+    kernelMat4OrthoReverseZ(
       snappedX - half,
       snappedX + half,
       snappedY - half,
       snappedY + half,
-      -cullNearZ,
+      -(nearZ + upstreamPad),
       -minZ,
       scratch.ortho,
     );
@@ -336,7 +349,7 @@ export function createTexelSnappedCsmScratch(): TexelSnappedCsmScratch {
 }
 
 /**
- * Computes texel/page-snapped cascade shadow VP matrices in standard WebGPU `[0, 1]` Z.
+ * Computes texel/page-snapped cascade shadow VP matrices in Reverse-Z WebGPU `[1, 0]` depth.
  * Returns `true` when camera-fitted texel-snapped cascades were written, or `false` if the
  * caller should fall back to target-centered orthographic cascades (no camera view matrix).
  */
@@ -472,18 +485,28 @@ export function computeFallbackTargetCascades(
   cascadeViewUboF32: readonly Float32Array[],
   orthoScratch: Float32Array,
   viewScratch: Float32Array,
+  tileDim?: number,
 ): void {
   const target = light.shadowTarget ?? [0, 0, 0];
   const baseDist = Math.max(2, light.shadowDistance ?? 24);
   const up: readonly [number, number, number] = Math.abs(dy) > 0.95 ? [0, 0, 1] : [0, 1, 0];
+  const mapSize = Math.max(64, (tileDim ?? light.shadowMapSize ?? 1024) | 0);
+  const near = 0.5;
+  const far = baseDist * 2.5;
+  const depthSpan = Math.max(1e-5, far - near);
   for (let c = 0; c < cascadeCount; c++) {
     cascadeLayerMasks[c] = (light.shadowLayerMask ?? 0xffff_ffff) >>> 0;
     const vpOut = cascadeVps[c] as Float32Array;
-    if (c === 0 && light.shadowViewProj !== undefined) {
-      vpOut.set(light.shadowViewProj.subarray(0, 16), 0);
+    const isExplicitVp = c === 0 && light.shadowViewProj !== undefined;
+    let worldUnitsPerTexel = 0;
+    let lightDepthSpan = 1;
+    if (isExplicitVp) {
+      vpOut.set((light.shadowViewProj as Float32Array).subarray(0, 16), 0);
     } else {
       const scale = cascadeCount === 1 ? 1 : (c + 1) / cascadeCount;
       const halfExtent = baseDist * 0.5 * scale;
+      worldUnitsPerTexel = (2 * halfExtent) / mapSize;
+      lightDepthSpan = depthSpan;
       const eye: [number, number, number] = [
         target[0] - dx * baseDist,
         target[1] - dy * baseDist,
@@ -492,13 +515,13 @@ export function computeFallbackTargetCascades(
       (cascadeCamPositions[c] as [number, number, number])[0] = eye[0];
       (cascadeCamPositions[c] as [number, number, number])[1] = eye[1];
       (cascadeCamPositions[c] as [number, number, number])[2] = eye[2];
-      kernelMat4Ortho(
+      kernelMat4OrthoReverseZ(
         -halfExtent,
         halfExtent,
         -halfExtent,
         halfExtent,
-        0.5,
-        baseDist * 2.5,
+        near,
+        far,
         orthoScratch,
       );
       kernelMat4LookAt(eye, target, up, viewScratch);
@@ -507,5 +530,147 @@ export function computeFallbackTargetCascades(
     const cUbo = cascadeViewUboF32[c] as Float32Array;
     cUbo.set(camera.viewProj, 0);
     cUbo.set(vpOut, 16);
+    cUbo[32] = worldUnitsPerTexel;
+    cUbo[33] = lightDepthSpan;
+    cUbo[34] = isExplicitVp ? 0 : 1;
+    cUbo[35] = light.shadowBiasMode === 'constant' ? 1 : 0;
+    cUbo[36] = -dx;
+    cUbo[37] = -dy;
+    cUbo[38] = -dz;
+    cUbo[39] = 0;
+  }
+}
+
+function writeNormalizedPlane(
+  out: Float32Array,
+  off: number,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+): void {
+  const len = Math.hypot(a, b, c);
+  if (len > 1e-12) {
+    const inv = 1 / len;
+    out[off] = a * inv;
+    out[off + 1] = b * inv;
+    out[off + 2] = c * inv;
+    out[off + 3] = d * inv;
+  } else {
+    out[off] = 0;
+    out[off + 1] = 0;
+    out[off + 2] = 0;
+    out[off + 3] = 1;
+  }
+}
+
+/**
+ * Extracts normalized frustum planes (`[nx, ny, nz, d]` x 6) from a Reverse-Z WebGPU (`[1, 0]`)
+ * shadow view-projection matrix. When `clampNear` is true (directional orthographic cascades),
+ * plane 5 (Reverse-Z near `z <= w`) is replaced with `(0, 0, 0, 1)` for 5-plane culling so
+ * upstream blockers behind the near plane are admitted for vertex pancaking
+ * (`9f09ae2490~1:packages/render/src/shadow-frustum.ts`).
+ */
+export function extractReverseZShadowFrustumPlanes(
+  vp: ArrayLike<number>,
+  out24: Float32Array,
+  clampNear = false,
+): Float32Array {
+  const m0 = vp[0] as number;
+  const m1 = vp[1] as number;
+  const m2 = vp[2] as number;
+  const m3 = vp[3] as number;
+  const m4 = vp[4] as number;
+  const m5 = vp[5] as number;
+  const m6 = vp[6] as number;
+  const m7 = vp[7] as number;
+  const m8 = vp[8] as number;
+  const m9 = vp[9] as number;
+  const m10 = vp[10] as number;
+  const m11 = vp[11] as number;
+  const m12 = vp[12] as number;
+  const m13 = vp[13] as number;
+  const m14 = vp[14] as number;
+  const m15 = vp[15] as number;
+
+  writeNormalizedPlane(out24, 0, m3 + m0, m7 + m4, m11 + m8, m15 + m12); // Left
+  writeNormalizedPlane(out24, 4, m3 - m0, m7 - m4, m11 - m8, m15 - m12); // Right
+  writeNormalizedPlane(out24, 8, m3 + m1, m7 + m5, m11 + m9, m15 + m13); // Bottom
+  writeNormalizedPlane(out24, 12, m3 - m1, m7 - m5, m11 - m9, m15 - m13); // Top
+  writeNormalizedPlane(out24, 16, m2, m6, m10, m14); // Far (Reverse-Z z >= 0)
+  if (clampNear) {
+    out24[20] = 0;
+    out24[21] = 0;
+    out24[22] = 0;
+    out24[23] = 1;
+  } else {
+    writeNormalizedPlane(out24, 20, m3 - m2, m7 - m6, m11 - m10, m15 - m14); // Near (Reverse-Z z <= w)
+  }
+  return out24;
+}
+
+/**
+ * Computes a Reverse-Z (`[near, far] -> [1.0, 0.0]`) perspective view-projection matrix for a
+ * SpotLight shadow layer into `outVp` without allocating when scratch buffers are provided.
+ */
+export function computeSpotShadowMatrixReverseZ(
+  position: readonly [number, number, number],
+  direction: readonly [number, number, number],
+  outerConeCos: number,
+  near: number,
+  far: number,
+  outVp: Float32Array,
+  viewScratch = new Float32Array(16),
+  projScratch = new Float32Array(16),
+): Float32Array {
+  const len = Math.hypot(direction[0], direction[1], direction[2]);
+  const dx = len > 1e-6 ? direction[0] / len : 0;
+  const dy = len > 1e-6 ? direction[1] / len : -1;
+  const dz = len > 1e-6 ? direction[2] / len : 0;
+  const safeNear = Math.max(1e-3, near);
+  const safeFar = Math.max(safeNear + 0.1, far);
+  const clampedCos = Math.max(0.01, Math.min(0.9999, outerConeCos));
+  const fovY = Math.max(0.02, Math.min(Math.PI * 0.98, 2 * Math.acos(clampedCos)));
+  const up: readonly [number, number, number] = Math.abs(dy) > 0.95 ? [0, 0, 1] : [0, 1, 0];
+  const target: readonly [number, number, number] = [
+    position[0] + dx,
+    position[1] + dy,
+    position[2] + dz,
+  ];
+  kernelMat4LookAt(position, target, up, viewScratch);
+  kernelMat4Perspective(fovY, 1.0, safeNear, safeFar, projScratch);
+  return kernelMat4Multiply(projScratch, viewScratch, outVp);
+}
+
+/**
+ * Computes the 6 Reverse-Z (`[near, far] -> [1.0, 0.0]`) cube-face shadow view-projection
+ * matrices (`[+X, -X, +Y, -Y, +Z, -Z]`) for an omnidirectional PointLight, reflecting clip X to
+ * match WebGPU cubemap texel orientation (`9f09ae2490~1:capture/cube-views.ts`).
+ */
+export function computePointShadowFaceMatricesReverseZ(
+  position: readonly [number, number, number],
+  near: number,
+  far: number,
+  outFaceVps: readonly Float32Array[],
+  viewScratch = new Float32Array(16),
+  projScratch = new Float32Array(16),
+): void {
+  const safeNear = Math.max(1e-3, near);
+  const safeFar = Math.max(safeNear + 0.1, far);
+  kernelMat4Perspective(Math.PI * 0.5, 1.0, safeNear, safeFar, projScratch);
+  for (let f = 0; f < 6; f++) {
+    const face = POINT_SHADOW_CUBE_FACES[f] as (typeof POINT_SHADOW_CUBE_FACES)[number];
+    const vpOut = outFaceVps[f] as Float32Array;
+    const target: readonly [number, number, number] = [
+      position[0] + face.direction[0],
+      position[1] + face.direction[1],
+      position[2] + face.direction[2],
+    ];
+    kernelMat4LookAt(position, target, face.up, viewScratch);
+    kernelMat4Multiply(projScratch, viewScratch, vpOut);
+    // Reflect clip X to match WebGPU cubemap sampling orientation (`packedPointShadowMatrices`).
+    for (let col = 0; col < 16; col += 4) {
+      vpOut[col] = -(vpOut[col] as number);
+    }
   }
 }

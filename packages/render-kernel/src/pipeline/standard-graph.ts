@@ -4,16 +4,7 @@
 // FXAA -> DebugDraw + UI Overlay -> optional Readback, with all 16 user KernelRenderFeature
 // injection stages and ping-pong `targets.currentColor` handoff.
 
-import {
-  COLOR_DOMAIN_DISPLAY_ENCODED,
-  COLOR_DOMAIN_LINEAR_HDR,
-  COLOR_DOMAIN_LINEAR_LDR,
-  DRAW_FLAG_INSTANCING,
-  DRAW_FLAG_OCCLUSION_CANDIDATES,
-  DRAW_FLAG_OCCLUSION_INDIRECT,
-  SORT_FRONT_TO_BACK,
-  SORT_MATERIAL_PSO,
-} from '../command-stream.js';
+import { COLOR_DOMAIN_DISPLAY_ENCODED, COLOR_DOMAIN_LINEAR_HDR } from '../command-stream.js';
 import { type KernelError, kernelErr, ok, type Result } from '../errors.js';
 import { createPipelineTargets } from '../graph/builder.js';
 import type { TemporalHistoryPool } from '../graph/temporal-history.js';
@@ -24,14 +15,25 @@ import type {
   KernelRenderGraphBuilderLike,
   KernelRenderPipeline,
 } from '../graph/types.js';
-import type { BindingSetId, ShaderProgramId, TextureOrTempId } from '../handles.js';
-import { PASS_TAG_FORWARD_OPAQUE, PASS_TAG_GBUFFER } from '../pso-key.js';
+import type { BindingSetId, TextureOrTempId } from '../handles.js';
+import { forwardOpaqueFogSplit } from './analytic-fog-pass.js';
+import type { KernelDepthPyramidGraphOutput, KernelDepthPyramidShaders } from './depth-pyramid.js';
+import { readGraphAtmosphereBundle } from './features/atmosphere-sky-feature.js';
 import {
-  addKernelDepthPyramidPasses,
-  type KernelDepthPyramidGraphOutput,
-  type KernelDepthPyramidShaders,
-} from './depth-pyramid.js';
+  PREPASS_CENTER_DEPTH_EXTRA_KEY,
+  PREPASS_DEPTH_PRIMED_EXTRA_KEY,
+  PREPASS_DISABLED_EXTRA_KEY,
+  SCENE_TEMPORAL_MSAA_EXTRA_KEY,
+  SCENE_VELOCITY_DEPTH_EXTRA_KEY,
+} from './features/scene-velocity-feature.js';
+import {
+  findSubsurfaceScatterFeature,
+  installDeferredSubsurfaceScatterFeature,
+} from './features/subsurface-scatter-feature.js';
 import { FORWARD_DIRECTIONAL_SHADOW_PASS } from './forward-screen-shadow.js';
+
+const STANDARD_FORWARD_OPAQUE_UNFOGGED_LABEL = 'standard-forward-opaque-unfogged';
+
 import {
   addKernelDeferredGtaoPasses,
   addKernelDeferredSsaoPasses,
@@ -39,54 +41,67 @@ import {
   type KernelHdrpAoShaders,
 } from './hdrp-ao.js';
 import { addKernelDeferredSsrPasses, type KernelDeferredSsrShaders } from './hzb-ssr.js';
-import {
-  addBarrelDistortionPass,
-  addChromaticAberrationPass,
-  addHalfSceneDownsamplePass,
-  addLensEffectsPass,
-  addLensFlarePasses,
-  addLinearFxaaPass,
-  addOutputEncodingPass,
-  addTonemapGlarePass,
-  resolveLensFlareConsumer,
-} from './lens-post.js';
+import { addChromaticAberrationPass, addLensFlarePasses } from './lens-post.js';
 import { resolveRenderScaledExtent } from './math.js';
 import { addMotionBlurPass } from './motion-blur.js';
 import {
+  addDeferredForwardOpaquePass,
+  addDeferredGBufferPass,
+  addDeferredLightingPass,
+  addDeferredSceneDataPass,
+} from './standard-deferred-graph-passes.js';
+import {
+  addForwardScreenSurfacePhase,
+  addStandardOpaqueFogAndUnfoggedPhase,
+  ensureSharedViewHzb,
+  type StandardForwardScreenRuntimeDeps,
+  shouldPreservePreOpaqueAtmosphereSky,
+  tryAddForwardHdrpScreenSsaoPass,
+} from './standard-forward-screen-passes.js';
+import {
   addBackgroundTexturePass,
-  addBloomPasses,
-  addContactShadowPrepasses,
+  addContactShadowMaskPass,
   addDebugAndUiOverlayPasses,
   addDepthResolvePass,
   addDirectMergedScenePass,
-  addForwardDepthPrepass,
-  addForwardHzbAndSsaoPrepasses,
   addForwardScreenShadowOpaquePass,
   addForwardScreenShadowProjectionPass,
-  addFxaaPass,
-  addMsaaColorSyncPass,
+  addGBufferPass,
   addOpaqueScenePass,
   addPresentBlitPass,
-  addPrimaryShadowTileExtractPass,
-  addShadowPass,
   addSkyboxPass,
   addSsrSceneColorHistoryPass,
-  addTonemapLinearLdrPass,
-  addTonemapPass,
   addTransmissionScenePasses,
   addTransparentScenePass,
-  applyPassViewportScissor,
+  addUnifiedDepthPrepass,
+  addUnifiedDepthPrepassRetest,
   type DeferredGBufferTargets,
+  depthFormatHasStencil,
   ensurePostProcessCoveragePass,
   type KernelStandardGraphTopology,
-  prepareScene4BglBindings,
-  resolveTonemapAeBinding,
+  type KernelStandardPrepassMode,
+  OIT_NON_ELIGIBLE_TRANSPARENT_QUEUE,
+  prepareFallbackOitDrawList,
   type StandardGBufferTargets,
   type StandardGraphTargets,
 } from './standard-graph-passes.js';
+import { addStandardOitPasses } from './standard-oit-passes.js';
+import {
+  addStandardBloomV2Passes,
+  addStandardOutputV2Phase,
+  ensureSharedPostSceneColorHalf,
+  finishRemainingPostAndBlit,
+} from './standard-output-v2-passes.js';
+import {
+  addStandardTypedShadowPasses,
+  importTypedShadowArrayTargets,
+} from './standard-shadow-array-passes.js';
 import type { KernelStandardPipelineFrame } from './types.js';
 
-export type { KernelStandardGraphTopology } from './standard-graph-passes.js';
+export type {
+  KernelStandardGraphTopology,
+  KernelStandardPrepassMode,
+} from './standard-graph-passes.js';
 
 function findActiveSmaaFeature(
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
@@ -102,6 +117,21 @@ function findActiveLinearLdrOutlineFeature(
 ): KernelRenderFeature<KernelStandardPipelineFrame> | undefined {
   for (const f of features) {
     if (f.enabled !== false && f.name === 'kernel.outline' && f.stage === 'post') return f;
+  }
+  return undefined;
+}
+
+function findActiveTsrOpaqueMeasureFeature(
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): KernelRenderFeature<KernelStandardPipelineFrame> | undefined {
+  for (const f of features) {
+    if (
+      f.enabled !== false &&
+      f.stage === 'after-opaque' &&
+      (f.name === 'kernel.tsr.opaque' || f.name.endsWith('.opaque'))
+    ) {
+      return f;
+    }
   }
   return undefined;
 }
@@ -126,37 +156,6 @@ function hasActiveStageFeature(
     if (f.enabled !== false && stages.includes(f.stage)) return true;
   }
   return false;
-}
-
-function needsStandardLdrBuffer(
-  directOutput: boolean,
-  topology: KernelStandardGraphTopology,
-  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
-): boolean {
-  if (directOutput || hasTonemapReplacingPostFeature(features, topology)) return false;
-  if (topology.fxaaEnabled || topology.hasUnderwaterPostProcess === true) return true;
-  return (
-    hasActiveStageFeature(features, ['after-tonemap', 'post']) &&
-    findActiveSmaaFeature(features) === undefined &&
-    findActiveLinearLdrOutlineFeature(features) === undefined
-  );
-}
-
-function applyStandardTonemapOrSkip(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  topology: KernelStandardGraphTopology,
-  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
-  allocated: StandardGraphTargets,
-  preTonemapHdr: KernelGraphTextureHandle,
-  glareTex: KernelGraphTextureHandle | undefined,
-): Result<void, KernelError> {
-  if (hasTonemapReplacingPostFeature(features, topology) && glareTex === undefined) {
-    return addLinearDomainReadbackPasses(builder, topology, allocated, preTonemapHdr);
-  }
-  const tonemapRes = addStandardTonemapStage(builder, topology, allocated, preTonemapHdr, glareTex);
-  if (!tonemapRes.ok) return tonemapRes;
-  allocated.targets.setCurrentColor(tonemapRes.value);
-  return ok(undefined);
 }
 
 function hasTonemapReplacingPostFeature(
@@ -427,7 +426,7 @@ function allocateStandardDepthTargets(
 function allocateGBufferTargets(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
-  depthFormat: GPUTextureFormat = 'depth32float',
+  mainDepth: KernelGraphTextureHandle,
   compact = false,
 ): Result<StandardGBufferTargets, KernelError> {
   const scaleDesc = resolveInternalSceneSizeDesc(topology);
@@ -451,73 +450,70 @@ function allocateGBufferTargets(
     ...scaleDesc,
   });
   if (!roughness.ok) return roughness;
-  const depth = builder.createTexture('standard-gbuf-depth', {
-    format: depthFormat,
-    ...scaleDesc,
-  });
-  if (!depth.ok) return depth;
   return ok({
     normal: normal.value,
     diffuse: diffuse.value,
     metalRough: metalRough.value,
     roughness: roughness.value,
-    depth: depth.value,
+    depth: mainDepth,
   });
 }
 
-function allocateDeferredGBufferTargets(
+function allocateDeferredGBufferContextTargets(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
-): Result<DeferredGBufferTargets, KernelError> {
-  const scaleDesc = resolveInternalSceneSizeDesc(topology);
-  const normalPacked = builder.createTexture('standard-gbuffer-normal-packed', {
+  scaleDesc: { readonly width?: number; readonly height?: number; readonly scale?: number },
+  isCompact: boolean,
+): Result<
+  {
+    readonly context: KernelGraphTextureHandle | undefined;
+    readonly receiver: KernelGraphTextureHandle | undefined;
+  },
+  KernelError
+> {
+  if (isCompact) {
+    const gbufDRes = builder.createTexture('gbuffer-d', {
+      format: 'r32uint',
+      ...scaleDesc,
+    });
+    if (!gbufDRes.ok) return gbufDRes;
+    let receiver: KernelGraphTextureHandle | undefined;
+    if (topology.compactGbufferChannels === true) {
+      const channelsRes = builder.createTexture('deferred-lighting-channels', {
+        format: 'r32uint',
+        ...scaleDesc,
+      });
+      if (!channelsRes.ok) return channelsRes;
+      receiver = channelsRes.value;
+    }
+    return ok({ context: gbufDRes.value, receiver });
+  }
+  const contextRes = builder.createTexture('standard-gbuffer-context', {
+    format: topology.deferredSubsurface === true ? 'rg32uint' : 'r32uint',
+    ...scaleDesc,
+  });
+  if (!contextRes.ok) return contextRes;
+  const receiverRes = builder.createTexture('standard-gbuffer-receiver', {
     format: 'rg32uint',
     ...scaleDesc,
   });
-  if (!normalPacked.ok) return normalPacked;
-  const specular = builder.createTexture('standard-gbuffer-specular', {
-    format: 'r32uint',
-    ...scaleDesc,
-  });
-  if (!specular.ok) return specular;
-  const albedo = builder.createTexture('standard-gbuffer-albedo', {
-    format: 'r32uint',
-    ...scaleDesc,
-  });
-  if (!albedo.ok) return albedo;
-  const omitAux =
-    topology.compactGbuffer === true &&
-    topology.compactGbufferChannels !== true &&
-    topology.deferredSsr !== true;
-  let context: KernelGraphTextureHandle | undefined;
-  let receiver: KernelGraphTextureHandle | undefined;
-  if (!omitAux || topology.deferredSubsurface === true) {
-    const contextRes = builder.createTexture('standard-gbuffer-context', {
-      format: topology.deferredSubsurface === true ? 'rg32uint' : 'r32uint',
-      ...scaleDesc,
-    });
-    if (!contextRes.ok) return contextRes;
-    context = contextRes.value;
-  }
-  if (!omitAux) {
-    const receiverRes = builder.createTexture('standard-gbuffer-receiver', {
-      format: 'rg32uint',
-      ...scaleDesc,
-    });
-    if (!receiverRes.ok) return receiverRes;
-    receiver = receiverRes.value;
-  }
-  let subsurfaceDiffuse: KernelGraphTextureHandle | undefined;
-  if (topology.deferredSubsurface === true) {
-    const sssDiffRes = builder.createTexture('standard-subsurface-diffuse', {
-      format: topology.hdrFormat,
-      colorDomain: COLOR_DOMAIN_LINEAR_HDR,
-      ...scaleDesc,
-    });
-    if (!sssDiffRes.ok) return sssDiffRes;
-    subsurfaceDiffuse = sssDiffRes.value;
-  }
+  if (!receiverRes.ok) return receiverRes;
+  return ok({ context: contextRes.value, receiver: receiverRes.value });
+}
 
+function allocateDeferredTemporalAndSsrTargets(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  scaleDesc: { readonly width?: number; readonly height?: number; readonly scale?: number },
+): Result<
+  {
+    readonly visibleSurface: KernelGraphTextureHandle | undefined;
+    readonly temporal: KernelGraphTextureHandle | undefined;
+    readonly reflectionFallback: KernelGraphTextureHandle | undefined;
+    readonly specularResponse: KernelGraphTextureHandle | undefined;
+  },
+  KernelError
+> {
   let visibleSurface: KernelGraphTextureHandle | undefined;
   let temporal: KernelGraphTextureHandle | undefined;
   let reflectionFallback: KernelGraphTextureHandle | undefined;
@@ -532,7 +528,10 @@ function allocateDeferredGBufferTargets(
     visibleSurface = vsRes.value;
     const tmpRes = builder.importTexture(
       'standard-scene-temporal',
-      { format: topology.hdrFormat, ...scaleDesc },
+      {
+        format: topology.rgba16floatRenderable === false ? 'rgba8unorm' : 'rgba16float',
+        ...scaleDesc,
+      },
       (frame) => frame.deferredSceneDataTextureId ?? (0 as TextureOrTempId),
     );
     if (!tmpRes.ok) return tmpRes;
@@ -542,7 +541,10 @@ function allocateDeferredGBufferTargets(
     if (temporal === undefined) {
       const tmpRes = builder.importTexture(
         'standard-scene-temporal',
-        { format: topology.hdrFormat, ...scaleDesc },
+        {
+          format: topology.rgba16floatRenderable === false ? 'rgba8unorm' : 'rgba16float',
+          ...scaleDesc,
+        },
         (frame) => frame.deferredSceneDataTextureId ?? (0 as TextureOrTempId),
       );
       if (!tmpRes.ok) return tmpRes;
@@ -561,6 +563,50 @@ function allocateDeferredGBufferTargets(
     if (!srRes.ok) return srRes;
     specularResponse = srRes.value;
   }
+  return ok({ visibleSurface, temporal, reflectionFallback, specularResponse });
+}
+
+function allocateDeferredGBufferTargets(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+): Result<DeferredGBufferTargets, KernelError> {
+  const scaleDesc = resolveInternalSceneSizeDesc(topology);
+  const isCompact = topology.compactGbuffer === true;
+  // 24 B/px Compact Deferred (`standard-gbuffer/4`): 8 B/px `hdrColor` + 4x `r32uint` (`gbuffer-a..d`).
+  // Optional 4 B/px `deferred-lighting-channels` (`r32uint`) is allocated only when `compactGbufferChannels === true`.
+  const normalPacked = builder.createTexture(
+    isCompact ? 'gbuffer-a' : 'standard-gbuffer-normal-packed',
+    {
+      format: isCompact ? 'r32uint' : 'rg32uint',
+      ...scaleDesc,
+    },
+  );
+  if (!normalPacked.ok) return normalPacked;
+  const specular = builder.createTexture(isCompact ? 'gbuffer-b' : 'standard-gbuffer-specular', {
+    format: 'r32uint',
+    ...scaleDesc,
+  });
+  if (!specular.ok) return specular;
+  const albedo = builder.createTexture(isCompact ? 'gbuffer-c' : 'standard-gbuffer-albedo', {
+    format: 'r32uint',
+    ...scaleDesc,
+  });
+  if (!albedo.ok) return albedo;
+  const ctxRes = allocateDeferredGBufferContextTargets(builder, topology, scaleDesc, isCompact);
+  if (!ctxRes.ok) return ctxRes;
+  let subsurfaceDiffuse: KernelGraphTextureHandle | undefined;
+  if (topology.deferredSubsurface === true) {
+    const sssDiffRes = builder.createTexture('standard-subsurface-diffuse', {
+      format: topology.hdrFormat,
+      colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+      ...scaleDesc,
+    });
+    if (!sssDiffRes.ok) return sssDiffRes;
+    subsurfaceDiffuse = sssDiffRes.value;
+  }
+
+  const auxRes = allocateDeferredTemporalAndSsrTargets(builder, topology, scaleDesc);
+  if (!auxRes.ok) return auxRes;
 
   let screenAo: KernelGraphTextureHandle | undefined;
   if (topology.deferredAo === true) {
@@ -576,914 +622,14 @@ function allocateDeferredGBufferTargets(
     normalPacked: normalPacked.value,
     specular: specular.value,
     albedo: albedo.value,
-    context,
-    receiver,
-    visibleSurface,
-    temporal,
+    context: ctxRes.value.context,
+    receiver: ctxRes.value.receiver,
+    visibleSurface: auxRes.value.visibleSurface,
+    temporal: auxRes.value.temporal,
     screenAo,
-    reflectionFallback,
-    specularResponse,
+    reflectionFallback: auxRes.value.reflectionFallback,
+    specularResponse: auxRes.value.specularResponse,
     subsurfaceDiffuse,
-  });
-}
-
-function addDeferredGBufferPass(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  hdrColor: KernelGraphTextureHandle,
-  mainDepth: KernelGraphTextureHandle,
-  dgbuf: DeferredGBufferTargets,
-  hasSkybox: boolean,
-  hasStencil: boolean,
-  skipForwardOnlyQueue = false,
-  compact = false,
-  twoPhase = false,
-  // The occlusion retest: the same attachments loaded, drawing what a second test uncovered.
-  retest = false,
-  emitVisibleSurfaceReadback = true,
-  occlusionEnabled = true,
-): Result<void, KernelError> {
-  const hasAux = dgbuf.context !== undefined && dgbuf.receiver !== undefined;
-  const withVisibleSurface =
-    hasAux && dgbuf.visibleSurface !== undefined && dgbuf.temporal !== undefined;
-  const withTemporal = dgbuf.temporal !== undefined;
-  const useCompactSssTargets = compact && !hasAux && !withTemporal && dgbuf.context !== undefined;
-  const useCompactTargets = compact && !hasAux && !withTemporal && dgbuf.context === undefined;
-  const hasSubsurfaceContext = dgbuf.subsurfaceDiffuse !== undefined;
-  const attachId = withVisibleSurface
-    ? hasSubsurfaceContext
-      ? 12
-      : 10
-    : withTemporal
-      ? hasSubsurfaceContext
-        ? 13
-        : 6
-      : hasAux
-        ? hasSubsurfaceContext
-          ? 14
-          : 5
-        : useCompactSssTargets
-          ? 11
-          : 9;
-  const encodeDraws = (
-    pass: Parameters<Parameters<typeof builder.addRasterPass>[1]['encode']>[0],
-    frame: KernelStandardPipelineFrame,
-  ): void => {
-    if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;
-    applyPassViewportScissor(pass, frame);
-    const mask = frame.camera.cullMask ?? 0xffff_ffff;
-    const textured = frame.hasTexturedMaterial === true;
-    const rigidShader = withVisibleSurface
-      ? textured
-        ? (frame.shaders.deferredGbufferVisibleSurface ?? frame.shaders.deferredGbufferTemporal)
-        : (frame.shaders.deferredGbufferVisibleSurfaceUntextured ??
-          frame.shaders.deferredGbufferTemporalUntextured)
-      : withTemporal
-        ? hasSubsurfaceContext
-          ? textured
-            ? (frame.shaders.deferredGbufferTemporalSss ?? frame.shaders.deferredGbufferTemporal)
-            : (frame.shaders.deferredGbufferTemporalSssUntextured ??
-              frame.shaders.deferredGbufferTemporalUntextured)
-          : textured
-            ? frame.shaders.deferredGbufferTemporal
-            : frame.shaders.deferredGbufferTemporalUntextured
-        : useCompactSssTargets
-          ? textured
-            ? (frame.shaders.deferredGbufferCompactSss ?? frame.shaders.deferredGbuffer)
-            : (frame.shaders.deferredGbufferCompactSssUntextured ??
-              frame.shaders.deferredGbufferUntextured)
-          : useCompactTargets
-            ? textured
-              ? frame.shaders.deferredGbufferCompact
-              : frame.shaders.deferredGbufferCompactUntextured
-            : hasSubsurfaceContext
-              ? textured
-                ? (frame.shaders.deferredGbufferSss ?? frame.shaders.deferredGbuffer)
-                : (frame.shaders.deferredGbufferSssUntextured ??
-                  frame.shaders.deferredGbufferUntextured)
-              : textured
-                ? frame.shaders.deferredGbuffer
-                : frame.shaders.deferredGbufferUntextured;
-    const skinnedShader = withVisibleSurface
-      ? textured
-        ? (frame.shaders.deferredGbufferVisibleSurfaceSkinned ??
-          frame.shaders.deferredGbufferTemporalSkinned)
-        : (frame.shaders.deferredGbufferVisibleSurfaceUntexturedSkinned ??
-          frame.shaders.deferredGbufferTemporalUntexturedSkinned)
-      : withTemporal
-        ? hasSubsurfaceContext
-          ? textured
-            ? (frame.shaders.deferredGbufferTemporalSssSkinned ??
-              frame.shaders.deferredGbufferTemporalSkinned)
-            : (frame.shaders.deferredGbufferTemporalSssUntexturedSkinned ??
-              frame.shaders.deferredGbufferTemporalUntexturedSkinned)
-          : textured
-            ? frame.shaders.deferredGbufferTemporalSkinned
-            : frame.shaders.deferredGbufferTemporalUntexturedSkinned
-        : useCompactSssTargets
-          ? textured
-            ? (frame.shaders.deferredGbufferCompactSssSkinned ??
-              frame.shaders.deferredGbufferSkinned)
-            : (frame.shaders.deferredGbufferCompactSssUntexturedSkinned ??
-              frame.shaders.deferredGbufferUntexturedSkinned)
-          : useCompactTargets
-            ? textured
-              ? frame.shaders.deferredGbufferCompactSkinned
-              : frame.shaders.deferredGbufferCompactUntexturedSkinned
-            : hasSubsurfaceContext
-              ? textured
-                ? (frame.shaders.deferredGbufferSssSkinned ?? frame.shaders.deferredGbufferSkinned)
-                : (frame.shaders.deferredGbufferSssUntexturedSkinned ??
-                  frame.shaders.deferredGbufferUntexturedSkinned)
-              : textured
-                ? frame.shaders.deferredGbufferSkinned
-                : frame.shaders.deferredGbufferUntexturedSkinned;
-    const occlusionFlags =
-      !twoPhase && occlusionEnabled && frame.occlusionCandidates
-        ? DRAW_FLAG_INSTANCING |
-          DRAW_FLAG_OCCLUSION_CANDIDATES |
-          (frame.occlusionIndirect?.() === true ? DRAW_FLAG_OCCLUSION_INDIRECT : 0)
-        : DRAW_FLAG_INSTANCING;
-    const useDirectRowIndirect =
-      !twoPhase &&
-      !(occlusionEnabled && frame.occlusionCandidates) &&
-      frame.geometryLane !== 'direct' &&
-      frame.encodeDirectRowIndirectDraws !== undefined;
-    const tryIndirectGbuf = (
-      queueMin: number,
-      queueMax: number,
-      overrideShader: ShaderProgramId,
-    ): boolean =>
-      useDirectRowIndirect &&
-      frame.encodeDirectRowIndirectDraws?.(pass, {
-        queueMin,
-        queueMax,
-        layerMask: mask,
-        viewUniformOffset: frame.viewUniformOffset,
-        viewUniformLength: frame.viewUniformLength,
-        extraBindings: 0,
-        overrideShader,
-        passAttachmentId: attachId,
-        viewProj: frame.camera.viewProj,
-      }) === true;
-    if (skipForwardOnlyQueue) {
-      if (!tryIndirectGbuf(0, 2346, rigidShader)) {
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_GBUFFER,
-          sortMode: SORT_FRONT_TO_BACK,
-          drawFlags: occlusionFlags,
-          queueMin: 0,
-          queueMax: 2346,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: rigidShader,
-          passAttachmentId: attachId,
-        });
-      }
-      if (!tryIndirectGbuf(2349, 2450, rigidShader)) {
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_GBUFFER,
-          sortMode: SORT_FRONT_TO_BACK,
-          drawFlags: occlusionFlags,
-          queueMin: 2349,
-          queueMax: 2450,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: rigidShader,
-          passAttachmentId: attachId,
-        });
-      }
-    } else if (!tryIndirectGbuf(0, 2450, rigidShader)) {
-      pass.drawRenderers({
-        cullId: frame.mainCullId,
-        passTag: PASS_TAG_GBUFFER,
-        sortMode: SORT_FRONT_TO_BACK,
-        drawFlags: occlusionFlags,
-        queueMin: 0,
-        queueMax: 2450,
-        layerMask: mask,
-        viewUniformOffset: frame.viewUniformOffset,
-        viewUniformLength: frame.viewUniformLength,
-        overrideShader: rigidShader,
-        passAttachmentId: attachId,
-      });
-    }
-    if (
-      frame.customDeferredGbufferQueues.length === 0 &&
-      !tryIndirectGbuf(2491, 2500, rigidShader)
-    ) {
-      pass.drawRenderers({
-        cullId: frame.mainCullId,
-        passTag: PASS_TAG_GBUFFER,
-        sortMode: SORT_MATERIAL_PSO,
-        drawFlags: DRAW_FLAG_INSTANCING,
-        queueMin: 2491,
-        queueMax: 2500,
-        layerMask: mask,
-        viewUniformOffset: frame.viewUniformOffset,
-        viewUniformLength: frame.viewUniformLength,
-        overrideShader: rigidShader,
-        passAttachmentId: attachId,
-      });
-    }
-    for (let q = 0; q < frame.customDeferredGbufferQueues.length; q++) {
-      const entry = frame.customDeferredGbufferQueues[q];
-      if (entry === undefined) continue;
-      if (!tryIndirectGbuf(entry.queue, entry.queue, entry.shaderId)) {
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_GBUFFER,
-          sortMode: SORT_MATERIAL_PSO,
-          drawFlags: DRAW_FLAG_INSTANCING,
-          queueMin: entry.queue,
-          queueMax: entry.queue,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: entry.shaderId,
-          passAttachmentId: attachId,
-        });
-      }
-    }
-    if (frame.skinnedObjectCount > 0) {
-      const skinnedMax = skipForwardOnlyQueue ? 2487 : 2490;
-      if (!tryIndirectGbuf(2451, skinnedMax, skinnedShader)) {
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_GBUFFER,
-          sortMode: SORT_MATERIAL_PSO,
-          drawFlags: DRAW_FLAG_INSTANCING,
-          queueMin: 2451,
-          queueMax: skinnedMax,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: skinnedShader,
-          passAttachmentId: attachId,
-        });
-      }
-      if (skipForwardOnlyQueue && !tryIndirectGbuf(2490, 2490, skinnedShader)) {
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_GBUFFER,
-          sortMode: SORT_MATERIAL_PSO,
-          drawFlags: DRAW_FLAG_INSTANCING,
-          queueMin: 2490,
-          queueMax: 2490,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: skinnedShader,
-          passAttachmentId: attachId,
-        });
-      }
-    }
-  };
-  const gbufLoadOp: GPULoadOp = retest ? 'load' : 'clear';
-  const earlyRes = builder.addRasterPass(retest ? 'standard-gbuffer-retest' : 'standard-gbuffer', {
-    when: retest
-      ? (frame) => !frame.compositeOnly && frame.occlusionIndirect?.() === true
-      : (frame) => !frame.compositeOnly,
-    colorAttachments: [
-      {
-        target: hdrColor,
-        loadOp: retest || hasSkybox ? 'load' : 'clear',
-        storeOp: 'store',
-        clearColor: (frame) => frame.clearColor,
-      },
-      {
-        target: dgbuf.normalPacked,
-        loadOp: gbufLoadOp,
-        storeOp: 'store',
-        clearColor: [0, 0, 0, 0],
-      },
-      { target: dgbuf.specular, loadOp: gbufLoadOp, storeOp: 'store', clearColor: [0, 0, 0, 0] },
-      { target: dgbuf.albedo, loadOp: gbufLoadOp, storeOp: 'store', clearColor: [0, 0, 0, 0] },
-      ...(dgbuf.context !== undefined
-        ? [
-            {
-              target: dgbuf.context,
-              loadOp: gbufLoadOp,
-              storeOp: 'store' as const,
-              clearColor: [0, 0, 0, 0] as const,
-            },
-          ]
-        : []),
-      ...(dgbuf.receiver !== undefined
-        ? [
-            {
-              target: dgbuf.receiver,
-              loadOp: gbufLoadOp,
-              storeOp: 'store' as const,
-              clearColor: [0, 0, 0, 0] as const,
-            },
-          ]
-        : []),
-      ...(dgbuf.visibleSurface !== undefined
-        ? [
-            {
-              target: dgbuf.visibleSurface,
-              loadOp: gbufLoadOp,
-              storeOp: 'store' as const,
-              clearColor: [0, 0, 0, 0] as const,
-            },
-          ]
-        : []),
-      ...(dgbuf.temporal !== undefined
-        ? [
-            {
-              target: dgbuf.temporal,
-              loadOp: gbufLoadOp,
-              storeOp: 'store' as const,
-              clearColor: [0, 0, -1, 1] as const,
-            },
-          ]
-        : []),
-    ],
-    depthAttachment: {
-      target: mainDepth,
-      loadOp: gbufLoadOp,
-      storeOp: 'store',
-      clearDepth: 0.0,
-      ...(hasStencil
-        ? { stencilLoadOp: gbufLoadOp, stencilStoreOp: 'store' as const, clearStencil: 0 }
-        : {}),
-    },
-    encode: retest
-      ? (pass, frame) => {
-          applyPassViewportScissor(pass, frame);
-          if (frame.stencilRef !== undefined) pass.setStencilReference(frame.stencilRef);
-          pass.drawOcclusionRetest();
-        }
-      : encodeDraws,
-  });
-  if (!earlyRes.ok) return earlyRes;
-  if (twoPhase && !retest) {
-    const hzbRes = builder.addComputePass('standard-gbuffer-hzb-cull', {
-      when: (frame) => !frame.compositeOnly,
-      textureReads: [builder.view(mainDepth, { aspect: 'depth-only' })],
-      encode() {
-        // Real GPU early-depth HZB pyramid + late occlusion cull is encoded in WgpuKernelExecutor
-        // at this compute pass boundary between standard-gbuffer (early) and standard-gbuffer-late.
-      },
-    });
-    if (!hzbRes.ok) return hzbRes;
-    const lateRes = builder.addRasterPass('standard-gbuffer-late', {
-      when: (frame) => !frame.compositeOnly,
-      colorAttachments: [
-        { target: hdrColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-        { target: dgbuf.normalPacked, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-        { target: dgbuf.specular, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-        { target: dgbuf.albedo, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-        ...(dgbuf.context !== undefined
-          ? [
-              {
-                target: dgbuf.context,
-                loadOp: 'load' as const,
-                storeOp: 'store' as const,
-                clearColor: [0, 0, 0, 0] as const,
-              },
-            ]
-          : []),
-        ...(dgbuf.receiver !== undefined
-          ? [
-              {
-                target: dgbuf.receiver,
-                loadOp: 'load' as const,
-                storeOp: 'store' as const,
-                clearColor: [0, 0, 0, 0] as const,
-              },
-            ]
-          : []),
-        ...(dgbuf.visibleSurface !== undefined
-          ? [
-              {
-                target: dgbuf.visibleSurface,
-                loadOp: 'load' as const,
-                storeOp: 'store' as const,
-                clearColor: [0, 0, 0, 0] as const,
-              },
-            ]
-          : []),
-        ...(dgbuf.temporal !== undefined
-          ? [
-              {
-                target: dgbuf.temporal,
-                loadOp: 'load' as const,
-                storeOp: 'store' as const,
-                clearColor: [0, 0, -1, 1] as const,
-              },
-            ]
-          : []),
-      ],
-      depthAttachment: {
-        target: mainDepth,
-        loadOp: 'load',
-        storeOp: 'store',
-        clearDepth: 0.0,
-        ...(hasStencil
-          ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const, clearStencil: 0 }
-          : {}),
-      },
-      encode: encodeDraws,
-    });
-    if (!lateRes.ok) return lateRes;
-  }
-  if (emitVisibleSurfaceReadback && dgbuf.visibleSurface !== undefined) {
-    const obsRes = builder.addReadbackPass('visible-surface-observation', {
-      when: (frame) => !frame.compositeOnly && frame.visibleSurfaceReadbackTicketId !== undefined,
-      source: dgbuf.visibleSurface,
-      ticketId: (frame) => frame.visibleSurfaceReadbackTicketId ?? 0,
-    });
-    if (!obsRes.ok) return obsRes;
-  }
-  return ok(undefined);
-}
-
-function addDeferredLightingPass(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  hdrColor: KernelGraphTextureHandle,
-  mainDepth: KernelGraphTextureHandle,
-  shadowDepth: KernelGraphTextureHandle | undefined,
-  dgbuf: DeferredGBufferTargets,
-  contactMask?: KernelGraphTextureHandle,
-  lightFunctionAtlas?: KernelGraphTextureHandle,
-): Result<void, KernelError> {
-  const depthView = builder.view(mainDepth, { aspect: 'depth-only' });
-  const withRefl = dgbuf.reflectionFallback !== undefined && dgbuf.specularResponse !== undefined;
-  const withSss = dgbuf.subsurfaceDiffuse !== undefined;
-  let gbufBg: BindingSetId = 0 as BindingSetId;
-  const viewOffsetU32 = new Uint32Array(1);
-  return builder.addRasterPass('standard-deferred-lighting', {
-    when: (frame) => !frame.compositeOnly && frame.shaders.deferredLighting !== 0,
-    reads: [
-      dgbuf.normalPacked,
-      dgbuf.specular,
-      dgbuf.albedo,
-      ...(dgbuf.context !== undefined ? [dgbuf.context] : []),
-      ...(dgbuf.receiver !== undefined ? [dgbuf.receiver] : []),
-      depthView,
-      ...(dgbuf.screenAo !== undefined ? [dgbuf.screenAo] : []),
-      ...(dgbuf.temporal !== undefined ? [dgbuf.temporal] : []),
-      ...(shadowDepth !== undefined ? [shadowDepth] : []),
-      ...(contactMask !== undefined ? [contactMask] : []),
-      ...(lightFunctionAtlas !== undefined ? [lightFunctionAtlas] : []),
-    ],
-    colorAttachments: [
-      { target: hdrColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-      ...(withRefl
-        ? [
-            {
-              target: dgbuf.reflectionFallback,
-              loadOp: 'clear' as const,
-              storeOp: 'store' as const,
-              clearColor: [0, 0, 0, 0] as const,
-            },
-            {
-              target: dgbuf.specularResponse,
-              loadOp: 'clear' as const,
-              storeOp: 'store' as const,
-              clearColor: [0, 0, 0, 0] as const,
-            },
-          ]
-        : []),
-      ...(withSss
-        ? [
-            {
-              target: dgbuf.subsurfaceDiffuse,
-              loadOp: 'clear' as const,
-              storeOp: 'store' as const,
-              clearColor: [0, 0, 0, 0] as const,
-            },
-          ]
-        : []),
-    ],
-    prepare(frame, res) {
-      prepareScene4BglBindings(frame, res, false, shadowDepth, undefined, contactMask);
-      const b = res.beginBindingSet();
-      res.bindTexture(b, 0, dgbuf.normalPacked);
-      res.bindTexture(b, 1, dgbuf.specular);
-      res.bindTexture(b, 2, dgbuf.albedo);
-      res.bindTexture(b, 3, dgbuf.context ?? dgbuf.albedo);
-      res.bindTexture(b, 4, dgbuf.receiver ?? dgbuf.normalPacked);
-      if (dgbuf.screenAo !== undefined) {
-        res.bindTexture(b, 6, dgbuf.screenAo);
-      } else {
-        b.bindTexture(6, frame.defaultWhiteTexture);
-      }
-      b.bindSampler(7, frame.postSampler);
-      res.bindTexture(b, 8, depthView);
-      gbufBg = b.finish();
-    },
-    encode(pass, frame) {
-      applyPassViewportScissor(pass, frame);
-      const shader = withSss
-        ? withRefl
-          ? (frame.shaders.deferredLightingReflectionsSubsurface ??
-            frame.shaders.deferredLightingReflections)
-          : (frame.shaders.deferredLightingSubsurface ?? frame.shaders.deferredLighting)
-        : withRefl
-          ? frame.shaders.deferredLightingReflections
-          : frame.shaders.deferredLighting;
-      const litAttachId = withSss ? (withRefl ? 13 : 12) : withRefl ? 8 : 7;
-      pass.setShaderPipeline(shader, 0, litAttachId, 0);
-      viewOffsetU32[0] = frame.viewUniformOffset;
-      pass.setBindGroup(0, frame.shadowBindSet as BindingSetId, viewOffsetU32);
-      pass.setBindGroup(1, gbufBg);
-      pass.draw(3, 1, 0, 0);
-    },
-  });
-}
-
-function addDeferredForwardOpaquePass(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  hdrColor: KernelGraphTextureHandle,
-  mainDepth: KernelGraphTextureHandle,
-  shadowDepth: KernelGraphTextureHandle | undefined,
-  hasStencil: boolean,
-  lightFunctionAtlas?: KernelGraphTextureHandle,
-  occlusionEnabled = false,
-  retest = false,
-): Result<void, KernelError> {
-  const reads: KernelGraphTextureHandle[] = [];
-  if (shadowDepth !== undefined) reads.push(shadowDepth);
-  if (lightFunctionAtlas !== undefined) reads.push(lightFunctionAtlas);
-  return builder.addRasterPass(
-    retest ? 'standard-deferred-forward-opaque-retest' : 'standard-deferred-forward-opaque',
-    {
-      when: retest
-        ? (frame) =>
-            !frame.compositeOnly &&
-            frame.shaders.pbrForwardOpaque !== 0 &&
-            frame.occlusionIndirect?.() === true
-        : (frame) => !frame.compositeOnly && frame.shaders.pbrForwardOpaque !== 0,
-      ...(reads.length > 0 ? { reads } : {}),
-      colorAttachments: [
-        { target: hdrColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-      ],
-      depthAttachment: {
-        target: mainDepth,
-        loadOp: 'load',
-        storeOp: 'store',
-        ...(hasStencil ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const } : {}),
-      },
-      ...(retest
-        ? {
-            encode(pass, frame) {
-              applyPassViewportScissor(pass, frame);
-              if (frame.stencilRef !== undefined) pass.setStencilReference(frame.stencilRef);
-              pass.drawOcclusionRetest();
-            },
-          }
-        : {
-            prepare(frame, res) {
-              prepareScene4BglBindings(frame, res, false, shadowDepth, undefined, undefined);
-            },
-            encode(pass, frame) {
-              if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;
-              applyPassViewportScissor(pass, frame);
-              const mask = frame.camera.cullMask ?? 0xffff_ffff;
-              const occlusionFlags =
-                occlusionEnabled && frame.occlusionCandidates
-                  ? DRAW_FLAG_INSTANCING |
-                    DRAW_FLAG_OCCLUSION_CANDIDATES |
-                    (frame.occlusionIndirect?.() === true ? DRAW_FLAG_OCCLUSION_INDIRECT : 0)
-                  : DRAW_FLAG_INSTANCING;
-              pass.drawRenderers({
-                cullId: frame.mainCullId,
-                passTag: PASS_TAG_FORWARD_OPAQUE,
-                sortMode: SORT_MATERIAL_PSO,
-                drawFlags: occlusionFlags,
-                queueMin: 2347,
-                queueMax: 2347,
-                layerMask: mask,
-                viewUniformOffset: frame.viewUniformOffset,
-                viewUniformLength: frame.viewUniformLength,
-                extraBindings: frame.shadowBindSet,
-                passAttachmentId: 2,
-              });
-              const usedIndirectForwardOnly =
-                !(occlusionEnabled && frame.occlusionCandidates) &&
-                frame.geometryLane !== 'direct' &&
-                frame.encodeDirectRowIndirectDraws?.(pass, {
-                  queueMin: 2348,
-                  queueMax: 2348,
-                  layerMask: mask,
-                  viewUniformOffset: frame.viewUniformOffset,
-                  viewUniformLength: frame.viewUniformLength,
-                  extraBindings: frame.shadowBindSet,
-                  overrideShader: frame.shaders.pbrForwardOpaque,
-                  passAttachmentId: 2,
-                  viewProj: frame.camera.viewProj,
-                }) === true;
-              if (!usedIndirectForwardOnly) {
-                pass.drawRenderers({
-                  cullId: frame.mainCullId,
-                  passTag: PASS_TAG_FORWARD_OPAQUE,
-                  sortMode: SORT_MATERIAL_PSO,
-                  drawFlags: occlusionFlags,
-                  queueMin: 2348,
-                  queueMax: 2348,
-                  layerMask: mask,
-                  viewUniformOffset: frame.viewUniformOffset,
-                  viewUniformLength: frame.viewUniformLength,
-                  extraBindings: frame.shadowBindSet,
-                  overrideShader: frame.shaders.pbrForwardOpaque,
-                  passAttachmentId: 2,
-                });
-              }
-              if (frame.customDeferredGbufferQueues.length === 0) {
-                pass.drawRenderers({
-                  cullId: frame.mainCullId,
-                  passTag: PASS_TAG_FORWARD_OPAQUE,
-                  sortMode: SORT_MATERIAL_PSO,
-                  drawFlags: DRAW_FLAG_INSTANCING,
-                  queueMin: 2491,
-                  queueMax: 2500,
-                  layerMask: mask,
-                  viewUniformOffset: frame.viewUniformOffset,
-                  viewUniformLength: frame.viewUniformLength,
-                  extraBindings: frame.shadowBindSet,
-                  passAttachmentId: 2,
-                });
-              }
-              if (frame.skinnedObjectCount > 0) {
-                pass.drawRenderers({
-                  cullId: frame.mainCullId,
-                  passTag: PASS_TAG_FORWARD_OPAQUE,
-                  sortMode: SORT_MATERIAL_PSO,
-                  drawFlags: DRAW_FLAG_INSTANCING,
-                  queueMin: 2488,
-                  queueMax: 2489,
-                  layerMask: mask,
-                  viewUniformOffset: frame.viewUniformOffset,
-                  viewUniformLength: frame.viewUniformLength,
-                  extraBindings: frame.shadowBindSet,
-                  passAttachmentId: 2,
-                });
-              }
-            },
-          }),
-    },
-  );
-}
-
-function addDeferredSceneDataPass(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  mainDepth: KernelGraphTextureHandle,
-  hdrFormat: GPUTextureFormat,
-  hasStencil: boolean,
-  existingTemporal?: KernelGraphTextureHandle,
-): Result<void, KernelError> {
-  let sdTarget: KernelGraphTextureHandle;
-  if (existingTemporal !== undefined) {
-    sdTarget = existingTemporal;
-  } else {
-    const sdTargetRes = builder.importTexture(
-      'standard-scene-temporal',
-      { format: hdrFormat },
-      (frame) => frame.deferredSceneDataTextureId ?? (0 as TextureOrTempId),
-    );
-    if (!sdTargetRes.ok) return sdTargetRes;
-    sdTarget = sdTargetRes.value;
-  }
-  return builder.addRasterPass('standard-scene-data', {
-    when: (frame) =>
-      !frame.compositeOnly &&
-      frame.shaders.sceneDataTemporal !== 0 &&
-      (existingTemporal !== undefined || frame.deferredSceneDataTextureId !== undefined),
-    colorAttachments: [
-      existingTemporal !== undefined
-        ? { target: sdTarget, loadOp: 'load', storeOp: 'store' }
-        : { target: sdTarget, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, -1, 1] },
-    ],
-    depthAttachment: {
-      target: mainDepth,
-      loadOp: 'load',
-      storeOp: 'store',
-      ...(hasStencil ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const } : {}),
-    },
-    encode(pass, frame) {
-      if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;
-      applyPassViewportScissor(pass, frame);
-      const mask = frame.camera.cullMask ?? 0xffff_ffff;
-      if (frame.geometryLane !== 'direct' && frame.encodeDirectRowIndirectDraws !== undefined) {
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_FORWARD_OPAQUE,
-          sortMode: SORT_FRONT_TO_BACK,
-          drawFlags: DRAW_FLAG_INSTANCING,
-          queueMin: 0,
-          queueMax: 2347,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: frame.shaders.sceneDataTemporal,
-          passAttachmentId: 2,
-        });
-        if (
-          !frame.encodeDirectRowIndirectDraws(pass, {
-            queueMin: 2348,
-            queueMax: 2348,
-            layerMask: mask,
-            viewUniformOffset: frame.viewUniformOffset,
-            viewUniformLength: frame.viewUniformLength,
-            extraBindings: 0,
-            overrideShader: frame.shaders.sceneDataTemporal,
-            passAttachmentId: 2,
-            viewProj: frame.camera.viewProj,
-          })
-        ) {
-          pass.drawRenderers({
-            cullId: frame.mainCullId,
-            passTag: PASS_TAG_FORWARD_OPAQUE,
-            sortMode: SORT_FRONT_TO_BACK,
-            drawFlags: DRAW_FLAG_INSTANCING,
-            queueMin: 2348,
-            queueMax: 2348,
-            layerMask: mask,
-            viewUniformOffset: frame.viewUniformOffset,
-            viewUniformLength: frame.viewUniformLength,
-            overrideShader: frame.shaders.sceneDataTemporal,
-            passAttachmentId: 2,
-          });
-        }
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_FORWARD_OPAQUE,
-          sortMode: SORT_FRONT_TO_BACK,
-          drawFlags: DRAW_FLAG_INSTANCING,
-          queueMin: 2349,
-          queueMax: 2500,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: frame.shaders.sceneDataTemporal,
-          passAttachmentId: 2,
-        });
-      } else {
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_FORWARD_OPAQUE,
-          sortMode: SORT_FRONT_TO_BACK,
-          drawFlags: DRAW_FLAG_INSTANCING,
-          queueMin: 0,
-          queueMax: 2500,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: frame.shaders.sceneDataTemporal,
-          passAttachmentId: 2,
-        });
-      }
-    },
-  });
-}
-
-function drawGBufferExcludingQueues(
-  pass: Parameters<
-    NonNullable<
-      Parameters<
-        KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addRasterPass']
-      >[1]['encode']
-    >
-  >[0],
-  frame: KernelStandardPipelineFrame,
-  mask: number,
-  rangeMin: number,
-  rangeMax: number,
-  excludedSorted: readonly number[],
-  overrideShader: ShaderProgramId,
-  sortMode: 0 | 1 | 2 | 3,
-  attachId: number,
-): void {
-  let cur = rangeMin;
-  for (let i = 0; i < excludedSorted.length; i++) {
-    const q = excludedSorted[i] as number;
-    if (q < cur) continue;
-    if (q > rangeMax) break;
-    if (cur <= q - 1) {
-      pass.drawRenderers({
-        cullId: frame.mainCullId,
-        passTag: PASS_TAG_FORWARD_OPAQUE,
-        sortMode,
-        drawFlags: DRAW_FLAG_INSTANCING,
-        queueMin: cur,
-        queueMax: q - 1,
-        layerMask: mask,
-        viewUniformOffset: frame.viewUniformOffset,
-        viewUniformLength: frame.viewUniformLength,
-        overrideShader,
-        passAttachmentId: attachId,
-      });
-    }
-    cur = q + 1;
-  }
-  if (cur <= rangeMax) {
-    pass.drawRenderers({
-      cullId: frame.mainCullId,
-      passTag: PASS_TAG_FORWARD_OPAQUE,
-      sortMode,
-      drawFlags: DRAW_FLAG_INSTANCING,
-      queueMin: cur,
-      queueMax: rangeMax,
-      layerMask: mask,
-      viewUniformOffset: frame.viewUniformOffset,
-      viewUniformLength: frame.viewUniformLength,
-      overrideShader,
-      passAttachmentId: attachId,
-    });
-  }
-}
-
-function addGBufferPass(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  gbuf: StandardGBufferTargets,
-  compact = false,
-): Result<void, KernelError> {
-  const attachId = compact ? 4 : 3;
-  return builder.addRasterPass('standard-gbuffer', {
-    when: (frame) => !frame.compositeOnly,
-    colorAttachments: [
-      { target: gbuf.normal, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-      { target: gbuf.diffuse, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-      { target: gbuf.metalRough, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-      { target: gbuf.roughness, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
-    ],
-    depthAttachment: {
-      target: gbuf.depth,
-      loadOp: 'clear',
-      storeOp: 'store',
-      clearDepth: 0.0,
-    },
-    encode(pass, frame) {
-      if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;
-      applyPassViewportScissor(pass, frame);
-      const mask = frame.camera.cullMask ?? 0xffff_ffff;
-      const gbufShader = compact ? frame.shaders.gbufferCompact : frame.shaders.gbuffer;
-      const gbufSkinnedShader = compact
-        ? frame.shaders.gbufferCompactSkinned
-        : frame.shaders.gbufferSkinned;
-      const customQueues = frame.customGBufferQueues ?? [];
-      const excludedSorted =
-        customQueues.length > 0 ? customQueues.map((e) => e.queue).sort((a, b) => a - b) : [];
-      drawGBufferExcludingQueues(
-        pass,
-        frame,
-        mask,
-        0,
-        2450,
-        excludedSorted,
-        gbufShader,
-        SORT_FRONT_TO_BACK,
-        attachId,
-      );
-      drawGBufferExcludingQueues(
-        pass,
-        frame,
-        mask,
-        2491,
-        2500,
-        excludedSorted,
-        gbufShader,
-        SORT_MATERIAL_PSO,
-        attachId,
-      );
-      if (frame.skinnedObjectCount > 0) {
-        drawGBufferExcludingQueues(
-          pass,
-          frame,
-          mask,
-          2451,
-          2490,
-          excludedSorted,
-          gbufSkinnedShader,
-          SORT_MATERIAL_PSO,
-          attachId,
-        );
-      }
-      for (let i = 0; i < customQueues.length; i++) {
-        const entry = customQueues[i];
-        if (entry === undefined) continue;
-        if (entry.skinned === true && frame.skinnedObjectCount <= 0) continue;
-        pass.drawRenderers({
-          cullId: frame.mainCullId,
-          passTag: PASS_TAG_FORWARD_OPAQUE,
-          sortMode: SORT_MATERIAL_PSO,
-          drawFlags: DRAW_FLAG_INSTANCING,
-          queueMin: entry.queue,
-          queueMax: entry.queue,
-          layerMask: mask,
-          viewUniformOffset: frame.viewUniformOffset,
-          viewUniformLength: frame.viewUniformLength,
-          overrideShader: entry.shaderId,
-          passAttachmentId: attachId,
-        });
-      }
-    },
   });
 }
 
@@ -1494,49 +640,18 @@ function importShadowAndDepthTargets(
   {
     readonly shadowDepth: KernelGraphTextureHandle | undefined;
     readonly staticShadowDepth: KernelGraphTextureHandle | undefined;
-    readonly primaryShadowDepth: KernelGraphTextureHandle | undefined;
-    readonly primaryShadowDummy: KernelGraphTextureHandle | undefined;
+    readonly csmShadowDepth: KernelGraphTextureHandle | undefined;
+    readonly spotShadowDepth: KernelGraphTextureHandle | undefined;
+    readonly pointShadowDepth: KernelGraphTextureHandle | undefined;
     readonly opaqueDepthSnapshot: KernelGraphTextureHandle | undefined;
     readonly opaqueColorSnapshot: KernelGraphTextureHandle | undefined;
   },
   KernelError
 > {
-  let shadowDepth: KernelGraphTextureHandle | undefined;
-  let staticShadowDepth: KernelGraphTextureHandle | undefined;
-  let primaryShadowDepth: KernelGraphTextureHandle | undefined;
-  let primaryShadowDummy: KernelGraphTextureHandle | undefined;
-  if (topology.hasShadowLight) {
-    const sh = builder.importTexture(
-      'standard-shadow-depth',
-      { format: 'depth32float' },
-      (frame) => frame.cachedShadowTextureId ?? (0 as TextureOrTempId),
-    );
-    if (!sh.ok) return sh;
-    shadowDepth = sh.value;
-    if (topology.hasStaticShadowLayer === true) {
-      const ssh = builder.importTexture(
-        'standard-static-shadow-depth',
-        { format: 'depth32float' },
-        (frame) => frame.cachedStaticShadowTextureId ?? (0 as TextureOrTempId),
-      );
-      if (!ssh.ok) return ssh;
-      staticShadowDepth = ssh.value;
-    }
-    const psh = builder.importTexture(
-      'standard-primary-shadow-depth',
-      { format: 'depth32float' },
-      (frame) => frame.cachedPrimaryShadowTextureId ?? (0 as TextureOrTempId),
-    );
-    if (!psh.ok) return psh;
-    primaryShadowDepth = psh.value;
-    const pdummy = builder.importTexture(
-      'standard-primary-shadow-extract-dummy',
-      { format: 'r8unorm' },
-      (frame) => frame.cachedPrimaryShadowDummyTextureId ?? (0 as TextureOrTempId),
-    );
-    if (!pdummy.ok) return pdummy;
-    primaryShadowDummy = pdummy.value;
-  }
+  const typedShadows = importTypedShadowArrayTargets(builder, topology);
+  if (!typedShadows.ok) return typedShadows;
+  const { csmShadowDepth, staticCsmShadowDepth, spotShadowDepth, pointShadowDepth } =
+    typedShadows.value;
   let opaqueDepthSnapshot: KernelGraphTextureHandle | undefined;
   if (topology.hasOpaqueDepthSnapshot === true) {
     const snap = builder.importTexture(
@@ -1558,13 +673,58 @@ function importShadowAndDepthTargets(
     opaqueColorSnapshot = snapC.value;
   }
   return ok({
-    shadowDepth,
-    staticShadowDepth,
-    primaryShadowDepth,
-    primaryShadowDummy,
+    shadowDepth: csmShadowDepth,
+    staticShadowDepth: staticCsmShadowDepth,
+    csmShadowDepth,
+    spotShadowDepth,
+    pointShadowDepth,
     opaqueDepthSnapshot,
     opaqueColorSnapshot,
   });
+}
+
+function allocateForwardShadowOrContactTarget(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  directOutput: boolean,
+  scaleDesc: ReturnType<typeof resolveInternalSceneSizeDesc>,
+): Result<
+  {
+    readonly forwardShadowMask: KernelGraphTextureHandle | undefined;
+    readonly contactMask: KernelGraphTextureHandle | undefined;
+  },
+  KernelError
+> {
+  if (
+    topology.compositeOnly === true ||
+    topology.hasExternalDepthTarget === true ||
+    directOutput ||
+    topology.forwardScreenRoute === 'route-b'
+  ) {
+    return ok({ forwardShadowMask: undefined, contactMask: undefined });
+  }
+  if (
+    topology.forwardScreenShadow !== undefined &&
+    topology.forwardScreenRoute !== 'route-a' &&
+    topology.supportsScene4Bgl &&
+    topology.deferredPath !== true
+  ) {
+    const fm = builder.createTexture(FORWARD_DIRECTIONAL_SHADOW_PASS, {
+      format: topology.forwardScreenShadow.format,
+      ...(topology.forwardScreenShadow.neutral ? { width: 1, height: 1 } : scaleDesc),
+    });
+    if (!fm.ok) return fm;
+    return ok({ forwardShadowMask: fm.value, contactMask: undefined });
+  }
+  if (topology.hasContactShadow === true && topology.forwardScreenRoute !== 'route-a') {
+    const cm = builder.createTexture('standard-contact-mask', {
+      format: 'rgba8unorm',
+      ...scaleDesc,
+    });
+    if (!cm.ok) return cm;
+    return ok({ forwardShadowMask: undefined, contactMask: cm.value });
+  }
+  return ok({ forwardShadowMask: undefined, contactMask: undefined });
 }
 
 function allocateOptionalStandardTargets(
@@ -1572,17 +732,21 @@ function allocateOptionalStandardTargets(
   topology: KernelStandardGraphTopology,
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
   directOutput: boolean,
+  mainDepth: KernelGraphTextureHandle,
 ): Result<
   {
     readonly shadowDepth: KernelGraphTextureHandle | undefined;
     readonly staticShadowDepth: KernelGraphTextureHandle | undefined;
-    readonly primaryShadowDepth: KernelGraphTextureHandle | undefined;
-    readonly primaryShadowDummy: KernelGraphTextureHandle | undefined;
+    readonly csmShadowDepth: KernelGraphTextureHandle | undefined;
+    readonly spotShadowDepth: KernelGraphTextureHandle | undefined;
+    readonly pointShadowDepth: KernelGraphTextureHandle | undefined;
     readonly opaqueDepthSnapshot: KernelGraphTextureHandle | undefined;
     readonly opaqueColorSnapshot: KernelGraphTextureHandle | undefined;
-    readonly contactDepth: KernelGraphTextureHandle | undefined;
     readonly contactMask: KernelGraphTextureHandle | undefined;
-    readonly forwardPrepassDepth: KernelGraphTextureHandle | undefined;
+    readonly prepassCenterDepth: KernelGraphTextureHandle | undefined;
+    readonly msaaTemporal: KernelGraphTextureHandle | undefined;
+    readonly resolvedScreenDepth: KernelGraphTextureHandle | undefined;
+    readonly resolvedScreenTemporal: KernelGraphTextureHandle | undefined;
     readonly forwardHzb: KernelGraphTextureHandle | undefined;
     readonly forwardSsaoMask: KernelGraphTextureHandle | undefined;
     readonly ssrHistoryRead: KernelGraphTextureHandle | undefined;
@@ -1599,106 +763,96 @@ function allocateOptionalStandardTargets(
   const {
     shadowDepth,
     staticShadowDepth,
-    primaryShadowDepth,
-    primaryShadowDummy,
+    csmShadowDepth,
+    spotShadowDepth,
+    pointShadowDepth,
     opaqueDepthSnapshot,
     opaqueColorSnapshot,
   } = depthRes.value;
 
-  let contactDepth: KernelGraphTextureHandle | undefined;
-  let contactMask: KernelGraphTextureHandle | undefined;
-  let forwardPrepassDepth: KernelGraphTextureHandle | undefined;
-  let forwardHzb: KernelGraphTextureHandle | undefined;
+  let prepassCenterDepth: KernelGraphTextureHandle | undefined;
+  let msaaTemporal: KernelGraphTextureHandle | undefined;
+  let resolvedScreenDepth: KernelGraphTextureHandle | undefined;
+  let resolvedScreenTemporal: KernelGraphTextureHandle | undefined;
   let forwardSsaoMask: KernelGraphTextureHandle | undefined;
   let ssrHistoryRead: KernelGraphTextureHandle | undefined;
   let ssrHistoryWrite: KernelGraphTextureHandle | undefined;
-  let forwardShadowMask: KernelGraphTextureHandle | undefined;
-  const needsFallbackMsaaPrepassDepth =
-    !directOutput &&
-    !topology.supportsScene4Bgl &&
-    topology.sampleCount === 4 &&
-    features.some((f) => f.enabled !== false && f.name === 'kernel.capsule-shadow');
-  if (topology.forwardPrepassDepth === true && !directOutput && topology.deferredPath !== true) {
-    const preScale =
-      topology.renderScale !== undefined && topology.renderScale < 0.999
-        ? { scale: topology.renderScale }
-        : {};
-    const fpd = builder.createTexture('standard-scene-surface-center', {
-      format: 'depth32float',
-      ...preScale,
-    });
-    if (!fpd.ok) return fpd;
-    forwardPrepassDepth = fpd.value;
-    if (topology.forwardInlineSsr === true) {
-      const hzb = builder.createTexture('hzb', {
-        format: 'r32float',
-        mipLevelCount: Math.max(1, topology.hzbMipCount ?? 1),
-        ...preScale,
+  const scaleDesc = resolveInternalSceneSizeDesc(topology);
+  const { prepassMode, needsMsaaDepthResolve } = resolveGraphPrepassPlan(topology, features);
+
+  // Single-authority 4-state Forward prepass targets (ZERO normal/roughness overhead).
+  if (!directOutput && topology.deferredPath !== true) {
+    if (prepassMode === 'msaa-center-only') {
+      const centerRes = builder.createTexture('standard-scene-surface-depth', {
+        format: 'depth32float',
+        ...scaleDesc,
       });
-      if (!hzb.ok) return hzb;
-      forwardHzb = hzb.value;
+      if (!centerRes.ok) return centerRes;
+      prepassCenterDepth = centerRes.value;
+    } else if (prepassMode === 'msaa-native') {
+      if (topology.msaaTemporal === true) {
+        const tmpMsaa = builder.createTexture('scene-temporal-msaa', {
+          format: 'rgba16float',
+          sampleCount: 4,
+          ...scaleDesc,
+        });
+        if (!tmpMsaa.ok) return tmpMsaa;
+        msaaTemporal = tmpMsaa.value;
+      }
+      if (needsMsaaDepthResolve) {
+        const resDepth = builder.createTexture('forward-screen-depth-resolve-depth', {
+          format: 'depth32float',
+          ...scaleDesc,
+        });
+        if (!resDepth.ok) return resDepth;
+        resolvedScreenDepth = resDepth.value;
+        if (topology.msaaTemporal === true) {
+          const resTmp = builder.createTexture('standard-scene-temporal', {
+            format: 'rgba16float',
+            ...scaleDesc,
+          });
+          if (!resTmp.ok) return resTmp;
+          resolvedScreenTemporal = resTmp.value;
+        }
+      }
+    }
+    if (topology.forwardInlineSsr === true) {
       const histRead = builder.importTexture(
         'ssr-scene-color-history-read',
-        { format: topology.hdrFormat, ...preScale },
+        { format: topology.hdrFormat, ...scaleDesc },
         (frame) => frame.ssrHistoryReadId as TextureOrTempId,
       );
       if (!histRead.ok) return histRead;
       ssrHistoryRead = histRead.value;
       const histWrite = builder.importTexture(
         'ssr-scene-color-history-write',
-        { format: topology.hdrFormat, ...preScale },
+        { format: topology.hdrFormat, ...scaleDesc },
         (frame) => frame.ssrHistoryWriteId as TextureOrTempId,
       );
       if (!histWrite.ok) return histWrite;
       ssrHistoryWrite = histWrite.value;
     }
-    if (topology.forwardFullDepthSsao === true) {
+    if (
+      topology.forwardFullDepthSsao === true &&
+      topology.forwardScreenRoute !== 'route-a' &&
+      topology.forwardScreenRoute !== 'route-b'
+    ) {
       const aoRes = builder.createTexture('standard-forward-ssao', {
         format: 'r8unorm',
-        ...preScale,
+        ...scaleDesc,
       });
       if (!aoRes.ok) return aoRes;
       forwardSsaoMask = aoRes.value;
     }
   }
-  if (
-    topology.forwardScreenShadow !== undefined &&
-    topology.supportsScene4Bgl &&
-    !directOutput &&
-    topology.deferredPath !== true
-  ) {
-    const fm = builder.createTexture(FORWARD_DIRECTIONAL_SHADOW_PASS, {
-      format: topology.forwardScreenShadow.format,
-      ...(topology.forwardScreenShadow.neutral
-        ? { width: 1, height: 1 }
-        : resolveInternalSceneSizeDesc(topology)),
-    });
-    if (!fm.ok) return fm;
-    forwardShadowMask = fm.value;
-  } else if (
-    (topology.hasContactShadow === true || needsFallbackMsaaPrepassDepth) &&
-    !directOutput
-  ) {
-    const cd = builder.createTexture('standard-contact-depth', { format: 'depth32float' });
-    if (!cd.ok) return cd;
-    contactDepth = cd.value;
-    if (topology.hasContactShadow === true) {
-      const cm = builder.createTexture('standard-contact-mask', { format: 'rgba8unorm' });
-      if (!cm.ok) return cm;
-      contactMask = cm.value;
-    }
-  }
-
-  const needsLdrBuffer = needsStandardLdrBuffer(directOutput, topology, features);
-  let ldrColor: KernelGraphTextureHandle | undefined;
-  if (needsLdrBuffer) {
-    const ldr = builder.createTexture('standard-ldr-color', {
-      format: topology.outputFormat,
-      colorDomain: COLOR_DOMAIN_DISPLAY_ENCODED,
-    });
-    if (!ldr.ok) return ldr;
-    ldrColor = ldr.value;
-  }
+  const shadowMaskRes = allocateForwardShadowOrContactTarget(
+    builder,
+    topology,
+    directOutput,
+    scaleDesc,
+  );
+  if (!shadowMaskRes.ok) return shadowMaskRes;
+  const { contactMask, forwardShadowMask } = shadowMaskRes.value;
 
   let gbuffer: StandardGBufferTargets | undefined;
   let deferredGbuffer: DeferredGBufferTargets | undefined;
@@ -1706,11 +860,16 @@ function allocateOptionalStandardTargets(
     const dgRes = allocateDeferredGBufferTargets(builder, topology);
     if (!dgRes.ok) return dgRes;
     deferredGbuffer = dgRes.value;
-  } else if (topology.mrtGBuffer === true && topology.supportsScene4Bgl && !directOutput) {
+  } else if (
+    topology.mrtGBuffer === true &&
+    topology.forwardInlineSsr !== true &&
+    topology.supportsScene4Bgl &&
+    !directOutput
+  ) {
     const gbRes = allocateGBufferTargets(
       builder,
       topology,
-      topology.supportsDepth32FloatStencil8 === true ? 'depth32float-stencil8' : 'depth32float',
+      mainDepth,
       topology.compactGbuffer === true,
     );
     if (!gbRes.ok) return gbRes;
@@ -1719,24 +878,334 @@ function allocateOptionalStandardTargets(
   return ok({
     shadowDepth,
     staticShadowDepth,
-    primaryShadowDepth,
-    primaryShadowDummy,
+    csmShadowDepth,
+    spotShadowDepth,
+    pointShadowDepth,
     opaqueDepthSnapshot,
     opaqueColorSnapshot,
-    contactDepth,
     contactMask,
-    forwardPrepassDepth,
-    forwardHzb,
+    prepassCenterDepth,
+    msaaTemporal,
+    resolvedScreenDepth,
+    resolvedScreenTemporal,
+    forwardHzb: undefined,
     forwardSsaoMask,
     ssrHistoryRead,
     ssrHistoryWrite,
     forwardShadowMask,
-    ldrColor,
+    ldrColor: undefined,
     gbuffer,
     deferredGbuffer,
   });
 }
 
+function requiresScreenDepthPrepass(
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  sampleCount: 1 | 4,
+  hasVelocityFeature: boolean,
+): boolean {
+  const hasScreenDepthFeature = features.some(
+    (f) =>
+      f.enabled !== false &&
+      (f.name.includes('decal') ||
+        f.name.includes('gtao') ||
+        f.name.includes('dof') ||
+        f.name.includes('ssr') ||
+        f.name.includes('volumetric') ||
+        f.name.includes('fog') ||
+        f.name.includes('atmosphere') ||
+        f.name.includes('cloud') ||
+        f.name.includes('water') ||
+        f.name.includes('planar')),
+  );
+  return (
+    topology.aoEnabled === true ||
+    topology.forwardFullDepthSsao === true ||
+    topology.hasContactShadow === true ||
+    topology.forwardScreenShadow !== undefined ||
+    topology.hasOpaqueDepthSnapshot === true ||
+    topology.hasMotionBlur === true ||
+    hasScreenDepthFeature ||
+    (sampleCount === 4 && topology.hasDebugLines === true) ||
+    (hasVelocityFeature && topology.msaaTemporal !== true)
+  );
+}
+
+function canUseForwardPrepass(topology: KernelStandardGraphTopology): boolean {
+  return (
+    topology.compositeOnly !== true &&
+    topology.directTargetOutput !== true &&
+    topology.deferredPath !== true &&
+    topology.forwardPrepass !== false &&
+    topology.hasExternalDepthTarget !== true
+  );
+}
+
+function resolveSingleSamplePrepassMode(
+  topology: KernelStandardGraphTopology,
+  hasVelocityFeature: boolean,
+): KernelStandardPrepassMode {
+  if (
+    topology.forwardScreenShadow !== undefined ||
+    topology.hasContactShadow === true ||
+    topology.forwardFullDepthSsao === true ||
+    topology.forwardInlineSsr === true ||
+    hasVelocityFeature ||
+    topology.opaqueHzbTwoPhase === true ||
+    (topology.supportsScene4Bgl && topology.forwardPositionOnlyDepth !== false)
+  ) {
+    return 'single-sample';
+  }
+  return 'none';
+}
+
+function resolveMsaaPrepassMode(
+  topology: KernelStandardGraphTopology,
+  screenDepthRequired: boolean,
+  hasVelocityFeature: boolean,
+): KernelStandardPrepassMode {
+  if (
+    !topology.supportsScene4Bgl &&
+    topology.msaaTemporal !== true &&
+    (screenDepthRequired || topology.forwardInlineSsr === true || hasVelocityFeature)
+  ) {
+    return 'msaa-center-only';
+  }
+  if (
+    topology.supportsScene4Bgl &&
+    (topology.msaaTemporal === true ||
+      screenDepthRequired ||
+      topology.forwardInlineSsr === true ||
+      topology.forwardPositionOnlyDepth !== false)
+  ) {
+    return 'msaa-native';
+  }
+  return 'none';
+}
+
+function resolveGraphPrepassPlan(
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): { readonly prepassMode: KernelStandardPrepassMode; readonly needsMsaaDepthResolve: boolean } {
+  if (topology.prepassMode !== undefined) {
+    return {
+      prepassMode: topology.prepassMode,
+      needsMsaaDepthResolve: topology.needsMsaaDepthResolve === true,
+    };
+  }
+  const sampleCount = topology.sampleCount ?? 1;
+  const supportsCompute = topology.supportsCompute ?? topology.supportsScene4Bgl;
+  const hasVelocityFeature =
+    topology.hasVelocityFeature === true ||
+    features.some((f) => f.enabled !== false && f.name === 'kernel.scene-velocity');
+  const screenDepthRequired = requiresScreenDepthPrepass(
+    topology,
+    features,
+    sampleCount,
+    hasVelocityFeature,
+  );
+  const prepassMode: KernelStandardPrepassMode = !canUseForwardPrepass(topology)
+    ? 'none'
+    : sampleCount === 1
+      ? resolveSingleSamplePrepassMode(topology, hasVelocityFeature)
+      : resolveMsaaPrepassMode(topology, screenDepthRequired, hasVelocityFeature);
+  const needsMsaaDepthResolve =
+    topology.needsMsaaDepthResolve !== undefined
+      ? topology.needsMsaaDepthResolve
+      : prepassMode === 'msaa-native' &&
+        (screenDepthRequired ||
+          topology.msaaTemporal === true ||
+          (!supportsCompute && topology.forwardInlineSsr === true));
+  return { prepassMode, needsMsaaDepthResolve };
+}
+
+function allocateDirectSceneColorTargets(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  sampleCount: 1 | 4,
+): Result<
+  {
+    readonly hdrColor: KernelGraphTextureHandle;
+    readonly msaaColor: KernelGraphTextureHandle | undefined;
+    readonly sceneColorTargets: readonly KernelGraphTextureHandle[];
+    readonly resolveColorTargets: readonly KernelGraphTextureHandle[] | undefined;
+    readonly outputTarget: KernelGraphTextureHandle;
+    readonly directUsesTransientSceneColor: boolean;
+  },
+  KernelError
+> {
+  const directRes = importDirectSceneTargets(builder, topology);
+  if (!directRes.ok) return directRes;
+  const outputTarget = directRes.value[0] as KernelGraphTextureHandle;
+  const hasSceneStageFeatures = hasActiveStageFeature(features, [
+    'after-depth',
+    'after-opaque',
+    'before-medium',
+    'before-transparent',
+    'after-transparent',
+    'scene',
+  ]);
+  if (directRes.value.length === 1 && hasSceneStageFeatures) {
+    const transientFmt = topology.outputColorFormats?.[0] ?? topology.hdrFormat;
+    const transientRes = builder.createTexture('standard-direct-scene-color', {
+      format: transientFmt,
+    });
+    if (!transientRes.ok) return transientRes;
+    const hdrColor = transientRes.value;
+    if (sampleCount === 4) {
+      const msaaRes = allocateDirectMsaaTargets(builder, topology, 1);
+      if (!msaaRes.ok) return msaaRes;
+      return ok({
+        hdrColor,
+        msaaColor: msaaRes.value[0],
+        sceneColorTargets: msaaRes.value,
+        resolveColorTargets: [hdrColor],
+        outputTarget,
+        directUsesTransientSceneColor: true,
+      });
+    }
+    return ok({
+      hdrColor,
+      msaaColor: undefined,
+      sceneColorTargets: [hdrColor],
+      resolveColorTargets: undefined,
+      outputTarget,
+      directUsesTransientSceneColor: true,
+    });
+  }
+  if (sampleCount === 4) {
+    const msaaRes = allocateDirectMsaaTargets(builder, topology, directRes.value.length);
+    if (!msaaRes.ok) return msaaRes;
+    return ok({
+      hdrColor: outputTarget,
+      msaaColor: msaaRes.value[0],
+      sceneColorTargets: msaaRes.value,
+      resolveColorTargets: directRes.value,
+      outputTarget,
+      directUsesTransientSceneColor: false,
+    });
+  }
+  return ok({
+    hdrColor: outputTarget,
+    msaaColor: undefined,
+    sceneColorTargets: directRes.value,
+    resolveColorTargets: undefined,
+    outputTarget,
+    directUsesTransientSceneColor: false,
+  });
+}
+
+function buildIndexedLayerExtras(
+  prefix: string,
+  target: KernelGraphTextureHandle | undefined,
+  layerCount: number | undefined,
+): Record<string, KernelGraphTextureHandle> {
+  const out: Record<string, KernelGraphTextureHandle> = {};
+  if (target === undefined) return out;
+  const n = Math.max(0, layerCount ?? 0);
+  for (let i = 0; i < n; i++) out[`${prefix}-${i}`] = target;
+  return out;
+}
+
+function buildTypedShadowTargetExtras(
+  topology: KernelStandardGraphTopology,
+  csmShadowDepth: KernelGraphTextureHandle | undefined,
+  spotShadowDepth: KernelGraphTextureHandle | undefined,
+  pointShadowDepth: KernelGraphTextureHandle | undefined,
+): Record<string, KernelGraphTextureHandle> {
+  return {
+    ...(csmShadowDepth === undefined ? {} : { 'csm-shadow-map': csmShadowDepth }),
+    ...(spotShadowDepth === undefined
+      ? {}
+      : {
+          'spot-shadow-map': spotShadowDepth,
+          ...buildIndexedLayerExtras(
+            'spot-shadow-layer',
+            spotShadowDepth,
+            topology.spotArrayLayers,
+          ),
+        }),
+    ...(pointShadowDepth === undefined
+      ? {}
+      : {
+          'point-shadow-map': pointShadowDepth,
+          ...buildIndexedLayerExtras(
+            'point-shadow-layer',
+            pointShadowDepth,
+            topology.pointCubeArrayLayers,
+          ),
+        }),
+  };
+}
+
+function buildDeferredGbufferTargetExtras(
+  topology: KernelStandardGraphTopology,
+  deferredGbuffer: DeferredGBufferTargets | undefined,
+): Record<string, KernelGraphTextureHandle> {
+  if (deferredGbuffer === undefined) return {};
+  return {
+    deferredGbufNormalPacked: deferredGbuffer.normalPacked,
+    deferredGbufSpecular: deferredGbuffer.specular,
+    deferredGbufAlbedo: deferredGbuffer.albedo,
+    ...(deferredGbuffer.temporal === undefined
+      ? {}
+      : { deferredGbufTemporal: deferredGbuffer.temporal }),
+    ...(topology.deferredVisibleSurface === true && deferredGbuffer.temporal !== undefined
+      ? { deferredGbufVelocity: deferredGbuffer.temporal }
+      : {}),
+    ...(deferredGbuffer.context === undefined
+      ? {}
+      : { deferredGbufContext: deferredGbuffer.context }),
+    ...(deferredGbuffer.subsurfaceDiffuse === undefined
+      ? {}
+      : { deferredSubsurfaceDiffuse: deferredGbuffer.subsurfaceDiffuse }),
+    ...(deferredGbuffer.screenAo === undefined ? {} : { deferredAo: deferredGbuffer.screenAo }),
+  };
+}
+
+function buildStandardPipelineTargetExtras(
+  topology: KernelStandardGraphTopology,
+  prepassMode: KernelStandardPrepassMode,
+  hdrColor: KernelGraphTextureHandle,
+  mainDepth: KernelGraphTextureHandle,
+  msaaColor: KernelGraphTextureHandle | undefined,
+  msaaTemporal: KernelGraphTextureHandle | undefined,
+  prepassCenterDepth: KernelGraphTextureHandle | undefined,
+  gbuffer: StandardGBufferTargets | undefined,
+  deferredGbuffer: DeferredGBufferTargets | undefined,
+  csmShadowDepth: KernelGraphTextureHandle | undefined,
+  spotShadowDepth: KernelGraphTextureHandle | undefined,
+  pointShadowDepth: KernelGraphTextureHandle | undefined,
+): Record<string, KernelGraphTextureHandle> {
+  return {
+    'pre-dof-color': hdrColor,
+    ...(msaaTemporal === undefined ? {} : { [SCENE_TEMPORAL_MSAA_EXTRA_KEY]: msaaTemporal }),
+    ...(prepassCenterDepth === undefined
+      ? {}
+      : { [PREPASS_CENTER_DEPTH_EXTRA_KEY]: prepassCenterDepth }),
+    ...(prepassMode === 'none' && topology.deferredPath !== true
+      ? { [PREPASS_DISABLED_EXTRA_KEY]: mainDepth }
+      : {}),
+    ...(gbuffer === undefined
+      ? {}
+      : {
+          gbufNormal: gbuffer.normal,
+          gbufDiffuse: gbuffer.diffuse,
+          gbufMetalRough: gbuffer.metalRough,
+          gbufRoughness: gbuffer.roughness,
+          gbufDepth: gbuffer.depth,
+        }),
+    ...buildDeferredGbufferTargetExtras(topology, deferredGbuffer),
+    ...(msaaColor === undefined ? {} : { msaaColor }),
+    ...(topology.waterUnderwater === true ? { 'water-underwater': mainDepth } : {}),
+    ...(topology.hasPlanarReflectionInline === true
+      ? { 'planar-reflection-inline': hdrColor }
+      : {}),
+    ...buildTypedShadowTargetExtras(topology, csmShadowDepth, spotShadowDepth, pointShadowDepth),
+  };
+}
 function allocateStandardTargets(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -1761,46 +1230,14 @@ function allocateStandardTargets(
   let directUsesTransientSceneColor = false;
 
   if (directOutput) {
-    const directRes = importDirectSceneTargets(builder, topology);
+    const directRes = allocateDirectSceneColorTargets(builder, topology, features, sampleCount);
     if (!directRes.ok) return directRes;
-    outputTarget = directRes.value[0] as KernelGraphTextureHandle;
-    const hasSceneStageFeatures = hasActiveStageFeature(features, [
-      'after-depth',
-      'after-opaque',
-      'before-medium',
-      'before-transparent',
-      'after-transparent',
-      'scene',
-    ]);
-    if (directRes.value.length === 1 && hasSceneStageFeatures) {
-      const transientFmt = topology.outputColorFormats?.[0] ?? topology.hdrFormat;
-      const transientRes = builder.createTexture('standard-direct-scene-color', {
-        format: transientFmt,
-      });
-      if (!transientRes.ok) return transientRes;
-      hdrColor = transientRes.value;
-      directUsesTransientSceneColor = true;
-      if (sampleCount === 4) {
-        const msaaRes = allocateDirectMsaaTargets(builder, topology, 1);
-        if (!msaaRes.ok) return msaaRes;
-        sceneColorTargets = msaaRes.value;
-        resolveColorTargets = [hdrColor];
-        msaaColor = msaaRes.value[0];
-      } else {
-        sceneColorTargets = [hdrColor];
-      }
-    } else {
-      hdrColor = outputTarget;
-      if (sampleCount === 4) {
-        const msaaRes = allocateDirectMsaaTargets(builder, topology, directRes.value.length);
-        if (!msaaRes.ok) return msaaRes;
-        sceneColorTargets = msaaRes.value;
-        resolveColorTargets = directRes.value;
-        msaaColor = msaaRes.value[0];
-      } else {
-        sceneColorTargets = directRes.value;
-      }
-    }
+    hdrColor = directRes.value.hdrColor;
+    msaaColor = directRes.value.msaaColor;
+    sceneColorTargets = directRes.value.sceneColorTargets;
+    resolveColorTargets = directRes.value.resolveColorTargets;
+    outputTarget = directRes.value.outputTarget;
+    directUsesTransientSceneColor = directRes.value.directUsesTransientSceneColor;
   } else {
     const allocRes = allocateHdrAndOutputTargets(builder, topology, sampleCount);
     if (!allocRes.ok) return allocRes;
@@ -1815,18 +1252,27 @@ function allocateStandardTargets(
   if (!depthRes.ok) return depthRes;
   const { mainDepth, externalDepth } = depthRes.value;
 
-  const optRes = allocateOptionalStandardTargets(builder, topology, features, directOutput);
+  const optRes = allocateOptionalStandardTargets(
+    builder,
+    topology,
+    features,
+    directOutput,
+    mainDepth,
+  );
   if (!optRes.ok) return optRes;
   const {
     shadowDepth,
     staticShadowDepth,
-    primaryShadowDepth,
-    primaryShadowDummy,
+    csmShadowDepth,
+    spotShadowDepth,
+    pointShadowDepth,
     opaqueDepthSnapshot,
     opaqueColorSnapshot,
-    contactDepth,
     contactMask,
-    forwardPrepassDepth,
+    prepassCenterDepth,
+    msaaTemporal,
+    resolvedScreenDepth,
+    resolvedScreenTemporal,
     forwardHzb,
     forwardSsaoMask,
     ssrHistoryRead,
@@ -1838,50 +1284,37 @@ function allocateStandardTargets(
   } = optRes.value;
 
   const sceneExtent = resolveInternalSceneExtent(topology);
+  const { prepassMode } = resolveGraphPrepassPlan(topology, features);
   const targets = createPipelineTargets({
     sceneColor: hdrColor,
     sceneDepth: mainDepth,
-    ...(shadowDepth === undefined ? {} : { shadowMap: shadowDepth }),
+    hdrFormat: topology.hdrFormat,
+    ...(shadowDepth === undefined
+      ? {}
+      : {
+          shadowMap: shadowDepth,
+          shadowMapArrayLayers: Math.max(1, topology.csmArrayLayers ?? 1),
+        }),
     ...(ldrColor === undefined ? {} : { ldrColor }),
     ...(directOutput || topology.renderScale === undefined || topology.renderScale >= 0.999
       ? {}
       : { sceneScale: Math.max(0.5, Math.min(1, topology.renderScale)) }),
     ...(sceneExtent === undefined ? {} : { sceneExtent }),
     ...(topology.hasTransparent ? { hasTransparent: true } : {}),
-    extras: {
-      'pre-dof-color': hdrColor,
-      ...(gbuffer === undefined
-        ? {}
-        : {
-            gbufNormal: gbuffer.normal,
-            gbufDiffuse: gbuffer.diffuse,
-            gbufMetalRough: gbuffer.metalRough,
-            gbufRoughness: gbuffer.roughness,
-            gbufDepth: gbuffer.depth,
-          }),
-      ...(deferredGbuffer === undefined
-        ? {}
-        : {
-            deferredGbufNormalPacked: deferredGbuffer.normalPacked,
-            deferredGbufSpecular: deferredGbuffer.specular,
-            deferredGbufAlbedo: deferredGbuffer.albedo,
-            ...(deferredGbuffer.temporal === undefined
-              ? {}
-              : { deferredGbufTemporal: deferredGbuffer.temporal }),
-            ...(topology.deferredVisibleSurface === true && deferredGbuffer.temporal !== undefined
-              ? { deferredGbufVelocity: deferredGbuffer.temporal }
-              : {}),
-            ...(deferredGbuffer.context === undefined
-              ? {}
-              : { deferredGbufContext: deferredGbuffer.context }),
-            ...(deferredGbuffer.subsurfaceDiffuse === undefined
-              ? {}
-              : { deferredSubsurfaceDiffuse: deferredGbuffer.subsurfaceDiffuse }),
-          }),
-      ...(deferredGbuffer?.screenAo === undefined ? {} : { deferredAo: deferredGbuffer.screenAo }),
-      ...(msaaColor === undefined ? {} : { msaaColor }),
-      ...(topology.waterUnderwater === true ? { 'water-underwater': mainDepth } : {}),
-    },
+    extras: buildStandardPipelineTargetExtras(
+      topology,
+      prepassMode,
+      hdrColor,
+      mainDepth,
+      msaaColor,
+      msaaTemporal,
+      prepassCenterDepth,
+      gbuffer,
+      deferredGbuffer,
+      csmShadowDepth,
+      spotShadowDepth,
+      pointShadowDepth,
+    ),
     outputTarget,
   });
   return ok({
@@ -1892,14 +1325,19 @@ function allocateStandardTargets(
     mainDepth,
     externalDepth,
     shadowDepth,
+    csmShadowDepth,
+    spotShadowDepth,
+    pointShadowDepth,
     staticShadowDepth,
-    primaryShadowDepth,
-    primaryShadowDummy,
+    primaryShadowDepth: undefined,
+    primaryShadowDummy: undefined,
     opaqueDepthSnapshot,
     opaqueColorSnapshot,
-    contactDepth,
     contactMask,
-    forwardPrepassDepth,
+    prepassCenterDepth,
+    msaaTemporal,
+    resolvedScreenDepth,
+    resolvedScreenTemporal,
     forwardHzb,
     forwardSsaoMask,
     ssrHistoryRead,
@@ -1922,36 +1360,35 @@ function buildStandardShadowAndSkyPhase(
 ): Result<void, KernelError> {
   const preShadow = runFeatureStages(builder, features, allocated.targets, ['before-shadow']);
   if (!preShadow.ok) return preShadow;
-  if (allocated.shadowDepth !== undefined) {
-    const sh = addShadowPass(builder, allocated.shadowDepth, allocated.staticShadowDepth);
-    if (!sh.ok) return sh;
-    if (allocated.primaryShadowDepth !== undefined && allocated.primaryShadowDummy !== undefined) {
-      const ext = addPrimaryShadowTileExtractPass(
-        builder,
-        allocated.shadowDepth,
-        allocated.primaryShadowDepth,
-        allocated.primaryShadowDummy,
-      );
-      if (!ext.ok) return ext;
-    }
-  }
-  if (allocated.contactDepth !== undefined) {
-    allocated.targets.setExtra?.('prepass-depth', allocated.contactDepth);
-  }
+  const sh = addStandardTypedShadowPasses(builder, topology, {
+    csmShadowDepth: allocated.csmShadowDepth,
+    staticCsmShadowDepth: allocated.staticShadowDepth,
+    spotShadowDepth: allocated.spotShadowDepth,
+    pointShadowDepth: allocated.pointShadowDepth,
+  });
+  if (!sh.ok) return sh;
   const mid = runFeatureStages(builder, features, allocated.targets, [
     'after-shadow',
     'environment',
   ]);
   if (!mid.ok) return mid;
-  if (topology.directOutputMergedPass !== true) {
-    const skyTarget = allocated.msaaColor ?? allocated.hdrColor;
+  // In Deferred, emit Sky/Background before `standard-gbuffer` (hdrColor starts with sky).
+  // In Forward, Sky/Background is emitted immediately before `standard-forward-opaque` inside
+  // `buildStandardGeometryPhase` sharing `mainDepth` + `storeOp: 'auto'` so sky + opaque +
+  // transparent merge into ONE GPU render pass.
+  if (allocated.deferredGbuffer !== undefined && topology.directOutputMergedPass !== true) {
+    const skyTarget = allocated.hdrColor;
     const directOutput =
       topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor;
     if (topology.hasBackgroundTexture) {
-      const bg = addBackgroundTexturePass(builder, skyTarget, directOutput);
+      const bg = addBackgroundTexturePass(builder, skyTarget, directOutput, {
+        compositeOnly: topology.compositeOnly === true,
+      });
       if (!bg.ok) return bg;
     } else if (topology.hasSkybox) {
-      const sky = addSkyboxPass(builder, skyTarget, directOutput);
+      const sky = addSkyboxPass(builder, skyTarget, directOutput, {
+        compositeOnly: topology.compositeOnly === true,
+      });
       if (!sky.ok) return sky;
     }
   }
@@ -1960,25 +1397,22 @@ function buildStandardShadowAndSkyPhase(
 
 function addGeometryPostSubpasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  _topology: KernelStandardGraphTopology,
+  topology: KernelStandardGraphTopology,
   allocated: StandardGraphTargets,
   isMsaa: boolean,
 ): Result<void, KernelError> {
   if (isMsaa && allocated.externalDepth !== undefined) {
-    const resolveDepth = addDepthResolvePass(builder, allocated.mainDepth, allocated.externalDepth);
+    const resolveDepth = addDepthResolvePass(
+      builder,
+      allocated.mainDepth,
+      allocated.externalDepth,
+      'standard-external-depth-resolve',
+      true,
+      { compositeOnly: topology.compositeOnly === true },
+    );
     if (!resolveDepth.ok) return resolveDepth;
   }
   return ok(undefined);
-}
-
-function addOptionalContactShadowPrepasses(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  allocated: StandardGraphTargets,
-): Result<void, KernelError> {
-  if (allocated.contactDepth === undefined) {
-    return ok(undefined);
-  }
-  return addContactShadowPrepasses(builder, allocated.contactDepth, allocated.contactMask);
 }
 
 function addMediumMsaaPairedResolves(
@@ -2068,12 +1502,15 @@ function addOptionalOpaqueSnapshots(
     if (!pairedRes.ok) return pairedRes;
     pairedMediumBackdrop = pairedRes.value;
   } else if (allocated.opaqueDepthSnapshot !== undefined) {
+    const snapSource = allocated.targets.resolvedDepth ?? allocated.mainDepth;
+    const snapIsMsaa = snapSource === allocated.mainDepth && isMsaa;
     const snapRes = addDepthResolvePass(
       builder,
-      allocated.mainDepth,
+      snapSource,
       allocated.opaqueDepthSnapshot,
       'standard-opaque-depth-snapshot',
-      isMsaa,
+      snapIsMsaa,
+      { compositeOnly: topology.compositeOnly === true },
     );
     if (!snapRes.ok) return snapRes;
   }
@@ -2088,28 +1525,7 @@ function addOptionalOpaqueSnapshots(
   return ok(pairedMediumBackdrop);
 }
 
-function shouldResolveOpaqueColorForMsaa(
-  topology: KernelStandardGraphTopology,
-  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
-  isMsaa: boolean,
-): boolean {
-  return (
-    isMsaa &&
-    (!topology.hasTransparent ||
-      topology.aoEnabled === true ||
-      topology.hasWaterSlw === true ||
-      topology.hasTransmission === true ||
-      topology.hasOpaqueColorSnapshot === true ||
-      hasActiveStageFeature(features, [
-        'after-depth',
-        'after-opaque',
-        'before-medium',
-        'before-transparent',
-      ]))
-  );
-}
-
-export interface KernelStandardPipelineRuntimeDeps {
+export interface KernelStandardPipelineRuntimeDeps extends StandardForwardScreenRuntimeDeps {
   readonly historyPool?: TemporalHistoryPool | undefined;
   readonly depthPyramidShaders?: KernelDepthPyramidShaders | undefined;
   readonly deferredSsrShaders?: KernelDeferredSsrShaders | undefined;
@@ -2154,6 +1570,956 @@ function addOptionalOcclusionRetest(
   );
 }
 
+function addDeferredHzbAndAoPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  allocated: StandardGraphTargets,
+  effectiveDgbuf: DeferredGBufferTargets,
+  scaledW: number,
+  scaledH: number,
+  deps?: KernelStandardPipelineRuntimeDeps,
+): Result<KernelDepthPyramidGraphOutput | undefined, KernelError> {
+  // Build ONE shared per-view conservative HZB Depth Pyramid for Deferred AO (SSAO/GTAO) & Deferred SSR.
+  let sharedHzb: KernelDepthPyramidGraphOutput | undefined;
+  if (topology.deferredAo === true || topology.deferredSsr === true) {
+    const hzbRes = ensureSharedViewHzb(
+      builder,
+      topology,
+      allocated.targets,
+      allocated.mainDepth,
+      deps,
+      false,
+    );
+    if (!hzbRes.ok) return hzbRes;
+    sharedHzb = hzbRes.value;
+  }
+
+  // Deferred AO: consumes GBuffer `normalPacked` + `temporal` + `mainDepth` + shared `hzb`.
+  // Supports both compute (WebGPU/Native) and non-compute raster (WebGL2) paths.
+  if (
+    effectiveDgbuf.screenAo !== undefined &&
+    sharedHzb !== undefined &&
+    deps?.hdrpAoShaders !== undefined
+  ) {
+    if (topology.deferredGtao === true && deps.historyPool !== undefined) {
+      const gtaoRes = addKernelDeferredGtaoPasses(builder, {
+        mainDepth: allocated.mainDepth,
+        normalPacked: effectiveDgbuf.normalPacked,
+        sceneTemporal: effectiveDgbuf.temporal,
+        destination: effectiveDgbuf.screenAo,
+        hzb: sharedHzb,
+        width: scaledW,
+        height: scaledH,
+        compactGbuffer: topology.compactGbuffer === true,
+        spatialFilter: topology.deferredGtaoSpatialFilter,
+        temporalFilter: topology.deferredGtaoTemporalFilter,
+        downsample: topology.deferredGtaoDownsample,
+        useNormals: topology.deferredGtaoUseNormals,
+        useCompute:
+          topology.deferredGtaoCompute ?? topology.supportsCompute ?? topology.supportsScene4Bgl,
+        historyPool: deps.historyPool,
+        shaders: deps.hdrpAoShaders,
+        onHistoryAdvance: deps.onGtaoHistoryAdvance,
+      });
+      if (!gtaoRes.ok) return gtaoRes;
+      allocated.targets.setExtra?.('deferredAoWritten', effectiveDgbuf.screenAo);
+    } else {
+      const aoRes = addKernelDeferredSsaoPasses(builder, {
+        mainDepth: allocated.mainDepth,
+        normalPacked: effectiveDgbuf.normalPacked,
+        destination: effectiveDgbuf.screenAo,
+        hzb: sharedHzb,
+        width: scaledW,
+        height: scaledH,
+        shaders: deps.hdrpAoShaders,
+      });
+      if (!aoRes.ok) return aoRes;
+      allocated.targets.setExtra?.('deferredAoWritten', effectiveDgbuf.screenAo);
+    }
+  }
+
+  return ok(sharedHzb);
+}
+
+function addDeferredForwardOnlySubphase(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  effectiveDgbuf: DeferredGBufferTargets,
+  forwardOnlyOcclusionRetest: boolean,
+): Result<void, KernelError> {
+  const fwdRes = addDeferredForwardOpaquePass(
+    builder,
+    allocated.hdrColor,
+    allocated.mainDepth,
+    allocated.shadowDepth,
+    topology.hasStencil === true,
+    allocated.targets.extras['light-function-atlas'],
+    forwardOnlyOcclusionRetest,
+    false,
+    allocated.spotShadowDepth,
+    allocated.pointShadowDepth,
+  );
+  if (!fwdRes.ok) return fwdRes;
+  if (forwardOnlyOcclusionRetest) {
+    const visible = runFeatureStages(builder, features, allocated.targets, [
+      'after-opaque-visible',
+    ]);
+    if (!visible.ok) return visible;
+    const retestRes = addDeferredForwardOpaquePass(
+      builder,
+      allocated.hdrColor,
+      allocated.mainDepth,
+      allocated.shadowDepth,
+      topology.hasStencil === true,
+      allocated.targets.extras['light-function-atlas'],
+      false,
+      true,
+      allocated.spotShadowDepth,
+      allocated.pointShadowDepth,
+    );
+    if (!retestRes.ok) return retestRes;
+  }
+  if (topology.hasDeferredSceneData === true) {
+    const sdRes = addDeferredSceneDataPass(
+      builder,
+      allocated.mainDepth,
+      topology.hdrFormat,
+      topology.hasStencil === true,
+      effectiveDgbuf.temporal,
+    );
+    if (!sdRes.ok) return sdRes;
+  }
+  return ok(undefined);
+}
+
+function resolveForwardGeometryPrepassFlags(
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  isMsaa: boolean,
+): {
+  readonly prepassMode: KernelStandardPrepassMode;
+  readonly forwardScreenShadow:
+    | { readonly mask: KernelGraphTextureHandle; readonly neutral: boolean }
+    | undefined;
+  readonly hasOcclusionRetest: boolean;
+  readonly prepassOcclusionRetest: boolean;
+  readonly forwardTwoPhaseHzb: boolean;
+} {
+  const { prepassMode } = resolveGraphPrepassPlan(topology, features);
+  const forwardScreenShadow =
+    allocated.forwardShadowMask !== undefined && topology.forwardScreenShadow !== undefined
+      ? { mask: allocated.forwardShadowMask, neutral: topology.forwardScreenShadow.neutral }
+      : undefined;
+  const hasPreOpaqueDepthConsumer =
+    forwardScreenShadow !== undefined ||
+    topology.forwardScreenShadow !== undefined ||
+    allocated.contactMask !== undefined ||
+    allocated.forwardHzb !== undefined ||
+    allocated.forwardSsaoMask !== undefined;
+  const hasAfterOpaqueVisible =
+    !isMsaa && hasActiveStageFeature(features, ['after-opaque-visible']);
+  const hasOcclusionRetest = hasAfterOpaqueVisible && !hasPreOpaqueDepthConsumer;
+  const prepassOcclusionRetest =
+    hasAfterOpaqueVisible && hasPreOpaqueDepthConsumer && prepassMode === 'single-sample';
+  const forwardTwoPhaseHzb =
+    !hasOcclusionRetest &&
+    !hasPreOpaqueDepthConsumer &&
+    topology.opaqueHzbTwoPhase === true &&
+    !isMsaa &&
+    topology.supportsScene4Bgl &&
+    topology.directTargetOutput !== true &&
+    topology.hasExternalDepthTarget !== true;
+  return {
+    prepassMode,
+    forwardScreenShadow,
+    hasOcclusionRetest,
+    prepassOcclusionRetest,
+    forwardTwoPhaseHzb,
+  };
+}
+
+function addSingleSampleDepthPrepassWithRetest(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  compositeOnly: boolean,
+  prepassOcclusionRetest: boolean,
+): Result<void, KernelError> {
+  const preRes = addUnifiedDepthPrepass(
+    builder,
+    'standard-scene-surface-data',
+    allocated.mainDepth,
+    topology.forwardPositionOnlyDepth !== false,
+    compositeOnly,
+    prepassOcclusionRetest,
+  );
+  if (!preRes.ok) return preRes;
+  if (!prepassOcclusionRetest) return ok(undefined);
+  const visible = runFeatureStages(builder, features, allocated.targets, ['after-opaque-visible']);
+  if (!visible.ok) return visible;
+  return addUnifiedDepthPrepassRetest(
+    builder,
+    'standard-scene-surface-data-retest',
+    allocated.mainDepth,
+    compositeOnly,
+  );
+}
+
+function addForwardDepthPrepassSubphase(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  prepassMode: KernelStandardPrepassMode,
+  velocityPrimedMainDepth: boolean,
+  hasOcclusionRetest: boolean,
+  prepassOcclusionRetest: boolean,
+  forwardTwoPhaseHzb: boolean,
+  isMsaa: boolean,
+  compositeOnly: boolean,
+): Result<
+  {
+    readonly mainDepthSeeded: boolean;
+    readonly screenDepth: KernelGraphTextureHandle;
+    readonly hzbDepthSource: KernelGraphTextureHandle;
+    readonly hzbSourceIsMsaa: boolean;
+  },
+  KernelError
+> {
+  let mainDepthSeeded = velocityPrimedMainDepth;
+  let screenDepth: KernelGraphTextureHandle = allocated.mainDepth;
+  let hzbDepthSource: KernelGraphTextureHandle = allocated.mainDepth;
+  let hzbSourceIsMsaa = isMsaa;
+
+  if (prepassMode === 'single-sample') {
+    if (!velocityPrimedMainDepth && !hasOcclusionRetest && !forwardTwoPhaseHzb) {
+      const preRes = addSingleSampleDepthPrepassWithRetest(
+        builder,
+        topology,
+        features,
+        allocated,
+        compositeOnly,
+        prepassOcclusionRetest,
+      );
+      if (!preRes.ok) return preRes;
+      mainDepthSeeded = true;
+    }
+    screenDepth = allocated.mainDepth;
+    hzbDepthSource = allocated.mainDepth;
+    hzbSourceIsMsaa = false;
+    allocated.targets.setExtra?.('prepass-depth', allocated.mainDepth);
+  } else if (prepassMode === 'msaa-native') {
+    if (!velocityPrimedMainDepth) {
+      const preRes = addUnifiedDepthPrepass(
+        builder,
+        'standard-scene-surface-data',
+        allocated.mainDepth,
+        topology.forwardPositionOnlyDepth !== false,
+        compositeOnly,
+      );
+      if (!preRes.ok) return preRes;
+      mainDepthSeeded = true;
+      if (allocated.msaaTemporal !== undefined) {
+        const msaaSdRes = addDeferredSceneDataPass(
+          builder,
+          allocated.mainDepth,
+          'rgba16float',
+          topology.hasStencil === true,
+          allocated.msaaTemporal,
+          true,
+          true,
+        );
+        if (!msaaSdRes.ok) return msaaSdRes;
+      }
+    }
+    if (allocated.resolvedScreenDepth !== undefined) {
+      const resolveRes = addDepthResolvePass(
+        builder,
+        allocated.mainDepth,
+        allocated.resolvedScreenDepth,
+        'forward-screen-depth-resolve',
+        true,
+        {
+          sourceTemporal: allocated.msaaTemporal,
+          dstTemporal: allocated.resolvedScreenTemporal,
+          compositeOnly,
+        },
+      );
+      if (!resolveRes.ok) return resolveRes;
+      screenDepth = allocated.resolvedScreenDepth;
+      hzbDepthSource = allocated.resolvedScreenDepth;
+      hzbSourceIsMsaa = false;
+      allocated.targets.resolvedDepth = allocated.resolvedScreenDepth;
+      allocated.targets.setExtra('resolvedDepth', allocated.resolvedScreenDepth);
+      allocated.targets.setExtra('opaque-depth', allocated.resolvedScreenDepth);
+      allocated.targets.setExtra('prepass-depth', allocated.resolvedScreenDepth);
+      if (allocated.resolvedScreenTemporal !== undefined) {
+        allocated.targets.setExtra('sceneTemporal', allocated.resolvedScreenTemporal);
+      }
+    } else {
+      // Direct 4x MSAA HZB seeding (e.g. inline SSR + native HZB without 1x depth consumers).
+      screenDepth = allocated.mainDepth;
+      hzbDepthSource = allocated.mainDepth;
+      hzbSourceIsMsaa = true;
+    }
+  } else if (prepassMode === 'msaa-center-only') {
+    mainDepthSeeded = false;
+    if (allocated.prepassCenterDepth !== undefined) {
+      const velocityWroteCenter =
+        allocated.targets.extras[SCENE_VELOCITY_DEPTH_EXTRA_KEY] === allocated.prepassCenterDepth;
+      if (!velocityWroteCenter) {
+        const centerRes = addUnifiedDepthPrepass(
+          builder,
+          'standard-scene-surface-center',
+          allocated.prepassCenterDepth,
+          false,
+          compositeOnly,
+        );
+        if (!centerRes.ok) return centerRes;
+      }
+      screenDepth = allocated.prepassCenterDepth;
+      hzbDepthSource = allocated.prepassCenterDepth;
+      hzbSourceIsMsaa = false;
+      allocated.targets.resolvedDepth = allocated.prepassCenterDepth;
+      allocated.targets.setExtra('resolvedDepth', allocated.prepassCenterDepth);
+      allocated.targets.setExtra('opaque-depth', allocated.prepassCenterDepth);
+      allocated.targets.setExtra('prepass-depth', allocated.prepassCenterDepth);
+    }
+  } else {
+    // Case 1 (`none`): `main` owns and clears `mainDepth`.
+    mainDepthSeeded = false;
+  }
+
+  return ok({ mainDepthSeeded, screenDepth, hzbDepthSource, hzbSourceIsMsaa });
+}
+
+function addForwardBackgroundPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  allocated: StandardGraphTargets,
+  opaqueResolve: readonly KernelGraphTextureHandle[] | undefined,
+  isMsaa: boolean,
+  mainDepthSeeded: boolean,
+  compositeOnly: boolean,
+): Result<boolean, KernelError> {
+  if (topology.hasBackgroundTexture !== true && !topology.hasSkybox) return ok(false);
+  const skyTarget = allocated.msaaColor ?? allocated.hdrColor;
+  const directOutput =
+    topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor;
+  const canShareDepthWithSky = !(topology.hasExternalDepthTarget === true && !isMsaa);
+  const skyOptions = {
+    resolveTarget: opaqueResolve?.[0],
+    ...(canShareDepthWithSky
+      ? {
+          mainDepth: allocated.mainDepth,
+          depthLoadOp: (mainDepthSeeded ? 'load' : 'clear') as GPULoadOp,
+        }
+      : {}),
+    compositeOnly,
+  };
+  if (topology.hasBackgroundTexture === true) {
+    const bg = addBackgroundTexturePass(builder, skyTarget, directOutput, skyOptions);
+    if (!bg.ok) return bg;
+  } else if (topology.hasSkybox) {
+    const sky = addSkyboxPass(builder, skyTarget, directOutput, skyOptions);
+    if (!sky.ok) return sky;
+  }
+  return ok(canShareDepthWithSky);
+}
+
+function addDeferredGBufferSubphase(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  deferredGbuffer: DeferredGBufferTargets,
+  isMsaa: boolean,
+  compositeOnly: boolean,
+  velocityPrimedMainDepth: boolean,
+  preservePreOpaqueSky: boolean,
+): Result<
+  {
+    readonly forwardOnlyOcclusionRetest: boolean;
+    readonly deferredDecalFeature: KernelRenderFeature<KernelStandardPipelineFrame> | undefined;
+    readonly effectiveDgbuf: DeferredGBufferTargets;
+  },
+  KernelError
+> {
+  const hasOcclusionRetest = !isMsaa && hasActiveStageFeature(features, ['after-opaque-visible']);
+  const forwardOnlyOcclusionRetest =
+    hasOcclusionRetest &&
+    topology.hasForwardOnlyDeferred === true &&
+    topology.deferredForwardOnlyOcclusion === true;
+  const gbufferOcclusionRetest = hasOcclusionRetest && !forwardOnlyOcclusionRetest;
+  const deferredTwoPhase =
+    !hasOcclusionRetest &&
+    (topology.deferredVisibleSurfaceTwoPhase === true || topology.opaqueHzbTwoPhase === true);
+  const dgRes = addDeferredGBufferPass(
+    builder,
+    allocated.hdrColor,
+    allocated.mainDepth,
+    deferredGbuffer,
+    topology.hasSkybox || topology.hasBackgroundTexture === true || preservePreOpaqueSky,
+    topology.hasStencil === true,
+    topology.hasForwardOnlyDeferred === true,
+    topology.compactGbuffer === true,
+    deferredTwoPhase,
+    false,
+    !gbufferOcclusionRetest,
+    !forwardOnlyOcclusionRetest,
+    velocityPrimedMainDepth,
+  );
+  if (!dgRes.ok) return dgRes;
+  if (gbufferOcclusionRetest) {
+    const visible = runFeatureStages(builder, features, allocated.targets, [
+      'after-opaque-visible',
+    ]);
+    if (!visible.ok) return visible;
+    const retestRes = addDeferredGBufferPass(
+      builder,
+      allocated.hdrColor,
+      allocated.mainDepth,
+      deferredGbuffer,
+      false,
+      topology.hasStencil === true,
+      topology.hasForwardOnlyDeferred === true,
+      topology.compactGbuffer === true,
+      false,
+      true,
+      true,
+      false,
+      true,
+    );
+    if (!retestRes.ok) return retestRes;
+  }
+  if (allocated.contactMask !== undefined) {
+    const cmRes = addContactShadowMaskPass(
+      builder,
+      allocated.mainDepth,
+      allocated.contactMask,
+      compositeOnly,
+    );
+    if (!cmRes.ok) return cmRes;
+  }
+  const deferredDecalFeature = features.find(
+    (f) => f.enabled !== false && f.name === 'kernel.projected-decals',
+  );
+  if (deferredDecalFeature !== undefined) {
+    const decRes = builder.installFeatures(
+      deferredDecalFeature.stage,
+      [deferredDecalFeature],
+      allocated.targets,
+    );
+    if (!decRes.ok) return decRes;
+  }
+  const effectiveDgbuf: DeferredGBufferTargets = {
+    ...deferredGbuffer,
+    normalPacked: allocated.targets.extras.deferredGbufNormalPacked ?? deferredGbuffer.normalPacked,
+    albedo: allocated.targets.extras.deferredGbufAlbedo ?? deferredGbuffer.albedo,
+    specular: allocated.targets.extras.deferredGbufSpecular ?? deferredGbuffer.specular,
+  };
+  return ok({ forwardOnlyOcclusionRetest, deferredDecalFeature, effectiveDgbuf });
+}
+
+function addDeferredSsrSubphase(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  allocated: StandardGraphTargets,
+  effectiveDgbuf: DeferredGBufferTargets,
+  sharedHzb: KernelDepthPyramidGraphOutput | undefined,
+  scaledW: number,
+  scaledH: number,
+  deps?: KernelStandardPipelineRuntimeDeps,
+): Result<void, KernelError> {
+  if (
+    topology.deferredSsr !== true ||
+    sharedHzb === undefined ||
+    deps?.deferredSsrShaders === undefined ||
+    deps.historyPool === undefined ||
+    effectiveDgbuf.reflectionFallback === undefined ||
+    effectiveDgbuf.specularResponse === undefined ||
+    effectiveDgbuf.temporal === undefined
+  ) {
+    return ok(undefined);
+  }
+  return addKernelDeferredSsrPasses(builder, {
+    hdrColor: allocated.hdrColor,
+    mainDepth: allocated.mainDepth,
+    normalPacked: effectiveDgbuf.normalPacked,
+    ...(topology.compactGbuffer === true ? { compactMaterial: effectiveDgbuf.specular } : {}),
+    reflectionFallback: effectiveDgbuf.reflectionFallback,
+    specularResponse: effectiveDgbuf.specularResponse,
+    sceneTemporal: effectiveDgbuf.temporal,
+    hzb: sharedHzb,
+    hdrFormat: topology.hdrFormat,
+    width: scaledW,
+    height: scaledH,
+    execution: (topology.supportsCompute ?? topology.supportsScene4Bgl) ? 'compute' : 'fragment',
+    targets: allocated.targets,
+    historyPool: deps.historyPool,
+    shaders: deps.deferredSsrShaders,
+  });
+}
+
+function addDeferredGeometryLane(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  isMsaa: boolean,
+  compositeOnly: boolean,
+  velocityPrimedMainDepth: boolean,
+  preservePreOpaqueSky: boolean,
+  scaledW: number,
+  scaledH: number,
+  deps?: KernelStandardPipelineRuntimeDeps,
+): Result<
+  {
+    readonly excludedFeatures: readonly (
+      | KernelRenderFeature<KernelStandardPipelineFrame>
+      | undefined
+    )[];
+  },
+  KernelError
+> {
+  const deferredGbuffer = allocated.deferredGbuffer as DeferredGBufferTargets;
+  const gbufRes = addDeferredGBufferSubphase(
+    builder,
+    topology,
+    features,
+    allocated,
+    deferredGbuffer,
+    isMsaa,
+    compositeOnly,
+    velocityPrimedMainDepth,
+    preservePreOpaqueSky,
+  );
+  if (!gbufRes.ok) return gbufRes;
+  const { forwardOnlyOcclusionRetest, deferredDecalFeature, effectiveDgbuf } = gbufRes.value;
+
+  const hzbAoRes = addDeferredHzbAndAoPasses(
+    builder,
+    topology,
+    allocated,
+    effectiveDgbuf,
+    scaledW,
+    scaledH,
+    deps,
+  );
+  if (!hzbAoRes.ok) return hzbAoRes;
+
+  const litDgbuf: DeferredGBufferTargets =
+    allocated.targets.extras.deferredAoWritten !== undefined
+      ? effectiveDgbuf
+      : { ...effectiveDgbuf, screenAo: undefined };
+  const litRes = addDeferredLightingPass(
+    builder,
+    allocated.hdrColor,
+    allocated.mainDepth,
+    allocated.shadowDepth,
+    litDgbuf,
+    allocated.contactMask,
+    allocated.targets.extras['light-function-atlas'],
+    allocated.spotShadowDepth,
+    allocated.pointShadowDepth,
+  );
+  if (!litRes.ok) return litRes;
+
+  const sssInstalledRes = installDeferredSubsurfaceScatterFeature(
+    builder,
+    features,
+    allocated.targets,
+  );
+  if (!sssInstalledRes.ok) return sssInstalledRes;
+  const sssFeature = sssInstalledRes.value ? findSubsurfaceScatterFeature(features) : undefined;
+
+  const tsrOpaqueFeature = findActiveTsrOpaqueMeasureFeature(features);
+  if (tsrOpaqueFeature !== undefined) {
+    const tsrRes = builder.installFeatures(
+      tsrOpaqueFeature.stage,
+      [tsrOpaqueFeature],
+      allocated.targets,
+    );
+    if (!tsrRes.ok) return tsrRes;
+  }
+
+  const ssrRes = addDeferredSsrSubphase(
+    builder,
+    topology,
+    allocated,
+    effectiveDgbuf,
+    hzbAoRes.value,
+    scaledW,
+    scaledH,
+    deps,
+  );
+  if (!ssrRes.ok) return ssrRes;
+
+  if (topology.hasForwardOnlyDeferred === true) {
+    const fwdOnlyRes = addDeferredForwardOnlySubphase(
+      builder,
+      topology,
+      features,
+      allocated,
+      effectiveDgbuf,
+      forwardOnlyOcclusionRetest,
+    );
+    if (!fwdOnlyRes.ok) return fwdOnlyRes;
+  }
+
+  allocated.targets.resolvedDepth ??= allocated.mainDepth;
+  if (
+    effectiveDgbuf.temporal !== undefined &&
+    allocated.targets.extras.sceneVelocity === undefined
+  ) {
+    allocated.targets.setExtra('sceneVelocity', effectiveDgbuf.temporal);
+  }
+  return ok({ excludedFeatures: [deferredDecalFeature, sssFeature, tsrOpaqueFeature] });
+}
+
+function addForwardLegacySsaoCalcPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  aoMask: KernelGraphTextureHandle,
+  screenDepth: KernelGraphTextureHandle,
+  compositeOnly: boolean,
+): Result<void, KernelError> {
+  const depthView = builder.view(screenDepth, { aspect: 'depth-only' });
+  let bg = 0;
+  return builder.addRasterPass('ssao-calc', {
+    ...(compositeOnly ? { when: () => false } : {}),
+    reads: [depthView],
+    colorAttachments: [
+      { target: aoMask, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
+    ],
+    prepare(frame, res) {
+      const u = res.writeUniform(frame.aoUboBytes);
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, depthView);
+      b.bindUniformSlice(1, u.offset, u.length);
+      bg = b.finish();
+    },
+    encode(pass, frame) {
+      if (bg === 0) return;
+      pass.drawFullscreen(frame.shaders.ssaoFullDepth, bg as BindingSetId);
+    },
+  });
+}
+
+function addForwardPreOpaqueScreenSubphase(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  allocated: StandardGraphTargets,
+  screenDepth: KernelGraphTextureHandle,
+  hzbDepthSource: KernelGraphTextureHandle,
+  hzbSourceIsMsaa: boolean,
+  forwardScreenShadow:
+    | { readonly mask: KernelGraphTextureHandle; readonly neutral: boolean }
+    | undefined,
+  compositeOnly: boolean,
+  deps?: KernelStandardPipelineRuntimeDeps,
+): Result<
+  {
+    readonly forwardHzb: KernelGraphTextureHandle | undefined;
+    readonly forwardScreenSurface: KernelGraphTextureHandle | undefined;
+  },
+  KernelError
+> {
+  let forwardHzb: KernelGraphTextureHandle | undefined;
+  const routeAAo =
+    topology.forwardScreenRoute === 'route-a' &&
+    (topology.aoEnabled === true || topology.forwardFullDepthSsao === true);
+  if (topology.forwardInlineSsr === true || topology.forwardScreenRoute === 'route-b' || routeAAo) {
+    const hzbRes = ensureSharedViewHzb(
+      builder,
+      topology,
+      allocated.targets,
+      hzbDepthSource,
+      deps,
+      hzbSourceIsMsaa,
+    );
+    if (!hzbRes.ok) return hzbRes;
+    forwardHzb = hzbRes.value.texture;
+  }
+
+  const screenSurfaceRes = addForwardScreenSurfacePhase(builder, {
+    topology,
+    targets: allocated.targets,
+    depthSource: screenDepth,
+    depthIsMsaa: hzbSourceIsMsaa,
+    csmShadowDepth: allocated.csmShadowDepth,
+    spotShadowDepth: allocated.spotShadowDepth,
+    pointShadowDepth: allocated.pointShadowDepth,
+    deps,
+  });
+  if (!screenSurfaceRes.ok) return screenSurfaceRes;
+  const forwardScreenSurface = screenSurfaceRes.value;
+  if (forwardScreenSurface !== undefined) {
+    return ok({ forwardHzb, forwardScreenSurface });
+  }
+  if (allocated.contactMask !== undefined) {
+    const cmRes = addContactShadowMaskPass(
+      builder,
+      screenDepth,
+      allocated.contactMask,
+      compositeOnly,
+    );
+    if (!cmRes.ok) return cmRes;
+  }
+  if (allocated.forwardSsaoMask !== undefined) {
+    const hdrpSsao = tryAddForwardHdrpScreenSsaoPass(
+      builder,
+      topology,
+      allocated.targets,
+      screenDepth,
+      hzbDepthSource,
+      hzbSourceIsMsaa,
+      allocated.forwardSsaoMask,
+      compositeOnly,
+      deps,
+    );
+    if (!hdrpSsao.ok) return hdrpSsao;
+    if (!hdrpSsao.value) {
+      const ssaoRes = addForwardLegacySsaoCalcPass(
+        builder,
+        allocated.forwardSsaoMask,
+        screenDepth,
+        compositeOnly,
+      );
+      if (!ssaoRes.ok) return ssaoRes;
+    }
+  }
+  if (forwardScreenShadow !== undefined) {
+    const projRes = addForwardScreenShadowProjectionPass(
+      builder,
+      screenDepth,
+      allocated.shadowDepth,
+      forwardScreenShadow.mask,
+      forwardScreenShadow.neutral,
+      topology.hasStencil === true,
+    );
+    if (!projRes.ok) return projRes;
+  }
+  return ok({ forwardHzb, forwardScreenSurface });
+}
+
+function resolveForwardScreenShadowMask(
+  topology: KernelStandardGraphTopology,
+  forwardScreenSurface: KernelGraphTextureHandle | undefined,
+  forwardScreenShadow:
+    | { readonly mask: KernelGraphTextureHandle; readonly neutral: boolean }
+    | undefined,
+  splitUnfoggedOpaque: boolean,
+): KernelGraphTextureHandle | undefined {
+  if (
+    topology.forwardScreenShadow === undefined ||
+    !topology.supportsScene4Bgl ||
+    topology.deferredPath === true ||
+    topology.forwardScreenRoute === 'route-b' ||
+    splitUnfoggedOpaque
+  ) {
+    return undefined;
+  }
+  if (forwardScreenSurface !== undefined && topology.forwardScreenRoute === 'route-a') {
+    return forwardScreenSurface;
+  }
+  return forwardScreenSurface === undefined ? forwardScreenShadow?.mask : undefined;
+}
+
+function addForwardOpaqueAndLegacyAoSubphase(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  opaqueResolve: readonly KernelGraphTextureHandle[] | undefined,
+  isMsaa: boolean,
+  compositeOnly: boolean,
+  hasBackgroundPass: boolean,
+  depthSeeded: boolean,
+  hasOcclusionRetest: boolean,
+  forwardTwoPhaseHzb: boolean,
+  screenDepth: KernelGraphTextureHandle,
+  forwardHzb: KernelGraphTextureHandle | undefined,
+  forwardScreenSurface: KernelGraphTextureHandle | undefined,
+  forwardScreenShadow:
+    | { readonly mask: KernelGraphTextureHandle; readonly neutral: boolean }
+    | undefined,
+  deps?: KernelStandardPipelineRuntimeDeps,
+  splitUnfoggedOpaque = false,
+): Result<void, KernelError> {
+  const screenShadowMask = resolveForwardScreenShadowMask(
+    topology,
+    forwardScreenSurface,
+    forwardScreenShadow,
+    splitUnfoggedOpaque,
+  );
+  if (screenShadowMask !== undefined) {
+    const opaqueRes = addForwardScreenShadowOpaquePass(
+      builder,
+      allocated.sceneColorTargets,
+      opaqueResolve,
+      allocated.mainDepth,
+      allocated.shadowDepth,
+      screenShadowMask,
+      hasBackgroundPass,
+      topology.hasStencil === true,
+      allocated.targets.extras['light-function-atlas'],
+      compositeOnly,
+    );
+    if (!opaqueRes.ok) return opaqueRes;
+  } else {
+    const opaque = addOpaqueScenePass(
+      builder,
+      allocated.sceneColorTargets,
+      opaqueResolve,
+      false,
+      allocated.mainDepth,
+      allocated.shadowDepth,
+      hasBackgroundPass,
+      topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor,
+      topology.hasExternalDepthTarget === true,
+      isMsaa,
+      topology.hasStencil === true,
+      forwardScreenSurface ?? allocated.contactMask,
+      allocated.targets.extras['light-function-atlas'],
+      depthSeeded,
+      forwardHzb,
+      allocated.ssrHistoryRead,
+      allocated.forwardSsaoMask,
+      forwardTwoPhaseHzb,
+      false,
+      compositeOnly,
+      {
+        spotShadowDepth: allocated.spotShadowDepth,
+        pointShadowDepth: allocated.pointShadowDepth,
+        ...(splitUnfoggedOpaque ? { fogSplitFilter: 'fogged-only' as const } : {}),
+      },
+    );
+    if (!opaque.ok) return opaque;
+    if (hasOcclusionRetest) {
+      const retest = addOptionalOcclusionRetest(builder, topology, features, allocated, isMsaa);
+      if (!retest.ok) return retest;
+    }
+    if (allocated.gbuffer !== undefined && topology.forwardInlineSsr !== true) {
+      const gbufRes = addGBufferPass(builder, allocated.gbuffer, topology.compactGbuffer === true);
+      if (!gbufRes.ok) return gbufRes;
+    }
+  }
+  if (
+    forwardScreenSurface === undefined &&
+    !isMsaa &&
+    topology.aoEnabled === true &&
+    topology.directTargetOutput !== true &&
+    deps?.hdrpAoShaders !== undefined
+  ) {
+    return addKernelForwardSsaoPasses(builder, {
+      targets: allocated.targets,
+      mainDepth: screenDepth,
+      hdrFormat: topology.hdrFormat,
+      isMsaaDepth: false,
+      shaders: deps.hdrpAoShaders,
+    });
+  }
+  return ok(undefined);
+}
+
+function addForwardGeometryLane(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  opaqueResolve: readonly KernelGraphTextureHandle[] | undefined,
+  isMsaa: boolean,
+  compositeOnly: boolean,
+  velocityPrimedMainDepth: boolean,
+  preservePreOpaqueSky: boolean,
+  deps?: KernelStandardPipelineRuntimeDeps,
+  splitUnfoggedOpaque = false,
+): Result<
+  {
+    readonly screenDepth: KernelGraphTextureHandle;
+    readonly forwardHzb: KernelGraphTextureHandle | undefined;
+    readonly forwardScreenSurface: KernelGraphTextureHandle | undefined;
+  },
+  KernelError
+> {
+  const {
+    prepassMode,
+    forwardScreenShadow,
+    hasOcclusionRetest,
+    prepassOcclusionRetest,
+    forwardTwoPhaseHzb,
+  } = resolveForwardGeometryPrepassFlags(topology, features, allocated, isMsaa);
+
+  const prepassRes = addForwardDepthPrepassSubphase(
+    builder,
+    topology,
+    features,
+    allocated,
+    prepassMode,
+    velocityPrimedMainDepth,
+    hasOcclusionRetest,
+    prepassOcclusionRetest,
+    forwardTwoPhaseHzb,
+    isMsaa,
+    compositeOnly,
+  );
+  if (!prepassRes.ok) return prepassRes;
+  const { mainDepthSeeded, screenDepth, hzbDepthSource, hzbSourceIsMsaa } = prepassRes.value;
+
+  const preScreenRes = addForwardPreOpaqueScreenSubphase(
+    builder,
+    topology,
+    allocated,
+    screenDepth,
+    hzbDepthSource,
+    hzbSourceIsMsaa,
+    forwardScreenShadow,
+    compositeOnly,
+    deps,
+  );
+  if (!preScreenRes.ok) return preScreenRes;
+  const { forwardHzb, forwardScreenSurface } = preScreenRes.value;
+
+  const hasBackgroundPass =
+    topology.hasBackgroundTexture === true || topology.hasSkybox || preservePreOpaqueSky;
+  const bgRes = addForwardBackgroundPass(
+    builder,
+    topology,
+    allocated,
+    opaqueResolve,
+    isMsaa,
+    mainDepthSeeded,
+    compositeOnly,
+  );
+  if (!bgRes.ok) return bgRes;
+
+  const opRes = addForwardOpaqueAndLegacyAoSubphase(
+    builder,
+    topology,
+    features,
+    allocated,
+    opaqueResolve,
+    isMsaa,
+    compositeOnly,
+    hasBackgroundPass,
+    mainDepthSeeded || bgRes.value,
+    hasOcclusionRetest,
+    forwardTwoPhaseHzb,
+    screenDepth,
+    forwardHzb,
+    forwardScreenSurface,
+    forwardScreenShadow,
+    deps,
+    splitUnfoggedOpaque,
+  );
+  if (!opRes.ok) return opRes;
+  return ok({ screenDepth, forwardHzb, forwardScreenSurface });
+}
+
 function buildStandardGeometryPhase(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -2161,11 +2527,8 @@ function buildStandardGeometryPhase(
   allocated: StandardGraphTargets,
   deps?: KernelStandardPipelineRuntimeDeps,
 ): Result<void, KernelError> {
-  const csRes = addOptionalContactShadowPrepasses(builder, allocated);
-  if (!csRes.ok) return csRes;
-  const fwdPreRes = addForwardHzbAndSsaoPrepasses(builder, topology, allocated);
-  if (!fwdPreRes.ok) return fwdPreRes;
   const isMsaa = allocated.msaaColor !== undefined;
+  const compositeOnly = topology.compositeOnly === true;
   if (topology.directOutputMergedPass === true) {
     const merged = addDirectMergedScenePass(builder, topology, allocated, isMsaa);
     if (!merged.ok) return merged;
@@ -2174,397 +2537,125 @@ function buildStandardGeometryPhase(
     }
     return ok(undefined);
   }
-  const opaqueResolve = shouldResolveOpaqueColorForMsaa(topology, features, isMsaa)
-    ? allocated.resolveColorTargets
-    : undefined;
-  let deferredDecalFeature: KernelRenderFeature<KernelStandardPipelineFrame> | undefined;
+  const velocityPrimedMainDepth =
+    allocated.targets.extras[PREPASS_DEPTH_PRIMED_EXTRA_KEY] === allocated.mainDepth;
+  const preservePreOpaqueSky = shouldPreservePreOpaqueAtmosphereSky(features, allocated.targets);
+  const opaqueResolve = isMsaa ? allocated.resolveColorTargets : undefined;
+  let excludedFeatures: readonly (KernelRenderFeature<KernelStandardPipelineFrame> | undefined)[] =
+    [];
+  let screenDepth: KernelGraphTextureHandle = allocated.mainDepth;
+  let forwardHzb: KernelGraphTextureHandle | undefined = allocated.forwardHzb;
+  let forwardScreenSurface: KernelGraphTextureHandle | undefined;
   const sceneScale =
     topology.renderScale !== undefined && topology.renderScale < 0.999
       ? Math.max(0.5, Math.min(1, topology.renderScale))
       : 1;
   const scaledW = Math.max(1, Math.round((topology.surfaceWidth ?? 1) * sceneScale));
   const scaledH = Math.max(1, Math.round((topology.surfaceHeight ?? 1) * sceneScale));
-  if (allocated.deferredGbuffer !== undefined) {
-    const hasOcclusionRetest = !isMsaa && hasActiveStageFeature(features, ['after-opaque-visible']);
-    const forwardOnlyOcclusionRetest =
-      hasOcclusionRetest &&
-      topology.hasForwardOnlyDeferred === true &&
-      topology.deferredForwardOnlyOcclusion === true;
-    const gbufferOcclusionRetest = hasOcclusionRetest && !forwardOnlyOcclusionRetest;
-    const deferredTwoPhase =
-      !hasOcclusionRetest &&
-      (topology.deferredVisibleSurfaceTwoPhase === true || topology.opaqueHzbTwoPhase === true);
-    const dgRes = addDeferredGBufferPass(
-      builder,
-      allocated.hdrColor,
-      allocated.mainDepth,
-      allocated.deferredGbuffer,
-      topology.hasSkybox || topology.hasBackgroundTexture === true,
-      topology.hasStencil === true,
-      topology.hasForwardOnlyDeferred === true,
-      topology.compactGbuffer === true,
-      deferredTwoPhase,
-      false,
-      !gbufferOcclusionRetest,
-      !forwardOnlyOcclusionRetest,
-    );
-    if (!dgRes.ok) return dgRes;
-    if (gbufferOcclusionRetest) {
-      const visible = runFeatureStages(builder, features, allocated.targets, [
-        'after-opaque-visible',
-      ]);
-      if (!visible.ok) return visible;
-      const retestRes = addDeferredGBufferPass(
-        builder,
-        allocated.hdrColor,
-        allocated.mainDepth,
-        allocated.deferredGbuffer,
-        false,
-        topology.hasStencil === true,
-        topology.hasForwardOnlyDeferred === true,
-        topology.compactGbuffer === true,
-        false,
-        true,
-        true,
-        false,
-      );
-      if (!retestRes.ok) return retestRes;
-    }
-    deferredDecalFeature = features.find(
-      (f) => f.enabled !== false && f.name === 'kernel.projected-decals',
-    );
-    if (deferredDecalFeature !== undefined) {
-      const decRes = builder.installFeatures(
-        deferredDecalFeature.stage,
-        [deferredDecalFeature],
-        allocated.targets,
-      );
-      if (!decRes.ok) return decRes;
-    }
-    const effectiveDgbuf: DeferredGBufferTargets = {
-      ...allocated.deferredGbuffer,
-      normalPacked:
-        allocated.targets.extras.deferredGbufNormalPacked ?? allocated.deferredGbuffer.normalPacked,
-      albedo: allocated.targets.extras.deferredGbufAlbedo ?? allocated.deferredGbuffer.albedo,
-      specular: allocated.targets.extras.deferredGbufSpecular ?? allocated.deferredGbuffer.specular,
-    };
 
-    // Build ONE shared per-view conservative HZB Depth Pyramid for Deferred AO (SSAO/GTAO) & Deferred SSR.
-    let sharedHzb: KernelDepthPyramidGraphOutput | undefined;
-    if (
-      (topology.deferredAo === true || topology.deferredSsr === true) &&
-      deps?.depthPyramidShaders !== undefined
-    ) {
-      const hzbRes = addKernelDepthPyramidPasses(builder, {
-        label: 'hzb',
-        depth: allocated.mainDepth,
-        width: scaledW,
-        height: scaledH,
-        paddedView: true,
-        supportsCompute: topology.supportsScene4Bgl,
-        shaders: deps.depthPyramidShaders,
-      });
-      if (!hzbRes.ok) return hzbRes;
-      sharedHzb = hzbRes.value;
-      allocated.targets.setExtra?.('hzb', sharedHzb.texture);
-    }
-
-    // Deferred AO: consumes GBuffer `normalPacked` + `temporal` + `mainDepth` + shared `hzb`.
-    if (
-      effectiveDgbuf.screenAo !== undefined &&
-      sharedHzb !== undefined &&
-      deps?.hdrpAoShaders !== undefined
-    ) {
-      if (topology.deferredGtao === true && deps.historyPool !== undefined) {
-        const gtaoRes = addKernelDeferredGtaoPasses(builder, {
-          mainDepth: allocated.mainDepth,
-          normalPacked: effectiveDgbuf.normalPacked,
-          sceneTemporal: effectiveDgbuf.temporal,
-          destination: effectiveDgbuf.screenAo,
-          hzb: sharedHzb,
-          width: scaledW,
-          height: scaledH,
-          spatialFilter: topology.deferredGtaoSpatialFilter,
-          temporalFilter: topology.deferredGtaoTemporalFilter,
-          downsample: topology.deferredGtaoDownsample,
-          useNormals: topology.deferredGtaoUseNormals,
-          useCompute: topology.deferredGtaoCompute,
-          historyPool: deps.historyPool,
-          shaders: deps.hdrpAoShaders,
-          onHistoryAdvance: deps.onGtaoHistoryAdvance,
-        });
-        if (!gtaoRes.ok) return gtaoRes;
-        allocated.targets.setExtra?.('deferredAoWritten', effectiveDgbuf.screenAo);
-      } else {
-        const aoRes = addKernelDeferredSsaoPasses(builder, {
-          mainDepth: allocated.mainDepth,
-          normalPacked: effectiveDgbuf.normalPacked,
-          destination: effectiveDgbuf.screenAo,
-          hzb: sharedHzb,
-          width: scaledW,
-          height: scaledH,
-          shaders: deps.hdrpAoShaders,
-        });
-        if (!aoRes.ok) return aoRes;
-        allocated.targets.setExtra?.('deferredAoWritten', effectiveDgbuf.screenAo);
-      }
-    }
-
-    const litDgbuf: DeferredGBufferTargets =
-      allocated.targets.extras.deferredAoWritten !== undefined
-        ? effectiveDgbuf
-        : { ...effectiveDgbuf, screenAo: undefined };
-    const litRes = addDeferredLightingPass(
-      builder,
-      allocated.hdrColor,
-      allocated.mainDepth,
-      allocated.shadowDepth,
-      litDgbuf,
-      allocated.contactMask,
-      allocated.targets.extras['light-function-atlas'],
-    );
-    if (!litRes.ok) return litRes;
-
-    // Deferred HZB SSR executes BEFORE `addDeferredForwardOpaquePass` (exact pre-deletion stage order).
-    if (
-      topology.deferredSsr === true &&
-      sharedHzb !== undefined &&
-      deps?.deferredSsrShaders !== undefined &&
-      deps.historyPool !== undefined &&
-      effectiveDgbuf.reflectionFallback !== undefined &&
-      effectiveDgbuf.specularResponse !== undefined &&
-      effectiveDgbuf.temporal !== undefined
-    ) {
-      const ssrRes = addKernelDeferredSsrPasses(builder, {
-        hdrColor: allocated.hdrColor,
-        mainDepth: allocated.mainDepth,
-        normalPacked: effectiveDgbuf.normalPacked,
-        reflectionFallback: effectiveDgbuf.reflectionFallback,
-        specularResponse: effectiveDgbuf.specularResponse,
-        sceneTemporal: effectiveDgbuf.temporal,
-        hzb: sharedHzb,
-        hdrFormat: topology.hdrFormat,
-        width: scaledW,
-        height: scaledH,
-        historyPool: deps.historyPool,
-        shaders: deps.deferredSsrShaders,
-      });
-      if (!ssrRes.ok) return ssrRes;
-    }
-
-    if (topology.hasForwardOnlyDeferred === true) {
-      const fwdRes = addDeferredForwardOpaquePass(
-        builder,
-        allocated.hdrColor,
-        allocated.mainDepth,
-        allocated.shadowDepth,
-        topology.hasStencil === true,
-        allocated.targets.extras['light-function-atlas'],
-        forwardOnlyOcclusionRetest,
-        false,
-      );
-      if (!fwdRes.ok) return fwdRes;
-      if (forwardOnlyOcclusionRetest) {
-        const visible = runFeatureStages(builder, features, allocated.targets, [
-          'after-opaque-visible',
-        ]);
-        if (!visible.ok) return visible;
-        const retestRes = addDeferredForwardOpaquePass(
-          builder,
-          allocated.hdrColor,
-          allocated.mainDepth,
-          allocated.shadowDepth,
-          topology.hasStencil === true,
-          allocated.targets.extras['light-function-atlas'],
-          false,
-          true,
-        );
-        if (!retestRes.ok) return retestRes;
-      }
-      if (topology.hasDeferredSceneData === true) {
-        const sdRes = addDeferredSceneDataPass(
-          builder,
-          allocated.mainDepth,
-          topology.hdrFormat,
-          topology.hasStencil === true,
-          effectiveDgbuf.temporal,
-        );
-        if (!sdRes.ok) return sdRes;
-      }
-    }
-  } else if (
-    allocated.forwardShadowMask !== undefined &&
-    topology.forwardScreenShadow !== undefined
-  ) {
-    const preRes = addForwardDepthPrepass(
-      builder,
-      allocated.mainDepth,
-      topology.hasStencil === true,
-      topology.forwardPositionOnlyDepth !== false,
-    );
-    if (!preRes.ok) return preRes;
-    const projRes = addForwardScreenShadowProjectionPass(
-      builder,
-      allocated.mainDepth,
-      allocated.shadowDepth,
-      allocated.forwardShadowMask,
-      topology.forwardScreenShadow.neutral,
-      topology.hasStencil === true,
-    );
-    if (!projRes.ok) return projRes;
-    const opaqueRes = addForwardScreenShadowOpaquePass(
-      builder,
-      allocated.sceneColorTargets,
-      allocated.mainDepth,
-      allocated.shadowDepth,
-      allocated.forwardShadowMask,
-      topology.hasSkybox || topology.hasBackgroundTexture === true,
-      topology.hasStencil === true,
-      allocated.targets.extras['light-function-atlas'],
-    );
-    if (!opaqueRes.ok) return opaqueRes;
-
-    // Forward HDRP SSAO runs at the opaque ambient stage (BEFORE transparents/water/fog/DoF!).
-    if (
-      topology.aoEnabled === true &&
-      topology.directTargetOutput !== true &&
-      deps?.hdrpAoShaders !== undefined
-    ) {
-      const fwdAoRes = addKernelForwardSsaoPasses(builder, {
-        targets: allocated.targets,
-        mainDepth: allocated.mainDepth,
-        hdrFormat: topology.hdrFormat,
-        isMsaaDepth: isMsaa,
-        shaders: deps.hdrpAoShaders,
-      });
-      if (!fwdAoRes.ok) return fwdAoRes;
-    }
-  } else {
-    const hasOcclusionRetest = !isMsaa && hasActiveStageFeature(features, ['after-opaque-visible']);
-    const forwardTwoPhaseHzb =
-      !hasOcclusionRetest &&
-      topology.opaqueHzbTwoPhase === true &&
-      !isMsaa &&
-      topology.supportsScene4Bgl &&
-      topology.directTargetOutput !== true &&
-      topology.hasExternalDepthTarget !== true;
-    const runForwardPositionOnlyPrepass =
-      !forwardTwoPhaseHzb &&
-      !hasOcclusionRetest &&
-      topology.hasStencil !== true &&
-      topology.forwardPositionOnlyDepth !== false &&
-      topology.supportsScene4Bgl &&
-      topology.directTargetOutput !== true &&
-      topology.hasExternalDepthTarget !== true;
-    if (runForwardPositionOnlyPrepass) {
-      const preRes = addForwardDepthPrepass(builder, allocated.mainDepth, false, true);
-      if (!preRes.ok) return preRes;
-    }
-    const opaque = addOpaqueScenePass(
-      builder,
-      allocated.sceneColorTargets,
-      opaqueResolve,
-      topology.hasWaterSlw === true || topology.hasTransparent,
-      allocated.mainDepth,
-      allocated.shadowDepth,
-      topology.hasSkybox || topology.hasBackgroundTexture === true,
-      topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor,
-      topology.hasExternalDepthTarget === true,
-      isMsaa,
-      topology.hasStencil === true,
-      allocated.contactMask,
-      allocated.targets.extras['light-function-atlas'],
-      runForwardPositionOnlyPrepass,
-      allocated.forwardHzb,
-      allocated.ssrHistoryRead,
-      allocated.forwardSsaoMask,
-      forwardTwoPhaseHzb,
-    );
-    if (!opaque.ok) return opaque;
-
-    const retest = addOptionalOcclusionRetest(builder, topology, features, allocated, isMsaa);
-    if (!retest.ok) return retest;
-
-    if (allocated.gbuffer !== undefined) {
-      const gbufRes = addGBufferPass(builder, allocated.gbuffer, topology.compactGbuffer === true);
-      if (!gbufRes.ok) return gbufRes;
-    }
-
-    // Forward HDRP SSAO runs at the opaque ambient stage (BEFORE transparents/water/fog/DoF!).
-    if (
-      topology.aoEnabled === true &&
-      topology.directTargetOutput !== true &&
-      deps?.hdrpAoShaders !== undefined
-    ) {
-      const fwdAoRes = addKernelForwardSsaoPasses(builder, {
-        targets: allocated.targets,
-        mainDepth: allocated.mainDepth,
-        hdrFormat: topology.hdrFormat,
-        isMsaaDepth: isMsaa,
-        shaders: deps.hdrpAoShaders,
-      });
-      if (!fwdAoRes.ok) return fwdAoRes;
-    }
-  }
-
-  // Unified graph-owned MSAA depth resolve: emit ONE single-sample depth texture when MSAA is
-  // active and downstream 1x depth consumers (projected decals, points/lines, camera post effects,
-  // or debug lines) are enabled.
-  const needsResolvedDepth =
-    isMsaa &&
-    (topology.hasDebugLines ||
-      features.some(
-        (f) =>
-          f.enabled !== false &&
-          (f.name === 'kernel.projected-decals' ||
-            f.name === 'kernel.points-lines' ||
-            f.name === 'kernel.camera-post-effects'),
-      ));
-  if (needsResolvedDepth) {
-    const sceneScale =
-      topology.directTargetOutput !== true &&
-      topology.renderScale !== undefined &&
-      topology.renderScale < 0.999
-        ? Math.max(0.5, Math.min(1, topology.renderScale))
-        : undefined;
-    const resolvedDepthRes = builder.createTexture('standard-resolved-depth', {
-      format: 'depth32float',
-      ...(sceneScale === undefined ? {} : { scale: sceneScale }),
+  const willSplitUnfoggedOpaque =
+    allocated.deferredGbuffer === undefined &&
+    topology.hasOpaqueFog === true &&
+    topology.directTargetOutput !== true &&
+    !compositeOnly &&
+    deps?.opaqueFogShaders !== undefined &&
+    forwardOpaqueFogSplit({
+      lane: 'forward',
+      analyticFog: true,
+      clouds: features.some((f) => f.enabled !== false && f.name.includes('cloud')),
+      hasUnfoggedOpaque: topology.unfoggedOpaque === true,
+      atmosphere: readGraphAtmosphereBundle(allocated.targets) !== undefined,
+      atmosphereBackgroundOnly: readGraphAtmosphereBundle(allocated.targets)?.isBackgroundOnly(),
     });
-    if (!resolvedDepthRes.ok) return resolvedDepthRes;
-    const resolvePassRes = addDepthResolvePass(
+  if (allocated.deferredGbuffer !== undefined) {
+    const defRes = addDeferredGeometryLane(
       builder,
-      allocated.mainDepth,
-      resolvedDepthRes.value,
-      'standard-depth-resolve',
-      true,
-      sceneScale,
+      topology,
+      features,
+      allocated,
+      isMsaa,
+      compositeOnly,
+      velocityPrimedMainDepth,
+      preservePreOpaqueSky,
+      scaledW,
+      scaledH,
+      deps,
     );
-    if (!resolvePassRes.ok) return resolvePassRes;
-    allocated.targets.resolvedDepth = resolvedDepthRes.value;
-    allocated.targets.setExtra('resolvedDepth', resolvedDepthRes.value);
-  }
-  if (allocated.contactDepth !== undefined) {
-    allocated.targets.setExtra?.('prepass-depth', allocated.contactDepth);
+    if (!defRes.ok) return defRes;
+    excludedFeatures = defRes.value.excludedFeatures;
+  } else {
+    const fwdRes = addForwardGeometryLane(
+      builder,
+      topology,
+      features,
+      allocated,
+      opaqueResolve,
+      isMsaa,
+      compositeOnly,
+      velocityPrimedMainDepth,
+      preservePreOpaqueSky,
+      deps,
+      willSplitUnfoggedOpaque,
+    );
+    if (!fwdRes.ok) return fwdRes;
+    screenDepth = fwdRes.value.screenDepth;
+    forwardHzb = fwdRes.value.forwardHzb;
+    forwardScreenSurface = fwdRes.value.forwardScreenSurface;
   }
 
-  const midFeatures = filterExcludedFeatures(features, [deferredDecalFeature]);
+  const midFeatures = filterExcludedFeatures(features, excludedFeatures);
+  const cloudAfterOpaque = midFeatures.filter(
+    (f) => f.enabled !== false && f.stage === 'after-opaque' && f.name.includes('cloud'),
+  );
+  const preFogAfterOpaque = midFeatures.filter(
+    (f) => f.enabled !== false && f.stage === 'after-opaque' && !f.name.includes('cloud'),
+  );
 
-  // Preserve 1x after-opaque feature outputs (clouds, aerial perspective, decals, SSR, SSS, GI)
-  // before 4x MSAA water/transparent passes render and resolve back into `hdrColor`.
-  const syncMsaaColorIfNeeded = (): Result<void, KernelError> => {
-    if (
-      isMsaa &&
-      allocated.msaaColor !== undefined &&
-      allocated.targets.currentColor.id !== allocated.hdrColor.id &&
-      (topology.hasWaterSlw === true ||
-        topology.hasTransparent ||
-        topology.hasSingleLayerMedium === true)
-    ) {
-      return addMsaaColorSyncPass(builder, allocated.targets.currentColor, allocated.msaaColor);
-    }
-    return ok(undefined);
-  };
+  const emitOpaqueFogAndUnfogged = (): Result<void, KernelError> =>
+    addStandardOpaqueFogAndUnfoggedPhase(
+      builder,
+      topology,
+      features,
+      allocated.targets,
+      isMsaa ? (allocated.msaaColor ?? allocated.hdrColor) : allocated.targets.currentColor,
+      allocated.mainDepth,
+      isMsaa ? 4 : 1,
+      deps,
+      allocated.deferredGbuffer === undefined
+        ? () =>
+            addOpaqueScenePass(
+              builder,
+              allocated.sceneColorTargets,
+              opaqueResolve,
+              false,
+              allocated.mainDepth,
+              allocated.shadowDepth,
+              true,
+              topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor,
+              topology.hasExternalDepthTarget === true,
+              isMsaa,
+              topology.hasStencil === true,
+              forwardScreenSurface ?? allocated.contactMask,
+              allocated.targets.extras['light-function-atlas'],
+              true,
+              forwardHzb,
+              allocated.ssrHistoryRead,
+              allocated.forwardSsaoMask,
+              false,
+              false,
+              compositeOnly,
+              {
+                passName: STANDARD_FORWARD_OPAQUE_UNFOGGED_LABEL,
+                spotShadowDepth: allocated.spotShadowDepth,
+                pointShadowDepth: allocated.pointShadowDepth,
+                forceLoadColor: true,
+                forceLoadDepth: true,
+                fogSplitFilter: 'unfogged-only',
+              },
+            )
+        : undefined,
+      isMsaa ? allocated.hdrColor : undefined,
+    );
 
   const emitWaterSlwPhase = (
     pairedMediumBackdrop?: KernelGraphTextureHandle,
@@ -2593,7 +2684,7 @@ function buildStandardGeometryPhase(
       builder,
       waterTargets,
       waterResolve,
-      topology.hasTransparent,
+      false,
       allocated.mainDepth,
       allocated.shadowDepth,
       topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor,
@@ -2607,6 +2698,9 @@ function buildStandardGeometryPhase(
       allocated.opaqueDepthSnapshot,
       allocated.opaqueColorSnapshot,
       [2550, 2550],
+      compositeOnly,
+      allocated.spotShadowDepth,
+      allocated.pointShadowDepth,
     );
     if (!waterRes.ok) return waterRes;
     if (isMsaa) {
@@ -2624,6 +2718,11 @@ function buildStandardGeometryPhase(
         ? allocated.sceneColorTargets
         : [allocated.targets.currentColor];
     const transpResolve = isMsaa ? allocated.resolveColorTargets : undefined;
+    const useOit = topology.oitEnabled === true && topology.directTargetOutput !== true;
+    // Authoritative 9f09ae2490~1 (standard-transparency.ts:337-347): sorted non-OIT
+    // transparents (additive/multiply/transmission/custom) render BEFORE WBOIT accumulation
+    // and 1x composite so residual additive energy sits under the OIT transmittance product
+    // and 4x MSAA resolves before 1x `standard-oit-composite` blends onto `hdrColor`.
     const transp =
       topology.hasTransmission === true && topology.supportsScene4Bgl
         ? addTransmissionScenePasses(
@@ -2634,6 +2733,7 @@ function buildStandardGeometryPhase(
             transpResolve,
             isMsaa,
             pairedMediumBackdrop,
+            useOit ? [OIT_NON_ELIGIBLE_TRANSPARENT_QUEUE, 5000] : undefined,
           )
         : addTransparentScenePass(
             builder,
@@ -2652,9 +2752,43 @@ function buildStandardGeometryPhase(
             allocated.contactMask,
             allocated.opaqueDepthSnapshot,
             allocated.opaqueColorSnapshot,
-            topology.hasWaterSlw === true ? [2551, 5000] : undefined,
+            useOit ? [4000, 5000] : topology.hasWaterSlw === true ? [2551, 5000] : undefined,
+            compositeOnly,
+            allocated.spotShadowDepth,
+            allocated.pointShadowDepth,
           );
     if (!transp.ok) return transp;
+    if (useOit) {
+      const oitRes = addStandardOitPasses(builder, {
+        topology,
+        targets: allocated.targets,
+        targetColor: transpTargets[0] as KernelGraphTextureHandle,
+        resolveColor: transpResolve?.[0],
+        depthHandle: allocated.mainDepth,
+        depthHasStencil:
+          topology.hasStencil === true || depthFormatHasStencil(allocated.mainDepth.format),
+        shadowDepth: allocated.shadowDepth,
+        spotShadowDepth: allocated.spotShadowDepth,
+        pointShadowDepth: allocated.pointShadowDepth,
+        contactMask: forwardScreenSurface ?? allocated.contactMask,
+        forwardHzb,
+        forwardSsaoMask: allocated.forwardSsaoMask,
+        ssrHistoryRead: allocated.ssrHistoryRead,
+        prepareFallbackOit: (frame, res, draws) =>
+          prepareFallbackOitDrawList(
+            frame,
+            res,
+            draws,
+            allocated.shadowDepth,
+            allocated.spotShadowDepth,
+            forwardScreenSurface ?? allocated.contactMask,
+            forwardHzb,
+            allocated.forwardSsaoMask,
+            allocated.ssrHistoryRead,
+          ),
+      });
+      if (!oitRes.ok) return oitRes;
+    }
     if (isMsaa) {
       allocated.targets.setCurrentColor(allocated.hdrColor);
     }
@@ -2662,18 +2796,22 @@ function buildStandardGeometryPhase(
   };
 
   if (topology.waterUnderwater === true) {
-    // Underwater ordering (UE5 / historical standard-forward-lane): draw submerged transparents
-    // BEFORE `before-medium` (Water SLW) and before opaque backdrop snapshots so submerged
-    // transparents are visible through the refracted underside of the water surface.
-    const preWater = runFeatureStages(builder, midFeatures, allocated.targets, [
-      'after-depth',
+    const preDepth = runFeatureStages(builder, midFeatures, allocated.targets, ['after-depth']);
+    if (!preDepth.ok) return preDepth;
+    const preOpaque = runFeatureStages(builder, preFogAfterOpaque, allocated.targets, [
       'after-opaque',
+    ]);
+    if (!preOpaque.ok) return preOpaque;
+    const fogRes = emitOpaqueFogAndUnfogged();
+    if (!fogRes.ok) return fogRes;
+    const cloudRes = runFeatureStages(builder, cloudAfterOpaque, allocated.targets, [
+      'after-opaque',
+    ]);
+    if (!cloudRes.ok) return cloudRes;
+    const preTransp = runFeatureStages(builder, midFeatures, allocated.targets, [
       'before-transparent',
     ]);
-    if (!preWater.ok) return preWater;
-
-    const preSyncRes = syncMsaaColorIfNeeded();
-    if (!preSyncRes.ok) return preSyncRes;
+    if (!preTransp.ok) return preTransp;
 
     const transpRes = emitTransparentPhase(undefined);
     if (!transpRes.ok) return transpRes;
@@ -2687,22 +2825,26 @@ function buildStandardGeometryPhase(
     const waterStage = runFeatureStages(builder, midFeatures, allocated.targets, ['before-medium']);
     if (!waterStage.ok) return waterStage;
 
-    const waterSyncRes = syncMsaaColorIfNeeded();
-    if (!waterSyncRes.ok) return waterSyncRes;
-
     const waterSlwRes = emitWaterSlwPhase(snapRes.value);
     if (!waterSlwRes.ok) return waterSlwRes;
   } else {
-    const mid = runFeatureStages(builder, midFeatures, allocated.targets, [
-      'after-depth',
+    const preDepth = runFeatureStages(builder, midFeatures, allocated.targets, ['after-depth']);
+    if (!preDepth.ok) return preDepth;
+    const preOpaque = runFeatureStages(builder, preFogAfterOpaque, allocated.targets, [
       'after-opaque',
+    ]);
+    if (!preOpaque.ok) return preOpaque;
+    const fogRes = emitOpaqueFogAndUnfogged();
+    if (!fogRes.ok) return fogRes;
+    const cloudRes = runFeatureStages(builder, cloudAfterOpaque, allocated.targets, [
+      'after-opaque',
+    ]);
+    if (!cloudRes.ok) return cloudRes;
+    const mid = runFeatureStages(builder, midFeatures, allocated.targets, [
       'before-medium',
       'before-transparent',
     ]);
     if (!mid.ok) return mid;
-
-    const syncRes = syncMsaaColorIfNeeded();
-    if (!syncRes.ok) return syncRes;
 
     const snapRes = addOptionalOpaqueSnapshots(builder, topology, allocated, isMsaa);
     if (!snapRes.ok) return snapRes;
@@ -2716,6 +2858,26 @@ function buildStandardGeometryPhase(
 
     const transpRes = emitTransparentPhase(pairedMediumBackdrop);
     if (!transpRes.ok) return transpRes;
+  }
+
+  // On 4x MSAA Forward, run legacy Forward HDRP SSAO only when fused screen pass is inactive.
+  if (
+    forwardScreenSurface === undefined &&
+    isMsaa &&
+    allocated.deferredGbuffer === undefined &&
+    topology.aoEnabled === true &&
+    topology.directTargetOutput !== true &&
+    deps?.hdrpAoShaders !== undefined
+  ) {
+    const aoDepth = allocated.targets.resolvedDepth ?? screenDepth;
+    const fwdAoRes = addKernelForwardSsaoPasses(builder, {
+      targets: allocated.targets,
+      mainDepth: aoDepth,
+      hdrFormat: topology.hdrFormat,
+      isMsaaDepth: aoDepth === allocated.mainDepth,
+      shaders: deps.hdrpAoShaders,
+    });
+    if (!fwdAoRes.ok) return fwdAoRes;
   }
 
   const postSub = addGeometryPostSubpasses(builder, topology, allocated, isMsaa);
@@ -2741,19 +2903,22 @@ function resolveDebugOverlayDepth(
     topology.directTargetOutput !== true &&
     topology.renderScale !== undefined &&
     topology.renderScale < 0.999;
-  if (!scaled) {
+  if (!scaled && (!isMsaa || allocated.targets.resolvedDepth !== undefined)) {
     return ok(allocated.targets.resolvedDepth ?? allocated.mainDepth);
   }
   const fullDepthRes = builder.createTexture('standard-debug-lines-depth', {
     format: 'depth32float',
   });
   if (!fullDepthRes.ok) return fullDepthRes;
+  const srcDepth = allocated.targets.resolvedDepth ?? allocated.mainDepth;
+  const srcIsMsaa = srcDepth === allocated.mainDepth && isMsaa;
   const res = addDepthResolvePass(
     builder,
-    allocated.mainDepth,
+    srcDepth,
     fullDepthRes.value,
     'standard-debug-lines-depth-resolve',
-    isMsaa,
+    srcIsMsaa,
+    { compositeOnly: topology.compositeOnly === true },
   );
   if (!res.ok) return res;
   return ok(fullDepthRes.value);
@@ -2885,352 +3050,69 @@ function addExtraReadbackPasses(
   return ok(undefined);
 }
 
-function addLinearDomainReadbackPasses(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  topology: KernelStandardGraphTopology,
-  allocated: StandardGraphTargets,
-  preTonemapHdr: KernelGraphTextureHandle,
-): Result<void, KernelError> {
-  const snaps = addSnapshotCopyPasses(builder, topology, preTonemapHdr);
-  if (!snaps.ok) return snaps;
-  const hdrRb = builder.addReadbackPass('standard-hdr-readback', {
-    source: preTonemapHdr,
-    ticketId: (frame) => frame.hdrReadbackTicketId ?? 0,
-    when: (frame) => frame.hdrReadbackTicketId !== undefined,
-  });
-  if (!hdrRb.ok) return hdrRb;
-  if (topology.hasLdrReadback === true) {
-    const linearLdrRes = builder.createTexture('standard-linear-ldr', {
-      format: topology.hdrFormat,
-      colorDomain: COLOR_DOMAIN_LINEAR_LDR,
-    });
-    if (!linearLdrRes.ok) return linearLdrRes;
-    const linearPass = addTonemapLinearLdrPass(
-      builder,
-      preTonemapHdr,
-      linearLdrRes.value,
-      resolveTonemapAeBinding(allocated),
-    );
-    if (!linearPass.ok) return linearPass;
-    const ldrRb = builder.addReadbackPass('standard-ldr-readback', {
-      source: linearLdrRes.value,
-      ticketId: (frame) => frame.ldrReadbackTicketId ?? 0,
-    });
-    if (!ldrRb.ok) return ldrRb;
-  }
-  return ok(undefined);
-}
-
-function addLensEffectsOutputChain(
+function runBeforePostAndMotionBlur(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
   allocated: StandardGraphTargets,
-  preTonemapHdr: KernelGraphTextureHandle,
-  glareTex: KernelGraphTextureHandle | undefined,
 ): Result<void, KernelError> {
-  const snaps = addSnapshotCopyPasses(builder, topology, preTonemapHdr);
-  if (!snaps.ok) return snaps;
-  const hdrRb = builder.addReadbackPass('standard-hdr-readback', {
-    source: preTonemapHdr,
-    ticketId: (frame) => frame.hdrReadbackTicketId ?? 0,
-    when: (frame) => frame.hdrReadbackTicketId !== undefined,
-  });
-  if (!hdrRb.ok) return hdrRb;
-  const linearLdrRes = builder.createTexture('standard-linear-ldr', {
-    format: topology.hdrFormat,
-    colorDomain: COLOR_DOMAIN_LINEAR_LDR,
-  });
-  if (!linearLdrRes.ok) return linearLdrRes;
-  const ae = resolveTonemapAeBinding(allocated);
-  if (glareTex !== undefined) {
-    const consumer = resolveLensFlareConsumer(
-      topology.lensFlareConsumerKind ?? 'grade',
-      topology.lensFlarePortable === true,
-    );
-    const tm = addTonemapGlarePass(
-      builder,
-      consumer.passName,
-      preTonemapHdr,
-      glareTex,
-      linearLdrRes.value,
-      consumer.glareBinding,
-      true,
-      ae,
-    );
-    if (!tm.ok) return tm;
-  } else {
-    const tm = addTonemapLinearLdrPass(builder, preTonemapHdr, linearLdrRes.value, ae);
-    if (!tm.ok) return tm;
+  const deferredGtaoFeature =
+    topology.deferredGtao === true && allocated.deferredGbuffer?.screenAo !== undefined
+      ? features.find((f) => f.enabled !== false && f.name === 'kernel.gtao')
+      : undefined;
+  const beforePostPool = filterExcludedFeatures(features, [deferredGtaoFeature]);
+  if (topology.hasMotionBlur !== true) {
+    return runFeatureStages(builder, beforePostPool, allocated.targets, ['before-post']);
   }
-  let currentLdr = linearLdrRes.value;
-  const linearLdrOutline = findActiveLinearLdrOutlineFeature(features);
-  if (linearLdrOutline !== undefined) {
-    allocated.targets.setCurrentColor(currentLdr);
-    const outRes = builder.installFeatures(
-      linearLdrOutline.stage,
-      [linearLdrOutline],
-      allocated.targets,
-    );
-    if (!outRes.ok) return outRes;
-    currentLdr = allocated.targets.currentColor;
-  }
-  let debugLinesHandled = false;
-  if (topology.hasDebugLines && topology.hasBarrelDistortion === true) {
-    const debugDepthRes = resolveDebugOverlayDepth(builder, topology, allocated);
-    if (!debugDepthRes.ok) return debugDepthRes;
-    const dbg = addDebugAndUiOverlayPasses(
-      builder,
-      { ...topology, hasUiOverlay: false },
-      currentLdr,
-      debugDepthRes.value,
-      allocated.outputTarget,
-    );
-    if (!dbg.ok) return dbg;
-    debugLinesHandled = true;
-  }
-  const smaaFeature = findActiveSmaaFeature(features);
-  if (smaaFeature !== undefined) {
-    allocated.targets.setCurrentColor(currentLdr);
-    allocated.targets.setExtra('smaa-edge-source', preTonemapHdr);
-    allocated.targets.setExtra('smaa-linear-ldr', currentLdr);
-    const smaaRes = builder.installFeatures(smaaFeature.stage, [smaaFeature], allocated.targets);
-    if (!smaaRes.ok) return smaaRes;
-    currentLdr = allocated.targets.currentColor;
-  }
-  if (topology.hasBarrelDistortion === true) {
-    const barrelRes = addBarrelDistortionPass(builder, currentLdr, topology.hdrFormat);
-    if (!barrelRes.ok) return barrelRes;
-    currentLdr = barrelRes.value;
-  }
-  if (
-    topology.fxaaEnabled &&
-    !(
-      topology.hasLensEffectsOutput !== true &&
-      (topology.hasBarrelDistortion === true || topology.hasLdrReadback === true)
-    )
-  ) {
-    const fxaaRes = addLinearFxaaPass(builder, currentLdr, topology.hdrFormat);
-    if (!fxaaRes.ok) return fxaaRes;
-    currentLdr = fxaaRes.value;
-  }
-  if (topology.hasLensEffectsOutput === true) {
-    const lensRes = addLensEffectsPass(builder, currentLdr, topology.hdrFormat);
-    if (!lensRes.ok) return lensRes;
-    currentLdr = lensRes.value;
-  }
-  if (topology.hasLdrReadback === true) {
-    const ldrRb = builder.addReadbackPass('standard-ldr-readback', {
-      source: currentLdr,
-      ticketId: (frame) => frame.ldrReadbackTicketId ?? 0,
-    });
-    if (!ldrRb.ok) return ldrRb;
-  }
-  const remainingPostFeatures = filterExcludedFeatures(features, [smaaFeature, linearLdrOutline]);
-  const hasRemainingPost = hasActiveStageFeature(remainingPostFeatures, ['post', 'after-tonemap']);
-  let encodedDest = allocated.outputTarget;
-  if (hasRemainingPost) {
-    const postEncRes = builder.createTexture('standard-post-encoded-ldr', {
-      format: topology.outputFormat,
-      colorDomain: COLOR_DOMAIN_DISPLAY_ENCODED,
-    });
-    if (!postEncRes.ok) return postEncRes;
-    encodedDest = postEncRes.value;
-  }
-  if (
-    topology.fxaaEnabled &&
-    topology.hasLensEffectsOutput !== true &&
-    (topology.hasBarrelDistortion === true || topology.hasLdrReadback === true)
-  ) {
-    const encTexRes = builder.createTexture('standard-encoded-ldr', {
-      format: topology.outputFormat,
-      colorDomain: COLOR_DOMAIN_DISPLAY_ENCODED,
-    });
-    if (!encTexRes.ok) return encTexRes;
-    const enc = addOutputEncodingPass(builder, currentLdr, encTexRes.value);
-    if (!enc.ok) return enc;
-    const fxaa = addFxaaPass(builder, encTexRes.value, encodedDest, 'standard-final');
-    if (!fxaa.ok) return fxaa;
-  } else {
-    const enc = addOutputEncodingPass(builder, currentLdr, encodedDest);
-    if (!enc.ok) return enc;
-  }
-  allocated.targets.setCurrentColor(encodedDest);
-  if (hasRemainingPost) {
-    const covRes = ensurePostProcessCoveragePass(builder, remainingPostFeatures, allocated);
-    if (!covRes.ok) return covRes;
-    const postStages = runFeatureStages(builder, remainingPostFeatures, allocated.targets, [
-      'post',
-      'after-tonemap',
-    ]);
-    if (!postStages.ok) return postStages;
-    if (allocated.targets.currentColor.id !== allocated.outputTarget.id) {
-      const blit = addPresentBlitPass(
-        builder,
-        allocated.targets.currentColor,
-        allocated.outputTarget,
-      );
-      if (!blit.ok) return blit;
-      allocated.targets.setCurrentColor(allocated.outputTarget);
-    }
-  }
-  const afterPost = runFeatureStages(builder, features, allocated.targets, ['after-post']);
-  if (!afterPost.ok) return afterPost;
-  const extraRb = addExtraReadbackPasses(builder, topology);
-  if (!extraRb.ok) return extraRb;
-  return addStandardPresentFinalizePasses(
-    builder,
-    topology,
-    features,
-    allocated,
-    debugLinesHandled,
+  const isPreMotionBlur = (f: KernelRenderFeature<KernelStandardPipelineFrame>) =>
+    f.stage === 'before-post' &&
+    (f.name === 'kernel.gtao' || f.name === 'kernel.taa' || f.name === 'kernel.tsr');
+  const preMbFeatures = beforePostPool.filter(isPreMotionBlur);
+  const postMbFeatures = beforePostPool.filter(
+    (f) => f.stage === 'before-post' && !isPreMotionBlur(f),
   );
+  const preMbRes = runFeatureStages(builder, preMbFeatures, allocated.targets, ['before-post']);
+  if (!preMbRes.ok) return preMbRes;
+  const mbDepth = allocated.targets.resolvedDepth ?? allocated.mainDepth;
+  const mbUseMsaaDepth = mbDepth === allocated.mainDepth && topology.sampleCount === 4;
+  const mbRes = addMotionBlurPass(
+    builder,
+    allocated.targets,
+    mbDepth,
+    topology.hdrFormat,
+    mbUseMsaaDepth,
+    topology.supportsCompute ?? topology.supportsScene4Bgl,
+    {
+      supportsStorageTexture: topology.supportsStorageTexture,
+      rg16floatRenderable: topology.rg16floatRenderable,
+    },
+  );
+  if (!mbRes.ok) return mbRes;
+  return runFeatureStages(builder, postMbFeatures, allocated.targets, ['before-post']);
 }
 
-function addGlareTonemapPhase(
+function buildPostGlareOrBloomInputs(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
   allocated: StandardGraphTargets,
-  preTonemapHdr: KernelGraphTextureHandle,
-  glareTex: KernelGraphTextureHandle,
-): Result<KernelGraphTextureHandle, KernelError> {
-  const consumer = resolveLensFlareConsumer(
-    topology.lensFlareConsumerKind ?? 'grade',
-    topology.lensFlarePortable === true,
-  );
-  const hdrRb = builder.addReadbackPass('standard-hdr-readback', {
-    source: preTonemapHdr,
-    ticketId: (frame) => frame.hdrReadbackTicketId ?? 0,
-    when: (frame) => frame.hdrReadbackTicketId !== undefined,
-  });
-  if (!hdrRb.ok) return hdrRb;
-  const ae = resolveTonemapAeBinding(allocated);
-  if (topology.hasLdrReadback === true) {
-    const linearLdrRes = builder.createTexture('standard-linear-ldr', {
-      format: topology.hdrFormat,
-      colorDomain: COLOR_DOMAIN_LINEAR_LDR,
-    });
-    if (!linearLdrRes.ok) return linearLdrRes;
-    const linPass = addTonemapGlarePass(
-      builder,
-      'standard-tonemap-linear-ldr',
-      preTonemapHdr,
-      glareTex,
-      linearLdrRes.value,
-      consumer.glareBinding,
-      true,
-      ae,
-    );
-    if (!linPass.ok) return linPass;
-    const ldrRb = builder.addReadbackPass('standard-ldr-readback', {
-      source: linearLdrRes.value,
-      ticketId: (frame) => frame.ldrReadbackTicketId ?? 0,
-    });
-    if (!ldrRb.ok) return ldrRb;
-  }
-  const tonemapDest = allocated.ldrColor ?? allocated.outputTarget;
-  const tm = addTonemapGlarePass(
-    builder,
-    consumer.passName,
-    preTonemapHdr,
-    glareTex,
-    tonemapDest,
-    consumer.glareBinding,
-    false,
-    ae,
-  );
-  if (!tm.ok) return tm;
-  return ok(tonemapDest);
-}
-
-function buildStandardGlareInputs(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  topology: KernelStandardGraphTopology,
-  allocated: StandardGraphTargets,
+  postHalf: KernelGraphTextureHandle | undefined,
 ): Result<KernelGraphTextureHandle | undefined, KernelError> {
   if (topology.hasChromaticAberration === true) {
     const chrom = addChromaticAberrationPass(builder, allocated.targets, topology.hdrFormat);
     if (!chrom.ok) return chrom;
   }
-  const surfW = Math.max(1, topology.surfaceWidth ?? 1);
-  const surfH = Math.max(1, topology.surfaceHeight ?? 1);
-  let halfScene: KernelGraphTextureHandle | undefined;
-  if (topology.hasLensFlare === true) {
-    const existingHalf = allocated.targets.extras['post-scene-color-half'];
-    if (existingHalf !== undefined) {
-      halfScene = existingHalf;
-    } else {
-      const halfRes = addHalfSceneDownsamplePass(
-        builder,
-        allocated.targets.currentColor,
-        topology.hdrFormat,
-        surfW,
-        surfH,
-      );
-      if (!halfRes.ok) return halfRes;
-      halfScene = halfRes.value;
-    }
-  }
-  let bloomAccum: KernelGraphTextureHandle | undefined;
+  let bloomTopMip: KernelGraphTextureHandle | undefined;
   if (topology.bloomEnabled) {
-    const bloom = addBloomPasses(
-      builder,
-      allocated.targets,
-      topology.hdrFormat,
-      topology.bloomFormat ?? topology.hdrFormat,
-      topology.bloomPrefilter === true,
-      topology.hasLensFlare === true,
-      surfW,
-      surfH,
-      topology.supportsScene4Bgl,
-    );
-    if (!bloom.ok) return bloom;
-    bloomAccum = bloom.value;
+    const bloomRes = addStandardBloomV2Passes(builder, topology, allocated.targets, postHalf);
+    if (!bloomRes.ok) return bloomRes;
+    bloomTopMip = bloomRes.value;
   }
-  if (topology.hasLensFlare !== true || halfScene === undefined) {
-    return ok(undefined);
+  if (topology.hasLensFlare === true && postHalf !== undefined) {
+    const surfW = Math.max(1, topology.surfaceWidth ?? 1);
+    const surfH = Math.max(1, topology.surfaceHeight ?? 1);
+    return addLensFlarePasses(builder, postHalf, topology.hdrFormat, bloomTopMip, surfW, surfH);
   }
-  return addLensFlarePasses(builder, halfScene, topology.hdrFormat, bloomAccum, surfW, surfH);
-}
-
-function addStandardTonemapStage(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  topology: KernelStandardGraphTopology,
-  allocated: StandardGraphTargets,
-  preTonemapHdr: KernelGraphTextureHandle,
-  glareTex: KernelGraphTextureHandle | undefined,
-): Result<KernelGraphTextureHandle, KernelError> {
-  if (glareTex !== undefined) {
-    return addGlareTonemapPhase(builder, topology, allocated, preTonemapHdr, glareTex);
-  }
-  const linearReadbacks = addLinearDomainReadbackPasses(
-    builder,
-    topology,
-    allocated,
-    preTonemapHdr,
-  );
-  if (!linearReadbacks.ok) return linearReadbacks;
-  const tonemapDest = allocated.ldrColor ?? allocated.outputTarget;
-  const canLoadOutput =
-    allocated.ldrColor === undefined &&
-    (topology.hasExternalOutputTarget || (!topology.headless && !topology.hasReadback));
-  const externalFmt = topology.hasExternalOutputTarget
-    ? topology.outputColorFormats?.[0]
-    : undefined;
-  const useOutputShader =
-    allocated.ldrColor !== undefined ||
-    externalFmt === undefined ||
-    externalFmt === topology.outputFormat;
-  const tm = addTonemapPass(
-    builder,
-    allocated.targets.currentColor,
-    tonemapDest,
-    useOutputShader,
-    canLoadOutput,
-    resolveTonemapAeBinding(allocated),
-  );
-  if (!tm.ok) return tm;
-  return ok(tonemapDest);
+  return ok(bloomTopMip);
 }
 
 function buildStandardPostAndPresentPhase(
@@ -3268,194 +3150,90 @@ function buildStandardPostAndPresentPhase(
     if (!afterPost.ok) return afterPost;
     return addDirectReadbackPasses(builder, topology, allocated.outputTarget);
   }
-  const deferredGtaoFeature =
-    topology.deferredGtao === true && allocated.deferredGbuffer?.screenAo !== undefined
-      ? features.find((f) => f.enabled !== false && f.name === 'kernel.gtao')
-      : undefined;
-  const beforePostPool = filterExcludedFeatures(features, [deferredGtaoFeature]);
-  if (topology.hasMotionBlur === true) {
-    const isPreMotionBlur = (f: KernelRenderFeature<KernelStandardPipelineFrame>) =>
-      f.stage === 'before-post' &&
-      (f.name === 'kernel.gtao' || f.name === 'kernel.taa' || f.name === 'kernel.tsr');
-    const preMbFeatures = beforePostPool.filter(isPreMotionBlur);
-    const postMbFeatures = beforePostPool.filter(
-      (f) => f.stage === 'before-post' && !isPreMotionBlur(f),
-    );
-    const preMbRes = runFeatureStages(builder, preMbFeatures, allocated.targets, ['before-post']);
-    if (!preMbRes.ok) return preMbRes;
-    const mbDepth =
-      !topology.supportsScene4Bgl &&
-      topology.sampleCount === 4 &&
-      allocated.forwardPrepassDepth !== undefined
-        ? allocated.forwardPrepassDepth
-        : allocated.mainDepth;
-    const mbUseMsaaDepth = mbDepth === allocated.mainDepth && topology.sampleCount === 4;
-    const mbRes = addMotionBlurPass(
-      builder,
-      allocated.targets,
-      mbDepth,
-      topology.hdrFormat,
-      mbUseMsaaDepth,
-      topology.supportsScene4Bgl,
-    );
-    if (!mbRes.ok) return mbRes;
-    const postMbRes = runFeatureStages(builder, postMbFeatures, allocated.targets, ['before-post']);
-    if (!postMbRes.ok) return postMbRes;
-  } else {
-    const bpRes = runFeatureStages(builder, beforePostPool, allocated.targets, ['before-post']);
-    if (!bpRes.ok) return bpRes;
-  }
+
+  const prePostRes = runBeforePostAndMotionBlur(builder, topology, features, allocated);
+  if (!prePostRes.ok) return prePostRes;
+
+  // Wave C: single shared `post-scene-color-half` before Auto-Exposure, Bloom, and LensFlare.
+  const halfRes = ensureSharedPostSceneColorHalf(builder, topology, features, allocated.targets);
+  if (!halfRes.ok) return halfRes;
+  const postHalf = halfRes.value;
+
   const afterMbRes = runFeatureStages(builder, features, allocated.targets, ['after-motion-blur']);
   if (!afterMbRes.ok) return afterMbRes;
-  const glareInputRes = buildStandardGlareInputs(builder, topology, allocated);
-  if (!glareInputRes.ok) return glareInputRes;
-  const glareTex = glareInputRes.value;
+
+  const glareRes = buildPostGlareOrBloomInputs(builder, topology, allocated, postHalf);
+  if (!glareRes.ok) return glareRes;
+  const glareOrBloomTex = glareRes.value;
 
   const preTonemapHdr = allocated.targets.currentColor;
-  allocated.targets.setExtra('smaa-edge-source', preTonemapHdr);
-  const linearLdrOutline = findActiveLinearLdrOutlineFeature(features);
-  if (
-    topology.hasLensEffectsOutput === true ||
-    topology.hasBarrelDistortion === true ||
-    topology.hasLdrReadback === true ||
-    linearLdrOutline !== undefined
-  ) {
-    return addLensEffectsOutputChain(
+  const snaps = addSnapshotCopyPasses(builder, topology, preTonemapHdr);
+  if (!snaps.ok) return snaps;
+  const hdrRb = builder.addReadbackPass('standard-hdr-readback', {
+    source: preTonemapHdr,
+    ticketId: (frame) => frame.hdrReadbackTicketId ?? 0,
+    when: (frame) => frame.hdrReadbackTicketId !== undefined,
+  });
+  if (!hdrRb.ok) return hdrRb;
+
+  let debugLinesHandled = false;
+  if (hasTonemapReplacingPostFeature(features, topology) && glareOrBloomTex === undefined) {
+    const covRes = ensurePostProcessCoveragePass(builder, features, allocated);
+    if (!covRes.ok) return covRes;
+    const postStages = runFeatureStages(builder, features, allocated.targets, [
+      'post',
+      'after-tonemap',
+    ]);
+    if (!postStages.ok) return postStages;
+    const blitRes = finishRemainingPostAndBlit(builder, topology, allocated);
+    if (!blitRes.ok) return blitRes;
+  } else {
+    const v2Res = addStandardOutputV2Phase(
       builder,
       topology,
       features,
       allocated,
       preTonemapHdr,
-      glareTex,
+      glareOrBloomTex,
+      (target) => {
+        const debugDepthRes = resolveDebugOverlayDepth(builder, topology, allocated);
+        if (!debugDepthRes.ok) return debugDepthRes;
+        return addDebugAndUiOverlayPasses(
+          builder,
+          { ...topology, hasUiOverlay: false },
+          target,
+          debugDepthRes.value,
+          target,
+        );
+      },
     );
-  }
-
-  const directSmaa = !topology.fxaaEnabled ? findActiveSmaaFeature(features) : undefined;
-  if (directSmaa !== undefined) {
-    const linRb = addLinearDomainReadbackPasses(builder, topology, allocated, preTonemapHdr);
-    if (!linRb.ok) return linRb;
-    const linearLdrRes = builder.createTexture('standard-linear-ldr', {
-      format: topology.hdrFormat,
-      colorDomain: COLOR_DOMAIN_LINEAR_LDR,
-    });
-    if (!linearLdrRes.ok) return linearLdrRes;
-    const ae = resolveTonemapAeBinding(allocated);
-    if (glareTex !== undefined) {
-      const consumer = resolveLensFlareConsumer(
-        topology.lensFlareConsumerKind ?? 'grade',
-        topology.lensFlarePortable === true,
-      );
-      const tm = addTonemapGlarePass(
-        builder,
-        consumer.passName,
-        preTonemapHdr,
-        glareTex,
-        linearLdrRes.value,
-        consumer.glareBinding,
-        true,
-        ae,
-      );
-      if (!tm.ok) return tm;
-    } else {
-      const tm = addTonemapLinearLdrPass(builder, preTonemapHdr, linearLdrRes.value, ae);
-      if (!tm.ok) return tm;
-    }
-    const remainingPostFeatures = filterExcludedFeatures(features, [directSmaa]);
-    const hasRemainingPost = hasActiveStageFeature(remainingPostFeatures, [
-      'post',
-      'after-tonemap',
-    ]);
-    let smaaDest = allocated.outputTarget;
-    if (hasRemainingPost) {
-      const smaaEncRes = builder.createTexture('standard-smaa-encoded', {
-        format: topology.outputFormat,
-        colorDomain: COLOR_DOMAIN_DISPLAY_ENCODED,
-      });
-      if (!smaaEncRes.ok) return smaaEncRes;
-      smaaDest = smaaEncRes.value;
-    }
-    allocated.targets.setCurrentColor(linearLdrRes.value);
-    allocated.targets.setExtra('smaa-edge-source', preTonemapHdr);
-    allocated.targets.setExtra('smaa-direct-output', smaaDest);
-    const smaaRes = builder.installFeatures(directSmaa.stage, [directSmaa], allocated.targets);
-    if (!smaaRes.ok) return smaaRes;
-    if (hasRemainingPost) {
-      const covRes = ensurePostProcessCoveragePass(builder, remainingPostFeatures, allocated);
+    if (!v2Res.ok) return v2Res;
+    debugLinesHandled = v2Res.value.debugLinesHandled;
+    const remaining = v2Res.value.remainingPostFeatures;
+    if (remaining.length > 0) {
+      const covRes = ensurePostProcessCoveragePass(builder, remaining, allocated);
       if (!covRes.ok) return covRes;
-      const postStages = runFeatureStages(builder, remainingPostFeatures, allocated.targets, [
+      const postStages = runFeatureStages(builder, remaining, allocated.targets, [
         'post',
         'after-tonemap',
       ]);
       if (!postStages.ok) return postStages;
-      if (allocated.targets.currentColor.id !== allocated.outputTarget.id) {
-        const blit = addPresentBlitPass(
-          builder,
-          allocated.targets.currentColor,
-          allocated.outputTarget,
-        );
-        if (!blit.ok) return blit;
-        allocated.targets.setCurrentColor(allocated.outputTarget);
-      }
     }
-    const afterPost = runFeatureStages(builder, features, allocated.targets, ['after-post']);
-    if (!afterPost.ok) return afterPost;
-    const extraRb = addExtraReadbackPasses(builder, topology);
-    if (!extraRb.ok) return extraRb;
-    return addStandardPresentFinalizePasses(builder, topology, features, allocated);
-  }
-
-  const tonemapRes = applyStandardTonemapOrSkip(
-    builder,
-    topology,
-    features,
-    allocated,
-    preTonemapHdr,
-    glareTex,
-  );
-  if (!tonemapRes.ok) return tonemapRes;
-
-  const hasPostStageFeatures = hasActiveStageFeature(features, ['after-tonemap', 'post']);
-  if (topology.fxaaEnabled) {
-    let fxaaDst = allocated.outputTarget;
-    if (hasPostStageFeatures) {
-      const fxaaOutRes = builder.createTexture('standard-fxaa-out', {
-        format: topology.outputFormat,
-        colorDomain: COLOR_DOMAIN_DISPLAY_ENCODED,
-      });
-      if (!fxaaOutRes.ok) return fxaaOutRes;
-      fxaaDst = fxaaOutRes.value;
-    }
-    const fxaa = addFxaaPass(builder, allocated.targets.currentColor, fxaaDst);
-    if (!fxaa.ok) return fxaa;
-    allocated.targets.setCurrentColor(fxaaDst);
-  }
-
-  const covRes = ensurePostProcessCoveragePass(builder, features, allocated);
-  if (!covRes.ok) return covRes;
-  const postStages = runFeatureStages(builder, features, allocated.targets, [
-    'post',
-    'after-tonemap',
-  ]);
-  if (!postStages.ok) return postStages;
-
-  if (allocated.targets.currentColor.id !== allocated.outputTarget.id) {
-    const blit = addPresentBlitPass(
-      builder,
-      allocated.targets.currentColor,
-      allocated.outputTarget,
-      topology.hasUnderwaterPostProcess === true
-        ? 'standard-current-output-present'
-        : 'standard-present-copy',
-    );
-    if (!blit.ok) return blit;
-    allocated.targets.setCurrentColor(allocated.outputTarget);
+    const blitRes = finishRemainingPostAndBlit(builder, topology, allocated);
+    if (!blitRes.ok) return blitRes;
   }
 
   const afterPost = runFeatureStages(builder, features, allocated.targets, ['after-post']);
   if (!afterPost.ok) return afterPost;
   const extraRb = addExtraReadbackPasses(builder, topology);
   if (!extraRb.ok) return extraRb;
-  return addStandardPresentFinalizePasses(builder, topology, features, allocated);
+  return addStandardPresentFinalizePasses(
+    builder,
+    topology,
+    features,
+    allocated,
+    debugLinesHandled,
+  );
 }
 
 /**

@@ -26,7 +26,7 @@ import type {
   Result,
   TextureId,
 } from '@forgeax/engine-render-kernel';
-import { kernelErr } from '@forgeax/engine-render-kernel';
+import { kernelErr, packTransparentSortConfigBits } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { type AssetHandle, type MaterialTextureValue, ok } from '@forgeax/engine-types';
 import type { CapsuleShadowFallbackReason } from '../capsule-shadow/world-capsules';
@@ -43,6 +43,7 @@ import { SpriteRegionOverride } from '../components/sprite-region-override';
 import { Visibility } from '../components/visibility';
 import { MaterialDomainMismatchError } from '../errors/render';
 import { resolveVisibility, type VisibilitySnapshot } from '../extract/visibility';
+import { getTransparentSortConfig } from '../systems/transparent-sort-config';
 import type { WaterFluidBed } from '../water/fluid-kernel-feature';
 import {
   type ActiveMediumSurfaceArtifact,
@@ -235,6 +236,10 @@ function applyLocalPivotOffset(
   matrix[offset + 14] = (matrix[offset + 14] as number) + m2 * dx + m6 * dy;
 }
 
+function encodeLayerRenderOrder(layerValue: number): number {
+  return Math.max(0, Math.min(65535, Math.trunc(layerValue) + 32768));
+}
+
 function applySpriteLayerZBias(matrix: Float32Array, offset: number, layerValue: number): void {
   if (layerValue === 0) return;
   matrix[offset + 14] = (matrix[offset + 14] as number) + layerValue * 1e-4;
@@ -332,15 +337,24 @@ export class EcsSceneSource {
       | {
           readonly kernel?: {
             readonly assets?: unknown;
+            readonly supportsCompute?: boolean | (() => boolean);
             readonly capabilities?: { readonly compute?: boolean };
           };
           readonly height?: number;
+          readonly supportsCompute?: boolean;
           readonly supportsScene4Bgl?: boolean;
         }
       | undefined;
     const kernelObj = rendererCaps?.kernel;
     const kernelAssets = kernelObj?.assets as (KernelAssetApi & KernelOwnedAssetApi) | undefined;
-    const supportsCompute = kernelObj?.capabilities?.compute;
+    const kernelCompute =
+      typeof kernelObj?.supportsCompute === 'function'
+        ? kernelObj.supportsCompute()
+        : typeof kernelObj?.supportsCompute === 'boolean'
+          ? kernelObj.supportsCompute
+          : kernelObj?.capabilities?.compute;
+    const supportsCompute =
+      rendererCaps?.supportsCompute ?? kernelCompute ?? rendererCaps?.supportsScene4Bgl;
     this.gpuTextureSync =
       kernelAssets === undefined
         ? undefined
@@ -382,7 +396,20 @@ export class EcsSceneSource {
           },
       rendererCaps?.supportsScene4Bgl,
     );
-    this.waterSync = new EcsWaterSync(source);
+    const kernelLimits = (
+      kernelObj as
+        | { readonly deviceLimits?: { readonly maxStorageBuffersPerShaderStage?: number } }
+        | undefined
+    )?.deviceLimits;
+    this.waterSync = new EcsWaterSync(source, {
+      supportsScene4Bgl: rendererCaps?.supportsScene4Bgl,
+      assets: kernelAssets,
+      maxStorageBuffersPerShaderStage: kernelLimits?.maxStorageBuffersPerShaderStage,
+      ensureOpaqueDepthTexture: (w, h) => {
+        const res = renderer.ensureOpaqueDepthSnapshotTexture?.(w, h);
+        return res?.ok ? res.value : undefined;
+      },
+    });
   }
 
   static create(
@@ -493,6 +520,10 @@ export class EcsSceneSource {
     return res;
   }
 
+  get supportsForwardExtras(): boolean {
+    return this.source.supportsForwardExtras;
+  }
+
   registerCustomShader(
     key: KernelResourceKey,
     code: string,
@@ -567,6 +598,12 @@ export class EcsSceneSource {
     this.dirtyCount = 0;
     this.objectIds.takeExhausted();
 
+    const sortCfg = getTransparentSortConfig(world);
+    const sortConfigBits = packTransparentSortConfigBits(
+      sortCfg.mode as 0 | 1 | 2 | 3,
+      sortCfg.yzAlpha,
+      true,
+    );
     const fullScan = this.ensureQueriesForWorld(world);
     const queries = this.compiled;
     if (queries === undefined) {
@@ -574,6 +611,7 @@ export class EcsSceneSource {
         lights: options?.lights,
         elapsedSeconds: options?.elapsedSeconds,
         deltaSeconds: options?.deltaSeconds,
+        sortConfigBits,
       });
     }
 
@@ -632,6 +670,7 @@ export class EcsSceneSource {
       lights: options?.lights,
       elapsedSeconds: options?.elapsedSeconds,
       deltaSeconds: options?.deltaSeconds,
+      sortConfigBits,
     });
     if (res.ok && this.objectIds.takeExhausted()) {
       return kernelErr(
@@ -735,6 +774,16 @@ export class EcsSceneSource {
   /** Lets water bodies read the bed of their Zone's WaterInfo capture. */
   setWaterZoneBed(provider: EcsWaterSync['zoneBed']): void {
     this.waterSync.zoneBed = provider;
+  }
+
+  /** Lets water bodies read the full published WaterInfo capture of their Zone. */
+  setWaterZoneInfo(provider: EcsWaterSync['zoneWaterInfo']): void {
+    this.waterSync.zoneWaterInfo = provider;
+  }
+
+  /** Ensures and binds the current-resolution opaque scene depth snapshot for SLW refraction. */
+  syncWaterOpaqueDepth(width: number, height: number): void {
+    if (this.waterSync.hasActiveWater) this.waterSync.syncOpaqueDepthTexture(width, height);
   }
 
   /** Lets water bodies whose material names the World ocean patch output sample its field. */
@@ -1071,7 +1120,7 @@ export class EcsSceneSource {
   ): number | undefined {
     const inst = this.trackedInstanceRanges.get(entity);
     if (inst !== undefined) {
-      const subCount = Math.max(1, this.trackedSubmeshCounts.get(entity) ?? 1);
+      const subCount = Math.max(1, inst.subCount || (this.trackedSubmeshCounts.get(entity) ?? 1));
       const offset = instanceOrdinal * subCount + drawItemIndex;
       if (offset >= 0 && offset < inst.count) return inst.baseId + offset;
       return inst.baseId;
@@ -1823,6 +1872,7 @@ export class EcsSceneSource {
         frustumCulled,
         layerMask,
         lightingChannels,
+        renderOrder: encodeLayerRenderOrder(layerValue),
         ...skinFields,
       });
     }
@@ -1884,6 +1934,7 @@ export class EcsSceneSource {
         frustumCulled,
         layerMask,
         lightingChannels,
+        renderOrder: encodeLayerRenderOrder(layerValue),
       });
     }
     this.trackedInstanceRanges.set(entity, {

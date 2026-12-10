@@ -169,6 +169,11 @@ enum ThreadCmd {
         slot_offset: u32,
         joint_matrices: Vec<f32>,
     },
+    UploadVisibleSurfaceData {
+        visible_surface_rows: Vec<u32>,
+        prev_objects_bytes: Vec<u8>,
+        temporal_view_bytes: Vec<u8>,
+    },
     SupportsScene4Bgl {
         reply: mpsc::Sender<Result<bool, NativeKernelError>>,
     },
@@ -1088,6 +1093,17 @@ impl DedicatedNativeRenderThread {
                                     .skin_dirty_ranges
                                     .push((slot_offset, joint_count as u32));
                             }
+                        }
+                        ThreadCmd::UploadVisibleSurfaceData {
+                            visible_surface_rows,
+                            prev_objects_bytes,
+                            temporal_view_bytes,
+                        } => {
+                            executor.upload_visible_surface_data(
+                                &visible_surface_rows,
+                                &prev_objects_bytes,
+                                &temporal_view_bytes,
+                            );
                         }
                         ThreadCmd::SupportsScene4Bgl { reply } => {
                             let _ = reply.send(Ok(executor.supports_scene_4bgl()));
@@ -2037,6 +2053,20 @@ impl DedicatedNativeRenderThread {
                 joint_matrices,
             })
             .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
+    pub fn upload_visible_surface_data(
+        &self,
+        visible_surface_rows: Vec<u32>,
+        prev_objects_bytes: Vec<u8>,
+        temporal_view_bytes: Vec<u8>,
+    ) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::UploadVisibleSurfaceData {
+            visible_surface_rows,
+            prev_objects_bytes,
+            temporal_view_bytes,
+        })
+        .map_err(|_| NativeKernelError::ChannelClosed)
     }
 
     pub fn supports_scene_4bgl(&self) -> Result<bool, NativeKernelError> {

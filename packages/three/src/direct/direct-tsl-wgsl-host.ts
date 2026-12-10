@@ -28,6 +28,18 @@ import { context } from 'three/src/Three.TSL.js';
 
 const SHARED_NODE_LIBRARY = new StandardNodeLibrary();
 const SHARED_CONTEXT_NODE = context(null);
+const EMPTY_DEVICE_FEATURES: ReadonlySet<string> = new Set<string>();
+let sharedDeviceFeatures: ReadonlySet<string> = EMPTY_DEVICE_FEATURES;
+
+export function setSharedWgslBuilderDeviceFeatures(
+  features: ReadonlySet<string> | undefined,
+): void {
+  sharedDeviceFeatures = features ?? EMPTY_DEVICE_FEATURES;
+}
+
+export function getSharedWgslBuilderDeviceFeatures(): ReadonlySet<string> {
+  return sharedDeviceFeatures;
+}
 
 export interface ThreeWgslBuilderHost {
   readonly renderer: Record<string, unknown>;
@@ -41,6 +53,7 @@ export interface ThreeWgslBuilderHost {
   ): void;
   setToneMapping(toneMapping: ToneMapping, exposure: number): void;
   setMsaaDepth(msaa: boolean): void;
+  setDeviceFeatures(features: ReadonlySet<string> | undefined): void;
 }
 
 export function createThreeWgslBuilderHost(options?: {
@@ -49,6 +62,7 @@ export function createThreeWgslBuilderHost(options?: {
   readonly toneMapping?: ToneMapping;
   readonly toneMappingExposure?: number;
   readonly outputColorSpace?: string;
+  readonly deviceFeatures?: ReadonlySet<string> | undefined;
 }): ThreeWgslBuilderHost {
   let bufWidth = 1280;
   let bufHeight = 720;
@@ -57,6 +71,7 @@ export function createThreeWgslBuilderHost(options?: {
   let vpWidth = 1280;
   let vpHeight = 720;
   let msaaDepth = options?.msaaDepth ?? false;
+  let explicitFeatures = options?.deviceFeatures;
   const renderer: Record<string, unknown> = {
     isRenderer: true,
     coordinateSystem: WebGPUCoordinateSystem,
@@ -94,7 +109,7 @@ export function createThreeWgslBuilderHost(options?: {
       target.set(vpX, vpY, vpWidth, vpHeight),
     getPixelRatio: () => 1,
     getOutputBufferType: () => HalfFloatType,
-    hasFeature: (name: string) => name === 'float32-filterable',
+    hasFeature: (name: string) => (explicitFeatures ?? sharedDeviceFeatures).has(name),
     hasCompatibility: () => true,
     getContext: () => ({}),
     nodes: { library: SHARED_NODE_LIBRARY },
@@ -115,6 +130,9 @@ export function createThreeWgslBuilderHost(options?: {
     },
     setMsaaDepth(msaa: boolean): void {
       msaaDepth = msaa;
+    },
+    setDeviceFeatures(features: ReadonlySet<string> | undefined): void {
+      explicitFeatures = features;
     },
   };
 }

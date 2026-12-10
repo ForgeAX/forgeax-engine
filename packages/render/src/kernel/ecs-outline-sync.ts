@@ -46,6 +46,14 @@ const GPU_TEX_TEXTURE_BINDING = 0x04;
 
 export interface OutlineHostAdapter {
   readonly assets: KernelAssetApi;
+  /** Whether backend supports `texture_depth_multisampled_2d` (false on WebGL2). */
+  readonly supportsMsaaDepth?: boolean | undefined;
+  /** HDR color format for distance-outline pre-grade pass (`rgba16float` when renderable). */
+  readonly hdrFormat?: GPUTextureFormat | undefined;
+  /** Linear-LDR seam format (`standard-ldr-linear`). */
+  readonly linearLdrFormat?: GPUTextureFormat | undefined;
+  /** Whether `rgba16float` color attachments are renderable on this device. */
+  readonly rgba16floatRenderable?: boolean | undefined;
   registerFeature(
     feature: KernelRenderFeature<KernelStandardPipelineFrame>,
   ): Result<void, KernelError>;
@@ -275,7 +283,16 @@ export class EcsOutlineSync {
 
   private ensureHandle(host: OutlineHostAdapter): Result<OutlineKernelFeatureHandle, KernelError> {
     if (this.handle !== undefined) return ok(this.handle);
-    const created = createOutlineKernelFeature(host.assets);
+    const created = createOutlineKernelFeature(host.assets, {
+      ...(host.supportsMsaaDepth === undefined
+        ? {}
+        : { supportsMsaaDepth: host.supportsMsaaDepth }),
+      ...(host.hdrFormat === undefined ? {} : { hdrFormat: host.hdrFormat }),
+      ...(host.linearLdrFormat === undefined ? {} : { linearLdrFormat: host.linearLdrFormat }),
+      ...(host.rgba16floatRenderable === undefined
+        ? {}
+        : { rgba16floatRenderable: host.rgba16floatRenderable }),
+    });
     if (!created.ok) return created;
     const reg = host.registerFeature(created.value.feature);
     if (!reg.ok) {

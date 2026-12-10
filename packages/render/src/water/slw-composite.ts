@@ -9,6 +9,7 @@ import type {
   SamplerId,
   ShaderProgramId,
 } from '@forgeax/engine-render-kernel';
+import { PLANAR_REFLECTION_WGSL } from '@forgeax/engine-shader';
 import { ok, type Result } from '@forgeax/engine-types';
 import { WATER_TILE_DRAW_INDIRECT_OFFSET } from './slw-tiles';
 
@@ -16,6 +17,8 @@ export interface WaterSlwCompositeEnvironment {
   readonly skylight: KernelGraphBufferHandle;
   readonly prefilter: KernelGraphTextureRef;
   readonly brdfLut: KernelGraphTextureRef;
+  readonly planarReflection?: KernelGraphTextureRef | undefined;
+  readonly planarUniform?: KernelGraphBufferHandle | undefined;
 }
 
 export interface WaterSlwCompositeInput<Frame = unknown> {
@@ -36,19 +39,47 @@ export interface WaterSlwCompositeInput<Frame = unknown> {
         readonly indirect: KernelGraphBufferHandle;
       }>
     | undefined;
+  /** When `false` (WebGL2), forces non-tiled fullscreen triangle path with IBL/Planar fallback. */
+  readonly supportsCompute?: boolean | undefined;
   readonly when?: ((frame: Frame) => boolean) | undefined;
 }
 
 const SLW_COMPOSITE_SHADER_CACHE = new Map<string, string>();
 
-export function slwCompositeSource(compact: boolean, hasSsr: boolean, tiled: boolean): string {
-  const key = `${compact ? 'c' : 'f'}:${hasSsr ? 's' : 'e'}:${tiled ? 't' : 'u'}`;
+interface CompositeBindingSlots {
+  readonly ssr: number;
+  readonly tileList: number;
+  readonly planarTex: number;
+  readonly planarUbo: number;
+}
+
+function resolveCompositeBindingSlots(
+  hasSsr: boolean,
+  tiled: boolean,
+  hasPlanar: boolean,
+): CompositeBindingSlots {
+  let next = 9;
+  const ssr = hasSsr ? next++ : -1;
+  const tileList = tiled ? next++ : -1;
+  const planarTex = hasPlanar ? next++ : -1;
+  const planarUbo = hasPlanar ? next++ : -1;
+  return { ssr, tileList, planarTex, planarUbo };
+}
+
+export function slwCompositeSource(
+  compact: boolean,
+  hasSsr: boolean,
+  tiled: boolean,
+  hasPlanar = false,
+): string {
+  const key = `${compact ? 'c' : 'f'}:${hasSsr ? 's' : 'e'}:${tiled ? 't' : 'u'}:${hasPlanar ? 'p' : 'n'}`;
   const cached = SLW_COMPOSITE_SHADER_CACHE.get(key);
   if (cached !== undefined) return cached;
 
+  const slots = resolveCompositeBindingSlots(hasSsr, tiled, hasPlanar);
   const vertexStage = tiled
     ? `
-@group(0) @binding(10) var<storage, read> waterTileList: array<u32>;
+@group(0) @binding(${slots.tileList}) var<storage, read> waterTileList: array<u32>;
 const QUAD_CORNERS = array<vec2<u32>, 6>(
   vec2<u32>(0u, 0u), vec2<u32>(1u, 0u), vec2<u32>(0u, 1u),
   vec2<u32>(1u, 0u), vec2<u32>(1u, 1u), vec2<u32>(0u, 1u),
@@ -87,6 +118,18 @@ const QUAD_CORNERS = array<vec2<u32>, 6>(
   let gbB = textureLoad(gbufferB, pixel, 0).r;
   let f0 = unpack4x8unorm(gbB).x * 0.08;`;
 
+  const planarModule = hasPlanar ? PLANAR_REFLECTION_WGSL : '';
+  const planarBindings = hasPlanar
+    ? `
+@group(0) @binding(${slots.planarTex}) var planarReflectionTex: texture_2d<f32>;
+@group(0) @binding(${slots.planarUbo}) var<uniform> planarReflectionUniform: PlanarReflectionUniform;`
+    : '';
+  const planarBlend = hasPlanar
+    ? `
+  let planar = samplePlanarReflection(planarReflectionUniform, planarReflectionTex, linearSampler, worldPos, normal, toCamera, roughness);
+  reflected = planar.rgb + reflected * (1.0 - planar.a);`
+    : '';
+
   const ssrBlend = hasSsr
     ? `
   let ssr = textureLoad(waterSsr, pixel, 0);
@@ -94,6 +137,7 @@ const QUAD_CORNERS = array<vec2<u32>, 6>(
     : '';
 
   const wgsl = `
+${planarModule}
 struct ViewRaw {
   data: array<vec4<f32>, 88>,
 };
@@ -118,7 +162,7 @@ struct SkylightUniforms {
 @group(0) @binding(6) var prefilterMap: texture_2d<f32>;
 @group(0) @binding(7) var brdfLut: texture_2d<f32>;
 @group(0) @binding(8) var linearSampler: sampler;
-${hasSsr ? '@group(0) @binding(9) var waterSsr: texture_2d<f32>;' : ''}
+${hasSsr ? `@group(0) @binding(${slots.ssr}) var waterSsr: texture_2d<f32>;` : ''}${planarBindings}
 ${vertexStage}
 
 fn decodeXyz10(word: u32) -> vec3<f32> {
@@ -267,7 +311,7 @@ fn sampleWaterReflectionRadiance(worldPosition: vec3<f32>, reflectionDirection: 
   let r2 = roughness * roughness;
   let reflectionDirection = mix(normal, reflect(-toCamera, normal), (1.0 - r2) * (sqrt(1.0 - r2) + r2));
   var reflected = sampleWaterReflectionRadiance(worldPos, reflectionDirection, roughness);
-  ${ssrBlend}
+  ${planarBlend}${ssrBlend}
   let contribution = max(reflected * envBrdf * shoreFade * coverage, vec3<f32>(0.0));
   return vec4<f32>(contribution, 1.0);
 }
@@ -287,6 +331,7 @@ export interface WaterSlwCompositeState {
     compact: boolean,
     hasSsr: boolean,
     tiled: boolean,
+    hasPlanar?: boolean,
   ): Result<ShaderProgramId, KernelError>;
   ensureLinearSampler(): Result<SamplerId, KernelError>;
   dispose(): void;
@@ -301,13 +346,14 @@ export function createWaterSlwCompositeState(assets: KernelAssetApi): WaterSlwCo
     compact: boolean,
     hasSsr: boolean,
     tiled: boolean,
+    hasPlanar = false,
   ): Result<ShaderProgramId, KernelError> {
-    const key = `${colorFormat}:${compact ? 'c' : 'f'}:${hasSsr ? 's' : 'e'}:${tiled ? 't' : 'u'}`;
+    const key = `${colorFormat}:${compact ? 'c' : 'f'}:${hasSsr ? 's' : 'e'}:${tiled ? 't' : 'u'}:${hasPlanar ? 'p' : 'n'}`;
     const cached = shaders.get(key);
     if (cached !== undefined) return ok(cached);
-    const label = `water_slw_composite_${compact ? 'compact' : 'full'}_${hasSsr ? 'ssr' : 'env'}_${tiled ? 'tiled' : 'fs'}`;
+    const label = `water_slw_composite_${compact ? 'compact' : 'full'}_${hasSsr ? 'ssr' : 'env'}_${tiled ? 'tiled' : 'fs'}${hasPlanar ? '_planar' : ''}`;
     const reg = assets.registerShaderProgram({
-      code: slwCompositeSource(compact, hasSsr, tiled),
+      code: slwCompositeSource(compact, hasSsr, tiled, hasPlanar),
       vertexEntryPoint: 'vs_main',
       fragmentEntryPoint: 'fs_main',
       layoutFamilyId: 0,
@@ -353,9 +399,23 @@ export function addWaterSlwCompositePass<Frame>(
   graph: KernelRenderGraphBuilderLike<Frame>,
   input: WaterSlwCompositeInput<Frame>,
 ): Result<void, KernelError> {
-  const hasSsr = input.waterSsr !== undefined;
-  const tiled = input.tiles !== undefined;
-  const shaderRes = input.state.ensureShader(input.colorFormat, input.compact, hasSsr, tiled);
+  const allowCompute = input.supportsCompute !== false;
+  const waterSsr = allowCompute ? input.waterSsr : undefined;
+  const tiles = allowCompute ? input.tiles : undefined;
+  const planarReflection = input.environment.planarReflection;
+  const planarUniform = input.environment.planarUniform;
+  const hasSsr = waterSsr !== undefined;
+  const tiled = tiles !== undefined;
+  const hasPlanar = planarReflection !== undefined && planarUniform !== undefined;
+  const slots = resolveCompositeBindingSlots(hasSsr, tiled, hasPlanar);
+
+  const shaderRes = input.state.ensureShader(
+    input.colorFormat,
+    input.compact,
+    hasSsr,
+    tiled,
+    hasPlanar,
+  );
   if (!shaderRes.ok) return shaderRes;
   const samplerRes = input.state.ensureLinearSampler();
   if (!samplerRes.ok) return samplerRes;
@@ -370,11 +430,15 @@ export function addWaterSlwCompositePass<Frame>(
     input.environment.prefilter,
     input.environment.brdfLut,
   ];
-  if (input.waterSsr !== undefined) reads.push(input.waterSsr);
+  if (waterSsr !== undefined) reads.push(waterSsr);
+  if (hasPlanar && planarReflection !== undefined) reads.push(planarReflection);
 
   const bufferReads: KernelGraphBufferHandle[] = [input.view, input.environment.skylight];
-  if (input.tiles !== undefined) {
-    bufferReads.push(input.tiles.tileList, input.tiles.indirect);
+  if (tiles !== undefined) {
+    bufferReads.push(tiles.tileList, tiles.indirect);
+  }
+  if (hasPlanar && planarUniform !== undefined) {
+    bufferReads.push(planarUniform);
   }
 
   let bgId: BindingSetId = 0 as BindingSetId;
@@ -400,19 +464,23 @@ export function addWaterSlwCompositePass<Frame>(
       res.bindTexture(b, 6, input.environment.prefilter);
       res.bindTexture(b, 7, input.environment.brdfLut);
       b.bindSampler(8, linearSamplerId);
-      if (input.waterSsr !== undefined) {
-        res.bindTexture(b, 9, input.waterSsr);
+      if (waterSsr !== undefined) {
+        res.bindTexture(b, slots.ssr, waterSsr);
       }
-      if (input.tiles !== undefined) {
-        b.bindBuffer(10, res.buffer(input.tiles.tileList));
+      if (tiles !== undefined) {
+        b.bindBuffer(slots.tileList, res.buffer(tiles.tileList));
+      }
+      if (hasPlanar && planarReflection !== undefined && planarUniform !== undefined) {
+        res.bindTexture(b, slots.planarTex, planarReflection);
+        b.bindBuffer(slots.planarUbo, res.buffer(planarUniform));
       }
       bgId = b.finish();
     },
     encode: (pass, _frame, res) => {
-      if (input.tiles !== undefined) {
+      if (tiles !== undefined) {
         pass.setShaderPipeline(shaderId);
         pass.setBindGroup(0, bgId);
-        pass.drawIndirect(res.buffer(input.tiles.indirect), WATER_TILE_DRAW_INDIRECT_OFFSET);
+        pass.drawIndirect(res.buffer(tiles.indirect), WATER_TILE_DRAW_INDIRECT_OFFSET);
       } else {
         pass.drawFullscreen(shaderId, bgId);
       }

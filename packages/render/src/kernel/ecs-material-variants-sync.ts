@@ -845,7 +845,7 @@ export class EcsMaterialVariantsSync {
         depthStencil: {
           format: 'depth32float',
           depthWriteEnabled: true,
-          depthCompare: 'less-equal',
+          depthCompare: 'greater-equal',
           depthBias: 0,
           depthBiasSlopeScale: 0,
           depthBiasClamp: 0,

@@ -146,6 +146,7 @@ function resolveOptionalCameraPostFields(options: {
   readonly bloom?: KernelStandardCameraInput['bloom'] | undefined;
   readonly fxaa?: boolean | undefined;
   readonly outputEffects?: KernelStandardCameraInput['outputEffects'] | undefined;
+  readonly motionBlur?: KernelStandardCameraInput['motionBlur'] | undefined;
 }): Partial<KernelStandardCameraInput> {
   return {
     ...(options.clearColorOp === undefined ? {} : { clearColorOp: options.clearColorOp }),
@@ -158,6 +159,7 @@ function resolveOptionalCameraPostFields(options: {
     ...(options.bloom === undefined ? {} : { bloom: options.bloom }),
     ...(options.fxaa === undefined ? {} : { fxaa: options.fxaa }),
     ...(options.outputEffects === undefined ? {} : { outputEffects: options.outputEffects }),
+    ...(options.motionBlur === undefined ? {} : { motionBlur: options.motionBlur }),
   };
 }
 
@@ -180,6 +182,7 @@ export function extractDirectCameraInput(
     readonly bloom?: KernelStandardCameraInput['bloom'] | undefined;
     readonly fxaa?: boolean | undefined;
     readonly outputEffects?: KernelStandardCameraInput['outputEffects'] | undefined;
+    readonly motionBlur?: KernelStandardCameraInput['motionBlur'] | undefined;
     readonly isRenderTarget: boolean;
   },
 ): KernelStandardCameraInput {
@@ -812,13 +815,14 @@ function buildDirectionalShadowViewProj(
   tempMat4.lookAt(eye, target, tempVecUp);
   tempMat4.setPosition(eye);
   tempMat4.invert();
+  // Reverse-Z WebGPU [1, 0] shadow ortho (near -> 1.0, far -> 0.0) matching kernelMat4OrthoReverseZ.
   tempProjMat4.makeOrthographic(
     cx - dxHalf,
     cx + dxHalf,
     cy + dyHalf,
     cy - dyHalf,
-    cam.near,
     cam.far,
+    cam.near,
     WebGPUCoordinateSystem,
   );
   tempProjMat4.multiply(tempMat4);

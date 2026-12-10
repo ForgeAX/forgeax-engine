@@ -7,7 +7,12 @@ export const projectConfiguration: Plugin = {
   provide: ['devkitAppOptions'],
   apply(ctx) {
     ctx.provide('devkitAppOptions', {
-      configuration: { quality: { base: { kind: 'device-default' } } },
+      configuration: {
+        quality: { base: { kind: 'device-default' } },
+        // The full procedural harbor carries 162 cooked meshes, textures, and water shader
+        // closures in its initial baseline publication, exceeding the default 256 MiB budget.
+        settings: { execution: { renderPublicationTransferBudgetBytes: 768 * 1024 * 1024 } },
+      },
     });
   },
 };

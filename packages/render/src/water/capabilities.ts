@@ -138,8 +138,8 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
       colorPass?.accesses.some(
         (item) => item.usage === 'color-attachment' && item.resource !== 'water-slw-optics-hdr',
       ) === true;
-    const deferredGbuffer =
-      compositePass !== undefined && writesDirectColor && pass('water-tile-classify') !== undefined;
+    const tiledClassification = pass('water-tile-classify') !== undefined;
+    const deferredGbuffer = compositePass !== undefined && writesDirectColor;
     const direct = compositePass === undefined && writesDirectColor;
     const singlePassDirect = deferredGbuffer || direct;
     const sceneCopy =
@@ -159,11 +159,19 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
       captureSky: singlePassDirect,
       prepass,
       visibility: singlePassDirect,
-      waterSurfaceSsr: inspectWaterSurfaceSsr(deferredGbuffer),
+      tiledClassification,
+      waterSurfaceSsr: inspectWaterSurfaceSsr(deferredGbuffer && tiledClassification),
     };
   };
-  const { sceneCopy, optics, captureSky, prepass, visibility, waterSurfaceSsr } =
-    inspectSurfacePasses();
+  const {
+    sceneCopy,
+    optics,
+    captureSky,
+    prepass,
+    visibility,
+    tiledClassification,
+    waterSurfaceSsr,
+  } = inspectSurfacePasses();
   const shared = graph?.shared;
   const currentShared =
     shared?.frameId === inspection.frame.frameId &&
@@ -218,7 +226,7 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
       (resource) => resource.label === 'water-fluid-material-fields',
     );
     const importedFluid = texture('shared:water-fluid-material-fields');
-    const fluidSimulation =
+    const sharedAtlasFluid =
       shared?.frameId === inspection.frame.frameId &&
       shared.deviceGeneration === inspection.frame.deviceGeneration &&
       sharedFluid?.descriptor.kind === 'texture' &&
@@ -235,10 +243,31 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
           ),
       ) &&
       access('water-slw-inner-color', importedFluid.label, 'sampled-read');
+    const kernelFluidRaster =
+      graph?.passes.some(
+        (row) =>
+          row.kind === 'raster' &&
+          row.name.startsWith('water-fluid-pack-raster') &&
+          row.accesses.some((write) => write.usage === 'color-attachment'),
+      ) === true;
+    const kernelFluidCompute =
+      graph?.passes.some(
+        (row) =>
+          row.kind === 'compute' &&
+          row.name.startsWith('kernel.water-fluid.') &&
+          row.name.endsWith('.field') &&
+          row.accesses.some((write) => write.usage === 'storage-write'),
+      ) === true;
+    const fluidSimulation = sharedAtlasFluid || kernelFluidRaster || kernelFluidCompute;
+    const fluidExecutionMode = kernelFluidCompute
+      ? ('compute' as const)
+      : sharedAtlasFluid || kernelFluidRaster
+        ? ('raster' as const)
+        : ('disabled' as const);
 
-    return { fluidSimulation };
+    return { fluidSimulation, fluidExecutionMode };
   };
-  const { fluidSimulation } = inspectFluidComposition(inspection);
+  const { fluidSimulation, fluidExecutionMode } = inspectFluidComposition(inspection);
   const gbuffer = pass('g-buffer'),
     lighting = pass('lighting');
   const deferred =
@@ -269,7 +298,7 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
             ),
           ),
       ) ?? [];
-    const infoProduced =
+    const infoProducedShared =
       graph?.shared?.deviceGeneration === inspection.frame.deviceGeneration &&
       graph.shared.frameId === inspection.frame.frameId &&
       graph.shared.graph.passes.some(
@@ -282,10 +311,18 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
               infoReads.some((resource) => resource.label === `shared:${write.resource}`),
           ),
       ) === true;
+    const infoProducedRaster =
+      graph?.passes.some(
+        (row) =>
+          row.kind === 'raster' &&
+          row.name.includes('water-info-merge-raster') &&
+          row.accesses.some((write) => write.usage === 'color-attachment'),
+      ) === true;
+    const infoProduced = infoProducedShared || infoProducedRaster;
 
-    return { infoReads, infoProduced };
+    return { infoReads, infoProduced, infoProducedRaster };
   };
-  const { infoReads, infoProduced } = inspectWaterInfoComposition(inspection);
+  const { infoReads, infoProduced, infoProducedRaster } = inspectWaterInfoComposition(inspection);
   const underwaterCopy = pass('underwater-scene-copy');
   const underwaterExecuted =
     underwaterCopy?.accesses.some(
@@ -307,6 +344,7 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
     singleLayerOptics: optics,
     waterSurfaceVisibility: visibility,
     waterSurfaceDepthNormalVelocity: prepass,
+    waterSurfaceTiledClassification: tiledClassification,
     waterSurfaceSsr,
     captureSky,
     captureReflection: captureSky && source.source === 'probe' && source.state === 'active',
@@ -318,7 +356,7 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
     },
     waterInfo: {
       available: inspection.features.includes('water-info-producer'),
-      active: infoReads.length > 0,
+      active: infoReads.length > 0 || infoProducedRaster,
       execution: infoProduced
         ? ('produced' as const)
         : infoReads.length > 0
@@ -330,6 +368,7 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
     cpuMesh: 'unavailable' as const,
     deferredLighting: deferred,
     fluidSimulation,
+    fluidExecutionMode,
     advancedShallow: composedCompute('update-depth'),
     // Durable query-grid admission belongs to WaterSystem, outside graph inspection.
     riverBake: 'unavailable' as const,
@@ -342,48 +381,139 @@ export function inspectWaterRenderCapabilities(inspection: RenderInspection) {
 
 export type WaterRenderCapabilities = ReturnType<typeof inspectWaterRenderCapabilities>;
 
+interface KernelGraphInfoInput {
+  readonly generation?: number;
+  readonly passes: readonly Readonly<{
+    readonly name: string;
+    readonly kind: string;
+    readonly index: number;
+    readonly reads?: readonly string[];
+    readonly writes?: readonly string[];
+    readonly copyDestination?: string | undefined;
+    readonly colorAttachments?: readonly Readonly<{ readonly target: string }>[];
+    readonly depthAttachment?: Readonly<{ readonly target: string; readonly readOnly: boolean }>;
+  }>[];
+  readonly resources: readonly Readonly<{
+    readonly name: string;
+    readonly origin: string;
+    readonly format: string;
+    readonly width: number;
+    readonly height: number;
+    readonly derivedUsage: number;
+    readonly firstPass?: number;
+    readonly lastPass?: number;
+  }>[];
+  readonly dependencies?: readonly Readonly<{
+    readonly kind?: string;
+    readonly resource?: string;
+    readonly fromPass: string;
+    readonly toPass: string;
+  }>[];
+}
+
+function pushUniqueAccess(accesses: WaterGraphPassAccess[], resource: string, usage: string): void {
+  if (!accesses.some((entry) => entry.resource === resource && entry.usage === usage)) {
+    accesses.push({ resource, usage });
+  }
+}
+
+function writeUsageForPassKind(kind: string): string {
+  if (kind === 'compute') return 'storage-write';
+  if (kind === 'copy-texture') return 'copy-dst';
+  return 'color-attachment';
+}
+
+function recordCompiledDependencyAccesses(
+  graphInfo: KernelGraphInfoInput,
+  accessByPass: Map<string, WaterGraphPassAccess[]>,
+  passKindByName: Map<string, string>,
+  depsByPass: Map<string, string[]>,
+): void {
+  for (const dep of graphInfo.dependencies ?? []) {
+    const list = depsByPass.get(dep.toPass);
+    if (list !== undefined) list.push(dep.fromPass);
+    else depsByPass.set(dep.toPass, [dep.fromPass]);
+    if (dep.kind !== 'RAW' || dep.resource === undefined) continue;
+    const fromAccess = accessByPass.get(dep.fromPass);
+    const toAccess = accessByPass.get(dep.toPass);
+    const fromKind = passKindByName.get(dep.fromPass) ?? 'raster';
+    if (fromAccess !== undefined) {
+      const hasWrite = fromAccess.some(
+        (entry) =>
+          entry.resource === dep.resource &&
+          (entry.usage === 'color-attachment' ||
+            entry.usage === 'depth-stencil-write' ||
+            entry.usage === 'storage-write' ||
+            entry.usage === 'copy-dst'),
+      );
+      if (!hasWrite) {
+        pushUniqueAccess(fromAccess, dep.resource, writeUsageForPassKind(fromKind));
+      }
+    }
+    if (toAccess !== undefined) {
+      pushUniqueAccess(toAccess, dep.resource, 'sampled-read');
+    }
+  }
+}
+
 /**
  * Derives a real `WaterRenderGraphInspection` directly from a compiled `KernelRenderGraph`
  * and optional `WaterInfoPublicationInspection` entries (never synthesized or mocked).
  */
 export function inspectWaterGraphFromKernel(
-  graphInfo: Readonly<{
-    readonly generation?: number;
-    readonly passes: readonly Readonly<{
-      readonly name: string;
-      readonly kind: string;
-      readonly index: number;
-      readonly reads?: readonly string[];
-      readonly writes?: readonly string[];
-    }>[];
-    readonly resources: readonly Readonly<{
-      readonly name: string;
-      readonly origin: string;
-      readonly format: string;
-      readonly width: number;
-      readonly height: number;
-      readonly derivedUsage: number;
-    }>[];
-  }>,
+  graphInfo: KernelGraphInfoInput,
   waterInfo: readonly WaterInfoPublicationInspection[] = [],
   fluidDescriptors?: readonly WaterFluidDescriptorInspection[],
 ): WaterRenderGraphInspection {
-  const passes: WaterGraphPassInspection[] = graphInfo.passes.map((pass) => {
+  const depsByPass = new Map<string, string[]>();
+  const accessByPass = new Map<string, WaterGraphPassAccess[]>();
+  const passKindByName = new Map<string, string>();
+  const passByIndex = new Map<number, { name: string; kind: string }>();
+
+  for (const pass of graphInfo.passes) {
     const accesses: WaterGraphPassAccess[] = [];
-    for (const r of pass.reads ?? []) {
-      accesses.push({ resource: r, usage: 'sampled-read' });
-    }
+    for (const r of pass.reads ?? []) pushUniqueAccess(accesses, r, 'sampled-read');
     for (const w of pass.writes ?? []) {
-      accesses.push({
-        resource: w,
-        usage: pass.kind === 'compute' ? 'storage-write' : 'color-attachment',
-      });
+      pushUniqueAccess(accesses, w, writeUsageForPassKind(pass.kind));
     }
+    if (pass.copyDestination !== undefined) {
+      pushUniqueAccess(accesses, pass.copyDestination, 'copy-dst');
+    }
+    for (const att of pass.colorAttachments ?? []) {
+      pushUniqueAccess(accesses, att.target, 'color-attachment');
+    }
+    if (pass.depthAttachment !== undefined) {
+      pushUniqueAccess(
+        accesses,
+        pass.depthAttachment.target,
+        pass.depthAttachment.readOnly ? 'depth-stencil-read' : 'depth-stencil-write',
+      );
+    }
+    accessByPass.set(pass.name, accesses);
+    passKindByName.set(pass.name, pass.kind);
+    passByIndex.set(pass.index, { name: pass.name, kind: pass.kind });
+  }
+
+  recordCompiledDependencyAccesses(graphInfo, accessByPass, passKindByName, depsByPass);
+
+  for (const res of graphInfo.resources) {
+    if ((res.derivedUsage & 0x08) === 0 || res.lastPass === undefined) continue;
+    const owner = passByIndex.get(res.lastPass);
+    if (owner?.kind !== 'compute') continue;
+    const accesses = accessByPass.get(owner.name);
+    if (accesses !== undefined && !accesses.some((entry) => entry.resource === res.name)) {
+      pushUniqueAccess(accesses, res.name, 'storage-write');
+    }
+  }
+
+  const passes: WaterGraphPassInspection[] = graphInfo.passes.map((pass) => {
+    const deps = depsByPass.get(pass.name);
     return {
       name: pass.name,
       kind: pass.kind,
       executionIndex: pass.index,
-      accesses,
+      ...(deps === undefined ? {} : { dependencies: deps }),
+      accesses: accessByPass.get(pass.name) ?? [],
     };
   });
   const resources: WaterGraphResourceInspection[] = graphInfo.resources.map((res) => ({

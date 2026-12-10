@@ -3,16 +3,9 @@
 //   - Single WGSL authority: consumes `LIGHT_SHAFTS_MASK_WGSL`, `LIGHT_SHAFTS_MASK_MSAA_WGSL`,
 //     `LIGHT_SHAFTS_BLUR_WGSL` (`fs_fine` & `fs_coarse`), and `LIGHT_SHAFTS_COMPOSITE_WGSL`
 //     from `@forgeax/engine-shader` (`packages/shader/src/light-shafts.wgsl`).
-//   - Pass 1 (`standard-light-shafts-mask`, ceil-half `rgba16float`): thresholded unoccluded
-//     scene luminance within `0.2` screen heights of the projected sun (2x2 depth footprint;
-//     4-sample average under 4x MSAA).
-//   - Pass 2 (`standard-light-shafts-fine`, ceil-half `rgba16float`): geometric radial blur
-//     covering `1/samples` of the coarse log-distance range with temporal IGN jitter.
-//   - Pass 3 (`standard-light-shafts-blur`, ceil-half `rgba16float`): coarse geometric radial
-//     blur tiling `samples^2` taps over pixel-to-sun with quadratic falloff `(1 - d/radius)^2`.
-//   - Pass 4 (`standard-light-shafts`, full-res HDR): bilinear upsample * tint * intensity * fade
-//     added to linear HDR scene color (pixels past `falloffRadius` stay unchanged).
-// Executes identically across Dawn WebGPU, Native Rust wgpu, and Browser WebGL2 WASM.
+//   - Runs in `after-transparent` BEFORE TAA/TSR at the internal render extent (`targets.sceneExtent`
+//     / `targets.sceneScale`) with explicit `ceil(internalW / 2) x ceil(internalH / 2)` half-res
+//     buffers and lazy MSAA depth compilation gated on actual `depthTex` sampleCount > 1.
 
 import {
   LIGHT_SHAFTS_BLUR_WGSL,
@@ -20,11 +13,17 @@ import {
   LIGHT_SHAFTS_MASK_MSAA_WGSL,
   LIGHT_SHAFTS_MASK_WGSL,
 } from '@forgeax/engine-shader';
+import { COLOR_DOMAIN_LINEAR_HDR } from '../../command-stream.js';
 import type { KernelAssetApi, KernelOwnedAssetApi } from '../../contract.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
-import type { KernelRenderFeature, KernelRenderFeatureStage } from '../../graph/types.js';
+import type {
+  KernelGraphTextureHandle,
+  KernelPipelineTargets,
+  KernelRenderFeature,
+  KernelRenderFeatureStage,
+} from '../../graph/types.js';
 import type { BindingSetId, SamplerId, ShaderProgramId } from '../../handles.js';
-import { kernelMat4Invert } from '../math.js';
+import { kernelMat4Invert, resolveRenderScaledExtent } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 
 export const LIGHT_SHAFTS_MASK_PASS = 'standard-light-shafts-mask';
@@ -159,6 +158,11 @@ export interface LightShaftsKernelFeatureOptions {
   readonly name?: string | undefined;
   readonly stage?: KernelRenderFeatureStage | undefined;
   readonly hdrFormat?: GPUTextureFormat | undefined;
+  /** Whether backend supports `texture_depth_multisampled_2d` (false on WebGL2). */
+  readonly supportsMsaaDepth?: boolean | undefined;
+  /** Optional explicit internal extent when `targets.sceneExtent` is not provided. */
+  readonly internalWidth?: number | undefined;
+  readonly internalHeight?: number | undefined;
   readonly enabled?: boolean | undefined;
 }
 
@@ -187,6 +191,104 @@ export interface LightShaftsKernelFeatureHandle {
   dispose(): void;
 }
 
+function resolveLightShaftsDepthSelection(
+  targets: KernelPipelineTargets,
+  allowMsaaDepth: boolean,
+): {
+  readonly sourceDepth: KernelGraphTextureHandle | undefined;
+  readonly isMsaaDepth: boolean;
+} {
+  const resolved1x =
+    targets.resolvedDepth ?? targets.extras?.resolvedDepth ?? targets.extras?.['opaque-depth'];
+  const sourceDepth = resolved1x ?? targets.sceneDepth;
+  if (sourceDepth === undefined) {
+    return { sourceDepth: undefined, isMsaaDepth: false };
+  }
+  const explicitSampleCount = (sourceDepth as { readonly sampleCount?: number }).sampleCount;
+  const depthSampleCount: 1 | 4 =
+    typeof explicitSampleCount === 'number'
+      ? explicitSampleCount > 1
+        ? 4
+        : 1
+      : resolved1x !== undefined
+        ? 1
+        : targets.extras?.['msaa-center-only'] !== undefined
+          ? 1
+          : targets.extras?.msaaColor !== undefined
+            ? 4
+            : 1;
+  return {
+    sourceDepth,
+    isMsaaDepth: allowMsaaDepth && depthSampleCount > 1,
+  };
+}
+
+function resolveLightShaftsSizeDescs(
+  targets: KernelPipelineTargets,
+  options: LightShaftsKernelFeatureOptions,
+): {
+  readonly halfSizeDesc: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly scale?: number;
+  };
+  readonly fullSizeDesc: {
+    readonly width?: number;
+    readonly height?: number;
+    readonly scale?: number;
+  };
+} {
+  if (targets.sceneExtent !== undefined) {
+    const w = Math.max(1, targets.sceneExtent.width | 0);
+    const h = Math.max(1, targets.sceneExtent.height | 0);
+    const half = lightShaftsMaskSize({ width: w, height: h });
+    return {
+      halfSizeDesc: { width: half.width, height: half.height },
+      fullSizeDesc: { width: w, height: h },
+    };
+  }
+  if (options.internalWidth !== undefined && options.internalHeight !== undefined) {
+    const base =
+      targets.sceneScale !== undefined && targets.sceneScale < 0.999
+        ? resolveRenderScaledExtent(
+            options.internalWidth,
+            options.internalHeight,
+            targets.sceneScale,
+          )
+        : {
+            width: Math.max(1, options.internalWidth | 0),
+            height: Math.max(1, options.internalHeight | 0),
+          };
+    const half = lightShaftsMaskSize(base);
+    return {
+      halfSizeDesc: { width: half.width, height: half.height },
+      fullSizeDesc: { width: base.width, height: base.height },
+    };
+  }
+  if (targets.sceneScale !== undefined && targets.sceneScale < 0.999) {
+    const clampedScale = Math.max(0.5, Math.min(1, targets.sceneScale));
+    return {
+      halfSizeDesc: { scale: clampedScale * 0.5 },
+      fullSizeDesc: { scale: clampedScale },
+    };
+  }
+  return {
+    halfSizeDesc: { scale: 0.5 },
+    fullSizeDesc: {},
+  };
+}
+
+function resolveLightShaftsHdrFormat(
+  targets: KernelPipelineTargets,
+  optionHdrFormat: GPUTextureFormat | undefined,
+  srcColor: KernelGraphTextureHandle,
+): GPUTextureFormat {
+  const targetsWithHdr = targets as KernelPipelineTargets & {
+    readonly hdrFormat?: GPUTextureFormat | undefined;
+  };
+  return targetsWithHdr.hdrFormat ?? optionHdrFormat ?? srcColor.format ?? 'rgba16float';
+}
+
 /**
  * Creates the canonical 4-pass Screen-Space Sun Light Shafts `KernelRenderFeature`
  * over `KernelRenderGraph`. Defaults to feature name `'standard-light-shafts'`.
@@ -195,7 +297,7 @@ export function createLightShaftsKernelFeature(
   assets: KernelAssetApi & KernelOwnedAssetApi,
   options: LightShaftsKernelFeatureOptions = {},
 ): Result<LightShaftsKernelFeatureHandle, KernelError> {
-  const hdrFormat = options.hdrFormat ?? 'rgba16float';
+  const allowMsaaDepth = options.supportsMsaaDepth !== false;
   const featureName = options.name ?? LIGHT_SHAFTS_COMPOSITE_PASS;
   const maskPassName =
     featureName === LIGHT_SHAFTS_COMPOSITE_PASS ? LIGHT_SHAFTS_MASK_PASS : `${featureName}-mask`;
@@ -215,87 +317,37 @@ export function createLightShaftsKernelFeature(
   if (!samplerRes.ok) return samplerRes;
   const linearSampler: SamplerId = samplerRes.value;
 
-  const createdShaders: ShaderProgramId[] = [];
-  const cleanup = () => {
-    for (const id of createdShaders) assets.destroyShaderProgram(id);
-    assets.destroySampler(linearSampler);
+  const shaderCache = new Map<string, ShaderProgramId>();
+  const ensureShader = (
+    key: string,
+    code: string,
+    fragmentEntryPoint: string,
+    colorFormat: GPUTextureFormat,
+    label: string,
+  ): Result<ShaderProgramId, KernelError> => {
+    const cached = shaderCache.get(key);
+    if (cached !== undefined) return ok(cached);
+    const res = assets.registerShaderProgram({
+      code,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint,
+      layoutFamilyId: 0,
+      colorFormats: [colorFormat],
+      label,
+    });
+    if (!res.ok) return res;
+    shaderCache.set(key, res.value);
+    return res;
   };
 
-  const maskRes = assets.registerShaderProgram({
-    code: LIGHT_SHAFTS_MASK_WGSL,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: ['rgba16float'],
-    label: `${maskPassName}.1x`,
-  });
-  if (!maskRes.ok) {
-    cleanup();
-    return maskRes;
-  }
-  createdShaders.push(maskRes.value);
-
-  const maskMsaaRes = assets.registerShaderProgram({
-    code: LIGHT_SHAFTS_MASK_MSAA_WGSL,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: ['rgba16float'],
-    label: `${maskPassName}.msaa`,
-  });
-  if (!maskMsaaRes.ok) {
-    cleanup();
-    return maskMsaaRes;
-  }
-  createdShaders.push(maskMsaaRes.value);
-
-  const fineRes = assets.registerShaderProgram({
-    code: LIGHT_SHAFTS_BLUR_WGSL,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_fine',
-    layoutFamilyId: 0,
-    colorFormats: ['rgba16float'],
-    label: finePassName,
-  });
-  if (!fineRes.ok) {
-    cleanup();
-    return fineRes;
-  }
-  createdShaders.push(fineRes.value);
-
-  const coarseRes = assets.registerShaderProgram({
-    code: LIGHT_SHAFTS_BLUR_WGSL,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_coarse',
-    layoutFamilyId: 0,
-    colorFormats: ['rgba16float'],
-    label: blurPassName,
-  });
-  if (!coarseRes.ok) {
-    cleanup();
-    return coarseRes;
-  }
-  createdShaders.push(coarseRes.value);
-
-  const compRes = assets.registerShaderProgram({
-    code: LIGHT_SHAFTS_COMPOSITE_WGSL,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_main',
-    layoutFamilyId: 0,
-    colorFormats: [hdrFormat],
-    label: featureName,
-  });
-  if (!compRes.ok) {
-    cleanup();
-    return compRes;
-  }
-  createdShaders.push(compRes.value);
-
-  const maskShader: ShaderProgramId = maskRes.value;
-  const maskMsaaShader: ShaderProgramId = maskMsaaRes.value;
-  const fineShader: ShaderProgramId = fineRes.value;
-  const coarseShader: ShaderProgramId = coarseRes.value;
-  const compShader: ShaderProgramId = compRes.value;
+  let disposed = false;
+  const cleanup = () => {
+    if (disposed) return;
+    disposed = true;
+    for (const id of shaderCache.values()) assets.destroyShaderProgram(id);
+    shaderCache.clear();
+    assets.destroySampler(linearSampler);
+  };
 
   const state = {
     active: options.enabled ?? true,
@@ -313,7 +365,6 @@ export function createLightShaftsKernelFeature(
     temporalFrameIndex: undefined as number | undefined,
   };
 
-  // 16 floats = 64 bytes (`LightShaftsParams`).
   const uboF32 = new Float32Array(LIGHT_SHAFTS_PARAMS_BYTES / 4);
   const uboBytes = new Uint8Array(uboF32.buffer);
   const camWorldScratch = new Float32Array(16);
@@ -335,26 +386,96 @@ export function createLightShaftsKernelFeature(
     before: ['kernel.debug-draw'],
     enabled: options.enabled ?? true,
     install(builder, targets) {
-      if (targets.sceneDepth === undefined) return ok(undefined);
-      const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+      const { sourceDepth, isMsaaDepth } = resolveLightShaftsDepthSelection(
+        targets,
+        allowMsaaDepth,
+      );
+      if (sourceDepth === undefined) return ok(undefined);
+      const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
       const srcColor = targets.currentColor ?? targets.sceneColor;
+      const effectiveHdrFormat = resolveLightShaftsHdrFormat(targets, options.hdrFormat, srcColor);
+      const { halfSizeDesc, fullSizeDesc } = resolveLightShaftsSizeDescs(targets, options);
+
+      const maskShaderRes = ensureShader(
+        `mask:1x:${effectiveHdrFormat}`,
+        LIGHT_SHAFTS_MASK_WGSL,
+        'fs_main',
+        effectiveHdrFormat,
+        `${maskPassName}.1x`,
+      );
+      if (!maskShaderRes.ok) return maskShaderRes;
+      const fineShaderRes = ensureShader(
+        `fine:${effectiveHdrFormat}`,
+        LIGHT_SHAFTS_BLUR_WGSL,
+        'fs_fine',
+        effectiveHdrFormat,
+        finePassName,
+      );
+      if (!fineShaderRes.ok) return fineShaderRes;
+      const coarseShaderRes = ensureShader(
+        `coarse:${effectiveHdrFormat}`,
+        LIGHT_SHAFTS_BLUR_WGSL,
+        'fs_coarse',
+        effectiveHdrFormat,
+        blurPassName,
+      );
+      if (!coarseShaderRes.ok) return coarseShaderRes;
+      const compShaderRes = ensureShader(
+        `composite:${effectiveHdrFormat}`,
+        LIGHT_SHAFTS_COMPOSITE_WGSL,
+        'fs_main',
+        effectiveHdrFormat,
+        featureName,
+      );
+      if (!compShaderRes.ok) return compShaderRes;
+
+      const maskShader = maskShaderRes.value;
+      const fineShader = fineShaderRes.value;
+      const coarseShader = coarseShaderRes.value;
+      const compShader = compShaderRes.value;
+
+      // Lazily compile MSAA mask shader ONLY when actual `sourceDepth` has sampleCount > 1 (already gated on `allowMsaaDepth`).
+      let maskMsaaShader: ShaderProgramId | undefined;
+      let maskMsaaAttempted = false;
+      const resolveMaskShader = (_frame: KernelStandardPipelineFrame): ShaderProgramId => {
+        if (!isMsaaDepth) return maskShader;
+        if (!maskMsaaAttempted) {
+          maskMsaaAttempted = true;
+          const res = ensureShader(
+            `mask:msaa:${effectiveHdrFormat}`,
+            LIGHT_SHAFTS_MASK_MSAA_WGSL,
+            'fs_main',
+            effectiveHdrFormat,
+            `${maskPassName}.msaa`,
+          );
+          if (res.ok) maskMsaaShader = res.value;
+        }
+        return maskMsaaShader ?? maskShader;
+      };
 
       const maskTexRes = builder.createTexture(`${maskPassName}.tex`, {
-        format: 'rgba16float',
-        scale: 0.5,
+        format: effectiveHdrFormat,
+        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+        ...halfSizeDesc,
       });
       if (!maskTexRes.ok) return maskTexRes;
       const fineTexRes = builder.createTexture(`${finePassName}.tex`, {
-        format: 'rgba16float',
-        scale: 0.5,
+        format: effectiveHdrFormat,
+        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+        ...halfSizeDesc,
       });
       if (!fineTexRes.ok) return fineTexRes;
       const blurTexRes = builder.createTexture(`${blurPassName}.tex`, {
-        format: 'rgba16float',
-        scale: 0.5,
+        format: effectiveHdrFormat,
+        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+        ...halfSizeDesc,
       });
       if (!blurTexRes.ok) return blurTexRes;
-      const outRes = builder.createTexture(`${featureName}.output`, { format: hdrFormat });
+      const outRes = builder.createTexture(`${featureName}.output`, {
+        format: effectiveHdrFormat,
+        colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+        ...fullSizeDesc,
+      });
       if (!outRes.ok) return outRes;
 
       const maskTex = maskTexRes.value;
@@ -395,8 +516,8 @@ export function createLightShaftsKernelFeature(
               lightIntensity: state.active ? state.lightIntensity : 0,
               near: state.near ?? frame.camera.near ?? 0.1,
               far: state.far ?? frame.camera.far ?? 1000,
-              width: frame.width,
-              height: frame.height,
+              width: targets.sceneExtent?.width ?? frame.width,
+              height: targets.sceneExtent?.height ?? frame.height,
               temporalFrameIndex: temporalIdx,
             },
             uboF32,
@@ -413,10 +534,7 @@ export function createLightShaftsKernelFeature(
           maskBg = b.finish();
         },
         encode: (pass, frame) => {
-          pass.drawFullscreen(
-            frame.sampleCount === 4 ? maskMsaaShader : maskShader,
-            maskBg as BindingSetId,
-          );
+          pass.drawFullscreen(resolveMaskShader(frame), maskBg as BindingSetId);
         },
       });
       if (!passMask.ok) return passMask;

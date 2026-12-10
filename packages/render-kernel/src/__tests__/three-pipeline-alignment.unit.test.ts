@@ -1,13 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
+  type BufferId,
   compileKernelRenderPipeline,
   createKernelStandardPipeline,
+  createProjectedDecalKernelFeature,
+  type KernelAssetApi,
   type KernelGraphTextureHandle,
   type KernelRenderFeature,
   type KernelStandardGraphTopology,
   type KernelStandardPipelineFrame,
   ok,
+  type SamplerId,
   type ShaderProgramId,
+  type TextureId,
 } from '../index.js';
 import { addForwardDepthPrepass } from '../pipeline/standard-graph-passes.js';
 import { buildStandardTopologyKey } from '../pipeline/standard-renderer-helpers.js';
@@ -267,7 +272,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     }
   });
 
-  it('preserves MSAA after-opaque color before transparent, unifies depth resolve, and removes dead resources/passes', () => {
+  it('runs pre-opaque colorless MSAA depth resolve, retires msaa-color-sync and forward mrtGBuffer, and auto-discards MSAA color on final writer', () => {
     let seenResolvedDepth: KernelGraphTextureHandle | undefined;
     const decalStub: KernelRenderFeature<KernelStandardPipelineFrame> = {
       name: 'kernel.projected-decals',
@@ -295,7 +300,6 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
         baseTopology({
           sampleCount: 4,
           hasTransparent: true,
-          mrtGBuffer: true,
           hasSingleLayerMedium: true,
         }),
       ),
@@ -305,29 +309,64 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     expect(compiled.ok).toBe(true);
     if (!compiled.ok) return;
 
-    const passNames = compiled.value.inspect().passes.map((p) => p.name);
-    const texNames = compiled.value.inspect().resources.map((r) => r.name);
+    const info = compiled.value.inspect();
+    const passNames = info.passes.map((p) => p.name);
+    const texNames = info.resources.map((r) => r.name);
 
-    // Unified MSAA depth resolve placed before decal-apply.
+    // Pre-opaque colorless MSAA depth resolve immediately follows unified prepass and precedes opaque & decal-apply.
     expect(seenResolvedDepth).toBeDefined();
-    expect(passNames).toContain('standard-depth-resolve');
-    expect(passNames.indexOf('standard-depth-resolve')).toBeLessThan(
+    expect(seenResolvedDepth?.name).toBe('forward-screen-depth-resolve-depth');
+    expect(passNames).toContain('standard-scene-surface-data');
+    expect(passNames).toContain('forward-screen-depth-resolve');
+    expect(passNames.indexOf('standard-scene-surface-data')).toBeLessThan(
+      passNames.indexOf('forward-screen-depth-resolve'),
+    );
+    expect(passNames.indexOf('forward-screen-depth-resolve')).toBeLessThan(
+      passNames.indexOf('standard-forward-opaque'),
+    );
+    expect(passNames.indexOf('forward-screen-depth-resolve')).toBeLessThan(
       passNames.indexOf('decal-apply'),
     );
+    const resolvePass = info.passes.find((p) => p.name === 'forward-screen-depth-resolve');
+    expect(resolvePass?.colorAttachments).toEqual([]);
+    expect(resolvePass?.depthAttachment?.target).toBe('forward-screen-depth-resolve-depth');
+
+    // When single-layer medium samples `standard-hdr-msaa`, MSAA samples are not private so storeOp stays 'store';
+    // without a sampled MSAA reader, final MSAA writer resolves once and auto-discards MSAA samples (no standard-msaa-color-sync).
+    const transparentPass = info.passes.find((p) => p.name === 'standard-forward-transparent');
+    expect(transparentPass?.colorAttachments?.[0]?.resolveTarget).toBe('standard-hdr-color');
+    expect(transparentPass?.colorAttachments?.[0]?.storeOp).toBe('store');
+
+    const plainMsaa = compileKernelRenderPipeline(
+      createKernelStandardPipeline(
+        baseTopology({
+          sampleCount: 4,
+          hasSkybox: true,
+          hasTransparent: true,
+        }),
+      ),
+      [],
+      { surfaceSize: { width: 128, height: 128 } },
+    ).unwrap();
+    const plainInfo = plainMsaa.inspect();
+    const plainTransparent = plainInfo.passes.find(
+      (p) => p.name === 'standard-forward-transparent',
+    );
+    expect(plainTransparent?.colorAttachments?.[0]?.resolveTarget).toBe('standard-hdr-color');
+    expect(plainTransparent?.colorAttachments?.[0]?.storeOp).toBe('discard');
+    expect(plainInfo.rasterBatches.map((b) => b.name)).toContain(
+      'standard-skybox + standard-forward-opaque + standard-forward-transparent',
+    );
+
+    // Retired legacy passes and forward GBuffer resources are absent.
+    expect(passNames).not.toContain('standard-depth-resolve');
     expect(passNames).not.toContain('decal-depth-resolve');
-
-    // MSAA color sync preserves after-opaque output before medium resolve & transparent.
-    expect(passNames).toContain('standard-msaa-color-sync');
-    expect(passNames.indexOf('decal-apply')).toBeLessThan(
-      passNames.indexOf('standard-msaa-color-sync'),
-    );
-    expect(passNames.indexOf('standard-msaa-color-sync')).toBeLessThan(
-      passNames.indexOf('standard-forward-transparent'),
-    );
-
-    // Dead texture and dead pass are removed.
-    expect(texNames).not.toContain('standard-gbuf-receiver-context');
+    expect(passNames).not.toContain('standard-msaa-color-sync');
+    expect(passNames).not.toContain('standard-gbuffer');
     expect(passNames).not.toContain('single-layer-medium-nearest-resolve');
+    expect(texNames).not.toContain('standard-gbuf-receiver-context');
+    expect(texNames).not.toContain('standard-gbuf-normal');
+    expect(texNames).not.toContain('standard-scene-surface-normal');
   });
 
   it('runs Deferred projected decals before AO & Deferred Lighting and skips redundant velocity pass', () => {
@@ -355,7 +394,10 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
       install(builder, targets) {
         const gNormal = targets.extras?.deferredGbufNormalPacked;
         expect(gNormal).toBeDefined();
-        const outRes = builder.createTexture('decal-gbuf-normal-packed', { format: 'rg32uint' });
+        expect(gNormal?.format).toBe('rg32uint');
+        const outRes = builder.createTexture('decal-gbuf-normal-packed', {
+          format: gNormal?.format ?? 'rg32uint',
+        });
         if (!outRes.ok) return outRes;
         const p = builder.addRasterPass('decal-apply', {
           reads: gNormal !== undefined ? [gNormal] : [],
@@ -429,6 +471,88 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     expect(seenDeferredVelocity).toBeDefined();
     expect(velocityPassEmitted).toBe(false);
     expect(passNames).not.toContain('standard-depth-velocity');
+
+    // Compact Deferred (`standard-gbuffer/4`) emits r32uint `gbuffer-a` and matching r32uint decal target.
+    let nextAssetId = 1;
+    const mockAssets = new Proxy(
+      {},
+      {
+        get: (_target, prop) => {
+          if (prop === 'registerShaderProgram') return () => ok(nextAssetId++ as ShaderProgramId);
+          if (prop === 'createTexture') return () => ok(nextAssetId++ as TextureId);
+          if (prop === 'createSampler') return () => ok(nextAssetId++ as SamplerId);
+          if (prop === 'createBuffer') return () => ok(nextAssetId++ as BufferId);
+          return () => ok(undefined);
+        },
+      },
+    ) as unknown as KernelAssetApi;
+    const compactDecal = createProjectedDecalKernelFeature(mockAssets, { enabled: true }).unwrap();
+    try {
+      const compactCompiled = compileKernelRenderPipeline(
+        createKernelStandardPipeline(
+          baseTopology({
+            deferredPath: true,
+            compactGbuffer: true,
+            deferredAo: true,
+            surfaceWidth: 128,
+            surfaceHeight: 128,
+          }),
+          {
+            depthPyramidShaders: {
+              seedFurthestCompute: stubProg,
+              seedFurthestMsaaCompute: stubProg,
+              reduceFurthestCompute: stubProg,
+              seedFurthestFragment: stubProg,
+              seedFurthestPaddedFragment: stubProg,
+              reduceFurthestFragment: stubProg,
+            },
+            hdrpAoShaders: {
+              screenSsaoFullNormal: stubProg,
+              screenSsaoSetup: stubProg,
+              screenSsaoSetupCoarse: stubProg,
+              screenSsaoCoarse: stubProg,
+              screenSsaoCoarseUpsample: stubProg,
+              screenSsaoFullNormalUpsample: stubProg,
+              screenGtaoNormalRaster: stubProg,
+              screenGtaoNormalCompute: stubProg,
+              screenGtaoSpatial: stubProg,
+              screenGtaoTemporal: stubProg,
+              screenGtaoTemporalSceneData: stubProg,
+              screenGtaoResolve: stubProg,
+              forwardDepthCalc: stubProg,
+              forwardDepthCalcMsaa: stubProg,
+              forwardDepthBlur: stubProg,
+              forwardDepthBlurMsaa: stubProg,
+              forwardModulate: stubProg,
+              kernelBytes: new Uint8Array(64 * 16),
+              noiseTexture: 1 as never,
+              noiseSampler: 1 as never,
+            },
+          },
+        ),
+        [compactDecal.feature],
+        { surfaceSize: { width: 128, height: 128 } },
+      );
+      expect(compactCompiled.ok).toBe(true);
+      if (!compactCompiled.ok) return;
+      const compactInfo = compactCompiled.value.inspect();
+      expect(compactInfo.resources.find((r) => r.name === 'gbuffer-a')?.format).toBe('r32uint');
+      expect(compactInfo.resources.find((r) => r.name === 'decal-gbuf-normal-packed')?.format).toBe(
+        'r32uint',
+      );
+      const compactPassNames = compactInfo.passes.map((p) => p.name);
+      expect(compactPassNames.indexOf('standard-gbuffer')).toBeLessThan(
+        compactPassNames.indexOf('decal-apply'),
+      );
+      expect(compactPassNames.indexOf('decal-apply')).toBeLessThan(
+        compactPassNames.indexOf('ssao-calc'),
+      );
+      expect(compactPassNames.indexOf('ssao-calc')).toBeLessThan(
+        compactPassNames.indexOf('standard-deferred-lighting'),
+      );
+    } finally {
+      compactDecal.dispose();
+    }
   });
 
   it('provides pre-tonemap HDR edge source to SMAA, runs post/after-tonemap hooks on all branches, and places non-distance outline and debug lines post-tonemap', () => {
@@ -477,15 +601,17 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     if (!directSmaaCompiled.ok) return;
     const smaaPasses = directSmaaCompiled.value.inspect().passes.map((p) => p.name);
     expect(smaaEdgeSrcId).not.toBe(smaaBlendSrcId);
+    expect(smaaPasses).toContain('standard-grade');
     expect(smaaPasses).toContain('editor-assistance');
+    expect(smaaPasses.indexOf('standard-grade')).toBeGreaterThanOrEqual(0);
     expect(smaaPasses.indexOf('kernel.smaa.blend-pass')).toBeLessThan(
       smaaPasses.indexOf('editor-assistance'),
     );
-    expect(smaaPasses.indexOf('standard-tonemap-linear-ldr')).toBeLessThan(
+    expect(smaaPasses.indexOf('standard-grade')).toBeLessThan(
       smaaPasses.indexOf('standard-debug-lines'),
     );
 
-    // Branch 2: addLensEffectsOutputChain (non-distance outline + barrel distortion + editor-assistance + debug lines)
+    // Branch 2: standard-output-v2 linear-LDR seam (outline + editor-assistance + debug lines + barrel distortion -> standard-encode)
     const lensCompiled = compileKernelRenderPipeline(
       createKernelStandardPipeline(
         baseTopology({ hasBarrelDistortion: true, hasDebugLines: true }),
@@ -496,7 +622,8 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     expect(lensCompiled.ok).toBe(true);
     if (!lensCompiled.ok) return;
     const lensPasses = lensCompiled.value.inspect().passes.map((p) => p.name);
-    expect(lensPasses.indexOf('standard-tonemap-linear-ldr')).toBeLessThan(
+    expect(lensPasses.indexOf('standard-grade')).toBeGreaterThanOrEqual(0);
+    expect(lensPasses.indexOf('standard-grade')).toBeLessThan(
       lensPasses.indexOf('outline-composite'),
     );
     expect(lensPasses.indexOf('outline-composite')).toBeLessThan(
@@ -506,22 +633,48 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
       lensPasses.indexOf('barrel-distortion'),
     );
     expect(lensPasses).toContain('editor-assistance');
-    expect(lensPasses.indexOf('standard-output-encoding')).toBeLessThan(
+    expect(lensPasses.indexOf('standard-grade')).toBeLessThan(
       lensPasses.indexOf('editor-assistance'),
+    );
+    expect(lensPasses.indexOf('editor-assistance')).toBeLessThan(
+      lensPasses.indexOf('standard-encode'),
     );
   });
 
-  it('skips forward depth prepass when stencil is active and routes skinned custom-shadow queues without non-skinned stride mismatch or double draws', () => {
+  it('runs unified forward prepass when stencil is active on depth32float-stencil8, skips only when forwardPrepass is false, and routes skinned custom-shadow queues without stride mismatch', () => {
     const withStencil = compileKernelRenderPipeline(
-      createKernelStandardPipeline(baseTopology({ hasStencil: true })),
+      createKernelStandardPipeline(
+        baseTopology({ hasStencil: true, supportsDepth32FloatStencil8: true }),
+      ),
       [],
       { surfaceSize: { width: 128, height: 128 } },
     );
     expect(withStencil.ok).toBe(true);
     if (!withStencil.ok) return;
-    expect(withStencil.value.inspect().passes.map((p) => p.name)).not.toContain(
-      'standard-forward-depth-prepass',
+    const stencilInfo = withStencil.value.inspect();
+    const stencilPasses = stencilInfo.passes.map((p) => p.name);
+    expect(stencilPasses).toContain('standard-scene-surface-data');
+    expect(stencilPasses).not.toContain('standard-forward-depth-prepass');
+    expect(stencilInfo.resources.find((r) => r.name === 'standard-scene-depth')?.format).toBe(
+      'depth32float-stencil8',
     );
+    const stencilPrepass = stencilInfo.passes.find((p) => p.name === 'standard-scene-surface-data');
+    expect(stencilPrepass?.colorAttachments).toEqual([]);
+    expect(stencilPrepass?.depthAttachment).toMatchObject({
+      target: 'standard-scene-depth',
+      loadOp: 'clear',
+      storeOp: 'store',
+      stencilLoadOp: 'clear',
+      stencilStoreOp: 'store',
+    });
+    const stencilOpaque = stencilInfo.passes.find((p) => p.name === 'standard-forward-opaque');
+    expect(stencilOpaque?.depthAttachment).toMatchObject({
+      target: 'standard-scene-depth',
+      loadOp: 'load',
+      storeOp: 'store',
+      stencilLoadOp: 'load',
+      stencilStoreOp: 'store',
+    });
 
     const noStencil = compileKernelRenderPipeline(
       createKernelStandardPipeline(baseTopology({ hasStencil: false })),
@@ -531,8 +684,25 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     expect(noStencil.ok).toBe(true);
     if (!noStencil.ok) return;
     expect(noStencil.value.inspect().passes.map((p) => p.name)).toContain(
-      'standard-forward-depth-prepass',
+      'standard-scene-surface-data',
     );
+
+    const disabledPrepass = compileKernelRenderPipeline(
+      createKernelStandardPipeline(baseTopology({ forwardPrepass: false })),
+      [],
+      { surfaceSize: { width: 128, height: 128 } },
+    );
+    expect(disabledPrepass.ok).toBe(true);
+    if (!disabledPrepass.ok) return;
+    const disabledInfo = disabledPrepass.value.inspect();
+    const disabledPasses = disabledInfo.passes.map((p) => p.name);
+    expect(disabledPasses).not.toContain('standard-scene-surface-data');
+    expect(disabledPasses).not.toContain('standard-depth-prepass');
+    expect(disabledPasses).not.toContain('standard-forward-depth-prepass');
+    expect(
+      disabledInfo.passes.find((p) => p.name === 'standard-forward-opaque')?.depthAttachment
+        ?.loadOp,
+    ).toBe('clear');
 
     // Verify addForwardDepthPrepass never binds non-skinned depthPrepassMasked to skinned
     // custom-shadow queues (2451..2490) and splits the skinned range around custom depth prepasses.
@@ -612,7 +782,10 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
       ),
     ).toBe(false);
     expect(drawsNoCustomPrepass.filter((d) => d.overrideShader === 13)).toEqual([
-      expect.objectContaining({ queueMin: 2451, queueMax: 2489, overrideShader: 13 }),
+      expect.objectContaining({ queueMin: 2451, queueMax: 2488, overrideShader: 13 }),
+    ]);
+    expect(drawsNoCustomPrepass.filter((d) => d.overrideShader === 14)).toEqual([
+      expect.objectContaining({ queueMin: 2489, queueMax: 2490, overrideShader: 14 }),
     ]);
 
     // Case 2: skinned custom-shadow queue 2471 WITH custom skinned depth prepass shader 77.
@@ -624,7 +797,7 @@ describe('3-pipeline alignment contracts (Forward WebGPU / Deferred WebGPU / Web
     ]);
     expect(drawsWithCustomPrepass.filter((d) => d.overrideShader === 13)).toEqual([
       expect.objectContaining({ queueMin: 2451, queueMax: 2470, overrideShader: 13 }),
-      expect.objectContaining({ queueMin: 2472, queueMax: 2489, overrideShader: 13 }),
+      expect.objectContaining({ queueMin: 2472, queueMax: 2488, overrideShader: 13 }),
     ]);
   });
 });

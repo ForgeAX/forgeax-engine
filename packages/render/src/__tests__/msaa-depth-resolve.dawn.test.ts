@@ -16,7 +16,7 @@ import { ensureReady } from '@forgeax/engine-wgpu-wasm';
 import { expect, it } from 'vitest';
 import {
   WGSL_KERNEL_DEPTH_RESOLVE_MSAA,
-  WGSL_KERNEL_MEDIUM_MSAA_PAIRED_RESOLVE_WITH_DEPTH,
+  WGSL_KERNEL_DEPTH_RESOLVE_MSAA_SURFACE,
 } from '../../../render-kernel/src/pipeline/shaders';
 
 function expectResolvedPixels(live: Uint8Array, motion: boolean) {
@@ -81,27 +81,11 @@ ${motion ? '@group(0) @binding(1) var selectedMotion: texture_2d<f32>;' : ''}
 }`;
 }
 
-it.each([
-  false,
-  true,
-])('resolves nearest Reverse-Z depth and replays it (motion=%s)', async (motion) => {
-  const module = (await ensureReady()) as unknown as WasmWgpuKernelModule;
-  let attached: RecorderAttachment | undefined;
-  const kernel = await WasmWgpuRenderKernel.createForCanvas(module, null, 'webgpu', {
-    gpuDeviceObserver: {
-      async deviceCreated(device) {
-        attached = (await attachGpuDeviceRecorder(device, {})).unwrap();
-      },
-    },
-  });
-  if (attached === undefined) throw new Error('missing kernel GPU device recorder');
-  const recorder = attached;
-  const assets = kernel.assets;
-  if (assets === undefined) throw new Error('missing kernel.assets');
-
-  const size = { width: 4, height: 1 };
-  const resolvedDepthFormat = motion ? 'depth32float-stencil8' : 'depth32float';
-
+function registerMsaaDepthResolveShaders(
+  assets: NonNullable<WasmWgpuRenderKernel['assets']>,
+  motion: boolean,
+  resolvedDepthFormat: 'depth32float' | 'depth32float-stencil8',
+) {
   const seedShader = assets
     .registerShaderProgram({
       code: seedShaderWgsl(motion),
@@ -122,11 +106,11 @@ it.each([
   const resolveShader = motion
     ? assets
         .registerShaderProgram({
-          code: WGSL_KERNEL_MEDIUM_MSAA_PAIRED_RESOLVE_WITH_DEPTH,
+          code: WGSL_KERNEL_DEPTH_RESOLVE_MSAA_SURFACE,
           vertexEntryPoint: 'vs_main',
-          fragmentEntryPoint: 'fs_main',
+          fragmentEntryPoint: 'fs_resolve_surface',
           layoutFamilyId: 0,
-          colorFormats: ['rgba16float', 'r32float'],
+          colorFormats: ['rgba16float'],
           depthStencil: {
             format: resolvedDepthFormat,
             depthWriteEnabled: true,
@@ -139,9 +123,9 @@ it.each([
         .registerShaderProgram({
           code: WGSL_KERNEL_DEPTH_RESOLVE_MSAA,
           vertexEntryPoint: 'vs_main',
-          fragmentEntryPoint: 'fs_main',
+          fragmentEntryPoint: 'fs_resolve_depth',
           layoutFamilyId: 0,
-          colorTargets: [{ format: 'r8unorm', writeMask: 0 }],
+          colorFormats: [],
           depthStencil: {
             format: resolvedDepthFormat,
             depthWriteEnabled: true,
@@ -161,6 +145,88 @@ it.each([
       label: `test.msaa-depth-observe.${motion ? 'motion' : 'depth'}`,
     })
     .unwrap();
+
+  return { seedShader, resolveShader, readShader };
+}
+
+function verifyRecordedResolvePass(
+  decoded: ReturnType<ReturnType<typeof decodeTape>['unwrap']>,
+  motion: boolean,
+  resolvedDepthFormat: 'depth32float' | 'depth32float-stencil8',
+): void {
+  const texFormats = new Map<string, string>();
+  const viewToTex = new Map<string, string>();
+  for (const rawEvent of [...decoded.bootstrap.map((b) => b.create), ...decoded.events]) {
+    const ev = rawEvent as Record<string, unknown>;
+    if (ev.kind === 'createTexture' && typeof ev.handleId === 'string') {
+      const desc = ev.desc as { format?: string } | undefined;
+      if (typeof desc?.format === 'string') texFormats.set(ev.handleId, desc.format);
+    } else if (
+      ev.kind === 'createTextureView' &&
+      typeof ev.resultHandleId === 'string' &&
+      typeof ev.sourceHandleId === 'string'
+    ) {
+      viewToTex.set(ev.resultHandleId, ev.sourceHandleId);
+    }
+  }
+
+  const renderPasses = decoded.events.filter((e) => e.kind === 'beginRenderPass') as unknown as {
+    readonly desc: {
+      readonly label?: string;
+      readonly colorAttachments?: readonly (unknown | null)[];
+      readonly depthStencilAttachment?: {
+        readonly depthLoadOp?: string;
+        readonly depthStoreOp?: string;
+        readonly stencilReadOnly?: boolean;
+      };
+    };
+    readonly colorAttachmentViewHandleIds?: readonly (string | null | undefined)[];
+    readonly depthStencilViewHandleId?: string | null;
+  }[];
+  const resolvePass = renderPasses.find((p) => p.desc.label === 'nearest-resolve');
+  expect(resolvePass).toBeDefined();
+  const activeColors = (resolvePass?.desc.colorAttachments ?? []).filter((a) => a !== null);
+  if (motion) {
+    expect(activeColors).toHaveLength(1);
+    const colorViewId = resolvePass?.colorAttachmentViewHandleIds?.[0];
+    const colorTexId = typeof colorViewId === 'string' ? viewToTex.get(colorViewId) : undefined;
+    expect(colorTexId === undefined ? undefined : texFormats.get(colorTexId)).toBe('rgba16float');
+    expect(resolvePass?.desc.depthStencilAttachment?.stencilReadOnly).toBe(true);
+  } else {
+    expect(activeColors).toHaveLength(0);
+  }
+  const depthViewId = resolvePass?.depthStencilViewHandleId;
+  const depthTexId = typeof depthViewId === 'string' ? viewToTex.get(depthViewId) : undefined;
+  expect(depthTexId === undefined ? undefined : texFormats.get(depthTexId)).toBe(
+    resolvedDepthFormat,
+  );
+}
+
+it.each([
+  false,
+  true,
+])('resolves nearest Reverse-Z depth and replays it (motion=%s)', async (motion) => {
+  const module = (await ensureReady()) as unknown as WasmWgpuKernelModule;
+  let attached: RecorderAttachment | undefined;
+  const kernel = await WasmWgpuRenderKernel.createForCanvas(module, null, 'webgpu', {
+    gpuDeviceObserver: {
+      async deviceCreated(device) {
+        attached = (await attachGpuDeviceRecorder(device, {})).unwrap();
+      },
+    },
+  });
+  if (attached === undefined) throw new Error('missing kernel GPU device recorder');
+  const recorder = attached;
+  const assets = kernel.assets;
+  if (assets === undefined) throw new Error('missing kernel.assets');
+
+  const size = { width: 4, height: 1 };
+  const resolvedDepthFormat = motion ? 'depth32float-stencil8' : 'depth32float';
+  const { seedShader, resolveShader, readShader } = registerMsaaDepthResolveShaders(
+    assets,
+    motion,
+    resolvedDepthFormat,
+  );
 
   const graph = new KernelRenderGraphBuilder<undefined>();
   const depth = graph
@@ -218,32 +284,14 @@ it.each([
         })
         .unwrap()
     : undefined;
-  const resolvedDepthAux = motion
-    ? graph
-        .createTexture('nearest-resolve-depth-r32f', {
-          width: size.width,
-          height: size.height,
-          format: 'r32float',
-        })
-        .unwrap()
-    : undefined;
-  const dummyColor = motion
-    ? undefined
-    : graph
-        .createTexture('nearest-resolve-dummy', {
-          width: size.width,
-          height: size.height,
-          format: 'r8unorm',
-        })
-        .unwrap();
 
   const sourceDepthOnly = graph.view(depth, { aspect: 'depth-only' });
   let resolveBg = 0;
   graph
     .addRasterPass('nearest-resolve', {
-      reads: temporal === undefined ? [sourceDepthOnly] : [temporal, sourceDepthOnly],
+      reads: temporal === undefined ? [sourceDepthOnly] : [sourceDepthOnly, temporal],
       colorAttachments:
-        motion && resolvedTemporal !== undefined && resolvedDepthAux !== undefined
+        motion && resolvedTemporal !== undefined
           ? [
               {
                 target: resolvedTemporal,
@@ -251,23 +299,8 @@ it.each([
                 storeOp: 'store',
                 clearColor: [0, 0, 0, 0],
               },
-              {
-                target: resolvedDepthAux,
-                loadOp: 'clear',
-                storeOp: 'discard',
-                clearColor: [0, 0, 0, 0],
-              },
             ]
-          : dummyColor !== undefined
-            ? [
-                {
-                  target: dummyColor,
-                  loadOp: 'clear',
-                  storeOp: 'discard',
-                  clearColor: [0, 0, 0, 0],
-                },
-              ]
-            : [],
+          : [],
       depthAttachment: {
         target: resolvedDepth,
         clearDepth: 0,
@@ -277,11 +310,9 @@ it.each([
       },
       prepare(_frame, res) {
         const b = res.beginBindingSet();
+        res.bindTexture(b, 0, sourceDepthOnly);
         if (motion && temporal !== undefined) {
-          res.bindTexture(b, 0, temporal);
-          res.bindTexture(b, 1, sourceDepthOnly);
-        } else {
-          res.bindTexture(b, 0, sourceDepthOnly);
+          res.bindTexture(b, 1, temporal);
         }
         resolveBg = b.finish();
       },
@@ -330,6 +361,13 @@ it.each([
   graph.addReadbackPass('readback-oracle', { source: output, ticketId: 77 }).unwrap();
 
   const compiled = graph.compile({ surfaceSize: size }).unwrap();
+  const graphInfo = compiled.inspect();
+  expect(graphInfo.resources.some((r) => r.format === 'r8unorm')).toBe(false);
+  expect(graphInfo.resources.some((r) => r.format === 'r32float')).toBe(false);
+  kernel.setPassLabels(['', ...graphInfo.passes.map((p) => p.name)]);
+
+  const deviceErrors: string[] = [];
+  const offError = kernel.onDeviceError((msg) => deviceErrors.push(msg));
   const capture = recorder.captureFrame();
   (await recorder.frameBoundary()).unwrap();
   try {
@@ -339,6 +377,9 @@ it.each([
     const captured = (await capture).unwrap();
     const decoded = decodeTape(captured.bytes).unwrap();
     const model = buildFrameModel(decoded);
+    verifyRecordedResolvePass(decoded, motion, resolvedDepthFormat);
+    expect(deviceErrors).toEqual([]);
+
     expectResolvedPixels(live, motion);
     const fresh = (
       await (
@@ -358,6 +399,7 @@ it.each([
       (await replay.dispose()).unwrap();
     }
   } finally {
+    offError();
     kernel.dispose();
     (await recorder.dispose()).unwrap();
   }

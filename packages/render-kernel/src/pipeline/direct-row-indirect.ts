@@ -9,6 +9,15 @@
 import type { KernelAssetApi, KernelShaderProgramDesc } from '../contract.js';
 import type { KernelGraphRasterEncoder } from '../graph/types.js';
 import type { BindingSetId, BufferId, MaterialId, MeshId, ShaderProgramId } from '../handles.js';
+import {
+  RENDER_STATE_DEPTH_COMPARE_HI,
+  RENDER_STATE_DEPTH_EQUAL,
+  RENDER_STATE_DEPTH_GREATER_EQUAL,
+  RENDER_STATE_DEPTH_WRITE,
+  RENDER_STATE_HAS_STENCIL_REF,
+  RENDER_STATE_SEEDED_EQUAL,
+  RENDER_STATE_STENCIL_REF_MASK,
+} from '../pso-key.js';
 import { OBJ_FLAG_FRUSTUM_CULLED, OBJ_FLAG_VISIBLE } from '../scene-delta.js';
 import { extractFrustumPlanes } from './shadow-cache.js';
 import type { CachedMeshRecord } from './standard-renderer-resources.js';
@@ -20,6 +29,32 @@ const INDIRECT_STRIDE_WORDS = 5;
 const INDIRECT_STRIDE_BYTES = INDIRECT_STRIDE_WORDS * 4;
 const INITIAL_INDIRECT_CAPACITY = 1024;
 
+const INDIRECT_DEPTH_COMPARE_MASK = (0x3 << 1) | RENDER_STATE_DEPTH_COMPARE_HI;
+const INDIRECT_PLANNER_METADATA_MASK =
+  RENDER_STATE_SEEDED_EQUAL | RENDER_STATE_HAS_STENCIL_REF | RENDER_STATE_STENCIL_REF_MASK;
+
+function resolveIndirectRenderStateBits(renderStateBits: number, seededDepth: boolean): number {
+  let bits = renderStateBits;
+  if (seededDepth && (bits & RENDER_STATE_DEPTH_WRITE) !== 0) {
+    const cmp = ((bits >>> 1) & 0x3) | (((bits >>> 7) & 0x1) << 2);
+    if (cmp !== 3) {
+      if ((bits & RENDER_STATE_SEEDED_EQUAL) !== 0) {
+        bits =
+          (bits & ~(RENDER_STATE_DEPTH_WRITE | INDIRECT_DEPTH_COMPARE_MASK)) |
+          RENDER_STATE_DEPTH_EQUAL;
+      } else {
+        const wasLegacyWriteOnly =
+          (bits & ~INDIRECT_PLANNER_METADATA_MASK) === RENDER_STATE_DEPTH_WRITE;
+        bits &= ~RENDER_STATE_DEPTH_WRITE;
+        if (wasLegacyWriteOnly) {
+          bits |= RENDER_STATE_DEPTH_GREATER_EQUAL;
+        }
+      }
+    }
+  }
+  return (bits & ~INDIRECT_PLANNER_METADATA_MASK) >>> 0;
+}
+
 export interface DirectRowIndirectDrawOptions {
   readonly queueMin: number;
   readonly queueMax: number;
@@ -30,6 +65,7 @@ export interface DirectRowIndirectDrawOptions {
   readonly overrideShader?: ShaderProgramId | undefined;
   readonly passAttachmentId: number;
   readonly viewProj: Float32Array;
+  readonly seededDepth?: boolean | undefined;
 }
 
 export interface DirectRowIndirectObjectInfo {
@@ -347,7 +383,10 @@ export class DirectRowIndirectDrawPool {
       entry.meshId = obj.meshId;
       entry.materialId = obj.materialId;
       entry.shaderId = directShaderId;
-      entry.renderStateBits = matMeta.renderStateBits;
+      entry.renderStateBits = resolveIndirectRenderStateBits(
+        matMeta.renderStateBits,
+        opts.seededDepth === true,
+      );
       entry.vertexLayoutId = mesh.skinned ? 2 : 1;
       entry.isUint32Index = mesh.isUint32Index;
       entry.indexCount = indexCount;

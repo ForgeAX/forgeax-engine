@@ -414,11 +414,14 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
         ok({
           feature: { name: 'a', stage: 'pre-opaque', install: () => ok(undefined) },
           setSunDirection: () => {},
+          setParams: () => {},
+          setCloudShadowSource: () => {},
           dispose: () => {},
         }),
       enableGtao: () =>
         ok({
           feature: { name: 'g', stage: 'post-opaque', install: () => ok(undefined) },
+          setParams: () => {},
           dispose: () => {},
         }),
       enableSsr: () =>
@@ -431,6 +434,8 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
           feature: { name: 't', stage: 'post-process', install: () => ok(undefined) },
           resetHistory: () => {},
           setBlendFactor: () => {},
+          setSceneVelocityProvider: () => {},
+          getLastResetReason: () => undefined,
           dispose: () => {},
         }),
       enableSmaa: () =>
@@ -441,13 +446,38 @@ describe('KernelRenderHost GI lifecycle, fallback, and diagnostics', () => {
       enableVolumetricFog: () =>
         ok({
           feature: { name: 'v', stage: 'post-opaque', install: () => ok(undefined) },
-          dispose: () => {},
-        }),
-      enableBoundedVolumetricMedia: () =>
-        ok({
-          feature: { name: 'b', stage: 'post-opaque', install: () => ok(undefined) },
-          featureName: 'b',
+          featureName: 'v',
           setMedia: () => false,
+          setGlobalFog: () => false,
+          setLightFunctionAtlas: () => {},
+          setQuality: () => false,
+          configureExtent: () => false,
+          resetHistory: () => {},
+          trimHistory: () => {},
+          inspect: () => ({
+            enabled: false,
+            ownerCount: 0,
+            passCount: 0,
+            froxelExtent: { width: 1, height: 1, depth: 64 },
+            resolvedExtent: { width: 1, height: 1, depth: 1 },
+            quality: 'high' as const,
+            compositeNeighbors: 8 as const,
+            frustumCulled: false,
+            scissorRect: undefined,
+            historyValid: false,
+            resourceFacts: {
+              generation: 0,
+              liveResourceCount: 0,
+              currentBytes: 0,
+              historyBytes: 0,
+              scratchBytes: 0,
+              bufferBytes: 0,
+              totalBytes: 0,
+              physicalResourceCount: 0,
+              sampleCount: 0,
+              resolvedPixelCount: 0,
+            },
+          }),
           dispose: () => {},
         }),
       enableLumenHwrt: () =>

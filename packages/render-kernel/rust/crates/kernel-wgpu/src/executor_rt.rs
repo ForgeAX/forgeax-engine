@@ -75,14 +75,18 @@ impl WgpuKernelExecutor {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn select_device_features(
-        adapter: &wgpu::Adapter,
+    pub(super) fn select_device_features_from(
+        supported: wgpu::Features,
+        backend: wgpu::Backend,
     ) -> (wgpu::Features, wgpu::ExperimentalFeatures) {
-        let supported = adapter.features();
         let compression_mask = wgpu::Features::TEXTURE_COMPRESSION_BC
             | wgpu::Features::TEXTURE_COMPRESSION_ETC2
             | wgpu::Features::TEXTURE_COMPRESSION_ASTC;
-        let mut required_features = supported & compression_mask;
+        let optional_runtime_mask = wgpu::Features::INDIRECT_FIRST_INSTANCE
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::SHADER_F16;
+        let mut required_features = supported & (compression_mask | optional_runtime_mask);
         if supported.contains(wgpu::Features::PIPELINE_CACHE) {
             required_features |= wgpu::Features::PIPELINE_CACHE;
         }
@@ -98,7 +102,7 @@ impl WgpuKernelExecutor {
         if supported.contains(wgpu::Features::PRIMITIVE_INDEX) {
             required_features |= wgpu::Features::PRIMITIVE_INDEX;
         }
-        if adapter.get_info().backend == wgpu::Backend::Vulkan
+        if backend == wgpu::Backend::Vulkan
             && supported.contains(wgpu::Features::PASSTHROUGH_SHADERS)
         {
             required_features |= wgpu::Features::PASSTHROUGH_SHADERS;
@@ -115,6 +119,13 @@ impl WgpuKernelExecutor {
             wgpu::ExperimentalFeatures::disabled()
         };
         (required_features, experimental_features)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn select_device_features(
+        adapter: &wgpu::Adapter,
+    ) -> (wgpu::Features, wgpu::ExperimentalFeatures) {
+        Self::select_device_features_from(adapter.features(), adapter.get_info().backend)
     }
 
     pub fn create_mesh(
@@ -203,6 +214,7 @@ impl WgpuKernelExecutor {
                 ib,
                 vertex_count: desc.vertex_count,
                 vertex_stride,
+                raw_vertex_stride: vertex_stride,
                 index_count: desc.index_count,
                 is_uint32_index: desc.is_uint32_index,
                 topology: desc.topology,
@@ -230,6 +242,7 @@ impl WgpuKernelExecutor {
                 ib,
                 vertex_count: 0,
                 vertex_stride: 0,
+                raw_vertex_stride: 0,
                 index_count: 0,
                 is_uint32_index: false,
                 topology: 0,
@@ -278,8 +291,13 @@ impl WgpuKernelExecutor {
             replaced_vb_bytes = old_vb.size();
             self.frame_batch.defer_or_destroy_buffer(old_vb);
             self.queue.write_buffer(&mesh.vb, 0, &aligned);
-            if mesh.vertex_stride > 0 {
-                mesh.vertex_count = (vertex_bytes.len() as u64 / mesh.vertex_stride) as u32;
+            let total_stride = if mesh.raw_vertex_stride > 0 {
+                mesh.raw_vertex_stride
+            } else {
+                mesh.vertex_stride
+            };
+            if total_stride > 0 {
+                mesh.vertex_count = (vertex_bytes.len() as u64 / total_stride) as u32;
             }
         } else {
             self.queue.write_buffer(&mesh.vb, 0, &aligned);
@@ -567,5 +585,37 @@ impl WgpuKernelExecutor {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = scene;
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::WgpuKernelExecutor;
+
+    #[test]
+    fn select_device_features_requests_optional_runtime_features() {
+        let optional_four = wgpu::Features::INDIRECT_FIRST_INSTANCE
+            | wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::FLOAT32_FILTERABLE
+            | wgpu::Features::SHADER_F16;
+        let supported = optional_four
+            | wgpu::Features::DEPTH32FLOAT_STENCIL8
+            | wgpu::Features::RG11B10UFLOAT_RENDERABLE;
+        let (selected, _) =
+            WgpuKernelExecutor::select_device_features_from(supported, wgpu::Backend::Metal);
+        assert!(selected.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE));
+        assert!(selected.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert!(selected.contains(wgpu::Features::FLOAT32_FILTERABLE));
+        assert!(selected.contains(wgpu::Features::SHADER_F16));
+        assert!(selected.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8));
+        assert!(selected.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE));
+
+        let partial = wgpu::Features::FLOAT32_FILTERABLE;
+        let (selected_partial, _) =
+            WgpuKernelExecutor::select_device_features_from(partial, wgpu::Backend::Metal);
+        assert!(selected_partial.contains(wgpu::Features::FLOAT32_FILTERABLE));
+        assert!(!selected_partial.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE));
+        assert!(!selected_partial.contains(wgpu::Features::TIMESTAMP_QUERY));
+        assert!(!selected_partial.contains(wgpu::Features::SHADER_F16));
     }
 }

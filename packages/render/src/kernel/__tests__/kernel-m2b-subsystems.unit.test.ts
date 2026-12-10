@@ -11,7 +11,10 @@ import {
   type KernelAssetApi,
   type KernelOwnedAssetApi,
   kernelMat4Perspective,
+  type OitCompositeState,
   ok,
+  resolveOitWeightFormat,
+  type ShaderProgramId,
   type StereoCompositeRuntimeParams,
   type SubsurfaceScatterRuntimeParams,
   type TextureId,
@@ -151,7 +154,12 @@ function makeMockHost() {
   let waterParams: WaterAdvancedRuntimeParams | undefined;
   let cloudParams: CloudKernelLayer | undefined;
   let sssParams: SubsurfaceScatterRuntimeParams | undefined;
-  let oitVertices = 0;
+  let oitState: OitCompositeState = {
+    enabled: false,
+    eligibleCount: 0,
+    r16floatRenderable: true,
+    hdrFormat: 'rgba16float',
+  };
   let stereoParams: StereoCompositeRuntimeParams | undefined;
   let leftEyeCaptures = 0;
   const toggles: { name: string; enabled: boolean }[] = [];
@@ -177,8 +185,8 @@ function makeMockHost() {
     },
     enableCloudLayer() {
       return ok({
-        feature: dummyFeature('kernel.cloud-layer'),
-        shadowFeature: dummyFeature('kernel.cloud-layer.shadow'),
+        feature: dummyFeature('kernel.volumetric-cloud'),
+        shadowFeature: dummyFeature('kernel.volumetric-cloud.shadow'),
         setLayer(layer) {
           cloudParams = layer;
           return ok(undefined);
@@ -212,15 +220,30 @@ function makeMockHost() {
         dispose() {},
       });
     },
-    enableOit() {
+    enableOit(options) {
+      const hdrFormat = options?.hdrFormat ?? 'rgba16float';
+      const r16floatRenderable = options?.r16floatRenderable ?? true;
+      const weightFormat = resolveOitWeightFormat(r16floatRenderable);
+      oitState = {
+        enabled: options?.enabled ?? false,
+        eligibleCount: 0,
+        r16floatRenderable,
+        hdrFormat,
+      };
       return ok({
         feature: dummyFeature('kernel.oit'),
         featureName: 'kernel.oit',
-        setTriangles(_verts, count) {
-          oitVertices = count;
+        compositeShader: 1 as ShaderProgramId,
+        weightFormat,
+        hdrFormat,
+        setState(next) {
+          oitState = { ...next };
+        },
+        getState() {
+          return Object.freeze({ ...oitState });
         },
         clear() {
-          oitVertices = 0;
+          oitState = { ...oitState, enabled: false, eligibleCount: 0 };
         },
         dispose() {},
       });
@@ -252,7 +275,7 @@ function makeMockHost() {
       waterParams,
       cloudParams,
       sssParams,
-      oitVertices,
+      oitState,
       stereoParams,
       leftEyeCaptures,
     }),
@@ -318,7 +341,7 @@ describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
       .create(
         Materials.standard({
           baseColor: [1, 0.2, 0.1, 0.5],
-          alphaMode: 'blend',
+          alphaMode: 'preserve',
         }),
       )
       .unwrap();
@@ -422,8 +445,16 @@ describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
     expect(status.oitActive).toBe(true);
     expect(status.oitRequestedMode).toBe('weighted-blended');
     expect(status.oitAccumulatedDrawCount).toBe(1);
+    expect(status.oitEligibleCount).toBe(1);
     expect(status.oitSortedDrawCount).toBe(0);
-    expect(st.oitVertices).toBe(36); // 12 triangles * 3 vertices for box
+    expect(status.oitTriangleCount).toBe(0); // zero CPU triangle flattening
+    expect(status.oitWeightFormat).toBe('r16float');
+    expect(st.oitState).toMatchObject({
+      enabled: true,
+      eligibleCount: 1,
+      r16floatRenderable: true,
+      hdrFormat: 'rgba16float',
+    });
 
     expect(status.pcssActive).toBe(true);
 
@@ -446,8 +477,10 @@ describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
     expect(sync.getStatus().oitActive).toBe(false);
     expect(sync.getStatus().oitRequestedMode).toBe('sorted');
     expect(sync.getStatus().oitAccumulatedDrawCount).toBe(0);
+    expect(sync.getStatus().oitEligibleCount).toBe(0);
     expect(sync.getStatus().oitSortedDrawCount).toBe(1);
-    expect(getState().oitVertices).toBe(0);
+    expect(sync.getStatus().oitTriangleCount).toBe(0);
+    expect(getState().oitState).toMatchObject({ enabled: false, eligibleCount: 0 });
 
     sync.dispose(mockAssets);
   });

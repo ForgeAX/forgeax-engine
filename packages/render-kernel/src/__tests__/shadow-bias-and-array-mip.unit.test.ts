@@ -105,7 +105,7 @@ describe('per-light shadow bias, zero hardware shadow slope bias, and 2D-array m
     expect(s2.shadowIntensity).toBeCloseTo(0.5, 5);
   });
 
-  it('removes receiver-slope shared_overlap compensation and enforces UE 5.8.1 orthonormal aniso TBN + visible-hemisphere normal guard', () => {
+  it('removes receiver-slope shared_overlap compensation and enforces Reverse-Z positive bias + UE 5.8.1 orthonormal aniso TBN + visible-hemisphere normal guard', () => {
     const lightingWgsl = kernelPbrLighting('textureSampleCompareLevel');
     expect(lightingWgsl).toContain('fn decode_light_shadow_params(');
     expect(lightingWgsl).not.toContain('shared_overlap');
@@ -113,7 +113,16 @@ describe('per-light shadow bias, zero hardware shadow slope bias, and 2D-array m
       'let receiver_slope_bias = select(0.0, max(slope_sep - normal_sep, 0.0), use_plane_grad);',
     );
     expect(lightingWgsl).toContain(
-      'let base_depth = clamp(cmp_depth - receiver_slope_bias, 0.0, 1.0);',
+      'let base_depth = clamp(cmp_depth + receiver_slope_bias, 0.0, 1.0);',
+    );
+    const typedLightingWgsl = kernelPbrLighting('textureSampleCompareLevel', {
+      typedShadowArrays: true,
+    });
+    expect(typedLightingWgsl).toContain(
+      'let receiver_slope_bias = select(0.0, max(slope_sep - normal_sep, 0.0), use_plane_grad);',
+    );
+    expect(typedLightingWgsl).toContain(
+      'shadow_biased_receiver_depth(shadow_ndc.z, 0.0, max(depth_bias, 0.0), nol) + receiver_slope_bias',
     );
     expect(KERNEL_WGSL_PBR_BRDF).toContain('let denom = x * x + y * y + ndoth * ndoth;');
     expect(WGSL_KERNEL_4BGL_PBR).toContain('let proj_b = geom_b - n * dot(geom_b, n);');

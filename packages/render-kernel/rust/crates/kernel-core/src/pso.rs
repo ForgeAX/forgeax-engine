@@ -46,6 +46,56 @@ pub const PASS_TAG_GBUFFER: u8 = 4;
 pub const PASS_TAG_VELOCITY: u8 = 5;
 pub const PASS_TAG_CUSTOM: u8 = 16;
 
+/// Render-state bitmask flags decoded by native wgpu PSO compilation.
+/// Bits 0..6 are frozen wire bits; bits 7..11 extend depth compare, blend, A2C, and EZPMM metadata.
+pub const RENDER_STATE_DEPTH_WRITE: u32 = 1 << 0;
+pub const RENDER_STATE_DEPTH_LESS_EQUAL: u32 = 0 << 1;
+pub const RENDER_STATE_DEPTH_GREATER_EQUAL: u32 = 1 << 1;
+pub const RENDER_STATE_DEPTH_LESS: u32 = 2 << 1;
+pub const RENDER_STATE_DEPTH_ALWAYS: u32 = 3 << 1;
+pub const RENDER_STATE_CULL_NONE: u32 = 0 << 3;
+pub const RENDER_STATE_CULL_BACK: u32 = 1 << 3;
+pub const RENDER_STATE_CULL_FRONT: u32 = 2 << 3;
+pub const RENDER_STATE_ALPHA_BLEND: u32 = 1 << 5;
+pub const RENDER_STATE_ADDITIVE_BLEND: u32 = 1 << 6;
+pub const RENDER_STATE_DEPTH_COMPARE_HI: u32 = 1 << 7;
+pub const RENDER_STATE_DEPTH_EQUAL: u32 = (0 << 1) | (1 << 7);
+pub const RENDER_STATE_DEPTH_GREATER: u32 = (1 << 1) | (1 << 7);
+pub const RENDER_STATE_PREMULTIPLIED_BLEND: u32 = 1 << 8;
+pub const RENDER_STATE_MULTIPLICATIVE_BLEND: u32 = 1 << 9;
+pub const RENDER_STATE_ALPHA_TO_COVERAGE: u32 = 1 << 10;
+/// Planner metadata flag on `MaterialMeta::render_state_bits` for EZPMM seeded-depth `Equal`
+/// promotion; always stripped before packing into `PsoKey`.
+pub const RENDER_STATE_SEEDED_EQUAL: u32 = 1 << 11;
+/// Flips triangle winding to clockwise (`wgpu::FrontFace::Cw`) for mirrored/reflected transforms.
+pub const RENDER_STATE_FRONT_FACE_CW: u32 = 1 << 12;
+/// Planner metadata flag indicating bits `16..=23` carry a per-material stencil reference (`0..=255`).
+pub const RENDER_STATE_HAS_STENCIL_REF: u32 = 1 << 13;
+pub const RENDER_STATE_STENCIL_REF_SHIFT: u32 = 16;
+pub const RENDER_STATE_STENCIL_REF_MASK: u32 = 0xFF << 16;
+/// Bitmask of all planner-only metadata bits in `MaterialMeta::render_state_bits` that must be
+/// stripped before packing into `PsoKey` so pipeline cache slots never split on planner state.
+pub const RENDER_STATE_PLANNER_METADATA_MASK: u32 =
+    RENDER_STATE_SEEDED_EQUAL | RENDER_STATE_HAS_STENCIL_REF | RENDER_STATE_STENCIL_REF_MASK;
+/// Bitmask covering the 3-bit depth-compare encoding (bits 1..=2 and bit 7).
+pub const RENDER_STATE_DEPTH_COMPARE_MASK: u32 = (0x3 << 1) | RENDER_STATE_DEPTH_COMPARE_HI;
+
+/// Packs an 8-bit per-material stencil reference into `MaterialMeta::render_state_bits` metadata.
+#[inline]
+pub const fn pack_render_state_stencil_ref(stencil_ref: u8) -> u32 {
+    RENDER_STATE_HAS_STENCIL_REF | ((stencil_ref as u32) << RENDER_STATE_STENCIL_REF_SHIFT)
+}
+
+/// Extracts an optional per-material stencil reference from `MaterialMeta::render_state_bits`.
+#[inline]
+pub const fn unpack_render_state_stencil_ref(render_state_bits: u32) -> Option<u8> {
+    if (render_state_bits & RENDER_STATE_HAS_STENCIL_REF) != 0 {
+        Some(((render_state_bits & RENDER_STATE_STENCIL_REF_MASK) >> RENDER_STATE_STENCIL_REF_SHIFT) as u8)
+    } else {
+        None
+    }
+}
+
 /// 128-bit integer PSO lookup key: zero strings, zero heap allocations.
 ///
 /// `lo = shader_program_id:32 << 32 | vertex_layout_id:8 << 24 | pass_attachment_id:16 << 8 |
@@ -84,6 +134,12 @@ impl PsoKey {
     #[inline]
     pub const fn shader_program_id(words: [u32; 4]) -> u32 {
         words[1]
+    }
+
+    /// The 32-bit `render_state_bits` field unpacked from key words `[w0, w1, w2, w3]`.
+    #[inline]
+    pub const fn render_state_bits(words: [u32; 4]) -> u32 {
+        (words[2] >> 16) | ((words[3] & 0xFFFF) << 16)
     }
 
     #[inline]
@@ -212,5 +268,48 @@ impl PsoTable {
     pub fn clear(&mut self) {
         self.map.clear();
         self.next_slot = 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_state_bits_constants_preserve_legacy_bits_and_extend_cleanly() {
+        assert_eq!(RENDER_STATE_DEPTH_WRITE, 1 << 0);
+        assert_eq!(RENDER_STATE_DEPTH_LESS_EQUAL, 0 << 1);
+        assert_eq!(RENDER_STATE_DEPTH_GREATER_EQUAL, 1 << 1);
+        assert_eq!(RENDER_STATE_DEPTH_LESS, 2 << 1);
+        assert_eq!(RENDER_STATE_DEPTH_ALWAYS, 3 << 1);
+        assert_eq!(RENDER_STATE_CULL_NONE, 0 << 3);
+        assert_eq!(RENDER_STATE_CULL_BACK, 1 << 3);
+        assert_eq!(RENDER_STATE_CULL_FRONT, 2 << 3);
+        assert_eq!(RENDER_STATE_ALPHA_BLEND, 1 << 5);
+        assert_eq!(RENDER_STATE_ADDITIVE_BLEND, 1 << 6);
+        assert_eq!(RENDER_STATE_DEPTH_COMPARE_HI, 1 << 7);
+        assert_eq!(RENDER_STATE_DEPTH_EQUAL, (0 << 1) | (1 << 7));
+        assert_eq!(RENDER_STATE_DEPTH_GREATER, (1 << 1) | (1 << 7));
+        assert_eq!(RENDER_STATE_PREMULTIPLIED_BLEND, 1 << 8);
+        assert_eq!(RENDER_STATE_MULTIPLICATIVE_BLEND, 1 << 9);
+        assert_eq!(RENDER_STATE_ALPHA_TO_COVERAGE, 1 << 10);
+        assert_eq!(RENDER_STATE_SEEDED_EQUAL, 1 << 11);
+        assert_eq!(RENDER_STATE_FRONT_FACE_CW, 1 << 12);
+        assert_eq!(RENDER_STATE_HAS_STENCIL_REF, 1 << 13);
+        assert_eq!(unpack_render_state_stencil_ref(0), None);
+        let packed_ref = pack_render_state_stencil_ref(42);
+        assert_eq!(unpack_render_state_stencil_ref(packed_ref), Some(42));
+        assert_eq!(packed_ref & !RENDER_STATE_PLANNER_METADATA_MASK, 0);
+
+        let bits = RENDER_STATE_DEPTH_EQUAL
+            | RENDER_STATE_CULL_BACK
+            | RENDER_STATE_PREMULTIPLIED_BLEND
+            | RENDER_STATE_ALPHA_TO_COVERAGE
+            | RENDER_STATE_FRONT_FACE_CW;
+        let key = PsoKey::pack(42, 3, 7, PASS_TAG_FORWARD_OPAQUE, LAYOUT_FAMILY_SCENE_4BGL, bits, 5);
+        let words = key.to_u32x4();
+        assert_eq!(PsoKey::shader_program_id(words), 42);
+        assert_eq!(PsoKey::render_state_bits(words), bits);
+        assert_eq!(PsoKey::from_u32x4(words), key);
     }
 }

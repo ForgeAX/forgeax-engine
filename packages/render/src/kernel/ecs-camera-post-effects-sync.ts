@@ -303,6 +303,7 @@ export class EcsCameraPostEffectsSync {
           adapter.unregisterFeature(FEATURE_CAMERA_POST_EFFECTS);
           this.registered = false;
         }
+        this.handle?.setEffects([]);
         return;
       }
       resolved.push(eff);
@@ -311,7 +312,7 @@ export class EcsCameraPostEffectsSync {
     if (this.handle === undefined) {
       const created = createCameraPostEffectsKernelFeature(kernelAssets, {
         name: FEATURE_CAMERA_POST_EFFECTS,
-        stage: 'before-post',
+        stage: 'after-motion-blur',
         hdrFormat: adapter.hdrFormat,
         enabled: true,
       });
@@ -327,6 +328,11 @@ export class EcsCameraPostEffectsSync {
       adapter.unregisterFeature(FEATURE_CAMERA_POST_EFFECTS);
       adapter.registerFeature(this.handle.feature);
     }
+  }
+
+  /** Returns `true` when camera post-effects are registered and have active passes (bypass TSR fused half). */
+  hasActiveEffects(): boolean {
+    return this.registered && (this.handle?.hasActiveEffects() ?? false);
   }
 
   dispose(adapter: CameraPostEffectsHostAdapter): void {

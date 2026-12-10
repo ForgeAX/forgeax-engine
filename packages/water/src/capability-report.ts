@@ -9,6 +9,61 @@ export type WaterConfiguration =
   | 'fluid-simulation'
   | 'advanced-simulation';
 export type WaterCapabilityStatus = 'supported' | 'unsupported' | 'unavailable';
+export type WaterFluidSimulationMode = 'compute' | 'raster' | 'disabled';
+
+export interface WaterFluidCapabilityInput {
+  readonly supportsCompute: boolean;
+  readonly supportsStorageTexture: boolean;
+  readonly rgba32floatRenderable: boolean;
+  readonly rgba16floatRenderable: boolean;
+}
+
+export interface WaterFluidCapabilityReport {
+  readonly mode: WaterFluidSimulationMode;
+  readonly stateFormat: 'rgba32float' | 'rgba16float' | 'none';
+  readonly status: WaterCapabilityStatus;
+  readonly reason:
+    | 'compute-storage'
+    | 'raster-float32'
+    | 'raster-float16'
+    | 'no-compute-or-float-render-target';
+}
+
+/** Structured CAP-P1-1 capability decision for Water Fluid Simulation (compute -> raster -> disabled). */
+export function evaluateWaterFluidCapability(
+  input: WaterFluidCapabilityInput,
+): WaterFluidCapabilityReport {
+  if (input.supportsCompute && input.supportsStorageTexture) {
+    return {
+      mode: 'compute',
+      stateFormat: 'rgba32float',
+      status: 'supported',
+      reason: 'compute-storage',
+    };
+  }
+  if (input.rgba32floatRenderable) {
+    return {
+      mode: 'raster',
+      stateFormat: 'rgba32float',
+      status: 'supported',
+      reason: 'raster-float32',
+    };
+  }
+  if (input.rgba16floatRenderable) {
+    return {
+      mode: 'raster',
+      stateFormat: 'rgba16float',
+      status: 'supported',
+      reason: 'raster-float16',
+    };
+  }
+  return {
+    mode: 'disabled',
+    stateFormat: 'none',
+    status: 'unsupported',
+    reason: 'no-compute-or-float-render-target',
+  };
+}
 export type WaterSubfeature =
   | 'gpu-mesh'
   | 'async-buoyancy'
@@ -107,6 +162,7 @@ export interface WaterCapabilityReport {
   readonly subfeature: WaterSubfeature | null;
   readonly parameterIdentity: string;
   readonly implementation: WaterCapabilityStatus;
+  readonly fluidSimulationMode?: WaterFluidSimulationMode | undefined;
   readonly requirements: readonly Readonly<{
     owner: 'rhi' | 'render' | 'physics' | 'water';
     name: string;
@@ -162,7 +218,7 @@ export function createWaterCapabilityReport(input: WaterCapabilityRequest): Wate
   }
   appendWaterRenderRequirements(input, add);
   appendWaterQualityRequirements(input, add);
-  appendWaterBranchRequirements(input, add);
+  const fluidSimulationMode = appendWaterBranchRequirements(input, add);
   const implementation = requirements.some((row) => row.status === 'unsupported')
     ? 'unsupported'
     : requirements.some((row) => row.status === 'unavailable')
@@ -175,6 +231,7 @@ export function createWaterCapabilityReport(input: WaterCapabilityRequest): Wate
     subfeature: input.subfeature ?? null,
     parameterIdentity: input.parameterIdentity,
     implementation,
+    ...(fluidSimulationMode === undefined ? {} : { fluidSimulationMode }),
     requirements,
     source: { deviceGeneration: input.renderer.deviceGeneration, frameId: input.renderer.frameId },
     activity: { underwater: input.renderer.underwater, waterInfo: input.renderer.waterInfo },
@@ -204,9 +261,12 @@ function appendWaterRenderRequirements(
     `${input.format}-array-render-sample`,
     input.device.formats[input.format].arrayRenderSample,
   );
-  // The current WaterInfo producer owns a compute finalize path, including CPU WaterMesh modes.
-  add('rhi', 'water-info-compute', input.device.compute);
-  add('rhi', 'water-info-storage', input.device.formats[input.format].storageSample);
+  // WaterInfo supports a 2-MRT raster merge fallback for non-compute fluid-simulation branches;
+  // Q0..Q3 quality configurations still report explicit compute/storage readiness.
+  if (input.configuration !== 'fluid-simulation') {
+    add('rhi', 'water-info-compute', input.device.compute);
+    add('rhi', 'water-info-storage', input.device.formats[input.format].storageSample);
+  }
   add('rhi', 'sampled-depth', input.device.formats.depth32float.renderSample);
   add('rhi', 'velocity-attachment', input.device.formats.rg16float.renderSample);
   for (const name of [
@@ -238,10 +298,35 @@ function appendWaterQualityRequirements(
       add('render', 'capture-reflection', input.renderer.captureReflection === true);
   }
 }
+function resolveFluidCapabilityFromDevice(
+  device: WaterDeviceFacts,
+  format: 'rgba16float' | 'rgba32float',
+): { readonly mode: WaterFluidSimulationMode; readonly status: WaterCapabilityStatus } {
+  const f32Render = device.formats.rgba32float.renderSample;
+  const f16Render = device.formats.rgba16float.renderSample;
+  const storage = device.formats[format].storageSample;
+  const evalResult = evaluateWaterFluidCapability({
+    supportsCompute: device.compute === 'supported',
+    supportsStorageTexture: storage === 'supported',
+    rgba32floatRenderable: f32Render === 'supported',
+    rgba16floatRenderable: f16Render === 'supported',
+  });
+  if (evalResult.status === 'supported') {
+    return { mode: evalResult.mode, status: 'supported' };
+  }
+  const hasUnavailable =
+    device.compute === 'unavailable' ||
+    storage === 'unavailable' ||
+    f32Render === 'unavailable' ||
+    f16Render === 'unavailable';
+  return { mode: 'disabled', status: hasUnavailable ? 'unavailable' : 'unsupported' };
+}
+
 function appendWaterBranchRequirements(
   input: WaterCapabilityRequest,
   add: AppendWaterRequirement,
-): void {
+): WaterFluidSimulationMode | undefined {
+  let fluidSimulationMode: WaterFluidSimulationMode | undefined;
   if (input.configuration === 'gpu-mesh') {
     add('rhi', 'gpu-mesh-compute', input.device.compute);
     add('rhi', 'gpu-mesh-storage', input.device.storageBuffer);
@@ -253,8 +338,12 @@ function appendWaterBranchRequirements(
     add('physics', 'solver-clock', input.physics.solverClock);
     add('physics', 'worker-solver', input.solverExecution === 'worker-solver');
   }
-  if (input.configuration === 'fluid-simulation')
+  if (input.configuration === 'fluid-simulation') {
+    const resolved = resolveFluidCapabilityFromDevice(input.device, input.format);
+    fluidSimulationMode = resolved.mode;
+    add('rhi', 'fluid-simulation-path', resolved.status);
     add('render', 'fluid-simulation', input.renderer.fluidSimulation === true);
+  }
   if (input.configuration === 'advanced-simulation') {
     const enabled =
       input.subfeature === 'advanced-shallow'
@@ -266,6 +355,7 @@ function appendWaterBranchRequirements(
   }
   for (const name of ['pointForce', 'bodyDynamics', 'sphereSweepAll', 'sensorOverlap'] as const)
     add('physics', name, input.physics[name]);
+  return fluidSimulationMode;
 }
 
 function validWaterQualityConfiguration(input: WaterCapabilityRequest): boolean {

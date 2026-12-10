@@ -1,15 +1,23 @@
-// UE5-aligned Single-Layer Water (SLW) shader, Gerstner WaveSet packer, graded WaterZone mesh,
-// procedural ripple/porous-foam fallback textures, and Terrain bathymetry (`WaterInfo`) baker
-// for `EcsWaterSync` on `KernelStandardSceneRenderer`.
+// Single-Layer Water (SLW) 4-BGL surface & Deferred GBuffer shader assembly, procedural fallback
+// textures, graded WaterZone mesh builder, and Terrain bathymetry baker for `EcsWaterSync`.
+// Directly composes `@forgeax/engine-shader` single-source authoritative modules
+// (`SINGLE_LAYER_WATER_WGSL`, `SINGLE_LAYER_WATER_WAVES_KERNEL_WGSL`,
+// `SINGLE_LAYER_WATER_OPTICS_KERNEL_WGSL`, `SINGLE_LAYER_WATER_GBUFFER_KERNEL_WGSL`) with
+// structured `WATER_MATERIAL_FRAME_BINDINGS` (`0..8`, schema v3) from `../water/wave-material`.
 
 import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
 import {
   buildKernel4BglCustomSurfaceWgsl,
-  type KernelCustomMaterialLayoutEntry,
   type KernelSceneSource,
 } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
+import {
+  SINGLE_LAYER_WATER_GBUFFER_KERNEL_WGSL,
+  SINGLE_LAYER_WATER_OPTICS_KERNEL_WGSL,
+  SINGLE_LAYER_WATER_WAVES_KERNEL_WGSL,
+  SINGLE_LAYER_WATER_WGSL,
+} from '@forgeax/engine-shader';
 import { Terrain } from '@forgeax/engine-terrain';
 import type {
   AssetHandle,
@@ -20,47 +28,52 @@ import type {
   WaterBodyAsset,
   WaterWaveSetAsset,
 } from '@forgeax/engine-types';
-import { type CookedGerstnerWave, cookGerstnerWaveSet } from '@forgeax/engine-water';
+import {
+  type CookedGerstnerWave,
+  type CookedGerstnerWaveSet,
+  cookGerstnerWaveSet,
+} from '@forgeax/engine-water';
+import { WATER_MATERIAL_GROUP1_SLOTS } from '../water/wave-material';
 import { writePoseMatrixAt } from './ecs-extract';
 
+export {
+  buildWaterMeshInstanceUpload,
+  WATER_BODY_ONLY_BINDING_KEY,
+  WATER_INFO_DESCRIPTOR_BYTES,
+  WATER_MATERIAL_COMPACT_FALLBACK_LAYOUT,
+  WATER_MATERIAL_DRAW_DATA_BYTES,
+  WATER_MATERIAL_DRAW_DATA_STRIDE_BYTES,
+  WATER_MATERIAL_FRAME_BINDINGS,
+  WATER_MATERIAL_FRAME_LAYOUT,
+  WATER_MATERIAL_FRAME_LAYOUT_SCHEMA_VERSION,
+  WATER_MATERIAL_GROUP1_OFFSET,
+  WATER_MATERIAL_GROUP1_SLOTS,
+  WATER_MESH_INSTANCE_SCHEMA_VERSION,
+  WATER_MESH_INSTANCE_STRIDE_BYTES,
+  type WaterDrawSurfaceTextures,
+  type WaterInfoDescriptorInput,
+  WaterKernelMaterialFramePool,
+  type WaterMeshInstanceDrawUpload,
+  type WaterMeshInstanceUpload,
+  type WaterMeshTransitionTarget,
+  writeWaterInfoDescriptorBytes,
+  writeWaterMaterialDrawDataBytes,
+} from '../water/wave-material';
+
+/** Canonical WGSL module path in `@forgeax/engine-shader` serving as single SLW shader authority. */
+export const WATER_SLW_SHADER_AUTHORITY = 'forgeax::single-layer-water' as const;
+/** Re-exported authoritative Single-Layer Water WGSL module (`single-layer-water.wgsl`). */
+export const WATER_SINGLE_LAYER_AUTHORITATIVE_WGSL = SINGLE_LAYER_WATER_WGSL;
+
 export const MAX_KERNEL_GERSTNER_WAVES = 16;
-export const WATER_SLW_WAVE_BASE_VEC4 = 14;
-/** First of the two fluid-field vectors: grid (centre x, z, 1 / extent x, z), then x = active. */
-export const WATER_SLW_FLUID_VEC4 = WATER_SLW_WAVE_BASE_VEC4 + MAX_KERNEL_GERSTNER_WAVES * 2;
-/** Ocean patch field: (1 / tile length m, normal strength, active, 0). */
-export const WATER_SLW_OCEAN_VEC4 = WATER_SLW_FLUID_VEC4 + 2;
-/** Bed: x = the body's level minus the level the bed's depths are measured from, m. */
-export const WATER_SLW_BED_VEC4 = WATER_SLW_OCEAN_VEC4 + 1;
-/**
- * Ocean patch anchor: xy = where the field's first texel corner lies, in tile lengths; z = 1
- * when the field's height also moves the surface; w = 1 for a field with a place in the world,
- * which is not there outside its domain, and 2 when that field's foam is bound too.
- */
-export const WATER_SLW_OCEAN_ORIGIN_VEC4 = WATER_SLW_BED_VEC4 + 1;
-/** Tiled normal detail field: (1 / tile length m, normal strength, active, 0). */
-export const WATER_SLW_OCEAN_DETAIL_VEC4 = WATER_SLW_OCEAN_ORIGIN_VEC4 + 1;
-export const WATER_SLW_EXTRA_VEC4_COUNT = WATER_SLW_OCEAN_DETAIL_VEC4 + 1;
+export const WATER_SLW_FLUID_VEC4 = 14;
+export const WATER_SLW_OCEAN_VEC4 = 15;
+export const WATER_SLW_OCEAN_ORIGIN_VEC4 = 16;
+export const WATER_SLW_EXTRA_VEC4_COUNT = 17;
+
 export const WATER_DEFAULT_FOAM_TEX_KEY = 'ecs.water:default-porous-foam';
 export const WATER_DEFAULT_NORMAL_TEX_KEY = 'ecs.water:default-ripple-normal';
 export const WATER_DEFAULT_BATHY_TEX_KEY = 'ecs.water:default-bathymetry';
-
-export const WATER_BATHYMETRY_LAYOUT: readonly KernelCustomMaterialLayoutEntry[] = [
-  { binding: 1, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 2, visibility: 'fragment', kind: 'sampler-filtering' },
-  { binding: 3, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 4, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 5, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 6, visibility: 'fragment', kind: 'texture-2d' },
-  { binding: 7, visibility: 'vertex-fragment', kind: 'texture-2d' },
-  // Fluid simulation field: R height in meters, G foam, BA surface slope.
-  { binding: 8, visibility: 'vertex-fragment', kind: 'texture-2d' },
-  // World ocean patch field: RGB +Y-up normal, A height in meters.
-  { binding: 9, visibility: 'vertex-fragment', kind: 'texture-2d' },
-  // Foam of a World ocean patch field that has a place in the world: R in [0, 1].
-  { binding: 10, visibility: 'fragment', kind: 'texture-2d' },
-  // Tiled normal detail field of a World ocean patch: RGB +Y-up normal.
-  { binding: 11, visibility: 'fragment', kind: 'texture-2d' },
-];
 
 export interface WaterRegistryLike {
   findByGuid?(guid: string): AssetHandle | undefined;
@@ -121,41 +134,39 @@ function periodicWorleyF1(u: number, v: number, cells: number, seed: number): nu
     for (let dx = -1; dx <= 1; dx++) {
       const cx = (((bx + dx) % cells) + cells) % cells;
       const cy = (((by + dy) % cells) + cells) % cells;
-      const fx = bx + dx + 0.15 + 0.7 * hash2d(cx, cy, seed);
-      const fy = by + dy + 0.15 + 0.7 * hash2d(cx, cy, seed + 31);
-      const distSq = (px - fx) * (px - fx) + (py - fy) * (py - fy);
-      if (distSq < d1) d1 = distSq;
+      const fx = bx + dx + hash2d(cx, cy, seed) - px;
+      const fy = by + dy + hash2d(cx, cy, seed + 97) - py;
+      const dist = Math.hypot(fx, fy);
+      if (dist < d1) d1 = dist;
     }
   }
-  return Math.sqrt(d1);
+  return Math.min(1, d1);
 }
 
-/** Procedural porous cellular surf foam (webbed bubble rims + dark open pores so foam never forms solid white sheets). */
+/** Tileable porous cellular bubble foam texture (`rgba8unorm`, linear). */
 export function buildDefaultPorousFoamRgba(size = 64): Uint8Array {
-  const data = new Uint8Array(size * size * 4);
+  const out = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
-    const v = y / size;
+    const v = (y + 0.5) / size;
     for (let x = 0; x < size; x++) {
-      const u = x / size;
-      const fCoarse = periodicWorleyF1(u, v, 7, 11);
-      const fMid = periodicWorleyF1(u, v, 15, 29);
-      const fFine = periodicWorleyF1(u, v, 29, 53);
-      const web =
-        Math.max(0, Math.min(1, (fCoarse - 0.18) / 0.42)) * 0.52 +
-        Math.max(0, Math.min(1, (fMid - 0.14) / 0.44)) * 0.31 +
-        Math.max(0, Math.min(1, (fFine - 0.1) / 0.46)) * 0.17;
-      const byte = Math.round(web ** 1.35 * 255);
+      const u = (x + 0.5) / size;
+      const c1 = 1 - periodicWorleyF1(u, v, 6, 17);
+      const c2 = 1 - periodicWorleyF1(u, v, 13, 53);
+      const c3 = 1 - periodicWorleyF1(u, v, 24, 101);
+      const web = Math.min(1, Math.max(0, c1 * 0.48 + c2 * 0.34 + c3 * 0.26));
+      const porous = web ** 1.35;
+      const byte = Math.round(Math.min(1, Math.max(0, porous)) * 255);
       const o = (y * size + x) * 4;
-      data[o] = byte;
-      data[o + 1] = byte;
-      data[o + 2] = byte;
-      data[o + 3] = 255;
+      out[o] = byte;
+      out[o + 1] = byte;
+      out[o + 2] = byte;
+      out[o + 3] = 255;
     }
   }
-  return data;
+  return out;
 }
 
-/** Procedural tileable capillary ripple normal map (`rgba8unorm` tangent-space normal). */
+/** Tileable multi-directional capillary ripple tangent-space normal map (`rgba8unorm`, linear). */
 export function buildDefaultWaterNormalRgba(size = 64): Uint8Array {
   const data = new Uint8Array(size * size * 4);
   const tau = Math.PI * 2;
@@ -184,7 +195,6 @@ export function buildDefaultWaterNormalRgba(size = 64): Uint8Array {
   return data;
 }
 
-/** Builds a crack-free C^infinity graded ocean grid: dense inner resolution over `innerSpan` smoothly expanding to `outerSpan`. */
 export function buildGradedOceanGridPositionsAndIndices(
   centerX: number,
   centerZ: number,
@@ -231,11 +241,9 @@ export function buildGradedOceanGridPositionsAndIndices(
   };
 
   for (let gz = 0; gz < vx; gz++) {
-    const v = gz / segs;
-    const z = centerZ + mapCoord(v, halfInZ, halfOutZ);
+    const z = centerZ + mapCoord(gz / segs, halfInZ, halfOutZ);
     for (let gx = 0; gx < vx; gx++) {
-      const u = gx / segs;
-      const x = centerX + mapCoord(u, halfInX, halfOutX);
+      const x = centerX + mapCoord(gx / segs, halfInX, halfOutX);
       const i = gz * vx + gx;
       positions[i * 3] = x;
       positions[i * 3 + 1] = y;
@@ -340,7 +348,7 @@ export function ensureWaterTextureRef(
   return key;
 }
 
-function buildFallbackGerstnerSpectrum(maxWaveHeightM: number): readonly CookedGerstnerWave[] {
+function buildFallbackGerstnerWaveSet(maxWaveHeightM: number): CookedGerstnerWaveSet {
   const scale = Math.max(0.02, Math.min(2.5, maxWaveHeightM));
   const specs: readonly [number, number, number, number, number][] = [
     [0.88, 0.47, 0.34 * scale, 26.0, 0.28],
@@ -350,22 +358,35 @@ function buildFallbackGerstnerSpectrum(maxWaveHeightM: number): readonly CookedG
     [0.58, 0.81, 0.08 * scale, 4.3, 0.15],
     [-0.35, 0.94, 0.06 * scale, 2.7, 0.12],
   ];
-  return specs.map(([dx, dz, amp, wl, steep]) => {
+  const waves = specs.map(([dx, dz, amplitudeM, wavelengthM, steepness]) => {
     const len = Math.hypot(dx, dz) || 1;
-    const k = (Math.PI * 2) / wl;
-    const omega = Math.sqrt(9.8 * k);
-    const gpuQ = amp > 1e-5 ? steep / (k * amp) : 0;
     return {
       directionXZ: [dx / len, dz / len] as const,
-      amplitudeM: amp,
-      wavelengthM: wl,
-      steepness: steep,
-      kPerM: k,
-      omegaPerSec: omega,
-      gpuQ,
-      cpuQM: steep / k,
-      maxHeightM: amp,
+      amplitudeM,
+      wavelengthM,
+      steepness,
     };
+  });
+  const boundHeightM = waves.reduce((sum, w) => sum + w.amplitudeM, 0) + 1e-4;
+  const inputDigest = Math.round(scale * 1e6)
+    .toString(16)
+    .padStart(64, '0');
+  const cooked = cookGerstnerWaveSet({
+    kind: 'water-wave-set',
+    sourceMode: 'predefined',
+    inputDigest,
+    maxWaveHeightM: boundHeightM,
+    depthMaskM: 4.0,
+    timeSource: 'scene-clock',
+    waves,
+  });
+  if (cooked.ok) return cooked.value;
+  return Object.freeze({
+    inputDigest: '0'.repeat(64),
+    waves: Object.freeze([]),
+    depthMaskM: 4.0,
+    maxWaveHeightM: 0,
+    timeSource: 'scene-clock',
   });
 }
 
@@ -374,6 +395,9 @@ export function resolveBodyCookedWaves(
   body: WaterBodyAsset,
 ): {
   readonly waves: readonly CookedGerstnerWave[];
+  readonly waveSet: CookedGerstnerWaveSet;
+  readonly waveSetGuid: string | undefined;
+  readonly supportsWaves: boolean;
   readonly depthMaskM: number;
   readonly rev: number;
 } {
@@ -386,7 +410,10 @@ export function resolveBodyCookedWaves(
         const cooked = cookGerstnerWaveSet(waveAsset);
         if (cooked.ok) {
           return {
-            waves: cooked.value.waves.slice(0, MAX_KERNEL_GERSTNER_WAVES),
+            waves: cooked.value.waves,
+            waveSet: cooked.value,
+            waveSetGuid: body.waveSetGuid,
+            supportsWaves: cooked.value.waves.length > 0,
             depthMaskM: cooked.value.depthMaskM,
             rev: revRes.ok ? revRes.value : 1,
           };
@@ -398,7 +425,16 @@ export function resolveBodyCookedWaves(
     body.type === 'river'
       ? Math.min(0.06, body.maxWaveHeightM ?? 0.04)
       : (body.maxWaveHeightM ?? 0.28);
-  return { waves: buildFallbackGerstnerSpectrum(amp), depthMaskM: 4.0, rev: 0 };
+  const waveSet = buildFallbackGerstnerWaveSet(amp);
+  const supportsWaves = waveSet.waves.length > 0;
+  return {
+    waves: waveSet.waves,
+    waveSet,
+    waveSetGuid: supportsWaves ? `fallback-waveset:${waveSet.inputDigest}` : undefined,
+    supportsWaves,
+    depthMaskM: waveSet.depthMaskM,
+    rev: 0,
+  };
 }
 
 function sampleTerrainBilinear(
@@ -423,12 +459,12 @@ function sampleTerrainBilinear(
   const z0 = Math.min(rows - 2, Math.max(0, Math.floor(gz)));
   const fx = gx - x0;
   const fz = gz - z0;
-  const row0 = z0 * cols + x0;
-  const row1 = row0 + cols;
-  const localY =
-    (Number(heights[row0]) * (1 - fx) + Number(heights[row0 + 1]) * fx) * (1 - fz) +
-    (Number(heights[row1]) * (1 - fx) + Number(heights[row1 + 1]) * fx) * fz;
-  return Number(mat[13]) + localY * sy;
+  const h00 = heights[z0 * cols + x0] ?? 0;
+  const h10 = heights[z0 * cols + x0 + 1] ?? 0;
+  const h01 = heights[(z0 + 1) * cols + x0] ?? 0;
+  const h11 = heights[(z0 + 1) * cols + x0 + 1] ?? 0;
+  const h = (h00 * (1 - fx) + h10 * fx) * (1 - fz) + (h01 * (1 - fx) + h11 * fx) * fz;
+  return Number(mat[13]) + h * sy;
 }
 
 export interface BakedWaterBathymetry {
@@ -438,6 +474,45 @@ export interface BakedWaterBathymetry {
   readonly invSpanX: number;
   readonly invSpanZ: number;
   readonly signature: string;
+}
+
+interface TerrainBakeEntry {
+  readonly asset: TerrainAsset;
+  readonly mat: Float32Array;
+  readonly sig: string;
+}
+
+function rasterizeBathymetryRgba(
+  terrains: readonly TerrainBakeEntry[],
+  minX: number,
+  minZ: number,
+  spanX: number,
+  spanZ: number,
+  waterY: number,
+  fixedDepthM: number,
+  res: number,
+): Uint8Array {
+  const data = new Uint8Array(res * res * 4);
+  for (let py = 0; py < res; py++) {
+    const wz = minZ + ((py + 0.5) / res) * spanZ;
+    for (let px = 0; px < res; px++) {
+      const wx = minX + ((px + 0.5) / res) * spanX;
+      let groundY: number | undefined;
+      for (const entry of terrains) {
+        const g = sampleTerrainBilinear(entry.asset, entry.mat, wx, wz);
+        if (g !== undefined && (groundY === undefined || g > groundY)) groundY = g;
+      }
+      const signedDepth = groundY !== undefined ? waterY - groundY : fixedDepthM;
+      const macro01 = Math.max(0, Math.min(1, (signedDepth + 4.0) / 64.0));
+      const shore01 = Math.max(0, Math.min(1, (signedDepth + 1.0) / 6.0));
+      const o = (py * res + px) * 4;
+      data[o] = Math.round(macro01 * 255);
+      data[o + 1] = Math.round(shore01 * 255);
+      data[o + 2] = groundY !== undefined ? 255 : 0;
+      data[o + 3] = 255;
+    }
+  }
+  return data;
 }
 
 export function bakeTerrainBathymetryIfNeeded(
@@ -451,11 +526,7 @@ export function bakeTerrainBathymetryIfNeeded(
 ): BakedWaterBathymetry | undefined {
   const q = world.query({ read: [Terrain, Transform], optional: [GlobalTransform] });
   if (!q.ok) return undefined;
-  const terrains: {
-    readonly asset: TerrainAsset;
-    readonly mat: Float32Array;
-    readonly sig: string;
-  }[] = [];
+  const terrains: TerrainBakeEntry[] = [];
   let minX = Infinity;
   let minZ = Infinity;
   let maxX = -Infinity;
@@ -491,30 +562,18 @@ export function bakeTerrainBathymetryIfNeeded(
   if (prev !== undefined && prev.signature === fullSig) return prev;
 
   const res = 512;
-  const data = new Uint8Array(res * res * 4);
   const spanX = maxX - minX;
   const spanZ = maxZ - minZ;
-  for (let py = 0; py < res; py++) {
-    const wz = minZ + ((py + 0.5) / res) * spanZ;
-    for (let px = 0; px < res; px++) {
-      const wx = minX + ((px + 0.5) / res) * spanX;
-      let groundY: number | undefined;
-      for (let i = 0; i < terrains.length; i++) {
-        const entry = terrains[i];
-        if (entry === undefined) continue;
-        const g = sampleTerrainBilinear(entry.asset, entry.mat, wx, wz);
-        if (g !== undefined && (groundY === undefined || g > groundY)) groundY = g;
-      }
-      const signedDepth = groundY !== undefined ? waterY - groundY : fixedDepthM;
-      const macro01 = Math.max(0, Math.min(1, (signedDepth + 4.0) / 64.0));
-      const shore01 = Math.max(0, Math.min(1, (signedDepth + 1.0) / 6.0));
-      const o = (py * res + px) * 4;
-      data[o] = Math.round(macro01 * 255);
-      data[o + 1] = Math.round(shore01 * 255);
-      data[o + 2] = groundY !== undefined ? 255 : 0;
-      data[o + 3] = 255;
-    }
-  }
+  const data = rasterizeBathymetryRgba(
+    terrains,
+    minX,
+    minZ,
+    spanX,
+    spanZ,
+    waterY,
+    fixedDepthM,
+    res,
+  );
   source.removeTexture(bathyKey);
   const uploaded = source.ensureTexture({
     key: bathyKey,
@@ -534,95 +593,83 @@ export function bakeTerrainBathymetryIfNeeded(
   };
 }
 
-export function packWaterSlwUniforms(
-  out: Float32Array,
-  input: {
-    readonly elapsedSeconds: number;
-    readonly waterLevelY: number;
-    readonly fixedWaterDepthM: number;
-    readonly waves: readonly CookedGerstnerWave[];
-    readonly depthMaskM: number;
-    readonly matAsset: MaterialAsset | undefined;
-    /** Where the bed texture lies in the world. */
-    readonly bathy:
-      | Pick<BakedWaterBathymetry, 'minX' | 'minZ' | 'invSpanX' | 'invSpanZ'>
-      | undefined;
-    /** The body's level minus the level the bed's depths are measured from, m. */
-    readonly bedLevelOffsetM?: number | undefined;
-    readonly farBounds: readonly [number, number, number, number];
-    /** The body's fluid simulation field, when one is running. */
-    readonly fluid?:
-      | {
-          readonly centerXZ: readonly [number, number];
-          readonly extentXZ: readonly [number, number];
-        }
-      | undefined;
-    /** The World ocean patch field, when the body's material reads it. */
-    readonly ocean?:
-      | {
-          readonly tileLengthM: number;
-          readonly normalStrength: number;
-          /** World position of the corner of the field's first texel. Omitted: the world origin. */
-          readonly originXZ?: readonly [number, number] | undefined;
-          /** The field's height raises the surface. Omitted: only a field with an origin does. */
-          readonly displaces?: boolean | undefined;
-          /** The patch's foam texture is bound. */
-          readonly foam?: boolean | undefined;
-        }
-      | undefined;
-    /** A tiled normal detail field beside it, when the material's `NormalDetailTex` names one. */
-    readonly oceanDetail?:
-      | { readonly tileLengthM: number; readonly normalStrength: number }
-      | undefined;
-  },
-): void {
-  out.fill(0);
-  out[WATER_SLW_BED_VEC4 * 4] = input.bedLevelOffsetM ?? 0;
+export interface PackWaterSlwUniformsInput {
+  readonly elapsedSeconds: number;
+  readonly previousElapsedSeconds?: number | undefined;
+  readonly hasOpaqueDepthSnapshot?: boolean | undefined;
+  readonly waterLevelY: number;
+  readonly fixedWaterDepthM: number;
+  readonly matAsset: MaterialAsset | undefined;
+  readonly bathy?:
+    | Pick<BakedWaterBathymetry, 'minX' | 'minZ' | 'invSpanX' | 'invSpanZ'>
+    | undefined;
+  readonly bedLevelOffsetM?: number | undefined;
+  readonly farBounds: readonly [number, number, number, number];
+  readonly fluid?:
+    | {
+        readonly centerXZ: readonly [number, number];
+        readonly extentXZ: readonly [number, number];
+      }
+    | undefined;
+  readonly ocean?:
+    | {
+        readonly tileLengthM: number;
+        readonly normalStrength: number;
+        readonly originXZ?: readonly [number, number] | undefined;
+        readonly displaces?: boolean | undefined;
+        readonly foam?: boolean | undefined;
+      }
+    | undefined;
+  readonly oceanDetail?:
+    | { readonly tileLengthM: number; readonly normalStrength: number }
+    | undefined;
+}
+
+function packWaterSlwFieldUniforms(out: Float32Array, input: PackWaterSlwUniformsInput): void {
+  if (input.fluid !== undefined) {
+    const fAt = WATER_SLW_FLUID_VEC4 * 4;
+    out[fAt] = input.fluid.centerXZ[0];
+    out[fAt + 1] = input.fluid.centerXZ[1];
+    out[fAt + 2] = 1 / Math.max(input.fluid.extentXZ[0], 1e-6);
+    out[fAt + 3] = 1 / Math.max(input.fluid.extentXZ[1], 1e-6);
+    out[WATER_SLW_OCEAN_VEC4 * 4] = 1;
+  }
   if (input.ocean !== undefined) {
-    const at = WATER_SLW_OCEAN_VEC4 * 4;
-    out[at] = 1 / Math.max(input.ocean.tileLengthM, 1e-6);
-    out[at + 1] = input.ocean.normalStrength;
-    out[at + 2] = 1;
+    const oAt = WATER_SLW_OCEAN_VEC4 * 4;
+    const invTile = 1 / Math.max(input.ocean.tileLengthM, 1e-6);
+    out[oAt + 1] = invTile;
+    out[oAt + 2] = input.ocean.normalStrength;
     const origin = input.ocean.originXZ;
+    const displaces = (input.ocean.displaces ?? origin !== undefined) ? 1 : 0;
+    const worldMode = origin === undefined ? 0 : input.ocean.foam === true ? 2 : 1;
+    out[oAt + 3] = 1 + displaces * 2 + worldMode * 4;
     if (origin !== undefined) {
-      // Not wrapped: the shader also tells from it where the field ends.
-      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4] = origin[0] * (out[at] as number);
-      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4 + 1] = origin[1] * (out[at] as number);
+      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4] = origin[0] * invTile;
+      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4 + 1] = origin[1] * invTile;
     }
-    if (input.ocean.displaces ?? origin !== undefined) {
-      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4 + 2] = 1;
-    }
-    if (origin !== undefined)
-      out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4 + 3] = input.ocean.foam === true ? 2 : 1;
   }
   if (input.oceanDetail !== undefined) {
-    const at = WATER_SLW_OCEAN_DETAIL_VEC4 * 4;
-    out[at] = 1 / Math.max(input.oceanDetail.tileLengthM, 1e-6);
-    out[at + 1] = input.oceanDetail.normalStrength;
-    out[at + 2] = 1;
+    out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4 + 2] = 1 / Math.max(input.oceanDetail.tileLengthM, 1e-6);
+    out[WATER_SLW_OCEAN_ORIGIN_VEC4 * 4 + 3] = input.oceanDetail.normalStrength;
   }
-  if (input.fluid !== undefined) {
-    const at = WATER_SLW_FLUID_VEC4 * 4;
-    out[at] = input.fluid.centerXZ[0];
-    out[at + 1] = input.fluid.centerXZ[1];
-    out[at + 2] = 1 / Math.max(input.fluid.extentXZ[0], 1e-6);
-    out[at + 3] = 1 / Math.max(input.fluid.extentXZ[1], 1e-6);
-    out[at + 4] = 1;
-  }
+}
+
+export function packWaterSlwUniforms(out: Float32Array, input: PackWaterSlwUniformsInput): void {
+  out.fill(0);
   const v = input.matAsset?.values ?? {};
   const abs = readVec3(v, 'absorptionPerM', [0.38, 0.085, 0.032]);
   const scat = readVec3(v, 'scatteringPerM', [0.025, 0.055, 0.068]);
   const colorScale = readVec3(v, 'colorScaleBehindWater', [1, 1, 1]);
+  const foamEmissive = readVec3(v, 'foamEmissive', [0, 0, 0]);
+  const baseColor = readVec3(v, 'baseColor', [0.04, 0.14, 0.2]);
   const spec = readNum(v, 'specular', 0.25);
-  // UE5 specular [0..1] maps dielectric F0 = 0.08 * specular -> IOR = (1 + sqrt(F0)) / (1 - sqrt(F0))
   const f0 = Math.max(0.015, Math.min(0.08, 0.08 * spec));
   const rootF0 = Math.sqrt(f0);
   const ior = (1 + rootF0) / Math.max(1 - rootF0, 0.1);
 
-  const count = Math.min(MAX_KERNEL_GERSTNER_WAVES, input.waves.length);
   out[0] = input.elapsedSeconds;
-  out[1] = count;
-  out[2] = input.depthMaskM;
+  out[1] = input.previousElapsedSeconds ?? input.elapsedSeconds;
+  out[2] = input.hasOpaqueDepthSnapshot === true ? 1 : 0;
   out[3] = input.waterLevelY;
 
   out[4] = abs[0];
@@ -651,7 +698,7 @@ export function packWaterSlwUniforms(
   out[23] = readNum(v, 'distantNormalStrength', 0.22);
 
   out[24] = Math.max(1.0, readNum(v, 'foamTilingM', 14.0));
-  out[25] = Math.max(0.05, readNum(v, 'foamDepthMinimumM', 0.75));
+  out[25] = readNum(v, 'refractionDepthBias', 0.0);
   out[26] = readNum(v, 'foamAmount', 0.85);
   out[27] = readNum(v, 'foamRoughness', 0.42);
 
@@ -672,288 +719,455 @@ export function packWaterSlwUniforms(
   out[38] = input.farBounds[2];
   out[39] = input.farBounds[3];
 
-  // extra[10]: sceneDepthFoamAmount, sceneDepthFoamWidthM, foamHeightBias, foamContrast
   out[40] = readNum(v, 'sceneDepthFoamAmount', 0.35);
   out[41] = Math.max(0.05, readNum(v, 'sceneDepthFoamWidthM', 0.45));
-  out[42] = readNum(v, 'foamHeightBias', -0.25);
-  out[43] = Math.max(0.05, readNum(v, 'foamContrast', 1.0));
+  out[42] = readNum(v, 'foamHeightBias', 0.0);
+  out[43] = Math.max(0.15, readNum(v, 'foamContrast', 1.15));
 
-  // extra[11]: foamPower, foamBoost, normalFarStartM, normalFarRangeM
-  out[44] = Math.max(0.05, readNum(v, 'foamPower', 0.65));
-  out[45] = Math.max(0.0, readNum(v, 'foamBoost', 1.0));
-  out[46] = Math.max(1.0, readNum(v, 'normalFarStartM', 50.0));
-  out[47] = Math.max(1.0, readNum(v, 'normalFarRangeM', 100.0));
+  out[44] = Math.max(0.1, readNum(v, 'foamPower', 0.85));
+  out[45] = Math.max(0.0, readNum(v, 'foamBoost', 1.2));
+  out[46] = Math.max(4.0, readNum(v, 'distantNormalStartM', 42.0));
+  out[47] = Math.max(8.0, readNum(v, 'distantNormalLengthM', 95.0));
 
-  // extra[12]: foamEmissiveColor.rgb, normalFlatness
-  const foamEmissive = readVec3(v, 'foamEmissiveColor', [0.0, 0.0, 0.0]);
   out[48] = foamEmissive[0];
   out[49] = foamEmissive[1];
   out[50] = foamEmissive[2];
-  out[51] = Math.max(0.0, Math.min(1.0, readNum(v, 'normalFlatness', 0.5)));
+  out[51] = readNum(v, 'surfaceFlatness', 0.0);
 
-  // extra[13]: waterAlbedo.rgb, reserved
-  const waterAlbedo = readVec3(v, 'waterAlbedo', [0.85, 0.85, 0.85]);
-  out[52] = waterAlbedo[0];
-  out[53] = waterAlbedo[1];
-  out[54] = waterAlbedo[2];
-  out[55] = 0;
+  out[52] = baseColor[0];
+  out[53] = baseColor[1];
+  out[54] = baseColor[2];
+  out[55] = input.bedLevelOffsetM ?? 0;
 
-  for (let i = 0; i < count; i++) {
-    const w = input.waves[i];
-    if (w === undefined) continue;
-    const b0 = (WATER_SLW_WAVE_BASE_VEC4 + i * 2) * 4;
-    out[b0] = w.directionXZ[0];
-    out[b0 + 1] = w.directionXZ[1];
-    out[b0 + 2] = w.amplitudeM;
-    out[b0 + 3] = w.kPerM;
-    out[b0 + 4] = w.omegaPerSec;
-    out[b0 + 5] = w.gpuQ;
-    out[b0 + 6] = w.steepness;
-    out[b0 + 7] = w.wavelengthM;
-  }
+  packWaterSlwFieldUniforms(out, input);
 }
 
-export function buildWaterSlw4BglShader(): string {
-  const helperWgsl = /* wgsl */ `
-// Height (m), foam and slope (x, z) of the body's fluid simulation at a world position, faded to
-// nothing at the edge of its grid. Zero when the body has no simulation.
-fn _slw_fluid(world_xz: vec2<f32>) -> vec4<f32> {
+export type WaterSlwMotionOutputMode = 'none' | 'velocity' | 'temporal';
+
+export interface WaterSlwShaderOptions {
+  readonly motionOutput?: WaterSlwMotionOutputMode | undefined;
+  readonly compactFallback?: boolean | undefined;
+  readonly forwardExtras?: boolean | undefined;
+}
+
+function buildGroup1DeclarationsWgsl(compactFallback: boolean): string {
+  const s = WATER_MATERIAL_GROUP1_SLOTS;
+  const storagePart = compactFallback
+    ? ''
+    : `@group(1) @binding(${s.bodyData}) var<storage, read> waterBodyData: array<WaterBodyData>;
+@group(1) @binding(${s.waves}) var<storage, read> waterGerstnerWaves: array<WaterGerstnerWave>;
+@group(1) @binding(${s.waterMeshInstances}) var<storage, read> waterMeshTileWords: array<u32>;
+@group(1) @binding(${s.bakedDescriptors}) var<storage, read> waterBakedDescriptors: array<WaterBakedDescriptor>;
+@group(1) @binding(${s.bakedSamples}) var<storage, read> waterBakedSamples: array<vec4<f32>>;
+`;
+  return `${storagePart}@group(1) @binding(${s.waterInfo}) var waterInfoTexture: texture_2d<f32>;
+@group(1) @binding(${s.waterInfoSampler}) var waterInfoSampler: sampler;
+@group(1) @binding(${s.waterInfoDescriptor}) var<uniform> waterInfoDescriptor: WaterInfoDescriptor;
+@group(1) @binding(${s.drawData}) var<uniform> waterMaterialDrawData: WaterMaterialDrawData;
+@group(1) @binding(${s.opaqueRawDepth}) var surfaceRawDepthTexture: texture_depth_2d;
+@group(1) @binding(${s.foamTexture}) var waterFoamTexture: texture_2d<f32>;
+@group(1) @binding(${s.normalTexture}) var waterNormalTexture: texture_2d<f32>;
+@group(1) @binding(${s.fluidTexture}) var waterFluidTexture: texture_2d<f32>;
+@group(1) @binding(${s.oceanTexture}) var waterOceanTexture: texture_2d<f32>;
+@group(1) @binding(${s.oceanFoamTexture}) var waterOceanFoamTexture: texture_2d<f32>;
+@group(1) @binding(${s.normalDetailTexture}) var NormalDetailTex: texture_2d<f32>;`;
+}
+
+function buildCompactFallbackWaveStubsWgsl(): string {
+  return `
+struct WaterInfoDescriptor { sliceAndSize: vec4<u32>, heightRange: vec4<f32>, centerAndExtent: vec4<f32> };
+struct WaterMaterialDrawData { bodyIndex: u32, viewOriginX: f32, viewOriginY: f32, viewOriginZ: f32 };
+struct WaterWaveResult { displacement: vec3<f32>, normal: vec3<f32>, velocity: vec3<f32>, compression: f32 };
+struct WaterWaveShading { wave: WaterWaveResult, slopeVariance: f32 };
+struct WaterMeshTileVertex {
+  position: vec3<f32>, waveRelativeXZ: vec2<f32>, coverageXZ: vec2<f32>, gridXZ: vec2<f32>,
+  bodyIndex: u32, waveBodyIndex: u32, far: bool,
+};
+fn waterMeshTileVertex(localPosition: vec3<f32>, _inst: u32) -> WaterMeshTileVertex {
+  return WaterMeshTileVertex(localPosition, localPosition.xz, localPosition.xz, vec2<f32>(0.0), 0u, 0u, false);
+}
+fn waterDynamicBoundsContains(_b: u32, _p: vec3<f32>) -> bool { return true; }
+fn waterMeshCoverageContains(_i: u32, _p: vec2<f32>) -> bool { return true; }
+fn waterRoughnessWithSlopeVariance(roughness: f32, slopeVariance: f32) -> f32 {
+  let a = roughness * roughness;
+  return sqrt(sqrt(min(1.0, a * a + max(slopeVariance, 0.0))));
+}
+fn waterInfoHeightDepth(worldXZ: vec2<f32>) -> vec3<f32> {
+  if (waterInfoDescriptor.centerAndExtent.z <= 0.0) { return vec3<f32>(0.0); }
+  let dims = max(vec2<i32>(waterInfoDescriptor.sliceAndSize.yz), vec2<i32>(1));
+  let uv = clamp((worldXZ - waterInfoDescriptor.centerAndExtent.xy) / max(waterInfoDescriptor.centerAndExtent.zw, vec2<f32>(1e-6)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let p = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+  let info = textureLoad(waterInfoTexture, p, 0);
+  let groundY = mix(waterInfoDescriptor.heightRange.z, waterInfoDescriptor.heightRange.y, clamp(info.w, 0.0, 1.0));
+  let waterY = mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, clamp(info.z, 0.0, 1.0));
+  return vec3<f32>(waterY, max(waterY - groundY, 0.0), select(0.0, 1.0, info.z > 0.0 || info.w > 0.0));
+}
+fn waterBodyHeightDepth(_b: u32, worldXZ: vec2<f32>, _fb: vec3<f32>) -> vec3<f32> {
+  let info = waterInfoHeightDepth(worldXZ);
+  if (info.z > 0.5) { return info; }
+  return vec3<f32>(u_mat.extra[0].w, u_mat.extra[7].w, 1.0);
+}
+fn waterBodyVelocity(_b: u32, worldXZ: vec2<f32>, fallback: vec2<f32>) -> vec2<f32> {
+  if (waterInfoDescriptor.centerAndExtent.z <= 0.0) { return fallback; }
+  let dims = max(vec2<i32>(waterInfoDescriptor.sliceAndSize.yz), vec2<i32>(1));
+  let uv = clamp((worldXZ - waterInfoDescriptor.centerAndExtent.xy) / max(waterInfoDescriptor.centerAndExtent.zw, vec2<f32>(1e-6)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+  let p = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+  return textureLoad(waterInfoTexture, p, 0).xy * 20.48 - vec2<f32>(10.24);
+}
+`;
+}
+
+function buildFieldSamplingHelpersWgsl(): string {
+  return /* wgsl */ `
+fn slwWorldDeltaToLocal(m: mat4x4<f32>, deltaWorld: vec3<f32>) -> vec3<f32> {
+  let c0 = m[0].xyz;
+  let c1 = m[1].xyz;
+  let c2 = m[2].xyz;
+  let adj0 = cross(c1, c2);
+  let adj1 = cross(c2, c0);
+  let adj2 = cross(c0, c1);
+  let det = dot(c0, adj0);
+  let invDet = select(1.0 / det, 0.0, abs(det) < 1e-12);
+  return vec3<f32>(dot(adj0, deltaWorld), dot(adj1, deltaWorld), dot(adj2, deltaWorld)) * invDet;
+}
+
+fn slwWorldNormalToLocal(m: mat4x4<f32>, normalWorld: vec3<f32>) -> vec3<f32> {
+  let c0 = m[0].xyz;
+  let c1 = m[1].xyz;
+  let c2 = m[2].xyz;
+  let detSign = select(1.0, -1.0, dot(c0, cross(c1, c2)) < 0.0);
+  return vec3<f32>(dot(c0, normalWorld), dot(c1, normalWorld), dot(c2, normalWorld)) * detSign;
+}
+
+fn slwSampleFluidField(worldXZ: vec2<f32>) -> vec4<f32> {
+  if (u_mat.extra[${WATER_SLW_OCEAN_VEC4}u].x < 0.5) { return vec4<f32>(0.0); }
   let grid = u_mat.extra[${WATER_SLW_FLUID_VEC4}u];
-  if (u_mat.extra[${WATER_SLW_FLUID_VEC4 + 1}u].x < 0.5) {
-    return vec4<f32>(0.0);
-  }
-  let uv = (world_xz - grid.xy) * grid.zw + vec2<f32>(0.5);
-  if (uv.x <= 0.0 || uv.x >= 1.0 || uv.y <= 0.0 || uv.y >= 1.0) {
-    return vec4<f32>(0.0);
-  }
-  let dims = vec2<i32>(textureDimensions(t_water_fluid, 0));
-  let last = dims - vec2<i32>(1);
+  let uv = (worldXZ - grid.xy) * grid.zw + vec2<f32>(0.5);
+  if (any(uv <= vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { return vec4<f32>(0.0); }
+  let dims = vec2<i32>(textureDimensions(waterFluidTexture, 0));
   let pos = uv * vec2<f32>(dims) - vec2<f32>(0.5);
   let base = vec2<i32>(floor(pos));
-  let fr = pos - floor(pos);
-  let a = textureLoad(t_water_fluid, clamp(base, vec2<i32>(0), last), 0);
-  let b = textureLoad(t_water_fluid, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0);
-  let c = textureLoad(t_water_fluid, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0);
-  let d = textureLoad(t_water_fluid, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0);
+  let fr = pos - vec2<f32>(base);
+  let last = max(dims - vec2<i32>(1), vec2<i32>(0));
+  let a = textureLoad(waterFluidTexture, clamp(base, vec2<i32>(0), last), 0);
+  let b = textureLoad(waterFluidTexture, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0);
+  let c = textureLoad(waterFluidTexture, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0);
+  let d = textureLoad(waterFluidTexture, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0);
   let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
   return mix(mix(a, b, fr.x), mix(c, d, fr.x), fr.y) * smoothstep(0.0, 0.05, edge);
 }
 
-// Slope contribution (x, z) of the World ocean patch at a world position: the field tiles, so
-// its texels wrap. Zero when the body's material does not read the patch.
-// A field with a place in the world is not there outside its domain.
-fn _slw_ocean_outside(world_xz: vec2<f32>) -> bool {
-  let origin = u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u];
-  let at = world_xz * u_mat.extra[${WATER_SLW_OCEAN_VEC4}u].x - origin.xy;
-  return origin.w > 0.5 && (any(at < vec2<f32>(0.0)) || any(at > vec2<f32>(1.0)));
+fn slwOceanModeFlags() -> u32 {
+  return u32(max(u_mat.extra[${WATER_SLW_OCEAN_VEC4}u].w, 0.0) + 0.5);
 }
 
-fn _slw_ocean(world_xz: vec2<f32>) -> vec2<f32> {
-  let field = u_mat.extra[${WATER_SLW_OCEAN_VEC4}u];
-  if (field.z < 0.5 || _slw_ocean_outside(world_xz)) {
-    return vec2<f32>(0.0);
-  }
-  let dims = vec2<i32>(textureDimensions(t_water_ocean, 0));
-  let origin = u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u].xy;
-  let pos = fract(world_xz * field.x - origin) * vec2<f32>(dims) - vec2<f32>(0.5);
-  let fr = pos - floor(pos);
-  let a = ((vec2<i32>(floor(pos)) % dims) + dims) % dims;
-  let b = (a + vec2<i32>(1)) % dims;
-  let n = normalize(mix(
-    mix(textureLoad(t_water_ocean, a, 0).xyz, textureLoad(t_water_ocean, vec2<i32>(b.x, a.y), 0).xyz, fr.x),
-    mix(textureLoad(t_water_ocean, vec2<i32>(a.x, b.y), 0).xyz, textureLoad(t_water_ocean, b, 0).xyz, fr.x),
-    fr.y,
-  ));
-  return n.xz / max(n.y, 0.05) * field.y;
+fn slwOceanOutside(worldXZ: vec2<f32>) -> bool {
+  let flags = slwOceanModeFlags();
+  let worldMode = (flags >> 2u) & 3u;
+  if (worldMode == 0u) { return false; }
+  let at = worldXZ * u_mat.extra[${WATER_SLW_OCEAN_VEC4}u].y - u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u].xy;
+  return any(at < vec2<f32>(0.0)) || any(at > vec2<f32>(1.0));
 }
 
-// What the tiled normal detail field adds to the normal at a world position, as the authored
-// water surface composes it (base + detail - up); zero when none is bound.
-fn _slw_ocean_detail(world_xz: vec2<f32>) -> vec2<f32> {
-  let field = u_mat.extra[${WATER_SLW_OCEAN_DETAIL_VEC4}u];
-  if (field.z < 0.5) {
-    return vec2<f32>(0.0);
-  }
-  let dims = vec2<i32>(textureDimensions(t_water_ocean_detail, 0));
-  let pos = fract(world_xz * field.x) * vec2<f32>(dims) - vec2<f32>(0.5);
-  let fr = pos - floor(pos);
-  let a = ((vec2<i32>(floor(pos)) % dims) + dims) % dims;
-  let b = (a + vec2<i32>(1)) % dims;
-  let n = normalize(mix(
-    mix(textureLoad(t_water_ocean_detail, a, 0).xyz, textureLoad(t_water_ocean_detail, vec2<i32>(b.x, a.y), 0).xyz, fr.x),
-    mix(textureLoad(t_water_ocean_detail, vec2<i32>(a.x, b.y), 0).xyz, textureLoad(t_water_ocean_detail, b, 0).xyz, fr.x),
-    fr.y,
-  ));
-  return n.xz * field.y;
-}
-
-// Foam in [0, 1] of a World ocean patch at a world position; zero when none is bound.
-fn _slw_ocean_foam(world_xz: vec2<f32>) -> f32 {
-  let field = u_mat.extra[${WATER_SLW_OCEAN_VEC4}u];
-  let origin = u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u];
-  if (field.z < 0.5 || origin.w < 1.5 || _slw_ocean_outside(world_xz)) {
-    return 0.0;
-  }
-  let dims = vec2<i32>(textureDimensions(t_water_ocean_foam, 0));
-  let pos = fract(world_xz * field.x - origin.xy) * vec2<f32>(dims) - vec2<f32>(0.5);
+fn slwSampleBilinearPeriodic(tex: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+  let dims = max(vec2<i32>(textureDimensions(tex, 0)), vec2<i32>(1));
+  let pos = fract(uv) * vec2<f32>(dims) - vec2<f32>(0.5);
   let fr = pos - floor(pos);
   let a = ((vec2<i32>(floor(pos)) % dims) + dims) % dims;
   let b = (a + vec2<i32>(1)) % dims;
   return mix(
-    mix(textureLoad(t_water_ocean_foam, a, 0).x, textureLoad(t_water_ocean_foam, vec2<i32>(b.x, a.y), 0).x, fr.x),
-    mix(textureLoad(t_water_ocean_foam, vec2<i32>(a.x, b.y), 0).x, textureLoad(t_water_ocean_foam, b, 0).x, fr.x),
+    mix(textureLoad(tex, a, 0), textureLoad(tex, vec2<i32>(b.x, a.y), 0), fr.x),
+    mix(textureLoad(tex, vec2<i32>(a.x, b.y), 0), textureLoad(tex, b, 0), fr.x),
     fr.y,
   );
 }
 
-// Height in meters of a World ocean patch field that raises the surface: a field with a place
-// in the world, or a tiled one whose material asks for displacement. Zero otherwise.
-fn _slw_ocean_height(world_xz: vec2<f32>) -> f32 {
-  let field = u_mat.extra[${WATER_SLW_OCEAN_VEC4}u];
-  let origin = u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u];
-  if (field.z < 0.5 || origin.z < 0.5 || _slw_ocean_outside(world_xz)) {
-    return 0.0;
-  }
-  let dims = vec2<i32>(textureDimensions(t_water_ocean, 0));
-  let pos = fract(world_xz * field.x - origin.xy) * vec2<f32>(dims) - vec2<f32>(0.5);
-  let fr = pos - floor(pos);
-  let a = ((vec2<i32>(floor(pos)) % dims) + dims) % dims;
-  let b = (a + vec2<i32>(1)) % dims;
-  return mix(
-    mix(textureLoad(t_water_ocean, a, 0).w, textureLoad(t_water_ocean, vec2<i32>(b.x, a.y), 0).w, fr.x),
-    mix(textureLoad(t_water_ocean, vec2<i32>(a.x, b.y), 0).w, textureLoad(t_water_ocean, b, 0).w, fr.x),
-    fr.y,
-  );
+fn slwOceanHeight(worldXZ: vec2<f32>) -> f32 {
+  let flags = slwOceanModeFlags();
+  if ((flags & 1u) == 0u || (flags & 2u) == 0u || slwOceanOutside(worldXZ)) { return 0.0; }
+  let uv = worldXZ * u_mat.extra[${WATER_SLW_OCEAN_VEC4}u].y - u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u].xy;
+  return slwSampleBilinearPeriodic(waterOceanTexture, uv).w;
 }
 
-fn _slw_decode_bathy(s: vec4<f32>, fallback_depth: f32) -> f32 {
-  if (s.b < 0.5) {
-    return fallback_depth;
+fn slwOceanSlope(worldXZ: vec2<f32>) -> vec2<f32> {
+  let flags = slwOceanModeFlags();
+  var slope = vec2<f32>(0.0);
+  if ((flags & 1u) != 0u && !slwOceanOutside(worldXZ)) {
+    let uv = worldXZ * u_mat.extra[${WATER_SLW_OCEAN_VEC4}u].y - u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u].xy;
+    let n = normalize(slwSampleBilinearPeriodic(waterOceanTexture, uv).xyz);
+    slope = slope + (n.xz / max(n.y, 0.05)) * u_mat.extra[${WATER_SLW_OCEAN_VEC4}u].z;
   }
-  let macro_d = s.r * 64.0 - 4.0;
-  let shore_d = s.g * 6.0 - 1.0;
-  let use_shore = smoothstep(4.5, 3.0, macro_d);
-  return mix(macro_d, shore_d, use_shore) + u_mat.extra[${WATER_SLW_BED_VEC4}u].x;
+  let detailInv = u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u].z;
+  if (detailInv > 0.0) {
+    let dn = normalize(slwSampleBilinearPeriodic(NormalDetailTex, worldXZ * detailInv).xyz);
+    slope = slope + dn.xz * u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u].w;
+  }
+  return slope;
 }
 
-fn _slw_sample_signed_depth_vs(world_xz: vec2<f32>, fallback_depth: f32) -> f32 {
-  let inv_span = u_mat.extra[8].zw;
-  if (inv_span.x <= 0.0 || inv_span.y <= 0.0) {
-    return fallback_depth;
+fn slwOceanFoam(worldXZ: vec2<f32>) -> f32 {
+  let flags = slwOceanModeFlags();
+  if ((flags & 1u) == 0u || ((flags >> 2u) & 3u) < 2u || slwOceanOutside(worldXZ)) { return 0.0; }
+  let uv = worldXZ * u_mat.extra[${WATER_SLW_OCEAN_VEC4}u].y - u_mat.extra[${WATER_SLW_OCEAN_ORIGIN_VEC4}u].xy;
+  return slwSampleBilinearPeriodic(waterOceanFoamTexture, uv).x;
+}
+
+fn slwDecodeFallbackBathy(s: vec4<f32>, fallbackDepth: f32) -> f32 {
+  if (s.b < 0.5) { return fallbackDepth; }
+  let macroD = s.r * 64.0 - 4.0;
+  let shoreD = s.g * 6.0 - 1.0;
+  return mix(macroD, shoreD, smoothstep(4.5, 3.0, macroD)) + u_mat.extra[13].w;
+}
+
+fn slwSampleFallbackBathy(worldXZ: vec2<f32>, fallbackDepth: f32) -> vec2<f32> {
+  let invSpan = u_mat.extra[8].zw;
+  if (invSpan.x <= 0.0 || invSpan.y <= 0.0 || waterInfoDescriptor.centerAndExtent.z > 0.0) {
+    return vec2<f32>(fallbackDepth, 1.0);
   }
-  let uv = (world_xz - u_mat.extra[8].xy) * inv_span;
+  let uv = (worldXZ - u_mat.extra[8].xy) * invSpan;
   if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-    return fallback_depth;
+    let edgeD = max(max(0.0 - uv.x, uv.x - 1.0), max(0.0 - uv.y, uv.y - 1.0));
+    let bedVis = 1.0 - smoothstep(0.0, 0.08, edgeD);
+    return vec2<f32>(mix(max(fallbackDepth, 36.0), fallbackDepth, bedVis), bedVis);
   }
-  let dims = max(vec2<i32>(textureDimensions(t_water_bathy, 0)), vec2<i32>(1));
-  let max_c = dims - vec2<i32>(1);
+  let dims = max(vec2<i32>(textureDimensions(waterInfoTexture, 0)), vec2<i32>(1));
+  let maxC = dims - vec2<i32>(1);
   let tc = uv * vec2<f32>(dims) - vec2<f32>(0.5);
   let p0 = vec2<i32>(floor(tc));
   let f = fract(tc);
-  let s00 = textureLoad(t_water_bathy, clamp(p0, vec2<i32>(0), max_c), 0);
-  let s10 = textureLoad(t_water_bathy, clamp(p0 + vec2<i32>(1, 0), vec2<i32>(0), max_c), 0);
-  let s01 = textureLoad(t_water_bathy, clamp(p0 + vec2<i32>(0, 1), vec2<i32>(0), max_c), 0);
-  let s11 = textureLoad(t_water_bathy, clamp(p0 + vec2<i32>(1, 1), vec2<i32>(0), max_c), 0);
-  let s = mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
-  return _slw_decode_bathy(s, fallback_depth);
+  let s = mix(
+    mix(
+      textureLoad(waterInfoTexture, clamp(p0, vec2<i32>(0), maxC), 0),
+      textureLoad(waterInfoTexture, clamp(p0 + vec2<i32>(1, 0), vec2<i32>(0), maxC), 0),
+      f.x,
+    ),
+    mix(
+      textureLoad(waterInfoTexture, clamp(p0 + vec2<i32>(0, 1), vec2<i32>(0), maxC), 0),
+      textureLoad(waterInfoTexture, clamp(p0 + vec2<i32>(1, 1), vec2<i32>(0), maxC), 0),
+      f.x,
+    ),
+    f.y,
+  );
+  if (s.b < 0.5) { return vec2<f32>(max(fallbackDepth, 36.0), 0.0); }
+  return vec2<f32>(slwDecodeFallbackBathy(s, fallbackDepth), 1.0);
 }
 
-fn _slw_sample_bathy_fs(world_xz: vec2<f32>, fallback_depth: f32) -> vec2<f32> {
-  let inv_span = u_mat.extra[8].zw;
-  if (inv_span.x <= 0.0 || inv_span.y <= 0.0) {
-    return vec2<f32>(fallback_depth, 1.0);
-  }
-  let uv = (world_xz - u_mat.extra[8].xy) * inv_span;
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-    let edge_d = max(max(0.0 - uv.x, uv.x - 1.0), max(0.0 - uv.y, uv.y - 1.0));
-    let bed_vis = 1.0 - smoothstep(0.0, 0.08, edge_d);
-    return vec2<f32>(mix(max(fallback_depth, 36.0), fallback_depth, bed_vis), bed_vis);
-  }
-  let s = textureSampleLevel(t_water_bathy, s_albedo, uv, 0.0);
-  if (s.b < 0.5) {
-    return vec2<f32>(max(fallback_depth, 36.0), 0.0);
-  }
-  return vec2<f32>(_slw_decode_bathy(s, fallback_depth), 1.0);
-}
-
-fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
-  let inner_r = u_mat.extra[9].xy;
-  let outer_r = u_mat.extra[9].zw;
-  if (outer_r.x <= inner_r.x + 1.0 && outer_r.y <= inner_r.y + 1.0) {
-    return 1.0;
-  }
-  let ax = abs(local_xz.x);
-  let az = abs(local_xz.y);
-  let wx = 1.0 - smoothstep(inner_r.x, max(inner_r.x + 1.0, outer_r.x), ax);
-  let wz = 1.0 - smoothstep(inner_r.y, max(inner_r.y + 1.0, outer_r.y), az);
+fn slwFarZoneWaveWeight(localXZ: vec2<f32>) -> f32 {
+  let innerR = u_mat.extra[9].xy;
+  let outerR = u_mat.extra[9].zw;
+  if (outerR.x <= innerR.x + 1.0 && outerR.y <= innerR.y + 1.0) { return 1.0; }
+  let wx = 1.0 - smoothstep(innerR.x, max(innerR.x + 1.0, outerR.x), abs(localXZ.x));
+  let wz = 1.0 - smoothstep(innerR.y, max(innerR.y + 1.0, outerR.y), abs(localXZ.y));
   return wx * wz;
 }
-`;
 
-  // UE5 GerstnerWaterWaves.ush vertex displacement + analytic normal + Jacobian crest compression
-  const vsDeformWgsl = /* wgsl */ `
-  let _w_time = u_mat.extra[0].x;
-  let _w_count = min(u32(u_mat.extra[0].y + 0.5), 16u);
-  let _w_depth_mask = u_mat.extra[0].z;
-  let _w_fixed_d = u_mat.extra[7].w;
-  let _w_world_base = (obj.world * vec4<f32>(local_pos, 1.0)).xyz;
-  let _w_signed_d = _slw_sample_signed_depth_vs(_w_world_base.xz, _w_fixed_d);
-  let _w_d_atten = select(
-    1.0 - exp(-max(_w_signed_d, 0.0) / max(_w_depth_mask * 0.5, 0.05)),
-    1.0,
-    _w_depth_mask <= 0.0,
-  );
-  let _w_far_w = _slw_far_wave_weight(local_pos.xz);
-  let _w_atten = clamp(_w_d_atten * _w_far_w, 0.0, 1.0);
-  var _w_disp = vec3<f32>(0.0);
-  var _w_wn = vec3<f32>(0.0);
-  var _w_hgrad = vec3<f32>(0.0);
-  var _w_slope_var = 0.0;
-  for (var _wi: u32 = 0u; _wi < _w_count; _wi = _wi + 1u) {
-    let _wa = u_mat.extra[${WATER_SLW_WAVE_BASE_VEC4}u + _wi * 2u];
-    let _wb = u_mat.extra[${WATER_SLW_WAVE_BASE_VEC4 + 1}u + _wi * 2u];
-    let _dir = _wa.xy;
-    let _amp = _wa.z * _w_atten;
-    let _k = _wa.w;
-    let _omega = _wb.x;
-    let _q = _wb.y;
-    let _steep = _wb.z;
-    let _wl = max(_wb.w, 1e-4);
-    let _phase = dot(_w_world_base.xz, _dir) * _k - _omega * _w_time;
-    let _s = sin(_phase);
-    let _c = cos(_phase);
-    let _horiz = -_q * _amp * _s;
-    _w_disp = _w_disp + vec3<f32>(_dir.x * _horiz, _amp * _c, _dir.y * _horiz);
-    let _wka = _amp * _k;
-    _w_hgrad = _w_hgrad + (_q * _wka * _c) * vec3<f32>(_dir.x * _dir.x, _dir.x * _dir.y, _dir.y * _dir.y);
-    let _solve_ny = _c * _steep * clamp((_wa.z * 50.0) / _wl, 0.0, 1.0) * _w_atten;
-    _w_wn = _w_wn + vec3<f32>(_s * _wka * _dir.x, _solve_ny, _s * _wka * _dir.y);
-    _w_slope_var = _w_slope_var + 0.5 * _wka * _wka;
+fn slwResolveBodyDepthAndVis(bodyIdx: u32, worldXZ: vec2<f32>) -> vec2<f32> {
+  let hd = waterBodyHeightDepth(bodyIdx, worldXZ, vec3<f32>(0.0));
+  if (waterInfoDescriptor.centerAndExtent.z > 0.0) {
+    return vec2<f32>(hd.y, select(0.0, 1.0, hd.z > 0.5));
   }
-  let _w_comp = max(
-    0.0,
-    0.5 * (_w_hgrad.x + _w_hgrad.z + length(vec2<f32>(_w_hgrad.x - _w_hgrad.z, 2.0 * _w_hgrad.y))),
+  if (u_mat.extra[8].z > 0.0) {
+    return slwSampleFallbackBathy(worldXZ, hd.y);
+  }
+  return vec2<f32>(hd.y, 1.0);
+}
+
+fn slwFragmentDepthAndVis(worldXZ: vec2<f32>, vsDepthAndVis: vec2<f32>) -> vec2<f32> {
+  if (waterInfoDescriptor.centerAndExtent.z > 0.0) {
+    let info = waterInfoHeightDepth(worldXZ);
+    if (info.z > 0.5) { return vec2<f32>(info.y, 1.0); }
+    return vec2<f32>(vsDepthAndVis.x, 0.0);
+  }
+  if (u_mat.extra[8].z > 0.0) {
+    return slwSampleFallbackBathy(worldXZ, vsDepthAndVis.x);
+  }
+  return vsDepthAndVis;
+}
+
+fn slwFragmentVelocity(worldXZ: vec2<f32>, vsFlow: vec2<f32>) -> vec2<f32> {
+  if (waterInfoDescriptor.centerAndExtent.z > 0.0) {
+    let dims = max(vec2<i32>(waterInfoDescriptor.sliceAndSize.yz), vec2<i32>(1));
+    let uv = clamp((worldXZ - waterInfoDescriptor.centerAndExtent.xy) / max(waterInfoDescriptor.centerAndExtent.zw, vec2<f32>(1e-6)) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    let p = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
+    let info = textureLoad(waterInfoTexture, p, 0);
+    if (info.z > 0.0 || info.w > 0.0) {
+      return info.xy * (2.0 * max(waterInfoDescriptor.heightRange.w, 10.24)) - vec2<f32>(max(waterInfoDescriptor.heightRange.w, 10.24));
+    }
+  }
+  return vsFlow;
+}
+`;
+}
+
+const STRIP_STANDARD_PBR_READS: readonly (readonly [string, string])[] = [
+  [
+    '  let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, surface_mip_bias);',
+    '  let tex = vec4<f32>(1.0);',
+  ],
+  [
+    '  let n_sample_raw = sample_material_tex_biased(t_normal, s_albedo, sample_uv, surface_mip_bias).xyz;',
+    '  let n_sample_raw = vec3<f32>(0.5, 0.5, 1.0);',
+  ],
+  [
+    '  let mr_tex = sample_material_tex_biased(t_metallic_roughness, s_albedo, sample_uv, surface_mip_bias);',
+    '  let mr_tex = vec4<f32>(1.0);',
+  ],
+  [
+    '  let occ_tex_raw = sample_material_tex_biased(t_occlusion, s_albedo, sample_uv, surface_mip_bias);',
+    '  let occ_tex_raw = vec4<f32>(1.0);',
+  ],
+  [
+    '  let emissive_tex = sample_material_tex_biased(t_emissive, s_albedo, sample_uv, surface_mip_bias).rgb;',
+    '  let emissive_tex = vec3<f32>(0.0);',
+  ],
+  [
+    '    lit_air = apply_transparent_aerial(lit_raw, in.world_pos, is_additive);',
+    '    lit_air = lit_raw;',
+  ],
+  [
+    '  let _bump_h0 = textureSampleGrad(t_normal, s_albedo, sample_uv, sample_duv_dx, sample_duv_dy).r;',
+    '  let _bump_h0 = 0.0;',
+  ],
+  [
+    '  let _bump_hx = textureSampleGrad(t_normal, s_albedo, sample_uv + sample_duv_dx, sample_duv_dx, sample_duv_dy).r;',
+    '  let _bump_hx = 0.0;',
+  ],
+  [
+    '  let _bump_hy = textureSampleGrad(t_normal, s_albedo, sample_uv + sample_duv_dy, sample_duv_dx, sample_duv_dy).r;',
+    '  let _bump_hy = 0.0;',
+  ],
+];
+
+/**
+ * Builds the 4-BGL Single-Layer Water surface shader consuming `@forgeax/engine-shader`
+ * authoritative `SINGLE_LAYER_WATER_WAVES_KERNEL_WGSL` + `SINGLE_LAYER_WATER_OPTICS_KERNEL_WGSL`
+ * and structured `WATER_MATERIAL_FRAME_BINDINGS` (`0..8`, schema v3).
+ */
+export function buildWaterSlw4BglShader(options: WaterSlwShaderOptions = {}): string {
+  const compactFallback = options.compactFallback === true;
+  const motionOutput = options.motionOutput ?? 'none';
+
+  const helperWgsl = [
+    compactFallback ? buildCompactFallbackWaveStubsWgsl() : SINGLE_LAYER_WATER_WAVES_KERNEL_WGSL,
+    SINGLE_LAYER_WATER_OPTICS_KERNEL_WGSL,
+    buildFieldSamplingHelpersWgsl(),
+  ].join('\n');
+
+  const vsDeformWgsl = compactFallback
+    ? /* wgsl */ `
+  let _w_tile = waterMeshTileVertex(local_pos, inst);
+  let _w_orig_world = (obj.world * vec4<f32>(_w_tile.position, 1.0)).xyz;
+  let _w_lift = slwSampleFluidField(_w_orig_world.xz).x + slwOceanHeight(_w_orig_world.xz);
+  local_pos = _w_tile.position + slwWorldDeltaToLocal(obj.world, vec3<f32>(0.0, _w_lift, 0.0));
+  let _w_curr_world = _w_orig_world + vec3<f32>(0.0, _w_lift, 0.0);
+  let _w_prev_world = _w_curr_world;
+  let _w_bathy = slwResolveBodyDepthAndVis(0u, _w_orig_world.xz);
+  let _w_flow_vs = waterBodyVelocity(0u, _w_orig_world.xz, vec2<f32>(0.0));
+  let _w_comp = 0.0;
+  let _w_slope_var = 0.0;
+  let _w_disp_y = _w_lift;
+  let _w_mask = 1.0;
+  let _w_body_idx = 0u;
+`
+    : /* wgsl */ `
+  let _w_tile = waterMeshTileVertex(local_pos, inst);
+  let _w_max_bodies = max(arrayLength(&waterBodyData), 1u);
+  let _w_body_idx = min(_w_tile.bodyIndex, _w_max_bodies - 1u);
+  let _w_wave_body_idx = min(_w_tile.waveBodyIndex, _w_max_bodies - 1u);
+  let _w_orig_world = (obj.world * vec4<f32>(_w_tile.position, 1.0)).xyz;
+  let _w_mapped = waterHeightMappingVS(_w_body_idx, _w_orig_world, vec3<f32>(0.0));
+  let _w_bathy = slwResolveBodyDepthAndVis(_w_body_idx, _w_orig_world.xz);
+  let _w_body = waterBodyData[_w_wave_body_idx];
+  let _w_far_w = select(slwFarZoneWaveWeight(local_pos.xz) * waterMeshFarBoundaryWeight(inst, _w_body_idx, _w_wave_body_idx, _w_orig_world.xz), 0.0, _w_tile.far);
+  let _w_phase_xz = select(_w_tile.waveRelativeXZ, waterBodyPhaseAtWorldPosition(_w_wave_body_idx, _w_orig_world.xz), waterMeshTileWords[15u] == 0u);
+  let _w_depth_m = max(_w_bathy.x, 0.0);
+  let _w_atten = waterWaveDepthAttenuation(_w_depth_m, _w_body.timeAndMask.z) * _w_far_w;
+  let _w_shading = evaluateWaterWaveShading(_w_wave_body_idx, _w_phase_xz, _w_atten, _w_body.timeAndMask.x, vec2<f32>(0.0), vec2<f32>(0.0));
+  let _w_prev_wave = evaluateWaterWavesAtAttenuation(_w_wave_body_idx, _w_phase_xz, _w_atten, _w_body.timeAndMask.y);
+  let _w_def_in = WaterDeformationInput(
+    _w_mapped.worldPositionM, _w_mapped.worldPositionM, vec3<f32>(0.0, 1.0, 0.0),
+    vec3<f32>(waterMaterialDrawData.viewOriginX, waterMaterialDrawData.viewOriginY, waterMaterialDrawData.viewOriginZ),
+    _w_phase_xz, vec2<f32>(0.0), _w_body.timeAndMask.x, _w_body.timeAndMask.y,
+    _w_body_idx, _w_wave_body_idx, _w_body.modeZoneSlice.z, _w_body.modeZoneSlice.w,
+    _w_body.waveRange.x, _w_body.waveRange.y, select(0u, 1u, _w_tile.far),
   );
-  local_pos = local_pos + _w_disp;
-  local_pos.y = local_pos.y + _slw_fluid(_w_world_base.xz).x + _slw_ocean_height(_w_world_base.xz);
-  local_n = normalize(vec3<f32>(_w_wn.x, max(1.0 - _w_wn.y, 0.15), _w_wn.z));
+  let _w_def_raw = WaterDeformationOutput(
+    _w_mapped.worldPositionM + _w_shading.wave.displacement,
+    _w_mapped.worldPositionM + _w_prev_wave.displacement,
+    _w_shading.wave.normal,
+    _w_prev_wave.normal,
+    1.0,
+    _w_body_idx,
+  );
+  let _w_def = waterMeshTransitionContinuity(_w_def_in, _w_def_raw, inst, local_pos.xz);
+  let _w_extra_y = slwSampleFluidField(_w_orig_world.xz).x + slwOceanHeight(_w_orig_world.xz);
+  let _w_delta_world = (_w_def.currentPositionM - _w_orig_world) + vec3<f32>(0.0, _w_extra_y, 0.0);
+  let _w_prev_delta = (_w_def.previousPositionM - _w_orig_world) + vec3<f32>(0.0, _w_extra_y, 0.0);
+  local_pos = _w_tile.position + slwWorldDeltaToLocal(obj.world, _w_delta_world);
+  local_n = slwWorldNormalToLocal(obj.world, _w_def.currentNormalYUp);
+  let _w_curr_world = _w_orig_world + _w_delta_world;
+  let _w_prev_world = _w_orig_world + _w_prev_delta;
+  let _w_flow_vs = waterBodyVelocity(_w_body_idx, _w_orig_world.xz, vec2<f32>(0.0));
+  let _w_comp = _w_shading.wave.compression;
+  let _w_slope_var = _w_shading.slopeVariance;
+  let _w_disp_y = _w_delta_world.y;
+  let _w_mask = _w_def.waterMask;
 `;
 
-  const vsExtraVaryingsWgsl = /* wgsl */ `  out.water_meta = vec4<f32>(_w_comp, _w_slope_var, _w_disp.y, _w_far_w);`;
+  const vsExtraVaryingsWgsl = /* wgsl */ `  out.water_meta = vec4<f32>(_w_bathy.x, _w_bathy.y, _w_disp_y, _w_mask);
+  out.water_orig = vec4<f32>(_w_orig_world.xz, _w_tile.coverageXZ);
+  out.water_curr_clip = u_view.view_proj * vec4<f32>(_w_curr_world, 1.0);
+  out.water_prev_clip = u_view.ssr_prev_view_proj * vec4<f32>(_w_prev_world, 1.0);
+  out.water_ids = vec4<u32>(inst, _w_body_idx, pack2x16float(vec2<f32>(_w_comp, _w_slope_var)), pack2x16float(_w_flow_vs));`;
 
-  // UE5 SingleLayerWaterShading.ush optical integration + dual-cascade normals + porous surf/crest foam
+  const fsWaveShadingSnippet = compactFallback
+    ? /* wgsl */ `
+  let _slw_vs_cs = unpack2x16float(in.water_ids.z);
+  let _slw_ps_wave_n = select(-raw_n, raw_n, is_front);
+  let _slw_ps_comp = _slw_vs_cs.x;
+  let _slw_ps_slope_var = _slw_vs_cs.y;
+`
+    : /* wgsl */ `
+  let _slw_vs_cs = unpack2x16float(in.water_ids.z);
+  let _slw_wave_body = min(waterMeshWaveBodyIndex(in.water_ids.x), max(arrayLength(&waterBodyData), 1u) - 1u);
+  let _slw_clock = waterBodyData[_slw_wave_body].timeAndMask;
+  let _slw_phase_fs = waterMeshWavePhaseAt(in.water_ids.x, in.water_orig.zw, in.water_orig.xy);
+  let _slw_atten_fs = waterWaveDepthAttenuation(max(_slw_signed_d, 0.0), _slw_clock.z) * select(1.0, 0.0, waterMeshTileIsFar(in.water_ids.x)) * slwFarZoneWaveWeight(in.local_pos.xz);
+  let _slw_ps_wave = evaluateWaterWaveShading(_slw_wave_body, _slw_phase_fs, _slw_atten_fs, _slw_clock.x, _slw_dx_xz, _slw_dy_xz);
+  let _slw_join_w = waterMeshContinuityWeight(in.water_ids.x, in.local_pos.xz);
+  let _slw_macro_base = mix(_slw_ps_wave.wave.normal, raw_n, _slw_join_w);
+  let _slw_ps_wave_n = select(-_slw_macro_base, _slw_macro_base, is_front);
+  let _slw_ps_comp = max(_slw_vs_cs.x, _slw_ps_wave.wave.compression);
+  let _slw_ps_slope_var = max(_slw_vs_cs.y, _slw_ps_wave.slopeVariance);
+`;
+
   const fsSurfaceWgsl = /* wgsl */ `
+  let _slw_dx_xz = dpdx(in.water_orig.xy);
+  let _slw_dy_xz = dpdy(in.water_orig.xy);
+  let _slw_dz_dx = dpdx(in.pos.z);
+  let _slw_dz_dy = dpdy(in.pos.z);
+
+  let _slw_body_idx = in.water_ids.y;
+  let _slw_in_bounds =
+    waterDynamicBoundsContains(_slw_body_idx, in.world_pos) &&
+    in.water_meta.w > 0.0 &&
+    waterMeshCoverageContains(in.water_ids.x, in.water_orig.zw);
+  let _slw_vis_mask = select(0.0, 1.0, _slw_in_bounds);
+
   let _slw_t = u_mat.extra[0].x;
   let _slw_view_vec = u_view.camera_pos_exposure.xyz - in.world_pos;
   let _slw_cam_dist = length(_slw_view_vec);
   let _slw_v = _slw_view_vec / max(_slw_cam_dist, 1e-4);
 
-  let _slw_bathy = _slw_sample_bathy_fs(in.world_pos.xz, u_mat.extra[7].w);
+  let _slw_bathy = slwFragmentDepthAndVis(in.world_pos.xz, in.water_meta.xy);
   let _slw_signed_d = _slw_bathy.x;
   let _slw_bed_vis = _slw_bathy.y;
   let _slw_h_inst = _slw_signed_d + in.water_meta.z;
-  let _slw_meniscus = select(1.0, smoothstep(-0.04, 0.08, _slw_h_inst), u_mat.extra[8].z > 0.0);
-  let _slw_depth = max(_slw_h_inst, 0.0);
+  let _slw_has_shore_bed = u_mat.extra[8].z > 0.0 || waterInfoDescriptor.centerAndExtent.z > 0.0;
+  let _slw_meniscus = select(1.0, smoothstep(-0.04, 0.08, _slw_h_inst), _slw_has_shore_bed);
+  let _slw_bathy_depth = max(_slw_h_inst, 0.0);
+
+  ${fsWaveShadingSnippet}
 
   let _slw_near_tile = max(u_mat.extra[4].w, 0.5);
   let _slw_far_tile = max(u_mat.extra[5].x, 1.0);
@@ -961,22 +1175,24 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
   let _slw_far_start = u_mat.extra[11].z;
   let _slw_far_range = u_mat.extra[11].w;
   let _slw_far_blend = smoothstep(_slw_far_start, _slw_far_start + _slw_far_range, _slw_cam_dist);
-  let _slw_uv1 = in.world_pos.xz / _slw_near_tile + vec2<f32>(_slw_t * 0.045, _slw_t * -0.032) * _slw_n_speed;
-  let _slw_uv2 = in.world_pos.xz / (_slw_near_tile * 2.17) + vec2<f32>(_slw_t * -0.031, _slw_t * 0.041) * _slw_n_speed;
-  let _slw_uv_far = in.world_pos.xz / _slw_far_tile + vec2<f32>(_slw_t * 0.014, _slw_t * -0.011) * _slw_n_speed;
-  let _slw_n1 = textureSample(t_normal, s_albedo, _slw_uv1).xyz * 2.0 - vec3<f32>(1.0);
-  let _slw_n2 = textureSample(t_normal, s_albedo, _slw_uv2).xyz * 2.0 - vec3<f32>(1.0);
-  let _slw_nf = textureSample(t_normal, s_albedo, _slw_uv_far).xyz * 2.0 - vec3<f32>(1.0);
+  let _slw_flow = slwFragmentVelocity(in.world_pos.xz, unpack2x16float(in.water_ids.w));
+  let _slw_flow_adv = _slw_flow * (_slw_t * 0.06);
+  let _slw_uv1 = (in.world_pos.xz - _slw_flow_adv) / _slw_near_tile + vec2<f32>(_slw_t * 0.045, _slw_t * -0.032) * _slw_n_speed;
+  let _slw_uv2 = (in.world_pos.xz - _slw_flow_adv) / (_slw_near_tile * 2.17) + vec2<f32>(_slw_t * -0.031, _slw_t * 0.041) * _slw_n_speed;
+  let _slw_uv_far = (in.world_pos.xz - _slw_flow_adv * 0.5) / _slw_far_tile + vec2<f32>(_slw_t * 0.014, _slw_t * -0.011) * _slw_n_speed;
+  let _slw_n1 = textureSample(waterNormalTexture, waterInfoSampler, _slw_uv1).xyz * 2.0 - vec3<f32>(1.0);
+  let _slw_n2 = textureSample(waterNormalTexture, waterInfoSampler, _slw_uv2).xyz * 2.0 - vec3<f32>(1.0);
+  let _slw_nf = textureSample(waterNormalTexture, waterInfoSampler, _slw_uv_far).xyz * 2.0 - vec3<f32>(1.0);
   let _slw_flatness = clamp(u_mat.extra[12].w, 0.0, 1.0);
-  let _slw_n_str = mix(u_mat.extra[5].z, u_mat.extra[5].w, _slw_far_blend) * (1.0 - _slw_flatness * 0.5) * smoothstep(0.0, 0.35, _slw_depth + 0.05);
+  let _slw_n_str = mix(u_mat.extra[5].z, u_mat.extra[5].w, _slw_far_blend) * (1.0 - _slw_flatness * 0.5) * smoothstep(0.0, 0.35, _slw_bathy_depth + 0.05);
   let _slw_rip_xy = mix((_slw_n1.xy + _slw_n2.xy) * 0.5, _slw_nf.xy, _slw_far_blend) * _slw_n_str;
-  let _slw_macro_n = select(-raw_n, raw_n, is_front);
-  let _slw_fluid_s = _slw_fluid(in.world_pos.xz);
-  let _slw_ocean_s = _slw_ocean(in.world_pos.xz) + _slw_ocean_detail(in.world_pos.xz);
+  let _slw_fluid_s = slwSampleFluidField(in.world_pos.xz);
+  let _slw_ocean_s = slwOceanSlope(in.world_pos.xz);
+  let _slw_orig_n = normalize(select(-raw_n, raw_n, is_front));
   n = normalize(vec3<f32>(
-    _slw_macro_n.x + _slw_rip_xy.x - _slw_fluid_s.z + _slw_ocean_s.x,
-    _slw_macro_n.y,
-    _slw_macro_n.z + _slw_rip_xy.y - _slw_fluid_s.w + _slw_ocean_s.y,
+    _slw_ps_wave_n.x + _slw_rip_xy.x - _slw_fluid_s.z + _slw_ocean_s.x,
+    _slw_ps_wave_n.y,
+    _slw_ps_wave_n.z + _slw_rip_xy.y - _slw_fluid_s.w + _slw_ocean_s.y,
   ));
 
   let _slw_ndotv = clamp(dot(n, _slw_v), 0.02, 1.0);
@@ -985,22 +1201,76 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
   let _slw_f0 = _slw_fr * _slw_fr;
   let _slw_fresnel = _slw_f0 + (1.0 - _slw_f0) * pow(1.0 - _slw_ndotv, 5.0);
 
-  // Grazing-angle slope-variance roughness anti-aliasing (UE5 / LEADR)
-  let _slw_base_rough = u_mat.extra[4].x;
-  let _slw_fres_rough = u_mat.extra[4].y;
-  let _slw_slope_aa = sqrt(clamp(in.water_meta.y * (1.0 - _slw_ndotv) * 0.35, 0.0, 0.09));
-  let _slw_water_rough = clamp(
-    mix(_slw_base_rough, max(_slw_base_rough, _slw_fres_rough), pow(1.0 - _slw_ndotv, 4.0)) + _slw_slope_aa,
-    0.03,
-    1.0,
+  let _slw_base_rough = mix(u_mat.extra[4].x, max(u_mat.extra[4].x, u_mat.extra[4].y), pow(1.0 - _slw_ndotv, 4.0));
+  let _slw_water_rough = clamp(waterRoughnessWithSlopeVariance(_slw_base_rough, _slw_ps_slope_var), 0.03, 1.0);
+
+  // Hardware opaque-depth reconstruction & strict above-water refraction rejection (single-layer-water.wgsl)
+  let _slw_near = max(u_view.ssr_proj_meta.x, 1e-4);
+  let _slw_far = max(u_view.ssr_proj_meta.y, _slw_near + 0.1);
+  let _slw_is_ortho = u_view.ssr_proj_meta.z > 0.5;
+  let _slw_surf_depth_m = kernel_ssr_linear_depth(clamp(in.pos.z, 1e-7, 1.0), _slw_near, _slw_far, _slw_is_ortho);
+  let _slw_has_depth_snap = u_mat.extra[0].z > 0.5;
+  let _slw_orig_sample = waterSceneSample(in.pos.xy);
+  let _slw_orig_hit = _slw_has_depth_snap && _slw_orig_sample.rawDepth > 0.0 && _slw_orig_sample.rawDepth < in.pos.z;
+  let _slw_orig_depth_m = select(
+    _slw_surf_depth_m + _slw_bathy_depth / max(_slw_ndotv, 0.18),
+    kernel_ssr_linear_depth(_slw_orig_sample.rawDepth, _slw_near, _slw_far, _slw_is_ortho),
+    _slw_orig_hit,
+  );
+  let _slw_thickness_m = max(0.0, _slw_orig_depth_m - _slw_surf_depth_m);
+
+  let _slw_right_row = vec3<f32>(u_view.view_proj[0].x, u_view.view_proj[1].x, u_view.view_proj[2].x);
+  let _slw_up_row = vec3<f32>(u_view.view_proj[0].y, u_view.view_proj[1].y, u_view.view_proj[2].y);
+  let _slw_proj_scale = vec2<f32>(max(length(_slw_right_row), 1e-4), max(length(_slw_up_row), 1e-4));
+  let _slw_n_delta = _slw_orig_n - n;
+  let _slw_iface = clamp((_slw_ior - 1.0) / (1.31 - 1.0), 0.0, 1.0);
+  let _slw_vp_off = vec2<f32>(
+    dot(_slw_n_delta, _slw_right_row / _slw_proj_scale.x),
+    dot(_slw_n_delta, _slw_up_row / _slw_proj_scale.y),
+  ) * (u_mat.extra[4].z - 1.0) * _slw_iface;
+  let _slw_bg_dim = max(vec2<f32>(textureDimensions(t_scene_backdrop)), vec2<f32>(1.0));
+  let _slw_buf_off = _slw_vp_off * _slw_bg_dim * vec2<f32>(0.00023, -0.00023) * _slw_proj_scale * _slw_bg_dim;
+  let _slw_refr_bias = u_mat.extra[6].y;
+  let _slw_bias_range = clamp(abs(_slw_refr_bias) * 0.005, 0.0, 0.50);
+  let _slw_bias_fade = clamp(_slw_thickness_m / max(0.01, _slw_bias_range) - _slw_refr_bias, 0.0, 1.0);
+  let _slw_shallow_fade = clamp(_slw_thickness_m / 0.30, 0.0, 1.0);
+  let _slw_offset_px = 4.0 * _slw_buf_off * _slw_bias_fade * _slw_shallow_fade;
+
+  var _slw_behind = _slw_orig_sample;
+  if (_slw_has_depth_snap) {
+    _slw_behind = waterRefractedSceneSample(
+      _slw_orig_sample,
+      in.pos.xyz,
+      vec2<f32>(_slw_dz_dx, _slw_dz_dy),
+      _slw_offset_px,
+    );
+  } else {
+    let _slw_fb_uv = clamp((in.pos.xy + _slw_offset_px) / _slw_bg_dim, vec2<f32>(0.001), vec2<f32>(0.999));
+    _slw_behind.color = textureSampleLevel(t_scene_backdrop, s_env_cube, _slw_fb_uv, 0.0).rgb;
+  }
+
+  let _slw_behind_hit = _slw_has_depth_snap && _slw_behind.rawDepth > 0.0 && _slw_behind.rawDepth < in.pos.z;
+  let _slw_behind_h = u_view.inv_view_proj * vec4<f32>(_slw_behind.uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), max(_slw_behind.rawDepth, 1e-6), 1.0);
+  let _slw_behind_world = _slw_behind_h.xyz / select(1.0, _slw_behind_h.w, abs(_slw_behind_h.w) > 1e-7);
+  let _slw_behind_depth_m = select(
+    _slw_surf_depth_m + _slw_bathy_depth / max(_slw_ndotv, 0.18),
+    kernel_ssr_linear_depth(_slw_behind.rawDepth, _slw_near, _slw_far, _slw_is_ortho),
+    _slw_behind_hit,
+  );
+  let _slw_max_opt = max(u_mat.extra[3].w, 1.0);
+  let _slw_dist_m = clamp(max(0.0, _slw_behind_depth_m - _slw_surf_depth_m), 0.0, _slw_max_opt);
+  let _slw_light_dist_m = clamp(
+    select(_slw_bathy_depth, max(0.0, in.world_pos.y - _slw_behind_world.y), _slw_behind_hit),
+    0.0,
+    _slw_max_opt,
   );
 
-  // Porous cellular shoreline + Jacobian crest foam (aligned to water-surface.wgsl & EngineContent.water.materials)
+  // Porous shoreline + scene-depth contact + Gerstner Jacobian crest foam
   let _slw_foam_tile = max(u_mat.extra[6].x, 1.0);
   let _slw_fuv1 = in.world_pos.xz / _slw_foam_tile + vec2<f32>(_slw_t * 0.018, _slw_t * -0.014);
   let _slw_fuv2 = in.world_pos.xz / (_slw_foam_tile * 0.53) + vec2<f32>(_slw_t * -0.012, _slw_t * 0.016);
-  let _slw_f_tex1 = textureSample(t_albedo, s_albedo, _slw_fuv1).r;
-  let _slw_f_tex2 = textureSample(t_albedo, s_albedo, _slw_fuv2).r;
+  let _slw_f_tex1 = textureSample(waterFoamTexture, waterInfoSampler, _slw_fuv1).r;
+  let _slw_f_tex2 = textureSample(waterFoamTexture, waterInfoSampler, _slw_fuv2).r;
   let _slw_porous_raw = clamp(_slw_f_tex1 * 0.62 + _slw_f_tex2 * 0.52, 0.0, 1.0);
   let _slw_foam_pow = u_mat.extra[11].x;
   let _slw_foam_boost = u_mat.extra[11].y;
@@ -1010,51 +1280,40 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
 
   let _slw_shore_width = max(u_mat.extra[10].y, 0.05);
   let _slw_shore_amount = u_mat.extra[10].x * u_mat.extra[6].z;
-  let _slw_shore_mask = select(
-    0.0,
-    clamp((1.0 - smoothstep(0.0, _slw_shore_width, _slw_depth)) * _slw_shore_amount, 0.0, 1.0),
-    u_mat.extra[8].z > 0.0,
-  );
+  let _slw_bathy_shore = select(0.0, (1.0 - smoothstep(0.0, _slw_shore_width, _slw_bathy_depth)) * _slw_shore_amount, _slw_has_shore_bed);
+  let _slw_depth_shore = select(0.0, (1.0 - smoothstep(0.0, _slw_shore_width, _slw_dist_m)) * _slw_shore_amount, _slw_behind_hit && is_front);
+  let _slw_shore_mask = clamp(max(_slw_bathy_shore, _slw_depth_shore), 0.0, 1.0);
   let _slw_crest_min = u_mat.extra[7].y;
   let _slw_crest_rng = max(u_mat.extra[7].z, 0.05);
-  let _slw_crest_mask = smoothstep(_slw_crest_min, _slw_crest_min + _slw_crest_rng, in.water_meta.x) * u_mat.extra[7].x * u_mat.extra[6].z;
+  let _slw_crest_mask = smoothstep(_slw_crest_min, _slw_crest_min + _slw_crest_rng, _slw_ps_comp) * u_mat.extra[7].x * u_mat.extra[6].z;
   let _slw_foam_drive = clamp(
-    max(max(max(_slw_shore_mask, _slw_crest_mask), _slw_fluid_s.y), _slw_ocean_foam(in.world_pos.xz)),
+    max(max(max(_slw_shore_mask, _slw_crest_mask), _slw_fluid_s.y), slwOceanFoam(in.world_pos.xz)),
     0.0,
     1.0,
   );
   let _slw_height_lerp = clamp(_slw_porous - 1.0 + 2.0 * _slw_foam_drive + _slw_foam_bias * 0.12, 0.0, 1.0);
   let _slw_foam_cov = clamp(pow(_slw_height_lerp, _slw_foam_contrast) * _slw_foam_drive, 0.0, 0.92) * _slw_meniscus;
 
-  let _slw_fn_raw = textureSample(t_emissive, s_albedo, _slw_fuv1 * 1.5).xyz * 2.0 - vec3<f32>(1.0);
+  let _slw_fn_raw = textureSample(waterNormalTexture, waterInfoSampler, _slw_fuv1 * 1.5).xyz * 2.0 - vec3<f32>(1.0);
   n = normalize(mix(n, normalize(vec3<f32>(n.x + _slw_fn_raw.x * 0.35, n.y, n.z + _slw_fn_raw.y * 0.35)), _slw_foam_cov));
   roughness = clamp(mix(_slw_water_rough, u_mat.extra[6].w, _slw_foam_cov), 0.045, 1.0);
   metallic = 0.0;
 
-  // UE5 SingleLayerWaterShading.ush Beer-Lambert optical path + screen-space refraction
-  let _slw_max_opt = max(u_mat.extra[3].w, 1.0);
-  let _slw_d_view = min(_slw_max_opt, _slw_depth / max(_slw_ndotv, 0.18));
-  let _slw_d_sun = min(_slw_max_opt, _slw_depth * 0.85);
+  // Authoritative UE5 Single-Layer Water Beer-Lambert dual view & light path transmittance (single-layer-water.wgsl)
   let _slw_sigma_s = max(u_mat.extra[2].xyz, vec3<f32>(0.0));
   let _slw_sigma_t = max(u_mat.extra[1].xyz, vec3<f32>(0.0)) + _slw_sigma_s;
-  let _slw_trans_v = exp(-_slw_sigma_t * _slw_d_view);
-  let _slw_trans_l = exp(-_slw_sigma_t * _slw_d_sun);
+  let _slw_trans_v = exp(-_slw_sigma_t * _slw_dist_m);
+  let _slw_trans_l = exp(-_slw_sigma_t * _slw_light_dist_m);
   let _slw_scatter_int = clamp(
-    _slw_sigma_s * (vec3<f32>(1.0) - _slw_trans_v) / max(_slw_sigma_t, vec3<f32>(1e-4)),
+    _slw_sigma_s * (vec3<f32>(1.0) - _slw_trans_v) / max(_slw_sigma_t, vec3<f32>(0.001)),
     vec3<f32>(0.0),
     vec3<f32>(1.0),
   );
   let _slw_phase_g = clamp(u_mat.extra[1].w, -0.95, 0.95);
-  let _slw_col_scale = mix(vec3<f32>(1.0), max(u_mat.extra[3].xyz, vec3<f32>(0.0)), clamp(_slw_depth * 1.5, 0.0, 1.0));
+  let _slw_col_scale = mix(vec3<f32>(1.0), max(u_mat.extra[3].xyz, vec3<f32>(0.0)), clamp(_slw_dist_m * 2.0, 0.0, 1.0));
 
-  let _slw_bg_dim = max(vec2<f32>(textureDimensions(t_scene_backdrop)), vec2<f32>(1.0, 1.0));
-  let _slw_bg_uv = clamp(in.pos.xy / _slw_bg_dim, vec2<f32>(0.001), vec2<f32>(0.999));
-  let _slw_refr_str = (u_mat.extra[4].z - 1.0) * smoothstep(0.0, 0.45, _slw_depth);
-  let _slw_n_delta = n - vec3<f32>(0.0, 1.0, 0.0);
-  let _slw_refr_uv = clamp(_slw_bg_uv + _slw_n_delta.xz * 0.12 * _slw_refr_str, vec2<f32>(0.001), vec2<f32>(0.999));
-  let _slw_bg_rgb = textureSampleLevel(t_scene_backdrop, s_env_cube, _slw_refr_uv, 0.0).rgb;
   let _slw_inv_exp = 1.0 / max(u_view.camera_pos_exposure.w, 1e-4);
-  let _slw_transmitted = _slw_bg_rgb * _slw_bed_vis * _slw_inv_exp * _slw_trans_v * _slw_trans_l * _slw_col_scale * (1.0 - _slw_fresnel) * (1.0 - _slw_foam_cov);
+  let _slw_transmitted = _slw_behind.color * _slw_bed_vis * _slw_inv_exp * _slw_trans_v * _slw_trans_l * _slw_col_scale * (1.0 - _slw_fresnel) * (1.0 - _slw_foam_cov);
   let _slw_no_ibl = select(0.0, 1.0, u_view.env_meta.x <= 0.0);
   let _slw_sky_i = max(u_view.sky_color_intensity.w, 0.0) * _slw_no_ibl;
   let _slw_refl_dir = reflect(-_slw_v, n);
@@ -1063,42 +1322,176 @@ fn _slw_far_wave_weight(local_xz: vec2<f32>) -> f32 {
     u_view.sky_color_intensity.rgb,
     smoothstep(-0.08, 0.45, _slw_refl_dir.y),
   ) * _slw_sky_i * _slw_fresnel * (1.0 - _slw_foam_cov);
-  let _slw_sky_scat = _slw_scatter_int * (u_view.sky_color_intensity.rgb * _slw_sky_i * 0.42) * (1.0 - _slw_fresnel) * (1.0 - _slw_foam_cov);
+  let _slw_sky_scat = _slw_scatter_int * (u_view.sky_color_intensity.rgb * _slw_sky_i * 0.25) * (1.0 - _slw_fresnel) * (1.0 - _slw_foam_cov);
 
   let _slw_albedo = max(u_mat.extra[13].xyz, vec3<f32>(0.0));
   let _slw_foam_emissive = max(u_mat.extra[12].xyz, vec3<f32>(0.0)) * _slw_foam_cov * 0.15;
-  base = vec3<f32>(0.93, 0.96, 0.99) * _slw_foam_cov + _slw_albedo * (1.0 - _slw_foam_cov) * 0.02;
-  emissive = _slw_transmitted + _slw_sky_refl + _slw_sky_scat + _slw_foam_emissive;
-  alpha = _slw_meniscus;
+  base = (vec3<f32>(0.93, 0.96, 0.99) * _slw_foam_cov + _slw_albedo * (1.0 - _slw_foam_cov) * 0.02) * _slw_vis_mask;
+  emissive = (_slw_transmitted + _slw_sky_refl + _slw_sky_scat + _slw_foam_emissive) * _slw_vis_mask;
+  alpha = clamp(_slw_meniscus * in.water_meta.w * _slw_vis_mask, 0.0, 1.0);
 `;
 
   const fsSpecularOverrideWgsl = /* wgsl */ `  f0_dielectric = vec3<f32>(_slw_f0);
   spec_f90 = 1.0;
   f0 = mix(f0_dielectric, vec3<f32>(0.04), _slw_foam_cov);`;
 
-  // UE5 Schlick phase single-scattering + subsurface wave-crest forward scatter
+  // Authoritative Schlick phase single-scattering (`single-layer-water.wgsl:441-447`) + crest forward scatter
   const fsDirectLightingDeltaWgsl = /* wgsl */ `      let _slw_refr = refract(-v, n, 1.0 / _slw_ior);
       let _slw_k = 1.55 * _slw_phase_g - 0.55 * _slw_phase_g * _slw_phase_g * _slw_phase_g;
       let _slw_cos = dot(l, _slw_refr);
       let _slw_den = max(1.0 + _slw_k * _slw_cos, 1e-4);
-      let _slw_ph = select(0.0, (1.0 - _slw_k * _slw_k) / (4.0 * PI * _slw_den * _slw_den), dot(_slw_refr, _slw_refr) > 0.0);
+      let _slw_ph = select(0.0, (1.0 - _slw_k * _slw_k) / (12.5663706144 * _slw_den * _slw_den), dot(_slw_refr, _slw_refr) > 0.0);
       let _slw_crest_sss = max(0.0, in.water_meta.z) * pow(clamp(dot(v, -l + n * 0.65), 0.0, 1.0), 3.0) * _slw_sigma_s * 2.2;
       direct = direct + (_slw_scatter_int * _slw_ph + _slw_crest_sss) * radiance * (1.0 - _slw_fresnel) * (1.0 - _slw_foam_cov);`;
 
   const fsIndirectLightingWgsl = /* wgsl */ `    indirect_diffuse = indirect_diffuse + _slw_scatter_int * (env_irr_out * 0.25) * (1.0 - _slw_fresnel) * (1.0 - _slw_foam_cov);`;
 
-  return buildKernel4BglCustomSurfaceWgsl({
+  let wgsl = buildKernel4BglCustomSurfaceWgsl({
     skinned: false,
+    forwardExtras: options.forwardExtras !== false,
     extraVec4Count: WATER_SLW_EXTRA_VEC4_COUNT,
-    extraGroup1BindingsWgsl:
-      '@group(1) @binding(7) var t_water_bathy: texture_2d<f32>;\n@group(1) @binding(8) var t_water_fluid: texture_2d<f32>;\n@group(1) @binding(9) var t_water_ocean: texture_2d<f32>;\n@group(1) @binding(10) var t_water_ocean_foam: texture_2d<f32>;\n@group(1) @binding(11) var t_water_ocean_detail: texture_2d<f32>;',
+    customGroup1BindingsWgsl: buildGroup1DeclarationsWgsl(compactFallback),
     helperWgsl,
     vsDeformWgsl,
-    extraVaryings: [{ name: 'water_meta', type: 'vec4<f32>' }],
+    extraVaryings: [
+      { name: 'water_meta', type: 'vec4<f32>' },
+      { name: 'water_orig', type: 'vec4<f32>' },
+      { name: 'water_curr_clip', type: 'vec4<f32>' },
+      { name: 'water_prev_clip', type: 'vec4<f32>' },
+      { name: 'water_ids', type: 'vec4<u32>', interpolate: 'flat' },
+    ],
     vsExtraVaryingsWgsl,
     fsSurfaceWgsl,
     fsSpecularOverrideWgsl,
     fsDirectLightingDeltaWgsl,
     fsIndirectLightingWgsl,
   });
+
+  for (const [needle, replacement] of STRIP_STANDARD_PBR_READS) {
+    if (!wgsl.includes(needle)) {
+      throw new Error(`SLW 4-BGL shader missing expected PBR template line: ${needle}`);
+    }
+    wgsl = wgsl.replace(needle, replacement);
+  }
+
+  // Forward SLW is always alpha-blended with depthWriteEnabled=false. Replacing template
+  // discard statements with zeroed alpha avoids Tint's full-module DemoteToHelper transform
+  // across the 5k-line PBR body (which crashes Apple AGXMetalG16X on Chromium WebGPU).
+  wgsl = wgsl.replaceAll('{ discard; }', '{}').replace(/\bdiscard\s*;/g, 'alpha = 0.0;');
+
+  if (motionOutput !== 'none') {
+    wgsl = injectForwardMotionOutput(wgsl, motionOutput);
+  } else {
+    const fsRet = '  return vec4<f32>(lit_out, direct_out.a);';
+    if (!wgsl.includes(fsRet)) {
+      throw new Error('SLW 4-BGL shader missing expected final return');
+    }
+    wgsl = wgsl.replace(
+      fsRet,
+      '  let _slw_keep_mask = select(0.0, 1.0, direct_out.a > 1e-5);\n  return vec4<f32>(lit_out * _slw_keep_mask, direct_out.a * _slw_keep_mask);',
+    );
+  }
+  return wgsl;
+}
+
+function injectForwardMotionOutput(wgsl: string, mode: 'velocity' | 'temporal'): string {
+  const fsHeader =
+    '@fragment\nfn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {';
+  const fsReturn = '  return vec4<f32>(lit_out, direct_out.a);';
+  if (!wgsl.includes(fsHeader) || !wgsl.includes(fsReturn)) {
+    throw new Error('SLW Forward motion shader failed to match fs_main signature');
+  }
+  if (mode === 'velocity') {
+    const outStruct = `struct WaterForwardVelocityOut {
+  @location(0) color: vec4<f32>,
+  @location(1) velocity: u32,
+};`;
+    const ret = `  let _slw_keep_mask = select(0.0, 1.0, direct_out.a > 1e-5);
+  let _slw_vel = select(0u, encodeSceneVelocity(sceneTemporalUv(in.water_curr_clip) - sceneTemporalUv(in.water_prev_clip)), direct_out.a > 1e-4);
+  return WaterForwardVelocityOut(vec4<f32>(lit_out * _slw_keep_mask, direct_out.a * _slw_keep_mask), _slw_vel);`;
+    return wgsl
+      .replace(
+        fsHeader,
+        `${outStruct}\n@fragment\nfn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> WaterForwardVelocityOut {`,
+      )
+      .replace(fsReturn, ret);
+  }
+  const outStruct = `struct WaterForwardTemporalOut {
+  @location(0) color: vec4<f32>,
+  @location(1) temporal: vec4<f32>,
+};`;
+  const ret = `  let _slw_keep_mask = select(0.0, 1.0, direct_out.a > 1e-5);
+  let _slw_reactive = clamp(1.0 - direct_out.a, 0.05, 0.85) * _slw_keep_mask;
+  let _slw_temp = select(vec4<f32>(0.0), packSceneTemporalV1(in.water_curr_clip, in.water_prev_clip, u_view.ssr_proj_meta, _slw_reactive), direct_out.a > 1e-4);
+  return WaterForwardTemporalOut(vec4<f32>(lit_out * _slw_keep_mask, direct_out.a * _slw_keep_mask), _slw_temp);`;
+  return wgsl
+    .replace(
+      fsHeader,
+      `${outStruct}\n@fragment\nfn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> WaterForwardTemporalOut {`,
+    )
+    .replace(fsReturn, ret);
+}
+
+/**
+ * Builds the Deferred Single-Layer Water GBuffer surface shader consuming `@forgeax/engine-shader`
+ * `SINGLE_LAYER_WATER_GBUFFER_KERNEL_WGSL` (`COMPACT_SINGLE_LAYER_WATER = 10u` and Full bit-20
+ * `STANDARD_GBUFFER_SINGLE_LAYER_WATER_BIT`), with optional surface motion-vector / temporal MRT.
+ */
+export function buildWaterSlwDeferredGbufferShader(
+  compact: boolean,
+  options?: {
+    readonly ssrAdmitted?: boolean | undefined;
+    readonly motionOutput?: WaterSlwMotionOutputMode | undefined;
+    readonly compactFallback?: boolean | undefined;
+  },
+): string {
+  const baseWgsl = buildWaterSlw4BglShader({ compactFallback: options?.compactFallback });
+  const motion = options?.motionOutput ?? 'none';
+  const ssrFlagExpr =
+    options?.ssrAdmitted === true
+      ? 'COMPACT_WATER_FLAG_REFLECTIONS | COMPACT_WATER_FLAG_SSR'
+      : 'COMPACT_WATER_FLAG_REFLECTIONS';
+  const gbufAType = compact ? 'u32' : 'vec2<u32>';
+  const motionField =
+    motion === 'velocity'
+      ? '\n  @location(3) velocity: u32,'
+      : motion === 'temporal'
+        ? '\n  @location(3) temporal: vec4<f32>,'
+        : '';
+  const outStruct = `
+struct WaterDeferredSlwOutput {
+  @location(0) color: vec4<f32>,
+  @location(1) gbufferA: ${gbufAType},
+  @location(2) gbufferB: u32,${motionField}
+};`;
+
+  const motionArg =
+    motion === 'velocity'
+      ? ', encodeSceneVelocity(sceneTemporalUv(in.water_curr_clip) - sceneTemporalUv(in.water_prev_clip))'
+      : motion === 'temporal'
+        ? ', packSceneTemporalV1(in.water_curr_clip, in.water_prev_clip, u_view.ssr_proj_meta, clamp(length(_slw_n_delta) * 4.0, 0.0, 1.0))'
+        : '';
+
+  const returnBlock = compact
+    ? `  let _slw_gb_flags = ${ssrFlagExpr};
+  let _slw_gb = encodeCompactWaterGBuffer(n, alpha, _slw_f0, roughness, _slw_gb_flags);
+  return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb.x, _slw_gb.y${motionArg});`
+    : `  let _slw_gb_flags = ${ssrFlagExpr};
+  let _slw_gb_a = encodeFullWaterGBufferNormal(n, roughness, alpha, _slw_gb_flags);
+  let _slw_gb_b = encodeFullWaterGBufferSpecular(_slw_f0, alpha);
+  return WaterDeferredSlwOutput(vec4<f32>(lit_out, direct_out.a), _slw_gb_a, _slw_gb_b${motionArg});`;
+
+  const fsHeaderTarget =
+    '@fragment\nfn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {';
+  const fsReturnTarget =
+    '  let _slw_keep_mask = select(0.0, 1.0, direct_out.a > 1e-5);\n  return vec4<f32>(lit_out * _slw_keep_mask, direct_out.a * _slw_keep_mask);';
+  if (!baseWgsl.includes(fsHeaderTarget) || !baseWgsl.includes(fsReturnTarget)) {
+    throw new Error('SLW Deferred GBuffer shader failed to match fs_main signature in base WGSL');
+  }
+  return baseWgsl
+    .replace(
+      fsHeaderTarget,
+      `${SINGLE_LAYER_WATER_GBUFFER_KERNEL_WGSL}\n${outStruct}\n@fragment\nfn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> WaterDeferredSlwOutput {`,
+    )
+    .replace(fsReturnTarget, returnBlock);
 }

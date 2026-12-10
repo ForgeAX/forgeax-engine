@@ -260,7 +260,14 @@ try {
     const frameOwners = await page.evaluate(() => window.deformTrace.passes);
     const stream = Object.keys(frameOwners['standard-forward-opaque'] ?? {});
     assert.equal(stream.length, 1, 'one visible flag stream ' + JSON.stringify(frameOwners));
-    for (const pass of ['standard-shadow-depth'])
+    const shadowPasses = Object.keys(frameOwners).filter(
+      (pass) => pass === 'standard-shadow-depth' || pass.startsWith('standard-shadow-csm-'),
+    );
+    assert(
+      shadowPasses.length >= 1,
+      'at least one directional shadow pass recorded ' + JSON.stringify(frameOwners),
+    );
+    for (const pass of shadowPasses)
       assert.deepEqual(
         Object.keys(frameOwners[pass] ?? {}),
         stream,

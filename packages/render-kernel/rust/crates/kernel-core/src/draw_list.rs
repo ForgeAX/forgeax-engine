@@ -6,12 +6,14 @@ use crate::arena::FrameBumpArena;
 use crate::cull::CullRecord;
 use crate::handles::INVALID_HANDLE;
 use crate::planner::{
-    cmd_header, PHYS_DRAW, PHYS_DRAW_INDEXED, PHYS_DRAW_OCCLUDED, PHYS_SET_ROWS_SOURCE, PHYS_SET_BIND_GROUP, PHYS_SET_IB, PHYS_SET_PSO,
-    PHYS_SET_VB,
+    cmd_header, PHYS_DRAW, PHYS_DRAW_INDEXED, PHYS_DRAW_OCCLUDED, PHYS_SET_BIND_GROUP, PHYS_SET_IB,
+    PHYS_SET_PSO, PHYS_SET_ROWS_SOURCE, PHYS_SET_STENCIL_REF, PHYS_SET_VB,
 };
 use crate::pso::{
-    PsoKey, PsoStatus, PsoTable, BGL_SLOT_MATERIAL, BGL_SLOT_VIEW, LAYOUT_FAMILY_SCENE_4BGL,
-    PASS_TAG_FORWARD_OPAQUE,
+    unpack_render_state_stencil_ref, PsoKey, PsoStatus, PsoTable, BGL_SLOT_MATERIAL, BGL_SLOT_VIEW,
+    LAYOUT_FAMILY_SCENE_4BGL, PASS_TAG_SHADOW_DEPTH, RENDER_STATE_DEPTH_COMPARE_MASK,
+    RENDER_STATE_DEPTH_EQUAL, RENDER_STATE_DEPTH_GREATER_EQUAL, RENDER_STATE_DEPTH_WRITE,
+    RENDER_STATE_PLANNER_METADATA_MASK, RENDER_STATE_SEEDED_EQUAL,
 };
 use crate::scene::{
     RetainedRenderScene, BATCH_INSTANCE_BIT, OBJ_FLAG_CAST_SHADOW, OBJ_FLAG_GPU_DRIVEN,
@@ -22,6 +24,79 @@ pub const SORT_NONE: u8 = 0;
 pub const SORT_FRONT_TO_BACK: u8 = 1;
 pub const SORT_BACK_TO_FRONT: u8 = 2;
 pub const SORT_MATERIAL_PSO: u8 = 3;
+
+/// Pre-deletion `TransparentSortConfig` mode constants (`9f09ae2490~1:transparent-sort-config.ts`).
+pub const TRANSPARENT_SORT_MODE_LAYER_Z: u8 = 0;
+pub const TRANSPARENT_SORT_MODE_LAYER_Y: u8 = 1;
+pub const TRANSPARENT_SORT_MODE_LAYER_YZ: u8 = 2;
+pub const TRANSPARENT_SORT_MODE_DISTANCE: u8 = 3;
+
+const SORT_CONFIG_MODE_MASK: u32 = 0x7;
+const SORT_CONFIG_HAS_YZ_ALPHA: u32 = 1 << 3;
+/// When set in `sort_config_bits` (or in any layered 2D mode `layer-z`/`layer-y`/`layer-yz`),
+/// `entity_orders[row]` (`RenderOrder` / sorting layer) takes strict precedence over depth / sort value.
+/// Legacy callers passing `sort_config_bits = 0` (which populate `entityOrder` with arbitrary entity IDs)
+/// keep distance-first ordering with `entity_orders` as the equal-depth tie-breaker.
+pub const SORT_CONFIG_ENTITY_ORDER_FIRST: u32 = 1 << 4;
+const SORT_CONFIG_YZ_ALPHA_SCALE: f32 = 1024.0;
+
+/// Encodes `(mode, yz_alpha)` into the FXK1 `SceneDelta` header `sort_config_bits` word,
+/// enabling `SORT_CONFIG_ENTITY_ORDER_FIRST` so ECS `RenderOrder` overrides depth / sort value.
+/// Note: `0` is reserved as the legacy default (`TRANSPARENT_SORT_MODE_DISTANCE`, `yz_alpha = 1.0`,
+/// depth-before-entity-id tie-breaker) so existing 3D scenes passing `sortConfigBits = 0` preserve
+/// back-to-front distance sorting.
+#[inline]
+pub fn pack_transparent_sort_config_bits(mode: u8, yz_alpha: f32) -> u32 {
+    pack_transparent_sort_config_bits_ex(mode, yz_alpha, true)
+}
+
+/// Encodes `(mode, yz_alpha, entity_order_first)` into the FXK1 `sort_config_bits` word.
+#[inline]
+pub fn pack_transparent_sort_config_bits_ex(
+    mode: u8,
+    yz_alpha: f32,
+    entity_order_first: bool,
+) -> u32 {
+    let code: u32 = match mode {
+        TRANSPARENT_SORT_MODE_LAYER_Z => 1,
+        TRANSPARENT_SORT_MODE_LAYER_Y => 2,
+        TRANSPARENT_SORT_MODE_LAYER_YZ => 3,
+        TRANSPARENT_SORT_MODE_DISTANCE => 4,
+        _ => 0,
+    };
+    let alpha = if yz_alpha.is_finite() {
+        yz_alpha.clamp(-31.999, 31.999)
+    } else {
+        1.0
+    };
+    let q = (alpha * SORT_CONFIG_YZ_ALPHA_SCALE).round() as i16 as u16;
+    let order_bit = if entity_order_first || mode != TRANSPARENT_SORT_MODE_DISTANCE {
+        SORT_CONFIG_ENTITY_ORDER_FIRST
+    } else {
+        0
+    };
+    code | SORT_CONFIG_HAS_YZ_ALPHA | order_bit | ((q as u32) << 16)
+}
+
+/// Decodes FXK1 `sort_config_bits` into `(TRANSPARENT_SORT_MODE_*, yz_alpha, entity_order_first)`.
+#[inline]
+pub fn decode_transparent_sort_config(sort_config_bits: u32) -> (u8, f32, bool) {
+    let mode = match sort_config_bits & SORT_CONFIG_MODE_MASK {
+        1 => TRANSPARENT_SORT_MODE_LAYER_Z,
+        2 => TRANSPARENT_SORT_MODE_LAYER_Y,
+        3 => TRANSPARENT_SORT_MODE_LAYER_YZ,
+        0 | 4 => TRANSPARENT_SORT_MODE_DISTANCE,
+        _ => TRANSPARENT_SORT_MODE_DISTANCE,
+    };
+    let yz_alpha = if (sort_config_bits & SORT_CONFIG_HAS_YZ_ALPHA) != 0 {
+        ((sort_config_bits >> 16) as u16 as i16) as f32 / SORT_CONFIG_YZ_ALPHA_SCALE
+    } else {
+        1.0
+    };
+    let entity_order_first = (sort_config_bits & SORT_CONFIG_ENTITY_ORDER_FIRST) != 0
+        || mode != TRANSPARENT_SORT_MODE_DISTANCE;
+    (mode, yz_alpha, entity_order_first)
+}
 
 pub const DRAW_FLAG_INSTANCING: u16 = 1 << 0;
 pub const DRAW_FLAG_GPU_DRIVEN: u16 = 1 << 1;
@@ -34,6 +109,39 @@ pub const DRAW_FLAG_OCCLUSION_CANDIDATES: u16 = 1 << 6;
 /// With `DRAW_FLAG_OCCLUSION_CANDIDATES`: the list's indexed single-object draws are emitted as
 /// `PHYS_DRAW_OCCLUDED`, whose instance counts a GPU pass fills in.
 pub const DRAW_FLAG_OCCLUSION_INDIRECT: u16 = 1 << 7;
+/// Depth buffer is already prepass-seeded: disables depth writes for depth-writing materials,
+/// promotes EZPMM (`RENDER_STATE_SEEDED_EQUAL`) materials to `RENDER_STATE_DEPTH_EQUAL`, and
+/// preserves non-`Always` compare modes.
+pub const DRAW_FLAG_SEEDED_DEPTH: u16 = 1 << 8;
+
+/// Computes the effective PSO `render_state_bits` for a material in a draw list.
+/// Always strips planner-only metadata (`RENDER_STATE_SEEDED_EQUAL`, stencil reference bits)
+/// so PSO cache slots never split on EZPMM eligibility or per-material stencil references.
+#[inline]
+pub const fn resolve_effective_render_state_bits(
+    render_state_bits: u32,
+    draw_flags: u16,
+    pass_tag: u8,
+) -> u32 {
+    let mut bits = render_state_bits;
+    if (draw_flags & DRAW_FLAG_SEEDED_DEPTH) != 0 && (bits & RENDER_STATE_DEPTH_WRITE) != 0 {
+        let cmp = ((bits >> 1) & 0x3) | (((bits >> 7) & 0x1) << 2);
+        if cmp != 3 {
+            if (bits & RENDER_STATE_SEEDED_EQUAL) != 0 {
+                bits = (bits & !(RENDER_STATE_DEPTH_WRITE | RENDER_STATE_DEPTH_COMPARE_MASK))
+                    | RENDER_STATE_DEPTH_EQUAL;
+            } else {
+                let was_legacy_write_only =
+                    (bits & !RENDER_STATE_PLANNER_METADATA_MASK) == RENDER_STATE_DEPTH_WRITE;
+                bits &= !RENDER_STATE_DEPTH_WRITE;
+                if was_legacy_write_only && pass_tag != PASS_TAG_SHADOW_DEPTH {
+                    bits |= RENDER_STATE_DEPTH_GREATER_EQUAL;
+                }
+            }
+        }
+    }
+    bits & !RENDER_STATE_PLANNER_METADATA_MASK
+}
 
 /// Sentinel in `OcclusionDraws::slot_draw`: the slot belongs to no occluded draw.
 pub const OCCLUSION_SLOT_NO_DRAW: u32 = u32::MAX;
@@ -86,14 +194,18 @@ pub struct DrawListStats {
 
 #[derive(Clone, Copy)]
 pub(crate) struct DrawItem {
-    sort_queue: u16,
-    sort_key: u64,
+    sort_band: u32,
+    sort_primary: u64,
+    sort_secondary: u64,
+    sort_tertiary: u64,
     row: u32,
     pso_slot: u32,
     pso_key: PsoKey,
     mesh_id: u32,
     material_id: u32,
     layout_family_id: u16,
+    /// Per-material stencil reference (`0..=255`), or `u16::MAX` to inherit pass stencil ref.
+    stencil_ref: u16,
     first_index: u32,
     index_count: u32,
     base_vertex: i32,
@@ -102,6 +214,49 @@ pub(crate) struct DrawItem {
     is_uint32_index: bool,
     batch_count: u32,
     batch_offset: u32,
+}
+
+/// Order-preserving IEEE-754 f32 -> u32 bijection for ascending total-order sorting.
+#[inline]
+fn f32_to_sortable_u32(v: f32) -> u32 {
+    let clean = if !v.is_finite() || v == 0.0 { 0.0f32 } else { v };
+    let bits = clean.to_bits();
+    let mask = (((bits as i32) >> 31) as u32) | 0x8000_0000;
+    bits ^ mask
+}
+
+/// Foot-Y coordinate used by 2D/isometric `layer-y` and `layer-yz` transparent sorting.
+/// Uses the world AABB bottom when non-degenerate (preserving arbitrary sprite pivots),
+/// falling back to `posY - 0.5 * sizeY` (matching default `pivot.y = 0.5`).
+#[inline]
+fn object_foot_y(scene: &RetainedRenderScene, row: usize) -> f32 {
+    let wmin = scene.world_aabb_min[row];
+    let wmax = scene.world_aabb_max[row];
+    if wmin[1].is_finite() && wmax[1].is_finite() && wmax[1] > wmin[1] {
+        return wmin[1];
+    }
+    let t = &scene.transforms[row];
+    let size_y = (t[4] * t[4] + t[5] * t[5] + t[6] * t[6]).sqrt();
+    t[13] - 0.5 * size_y
+}
+
+/// Evaluates the ascending transparent sort value matching `9f09ae2490~1:transparent-dispatch.ts`.
+#[inline]
+fn object_transparent_sort_value(
+    scene: &RetainedRenderScene,
+    row: usize,
+    camera_pos: [f32; 3],
+    mode: u8,
+    yz_alpha: f32,
+) -> f32 {
+    match mode {
+        TRANSPARENT_SORT_MODE_LAYER_Z => scene.transforms[row][14],
+        TRANSPARENT_SORT_MODE_LAYER_Y => -object_foot_y(scene, row),
+        TRANSPARENT_SORT_MODE_LAYER_YZ => {
+            object_foot_y(scene, row) + yz_alpha * scene.transforms[row][14]
+        }
+        _ => -object_sort_dist_sq(scene, row, camera_pos, false),
+    }
 }
 
 #[inline]
@@ -199,11 +354,14 @@ pub(crate) fn emit_draw_renderers(
     let mut cached_pso_key = PsoKey { lo: 0, hi: 0 };
     let mut cached_pso_ready = false;
     let mut cached_layout_family = 0u16;
+    let mut cached_stencil_ref = u16::MAX;
     let mut cached_submesh = (0u32, 0u32, 0i32, 0u32, 0u32, false);
 
     let has_batches = !scene.instance_batches.is_empty();
+    let (transparent_sort_mode, transparent_yz_alpha, transparent_entity_order_first) =
+        decode_transparent_sort_config(scene.sort_config_bits);
     let mut is_sorted = true;
-    let mut prev_sort_tuple = (0u16, 0u64);
+    let mut prev_sort_tuple = (0u32, 0u64, 0u64, 0u64);
 
     for idx in visible_start..visible_end {
         let row = arena.u32_words[idx] as usize;
@@ -235,167 +393,178 @@ pub(crate) fn emit_draw_renderers(
                 0
             };
 
-        let (pso_slot, pso_key, layout_family_id, first_index, index_count, base_vertex, first_vertex, vertex_count, is_uint32_index) =
-            if mesh_id == cached_mesh_id
-                && material_id == cached_mat_id
-                && gpu_driven_bit == cached_variant
-                && sub_idx == cached_sub_idx
-            {
-                if !cached_pso_ready {
-                    stats.pending_pipelines += 1;
-                    if stats.first_missing_object_id == INVALID_HANDLE {
-                        stats.first_missing_object_id = scene.object_ids[row];
-                        stats.first_missing_submesh = sub_idx as u32;
-                    }
-                    continue;
+        let (
+            pso_slot,
+            pso_key,
+            layout_family_id,
+            stencil_ref,
+            first_index,
+            index_count,
+            base_vertex,
+            first_vertex,
+            vertex_count,
+            is_uint32_index,
+        ) = if mesh_id == cached_mesh_id
+            && material_id == cached_mat_id
+            && gpu_driven_bit == cached_variant
+            && sub_idx == cached_sub_idx
+        {
+            if !cached_pso_ready {
+                stats.pending_pipelines += 1;
+                if stats.first_missing_object_id == INVALID_HANDLE {
+                    stats.first_missing_object_id = scene.object_ids[row];
+                    stats.first_missing_submesh = sub_idx as u32;
                 }
-                (
-                    cached_pso_slot,
-                    cached_pso_key,
-                    cached_layout_family,
-                    cached_submesh.0,
-                    cached_submesh.1,
-                    cached_submesh.2,
-                    cached_submesh.3,
-                    cached_submesh.4,
-                    cached_submesh.5,
-                )
-            } else {
-                let (Ok(mesh), Ok(mat)) =
-                    (scene.meshes.get(mesh_id), scene.materials.get(material_id))
-                else {
-                    if stats.first_missing_object_id == INVALID_HANDLE {
-                        stats.first_missing_object_id = scene.object_ids[row];
-                        stats.first_missing_submesh = sub_idx as u32;
-                    }
-                    continue;
-                };
-
-                let shader_id = if args.override_shader != INVALID_HANDLE {
-                    args.override_shader
-                } else {
-                    mat.shader_program_id
-                };
-                let variant_flags = mat.variant_flags | gpu_driven_bit;
-
-                let pso_key = PsoKey::pack(
-                    shader_id,
-                    mesh.vertex_layout_id,
-                    args.pass_attachment_id,
-                    args.pass_tag,
-                    mat.layout_family_id,
-                    mat.render_state_bits,
-                    variant_flags,
-                );
-                let pso = pso_table.get_or_admit(pso_key, PsoStatus::Ready);
-                let (fi, ic, bv, fv, vc) = if let Some(sub) = mesh.submeshes.get(sub_idx) {
-                    (
-                        sub.first_index,
-                        sub.index_count,
-                        sub.base_vertex,
-                        sub.first_vertex,
-                        sub.vertex_count,
-                    )
-                } else {
-                    (0, mesh.index_count, 0, 0, mesh.vertex_count)
-                };
-
-                cached_mesh_id = mesh_id;
-                cached_mat_id = material_id;
-                cached_variant = gpu_driven_bit;
-                cached_sub_idx = sub_idx;
-                cached_pso_slot = pso.slot_id;
-                cached_pso_key = pso_key;
-                cached_pso_ready = pso.status == PsoStatus::Ready;
-                cached_layout_family = mat.layout_family_id;
-                cached_submesh = (fi, ic, bv, fv, vc, mesh.is_uint32_index);
-
-                if !cached_pso_ready {
-                    stats.pending_pipelines += 1;
-                    if stats.first_missing_object_id == INVALID_HANDLE {
-                        stats.first_missing_object_id = scene.object_ids[row];
-                        stats.first_missing_submesh = sub_idx as u32;
-                    }
-                    continue;
+                continue;
+            }
+            (
+                cached_pso_slot,
+                cached_pso_key,
+                cached_layout_family,
+                cached_stencil_ref,
+                cached_submesh.0,
+                cached_submesh.1,
+                cached_submesh.2,
+                cached_submesh.3,
+                cached_submesh.4,
+                cached_submesh.5,
+            )
+        } else {
+            let (Ok(mesh), Ok(mat)) =
+                (scene.meshes.get(mesh_id), scene.materials.get(material_id))
+            else {
+                if stats.first_missing_object_id == INVALID_HANDLE {
+                    stats.first_missing_object_id = scene.object_ids[row];
+                    stats.first_missing_submesh = sub_idx as u32;
                 }
-                (pso.slot_id, pso_key, mat.layout_family_id, fi, ic, bv, fv, vc, mesh.is_uint32_index)
+                continue;
             };
 
-        let (depth_q, coarse_bucket) = if needs_depth_key {
-            let d2 = object_sort_dist_sq(
-                scene,
-                row,
-                cull.camera_pos,
-                args.sort_mode == SORT_FRONT_TO_BACK,
+            let shader_id = if args.override_shader != INVALID_HANDLE {
+                args.override_shader
+            } else {
+                mat.shader_program_id
+            };
+            let variant_flags = mat.variant_flags | gpu_driven_bit;
+            let stencil_ref = unpack_render_state_stencil_ref(mat.render_state_bits)
+                .map_or(u16::MAX, u16::from);
+            let effective_render_state_bits = resolve_effective_render_state_bits(
+                mat.render_state_bits,
+                args.draw_flags,
+                args.pass_tag,
             );
+
+            let pso_key = PsoKey::pack(
+                shader_id,
+                mesh.vertex_layout_id,
+                args.pass_attachment_id,
+                args.pass_tag,
+                mat.layout_family_id,
+                effective_render_state_bits,
+                variant_flags,
+            );
+            let pso = pso_table.get_or_admit(pso_key, PsoStatus::Ready);
+            let (fi, ic, bv, fv, vc) = if let Some(sub) = mesh.submeshes.get(sub_idx) {
+                (
+                    sub.first_index,
+                    sub.index_count,
+                    sub.base_vertex,
+                    sub.first_vertex,
+                    sub.vertex_count,
+                )
+            } else {
+                (0, mesh.index_count, 0, 0, mesh.vertex_count)
+            };
+
+            cached_mesh_id = mesh_id;
+            cached_mat_id = material_id;
+            cached_variant = gpu_driven_bit;
+            cached_sub_idx = sub_idx;
+            cached_pso_slot = pso.slot_id;
+            cached_pso_key = pso_key;
+            cached_pso_ready = pso.status == PsoStatus::Ready;
+            cached_layout_family = mat.layout_family_id;
+            cached_stencil_ref = stencil_ref;
+            cached_submesh = (fi, ic, bv, fv, vc, mesh.is_uint32_index);
+
+            if !cached_pso_ready {
+                stats.pending_pipelines += 1;
+                if stats.first_missing_object_id == INVALID_HANDLE {
+                    stats.first_missing_object_id = scene.object_ids[row];
+                    stats.first_missing_submesh = sub_idx as u32;
+                }
+                continue;
+            }
+            (
+                pso.slot_id,
+                pso_key,
+                mat.layout_family_id,
+                stencil_ref,
+                fi,
+                ic,
+                bv,
+                fv,
+                vc,
+                mesh.is_uint32_index,
+            )
+        };
+
+        let (depth_q, coarse_bucket) = if needs_depth_key && args.sort_mode == SORT_FRONT_TO_BACK {
+            let d2 = object_sort_dist_sq(scene, row, cull.camera_pos, true);
             (quantize_dist_sq_u16(d2), quantize_coarse_depth_bucket(d2))
         } else {
             (0u16, 0u8)
         };
-        // Bit 63 enforces solid opaque (0) strictly before masked / alpha-test / alpha-hash (1)
-        // so Apple Silicon TBDR HSR and hardware Early-Z are never interrupted by `discard` shaders.
-        let is_masked: u64 = if (flags & OBJ_FLAG_MASKED) != 0 || queue == 2450 {
-            1
-        } else {
-            0
-        };
+        // Enforce solid opaque (0) strictly before masked / alpha-test / alpha-hash (1) across
+        // the full masked queue band (2450..=2499, including 2490 skinned masked) so TBDR HSR and
+        // hardware Early-Z are never interrupted by `discard` shaders.
+        let is_masked = (flags & OBJ_FLAG_MASKED) != 0 || (2450..=2499).contains(&queue);
 
-        let sort_key: u64 = match args.sort_mode {
+        let (sort_band, sort_primary, sort_secondary, sort_tertiary) = match args.sort_mode {
             SORT_BACK_TO_FRONT => {
-                // Farther first (descending depth), stable entity order tie-breaker
-                let inv_depth = (0xFFFFu16 - depth_q) as u64;
-                (inv_depth << 48)
-                    | ((scene.entity_orders[row] as u64) << 32)
-                    | ((material_id & 0xFFFF) as u64) << 16
-                    | (row as u64 & 0xFFFF)
+                // Queue (when sort_by_queue) > [RenderOrder > sort_val when entity_order_first,
+                // else legacy depth > entity_order tie-breaker] > full 32-bit material_id > row.
+                let sort_val = object_transparent_sort_value(
+                    scene,
+                    row,
+                    cull.camera_pos,
+                    transparent_sort_mode,
+                    transparent_yz_alpha,
+                );
+                let val_key = f32_to_sortable_u32(sort_val) as u64;
+                let band = if sort_by_queue { queue as u32 } else { 0 };
+                let primary = if transparent_entity_order_first {
+                    ((scene.entity_orders[row] as u64) << 32) | val_key
+                } else {
+                    (val_key << 32) | (scene.entity_orders[row] as u64)
+                };
+                let secondary = ((material_id as u64) << 32) | (row as u64);
+                (band, primary, secondary, 0u64)
             }
             SORT_FRONT_TO_BACK => {
+                // Solid opaque strictly before masked, preserving opaque queue order, then
+                // coarse log-depth bucket front-to-back, then full 32-bit (pso, material, mesh)
+                // with zero 12-bit truncation so >4095 handles never alias or break instancing.
+                let band = (u32::from(is_masked) << 16) | (queue as u32);
+                let primary = ((coarse_bucket as u64) << 32) | (pso_slot as u64);
                 if enable_instancing {
-                    // Solid opaque strictly before masked, then 6-bit coarse log-depth bucket
-                    // front-to-back, then (pso, material, mesh) contiguous for GPU instancing.
-                    (is_masked << 63)
-                        | ((coarse_bucket as u64) << 57)
-                        | (((pso_slot & 0xFFF) as u64) << 45)
-                        | (((material_id & 0xFFF) as u64) << 33)
-                        | (((mesh_id & 0xFFF) as u64) << 21)
-                        | (((depth_q >> 4) as u64) << 9)
-                        | (row as u64 & 0x1FF)
+                    let secondary = ((material_id as u64) << 32) | (mesh_id as u64);
+                    let tertiary = ((depth_q as u64) << 32) | (row as u64);
+                    (band, primary, secondary, tertiary)
                 } else {
-                    (is_masked << 63)
-                        | ((coarse_bucket as u64) << 57)
-                        | (((pso_slot & 0xFFF) as u64) << 45)
-                        | (((material_id & 0xFFF) as u64) << 33)
-                        | ((depth_q as u64) << 17)
-                        | (row as u64 & 0x1_FFFF)
+                    let secondary = ((material_id as u64) << 32) | (depth_q as u64);
+                    (band, primary, secondary, row as u64)
                 }
             }
             SORT_MATERIAL_PSO => {
-                (is_masked << 63)
-                    | (((pso_slot & 0x7FFF) as u64) << 48)
-                    | ((layout_family_id as u64) << 32)
-                    | (((material_id & 0xFFFF) as u64) << 16)
-                    | ((mesh_id & 0xFFFF) as u64)
+                let band = (u32::from(is_masked) << 16) | (queue as u32);
+                let primary = ((pso_slot as u64) << 16) | (layout_family_id as u64);
+                let secondary = ((material_id as u64) << 32) | (mesh_id as u64);
+                (band, primary, secondary, row as u64)
             }
-            _ => row as u64,
+            _ => (0u32, row as u64, 0u64, 0u64),
         };
-
-        // In opaque forward passes, strictly draw pre-mask queues (< 2000) first, then all
-        // opaque-no-discard geometry (uninterrupted TBDR HSR + full Z-buffer population), then
-        // discard-capable masked geometry (maximizing hardware Early-Z rejection for cutout foliage).
-        let sort_queue = if args.sort_mode == SORT_BACK_TO_FRONT && sort_by_queue {
-            queue
-        } else if args.pass_tag == PASS_TAG_FORWARD_OPAQUE {
-            if queue < 2000 {
-                0
-            } else if (flags & OBJ_FLAG_MASKED) != 0 {
-                2
-            } else {
-                1
-            }
-        } else {
-            0
-        };
-        let cur_tuple = (sort_queue, sort_key);
+        let cur_tuple = (sort_band, sort_primary, sort_secondary, sort_tertiary);
         if !items.is_empty() && cur_tuple < prev_sort_tuple {
             is_sorted = false;
         }
@@ -411,14 +580,17 @@ pub(crate) fn emit_draw_renderers(
         };
 
         items.push(DrawItem {
-            sort_queue,
-            sort_key,
+            sort_band,
+            sort_primary,
+            sort_secondary,
+            sort_tertiary,
             row: row as u32,
             pso_slot,
             pso_key,
             mesh_id,
             material_id,
             layout_family_id,
+            stencil_ref,
             first_index,
             index_count,
             base_vertex,
@@ -440,7 +612,9 @@ pub(crate) fn emit_draw_renderers(
     }
 
     if args.sort_mode != SORT_NONE && !is_sorted {
-        items.sort_unstable_by_key(|it| (it.sort_queue, it.sort_key));
+        items.sort_unstable_by_key(|it| {
+            (it.sort_band, it.sort_primary, it.sort_secondary, it.sort_tertiary)
+        });
     }
 
     // Bind Group 0 (View UBO + optional extraBindings) once for the draw list
@@ -454,6 +628,7 @@ pub(crate) fn emit_draw_renderers(
     // State-diffed draw emission with adjacent instancing folding
     let mut cur_pso = u32::MAX;
     let mut cur_mat = u32::MAX;
+    let mut cur_stencil_ref = u16::MAX;
     let mut cur_mesh = u32::MAX;
     let mut cur_ib_mesh = u32::MAX;
     // Which row buffer group 3 names: 0 the frame's instance rows, 1 the compacted visible
@@ -530,6 +705,12 @@ pub(crate) fn emit_draw_renderers(
             out_phys_cmds.push(BGL_SLOT_MATERIAL);
             out_phys_cmds.push(item.material_id);
             out_phys_cmds.push(0);
+        }
+
+        if item.stencil_ref != u16::MAX && item.stencil_ref != cur_stencil_ref {
+            cur_stencil_ref = item.stencil_ref;
+            out_phys_cmds.push(cmd_header(PHYS_SET_STENCIL_REF, 2));
+            out_phys_cmds.push(item.stencil_ref as u32);
         }
 
         if item.mesh_id != cur_mesh {
@@ -698,7 +879,7 @@ mod tests {
             sort_mode,
             draw_flags,
             queue_min: 0,
-            queue_max: 2500,
+            queue_max: 5000,
             layer_mask: 0xFFFF_FFFF,
             view_uniform_off: 0,
             view_uniform_len: 256,
@@ -836,5 +1017,424 @@ mod tests {
             DRAW_FLAG_INSTANCING | DRAW_FLAG_SHADOW_CASTER_ONLY | DRAW_FLAG_DYNAMIC_ONLY,
         );
         assert_eq!(dynamic_rows, vec![r_dynamic]);
+    }
+
+    #[test]
+    fn seeded_depth_rewrites_opaque_and_ezpmm_and_strips_seeded_equal_metadata() {
+        use crate::pso::{
+            PASS_TAG_FORWARD_OPAQUE, RENDER_STATE_ALPHA_BLEND, RENDER_STATE_CULL_BACK,
+            RENDER_STATE_DEPTH_ALWAYS, RENDER_STATE_DEPTH_EQUAL, RENDER_STATE_DEPTH_GREATER_EQUAL,
+            RENDER_STATE_DEPTH_WRITE, RENDER_STATE_SEEDED_EQUAL,
+        };
+
+        // 1. Opaque Reverse-Z material: seeded clears DEPTH_WRITE, preserves GreaterEqual & CullBack.
+        let opaque_bits =
+            RENDER_STATE_DEPTH_WRITE | RENDER_STATE_DEPTH_GREATER_EQUAL | RENDER_STATE_CULL_BACK;
+        assert_eq!(
+            resolve_effective_render_state_bits(opaque_bits, DRAW_FLAG_SEEDED_DEPTH, PASS_TAG_FORWARD_OPAQUE),
+            RENDER_STATE_DEPTH_GREATER_EQUAL | RENDER_STATE_CULL_BACK
+        );
+
+        // 2. Alpha-masked EZPMM material: seeded clears DEPTH_WRITE, promotes to Equal, strips SEEDED_EQUAL.
+        let masked_bits =
+            RENDER_STATE_DEPTH_WRITE | RENDER_STATE_DEPTH_GREATER_EQUAL | RENDER_STATE_SEEDED_EQUAL;
+        let seeded_masked = resolve_effective_render_state_bits(
+            masked_bits,
+            DRAW_FLAG_SEEDED_DEPTH,
+            PASS_TAG_FORWARD_OPAQUE,
+        );
+        assert_eq!(seeded_masked, RENDER_STATE_DEPTH_EQUAL);
+        assert_eq!(seeded_masked & RENDER_STATE_SEEDED_EQUAL, 0);
+
+        // 3. Unseeded draw strips RENDER_STATE_SEEDED_EQUAL so PSO slots never split on planner metadata.
+        let unseeded_masked = resolve_effective_render_state_bits(
+            masked_bits,
+            DRAW_FLAG_INSTANCING,
+            PASS_TAG_FORWARD_OPAQUE,
+        );
+        let unseeded_opaque = resolve_effective_render_state_bits(
+            RENDER_STATE_DEPTH_WRITE | RENDER_STATE_DEPTH_GREATER_EQUAL,
+            DRAW_FLAG_INSTANCING,
+            PASS_TAG_FORWARD_OPAQUE,
+        );
+        assert_eq!(unseeded_masked, unseeded_opaque);
+        assert_eq!(unseeded_masked & RENDER_STATE_SEEDED_EQUAL, 0);
+
+        // 4. Depth Always (depthTest=false, depthWrite=true) is preserved unchanged except metadata strip.
+        let always_bits =
+            RENDER_STATE_DEPTH_WRITE | RENDER_STATE_DEPTH_ALWAYS | RENDER_STATE_SEEDED_EQUAL;
+        assert_eq!(
+            resolve_effective_render_state_bits(always_bits, DRAW_FLAG_SEEDED_DEPTH, PASS_TAG_FORWARD_OPAQUE),
+            RENDER_STATE_DEPTH_WRITE | RENDER_STATE_DEPTH_ALWAYS
+        );
+
+        // 5. Transparent (depthWrite=false) is untouched.
+        let transp_bits = RENDER_STATE_DEPTH_GREATER_EQUAL | RENDER_STATE_ALPHA_BLEND;
+        assert_eq!(
+            resolve_effective_render_state_bits(transp_bits, DRAW_FLAG_SEEDED_DEPTH, PASS_TAG_FORWARD_OPAQUE),
+            transp_bits
+        );
+
+        // 6. Legacy 0x1 (DEPTH_WRITE only, compare=0) avoids collapsing to 0 on forward passes.
+        let legacy_seeded = resolve_effective_render_state_bits(
+            RENDER_STATE_DEPTH_WRITE,
+            DRAW_FLAG_SEEDED_DEPTH,
+            PASS_TAG_FORWARD_OPAQUE,
+        );
+        assert_ne!(legacy_seeded, 0);
+        assert_eq!(legacy_seeded, RENDER_STATE_DEPTH_GREATER_EQUAL);
+
+        // 7. End-to-end emit_draw_renderers PSO key verification.
+        let mut scene = RetainedRenderScene::new();
+        let mesh = scene.meshes.insert(make_mesh()).unwrap();
+        let mut mat_opaque = make_mat(10, 2000);
+        mat_opaque.render_state_bits = opaque_bits;
+        let mut mat_masked = make_mat(10, 2450);
+        mat_masked.render_state_bits = masked_bits;
+        let mat_opaque_id = scene.materials.insert(mat_opaque).unwrap();
+        let mat_masked_id = scene.materials.insert(mat_masked).unwrap();
+        let r_opaque = push_obj(&mut scene, 1, mesh, mat_opaque_id, OBJ_FLAG_VISIBLE, 2000, 5.0);
+        let r_masked = push_obj(
+            &mut scene,
+            2,
+            mesh,
+            mat_masked_id,
+            OBJ_FLAG_VISIBLE | OBJ_FLAG_MASKED,
+            2450,
+            6.0,
+        );
+
+        let mut arena = FrameBumpArena::with_capacity(64, 16, 16, 64);
+        arena.u32_words.extend_from_slice(&[r_opaque, r_masked]);
+        let cull = CullRecord {
+            cull_id: 1,
+            camera_pos: [0.0, 0.0, 0.0],
+            candidate_count: 2,
+            visible_opaque_count: 1,
+            visible_masked_count: 1,
+            visible_transparent_count: 0,
+            visible_shadow_caster_count: 2,
+            visible_bounds_min: [-10.0; 3],
+            visible_bounds_max: [10.0; 3],
+            visible_rows_start: 0,
+            visible_rows_len: 2,
+            visible_lights: Vec::new(),
+        };
+        let args = DrawRenderersArgs {
+            pass_tag: PASS_TAG_FORWARD_OPAQUE,
+            sort_mode: SORT_MATERIAL_PSO,
+            draw_flags: DRAW_FLAG_INSTANCING | DRAW_FLAG_SEEDED_DEPTH,
+            queue_min: 0,
+            queue_max: 2500,
+            layer_mask: 0xFFFF_FFFF,
+            view_uniform_off: 0,
+            view_uniform_len: 256,
+            extra_bindings: 0,
+            override_shader: INVALID_HANDLE,
+            view_slot_mode: 0,
+            pass_attachment_id: 1,
+        };
+        let mut pso_table = PsoTable::new();
+        let mut items = Vec::new();
+        let mut phys_cmds = Vec::new();
+        let mut bitmap = vec![0u32; 4];
+        let mut instance_rows = Vec::new();
+        let mut stats = DrawListStats::default();
+        emit_draw_renderers(
+            &scene,
+            &cull,
+            &args,
+            &mut pso_table,
+            &mut arena,
+            &mut items,
+            &mut phys_cmds,
+            &mut bitmap,
+            &mut instance_rows,
+            None,
+            &mut stats,
+        );
+
+        let mut emitted_state_bits = Vec::new();
+        let mut c = 0usize;
+        while c < phys_cmds.len() {
+            let hdr = phys_cmds[c];
+            let op = (hdr & 0xFFFF) as u16;
+            let len = (hdr >> 16) as usize;
+            if op == PHYS_SET_PSO {
+                let words = [
+                    phys_cmds[c + 1],
+                    phys_cmds[c + 2],
+                    phys_cmds[c + 3],
+                    phys_cmds[c + 4],
+                ];
+                emitted_state_bits.push(PsoKey::render_state_bits(words));
+            }
+            c += len;
+        }
+        assert_eq!(
+            emitted_state_bits,
+            vec![
+                RENDER_STATE_DEPTH_GREATER_EQUAL | RENDER_STATE_CULL_BACK,
+                RENDER_STATE_DEPTH_EQUAL,
+            ]
+        );
+    }
+
+    #[test]
+    fn front_face_cw_survives_seeded_depth_and_per_material_stencil_ref_emits_without_pso_split() {
+        use crate::pso::{
+            pack_render_state_stencil_ref, PASS_TAG_FORWARD_OPAQUE, RENDER_STATE_CULL_BACK,
+            RENDER_STATE_DEPTH_GREATER_EQUAL, RENDER_STATE_DEPTH_WRITE, RENDER_STATE_FRONT_FACE_CW,
+        };
+
+        let mirrored_bits = RENDER_STATE_DEPTH_WRITE
+            | RENDER_STATE_DEPTH_GREATER_EQUAL
+            | RENDER_STATE_CULL_BACK
+            | RENDER_STATE_FRONT_FACE_CW;
+        assert_eq!(
+            resolve_effective_render_state_bits(
+                mirrored_bits,
+                DRAW_FLAG_SEEDED_DEPTH,
+                PASS_TAG_FORWARD_OPAQUE
+            ),
+            RENDER_STATE_DEPTH_GREATER_EQUAL | RENDER_STATE_CULL_BACK | RENDER_STATE_FRONT_FACE_CW
+        );
+
+        let mut scene = RetainedRenderScene::new();
+        let mesh = scene.meshes.insert(make_mesh()).unwrap();
+        let mut mat_ref1 = make_mat(20, 2000);
+        mat_ref1.render_state_bits =
+            RENDER_STATE_DEPTH_WRITE | RENDER_STATE_DEPTH_GREATER_EQUAL | pack_render_state_stencil_ref(1);
+        let mut mat_ref2 = make_mat(20, 2000);
+        mat_ref2.render_state_bits =
+            RENDER_STATE_DEPTH_WRITE | RENDER_STATE_DEPTH_GREATER_EQUAL | pack_render_state_stencil_ref(7);
+        let m1 = scene.materials.insert(mat_ref1).unwrap();
+        let m2 = scene.materials.insert(mat_ref2).unwrap();
+        let r1 = push_obj(&mut scene, 1, mesh, m1, OBJ_FLAG_VISIBLE, 2000, 3.0);
+        let r2 = push_obj(&mut scene, 2, mesh, m2, OBJ_FLAG_VISIBLE, 2000, 4.0);
+
+        let mut arena = FrameBumpArena::with_capacity(64, 16, 16, 64);
+        arena.u32_words.extend_from_slice(&[r1, r2]);
+        let cull = CullRecord {
+            cull_id: 1,
+            camera_pos: [0.0; 3],
+            candidate_count: 2,
+            visible_opaque_count: 2,
+            visible_masked_count: 0,
+            visible_transparent_count: 0,
+            visible_shadow_caster_count: 2,
+            visible_bounds_min: [-10.0; 3],
+            visible_bounds_max: [10.0; 3],
+            visible_rows_start: 0,
+            visible_rows_len: 2,
+            visible_lights: Vec::new(),
+        };
+        let args = DrawRenderersArgs {
+            pass_tag: PASS_TAG_FORWARD_OPAQUE,
+            sort_mode: SORT_MATERIAL_PSO,
+            draw_flags: DRAW_FLAG_INSTANCING,
+            queue_min: 0,
+            queue_max: 2500,
+            layer_mask: 0xFFFF_FFFF,
+            view_uniform_off: 0,
+            view_uniform_len: 256,
+            extra_bindings: 0,
+            override_shader: INVALID_HANDLE,
+            view_slot_mode: 0,
+            pass_attachment_id: 1,
+        };
+        let mut pso_table = PsoTable::new();
+        let mut items = Vec::new();
+        let mut phys_cmds = Vec::new();
+        let mut bitmap = vec![0u32; 4];
+        let mut instance_rows = Vec::new();
+        let mut stats = DrawListStats::default();
+        emit_draw_renderers(
+            &scene,
+            &cull,
+            &args,
+            &mut pso_table,
+            &mut arena,
+            &mut items,
+            &mut phys_cmds,
+            &mut bitmap,
+            &mut instance_rows,
+            None,
+            &mut stats,
+        );
+
+        // Both materials must share 1 PSO slot (no split on stencil_ref) while emitting distinct
+        // per-draw PHYS_SET_STENCIL_REF commands.
+        assert_eq!(pso_table.len(), 1);
+        let mut stencil_refs = Vec::new();
+        let mut c = 0usize;
+        while c < phys_cmds.len() {
+            let hdr = phys_cmds[c];
+            let op = (hdr & 0xFFFF) as u16;
+            let len = (hdr >> 16) as usize;
+            if op == PHYS_SET_STENCIL_REF {
+                stencil_refs.push(phys_cmds[c + 1]);
+            }
+            c += len;
+        }
+        assert_eq!(stencil_refs, vec![1, 7]);
+    }
+
+    #[test]
+    fn transparent_sort_config_modes_layer_z_y_yz_and_distance() {
+        let mut scene = RetainedRenderScene::new();
+        let mesh = scene.meshes.insert(make_mesh()).unwrap();
+        let mat = scene.materials.insert(make_mat(1, 3000)).unwrap();
+
+        let push_pos = |scene: &mut RetainedRenderScene, id: u32, x: f32, y: f32, z: f32| -> u32 {
+            let row = push_obj(scene, id, mesh, mat, OBJ_FLAG_VISIBLE, 3000, z);
+            scene.entity_orders[row as usize] = 0;
+            scene.transforms[row as usize][12] = x;
+            scene.transforms[row as usize][13] = y;
+            scene.transforms[row as usize][14] = z;
+            scene.world_aabb_min[row as usize] = [x - 0.5, y - 0.5, z];
+            scene.world_aabb_max[row as usize] = [x + 0.5, y + 0.5, z];
+            row
+        };
+
+        // 3 sprites with distinct (y, z) and camera distances:
+        // a: y=10, z=2   (footY=9.5, d^2=104)
+        // b: y=2,  z=-5  (footY=1.5, d^2=29)
+        // c: y=5,  z=1   (footY=4.5, d^2=26)
+        let ra = push_pos(&mut scene, 1, 0.0, 10.0, 2.0);
+        let rb = push_pos(&mut scene, 2, 0.0, 2.0, -5.0);
+        let rc = push_pos(&mut scene, 3, 0.0, 5.0, 1.0);
+        let all = [ra, rb, rc];
+
+        // Default sort_config_bits = 0 => distance back-to-front (d^2: ra=104, rb=29, rc=26).
+        scene.sort_config_bits = 0;
+        let (rows_default, _) = run_draw_list(&scene, &all, SORT_BACK_TO_FRONT, 0);
+        assert_eq!(rows_default, vec![ra, rb, rc]);
+
+        // Mode 0: layer-z (ascending posZ: rb=-5, rc=1, ra=2).
+        scene.sort_config_bits = pack_transparent_sort_config_bits(TRANSPARENT_SORT_MODE_LAYER_Z, 1.0);
+        let (rows_z, _) = run_draw_list(&scene, &all, SORT_BACK_TO_FRONT, 0);
+        assert_eq!(rows_z, vec![rb, rc, ra]);
+
+        // Mode 1: layer-y (ascending -footY => higher footY drawn first: ra=9.5, rc=4.5, rb=1.5).
+        scene.sort_config_bits = pack_transparent_sort_config_bits(TRANSPARENT_SORT_MODE_LAYER_Y, 1.0);
+        let (rows_y, _) = run_draw_list(&scene, &all, SORT_BACK_TO_FRONT, 0);
+        assert_eq!(rows_y, vec![ra, rc, rb]);
+
+        // Mode 2: layer-yz with alpha=0.5 (ascending footY + 0.5 * posZ):
+        //   rb: 1.5 + 0.5*(-5) = -1.0
+        //   rc: 4.5 + 0.5*(1)  =  5.0
+        //   ra: 9.5 + 0.5*(2)  = 10.5
+        scene.sort_config_bits =
+            pack_transparent_sort_config_bits(TRANSPARENT_SORT_MODE_LAYER_YZ, 0.5);
+        let (rows_yz, _) = run_draw_list(&scene, &all, SORT_BACK_TO_FRONT, 0);
+        assert_eq!(rows_yz, vec![rb, rc, ra]);
+
+        // Explicit distance mode round-trip.
+        scene.sort_config_bits =
+            pack_transparent_sort_config_bits(TRANSPARENT_SORT_MODE_DISTANCE, 0.5);
+        let (rows_dist, _) = run_draw_list(&scene, &all, SORT_BACK_TO_FRONT, 0);
+        assert_eq!(rows_dist, vec![ra, rb, rc]);
+        assert_eq!(
+            decode_transparent_sort_config(scene.sort_config_bits),
+            (TRANSPARENT_SORT_MODE_DISTANCE, 0.5, true)
+        );
+    }
+
+    #[test]
+    fn sort_back_to_front_entity_order_overrides_depth() {
+        let mut scene = RetainedRenderScene::new();
+        scene.sort_config_bits =
+            pack_transparent_sort_config_bits(TRANSPARENT_SORT_MODE_DISTANCE, 1.0);
+        let mesh = scene.meshes.insert(make_mesh()).unwrap();
+        let mat = scene.materials.insert(make_mat(1, 3000)).unwrap();
+
+        // Near object has lower entity_order (1); far object has higher entity_order (10).
+        let r_near_first = push_obj(&mut scene, 1, mesh, mat, OBJ_FLAG_VISIBLE, 3000, 1.0);
+        let r_far_second = push_obj(&mut scene, 2, mesh, mat, OBJ_FLAG_VISIBLE, 3000, 50.0);
+        scene.entity_orders[r_near_first as usize] = 1;
+        scene.entity_orders[r_far_second as usize] = 10;
+
+        let (rows, _) = run_draw_list(&scene, &[r_far_second, r_near_first], SORT_BACK_TO_FRONT, 0);
+        assert_eq!(
+            rows,
+            vec![r_near_first, r_far_second],
+            "ECS entity_orders (RenderOrder) must override depth in SORT_BACK_TO_FRONT"
+        );
+    }
+
+    #[test]
+    fn opaque_sort_preserves_queue_ordering_and_covers_masked_2450_to_2499() {
+        let mut scene = RetainedRenderScene::new();
+        let mesh = scene.meshes.insert(make_mesh()).unwrap();
+        let mat_q1000 = scene.materials.insert(make_mat(1, 1000)).unwrap();
+        let mat_q2000 = scene.materials.insert(make_mat(1, 2000)).unwrap();
+        let mat_q2100 = scene.materials.insert(make_mat(1, 2100)).unwrap();
+        let mat_q2450 = scene.materials.insert(make_mat(1, 2450)).unwrap();
+        let mat_q2490 = scene.materials.insert(make_mat(1, 2490)).unwrap();
+
+        // Deliberately assign closer depths to later queues so only queue/masked ordering wins.
+        let r_q1000 = push_obj(&mut scene, 1, mesh, mat_q1000, OBJ_FLAG_VISIBLE, 1000, 80.0);
+        let r_q2000 = push_obj(&mut scene, 2, mesh, mat_q2000, OBJ_FLAG_VISIBLE, 2000, 40.0);
+        let r_q2100 = push_obj(&mut scene, 3, mesh, mat_q2100, OBJ_FLAG_VISIBLE, 2100, 20.0);
+        let r_q2450 = push_obj(&mut scene, 4, mesh, mat_q2450, OBJ_FLAG_VISIBLE, 2450, 5.0);
+        let r_q2490 = push_obj(&mut scene, 5, mesh, mat_q2490, OBJ_FLAG_VISIBLE, 2490, 1.0);
+
+        for mode in [SORT_FRONT_TO_BACK, SORT_MATERIAL_PSO] {
+            let (rows, _) = run_draw_list(
+                &scene,
+                &[r_q2490, r_q2450, r_q2100, r_q2000, r_q1000],
+                mode,
+                DRAW_FLAG_INSTANCING,
+            );
+            assert_eq!(
+                rows,
+                vec![r_q1000, r_q2000, r_q2100, r_q2450, r_q2490],
+                "mode={mode}: solid opaque queues must sort ascending before masked 2450..=2499"
+            );
+        }
+    }
+
+    #[test]
+    fn front_to_back_preserves_handles_above_4095_without_aliasing() {
+        let mut scene = RetainedRenderScene::new();
+        // Allocate > 4096 meshes and materials so handles collide modulo 4096 (0xFFF).
+        let mut mesh_low = 0u32;
+        let mut mesh_high = 0u32;
+        let mut mat_low = 0u32;
+        let mut mat_high = 0u32;
+        for i in 0..4100u32 {
+            let m = scene.meshes.insert(make_mesh()).unwrap();
+            let mt = scene.materials.insert(make_mat(1, 2000)).unwrap();
+            if i == 1 {
+                mesh_low = m;
+                mat_low = mt;
+            }
+            if i == 4097 {
+                mesh_high = m;
+                mat_high = mt;
+            }
+        }
+        assert_eq!(mesh_low & 0xFFF, mesh_high & 0xFFF);
+        assert_eq!(mat_low & 0xFFF, mat_high & 0xFFF);
+
+        // Interleave low and high handles at the same coarse depth band; without 12-bit truncation,
+        // identical (pso, mat, mesh) pairs MUST group contiguously and fold into exactly 2 draws.
+        let r_a1 = push_obj(&mut scene, 1, mesh_low, mat_low, OBJ_FLAG_VISIBLE, 2000, 10.0);
+        let r_b1 = push_obj(&mut scene, 2, mesh_high, mat_high, OBJ_FLAG_VISIBLE, 2000, 10.1);
+        let r_a2 = push_obj(&mut scene, 3, mesh_low, mat_low, OBJ_FLAG_VISIBLE, 2000, 10.2);
+        let r_b2 = push_obj(&mut scene, 4, mesh_high, mat_high, OBJ_FLAG_VISIBLE, 2000, 10.3);
+
+        let (rows, stats) = run_draw_list(
+            &scene,
+            &[r_a1, r_b1, r_a2, r_b2],
+            SORT_FRONT_TO_BACK,
+            DRAW_FLAG_INSTANCING,
+        );
+        assert_eq!(rows, vec![r_a1, r_a2, r_b1, r_b2]);
+        assert_eq!(
+            stats.submitted_draws, 2,
+            "handles > 4095 must not alias mod 4096 and must fold into 2 instanced draws"
+        );
     }
 }

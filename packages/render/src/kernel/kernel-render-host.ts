@@ -57,6 +57,7 @@ import {
   createStereoCompositeKernelFeature,
   createSubsurfaceScatterKernelFeature,
   createTaaKernelFeature,
+  createTsrCameraJitterScratch,
   createTsrKernelFeature,
   createVfxKernelFeature,
   createWaterAdvancedKernelFeature,
@@ -77,10 +78,8 @@ import {
   type GtaoKernelFeatureHandle,
   type GtaoKernelFeatureOptions,
   type KernelAssetApi,
-  type KernelClusterGridSize,
   type KernelClusterLightingStats,
   type KernelError,
-  type KernelGpuDeviceObserver,
   type KernelOwnedAssetApi,
   type KernelReadbackResult,
   type KernelRenderFeature,
@@ -92,12 +91,9 @@ import {
   type KernelStandardMaterialInput,
   type KernelStandardMeshInput,
   type KernelStandardPipelineFrame,
-  type KernelStandardRendererOptions,
   KernelStandardSceneRenderer,
   type KernelStandardSceneStats,
-  type KernelStandardSkyboxInput,
   type KernelStandardTextureInput,
-  type KernelSubmitFault,
   kernelErr,
   type LightShaftsKernelFeatureHandle,
   type LightShaftsKernelFeatureOptions,
@@ -132,34 +128,14 @@ import {
   type SubsurfaceScatterKernelFeatureOptions,
   type TaaKernelFeatureHandle,
   type TaaKernelFeatureOptions,
-  TEXTURE_FORMAT_BGRA8_UNORM,
-  TEXTURE_FORMAT_BGRA8_UNORM_SRGB,
-  TEXTURE_FORMAT_DEPTH24_PLUS,
-  TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8,
-  TEXTURE_FORMAT_DEPTH32_FLOAT,
-  TEXTURE_FORMAT_R8_UNORM,
-  TEXTURE_FORMAT_R16_FLOAT,
-  TEXTURE_FORMAT_R32_FLOAT,
-  TEXTURE_FORMAT_RG8_UNORM,
-  TEXTURE_FORMAT_RG11B10_UFLOAT,
-  TEXTURE_FORMAT_RG16_FLOAT,
-  TEXTURE_FORMAT_RG32_FLOAT,
-  TEXTURE_FORMAT_RGB10A2_UNORM,
-  TEXTURE_FORMAT_RGBA8_UNORM,
-  TEXTURE_FORMAT_RGBA8_UNORM_SRGB,
-  TEXTURE_FORMAT_RGBA16_FLOAT,
-  TEXTURE_FORMAT_RGBA32_FLOAT,
   TemporalHistoryPool,
   type TextureFormatCode,
   type TextureId,
-  type TextureOrTempId,
   type TsrKernelFeatureHandle,
   type TsrKernelFeatureOptions,
   type VfxKernelFeatureHandle,
   type VfxKernelFeatureOptions,
   type WasmWgpuKernelCanvas,
-  type WasmWgpuKernelModule,
-  WasmWgpuRenderKernel,
   type WaterAdvancedKernelFeatureHandle,
   type WaterAdvancedKernelFeatureOptions,
 } from '@forgeax/engine-render-kernel';
@@ -170,11 +146,7 @@ import {
 import type { AssetHandle, RenderTextureSourceToken } from '@forgeax/engine-types';
 import { createBarrelDistortionMapping } from '../barrel-distortion';
 import type { CapsuleShadowInspection } from '../capsule-shadow/inspection';
-import {
-  CLOUD_KERNEL_FEATURE,
-  type CloudKernelFeatureHandle,
-  createCloudKernelFeature,
-} from '../cloud/kernel-feature';
+import { type CloudKernelFeatureHandle, createCloudKernelFeature } from '../cloud/kernel-feature';
 import { BarrelDistortion } from '../components/barrel-distortion';
 import { CAMERA_PROJECTION_ORTHOGRAPHIC } from '../components/camera';
 import { Lines } from '../components/lines';
@@ -196,25 +168,26 @@ import { createTerrainReceiptOwner } from '../terrain/submitted';
 import type { ViewportOutputInspection, ViewportOutputMode } from '../viewport-output-contract';
 import {
   createWaterFluidKernelFeature,
-  WATER_FLUID_FEATURE_IDENTITY,
   type WaterFluidField,
   type WaterFluidKernelFeatureHandle,
+  type WaterFluidKernelFeatureOptions,
 } from '../water/fluid-kernel-feature';
 import {
   createWaterOceanFftKernelFeature,
-  WATER_OCEAN_FEATURE_IDENTITY,
   type WaterOceanFftKernelFeatureHandle,
+  type WaterOceanFftKernelFeatureOptions,
   type WaterOceanFftOutput,
 } from '../water/ocean-fft-kernel-feature';
 import {
   createWaterInfoKernelFeature,
   type WaterInfoKernelFeatureHandle,
+  type WaterInfoKernelFeatureOptions,
   type WaterInfoPublished,
 } from '../water/water-info-kernel-feature';
-import { WATER_INFO_FEATURE_IDENTITY } from '../water/water-info-publication-work';
-import { type KernelDisplayCameraView, KernelDisplayCameraViews } from './display-camera-views';
+import { KernelDisplayCameraViews } from './display-camera-views';
 import type { ActiveMediumSurfaceArtifact, PublishedCanvasFrameInput } from './ecs-asset-sync';
 import {
+  type EcsAmbientOcclusionInput,
   type EcsAutowireHostAdapter,
   EcsAutowireSync,
   type EcsLumenAutowireConfig,
@@ -228,7 +201,7 @@ import {
   EcsEditorAssistanceSync,
   type EditorAssistanceHostAdapter,
 } from './ecs-editor-assistance-sync';
-import { EcsEnvSync } from './ecs-env-sync';
+import { type EcsEnvFeatureHostAdapter, EcsEnvSync } from './ecs-env-sync';
 import type { KernelExternalTextureResolver } from './ecs-external-texture-sync';
 import { type ExtractedKernelWorldView, extractWorldViewToKernel } from './ecs-extract';
 import { EcsMediumFrameSync, type SurfaceDynamicInputStats } from './ecs-medium-frame-sync';
@@ -236,14 +209,14 @@ import { EcsMotionBlurSync } from './ecs-motion-blur-sync';
 import { EcsOutlineSync, type OutlineHostAdapter } from './ecs-outline-sync';
 import { EcsPointsLinesSync } from './ecs-points-lines-sync';
 import {
+  type ActivePlanarReflectionBinding,
   EcsReflectionSync,
   type ReflectionHostAdapter,
   type ReflectionSyncStatus,
 } from './ecs-reflection-sync';
-import { EcsSceneSource, type EcsSceneSourceOptions } from './ecs-scene-source';
+import { EcsSceneSource } from './ecs-scene-source';
 import { EcsSceneVelocitySync } from './ecs-scene-velocity-sync';
 import {
-  collectOitClaimedEntities,
   EcsSubsystemsSync,
   resolveDirectionalShadowTargets,
   type SubsystemsHostAdapter,
@@ -277,306 +250,48 @@ import {
   type KernelGiHostAdapter,
   standardGiFromLumenConfig,
 } from './gi-controller';
+import {
+  bootstrapOwnedCanvasKernelHost,
+  buildKernelFeatureDiagnostics,
+  type CanvasKernelBootstrapOptions,
+  type KernelCapabilities,
+  type OwnedKernelRenderHostLike,
+  resolveKernelCapabilities,
+  resolveKernelTextureFormat,
+} from './kernel-render-capabilities';
+import {
+  appendHostBatchExecutedPassNames,
+  beginRendererObserverFrame,
+  collectHostExecutedPassNames,
+  cullFinitePunctualLightsByFrustum,
+  endRendererObserverFrame,
+  hasActiveDistanceOutline,
+  resolveHostFeatureCapabilities,
+  resolveHostPreOpaqueAoOptions,
+  resolveWorldOutputPolicy,
+} from './kernel-render-host-helpers';
+import type {
+  KernelOcclusionStatistics,
+  KernelRenderHostAttachOptions,
+  KernelRenderHostOptions,
+  KernelRenderWorldOptions,
+} from './kernel-render-host-types';
 import { KernelLightFunctionAtlas } from './light-function-atlas';
 import { KernelIdLightFunctionAtlas } from './light-function-atlas-ids';
 import { KernelLightModifiers } from './light-modifiers';
 import { FEATURE_VIEWPORT_OUTPUT, KernelViewportOutputController } from './viewport-output-feature';
 
-const GPU_TO_KERNEL_TEXTURE_FORMAT: Readonly<Record<string, TextureFormatCode>> = {
-  rgba8unorm: TEXTURE_FORMAT_RGBA8_UNORM,
-  'rgba8unorm-srgb': TEXTURE_FORMAT_RGBA8_UNORM_SRGB,
-  bgra8unorm: TEXTURE_FORMAT_BGRA8_UNORM,
-  'bgra8unorm-srgb': TEXTURE_FORMAT_BGRA8_UNORM_SRGB,
-  rgba16float: TEXTURE_FORMAT_RGBA16_FLOAT,
-  rgba32float: TEXTURE_FORMAT_RGBA32_FLOAT,
-  rg11b10ufloat: TEXTURE_FORMAT_RG11B10_UFLOAT,
-  rgb10a2unorm: TEXTURE_FORMAT_RGB10A2_UNORM,
-  r8unorm: TEXTURE_FORMAT_R8_UNORM,
-  rg8unorm: TEXTURE_FORMAT_RG8_UNORM,
-  r16float: TEXTURE_FORMAT_R16_FLOAT,
-  rg16float: TEXTURE_FORMAT_RG16_FLOAT,
-  r32float: TEXTURE_FORMAT_R32_FLOAT,
-  rg32float: TEXTURE_FORMAT_RG32_FLOAT,
-  depth24plus: TEXTURE_FORMAT_DEPTH24_PLUS,
-  'depth24plus-stencil8': TEXTURE_FORMAT_DEPTH24_PLUS_STENCIL8,
-  depth32float: TEXTURE_FORMAT_DEPTH32_FLOAT,
+export type {
+  KernelOcclusionStatistics,
+  KernelRenderHostAttachOptions,
+  KernelRenderHostOptions,
+  KernelRenderWorldOptions,
 };
-
-export interface KernelRenderHostOptions extends KernelStandardRendererOptions {
-  readonly sceneSourceNamespace?: string | undefined;
-  readonly resolveSkin?: EcsSceneSourceOptions['resolveSkin'];
-  /** Automatically sync `MeshAsset`/`MaterialAsset`/`TextureAsset` from `world.assets` (default `true`). */
-  readonly autoSyncAssets?: boolean | undefined;
-  /** Automatically drive AtmosphereSky/GTAO/SSR/TAA/TSR/SMAA/VolumetricFog/VolumetricMedia/LumenHwrt from ECS components (default `true`). */
-  readonly autoSyncEcsFeatures?: boolean | undefined;
-  /** Optional declarative auto-wiring for native Hardware Ray-Traced Lumen GI & Reflections. */
-  readonly lumenHwrt?: EcsLumenAutowireConfig | undefined;
-  /** Unified Global Illumination configuration (`StandardProfile.gi`). Takes precedence over `lumenHwrt`. */
-  readonly gi?: StandardGiProfile | undefined;
-}
-
-export interface KernelRenderHostAttachOptions {
-  readonly namespace?: string | undefined;
-  readonly resolveSkin?: EcsSceneSourceOptions['resolveSkin'];
-  readonly hdrFormat?: GPUTextureFormat | undefined;
-  readonly outputFormat?: GPUTextureFormat | undefined;
-  readonly autoSyncAssets?: boolean | undefined;
-  readonly autoSyncEcsFeatures?: boolean | undefined;
-  readonly lumenHwrt?: EcsLumenAutowireConfig | undefined;
-  readonly gi?: StandardGiProfile | undefined;
-}
-
-export interface KernelRenderWorldOptions {
-  readonly width: number;
-  readonly height: number;
-  readonly skybox?: KernelStandardSkyboxInput | undefined;
-  readonly readbackTicketId?: number | undefined;
-  readonly hdrReadbackTicketId?: number | undefined;
-  readonly ldrReadbackTicketId?: number | undefined;
-  readonly visibleSurfaceReadbackTicketId?: number | undefined;
-  readonly outputTextureId?: TextureOrTempId | undefined;
-  readonly outputTextureFormats?: readonly GPUTextureFormat[] | undefined;
-  readonly outputColorLayer?: number | undefined;
-  readonly excludedEntities?: ReadonlySet<import('@forgeax/engine-ecs').EntityHandle> | undefined;
-  readonly cameraEntity?: import('@forgeax/engine-ecs').EntityHandle | undefined;
-  readonly snapshotCopies?:
-    | import('@forgeax/engine-render-kernel').KernelStandardFrameInput['snapshotCopies']
-    | undefined;
-  readonly extraReadbacks?:
-    | import('@forgeax/engine-render-kernel').KernelStandardFrameInput['extraReadbacks']
-    | undefined;
-  readonly userData?: unknown;
-  readonly deviceGeneration?: number | undefined;
-  readonly deltaSeconds?: number | undefined;
-  readonly elapsedSeconds?: number | undefined;
-  /** Name of the display view, as the water system names views. Defaults to `main`. */
-  readonly viewIdentity?: string | undefined;
-  /** Shared by the display and offscreen views submitted for one renderer frame. */
-  readonly frameId?: number | undefined;
-  readonly lightFunctionCameraPositions?:
-    | readonly (readonly [number, number, number])[]
-    | undefined;
-  readonly displayCameraViews?: readonly KernelDisplayCameraView[] | undefined;
-  readonly renderPath?: 'auto' | 'forward' | 'deferred' | undefined;
-  readonly maxLocalLights?: number | undefined;
-  readonly clusterGrid?: KernelClusterGridSize | undefined;
-  readonly compositeOnly?: boolean | undefined;
-  readonly subsurfaceQuality?: 'low' | 'high' | undefined;
-  readonly visibleSurface?: boolean | undefined;
-  readonly forwardPrepass?: boolean | undefined;
-  readonly directOutput?: boolean | undefined;
-  readonly sceneHdrFormat?: 'rgba16float' | 'rg11b10ufloat' | undefined;
-  readonly forwardInlineSsr?:
-    | {
-        readonly enabled: boolean;
-        readonly maxDistance: number;
-        readonly thickness: number;
-        readonly maxRoughness: number;
-        readonly historyVersion?: number | undefined;
-      }
-    | undefined;
-  readonly forwardFullDepthSsao?:
-    | {
-        readonly enabled: boolean;
-        readonly radius: number;
-        readonly bias: number;
-        readonly intensity: number;
-      }
-    | undefined;
-  readonly geometryLane?: 'automatic' | 'direct' | undefined;
-  readonly deferredAo?:
-    | {
-        readonly enabled: boolean;
-        readonly method?: 'ssao' | 'gtao' | undefined;
-        readonly radius?: number | undefined;
-        readonly intensity?: number | undefined;
-        readonly power?: number | undefined;
-        readonly bias?: number | undefined;
-        readonly fadeDistance?: number | undefined;
-        readonly fadeRadius?: number | undefined;
-        readonly falloffEnd?: number | undefined;
-        readonly thicknessBlend?: number | undefined;
-        readonly numAngles?: number | undefined;
-        readonly filterWidth?: number | undefined;
-        readonly qualityPermutation?: number | undefined;
-        readonly spatialFilter?: boolean | undefined;
-        readonly temporalFilter?: boolean | undefined;
-        readonly temporalBlendWeight?: number | undefined;
-        readonly downsample?: boolean | undefined;
-        readonly useNormals?: boolean | undefined;
-        readonly execution?: 'compute' | 'fragment' | undefined;
-      }
-    | undefined;
-  readonly deferredSsr?:
-    | {
-        readonly enabled: boolean;
-        readonly maxDistance?: number | undefined;
-        readonly thickness?: number | undefined;
-        readonly maxRoughness?: number | undefined;
-        readonly resolutionScale?: number | undefined;
-      }
-    | undefined;
-  readonly mrtGBuffer?: boolean | undefined;
-  readonly compactGbuffer?: boolean | undefined;
-  readonly compactGbufferChannels?: boolean | undefined;
-  readonly projectedDirectionalShadow?: boolean | undefined;
-  readonly forwardScreenShadow?:
-    | {
-        readonly enabled: boolean;
-        readonly ambientOcclusion?: boolean | undefined;
-        readonly aoRadius?: number | undefined;
-        readonly aoIntensity?: number | undefined;
-        readonly aoStrength?: number | undefined;
-        readonly aoBias?: number | undefined;
-        readonly gatherSpot?: boolean | undefined;
-        readonly viewFade?: boolean | undefined;
-        readonly pointShadowsPublished?: boolean | undefined;
-      }
-    | undefined;
-  readonly gbufferNormalMode?: 'view' | 'view-packed' | 'world' | undefined;
-  /** Optional scene-domain render scale in `[0.5, 1.0]` (defaults to active TSR render scale or `1.0`). */
-  readonly renderScale?: number | undefined;
-  /** Effective display output gamut for the tonemap/output pass (default `'srgb'`). */
-  readonly outputColorSpace?: 'srgb' | 'display-p3' | undefined;
-  /** When true, routes LensFlare optical glare consumer through `standard-output-v1` portable contract. */
-  readonly portableOutputContract?: boolean | undefined;
-  /** Optional RenderProfile veto for screen-space contact shadows (`false` disables). */
-  readonly contactShadows?: boolean | undefined;
-  /** When false, suppresses specular IBL and sky specular reflectance while retaining diffuse skylight. */
-  readonly ibl?: boolean | undefined;
-  /** Optional extra lights (e.g. from a peer `ThreeSceneSource`) merged with ECS lights. */
-  readonly extraLights?:
-    | readonly import('@forgeax/engine-render-kernel').KernelStandardLightInput[]
-    | undefined;
-}
-
-const FRUSTUM_PLANE_SIGNS: readonly (readonly [number, number])[] = [
-  [0, 1],
-  [0, -1],
-  [1, 1],
-  [1, -1],
-  [2, 1],
-  [2, -1],
-];
-
-function extractNormalizedFrustumPlanes(
-  vp: ArrayLike<number> | undefined,
-  out: Float64Array,
-): boolean {
-  if (vp === undefined || vp.length < 16) return false;
-  for (let p = 0; p < 6; p++) {
-    const [row, sign] = FRUSTUM_PLANE_SIGNS[p] as readonly [number, number];
-    const a = (vp[3] as number) + sign * (vp[row] as number);
-    const b = (vp[7] as number) + sign * (vp[4 + row] as number);
-    const c = (vp[11] as number) + sign * (vp[8 + row] as number);
-    const d = (vp[15] as number) + sign * (vp[12 + row] as number);
-    const len = Math.hypot(a, b, c);
-    if (!Number.isFinite(len) || len < 1e-8) return false;
-    const inv = 1 / len;
-    const base = p * 4;
-    out[base] = a * inv;
-    out[base + 1] = b * inv;
-    out[base + 2] = c * inv;
-    out[base + 3] = d * inv;
-  }
-  return true;
-}
-
-function sphereIntersectsPlanes(
-  planes: Float64Array,
-  cx: number,
-  cy: number,
-  cz: number,
-  radius: number,
-): boolean {
-  for (let p = 0; p < 24; p += 4) {
-    const dist =
-      (planes[p] as number) * cx +
-      (planes[p + 1] as number) * cy +
-      (planes[p + 2] as number) * cz +
-      (planes[p + 3] as number);
-    if (dist < -radius) return false;
-  }
-  return true;
-}
-
-function punctualLightIntersectsFrustum(
-  l: import('@forgeax/engine-render-kernel').KernelStandardLightInput,
-  planes: Float64Array,
-): boolean {
-  if (l.castShadow === true || (l.kind !== 'point' && l.kind !== 'spot')) return true;
-  const pos = l.position;
-  const range = l.range;
-  if (pos === undefined || range === undefined || !(range > 0 && range < 1e7)) return true;
-  let cx = pos[0];
-  let cy = pos[1];
-  let cz = pos[2];
-  const ha = l.sourceHalfAxis;
-  const ext = (l.sourceRadius ?? 0) + (ha === undefined ? 0 : Math.hypot(ha[0], ha[1], ha[2]));
-  let radius = range + ext;
-  if (l.kind === 'spot' && ext === 0 && l.direction !== undefined && (l.outerConeCos ?? 0) > 0.71) {
-    const [dx, dy, dz] = l.direction;
-    const dLen = Math.hypot(dx, dy, dz);
-    if (dLen > 1e-6) {
-      const s = range / (2 * Math.min(1, l.outerConeCos as number));
-      cx += (dx / dLen) * s;
-      cy += (dy / dLen) * s;
-      cz += (dz / dLen) * s;
-      radius = s;
-    }
-  }
-  return sphereIntersectsPlanes(planes, cx, cy, cz, radius);
-}
-
-function cullFinitePunctualLightsByFrustum(
-  lights: readonly import('@forgeax/engine-render-kernel').KernelStandardLightInput[],
-  viewProj: ArrayLike<number> | undefined,
-  planesScratch: Float64Array,
-): readonly import('@forgeax/engine-render-kernel').KernelStandardLightInput[] {
-  if (lights.length <= 8 || !extractNormalizedFrustumPlanes(viewProj, planesScratch)) {
-    return lights;
-  }
-  let culled: import('@forgeax/engine-render-kernel').KernelStandardLightInput[] | undefined;
-  for (let i = 0; i < lights.length; i++) {
-    const l = lights[i] as import('@forgeax/engine-render-kernel').KernelStandardLightInput;
-    const keep = punctualLightIntersectsFrustum(l, planesScratch);
-    if (!keep && culled === undefined) {
-      culled = lights.slice(0, i);
-    } else if (keep && culled !== undefined) {
-      culled.push(l);
-    }
-  }
-  return culled ?? lights;
-}
-
-function mergeExcludedEntities(
-  a: ReadonlySet<import('@forgeax/engine-ecs').EntityHandle> | undefined,
-  b: ReadonlySet<import('@forgeax/engine-ecs').EntityHandle> | undefined,
-): ReadonlySet<import('@forgeax/engine-ecs').EntityHandle> | undefined {
-  if (b === undefined || b.size === 0) return a;
-  if (a === undefined || a.size === 0) return b;
-  const combined = new Set(a);
-  for (const e of b) combined.add(e);
-  return combined;
-}
 
 /** How the water Scene plugin names a water body entity in fluid plans. */
 const SCENE_BODY_PREFIX = 'scene-entity:';
 // Tickets of the occlusion statistics read-backs; far from the small ids callers pick.
 const OCCLUSION_STATISTICS_TICKET_BASE = 0x7c00_0000;
-
-/** What the GPU occlusion test did in one frame's main opaque list. */
-export interface KernelOcclusionStatistics {
-  /** False when the frame drew its opaque list directly (no usable pyramid, multisampled). */
-  readonly tested: boolean;
-  /** Instance slots of the list. */
-  readonly candidates: number;
-  /** Rows the first test, against the previous frame's depth, did not draw. */
-  readonly rejectedByFirstTest: number;
-  /** Rows not drawn at all: also behind the depth the first pass drew. */
-  readonly culled: number;
-  readonly visible: number;
-}
 
 export class KernelRenderHost {
   readonly renderer: KernelStandardSceneRenderer;
@@ -593,6 +308,8 @@ export class KernelRenderHost {
   private readonly autowireSync: EcsAutowireSync;
   private readonly autowireAdapter: EcsAutowireHostAdapter;
   private readonly envSync: EcsEnvSync;
+  private readonly envAdapter: EcsEnvFeatureHostAdapter;
+  private preOpaqueAoConfig: EcsAmbientOcclusionInput | undefined;
   private readonly reflectionSync = new EcsReflectionSync();
   private readonly mediumFrameSync = new EcsMediumFrameSync();
   private readonly reflectionAdapter: ReflectionHostAdapter;
@@ -644,38 +361,13 @@ export class KernelRenderHost {
   private debugDrawHandle: DebugDrawKernelFeatureHandle | undefined;
   private tsrHandle: TsrKernelFeatureHandle | undefined;
   private readonly waterOceanSync = new EcsWaterOceanSync();
-  private readonly waterOceanAdapter: WaterOceanSyncHostAdapter = {
-    enableWaterOceanFft: (name) => this.enableWaterOceanFft(name),
-    setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
-    waterOceanNoise: (world, guid) => {
-      const owner = (world as { readonly assets?: Parameters<typeof runtimeAssetReference>[0] })
-        .assets;
-      const handle = owner === undefined ? undefined : runtimeAssetReference(owner, guid);
-      return handle === undefined
-        ? undefined
-        : this.ecsSource.resolveTextureAssetId(world, this.renderer, handle);
-    },
-    readbackTicket: (ticketId) => this.readbackTicket(ticketId),
-  };
+  private readonly waterOceanAdapter: WaterOceanSyncHostAdapter;
   private readonly waterInfoSync = new EcsWaterInfoSync();
-  private readonly waterInfoAdapter: WaterInfoSyncHostAdapter = {
-    enableWaterInfo: () => this.enableWaterInfo(),
-    setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
-  };
+  private readonly waterInfoAdapter: WaterInfoSyncHostAdapter;
   private readonly waterFluidSync = new EcsWaterFluidSync();
-  private readonly waterFluidAdapter: WaterFluidSyncHostAdapter = {
-    enableWaterFluid: () => this.enableWaterFluid(),
-    waterFluidBed: (bodyGuid) =>
-      bodyGuid.startsWith(SCENE_BODY_PREFIX)
-        ? this.ecsSource.waterFluidBed(
-            this.renderer,
-            Number(bodyGuid.slice(SCENE_BODY_PREFIX.length)),
-          )
-        : undefined,
-    readbackTicket: (ticketId) => this.readbackTicket(ticketId),
-    setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
-  };
+  private readonly waterFluidAdapter: WaterFluidSyncHostAdapter;
   private autoExposureHandle: AutoExposureKernelFeatureHandle | undefined;
+  private autoExposureHalfRes = false;
   private atmosphereHandle: AtmosphereSkyKernelFeatureHandle | undefined;
   private atmosphereOverrideActive = false;
   private atmosphereOverrideSavedParams: AtmosphereSkyRuntimeParams | undefined;
@@ -699,6 +391,8 @@ export class KernelRenderHost {
       }
     | undefined;
   private lastCameraPosition: readonly [number, number, number] = [0, 0, 0];
+  private activePlanarTexId: TextureId | 0 = 0;
+  private activePlanarBufId: import('@forgeax/engine-render-kernel').BufferId | 0 = 0;
   private requiresGBuffer = false;
   private frameNumber = 0;
   private frameBatchDepth = 0;
@@ -714,6 +408,7 @@ export class KernelRenderHost {
   private readonly giController = new KernelGiController();
   private readonly giAdapter: KernelGiHostAdapter;
   private readonly frustumPlanesScratch = new Float64Array(24);
+  private readonly tsrJitterScratch = createTsrCameraJitterScratch();
 
   private constructor(
     renderer: KernelStandardSceneRenderer,
@@ -731,10 +426,10 @@ export class KernelRenderHost {
     this.kernel = kernel;
     this.displayCameraViews = new KernelDisplayCameraViews(renderer);
     this.ecsSource = ecsSource;
-    // Water bodies are named by the fluid plans as `scene-entity:<entity>`.
     ecsSource.setWaterFluidFields((body) => this.waterFluidField(body));
     ecsSource.setWaterOceanField((name) => this.waterOceanSync.published(name));
     ecsSource.setWaterZoneBed((zoneGuid) => this.waterInfoSync.bed(zoneGuid));
+    ecsSource.setWaterZoneInfo((zoneGuid) => this.waterInfoSync.published(zoneGuid));
     this.assets = assets;
     this.lightFunctionAtlas =
       assets.sceneLighting !== undefined
@@ -750,11 +445,62 @@ export class KernelRenderHost {
     this.autoSyncEcsFeatures = autoSyncEcsFeatures;
     this.autowireSync = new EcsAutowireSync();
     const hostSelf = this;
+    this.waterOceanAdapter = {
+      get supportsCompute() {
+        return hostSelf.resolveFeatureCapabilityFlags().supportsCompute;
+      },
+      enableWaterOceanFft: (name, opts) => this.enableWaterOceanFft(name, opts),
+      setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
+      waterOceanNoise: (world, guid) => {
+        const owner = (world as { readonly assets?: Parameters<typeof runtimeAssetReference>[0] })
+          .assets;
+        const handle = owner === undefined ? undefined : runtimeAssetReference(owner, guid);
+        return handle === undefined
+          ? undefined
+          : this.ecsSource.resolveTextureAssetId(world, this.renderer, handle);
+      },
+      readbackTicket: (ticketId) => this.readbackTicket(ticketId),
+    };
+    this.waterInfoAdapter = {
+      get supportsCompute() {
+        return hostSelf.resolveFeatureCapabilityFlags().supportsCompute;
+      },
+      enableWaterInfo: (opts) => this.enableWaterInfo(opts),
+      setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
+    };
+    this.waterFluidAdapter = {
+      get fluidCapabilities() {
+        const caps = hostSelf.resolveFeatureCapabilityFlags();
+        return {
+          supportsCompute: caps.supportsCompute,
+          supportsStorageTexture: caps.supportsStorageTexture,
+          rgba32floatRenderable: caps.rgba32floatRenderable,
+          rgba16floatRenderable: caps.rgba16floatRenderable,
+        };
+      },
+      enableWaterFluid: (opts) => this.enableWaterFluid(opts),
+      waterFluidBed: (bodyGuid) =>
+        bodyGuid.startsWith(SCENE_BODY_PREFIX)
+          ? this.ecsSource.waterFluidBed(
+              this.renderer,
+              Number(bodyGuid.slice(SCENE_BODY_PREFIX.length)),
+            )
+          : undefined,
+      readbackTicket: (ticketId) => this.readbackTicket(ticketId),
+      setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
+    };
     this.autowireAdapter = {
       get outputFormat() {
         return hostSelf.outputFormat;
       },
       enableAtmosphereSky: (opts) => this.enableAtmosphereSky(opts),
+      ...(renderer.supportsForwardExtras
+        ? {
+            setPreOpaqueAoConfig: (cfg: EcsAmbientOcclusionInput | undefined) => {
+              this.syncPreOpaqueAoConfig(cfg);
+            },
+          }
+        : {}),
       enableGtao: (opts) => this.enableGtao(opts),
       enableSsr: (opts) => this.enableSsr(opts),
       enableTaa: (opts) => this.enableTaa(opts),
@@ -774,12 +520,24 @@ export class KernelRenderHost {
       invalidateFeatureGraph: () => this.renderer.invalidateFeatureGraph(),
     };
     this.envSync = new EcsEnvSync();
+    this.envAdapter = {
+      kernel: this.kernel,
+      get rgba16floatRenderable() {
+        return hostSelf.resolveFeatureCapabilityFlags().rgba16floatRenderable;
+      },
+      installKernelFeature: (feature) => this.installKernelFeature(feature),
+      setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
+    };
     this.reflectionAdapter = {
       hdrFormat,
       kernel: this.kernel,
       get outputFormat() {
         return hostSelf.outputFormat;
       },
+      get inlinePlanarReflection() {
+        return hostSelf.hasScenePlanarReflectionBinding();
+      },
+      setScenePlanarReflection: (texId, bufId) => this.bindScenePlanarReflection(texId, bufId),
       resolveRenderTarget: (world, sharedRefId) => this.renderTargetResolver?.(world, sharedRefId),
       enablePlanarReflection: (opts) => this.enablePlanarReflection(opts),
       setFeatureEnabled: (name, enabled) => this.setFeatureEnabled(name, enabled),
@@ -846,6 +604,9 @@ export class KernelRenderHost {
           ...(cap.postMipGenTextureIds === undefined
             ? {}
             : { postMipGenTextureIds: cap.postMipGenTextureIds }),
+          ...(cap.shadowCastersRevision === undefined
+            ? {}
+            : { shadowCastersRevision: cap.shadowCastersRevision }),
           ...(cap.readbackTicketId === undefined ? {} : { readbackTicketId: cap.readbackTicketId }),
           mrtGBuffer: false,
           deltaSeconds: cap.deltaSeconds,
@@ -857,6 +618,12 @@ export class KernelRenderHost {
     this.subsystemsAdapter = {
       get outputFormat() {
         return hostSelf.outputFormat;
+      },
+      get hdrFormat() {
+        return hostSelf.hdrFormat;
+      },
+      get r16floatRenderable() {
+        return hostSelf.resolveFeatureCapabilityFlags().r16floatRenderable;
       },
       enableWaterAdvanced: (opts) => this.enableWaterAdvanced(opts),
       waterBodyWaves: (entity) => this.ecsSource.waterBodyWaves(entity),
@@ -891,6 +658,13 @@ export class KernelRenderHost {
     };
     this.outlineAdapter = {
       assets,
+      hdrFormat,
+      get supportsMsaaDepth() {
+        return hostSelf.resolveFeatureCapabilityFlags().supportsMsaaDepth;
+      },
+      get rgba16floatRenderable() {
+        return hostSelf.resolveFeatureCapabilityFlags().rgba16floatRenderable;
+      },
       registerFeature: (feature) => this.renderer.registerFeature(feature),
       setFeatureEnabled: (name, enabled) => this.renderer.setFeatureEnabled(name, enabled),
       invalidateFeatureGraph: () => this.renderer.invalidateFeatureGraph(),
@@ -1322,70 +1096,14 @@ export class KernelRenderHost {
 
   /** Built-in water, cloud, and GI features first, then features adapted onto the host. */
   getFeatureDiagnostics(): readonly RenderFeatureDiagnostics[] & { readonly gi: GiDiagnostics } {
-    const fluid = this.inspectWaterFluid();
-    const ocean = this.inspectWaterOcean();
-    const info = this.inspectWaterInfo();
-    const cloud = this.getSubsystemsStatus().volumetricCloud;
-    const gi = this.getGiDiagnostics();
-    const out: RenderFeatureDiagnostics[] = [
-      {
-        identity: WATER_FLUID_FEATURE_IDENTITY,
-        order: 0,
-        status: fluid.active ? 'active' : fluid.issues.length > 0 ? 'failed' : 'disabled',
-        latestError: undefined,
-        inspection: fluid,
-      },
-      {
-        identity: WATER_OCEAN_FEATURE_IDENTITY,
-        order: 1,
-        status: ocean.active ? 'active' : ocean.issues.length > 0 ? 'failed' : 'disabled',
-        latestError: undefined,
-        inspection: ocean,
-      },
-      {
-        identity: WATER_INFO_FEATURE_IDENTITY,
-        order: 2,
-        status: info.active
-          ? 'active'
-          : info.issues.some((issue) => issue.kind !== 'source-retry')
-            ? 'failed'
-            : 'disabled',
-        latestError: undefined,
-        inspection: info,
-      },
-      {
-        // The layer's medium, trace facts and, when it cannot render, the reason.
-        identity: CLOUD_KERNEL_FEATURE,
-        order: 3,
-        status: cloud.active ? 'active' : cloud.issue !== undefined ? 'failed' : 'disabled',
-        latestError: undefined,
-        inspection: cloud,
-      },
-      {
-        identity: LUMEN_HWRT_FEATURE_IDENTITY,
-        order: 4,
-        status: gi.active
-          ? 'active'
-          : gi.fallbackReason === 'feature-init-failed'
-            ? 'failed'
-            : 'disabled',
-        latestError: undefined,
-        inspection: gi,
-      },
-    ];
-    let order = out.length;
-    for (const adapted of this.adaptedFeatures.values()) {
-      out.push(adapted.getDiagnostics(order++));
-    }
-    Object.defineProperty(out, 'gi', {
-      value: gi,
-      enumerable: false,
-      configurable: false,
-      writable: false,
+    return buildKernelFeatureDiagnostics({
+      fluid: this.inspectWaterFluid(),
+      ocean: this.inspectWaterOcean(),
+      info: this.inspectWaterInfo(),
+      cloud: this.getSubsystemsStatus().volumetricCloud,
+      gi: this.getGiDiagnostics(),
+      adaptedFeatures: this.adaptedFeatures.values(),
     });
-    return Object.freeze(out) as readonly RenderFeatureDiagnostics[] & {
-      readonly gi: GiDiagnostics;
-    };
   }
 
   createOwnedTexture(
@@ -1393,10 +1111,7 @@ export class KernelRenderHost {
       readonly format: TextureFormatCode | GPUTextureFormat;
     },
   ): ReturnType<KernelOwnedAssetApi['createTexture']> {
-    const format: TextureFormatCode =
-      typeof desc.format === 'number'
-        ? desc.format
-        : (GPU_TO_KERNEL_TEXTURE_FORMAT[desc.format] ?? TEXTURE_FORMAT_RGBA8_UNORM);
+    const format = resolveKernelTextureFormat(desc.format);
     return this.assets.createTexture({ ...desc, format });
   }
 
@@ -1508,32 +1223,84 @@ export class KernelRenderHost {
     return created;
   }
 
+  private resolveFeatureCapabilityFlags() {
+    return resolveHostFeatureCapabilities(this.kernel, this.getKernelCapabilities());
+  }
+
+  private getRendererPlanarBinder():
+    | ((
+        reflectionTexId: TextureId | 0,
+        uniformBufId: import('@forgeax/engine-render-kernel').BufferId | 0,
+      ) => void)
+    | undefined {
+    const candidate = (
+      this.renderer as {
+        readonly setPlanarReflectionBinding?:
+          | ((
+              reflectionTexId: TextureId | 0,
+              uniformBufId: import('@forgeax/engine-render-kernel').BufferId | 0,
+            ) => void)
+          | undefined;
+      }
+    ).setPlanarReflectionBinding;
+    return typeof candidate === 'function' ? candidate.bind(this.renderer) : undefined;
+  }
+
+  private hasScenePlanarReflectionBinding(): boolean {
+    if (this.getRendererPlanarBinder() !== undefined) return true;
+    return (
+      this.renderer.supportsScene4Bgl &&
+      (typeof this.assets.setScenePlanarReflection === 'function' ||
+        typeof this.kernel.setScenePlanarReflection === 'function')
+    );
+  }
+
+  private bindScenePlanarReflection(
+    reflectionTexId: TextureId | 0,
+    uniformBufId: import('@forgeax/engine-render-kernel').BufferId | 0,
+  ): void {
+    this.activePlanarTexId = reflectionTexId;
+    this.activePlanarBufId = uniformBufId;
+    this.getRendererPlanarBinder()?.(reflectionTexId, uniformBufId);
+    const fn = this.assets.setScenePlanarReflection ?? this.kernel.setScenePlanarReflection;
+    fn?.(reflectionTexId, uniformBufId);
+  }
+
+  getBoundScenePlanarReflection(): {
+    readonly textureId: TextureId | 0;
+    readonly uniformBufferId: import('@forgeax/engine-render-kernel').BufferId | 0;
+  } {
+    return { textureId: this.activePlanarTexId, uniformBufferId: this.activePlanarBufId };
+  }
+
   enableVfx(options?: VfxKernelFeatureOptions): Result<VfxKernelFeatureHandle, KernelError> {
+    const { supportsCompute } = this.resolveFeatureCapabilityFlags();
     return this.registerOwnedFeature(
-      createVfxKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...options }),
+      createVfxKernelFeature(this.assets, {
+        hdrFormat: this.hdrFormat,
+        supportsCompute,
+        ...options,
+      }),
     );
   }
 
   enableAtmosphereSky(
     options?: AtmosphereSkyKernelFeatureOptions,
   ): Result<AtmosphereSkyKernelFeatureHandle, KernelError> {
+    const { supportsCompute } = this.resolveFeatureCapabilityFlags();
     const res = this.registerOwnedFeature(
       createAtmosphereSkyKernelFeature(this.assets, {
         hdrFormat: this.hdrFormat,
-        supportsCompute: this.renderer.supportsScene4Bgl,
+        supportsCompute,
         ...options,
       }),
     );
     if (res.ok) {
       this.atmosphereHandle = res.value;
-      // The air under a cloud layer enabled earlier is shadowed by it.
       res.value.setCloudShadowSource(this.cloudLayer?.atmosphereShadow);
-      if (res.value.aerialFeature !== undefined) {
+      if (res.value.aerialFeature !== undefined)
         this.renderer.registerFeature(res.value.aerialFeature);
-      }
-      if (res.value.iblFeature !== undefined) {
-        this.renderer.registerFeature(res.value.iblFeature);
-      }
+      if (res.value.iblFeature !== undefined) this.renderer.registerFeature(res.value.iblFeature);
     }
     return res;
   }
@@ -1543,11 +1310,12 @@ export class KernelRenderHost {
   }
 
   enableSsr(options?: SsrKernelFeatureOptions): Result<SsrKernelFeatureHandle, KernelError> {
+    const { supportsCompute } = this.resolveFeatureCapabilityFlags();
     return this.registerOwnedFeature(
       createSsrKernelFeature(this.assets, {
         hdrFormat: this.hdrFormat,
         historyPool: this.renderer.historyPool,
-        supportsCompute: this.renderer.supportsScene4Bgl,
+        supportsCompute,
         ...options,
       }),
       true,
@@ -1557,10 +1325,23 @@ export class KernelRenderHost {
   enablePlanarReflection(
     options?: PlanarReflectionKernelFeatureOptions,
   ): Result<PlanarReflectionKernelFeatureHandle, KernelError> {
+    const { supportsMsaaDepth } = this.resolveFeatureCapabilityFlags();
+    // Do NOT force `mrtGBuffer` in Forward mode when Planar Reflection is active.
     return this.registerOwnedFeature(
-      createPlanarReflectionKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...options }),
-      true,
+      createPlanarReflectionKernelFeature(this.assets, {
+        hdrFormat: this.hdrFormat,
+        supportsMsaaDepth,
+        inlineBinding: this.hasScenePlanarReflectionBinding(),
+        ...options,
+      }),
+      false,
     );
+  }
+
+  getActivePlanarReflectionBinding(
+    cameraEntity?: number,
+  ): ActivePlanarReflectionBinding | undefined {
+    return this.reflectionSync.getActivePlanarReflectionBinding(cameraEntity);
   }
 
   setSurfaceDynamicInput(frame: SurfaceDynamicInputFrame | undefined): void {
@@ -1590,24 +1371,64 @@ export class KernelRenderHost {
   enableWaterAdvanced(
     options?: WaterAdvancedKernelFeatureOptions,
   ): Result<WaterAdvancedKernelFeatureHandle, KernelError> {
+    const { supportsMsaaDepth } = this.resolveFeatureCapabilityFlags();
     return this.registerOwnedFeature(
-      createWaterAdvancedKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...options }),
+      createWaterAdvancedKernelFeature(this.assets, {
+        hdrFormat: this.hdrFormat,
+        supportsMsaaDepth,
+        ...options,
+      }),
     );
   }
 
   /** Registers the WaterInfo capture passes; they start disabled. */
-  enableWaterInfo(): Result<WaterInfoKernelFeatureHandle, KernelError> {
-    return this.registerOwnedFeature(createWaterInfoKernelFeature(this.assets));
+  enableWaterInfo(
+    options?: WaterInfoKernelFeatureOptions,
+  ): Result<WaterInfoKernelFeatureHandle, KernelError> {
+    const { supportsCompute, rgba32floatRenderable } = this.resolveFeatureCapabilityFlags();
+    return this.registerOwnedFeature(
+      createWaterInfoKernelFeature(this.assets, {
+        supportsCompute,
+        rgba32floatRenderable,
+        ...options,
+      }),
+    );
   }
 
   /** Registers the spectral ocean field passes; they start disabled. */
-  enableWaterOceanFft(name?: string): Result<WaterOceanFftKernelFeatureHandle, KernelError> {
-    return this.registerOwnedFeature(createWaterOceanFftKernelFeature(this.assets, name));
+  enableWaterOceanFft(
+    name?: string,
+    options?: WaterOceanFftKernelFeatureOptions,
+  ): Result<WaterOceanFftKernelFeatureHandle, KernelError> {
+    const { supportsCompute } = this.resolveFeatureCapabilityFlags();
+    return this.registerOwnedFeature(
+      createWaterOceanFftKernelFeature(this.assets, {
+        ...(name === undefined ? {} : { name }),
+        supportsCompute,
+        ...options,
+      }),
+    );
   }
 
   /** Registers the water fluid simulation passes; they start disabled. */
-  enableWaterFluid(): Result<WaterFluidKernelFeatureHandle, KernelError> {
-    return this.registerOwnedFeature(createWaterFluidKernelFeature(this.assets));
+  enableWaterFluid(
+    options?: WaterFluidKernelFeatureOptions,
+  ): Result<WaterFluidKernelFeatureHandle, KernelError> {
+    const {
+      supportsCompute,
+      supportsStorageTexture,
+      rgba32floatRenderable,
+      rgba16floatRenderable,
+    } = this.resolveFeatureCapabilityFlags();
+    return this.registerOwnedFeature(
+      createWaterFluidKernelFeature(this.assets, {
+        supportsCompute,
+        supportsStorageTexture,
+        rgba32floatRenderable,
+        rgba16floatRenderable,
+        ...options,
+      }),
+    );
   }
 
   /** The fluid simulation field a water body entity samples, when one is running. */
@@ -1642,6 +1463,7 @@ export class KernelRenderHost {
     const created = createCloudKernelFeature(this.assets, {
       hdrFormat: this.hdrFormat,
       historyPool: this.ensureHistoryPool(),
+      supportsMsaaDepth: this.renderer.supportsScene4Bgl,
     });
     if (!created.ok) return created;
     const handle = created.value;
@@ -1682,7 +1504,12 @@ export class KernelRenderHost {
     options?: DepthPyramidKernelFeatureOptions,
   ): Result<DepthPyramidKernelFeatureHandle, KernelError> {
     if (this.depthPyramid !== undefined) return ok(this.depthPyramid);
-    const made = this.registerOwnedFeature(createDepthPyramidKernelFeature(this.assets, options));
+    const made = this.registerOwnedFeature(
+      createDepthPyramidKernelFeature(this.assets, {
+        supportsMsaaDepth: this.renderer.supportsScene4Bgl,
+        ...options,
+      }),
+    );
     if (made.ok) this.depthPyramid = made.value;
     return made;
   }
@@ -1705,16 +1532,24 @@ export class KernelRenderHost {
         // After the opaque pass and before its retest; multisampled frames skip that stage.
         stage: 'after-opaque-visible',
         when: (frame) => frame.occlusionCandidates,
+        supportsMsaaDepth: this.renderer.supportsScene4Bgl,
       }),
     );
     if (!pyramid.ok) return pyramid;
     const made = this.registerOwnedFeature(
       createOcclusionCullKernelFeature(this.assets, pyramid.value, options),
     );
-    if (!made.ok) return made;
+    if (!made.ok) {
+      this.uninstallFeature(pyramid.value.feature.name);
+      return made;
+    }
     if (made.value.retestFeature !== undefined) {
       const retest = this.renderer.registerFeature(made.value.retestFeature);
-      if (!retest.ok) return retest;
+      if (!retest.ok) {
+        this.uninstallFeature(made.value.feature.name);
+        this.uninstallFeature(pyramid.value.feature.name);
+        return retest;
+      }
     }
     this.occlusionCull = made.value;
     this.occlusionPyramidName = pyramid.value.feature.name;
@@ -1828,8 +1663,13 @@ export class KernelRenderHost {
   enableOit(
     options?: OitCompositeKernelFeatureOptions,
   ): Result<OitCompositeKernelFeatureHandle, KernelError> {
+    const { r16floatRenderable } = this.resolveFeatureCapabilityFlags();
     return this.registerOwnedFeature(
-      createOitCompositeKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...options }),
+      createOitCompositeKernelFeature(this.assets, {
+        hdrFormat: this.hdrFormat,
+        r16floatRenderable,
+        ...options,
+      }),
     );
   }
 
@@ -1847,17 +1687,24 @@ export class KernelRenderHost {
   enableLightShafts(
     options?: LightShaftsKernelFeatureOptions,
   ): Result<LightShaftsKernelFeatureHandle, KernelError> {
+    const { supportsMsaaDepth } = this.resolveFeatureCapabilityFlags();
     return this.registerOwnedFeature(
-      createLightShaftsKernelFeature(this.assets, { hdrFormat: this.hdrFormat, ...options }),
+      createLightShaftsKernelFeature(this.assets, {
+        hdrFormat: this.hdrFormat,
+        supportsMsaaDepth,
+        ...options,
+      }),
     );
   }
 
   enableEditorAssistance(
     options?: EditorAssistanceKernelFeatureOptions,
   ): Result<EditorAssistanceKernelFeatureHandle, KernelError> {
+    const { supportsMsaaDepth } = this.resolveFeatureCapabilityFlags();
     return this.registerOwnedFeature(
       createEditorAssistanceKernelFeature(this.assets, {
         outputFormat: this.outputFormat,
+        supportsMsaaDepth,
         ...options,
       }),
     );
@@ -1895,10 +1742,52 @@ export class KernelRenderHost {
   }
 
   enableSmaa(options?: SmaaKernelFeatureOptions): Result<SmaaKernelFeatureHandle, KernelError> {
-    return this.registerOwnedFeature(createSmaaKernelFeature(this.assets, options));
+    const caps = this.resolveFeatureCapabilityFlags();
+    return this.registerOwnedFeature(
+      createSmaaKernelFeature(this.assets, {
+        outputFormat: this.outputFormat,
+        rgba16floatRenderable: caps.rgba16floatRenderable,
+        deferBlendToStandardOutput: true,
+        ...options,
+      }),
+    );
+  }
+
+  private syncPreOpaqueAoConfig(cfg: EcsAmbientOcclusionInput | undefined): void {
+    this.preOpaqueAoConfig = cfg;
+    const want = cfg !== undefined && cfg.enabled !== false;
+    if (want) {
+      if (this.gtaoHandle === undefined) {
+        const res = this.registerOwnedFeature(
+          createGtaoKernelFeature(this.assets, {
+            mode: 'bridge',
+            enabled: true,
+            radius: cfg.radius,
+            intensity: cfg.intensity,
+          }),
+          true,
+        );
+        if (res.ok) this.gtaoHandle = res.value;
+      } else {
+        this.gtaoHandle.setParams({
+          radius: cfg.radius,
+          intensity: cfg.intensity,
+        });
+        this.setFeatureEnabled(this.gtaoHandle.feature.name, true);
+      }
+    } else if (this.gtaoHandle !== undefined && this.gtaoHandle.isRetiredPostTransparent === true) {
+      this.setFeatureEnabled(this.gtaoHandle.feature.name, false);
+    }
   }
 
   enableGtao(options?: GtaoKernelFeatureOptions): Result<GtaoKernelFeatureHandle, KernelError> {
+    if (
+      this.gtaoHandle !== undefined &&
+      this.gtaoHandle.isRetiredPostTransparent === true &&
+      options?.mode !== 'bridge'
+    ) {
+      this.uninstallFeature(this.gtaoHandle.feature.name);
+    }
     if (this.gtaoHandle !== undefined) {
       this.gtaoHandle.setParams({
         radius: options?.radius,
@@ -1919,6 +1808,7 @@ export class KernelRenderHost {
         historyPool: options?.historyPool ?? this.ensureHistoryPool(),
         normalEncoding: options?.normalEncoding ?? 'world',
         scale: options?.scale ?? 0.5,
+        supportsMsaaDepth: this.renderer.supportsScene4Bgl,
         ...options,
       }),
       true,
@@ -1975,9 +1865,11 @@ export class KernelRenderHost {
     if (this.bakedFieldHandle !== undefined) {
       return ok(this.bakedFieldHandle);
     }
+    const caps = this.resolveFeatureCapabilityFlags();
     const res = this.registerOwnedFeature(
       createBakedFieldKernelFeature(this.assets, {
         hdrFormat: this.hdrFormat,
+        supportsCompute: caps.supportsCompute,
         ...options,
       }),
     );
@@ -1990,10 +1882,15 @@ export class KernelRenderHost {
   enableDepthOfField(
     options?: DepthOfFieldKernelFeatureOptions,
   ): Result<DepthOfFieldKernelFeatureHandle, KernelError> {
+    const caps = this.resolveFeatureCapabilityFlags();
     const res = this.registerOwnedFeature(
       createDepthOfFieldKernelFeature(this.assets, {
         hdrFormat: this.hdrFormat,
-        supportsCompute: this.renderer.supportsScene4Bgl,
+        supportsCompute: caps.supportsCompute,
+        supportsStorageTexture: caps.supportsStorageTexture,
+        supportsMsaaDepth: caps.supportsMsaaDepth,
+        rg16floatRenderable: caps.rg16floatRenderable,
+        rgba16floatRenderable: caps.rgba16floatRenderable,
         ...options,
       }),
     );
@@ -2046,7 +1943,7 @@ export class KernelRenderHost {
     if (this.morphGeometryHandle !== undefined) return ok(this.morphGeometryHandle);
     const res = this.registerOwnedFeature(
       createMorphGeometryKernelFeature(this.assets, {
-        supportsCompute: this.renderer.supportsScene4Bgl,
+        supportsCompute: this.renderer.supportsCompute,
         ...options,
       }),
     );
@@ -2077,21 +1974,27 @@ export class KernelRenderHost {
   enableAutoExposure(
     options?: AutoExposureKernelFeatureOptions,
   ): Result<AutoExposureKernelFeatureHandle, KernelError> {
+    const caps = this.resolveFeatureCapabilityFlags();
     const created = createAutoExposureKernelFeature(this.assets, {
       hdrFormat: this.hdrFormat,
-      supportsCompute: this.renderer.supportsScene4Bgl,
+      supportsCompute: caps.supportsCompute,
+      storageBuffersPerShaderStage: caps.storageBuffersPerShaderStage,
+      rgba32floatRenderable: caps.rgba32floatRenderable,
       ...options,
     });
     if (!created.ok) return created;
-    if (created.value.halfResFeature !== undefined) {
-      this.renderer.registerFeature(created.value.halfResFeature);
-    }
+    this.autoExposureHalfRes = options?.mode === 'ue-eye-adaptation';
+    Object.defineProperty(created.value.feature, 'autoExposureHalfRes', {
+      get: () => this.autoExposureHalfRes,
+      enumerable: true,
+      configurable: true,
+    });
     const res = this.registerOwnedFeature(created);
     if (res.ok) {
       this.autoExposureHandle = res.value;
       // When AutoExposure runs after TSR, expose its GPU EyeAdaptationBuffer to TSR so SMCS and
       // Karis weighting operate at display-referred exposure (UE 5.8.1 TSRRejectShading.usf:683).
-      this.tsrHandle?.setEyeAdaptationSource(() => this.autoExposureHandle?.getReadStateBuffer());
+      this.tsrHandle?.setEyeAdaptationSource(() => this.autoExposureHandle?.getCandidateBufferId());
     }
     return res;
   }
@@ -2101,12 +2004,16 @@ export class KernelRenderHost {
       readonly historyPool?: TemporalHistoryPool | undefined;
     },
   ): Result<TsrKernelFeatureHandle, KernelError> {
+    const caps = this.resolveFeatureCapabilityFlags();
     const created = createTsrKernelFeature(this.assets, {
       hdrFormat: this.hdrFormat,
-      supportsCompute: this.renderer.supportsScene4Bgl,
+      supportsCompute: caps.supportsCompute,
+      rgba16floatRenderable: caps.rgba16floatRenderable,
+      maxColorAttachments: caps.maxColorAttachments,
+      maxColorAttachmentBytesPerSample: caps.maxColorAttachmentBytesPerSample,
       historyPool: options?.historyPool ?? this.ensureHistoryPool(),
       sceneVelocityProvider: () => this.sceneVelocityHandle,
-      eyeAdaptationSource: () => this.autoExposureHandle?.getReadStateBuffer(),
+      eyeAdaptationSource: () => this.autoExposureHandle?.getCandidateBufferId(),
       ...options,
     });
     if (!created.ok) return created;
@@ -2131,7 +2038,7 @@ export class KernelRenderHost {
     const res = this.registerOwnedFeature(
       createFroxelVolumetricFogFeature(this.assets, {
         hdrFormat: this.hdrFormat,
-        supportsCompute: this.renderer.supportsScene4Bgl,
+        supportsCompute: this.renderer.supportsCompute,
         historyPool: options?.historyPool ?? this.ensureHistoryPool(),
         ...options,
       }),
@@ -2150,6 +2057,14 @@ export class KernelRenderHost {
   }
 
   /**
+   * Returns the real backend capabilities and device limits reported by the active kernel
+   * (so RenderFeatures and feature-bridge receive accurate WebGPU vs WebGL2 capabilities).
+   */
+  getKernelCapabilities(): KernelCapabilities {
+    return resolveKernelCapabilities(this.kernel, this.renderer, this.hdrFormat);
+  }
+
+  /**
    * Adapts and installs a declarative `@forgeax/engine-render` `RenderFeature<FrameData>`
    * so it participates in the same `KernelRenderGraph` ping-pong chain and runs on every backend.
    */
@@ -2162,27 +2077,26 @@ export class KernelRenderHost {
         `feature '${feature.identity}' is already installed`,
       );
     }
-    const rawKernel = (
-      this.renderer as unknown as {
-        readonly kernel?: { readonly supportsDepth32FloatStencil8?: boolean | (() => boolean) };
-      }
-    ).kernel;
-    const d32s8 =
-      typeof rawKernel?.supportsDepth32FloatStencil8 === 'function'
-        ? rawKernel.supportsDepth32FloatStencil8()
-        : rawKernel?.supportsDepth32FloatStencil8 === true;
+    const kernelCaps = this.getKernelCapabilities();
     const rhiDevice = this.getRhiDevice();
     const readBufferAsset = this.assets.readBuffer;
     const adapted = adaptRenderFeatureToKernel(feature, this.assets, this.hdrFormat, {
       outputFormat: this.outputFormat,
-      depthFormat: d32s8 ? 'depth32float-stencil8' : 'depth32float',
+      depthFormat: kernelCaps.supportsDepth32FloatStencil8
+        ? 'depth32float-stencil8'
+        : 'depth32float',
       getDeviceGeneration: () => this.featureDeviceGeneration,
-      ...(rhiDevice === undefined ? {} : { caps: rhiDevice.caps }),
+      caps: rhiDevice?.caps ?? kernelCaps.rhiCaps,
+      ...(kernelCaps.deviceLimits === undefined ? {} : { deviceLimits: kernelCaps.deviceLimits }),
       ...(readBufferAsset === undefined
         ? {}
         : { readBuffer: (bufferId, size) => readBufferAsset(bufferId, size) }),
       resolveShaderSource: (id) =>
-        resolveShaderFromRegistry(this.fallbackShaderRegistry as never, id),
+        resolveShaderFromRegistry(
+          this.fallbackShaderRegistry as never,
+          id,
+          kernelCaps.deviceLimits,
+        ),
       onError: (errObj: unknown) => this.featureErrorListener?.(errObj),
     });
     const reg = this.renderer.registerFeature(adapted.kernelFeature);
@@ -2225,6 +2139,7 @@ export class KernelRenderHost {
       }
       if (this.autoExposureHandle?.feature.name === name) {
         this.autoExposureHandle = undefined;
+        this.autoExposureHalfRes = false;
         this.tsrHandle?.setEyeAdaptationSource(undefined);
       }
       if (this.dofHandle?.featureName === name) {
@@ -2244,6 +2159,17 @@ export class KernelRenderHost {
   }
 
   setFeatureEnabled(name: string, enabled: boolean): boolean {
+    if (
+      name === 'kernel.auto-exposure.half' ||
+      (this.autoExposureHandle !== undefined &&
+        name === `${this.autoExposureHandle.feature.name}.half`)
+    ) {
+      if (this.autoExposureHalfRes !== enabled) {
+        this.autoExposureHalfRes = enabled;
+        this.renderer.invalidateFeatureGraph();
+      }
+      return true;
+    }
     if (name === 'kernel.taa') this.taaFeatureActive = enabled;
     if (
       name === 'kernel.tsr' ||
@@ -2507,10 +2433,10 @@ export class KernelRenderHost {
       baseCamera.lensEffects === undefined
         ? undefined
         : { ...baseCamera.lensEffects, frameIndex: this.frameNumber };
+    const outputPolicy = resolveWorldOutputPolicy(options);
+    const portable = outputPolicy.outputContract === 'standard-output-v1';
     const flareWithContract =
-      baseCamera.lensFlare === undefined
-        ? undefined
-        : { ...baseCamera.lensFlare, portable: options.portableOutputContract === true };
+      baseCamera.lensFlare === undefined ? undefined : { ...baseCamera.lensFlare, portable };
     const baseCameraWithMotionBlur = this.motionBlurSync.augmentCamera(
       world,
       this.ecsSource,
@@ -2568,6 +2494,7 @@ export class KernelRenderHost {
     return {
       ...camera,
       outputColorSpace: options.outputColorSpace,
+      ...outputPolicy,
       ...(barrelAndLut.lutTextureId === undefined
         ? {}
         : { colorLutTextureId: barrelAndLut.lutTextureId }),
@@ -2590,8 +2517,8 @@ export class KernelRenderHost {
     view: ExtractedKernelWorldView,
     lights: ReturnType<typeof resolveDirectionalShadowTargets>,
     envBinding: ReturnType<EcsEnvSync['sync']>,
-    oitExcluded: ReadonlySet<EntityHandle> | undefined,
     options: KernelRenderWorldOptions,
+    shadowCastersRevision?: number | undefined,
   ): {
     readonly finalEnvBinding: ReturnType<EcsEnvSync['sync']>;
     readonly baseCamera: ExtractedKernelWorldView['camera'];
@@ -2613,6 +2540,7 @@ export class KernelRenderHost {
       skybox: view.skybox,
       envBinding,
       frameNumber: this.frameNumber,
+      ...(shadowCastersRevision === undefined ? {} : { shadowCastersRevision }),
       deltaSeconds: options.deltaSeconds,
       elapsedSeconds: options.elapsedSeconds,
     };
@@ -2635,6 +2563,7 @@ export class KernelRenderHost {
     // Global environment / Skylight remains intact as the outer fallback while active
     // ReflectionProbes blend per-pixel from the GPU PMREM 2D array (@group(2) @binding(18..19)).
     const finalEnvBinding = envBinding;
+    const { r16floatRenderable } = this.resolveFeatureCapabilityFlags();
     const baseCamera = this.subsystemsSync.sync(world, this.assets, this.subsystemsAdapter, {
       atmosphere: this.autowireSync.atmosphereOptics,
       width: options.width,
@@ -2646,7 +2575,8 @@ export class KernelRenderHost {
       skybox: view.skybox,
       envBinding: finalEnvBinding,
       materialUse: this.ecsSource.materialUse,
-      oitClaimedEntities: oitExcluded,
+      r16floatRenderable,
+      hdrFormat: this.hdrFormat,
       renderPath: options.renderPath === 'auto' ? undefined : options.renderPath,
       subsurfaceQuality: options.subsurfaceQuality,
       deltaSeconds: options.deltaSeconds,
@@ -2707,6 +2637,53 @@ export class KernelRenderHost {
       : lights;
   }
 
+  private resolveForceShadowRefresh(): boolean {
+    let hasFeatureShadowCasters = false;
+    for (const adapted of this.adaptedFeatures.values()) {
+      if (adapted.hasShadowCasters?.() === true) {
+        hasFeatureShadowCasters = true;
+        break;
+      }
+    }
+    const force = hasFeatureShadowCasters || this.hadFeatureShadowCasters;
+    this.hadFeatureShadowCasters = hasFeatureShadowCasters;
+    return force;
+  }
+
+  private syncTsrForFrame(
+    world: World,
+    baseCamera: KernelStandardCameraInput,
+    options: KernelRenderWorldOptions,
+    renderScale: number,
+  ): void {
+    const tsr = this.tsrHandle;
+    if (tsr === undefined) return;
+    tsr.setActiveViewKey(
+      options.cameraEntity !== undefined ? `v${Number(options.cameraEntity)}` : '',
+    );
+    if (Math.abs(tsr.getRenderScale() - renderScale) > 1e-4) {
+      tsr.setRenderScale(renderScale);
+    }
+    const needsPostHalf =
+      baseCamera.bloom?.enabled === true ||
+      baseCamera.autoExposure?.mode === 'ue-eye-adaptation' ||
+      baseCamera.lensFlare !== undefined;
+    const distanceOutlineActive = hasActiveDistanceOutline(
+      world,
+      options.cameraEntity,
+      options.outputTextureId !== undefined,
+    );
+    const emitHalf =
+      needsPostHalf &&
+      this.renderer.supportsCompute &&
+      !this.motionBlurSync.isActive() &&
+      !this.cameraPostEffectsSync.hasActiveEffects() &&
+      !distanceOutlineActive;
+    if (tsr.setEmitHalfOutput(emitHalf)) {
+      this.renderer.invalidateFeatureGraph();
+    }
+  }
+
   /**
    * Extracts the ECS `World`, refreshes any adapted `RenderFeature` plans, executes the compiled
    * `KernelRenderGraph` in one `submitFrame`, and notifies submitted features.
@@ -2715,192 +2692,370 @@ export class KernelRenderHost {
     world: World,
     options: KernelRenderWorldOptions,
   ): Result<FrameSubmitReceipt, KernelError> {
-    if (this.lastRenderedWorld !== undefined && this.lastRenderedWorld !== world) {
-      this.autowireSync.resetTemporalHistory();
-      this.tsrHandle?.resetHistory();
-      this.sceneVelocitySync?.resetHistory();
-      this.temporalJitterFrame = 0;
-    }
-    this.lastRenderedWorld = world;
-    this.frameNumber += 1;
-    this.temporalJitterFrame += 1;
-    const view = extractWorldViewToKernel(world, {
-      width: options.width,
-      height: options.height,
-      skybox: options.skybox,
-      readbackTicketId: options.readbackTicketId,
-      userData: options.userData,
-      cameraEntity: options.cameraEntity,
-      contactShadows: options.contactShadows,
-    });
-    const rawLights =
-      options.extraLights !== undefined && options.extraLights.length > 0
-        ? [...view.lights, ...options.extraLights]
-        : view.lights;
-    const lights = resolveDirectionalShadowTargets(rawLights, view.camera.position);
-    const isCompositeOnly =
-      options.displayCameraViews !== undefined &&
-      options.displayCameraViews.length > 0 &&
-      options.cameraEntity === undefined;
-    this.prepareAdaptedFeatures(
-      world,
-      options.width,
-      options.height,
-      isCompositeOnly,
-      options.cameraEntity,
-      view.camera,
-    );
-    const isDirectOutput = options.directOutput === true && options.renderPath !== 'deferred';
-    const forwardPrepassDisabled =
-      isDirectOutput ||
-      (options.forwardPrepass === false &&
-        (options.renderPath !== 'deferred' || !this.renderer.supportsScene4Bgl));
-    if (this.autoSyncEcsFeatures) {
-      this.autowireSync.sync(
+    beginRendererObserverFrame(this.renderer);
+    try {
+      if (this.lastRenderedWorld !== undefined && this.lastRenderedWorld !== world) {
+        this.autowireSync.resetTemporalHistory();
+        this.tsrHandle?.resetHistory();
+        this.sceneVelocitySync?.resetHistory();
+        this.temporalJitterFrame = 0;
+      }
+      this.lastRenderedWorld = world;
+      this.frameNumber += 1;
+      this.temporalJitterFrame += 1;
+      const view = extractWorldViewToKernel(world, {
+        width: options.width,
+        height: options.height,
+        skybox: options.skybox,
+        readbackTicketId: options.readbackTicketId,
+        userData: options.userData,
+        cameraEntity: options.cameraEntity,
+        contactShadows: options.contactShadows,
+      });
+      const rawLights =
+        options.extraLights !== undefined && options.extraLights.length > 0
+          ? [...view.lights, ...options.extraLights]
+          : view.lights;
+      const lights = resolveDirectionalShadowTargets(rawLights, view.camera.position);
+      const isCompositeOnly =
+        options.displayCameraViews !== undefined &&
+        options.displayCameraViews.length > 0 &&
+        options.cameraEntity === undefined;
+      this.prepareAdaptedFeatures(
         world,
-        this.autowireAdapter,
-        isCompositeOnly ? 'composite-only' : options.cameraEntity,
-        {
-          disablePrepassEffects: forwardPrepassDisabled,
-          disableSsr: options.forwardInlineSsr?.enabled === true,
-          disableGtao: options.forwardFullDepthSsao?.enabled === true,
-        },
+        options.width,
+        options.height,
+        isCompositeOnly,
+        options.cameraEntity,
+        view.camera,
       );
-    }
-    let envBinding = this.envSync.sync(world, this.assets, this);
-    if (this.atmosphereHandle?.syncIbl !== undefined) {
-      const hasEquirect = envBinding.envCubeTextureId !== undefined;
-      const skyIbl = this.autowireSync.getPhysicalSkyIblInput(hasEquirect);
-      const synced = this.atmosphereHandle.syncIbl(skyIbl.active, skyIbl.signature);
-      if (synced.needsEnable && this.atmosphereHandle.iblFeature !== undefined) {
-        this.renderer.setFeatureEnabled(this.atmosphereHandle.iblFeature.name, true);
+      const isDirectOutput = options.directOutput === true && options.renderPath !== 'deferred';
+      const forwardPrepassDisabled =
+        isDirectOutput ||
+        (options.forwardPrepass === false &&
+          (options.renderPath !== 'deferred' || !this.renderer.supportsScene4Bgl));
+      if (this.autoSyncEcsFeatures) {
+        this.autowireSync.sync(
+          world,
+          this.autowireAdapter,
+          isCompositeOnly ? 'composite-only' : options.cameraEntity,
+          {
+            disablePrepassEffects: forwardPrepassDisabled,
+            disableSsr: options.forwardInlineSsr?.enabled === true,
+            disableGtao: options.forwardFullDepthSsao?.enabled === true,
+          },
+        );
       }
-      if (!hasEquirect && synced.binding !== undefined) {
-        envBinding = {
-          envCubeTextureId: synced.binding.textureId,
-          envCubeIntensity: skyIbl.intensity,
-          envCubeMipCount: synced.binding.mipCount,
-          envCubePrefiltered: true,
-        };
+      const envBinding = this.syncAtmosphereIblForFrame(
+        this.envSync.sync(world, this.assets, this.envAdapter),
+      );
+      const hasDirectionalShadow = lights.some(
+        (l) => l.kind === 'directional' && l.castShadow === true,
+      );
+      this.ensureMorphGeometryIfNeeded(world);
+      this.syncWaterFeatures(world, options, view.camera.position);
+      // Keep OIT translucent meshes in ECS scene draws for GPU standard-oit-accumulate.
+      const syncRes = this.ecsSource.sync(world, {
+        deltaSeconds: options.deltaSeconds,
+        elapsedSeconds: options.elapsedSeconds,
+        excludedEntities: options.excludedEntities,
+        hasDirectionalShadow,
+        forwardPrepassDisabled,
+        forceCpuMorph: options.geometryLane === 'direct',
+        cameraEntity: options.cameraEntity,
+        keepMeshLevels: isCompositeOnly,
+      });
+      if (!syncRes.ok) return syncRes;
+      this.lastCameraPosition = view.camera.position;
+      this.displayCameraViews.configure(undefined);
+      let autoStereoBatch = false;
+      if (this.frameBatchDepth === 0) {
+        const stereoQ = world.query({ read: [Camera, StereoCamera] });
+        if (stereoQ.ok) {
+          stereoQ.value.forEach(() => {
+            autoStereoBatch = true;
+          });
+        }
+        if (autoStereoBatch) this.beginFrameBatch();
       }
-    }
-    const oitExcluded =
-      this.autoSyncEcsFeatures && !isDirectOutput ? collectOitClaimedEntities(world) : undefined;
-    const hasDirectionalShadow = lights.some(
-      (l) => l.kind === 'directional' && l.castShadow === true,
-    );
-    if (this.morphGeometryHandle === undefined) {
-      const morphQ = world.query({ read: [MorphWeights] });
-      if (morphQ.ok) {
-        let hasMorphEntity = false;
-        morphQ.value.forEach(() => {
-          hasMorphEntity = true;
-        });
-        if (hasMorphEntity) {
-          this.enableMorphGeometry();
+      // Prepare current-frame light functions, light modifiers, texture bakes, and shadow
+      // projections BEFORE planar reflection captures so reflections always see current-frame lights & shadows.
+      this.ecsSource.prepareTextureBakes();
+      const atlas = this.prepareSceneLights(world, view, lights, view.camera.position, options);
+      if (!atlas.ok) {
+        if (autoStereoBatch) this.abortFrameBatch();
+        return atlas;
+      }
+      const preparedLights = atlas.value;
+      this.renderer.prepareShadowAtlas(view.camera, preparedLights);
+      const forceShadowRefresh = this.resolveForceShadowRefresh();
+      this.mediumFrameSync.bindFallbackBeforeCapture(
+        this.assets,
+        this.renderer,
+        this.ecsSource,
+        options.width,
+        options.height,
+      );
+      const { finalEnvBinding, baseCamera } = this.syncHostEcsSubsystems(
+        world,
+        view,
+        preparedLights,
+        envBinding,
+        options,
+        forceShadowRefresh ? this.frameNumber + 1 : undefined,
+      );
+      const outputTextureId = options.outputTextureId;
+      const visActive = this.viewportOutput.isActive();
+      const { mrtGBuffer, gbufferNormalMode } = this.resolveHostGbufferConfig(
+        options,
+        view,
+        visActive,
+      );
+      const { camera: mergedCamera, renderScale } = this.resolveHostCameraAndRenderScale(
+        world,
+        baseCamera,
+        options,
+        visActive,
+      );
+      this.mediumFrameSync.syncForFrame({
+        world,
+        assets: this.assets,
+        renderer: this.renderer,
+        ecsSource: this.ecsSource,
+        camera: mergedCamera,
+        width: Math.max(1, Math.round(options.width * renderScale)),
+        height: Math.max(1, Math.round(options.height * renderScale)),
+        frameId: this.frameNumber,
+        activePlanar: this.reflectionSync.getActivePlanarReflectionBinding(options.cameraEntity),
+      });
+      this.ecsSource.syncWaterOpaqueDepth(
+        Math.max(1, Math.round(options.width * renderScale)),
+        Math.max(1, Math.round(options.height * renderScale)),
+      );
+      this.syncDepthOfFieldForFrame(
+        mergedCamera,
+        options.width,
+        options.height,
+        renderScale,
+        mergedCamera.sampleCount === 4,
+        isCompositeOnly || visActive,
+      );
+      this.syncCapsuleShadowsForFrame(preparedLights, view.skylight, isCompositeOnly || visActive);
+      this.syncProjectedDecalsForFrame(world, isCompositeOnly || visActive);
+      this.syncPointsLinesForFrame(world, isCompositeOnly || visActive);
+      const wantSceneVelocity =
+        !isCompositeOnly &&
+        !visActive &&
+        (mergedCamera.motionBlur !== undefined ||
+          (mergedCamera.sampleCount !== 4 &&
+            (this.taaFeatureActive ||
+              this.tsrFeatureActive ||
+              mergedCamera.jitterNdc !== undefined)));
+      this.syncSceneVelocityForFrame(world, wantSceneVelocity, renderScale < 0.999);
+      const outlineRes = this.outlineSync.sync(
+        world,
+        this.outlineAdapter,
+        view,
+        options.cameraEntity,
+        isCompositeOnly || options.outputTextureId !== undefined,
+      );
+      if (!outlineRes.ok) return outlineRes;
+      const stencilRef = this.ecsSource.activeStencilRef;
+      const mainViewLights = this.cullViewLights(
+        preparedLights,
+        options,
+        isCompositeOnly,
+        mergedCamera.viewProj,
+      );
+      this.syncVolumetricFogRuntimeForFrame(options.width, options.height, renderScale);
+      const display = this.displayCameraViews.configure(options.displayCameraViews);
+      if (!display.ok) {
+        if (autoStereoBatch) this.abortFrameBatch();
+        return display;
+      }
+      const effectiveCamera = isCompositeOnly ? { ...mergedCamera, cullMask: 0 } : mergedCamera;
+      const effectiveSkylight =
+        options.ibl === false && view.skylight !== undefined
+          ? { ...view.skylight, irradianceOnly: true }
+          : view.skylight;
+      const atmosphereAerial = this.autowireSync.getAtmosphereAerialInput();
+      const wantsVisibleSurface =
+        options.renderPath === 'deferred' && options.visibleSurface === true && !visActive;
+      let preparedVs: ReturnType<EcsVisibleSurfaceTracker['prepare']> | undefined;
+      if (wantsVisibleSurface) {
+        preparedVs = this.visibleSurfaceTracker.prepare(
+          world,
+          this.ecsSource,
+          effectiveCamera,
+          options.geometryLane === 'direct' ? 'direct' : 'automatic',
+        );
+      } else if (this.wasVisibleSurfaceActive) {
+        this.visibleSurfaceTracker.resetHistory();
+        this.renderer.resetVisibleSurfaceHzb();
+        this.wasVisibleSurfaceActive = false;
+      }
+      const occlusionStatistics = this.occlusionStatisticsReadback();
+      const { forwardFullDepthSsao: effectiveForwardAo, deferredAo: effectiveDeferredAo } =
+        resolveHostPreOpaqueAoOptions(
+          this.preOpaqueAoConfig,
+          options,
+          forwardPrepassDisabled,
+          this.renderer.supportsForwardExtras,
+        );
+      const receipt = this.renderer.renderCompositeFrame({
+        ...view,
+        ...(effectiveSkylight === undefined ? {} : { skylight: effectiveSkylight }),
+        camera: effectiveCamera,
+        ...finalEnvBinding,
+        ...(atmosphereAerial === undefined ? {} : { atmosphereAerial }),
+        ...(isCompositeOnly ? { compositeOnly: true } : {}),
+        ...(forceShadowRefresh ? { shadowCastersRevision: this.frameNumber + 1 } : {}),
+        lights: mainViewLights,
+        occlusionCandidates: this.occlusionCull !== undefined,
+        occlusionIndirect: this.occlusionCull?.compactedThisFrame,
+        outputTextureId,
+        outputTextureFormats: options.outputTextureFormats,
+        outputColorLayer: options.outputColorLayer,
+        hdrReadbackTicketId: options.hdrReadbackTicketId,
+        ldrReadbackTicketId: options.ldrReadbackTicketId,
+        visibleSurfaceReadbackTicketId: wantsVisibleSurface
+          ? options.visibleSurfaceReadbackTicketId
+          : undefined,
+        snapshotCopies: options.snapshotCopies,
+        extraReadbacks: this.frameReadbacks(options.extraReadbacks, occlusionStatistics),
+        mrtGBuffer: isDirectOutput ? false : mrtGBuffer,
+        ...(isDirectOutput ? { directOutput: true } : {}),
+        ...resolveWorldOutputPolicy(options),
+        ...(options.forwardPrepass !== undefined ? { forwardPrepass: options.forwardPrepass } : {}),
+        ...(options.sceneHdrFormat !== undefined ? { sceneHdrFormat: options.sceneHdrFormat } : {}),
+        ...(options.forwardInlineSsr !== undefined
+          ? { forwardInlineSsr: options.forwardInlineSsr }
+          : {}),
+        ...(effectiveForwardAo !== undefined ? { forwardFullDepthSsao: effectiveForwardAo } : {}),
+        ...(options.renderPath === 'deferred' && !visActive ? { deferredPath: true } : {}),
+        ...(options.maxLocalLights !== undefined ? { maxLocalLights: options.maxLocalLights } : {}),
+        ...(options.clusterGrid !== undefined ? { clusterGrid: options.clusterGrid } : {}),
+        ...(options.geometryLane !== undefined ? { geometryLane: options.geometryLane } : {}),
+        ...(preparedVs !== undefined ? { visibleSurface: preparedVs.kernelData } : {}),
+        ...(effectiveDeferredAo !== undefined ? { deferredAo: effectiveDeferredAo } : {}),
+        ...(options.deferredSsr !== undefined ? { deferredSsr: options.deferredSsr } : {}),
+        ...(options.compactGbuffer === true ? { compactGbuffer: true } : {}),
+        ...(options.compactGbufferChannels === true ? { compactGbufferChannels: true } : {}),
+        ...(options.projectedDirectionalShadow === true
+          ? { projectedDirectionalShadow: true }
+          : {}),
+        ...(options.forwardScreenShadow !== undefined
+          ? {
+              forwardScreenShadow: {
+                ...options.forwardScreenShadow,
+                lightEntities: view.lightEntities,
+              },
+            }
+          : {}),
+        gbufferNormalMode:
+          options.compactGbuffer === true && gbufferNormalMode === 'view'
+            ? 'view-packed'
+            : gbufferNormalMode,
+        ...(renderScale < 0.999 ? { renderScale } : {}),
+        ...(this.ecsSource.hasSingleLayerMediumMaterials
+          ? { needOpaqueDepthSnapshot: true, hasSingleLayerMedium: true }
+          : {}),
+        ...(this.ecsSource.hasActiveWater
+          ? { hasWaterSlw: true, needOpaqueDepthSnapshot: this.renderer.supportsScene4Bgl }
+          : {}),
+        ...(this.subsystemsSync.isCameraUnderwater ? { waterUnderwater: true } : {}),
+        ...(this.subsystemsSync.isOitActive ? { oitEnabled: true } : {}),
+        stencilRef,
+        deltaSeconds: options.deltaSeconds,
+        elapsedSeconds: options.elapsedSeconds,
+      });
+      if (autoStereoBatch) {
+        if (!receipt.ok) {
+          this.settleOcclusionStatistics(occlusionStatistics?.ticketId, false);
+          this.visibleSurfaceTracker.discardPreparedFrame();
+          this.abortFrameBatch();
+          return receipt;
+        }
+        const batchRes = this.endFrameBatch();
+        if (!batchRes.ok) {
+          this.settleOcclusionStatistics(occlusionStatistics?.ticketId, false);
+          this.visibleSurfaceTracker.discardPreparedFrame();
+          return batchRes;
         }
       }
-    }
-    this.syncWaterFeatures(world, options, view.camera.position);
-    const syncRes = this.ecsSource.sync(world, {
-      deltaSeconds: options.deltaSeconds,
-      elapsedSeconds: options.elapsedSeconds,
-      excludedEntities: mergeExcludedEntities(oitExcluded, options.excludedEntities),
-      hasDirectionalShadow,
-      forwardPrepassDisabled,
-      forceCpuMorph: options.geometryLane === 'direct',
-      cameraEntity: options.cameraEntity,
-      keepMeshLevels: isCompositeOnly,
-    });
-    if (!syncRes.ok) return syncRes;
-    this.lastCameraPosition = view.camera.position;
-    this.displayCameraViews.configure(undefined);
-    let autoStereoBatch = false;
-    if (this.frameBatchDepth === 0) {
-      const stereoQ = world.query({ read: [Camera, StereoCamera] });
-      if (stereoQ.ok) {
-        stereoQ.value.forEach(() => {
-          autoStereoBatch = true;
-        });
+      this.settleOcclusionStatistics(occlusionStatistics?.ticketId, receipt.ok);
+      if (receipt.ok) {
+        this.lightFunctionAtlas.submitted();
+        this.waterFluidSync.submitted();
+        this.waterOceanSync.submitted();
+        if (options.outputTextureId === undefined) this.waterInfoSync.submitted(this.frameNumber);
+        if (preparedVs !== undefined) {
+          this.visibleSurfaceTracker.commitPreparedFrame();
+          this.lastVisibleSurfaceRecords = preparedVs.records;
+          this.wasVisibleSurfaceActive = true;
+        }
+        this.updatePostSubmitCapsuleShadowInspection();
+        if (this.frameBatchDepth > 0) {
+          appendHostBatchExecutedPassNames(
+            this.batchExecutedPassNames,
+            this.reflectionSync.getStatus().planarCapturedFacesThisFrame,
+            this.renderer.getExecutedPassNames(),
+          );
+          this.pendingBatchNotifyStatus = receipt.value.status;
+        } else {
+          this.batchExecutedPassNames.length = 0;
+          this.notifyWorldSubmitted(receipt.value.status);
+        }
+      } else if (preparedVs !== undefined) {
+        this.visibleSurfaceTracker.discardPreparedFrame();
       }
-      if (autoStereoBatch) this.beginFrameBatch();
+      return receipt;
+    } finally {
+      endRendererObserverFrame(this.renderer);
     }
-    this.mediumFrameSync.bindFallbackBeforeCapture(
-      this.assets,
-      this.renderer,
-      this.ecsSource,
-      options.width,
-      options.height,
-    );
-    const { finalEnvBinding, baseCamera } = this.syncHostEcsSubsystems(
-      world,
-      view,
-      lights,
-      envBinding,
-      oitExcluded,
-      options,
-    );
-    const outputTextureId = options.outputTextureId;
-    const visActive = this.viewportOutput.isActive();
-    const { mrtGBuffer, gbufferNormalMode } = this.resolveHostGbufferConfig(
-      options,
-      view,
-      visActive,
-    );
-    const { camera: mergedCamera, renderScale } = this.resolveHostCameraAndRenderScale(
-      world,
-      baseCamera,
-      options,
-      visActive,
-    );
-    this.mediumFrameSync.syncForFrame({
-      world,
-      assets: this.assets,
-      renderer: this.renderer,
-      ecsSource: this.ecsSource,
-      camera: mergedCamera,
-      width: Math.max(1, Math.round(options.width * renderScale)),
-      height: Math.max(1, Math.round(options.height * renderScale)),
-      frameId: this.frameNumber,
-      activePlanar: this.reflectionSync.getActivePlanarBinding(options.cameraEntity),
+  }
+
+  private syncAtmosphereIblForFrame(
+    envBinding: ReturnType<EcsEnvSync['sync']>,
+  ): ReturnType<EcsEnvSync['sync']> {
+    if (this.atmosphereHandle?.syncIbl === undefined) return envBinding;
+    const hasEquirect = envBinding.envCubeTextureId !== undefined;
+    const skyIbl = this.autowireSync.getPhysicalSkyIblInput(hasEquirect);
+    const synced = this.atmosphereHandle.syncIbl(skyIbl.active, skyIbl.signature);
+    if (synced.needsEnable && this.atmosphereHandle.iblFeature !== undefined) {
+      this.renderer.setFeatureEnabled(this.atmosphereHandle.iblFeature.name, true);
+    }
+    if (!hasEquirect && synced.binding !== undefined) {
+      return {
+        envCubeTextureId: synced.binding.textureId,
+        envCubeIntensity: skyIbl.intensity,
+        envCubeMipCount: synced.binding.mipCount,
+        envCubePrefiltered: true,
+      };
+    }
+    return envBinding;
+  }
+
+  private ensureMorphGeometryIfNeeded(world: World): void {
+    if (this.morphGeometryHandle !== undefined) return;
+    const morphQ = world.query({ read: [MorphWeights] });
+    if (!morphQ.ok) return;
+    let hasMorphEntity = false;
+    morphQ.value.forEach(() => {
+      hasMorphEntity = true;
     });
-    this.syncDepthOfFieldForFrame(
-      mergedCamera,
-      options.width,
-      options.height,
-      renderScale,
-      mergedCamera.sampleCount === 4,
-      isCompositeOnly || visActive,
-    );
-    this.syncCapsuleShadowsForFrame(lights, view.skylight, isCompositeOnly || visActive);
-    this.syncProjectedDecalsForFrame(world, isCompositeOnly || visActive);
-    this.syncPointsLinesForFrame(world, isCompositeOnly || visActive);
-    const wantSceneVelocity =
-      !isCompositeOnly &&
-      !visActive &&
-      (mergedCamera.motionBlur !== undefined ||
-        (mergedCamera.sampleCount !== 4 &&
-          (this.taaFeatureActive ||
-            this.tsrFeatureActive ||
-            mergedCamera.jitterNdc !== undefined)));
-    this.syncSceneVelocityForFrame(world, wantSceneVelocity);
-    const outlineRes = this.outlineSync.sync(
-      world,
-      this.outlineAdapter,
-      view,
-      options.cameraEntity,
-      isCompositeOnly || options.outputTextureId !== undefined,
-    );
-    if (!outlineRes.ok) return outlineRes;
-    const stencilRef = this.ecsSource.activeStencilRef;
-    const viewLights = this.cullViewLights(lights, options, isCompositeOnly, mergedCamera.viewProj);
-    const atlas = this.prepareSceneLights(world, view, viewLights, mergedCamera.position, options);
-    if (!atlas.ok) {
-      if (autoStereoBatch) this.abortFrameBatch();
-      return atlas;
+    if (hasMorphEntity) {
+      this.enableMorphGeometry();
     }
-    const volRenderW = Math.max(1, Math.round(options.width * renderScale));
-    const volRenderH = Math.max(1, Math.round(options.height * renderScale));
+  }
+
+  private syncVolumetricFogRuntimeForFrame(
+    width: number,
+    height: number,
+    renderScale: number,
+  ): void {
+    const volRenderW = Math.max(1, Math.round(width * renderScale));
+    const volRenderH = Math.max(1, Math.round(height * renderScale));
     const lfVolBindings = this.lightFunctionAtlas.getVolumeLightFunctionBindings();
     if (this.autoSyncEcsFeatures && this.autowireSync.getVolumetricFogHandle() !== undefined) {
       this.autowireSync.syncVolumetricRuntime(
@@ -2917,146 +3072,6 @@ export class KernelRenderHost {
         this.renderer.setFeatureEnabled(this.volumetricFogHandle.featureName, true);
       }
     }
-    const display = this.displayCameraViews.configure(options.displayCameraViews);
-    if (!display.ok) {
-      if (autoStereoBatch) this.abortFrameBatch();
-      return display;
-    }
-    this.ecsSource.prepareTextureBakes();
-    let hasFeatureShadowCasters = false;
-    for (const adapted of this.adaptedFeatures.values()) {
-      if (adapted.hasShadowCasters?.() === true) {
-        hasFeatureShadowCasters = true;
-        break;
-      }
-    }
-    const forceShadowRefresh = hasFeatureShadowCasters || this.hadFeatureShadowCasters;
-    this.hadFeatureShadowCasters = hasFeatureShadowCasters;
-    const effectiveCamera = isCompositeOnly ? { ...mergedCamera, cullMask: 0 } : mergedCamera;
-    const effectiveSkylight =
-      options.ibl === false && view.skylight !== undefined
-        ? { ...view.skylight, irradianceOnly: true }
-        : view.skylight;
-    const atmosphereAerial = this.autowireSync.getAtmosphereAerialInput();
-    const wantsVisibleSurface =
-      options.renderPath === 'deferred' && options.visibleSurface === true && !visActive;
-    let preparedVs: ReturnType<EcsVisibleSurfaceTracker['prepare']> | undefined;
-    if (wantsVisibleSurface) {
-      preparedVs = this.visibleSurfaceTracker.prepare(
-        world,
-        this.ecsSource,
-        effectiveCamera,
-        options.geometryLane === 'direct' ? 'direct' : 'automatic',
-      );
-    } else if (this.wasVisibleSurfaceActive) {
-      this.visibleSurfaceTracker.resetHistory();
-      this.renderer.resetVisibleSurfaceHzb();
-      this.wasVisibleSurfaceActive = false;
-    }
-    const occlusionStatistics = this.occlusionStatisticsReadback();
-    const receipt = this.renderer.renderCompositeFrame({
-      ...view,
-      ...(effectiveSkylight === undefined ? {} : { skylight: effectiveSkylight }),
-      camera: effectiveCamera,
-      ...finalEnvBinding,
-      ...(atmosphereAerial === undefined ? {} : { atmosphereAerial }),
-      ...(isCompositeOnly ? { compositeOnly: true } : {}),
-      ...(forceShadowRefresh ? { shadowCastersRevision: this.frameNumber + 1 } : {}),
-      lights: atlas.value,
-      occlusionCandidates: this.occlusionCull !== undefined,
-      occlusionIndirect: this.occlusionCull?.compactedThisFrame,
-      outputTextureId,
-      outputTextureFormats: options.outputTextureFormats,
-      outputColorLayer: options.outputColorLayer,
-      hdrReadbackTicketId: options.hdrReadbackTicketId,
-      ldrReadbackTicketId: options.ldrReadbackTicketId,
-      visibleSurfaceReadbackTicketId: wantsVisibleSurface
-        ? options.visibleSurfaceReadbackTicketId
-        : undefined,
-      snapshotCopies: options.snapshotCopies,
-      extraReadbacks: this.frameReadbacks(options.extraReadbacks, occlusionStatistics),
-      mrtGBuffer: isDirectOutput ? false : mrtGBuffer,
-      ...(isDirectOutput ? { directOutput: true } : {}),
-      ...(options.sceneHdrFormat !== undefined ? { sceneHdrFormat: options.sceneHdrFormat } : {}),
-      ...(options.forwardInlineSsr !== undefined
-        ? { forwardInlineSsr: options.forwardInlineSsr }
-        : {}),
-      ...(options.forwardFullDepthSsao !== undefined
-        ? { forwardFullDepthSsao: options.forwardFullDepthSsao }
-        : {}),
-      ...(options.renderPath === 'deferred' && !visActive ? { deferredPath: true } : {}),
-      ...(options.maxLocalLights !== undefined ? { maxLocalLights: options.maxLocalLights } : {}),
-      ...(options.clusterGrid !== undefined ? { clusterGrid: options.clusterGrid } : {}),
-      ...(options.geometryLane !== undefined ? { geometryLane: options.geometryLane } : {}),
-      ...(preparedVs !== undefined ? { visibleSurface: preparedVs.kernelData } : {}),
-      ...(options.deferredAo !== undefined ? { deferredAo: options.deferredAo } : {}),
-      ...(options.deferredSsr !== undefined ? { deferredSsr: options.deferredSsr } : {}),
-      ...(options.compactGbuffer === true ? { compactGbuffer: true } : {}),
-      ...(options.compactGbufferChannels === true ? { compactGbufferChannels: true } : {}),
-      ...(options.projectedDirectionalShadow === true ? { projectedDirectionalShadow: true } : {}),
-      ...(options.forwardScreenShadow !== undefined
-        ? {
-            forwardScreenShadow: {
-              ...options.forwardScreenShadow,
-              lightEntities: view.lightEntities,
-            },
-          }
-        : {}),
-      gbufferNormalMode:
-        options.compactGbuffer === true && gbufferNormalMode === 'view'
-          ? 'view-packed'
-          : gbufferNormalMode,
-      ...(renderScale < 0.999 ? { renderScale } : {}),
-      ...(this.ecsSource.hasSingleLayerMediumMaterials
-        ? { needOpaqueDepthSnapshot: true, hasSingleLayerMedium: true }
-        : {}),
-      ...(this.ecsSource.hasActiveWater ? { hasWaterSlw: true } : {}),
-      ...(this.subsystemsSync.isCameraUnderwater ? { waterUnderwater: true } : {}),
-      stencilRef,
-      deltaSeconds: options.deltaSeconds,
-      elapsedSeconds: options.elapsedSeconds,
-    });
-    if (autoStereoBatch) {
-      if (!receipt.ok) {
-        this.settleOcclusionStatistics(occlusionStatistics?.ticketId, false);
-        this.visibleSurfaceTracker.discardPreparedFrame();
-        this.abortFrameBatch();
-        return receipt;
-      }
-      const batchRes = this.endFrameBatch();
-      if (!batchRes.ok) {
-        this.settleOcclusionStatistics(occlusionStatistics?.ticketId, false);
-        this.visibleSurfaceTracker.discardPreparedFrame();
-        return batchRes;
-      }
-    }
-    this.settleOcclusionStatistics(occlusionStatistics?.ticketId, receipt.ok);
-    if (receipt.ok) {
-      this.lightFunctionAtlas.submitted();
-      this.waterFluidSync.submitted();
-      this.waterOceanSync.submitted();
-      if (options.outputTextureId === undefined) this.waterInfoSync.submitted(this.frameNumber);
-      if (preparedVs !== undefined) {
-        this.visibleSurfaceTracker.commitPreparedFrame();
-        this.lastVisibleSurfaceRecords = preparedVs.records;
-        this.wasVisibleSurfaceActive = true;
-      }
-      this.updatePostSubmitCapsuleShadowInspection();
-      if (this.frameBatchDepth > 0) {
-        for (const passName of this.renderer.getExecutedPassNames()) {
-          if (!this.batchExecutedPassNames.includes(passName)) {
-            this.batchExecutedPassNames.push(passName);
-          }
-        }
-        this.pendingBatchNotifyStatus = receipt.value.status;
-      } else {
-        this.batchExecutedPassNames.length = 0;
-        this.notifyWorldSubmitted(receipt.value.status);
-      }
-    } else if (preparedVs !== undefined) {
-      this.visibleSurfaceTracker.discardPreparedFrame();
-    }
-    return receipt;
   }
 
   private resolveHostGbufferConfig(
@@ -3131,7 +3146,7 @@ export class KernelRenderHost {
     this.sceneVelocityGpuDriven = enabled;
   }
 
-  private syncSceneVelocityForFrame(world: World, active: boolean): void {
+  private syncSceneVelocityForFrame(world: World, active: boolean, drsEnabled: boolean): void {
     if (!active) {
       if (this.sceneVelocityHandle !== undefined && this.sceneVelocityEnabled) {
         this.sceneVelocityHandle.setActive(false);
@@ -3143,16 +3158,26 @@ export class KernelRenderHost {
       return;
     }
     if (this.sceneVelocityHandle === undefined) {
-      const created = createSceneVelocityKernelFeature(this.assets);
+      const caps = this.resolveFeatureCapabilityFlags();
+      const created = createSceneVelocityKernelFeature(this.assets, {
+        supportsCompute: caps.supportsCompute,
+      });
       if (!created.ok) return;
       this.sceneVelocityHandle = created.value;
-      this.sceneVelocitySync = new EcsSceneVelocitySync(this.assets);
+      this.sceneVelocitySync = new EcsSceneVelocitySync(
+        this.assets,
+        (handle) => this.renderer.getMeshRecord(Number(handle)),
+        { supportsCompute: caps.supportsCompute },
+      );
       this.sceneVelocityHandle.setActive(true);
       this.renderer.registerFeature(this.sceneVelocityHandle.feature);
       this.sceneVelocityEnabled = true;
     }
     const changed = this.sceneVelocityHandle.setActive(true);
-    const covChanged = this.sceneVelocityHandle.setEmitCoverage(!this.tsrFeatureActive);
+    // Authoritative rule (9f09ae2490~1:display-ports.ts): TAAU+DRS emits coverage; TSR+DRS uses tsr-dilate.
+    const covChanged = this.sceneVelocityHandle.setEmitCoverage(
+      !this.tsrFeatureActive && drsEnabled,
+    );
     if (!this.sceneVelocityEnabled || changed) {
       this.sceneVelocityEnabled = true;
       this.renderer.setFeatureEnabled(this.sceneVelocityHandle.feature.name, true);
@@ -3514,22 +3539,10 @@ export class KernelRenderHost {
     ) {
       this.renderer.invalidateFeatureGraph();
     }
-    if (tsrActive && this.tsrHandle !== undefined) {
-      this.tsrHandle.setActiveViewKey(
-        options.cameraEntity !== undefined ? `v${Number(options.cameraEntity)}` : '',
-      );
-      if (Math.abs(this.tsrHandle.getRenderScale() - renderScale) > 1e-4) {
-        this.tsrHandle.setRenderScale(renderScale);
-      }
-      const needsHalf =
-        baseCamera.bloom?.enabled === true ||
-        (baseCamera.autoExposure !== undefined && baseCamera.autoExposure.mode !== 'manual') ||
-        baseCamera.lensFlare !== undefined;
-      if (this.tsrHandle.setEmitHalfOutput(needsHalf)) {
-        this.renderer.invalidateFeatureGraph();
-      }
-    }
     let camera = this.applyHostCameraOverrides(world, baseCamera, options, visActive);
+    if (tsrActive) {
+      this.syncTsrForFrame(world, baseCamera, options, renderScale);
+    }
     const taaFeatureEntry = this.renderer.listFeatures().find((f) => f.name === 'kernel.taa');
     const taaActive =
       !visActive && !tsrActive && this.taaFeatureActive && taaFeatureEntry?.enabled === true;
@@ -3546,6 +3559,7 @@ export class KernelRenderHost {
         rh,
         renderScale,
         tsrActive,
+        this.tsrJitterScratch,
       );
     }
     return { camera, renderScale };
@@ -3669,7 +3683,7 @@ export class KernelRenderHost {
       this.assets.destroyTexture(this.cachedColorLut.textureId);
       this.cachedColorLut = undefined;
     }
-    const format = GPU_TO_KERNEL_TEXTURE_FORMAT[asset.format] ?? TEXTURE_FORMAT_RGBA8_UNORM;
+    const format = resolveKernelTextureFormat(asset.format);
     const created = this.assets.createTexture(
       {
         width: n,
@@ -3775,7 +3789,10 @@ export class KernelRenderHost {
     if (this.frameBatchDepth === 0 && this.batchExecutedPassNames.length > 0) {
       return this.batchExecutedPassNames;
     }
-    return this.renderer.getExecutedPassNames();
+    return collectHostExecutedPassNames(
+      this.reflectionSync.getStatus().planarCapturedFacesThisFrame,
+      this.renderer.getExecutedPassNames(),
+    );
   }
 
   getGraphTarget(_name: string):
@@ -3879,6 +3896,7 @@ export class KernelRenderHost {
     }
     this.tsrHandle = undefined;
     this.autoExposureHandle = undefined;
+    this.autoExposureHalfRes = false;
     if (this.cachedColorLut !== undefined) {
       this.assets.destroyTexture(this.cachedColorLut.textureId);
       this.cachedColorLut = undefined;
@@ -3889,7 +3907,7 @@ export class KernelRenderHost {
     this.giController.reset();
     this.lumenActive = false;
     this.autowireSync.reset();
-    this.reflectionSync.dispose(this.assets);
+    this.reflectionSync.dispose(this.assets, this.reflectionAdapter);
     this.mediumFrameSync.dispose(this.assets);
     this.subsystemsSync.dispose(this.assets);
     this.editorAssistanceSync.reset();
@@ -3941,59 +3959,11 @@ export function createKernelRenderHostFromRenderer(
   return KernelRenderHost.fromRenderer(renderer, options);
 }
 
-export interface OwnedKernelRenderHost {
-  readonly host: KernelRenderHost;
-  readonly kernel: WasmWgpuRenderKernel;
-  /** The format of the surface a device-owning kernel presents to. */
-  readonly surfaceFormat?: GPUTextureFormat | undefined;
-  /** Settles when a device-owning kernel loses its device. */
-  readonly deviceLost?: Promise<{ readonly reason: string; readonly message: string }> | undefined;
-  /** See `WasmWgpuRenderKernel.onDeviceError`. */
-  readonly onDeviceError?: ((listener: (message: string) => void) => () => void) | undefined;
-  /** Starts GPU pass timing on a device-owning kernel; false without timestamp queries. */
-  readonly enablePassTiming?:
-    | ((maxPassesPerFrame: number, maxFramesInFlight: number) => boolean)
-    | undefined;
-  /** Limits of the device a device-owning kernel created, keyed by their WebGPU names. */
-  readonly deviceLimits?: Readonly<Record<string, number>> | undefined;
-  /** Nanoseconds per timestamp tick of a device-owning kernel, when it can time passes. */
-  readonly timestampPeriodNanoseconds?: number | undefined;
-  /** The pass timings of the frame a device-owning kernel submitted last. */
-  readonly takeFrameTiming?:
-    | (() => ReturnType<WasmWgpuRenderKernel['takeFrameTiming']>)
-    | undefined;
-  /** The kernel's call journal up to the last submitted frame, when it was created with a budget. */
-  readonly captureKernelJournal?:
-    | (() => ReturnType<WasmWgpuRenderKernel['captureJournal']>)
-    | undefined;
-  /** Presents a device-owning kernel's surface in a colour space; the value is whether it applied. */
-  readonly setSurfaceColorSpace?:
-    | ((colorSpace: 'srgb' | 'display-p3') => Result<boolean, KernelError>)
-    | undefined;
-  dispose(): void;
-}
+export type OwnedKernelRenderHost = OwnedKernelRenderHostLike<KernelRenderHost>;
 
-export interface CreateKernelRenderHostForCanvasOptions extends KernelRenderHostOptions {
-  /** The initialized `@forgeax/engine-wgpu-wasm` module that contains the kernel. */
-  readonly wgpuWasmModule: WasmWgpuKernelModule;
-  /** The browser GPU implementation the kernel creates its device on. */
-  readonly backend: 'webgpu' | 'webgl2';
-  /** Observes the device the kernel creates; a frame recorder attaches here. */
-  readonly gpuDeviceObserver?: KernelGpuDeviceObserver | undefined;
-  /** See `WasmWgpuRenderKernel.createForCanvas`. */
-  readonly submitFault?: (() => KernelSubmitFault | undefined) | undefined;
-  /** How the page composites the canvas; `'opaque'` when omitted. */
-  readonly surfaceAlphaMode?: 'opaque' | 'premultiplied' | undefined;
-  /**
-   * A presentation target the kernel cannot bind itself; see
-   * `WasmWgpuRenderKernel.createForCanvas`. Pass `null` as the canvas with it.
-   */
-  readonly hostSurface?: ((device: GPUDevice) => () => GPUTexture | null | undefined) | undefined;
-  /** See `WasmWgpuRenderKernel.createForCanvas`. */
-  readonly journalBudgetBytes?: number | undefined;
-  /** See `WasmWgpuRenderKernel.createForCanvas`. */
-  readonly captureTwin?: boolean | undefined;
-}
+export interface CreateKernelRenderHostForCanvasOptions
+  extends KernelRenderHostOptions,
+    Omit<CanvasKernelBootstrapOptions, 'hdrFormat'> {}
 
 /**
  * Bootstraps a `KernelRenderHost` on a kernel that creates its own device. With a canvas it
@@ -4005,68 +3975,7 @@ export async function createKernelRenderHostForCanvas(
   canvas: WasmWgpuKernelCanvas | null,
   options: CreateKernelRenderHostForCanvasOptions,
 ): Promise<Result<OwnedKernelRenderHost, KernelError>> {
-  let kernel: WasmWgpuRenderKernel;
-  try {
-    kernel = await WasmWgpuRenderKernel.createForCanvas(
-      options.wgpuWasmModule,
-      canvas,
-      options.backend,
-      {
-        ...(options.gpuDeviceObserver === undefined
-          ? {}
-          : { gpuDeviceObserver: options.gpuDeviceObserver }),
-        ...(options.submitFault === undefined ? {} : { submitFault: options.submitFault }),
-        ...(options.surfaceAlphaMode === undefined
-          ? {}
-          : { surfaceAlphaMode: options.surfaceAlphaMode }),
-        ...(options.hostSurface === undefined ? {} : { hostSurface: options.hostSurface }),
-        ...(options.journalBudgetBytes === undefined
-          ? {}
-          : { journalBudgetBytes: options.journalBudgetBytes }),
-        ...(options.captureTwin === undefined ? {} : { captureTwin: options.captureTwin }),
-      },
-    );
-  } catch (cause) {
-    return kernelErr(
-      'kernel-surface-unavailable',
-      'createKernelRenderHostForCanvas',
-      canvas === null
-        ? `a headless ${options.backend} device`
-        : `a ${options.backend} device for the canvas`,
-      cause instanceof Error ? cause.message : String(cause),
-    );
-  }
-  const outputFormat = kernel.surfaceFormat();
-  const hostRes = KernelRenderHost.create(kernel, {
-    ...options,
-    headless: canvas === null && options.hostSurface === undefined,
-    ...(outputFormat === undefined ? {} : { outputFormat }),
-    ...(options.hdrFormat === undefined && kernel.supportsHdrColorTargets()
-      ? { hdrFormat: 'rgba16float' as const }
-      : {}),
-  });
-  if (!hostRes.ok) {
-    kernel.dispose();
-    return hostRes;
-  }
-  let disposed = false;
-  return ok({
-    host: hostRes.value,
-    kernel,
-    surfaceFormat: outputFormat,
-    deviceLost: kernel.deviceLost,
-    onDeviceError: (listener) => kernel.onDeviceError(listener),
-    setSurfaceColorSpace: (colorSpace) => kernel.setSurfaceColorSpace(colorSpace),
-    enablePassTiming: (maxPasses, maxFrames) => kernel.enablePassTiming(maxPasses, maxFrames),
-    deviceLimits: kernel.deviceLimits(),
-    timestampPeriodNanoseconds: kernel.timestampPeriodNanoseconds(),
-    takeFrameTiming: () => kernel.takeFrameTiming(),
-    captureKernelJournal: () => kernel.captureJournal(),
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      hostRes.value.dispose();
-      kernel.dispose();
-    },
-  });
+  return bootstrapOwnedCanvasKernelHost(canvas, options, (kernel, hostOptions) =>
+    KernelRenderHost.create(kernel, hostOptions),
+  );
 }

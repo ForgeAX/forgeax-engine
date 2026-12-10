@@ -4,12 +4,25 @@ import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import {
   BarrelDistortion,
   Camera,
+  DEFAULT_STANDARD_PROFILE,
   MeshFilter,
   MeshRenderer,
   perspective,
 } from '@forgeax/engine-render';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { describe, expect, it, vi } from 'vitest';
+import {
+  applyStandardCompatOutputPolicy,
+  buildStandardOutputWorldOptions,
+  collectExecutedCompatPassNames,
+  createCompatGtaoState,
+  createStandardCompatOutputPolicy,
+  isBloomGraphPassName,
+  isExplicitProfileAoConfig,
+  mapCompatOutputGraphPassNames,
+  updateExplicitProfileAoState,
+} from '../kernel-compat-helpers';
+import { buildTimingObservationFromData } from '../kernel-compat-inspection';
 import {
   createKernelDynamicGeometryController,
   extractSubmittedBarrelMapping,
@@ -158,5 +171,237 @@ describe('kernel compat surface helpers', () => {
     const bgraView = new DataView(bgraRes.pixels.buffer);
     expect(bgraView.getUint16(0, true)).toBe(0x3c00); // R = 1.0
     expect(bgraView.getUint16(4, true)).toBe(0x0000); // B = 0.0
+  });
+
+  it('reports true consolidated executed graph pass names without fabricated compat maps', () => {
+    const executed = [
+      'standard-forward-opaque',
+      'post-scene-color-half',
+      'bloom-prefilter',
+      'bloom-down-1',
+      'bloom-down-2',
+      'bloom-up-2',
+      'bloom-up-1',
+      'bloom-up-0',
+      'standard-grade',
+      '__compat-capture.standard-grade-output',
+      'smaa-blend',
+      'standard-encode',
+      'standard-final',
+    ];
+    expect(collectExecutedCompatPassNames(executed)).toEqual([
+      'standard-forward-opaque',
+      'main',
+      'post-scene-color-half',
+      'bloom-prefilter',
+      'bloom-down-1',
+      'bloom-down-2',
+      'bloom-up-2',
+      'bloom-up-1',
+      'bloom-up-0',
+      'standard-grade',
+      'smaa-blend',
+      'standard-encode',
+      'standard-final',
+      'forward-display-draws',
+    ]);
+    expect(
+      collectExecutedCompatPassNames([
+        'standard-forward-opaque',
+        'smaa-edges',
+        'smaa-weights',
+        'smaa-blend',
+      ]).filter((n) => n.startsWith('smaa-')),
+    ).toEqual([
+      'smaa-area-upload',
+      'smaa-search-upload',
+      'smaa-edges',
+      'smaa-weights',
+      'smaa-blend',
+    ]);
+    expect(
+      collectExecutedCompatPassNames([
+        'standard-forward-opaque',
+        'standard-transparent-pre',
+        'standard-transmission-copy-1',
+        'standard-transmission-mipgen-1',
+        'standard-transmission-back',
+        'standard-transmission-copy-2',
+        'standard-transmission-mipgen-2',
+        'standard-forward-transparent',
+      ]),
+    ).toEqual([
+      'standard-forward-opaque',
+      'main',
+      'transparent-before-transmission',
+      'transmission-backdrop-pre-copy',
+      'transmission-backdrop-pre-mip',
+      'transmission-backs',
+      'transmission-backdrop-copy',
+      'transmission-backdrop-mip',
+      'transmission-forward',
+      'forward-display-draws',
+    ]);
+    expect(
+      mapCompatOutputGraphPassNames(
+        [
+          'standard-hdr-readback',
+          'standard-grade',
+          'barrel-distortion',
+          'standard-ldr-readback',
+          'standard-encode',
+          'standard-final',
+          'standard-readback',
+        ],
+        ['linear-hdr', 'linear-ldr', 'final-display'],
+      ),
+    ).toEqual([
+      'linear-hdr-observation',
+      'standard-grade',
+      'barrel-distortion',
+      'linear-ldr-observation',
+      'standard-encode',
+      'standard-final',
+      'final-display-observation',
+    ]);
+
+    expect(isBloomGraphPassName('bloom-prefilter')).toBe(true);
+    expect(isBloomGraphPassName('bloom-down-1')).toBe(true);
+    expect(isBloomGraphPassName('bloom-up-0')).toBe(true);
+    expect(isBloomGraphPassName('bloom-downsample')).toBe(true);
+    expect(isBloomGraphPassName('post-scene-color-half')).toBe(false);
+    expect(isBloomGraphPassName('standard-grade')).toBe(false);
+
+    const timing = buildTimingObservationFromData(
+      {
+        frameId: 1,
+        deviceGeneration: 1,
+        graphGeneration: 1,
+        backendKind: 'webgpu',
+        passNames: ['post-scene-color-half', 'bloom-prefilter', 'bloom-down-1', 'standard-grade'],
+        handle: undefined,
+      },
+      {
+        timestampPeriodNanoseconds: 1,
+        passCapacity: 16,
+        droppedPassCount: 0,
+        passes: [
+          {
+            labelId: 1,
+            passKind: 'raster',
+            executionIndex: 0,
+            beginningTick: 0n,
+            endTick: 100n,
+            durationNanoseconds: 100,
+            equalTicks: false,
+            invertedTicks: false,
+          },
+          {
+            labelId: 2,
+            passKind: 'raster',
+            executionIndex: 1,
+            beginningTick: 100n,
+            endTick: 250n,
+            durationNanoseconds: 150,
+            equalTicks: false,
+            invertedTicks: false,
+          },
+          {
+            labelId: 3,
+            passKind: 'raster',
+            executionIndex: 2,
+            beginningTick: 250n,
+            endTick: 350n,
+            durationNanoseconds: 100,
+            equalTicks: false,
+            invertedTicks: false,
+          },
+          {
+            labelId: 4,
+            passKind: 'raster',
+            executionIndex: 3,
+            beginningTick: 350n,
+            endTick: 500n,
+            durationNanoseconds: 150,
+            equalTicks: false,
+            invertedTicks: false,
+          },
+        ],
+      },
+    );
+    expect(timing.status).toBe('complete');
+    if (timing.status === 'complete') {
+      expect(timing.frame.passes.map((p) => p.passName)).toEqual([
+        'post-scene-color-half',
+        'bloom-prefilter',
+        'bloom-down-1',
+        'standard-grade',
+      ]);
+    }
+  });
+
+  it('wires outputDither, outputContract, outputColorSpace, and premultipliedAlpha policy overrides', () => {
+    const policy = createStandardCompatOutputPolicy();
+    const defaultProfile = { renderPath: 'forward' as const };
+    expect(buildStandardOutputWorldOptions(policy, defaultProfile, 'srgb')).toEqual({
+      outputColorSpace: 'srgb',
+      portableOutputContract: false,
+      outputDither: true,
+      outputContract: 'standard-output-v2',
+    });
+
+    const requestedSpace = applyStandardCompatOutputPolicy(policy, {
+      outputDither: false,
+      outputContract: 'standard-output-v1',
+      outputColorSpace: 'display-p3',
+      premultipliedAlpha: true,
+    });
+    expect(requestedSpace).toBe('display-p3');
+    expect(buildStandardOutputWorldOptions(policy, defaultProfile, 'display-p3')).toEqual({
+      outputColorSpace: 'display-p3',
+      portableOutputContract: true,
+      outputDither: false,
+      outputContract: 'standard-output-v1',
+      premultipliedAlpha: true,
+    });
+
+    // Calling configureStandard(undefined) resets policy overrides cleanly.
+    expect(applyStandardCompatOutputPolicy(policy, undefined)).toBeUndefined();
+    expect(buildStandardOutputWorldOptions(policy, defaultProfile, 'srgb')).toEqual({
+      outputColorSpace: 'srgb',
+      portableOutputContract: false,
+      outputDither: true,
+      outputContract: 'standard-output-v2',
+    });
+  });
+  it('distinguishes explicit profile AO configs (including forward ssao) from inherited default profile spreads', () => {
+    expect(isExplicitProfileAoConfig(undefined)).toBe(false);
+    expect(isExplicitProfileAoConfig(DEFAULT_STANDARD_PROFILE.ambientOcclusion)).toBe(false);
+    expect(
+      isExplicitProfileAoConfig(Object.freeze({ enabled: true, method: 'ssao' as const })),
+    ).toBe(false);
+    expect(isExplicitProfileAoConfig({ enabled: true, method: 'ssao' })).toBe(true);
+    expect(isExplicitProfileAoConfig({ enabled: true, method: 'gtao' })).toBe(true);
+    expect(isExplicitProfileAoConfig({ enabled: false, method: 'ssao' })).toBe(false);
+
+    const gtaoState = createCompatGtaoState();
+    let currentAo = DEFAULT_STANDARD_PROFILE.ambientOcclusion;
+    // Spreading inspect().profile without replacing ambientOcclusion keeps explicitProfileAo false.
+    updateExplicitProfileAoState(gtaoState, currentAo, currentAo);
+    expect(gtaoState.explicitProfileAo).toBe(false);
+
+    // Explicitly passing { enabled: true, method: 'ssao' } (unlit-ao) activates explicitProfileAo.
+    const explicitSsao = { enabled: true, method: 'ssao' as const };
+    updateExplicitProfileAoState(gtaoState, explicitSsao, currentAo);
+    currentAo = explicitSsao;
+    expect(gtaoState.explicitProfileAo).toBe(true);
+
+    // Subsequent unrelated profile spread preserves explicitProfileAo = true.
+    updateExplicitProfileAoState(gtaoState, currentAo, currentAo);
+    expect(gtaoState.explicitProfileAo).toBe(true);
+
+    // Resetting to DEFAULT_STANDARD_PROFILE.ambientOcclusion or enabled: false clears it.
+    updateExplicitProfileAoState(gtaoState, DEFAULT_STANDARD_PROFILE.ambientOcclusion, currentAo);
+    expect(gtaoState.explicitProfileAo).toBe(false);
   });
 });

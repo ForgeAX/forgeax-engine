@@ -769,7 +769,7 @@ export class SceneDeltaWriter {
   }
 }
 
-/** A receiver's last accepted FXK1 revision and quantized light table. */
+/** A receiver's last accepted FXK1 revision, quantized light table, and sticky transparent sort config. */
 export class KernelScenePublication {
   private acceptedRevision = 0;
   get revision(): number {
@@ -779,8 +779,26 @@ export class KernelScenePublication {
   private previousLights: Uint8Array | undefined;
   private lightOffset = 0;
   private lightLength = 0;
+  private lastCommittedSortConfigBits = 0;
 
-  begin(writer: SceneDeltaWriter, elapsedSeconds = 0, deltaSeconds = 1 / 60): void {
+  get sortConfigBits(): number {
+    return this.lastCommittedSortConfigBits;
+  }
+
+  hasSortConfigChange(sortConfigBits: number | undefined): boolean {
+    return (
+      sortConfigBits !== undefined && sortConfigBits >>> 0 !== this.lastCommittedSortConfigBits
+    );
+  }
+
+  begin(
+    writer: SceneDeltaWriter,
+    elapsedSeconds = 0,
+    deltaSeconds = 1 / 60,
+    sortConfigBits?: number,
+  ): void {
+    const effectiveSortBits =
+      sortConfigBits === undefined ? this.lastCommittedSortConfigBits : sortConfigBits >>> 0;
     writer.reset(
       1,
       this.revision + 1,
@@ -788,6 +806,8 @@ export class KernelScenePublication {
       this.revision === 0 ? DELTA_FLAG_BASELINE : 0,
       elapsedSeconds,
       deltaSeconds,
+      elapsedSeconds,
+      effectiveSortBits,
     );
     this.lightLength = 0;
   }
@@ -809,8 +829,13 @@ export class KernelScenePublication {
   }
 
   accept(writer: SceneDeltaWriter): void {
+    const finished = writer.finish();
+    if (finished.byteLength >= SCENE_DELTA_HEADER_BYTES) {
+      const dv = new DataView(finished.buffer, finished.byteOffset, finished.byteLength);
+      this.lastCommittedSortConfigBits = dv.getUint32(56, true);
+    }
     if (this.lightLength > 0) {
-      const bytes = writer.finish().subarray(this.lightOffset, this.lightOffset + this.lightLength);
+      const bytes = finished.subarray(this.lightOffset, this.lightOffset + this.lightLength);
       if (this.previousLights?.length === bytes.length) this.previousLights.set(bytes);
       else this.previousLights = bytes.slice();
     }
@@ -822,5 +847,6 @@ export class KernelScenePublication {
     this.previousLights = undefined;
     this.pending = undefined;
     this.acceptedRevision = this.lightLength = 0;
+    this.lastCommittedSortConfigBits = 0;
   }
 }

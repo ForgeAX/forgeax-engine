@@ -1,12 +1,11 @@
 // Single-Authority Physical Spherical Atmosphere Sky KernelRenderFeature on KernelRenderGraph:
 //   - Consumes `@forgeax/engine-shader` atmosphere modules directly (zero inline WGSL)
-//   - Produces real Transmittance (256x64), Multi-Scatter (32x32), Sky-View (192x208),
-//     Distant Sky Light (1x1), and Aerial Perspective LUTs (3D compute on WebGPU;
-//     packed rgba32uint 2D raster fallback on WebGL2)
-//   - Composites sky background and aerial perspective + sky height fog directly onto `currentColor`
-//     with zero scene-color copy
-//   - Captures 6-face physical sky IBL cubemap (`atmosphere-cubemap.wgsl`) and projects
-//     7-vector Lambertian SH polynomial (`SKY_SH_WGSL`) with mip generation.
+//   - Runs Transmittance (256x64), Multi-Scatter (32x32), Distant Sky Light (1x1),
+//     Sky-View (192x208), Aerial Perspective LUTs (3D compute on WebGPU; packed rgba32uint
+//     2D raster fallback on WebGL2), IBL cubemap + SH, and `atmosphere-background` pre-opaque
+//   - Publishes LUT handles + `atmosphereCloudSources` + `atmosphere` bundle onto `targets.extras`
+//   - Uses `rgba16float` (never `rgba32float`) render targets on `!supportsCompute` (CAP-P0-11)
+//   - Emits `atmosphere-opaque-composition` post-opaque / pre-cloud without copying scene color.
 
 import {
   ATMOSPHERE_BACKGROUND_MSAA_WGSL,
@@ -19,19 +18,17 @@ import {
   SKY_SH_WGSL,
 } from '@forgeax/engine-shader';
 import type { KernelAssetApi, KernelOwnedAssetApi } from '../../contract.js';
-import {
-  TEXTURE_FORMAT_RGBA16_FLOAT,
-  TEXTURE_FORMAT_RGBA32_FLOAT,
-  TEXTURE_FORMAT_RGBA32_UINT,
-} from '../../dynamic-texture.js';
+import { TEXTURE_FORMAT_RGBA16_FLOAT, TEXTURE_FORMAT_RGBA32_UINT } from '../../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../../errors.js';
 import type {
   KernelGraphTextureHandle,
+  KernelPipelineTargets,
   KernelRenderFeature,
   KernelRenderFeatureStage,
   KernelRenderGraphBuilderLike,
 } from '../../graph/types.js';
 import type { BindingSetId, BufferId, ShaderProgramId, TextureId } from '../../handles.js';
+import { extractProjectionNearFar } from '../depth-pyramid.js';
 import { kernelMat4Invert } from '../math.js';
 import type {
   KernelStandardCloudShadow,
@@ -39,8 +36,76 @@ import type {
   KernelStandardPipelineFrame,
 } from '../types.js';
 
+export const ATMOSPHERE_SKY_FEATURE_NAME = 'kernel.atmosphere-sky';
+const ATMOSPHERE_BACKGROUND_STAGE_LABEL = 'atmosphere-background';
+
+export { ATMOSPHERE_BACKGROUND_STAGE_LABEL as ATMOSPHERE_BACKGROUND_PASS_NAME };
+
+const ATMOSPHERE_COMPOSITION_STAGE_LABEL = 'atmosphere-opaque-composition';
+
+export { ATMOSPHERE_COMPOSITION_STAGE_LABEL as ATMOSPHERE_COMPOSITION_PASS_NAME };
+
+const ATMOSPHERE_EXTRAS_SLOT = 'atmosphere';
+
+export { ATMOSPHERE_EXTRAS_SLOT as ATMOSPHERE_EXTRAS_KEY };
+
+const ATMOSPHERE_CLOUD_SOURCES_EXTRAS_SLOT = 'atmosphereCloudSources';
+
+export { ATMOSPHERE_CLOUD_SOURCES_EXTRAS_SLOT as ATMOSPHERE_CLOUD_SOURCES_EXTRAS_KEY };
+
+const ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_SLOT = 'atmosphere-background-pre-opaque';
+
+export {
+  ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_SLOT as ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_KEY,
+};
+
+const ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_SLOT = 'opaque-fog-handled';
+
+export { ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_SLOT as ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_KEY };
+
+const ATMOSPHERE_LUT_TRANSMITTANCE_SLOT = 'atmo-lut-transmittance';
+
+export { ATMOSPHERE_LUT_TRANSMITTANCE_SLOT as ATMOSPHERE_LUT_TRANSMITTANCE_KEY };
+
+const ATMOSPHERE_LUT_MULTISCATTER_SLOT = 'atmo-lut-multiscatter';
+
+export { ATMOSPHERE_LUT_MULTISCATTER_SLOT as ATMOSPHERE_LUT_MULTISCATTER_KEY };
+
+const ATMOSPHERE_LUT_SKY_VIEW_SLOT = 'atmo-lut-sky-view';
+
+export { ATMOSPHERE_LUT_SKY_VIEW_SLOT as ATMOSPHERE_LUT_SKY_VIEW_KEY };
+
+const ATMOSPHERE_LUT_DISTANT_SLOT = 'atmo-lut-distant';
+
+export { ATMOSPHERE_LUT_DISTANT_SLOT as ATMOSPHERE_LUT_DISTANT_KEY };
+
+const ATMOSPHERE_LUT_AERIAL_PERSPECTIVE_SLOT = 'atmo-lut-aerial-perspective';
+
+export { ATMOSPHERE_LUT_AERIAL_PERSPECTIVE_SLOT as ATMOSPHERE_LUT_AERIAL_PERSPECTIVE_KEY };
+
+const ATMOSPHERE_LUT_AERIAL_TRANSMITTANCE_SLOT = 'atmo-lut-aerial-transmittance';
+
+export { ATMOSPHERE_LUT_AERIAL_TRANSMITTANCE_SLOT as ATMOSPHERE_LUT_AERIAL_TRANSMITTANCE_KEY };
+
+const ATMOSPHERE_LUT_AERIAL_FAST_SLOT = 'atmo-lut-aerial-fast';
+
+export { ATMOSPHERE_LUT_AERIAL_FAST_SLOT as ATMOSPHERE_LUT_AERIAL_FAST_KEY };
+
+const ATMOSPHERE_LUT_PACKED_MEDIUM_SLOT = 'atmo-lut-packed-medium';
+
+export { ATMOSPHERE_LUT_PACKED_MEDIUM_SLOT as ATMOSPHERE_LUT_PACKED_MEDIUM_KEY };
+
+const ATMOSPHERE_LUT_PACKED_AERIAL_SLOT = 'atmo-lut-packed-aerial';
+
+export { ATMOSPHERE_LUT_PACKED_AERIAL_SLOT as ATMOSPHERE_LUT_PACKED_AERIAL_KEY };
+
+const ATMOSPHERE_LUT_PACKED_AERIAL_FAST_SLOT = 'atmo-lut-packed-aerial-fast';
+
+export { ATMOSPHERE_LUT_PACKED_AERIAL_FAST_SLOT as ATMOSPHERE_LUT_PACKED_AERIAL_FAST_KEY };
+
 const GPU_TEX_USAGE_CUBE_IBL = 0x01 | 0x02 | 0x04 | 0x10;
-const GPU_TEX_USAGE_LUT_2D = 0x04 | 0x10;
+const GPU_TEX_USAGE_LUT_2D_RASTER = 0x04 | 0x10;
+const GPU_TEX_USAGE_LUT_2D_COMPUTE = 0x04 | 0x08 | 0x10;
 const GPU_TEX_USAGE_AERIAL_3D = 0x04 | 0x08;
 const GPU_BUF_USAGE_SH_STORAGE = 0x04 | 0x08 | 0x80;
 const SKY_IBL_CUBE_SIZE = 64;
@@ -127,11 +192,179 @@ fn atmosphere_scene_visibility(m: AtmosphereMedium, p: vec3<f32>) -> f32 {
     .replace(ATMOSPHERE_INTEGRATE_SOLAR_MULTI, ATMOSPHERE_INTEGRATE_CLOUD_ATTENUATED);
 }
 
+/**
+ * Removes the post-opaque depth-discard guard from `ATMOSPHERE_BACKGROUND_WGSL` to recover the
+ * pure pre-opaque `atmosphere-background.wgsl` shader (runs before `main`/`g-buffer` with
+ * `loadOp: 'clear'` and zero depth reads).
+ */
+export function buildPreOpaqueAtmosphereBackgroundWgsl(
+  source = ATMOSPHERE_BACKGROUND_WGSL,
+): string {
+  return source
+    .replace(
+      /@group\(0\)\s*@binding\(5\)\s*var\s+atmosphereDepth\s*:\s*texture_depth(?:_multisampled)?_2d\s*;\s*\n?/g,
+      '',
+    )
+    .replace(
+      /\n?\s*let\s+_ad_dims\s*=[^\n]*\n\s*let\s+_ad_px\s*=[^\n]*\n\s*if\s*\(\s*textureLoad\(\s*atmosphereDepth[^\n]*\n?/g,
+      '\n',
+    );
+}
+
+/** Atmosphere LUT handles consumed by volumetric clouds (`targets.extras['atmosphereCloudSources']`). */
+export interface KernelGraphAtmosphereCloudSources {
+  readonly transmittance: KernelGraphTextureHandle;
+  readonly multipleScattering?: KernelGraphTextureHandle | undefined;
+  readonly distantSkyLight?: KernelGraphTextureHandle | undefined;
+  /** Returns live physical planet radius and atmosphere thickness in meters for cloud `AtmosphereMedium`. */
+  readonly getAtmosphereGeometry?:
+    | (() => {
+        readonly planetRadiusMeters: number;
+        readonly atmosphereHeightMeters: number;
+      })
+    | undefined;
+}
+
+/** Pre-opaque atmosphere LUT bundle published on `targets.extras['atmosphere']`. */
+export interface KernelGraphAtmosphereBundle {
+  readonly supportsCompute: boolean;
+  readonly transmittance: KernelGraphTextureHandle;
+  readonly multipleScattering: KernelGraphTextureHandle;
+  readonly skyView: KernelGraphTextureHandle;
+  readonly distantSkyLight: KernelGraphTextureHandle;
+  readonly aerialPerspective?: KernelGraphTextureHandle | undefined;
+  readonly aerialTransmittance?: KernelGraphTextureHandle | undefined;
+  readonly aerialFast?: KernelGraphTextureHandle | undefined;
+  readonly packedMedium?: KernelGraphTextureHandle | undefined;
+  readonly packedAerial?: KernelGraphTextureHandle | undefined;
+  readonly packedAerialFast?: KernelGraphTextureHandle | undefined;
+  readonly cloudSources: KernelGraphAtmosphereCloudSources;
+  readonly isBackgroundOnly: () => boolean;
+  readonly isFastAerialPerspective: () => boolean;
+  readonly hasAerialPerspective: () => boolean;
+  readonly packViewUniform: (
+    out: Float32Array,
+    frame: KernelStandardPipelineFrame,
+    options?: { readonly ownsOpaqueFog?: boolean | undefined },
+  ) => void;
+}
+
+function writeStructuredExtra(targets: KernelPipelineTargets, key: string, value: unknown): void {
+  if (typeof targets.setExtra === 'function') {
+    targets.setExtra(key, value as KernelGraphTextureHandle);
+    return;
+  }
+  const bag = targets.extras as Record<string, unknown> | undefined;
+  if (bag !== undefined) {
+    bag[key] = value;
+  }
+}
+
+/**
+ * Publishes all pre-opaque atmosphere LUT handles, `atmosphereCloudSources`, and the structured
+ * `atmosphere` bundle onto `targets.extras` for clouds, opaque solar transmittance,
+ * `addOpaqueFogPasses`, volumetric fog, and translucent/water fog.
+ */
+export function publishGraphAtmosphereExtras(
+  targets: KernelPipelineTargets,
+  bundle: KernelGraphAtmosphereBundle,
+): void {
+  targets.setExtra?.(ATMOSPHERE_LUT_TRANSMITTANCE_SLOT, bundle.transmittance);
+  targets.setExtra?.(ATMOSPHERE_LUT_MULTISCATTER_SLOT, bundle.multipleScattering);
+  targets.setExtra?.(ATMOSPHERE_LUT_SKY_VIEW_SLOT, bundle.skyView);
+  targets.setExtra?.(ATMOSPHERE_LUT_DISTANT_SLOT, bundle.distantSkyLight);
+  if (bundle.aerialPerspective !== undefined) {
+    targets.setExtra?.(ATMOSPHERE_LUT_AERIAL_PERSPECTIVE_SLOT, bundle.aerialPerspective);
+  }
+  if (bundle.aerialTransmittance !== undefined) {
+    targets.setExtra?.(ATMOSPHERE_LUT_AERIAL_TRANSMITTANCE_SLOT, bundle.aerialTransmittance);
+  }
+  if (bundle.aerialFast !== undefined) {
+    targets.setExtra?.(ATMOSPHERE_LUT_AERIAL_FAST_SLOT, bundle.aerialFast);
+  }
+  if (bundle.packedMedium !== undefined) {
+    targets.setExtra?.(ATMOSPHERE_LUT_PACKED_MEDIUM_SLOT, bundle.packedMedium);
+  }
+  if (bundle.packedAerial !== undefined) {
+    targets.setExtra?.(ATMOSPHERE_LUT_PACKED_AERIAL_SLOT, bundle.packedAerial);
+  }
+  if (bundle.packedAerialFast !== undefined) {
+    targets.setExtra?.(ATMOSPHERE_LUT_PACKED_AERIAL_FAST_SLOT, bundle.packedAerialFast);
+  }
+  writeStructuredExtra(targets, ATMOSPHERE_CLOUD_SOURCES_EXTRAS_SLOT, bundle.cloudSources);
+  writeStructuredExtra(targets, ATMOSPHERE_EXTRAS_SLOT, bundle);
+}
+
+/** Reads the pre-opaque `KernelGraphAtmosphereBundle` published on `targets.extras['atmosphere']`. */
+export function readGraphAtmosphereBundle(
+  targets: KernelPipelineTargets,
+): KernelGraphAtmosphereBundle | undefined {
+  const raw = (targets.extras as Record<string, unknown> | undefined)?.[ATMOSPHERE_EXTRAS_SLOT];
+  if (raw === undefined || typeof raw !== 'object' || raw === null) return undefined;
+  const candidate = raw as Partial<KernelGraphAtmosphereBundle>;
+  if (candidate.transmittance === undefined || candidate.distantSkyLight === undefined) {
+    return undefined;
+  }
+  return candidate as KernelGraphAtmosphereBundle;
+}
+
+/**
+ * Reads `atmosphereCloudSources` from `targets.extras['atmosphereCloudSources']`, falling back
+ * to `targets.extras['atmosphere']` or individual `atmo-lut-*` keys.
+ */
+export function readGraphAtmosphereCloudSources(
+  targets: KernelPipelineTargets,
+): KernelGraphAtmosphereCloudSources | undefined {
+  const extras = targets.extras as Record<string, unknown> | undefined;
+  if (extras === undefined) return undefined;
+  const direct = extras[ATMOSPHERE_CLOUD_SOURCES_EXTRAS_SLOT] as
+    | Partial<KernelGraphAtmosphereCloudSources>
+    | undefined;
+  if (direct?.transmittance !== undefined) {
+    return direct as KernelGraphAtmosphereCloudSources;
+  }
+  const bundle = readGraphAtmosphereBundle(targets);
+  if (bundle !== undefined) return bundle.cloudSources;
+  const transmittance = targets.extras?.[ATMOSPHERE_LUT_TRANSMITTANCE_SLOT];
+  if (transmittance === undefined) return undefined;
+  return {
+    transmittance,
+    multipleScattering: targets.extras?.[ATMOSPHERE_LUT_MULTISCATTER_SLOT],
+    distantSkyLight: targets.extras?.[ATMOSPHERE_LUT_DISTANT_SLOT],
+  };
+}
+
+/**
+ * Returns `true` when an active `kernel.atmosphere-sky` feature is configured to draw
+ * `atmosphere-background` pre-opaque (`stage === 'before-opaque'`), so `standard-graph.ts`
+ * preserves the painted sky via `loadOp: 'load'` on `main` / `g-buffer`.
+ */
+export function hasPreOpaqueAtmosphereBackground<Frame>(
+  features: readonly KernelRenderFeature<Frame>[],
+  name = ATMOSPHERE_SKY_FEATURE_NAME,
+): boolean {
+  for (let i = 0; i < features.length; i++) {
+    const f = features[i];
+    if (f !== undefined && f.enabled !== false && f.name === name && f.stage === 'before-opaque') {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface AtmosphereSkyKernelFeatureOptions {
   readonly name?: string | undefined;
+  /** Stage for pre-opaque LUTs and `atmosphere-background` (default: `'before-opaque'`). */
   readonly stage?: KernelRenderFeatureStage | undefined;
+  /** Stage for post-opaque `atmosphere-opaque-composition` (default: `'after-opaque'`). */
+  readonly aerialStage?: KernelRenderFeatureStage | undefined;
   readonly hdrFormat?: GPUTextureFormat | undefined;
   readonly supportsCompute?: boolean | undefined;
+  /**
+   * When `true`, `atmosphere-opaque-composition` also applies analytic height fog to opaque
+   * pixels (`fogSky.y = 0`) instead of restricting fog to sky pixels (`fogSky.y = 1`).
+   */
+  readonly ownsOpaqueFog?: boolean | undefined;
   /** Direction pointing TOWARD the sun. Defaults to the primary directional light in `frame.lights`. */
   readonly sunDirection?: readonly [number, number, number] | undefined;
   readonly sunColor?: readonly [number, number, number] | undefined;
@@ -315,7 +548,7 @@ function applyMediumOpticsParams(
  * `AtmosphereMedium` at floats `[292..315]` and `atmosphereControl` at `[316..319]`) so every
  * canonical atmosphere WGSL shader executes directly on the single View ABI.
  */
-function packAtmosphereViewUniform(
+export function packAtmosphereViewUniform(
   out: Float32Array,
   frame: KernelStandardPipelineFrame,
   state: AtmosphereMutableState,
@@ -360,15 +593,17 @@ function packAtmosphereViewUniform(
   }
   out[27] = frame.height;
 
+  const projRange = extractProjectionNearFar(frame.camera);
   const isOrtho =
     frame.camera.projection === 'orthographic' ||
+    projRange.isOrtho > 0.5 ||
     (vp.length >= 16 &&
       Math.abs(vp[3] ?? 0) < 1e-6 &&
       Math.abs(vp[7] ?? 0) < 1e-6 &&
       Math.abs(vp[11] ?? 0) < 1e-6 &&
       Math.abs((vp[15] ?? 0) - 1) < 1e-4);
-  out[228] = frame.camera.near ?? 0.1;
-  out[229] = frame.camera.far ?? 1000;
+  out[228] = projRange.near;
+  out[229] = projRange.far;
   out[230] = captureOriginZero ? 0 : isOrtho ? 1 : 0;
   out[231] = 0;
 
@@ -532,8 +767,8 @@ function ensureSkyShRasterResources(
     const res = assets.createTexture({
       width: SKY_SH_PACKED_VECTORS,
       height: SKY_SH_TILE_COUNT,
-      format: TEXTURE_FORMAT_RGBA32_FLOAT,
-      usage: GPU_TEX_USAGE_LUT_2D,
+      format: TEXTURE_FORMAT_RGBA16_FLOAT,
+      usage: GPU_TEX_USAGE_LUT_2D_RASTER,
       mipLevelCount: 1,
       arrayLayerCount: 1,
       label: `${prefix}.ibl-sh-partials-tex`,
@@ -545,8 +780,8 @@ function ensureSkyShRasterResources(
     const res = assets.createTexture({
       width: SKY_SH_PACKED_VECTORS,
       height: SKY_SH_REDUCE_ROWS,
-      format: TEXTURE_FORMAT_RGBA32_FLOAT,
-      usage: GPU_TEX_USAGE_LUT_2D,
+      format: TEXTURE_FORMAT_RGBA16_FLOAT,
+      usage: GPU_TEX_USAGE_LUT_2D_RASTER,
       mipLevelCount: 1,
       arrayLayerCount: 1,
       label: `${prefix}.ibl-sh-reduced-tex`,
@@ -558,7 +793,7 @@ function ensureSkyShRasterResources(
     const res = assets.createTexture({
       width: SKY_SH_PACKED_VECTORS,
       height: 1,
-      format: TEXTURE_FORMAT_RGBA32_FLOAT,
+      format: TEXTURE_FORMAT_RGBA16_FLOAT,
       usage: GPU_TEX_USAGE_CUBE_IBL,
       mipLevelCount: 1,
       arrayLayerCount: 1,
@@ -703,19 +938,19 @@ function installSkyShRasterPasses(
   }
   const partialsRes = builder.importTexture(
     `${input.prefix}.ibl-sh-partials-tex`,
-    { format: 'rgba32float', width: SKY_SH_PACKED_VECTORS, height: SKY_SH_TILE_COUNT },
+    { format: 'rgba16float', width: SKY_SH_PACKED_VECTORS, height: SKY_SH_TILE_COUNT },
     () => input.resources.shPartialsTexId as TextureId,
   );
   if (!partialsRes.ok) return partialsRes;
   const reducedRes = builder.importTexture(
     `${input.prefix}.ibl-sh-reduced-tex`,
-    { format: 'rgba32float', width: SKY_SH_PACKED_VECTORS, height: SKY_SH_REDUCE_ROWS },
+    { format: 'rgba16float', width: SKY_SH_PACKED_VECTORS, height: SKY_SH_REDUCE_ROWS },
     () => input.resources.shReducedTexId as TextureId,
   );
   if (!reducedRes.ok) return reducedRes;
   const finishRes = builder.importTexture(
     `${input.prefix}.ibl-sh-tex`,
-    { format: 'rgba32float', width: SKY_SH_PACKED_VECTORS, height: 1 },
+    { format: 'rgba16float', width: SKY_SH_PACKED_VECTORS, height: 1 },
     () => input.resources.shFinishTexId as TextureId,
   );
   if (!finishRes.ok) return finishRes;
@@ -807,8 +1042,13 @@ export function createAtmosphereSkyKernelFeature(
   options: AtmosphereSkyKernelFeatureOptions = {},
 ): Result<AtmosphereSkyKernelFeatureHandle, KernelError> {
   const hdrFormat = options.hdrFormat ?? 'rgba16float';
-  const prefix = options.name ?? 'kernel.atmosphere-sky';
+  const prefix = options.name ?? ATMOSPHERE_SKY_FEATURE_NAME;
+  const isDefaultPrefix = options.name === undefined;
   const supportsCompute = options.supportsCompute !== false;
+  const ownsOpaqueFog = options.ownsOpaqueFog === true;
+  const lut2dUsage = supportsCompute ? GPU_TEX_USAGE_LUT_2D_COMPUTE : GPU_TEX_USAGE_LUT_2D_RASTER;
+  const lutPassName = (canonical: string, suffix: string): string =>
+    isDefaultPrefix ? canonical : `${prefix}.${suffix}`;
 
   const allocatedShaders: ShaderProgramId[] = [];
   const trackShader = (id: ShaderProgramId | undefined): ShaderProgramId | undefined => {
@@ -849,6 +1089,7 @@ export function createAtmosphereSkyKernelFeature(
       };
     }[],
     label: string,
+    sampleCount?: 1 | 4,
   ): ShaderProgramId | undefined => {
     const res = assets.registerShaderProgram({
       code,
@@ -856,6 +1097,7 @@ export function createAtmosphereSkyKernelFeature(
       fragmentEntryPoint,
       layoutFamilyId: 0,
       colorTargets,
+      ...(sampleCount !== undefined ? { sampleCount } : {}),
       label,
     });
     return res.ok ? trackShader(res.value) : undefined;
@@ -875,17 +1117,68 @@ export function createAtmosphereSkyKernelFeature(
     return res.ok ? trackShader(res.value) : undefined;
   };
 
-  const skyShaderRes = assets.registerShaderProgram({
-    code: ATMOSPHERE_BACKGROUND_WGSL,
+  const preOpaqueSkyCode = buildPreOpaqueAtmosphereBackgroundWgsl(ATMOSPHERE_BACKGROUND_WGSL);
+  const preOpaqueSkyCloudShadowCode = withAtmosphereCloudShadowVisibility(
+    preOpaqueSkyCode,
+    'view',
+    5,
+  );
+  const preOpaqueSkyShaderRes = assets.registerShaderProgram({
+    code: preOpaqueSkyCode,
     vertexEntryPoint: 'atmosphere_background_vs',
     fragmentEntryPoint: 'atmosphere_background_fs',
     layoutFamilyId: 0,
     colorTargets: [{ format: hdrFormat }],
-    label: `${prefix}.sky`,
+    label: `${prefix}.sky-pre-opaque`,
   });
-  if (!skyShaderRes.ok) return skyShaderRes;
-  const skyShader = skyShaderRes.value;
-  allocatedShaders.push(skyShader);
+  if (!preOpaqueSkyShaderRes.ok) return preOpaqueSkyShaderRes;
+  const preOpaqueSkyShader = preOpaqueSkyShaderRes.value;
+  allocatedShaders.push(preOpaqueSkyShader);
+  const getPreOpaqueSkyMsaaShader = lazyShader(
+    () =>
+      regRaster(
+        preOpaqueSkyCode,
+        'atmosphere_background_vs',
+        'atmosphere_background_fs',
+        [{ format: hdrFormat }],
+        `${prefix}.sky-pre-opaque-msaa`,
+        4,
+      ) ?? preOpaqueSkyShader,
+  );
+  const getPreOpaqueSkyCloudShadowShader = lazyShader(() =>
+    preOpaqueSkyCloudShadowCode === undefined
+      ? undefined
+      : regRaster(
+          preOpaqueSkyCloudShadowCode,
+          'atmosphere_background_vs',
+          'atmosphere_background_fs',
+          [{ format: hdrFormat }],
+          `${prefix}.sky-pre-opaque-cloud-shadow`,
+        ),
+  );
+  const getPreOpaqueSkyMsaaCloudShadowShader = lazyShader(() =>
+    preOpaqueSkyCloudShadowCode === undefined
+      ? getPreOpaqueSkyCloudShadowShader()
+      : (regRaster(
+          preOpaqueSkyCloudShadowCode,
+          'atmosphere_background_vs',
+          'atmosphere_background_fs',
+          [{ format: hdrFormat }],
+          `${prefix}.sky-pre-opaque-msaa-cloud-shadow`,
+          4,
+        ) ?? getPreOpaqueSkyCloudShadowShader()),
+  );
+
+  // Depth-guarded post-opaque background shaders (used only when options.stage === 'after-opaque').
+  const getSkyShader = lazyShader(() =>
+    regRaster(
+      ATMOSPHERE_BACKGROUND_WGSL,
+      'atmosphere_background_vs',
+      'atmosphere_background_fs',
+      [{ format: hdrFormat }],
+      `${prefix}.sky`,
+    ),
+  );
   const getSkyMsaaShader = lazyShader(
     () =>
       regRaster(
@@ -894,7 +1187,7 @@ export function createAtmosphereSkyKernelFeature(
         'atmosphere_background_fs',
         [{ format: hdrFormat }],
         `${prefix}.sky-msaa`,
-      ) ?? skyShader,
+      ) ?? getSkyShader(),
   );
   const skyCloudShadowCode = withAtmosphereCloudShadowVisibility(
     ATMOSPHERE_BACKGROUND_WGSL,
@@ -1029,6 +1322,56 @@ export function createAtmosphereSkyKernelFeature(
         [{ format: 'rgba32uint' }],
         `${prefix}.lut-packed-aerial`,
       );
+  const getTransmittanceComputeShader = lazyShader(() =>
+    supportsCompute
+      ? regCompute(
+          ATMOSPHERE_LUTS_COMPUTE_WGSL,
+          'atmosphere_transmittance',
+          `${prefix}.lut-transmittance-compute`,
+        )
+      : undefined,
+  );
+  const getMultiscatterComputeShader = lazyShader(() =>
+    supportsCompute
+      ? regCompute(
+          ATMOSPHERE_LUTS_COMPUTE_WGSL,
+          'atmosphere_multiple_scattering',
+          `${prefix}.lut-multiscatter-compute`,
+        )
+      : undefined,
+  );
+  const getDistantComputeShader = lazyShader(() =>
+    supportsCompute
+      ? regCompute(
+          ATMOSPHERE_LUTS_COMPUTE_WGSL,
+          'atmosphere_distant_sky_light',
+          `${prefix}.lut-distant-compute`,
+        )
+      : undefined,
+  );
+  const getSkyViewComputeShader = lazyShader(() =>
+    supportsCompute
+      ? regCompute(
+          ATMOSPHERE_LUTS_COMPUTE_WGSL,
+          'atmosphere_sky_view',
+          `${prefix}.lut-sky-view-compute`,
+        )
+      : undefined,
+  );
+  const skyViewComputeCloudShadowCode = withAtmosphereCloudShadowVisibility(
+    ATMOSPHERE_LUTS_COMPUTE_WGSL,
+    'parameters',
+    8,
+  );
+  const getSkyViewComputeCloudShadowShader = lazyShader(() =>
+    supportsCompute && skyViewComputeCloudShadowCode !== undefined
+      ? regCompute(
+          skyViewComputeCloudShadowCode,
+          'atmosphere_sky_view',
+          `${prefix}.lut-sky-view-compute-cloud-shadow`,
+        )
+      : undefined,
+  );
   const getAerialComputeRgbShader = lazyShader(() =>
     supportsCompute
       ? regCompute(
@@ -1143,7 +1486,7 @@ export function createAtmosphereSkyKernelFeature(
           SKY_SH_WGSL,
           'sky_sh_fullscreen',
           'sky_sh_project',
-          [{ format: 'rgba32float' }],
+          [{ format: 'rgba16float' }],
           `${prefix}.ibl-sh-project`,
         ),
   );
@@ -1154,7 +1497,7 @@ export function createAtmosphereSkyKernelFeature(
           SKY_SH_WGSL,
           'sky_sh_fullscreen',
           'sky_sh_reduce',
-          [{ format: 'rgba32float' }],
+          [{ format: 'rgba16float' }],
           `${prefix}.ibl-sh-reduce`,
         ),
   );
@@ -1165,7 +1508,7 @@ export function createAtmosphereSkyKernelFeature(
           SKY_SH_WGSL,
           'sky_sh_fullscreen',
           'sky_sh_finish',
-          [{ format: 'rgba32float' }],
+          [{ format: 'rgba16float' }],
           `${prefix}.ibl-sh-finish`,
         ),
   );
@@ -1280,7 +1623,7 @@ export function createAtmosphereSkyKernelFeature(
         width: 256,
         height: 64,
         format: TEXTURE_FORMAT_RGBA16_FLOAT,
-        usage: GPU_TEX_USAGE_LUT_2D,
+        usage: lut2dUsage,
         mipLevelCount: 1,
         arrayLayerCount: 1,
         label: `${prefix}.lut-transmittance`,
@@ -1293,7 +1636,7 @@ export function createAtmosphereSkyKernelFeature(
         width: 32,
         height: 32,
         format: TEXTURE_FORMAT_RGBA16_FLOAT,
-        usage: GPU_TEX_USAGE_LUT_2D,
+        usage: lut2dUsage,
         mipLevelCount: 1,
         arrayLayerCount: 1,
         label: `${prefix}.lut-multiscatter`,
@@ -1306,7 +1649,7 @@ export function createAtmosphereSkyKernelFeature(
         width: 192,
         height: 208,
         format: TEXTURE_FORMAT_RGBA16_FLOAT,
-        usage: GPU_TEX_USAGE_LUT_2D,
+        usage: lut2dUsage,
         mipLevelCount: 1,
         arrayLayerCount: 1,
         label: `${prefix}.lut-sky-view`,
@@ -1319,7 +1662,7 @@ export function createAtmosphereSkyKernelFeature(
         width: 1,
         height: 1,
         format: TEXTURE_FORMAT_RGBA16_FLOAT,
-        usage: GPU_TEX_USAGE_LUT_2D,
+        usage: lut2dUsage,
         mipLevelCount: 1,
         arrayLayerCount: 1,
         label: `${prefix}.lut-distant`,
@@ -1402,7 +1745,7 @@ export function createAtmosphereSkyKernelFeature(
         width: 1024,
         height: 18,
         format: TEXTURE_FORMAT_RGBA32_UINT,
-        usage: GPU_TEX_USAGE_LUT_2D,
+        usage: GPU_TEX_USAGE_LUT_2D_RASTER,
         mipLevelCount: 1,
         arrayLayerCount: 1,
         label: `${prefix}.lut-packed-medium`,
@@ -1415,7 +1758,7 @@ export function createAtmosphereSkyKernelFeature(
         width: 1024,
         height: 32,
         format: TEXTURE_FORMAT_RGBA32_UINT,
-        usage: GPU_TEX_USAGE_LUT_2D,
+        usage: GPU_TEX_USAGE_LUT_2D_RASTER,
         mipLevelCount: 1,
         arrayLayerCount: 1,
         label: `${prefix}.lut-packed-aerial`,
@@ -1428,7 +1771,7 @@ export function createAtmosphereSkyKernelFeature(
         width: 1024,
         height: 16,
         format: TEXTURE_FORMAT_RGBA32_UINT,
-        usage: GPU_TEX_USAGE_LUT_2D,
+        usage: GPU_TEX_USAGE_LUT_2D_RASTER,
         mipLevelCount: 1,
         arrayLayerCount: 1,
         label: `${prefix}.lut-packed-aerial-fast`,
@@ -1473,42 +1816,92 @@ export function createAtmosphereSkyKernelFeature(
     });
   };
 
+  const resolveSharedLut = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    existing: KernelGraphTextureHandle | undefined,
+    name: string,
+    width: number,
+    height: number,
+    getId: () => TextureId | undefined,
+  ): Result<KernelGraphTextureHandle | undefined, KernelError> => {
+    if (existing !== undefined) return ok(existing);
+    if (getId() === undefined) return ok(undefined);
+    return builder.importTexture(
+      name,
+      { format: 'rgba16float', width, height },
+      () => getId() as TextureId,
+    );
+  };
+
+  const resolveIblBaseLuts = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: KernelPipelineTargets,
+  ): Result<
+    | {
+        readonly transHandle: KernelGraphTextureHandle;
+        readonly msHandle: KernelGraphTextureHandle;
+        readonly capSvHandle: KernelGraphTextureHandle;
+      }
+    | undefined,
+    KernelError
+  > => {
+    const transRes = resolveSharedLut(
+      builder,
+      targets.extras?.[ATMOSPHERE_LUT_TRANSMITTANCE_SLOT],
+      `${prefix}.ibl-transmittance`,
+      256,
+      64,
+      () => transmittanceTexId,
+    );
+    if (!transRes.ok) return transRes;
+    const msRes = resolveSharedLut(
+      builder,
+      targets.extras?.[ATMOSPHERE_LUT_MULTISCATTER_SLOT],
+      `${prefix}.ibl-multiscatter`,
+      32,
+      32,
+      () => multiscatterTexId,
+    );
+    if (!msRes.ok) return msRes;
+    const capSvRes = resolveSharedLut(
+      builder,
+      targets.extras?.[ATMOSPHERE_LUT_SKY_VIEW_SLOT],
+      `${prefix}.ibl-sky-view`,
+      192,
+      208,
+      () => skyViewTexId,
+    );
+    if (!capSvRes.ok) return capSvRes;
+    if (transRes.value === undefined || msRes.value === undefined || capSvRes.value === undefined) {
+      return ok(undefined);
+    }
+    return ok({
+      transHandle: transRes.value,
+      msHandle: msRes.value,
+      capSvHandle: capSvRes.value,
+    });
+  };
+
   const iblFeature: KernelRenderFeature<KernelStandardPipelineFrame> | undefined = {
     name: `${prefix}.ibl`,
     stage: 'before-opaque',
+    after: [prefix],
     enabled: false,
-    install(builder) {
+    install(builder, targets) {
       const cubeShader = getCubeShader();
       if (
         cubeShader === undefined ||
         skyCubeId === undefined ||
-        skyViewTexId === undefined ||
-        transmittanceTexId === undefined ||
-        multiscatterTexId === undefined ||
         transmittanceShader === undefined ||
         multiscatterShader === undefined ||
         skyViewShader === undefined
       ) {
         return ok(undefined);
       }
-      const transHandleRes = builder.importTexture(
-        `${prefix}.ibl-transmittance`,
-        { format: 'rgba16float', width: 256, height: 64 },
-        () => transmittanceTexId as TextureId,
-      );
-      if (!transHandleRes.ok) return transHandleRes;
-      const msHandleRes = builder.importTexture(
-        `${prefix}.ibl-multiscatter`,
-        { format: 'rgba16float', width: 32, height: 32 },
-        () => multiscatterTexId as TextureId,
-      );
-      if (!msHandleRes.ok) return msHandleRes;
-      const capSvRes = builder.importTexture(
-        `${prefix}.ibl-sky-view`,
-        { format: 'rgba16float', width: 192, height: 208 },
-        () => skyViewTexId as TextureId,
-      );
-      if (!capSvRes.ok) return capSvRes;
+      const iblLutsRes = resolveIblBaseLuts(builder, targets);
+      if (!iblLutsRes.ok) return iblLutsRes;
+      if (iblLutsRes.value === undefined) return ok(undefined);
+      const { transHandle, msHandle, capSvHandle } = iblLutsRes.value;
       const cubeHandleRes = builder.importTexture(
         `${prefix}.ibl-cube`,
         {
@@ -1521,10 +1914,6 @@ export function createAtmosphereSkyKernelFeature(
         () => skyCubeId as TextureId,
       );
       if (!cubeHandleRes.ok) return cubeHandleRes;
-
-      const transHandle = transHandleRes.value;
-      const msHandle = msHandleRes.value;
-      const capSvHandle = capSvRes.value;
       const cubeHandle = cubeHandleRes.value;
 
       let iblTransBg = 0;
@@ -1701,77 +2090,222 @@ export function createAtmosphereSkyKernelFeature(
     },
   };
 
-  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
-    name: prefix,
-    stage: options.stage ?? 'after-opaque',
-    after: [
-      'kernel.projected-decals',
-      'kernel.capsule-shadow',
-      'kernel.pcss-contact',
-      'kernel.subsurface-scatter',
-      'lumen-hwrt',
-      'baked-field',
-      'kernel.ssr',
-      'kernel.planar-reflection',
-    ],
-    before: [`${prefix}.aerial`, 'kernel.volumetric-cloud', 'kernel.points-lines'],
-    enabled: options.enabled ?? true,
-    install(builder, targets) {
-      if (targets.sceneDepth === undefined) return ok(undefined);
-      if (
-        !ensureBaseLutResources() ||
-        transmittanceTexId === undefined ||
-        multiscatterTexId === undefined ||
-        skyViewTexId === undefined ||
-        distantTexId === undefined ||
-        transmittanceShader === undefined ||
-        multiscatterShader === undefined ||
-        skyViewShader === undefined ||
-        distantShader === undefined
-      ) {
-        return ok(undefined);
-      }
-      const dstColor = targets.currentColor ?? targets.sceneColor;
-      const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+  interface BaseLutHandles {
+    readonly transHandle: KernelGraphTextureHandle;
+    readonly msHandle: KernelGraphTextureHandle;
+    readonly svHandle: KernelGraphTextureHandle;
+    readonly distHandle: KernelGraphTextureHandle;
+  }
 
-      const transHandleRes = builder.importTexture(
-        `${prefix}.lut-transmittance`,
-        { format: 'rgba16float', width: 256, height: 64 },
-        () => transmittanceTexId as TextureId,
-      );
-      if (!transHandleRes.ok) return transHandleRes;
-      const msHandleRes = builder.importTexture(
-        `${prefix}.lut-multiscatter`,
-        { format: 'rgba16float', width: 32, height: 32 },
-        () => multiscatterTexId as TextureId,
-      );
-      if (!msHandleRes.ok) return msHandleRes;
-      const svHandleRes = builder.importTexture(
-        `${prefix}.lut-sky-view`,
-        { format: 'rgba16float', width: 192, height: 208 },
-        () => skyViewTexId as TextureId,
-      );
-      if (!svHandleRes.ok) return svHandleRes;
-      const distHandleRes = builder.importTexture(
-        `${prefix}.lut-distant`,
-        { format: 'rgba16float', width: 1, height: 1 },
-        () => distantTexId as TextureId,
-      );
-      if (!distHandleRes.ok) return distHandleRes;
+  interface AerialLutHandles {
+    readonly lumRgbHandle?: KernelGraphTextureHandle | undefined;
+    readonly extRgbHandle?: KernelGraphTextureHandle | undefined;
+    readonly fast3dHandle?: KernelGraphTextureHandle | undefined;
+    readonly pmHandle?: KernelGraphTextureHandle | undefined;
+    readonly paRgbHandle?: KernelGraphTextureHandle | undefined;
+    readonly paFastHandle?: KernelGraphTextureHandle | undefined;
+  }
 
-      const transHandle = transHandleRes.value;
-      const msHandle = msHandleRes.value;
-      const svHandle = svHandleRes.value;
-      const distHandle = distHandleRes.value;
-      targets.setExtra?.('atmo-lut-transmittance', transHandle);
-      targets.setExtra?.('atmo-lut-multiscatter', msHandle);
-      targets.setExtra?.('atmo-lut-distant', distHandle);
+  const importBaseLuts = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ): Result<BaseLutHandles, KernelError> => {
+    const transHandleRes = builder.importTexture(
+      `${prefix}.lut-transmittance`,
+      { format: 'rgba16float', width: 256, height: 64 },
+      () => transmittanceTexId as TextureId,
+    );
+    if (!transHandleRes.ok) return transHandleRes;
+    const msHandleRes = builder.importTexture(
+      `${prefix}.lut-multiscatter`,
+      { format: 'rgba16float', width: 32, height: 32 },
+      () => multiscatterTexId as TextureId,
+    );
+    if (!msHandleRes.ok) return msHandleRes;
+    const svHandleRes = builder.importTexture(
+      `${prefix}.lut-sky-view`,
+      { format: 'rgba16float', width: 192, height: 208 },
+      () => skyViewTexId as TextureId,
+    );
+    if (!svHandleRes.ok) return svHandleRes;
+    const distHandleRes = builder.importTexture(
+      `${prefix}.lut-distant`,
+      { format: 'rgba16float', width: 1, height: 1 },
+      () => distantTexId as TextureId,
+    );
+    if (!distHandleRes.ok) return distHandleRes;
+    return ok({
+      transHandle: transHandleRes.value,
+      msHandle: msHandleRes.value,
+      svHandle: svHandleRes.value,
+      distHandle: distHandleRes.value,
+    });
+  };
 
-      let transBg = 0;
-      const transPass = builder.addRasterPass(`${prefix}.lut-transmittance`, {
+  const canonicalizeSkyViewCameraAltitude = (frame: KernelStandardPipelineFrame): void => {
+    const rawAlt = frame.camera.position[1] ?? 0;
+    const bucketAlt =
+      Math.floor(Math.max(0, rawAlt) / SKY_VIEW_ALTITUDE_BUCKET_METERS) *
+      SKY_VIEW_ALTITUDE_BUCKET_METERS;
+    viewUboF32[24] = 0;
+    viewUboF32[25] = bucketAlt;
+    viewUboF32[26] = 0;
+  };
+
+  const installComputeBaseLutPasses = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    luts: BaseLutHandles,
+    cloudMap: KernelGraphTextureHandle,
+  ): Result<boolean, KernelError> => {
+    const transComp = getTransmittanceComputeShader();
+    const msComp = getMultiscatterComputeShader();
+    const distComp = getDistantComputeShader();
+    const svComp = getSkyViewComputeShader();
+    if (
+      transComp === undefined ||
+      msComp === undefined ||
+      distComp === undefined ||
+      svComp === undefined
+    ) {
+      return ok(false);
+    }
+
+    let transBg = 0;
+    const transPass = builder.addComputePass(
+      lutPassName('atmosphere-transmittance', 'lut-transmittance'),
+      {
+        when: () => computeMediumSig() !== cachedTransmittanceSig,
+        textureWrites: [luts.transHandle],
+        prepare: (frame, res) => {
+          packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
+          const slice = res.writeUniform(viewUboBytes);
+          const b = res.beginBindingSet();
+          b.bindUniformSlice(0, slice.offset, slice.length);
+          res.bindTexture(b, 4, luts.transHandle);
+          transBg = b.finish();
+          cachedTransmittanceSig = computeMediumSig();
+        },
+        encode: (pass) => {
+          if (transBg !== 0) pass.dispatch(transComp, transBg as BindingSetId, 0, 0, 32, 8, 1);
+        },
+      },
+    );
+    if (!transPass.ok) return transPass;
+
+    let msBg = 0;
+    const msPass = builder.addComputePass(
+      lutPassName('atmosphere-multiple-scattering', 'lut-multiscatter'),
+      {
+        when: () => computeMediumSig() !== cachedMultiscatterSig,
+        textureReads: [luts.transHandle],
+        textureWrites: [luts.msHandle],
+        prepare: (frame, res) => {
+          packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
+          const slice = res.writeUniform(viewUboBytes);
+          const b = res.beginBindingSet();
+          b.bindUniformSlice(0, slice.offset, slice.length);
+          res.bindTexture(b, 1, luts.transHandle);
+          b.bindSampler(3, frame.postSampler);
+          res.bindTexture(b, 4, luts.msHandle);
+          msBg = b.finish();
+          cachedMultiscatterSig = computeMediumSig();
+        },
+        encode: (pass) => {
+          if (msBg !== 0) pass.dispatch(msComp, msBg as BindingSetId, 0, 0, 4, 4, 1);
+        },
+      },
+    );
+    if (!msPass.ok) return msPass;
+
+    let distBg = 0;
+    const distPass = builder.addComputePass(
+      lutPassName('atmosphere-distant-sky-light', 'lut-distant'),
+      {
+        when: (frame) => computeSunDirSig(frame) !== cachedDistantSig,
+        textureReads: [luts.transHandle, luts.msHandle],
+        textureWrites: [luts.distHandle],
+        prepare: (frame, res) => {
+          packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
+          const slice = res.writeUniform(viewUboBytes);
+          const b = res.beginBindingSet();
+          b.bindUniformSlice(0, slice.offset, slice.length);
+          res.bindTexture(b, 1, luts.transHandle);
+          res.bindTexture(b, 2, luts.msHandle);
+          b.bindSampler(3, frame.postSampler);
+          res.bindTexture(b, 4, luts.distHandle);
+          distBg = b.finish();
+          cachedDistantSig = computeSunDirSig(frame);
+        },
+        encode: (pass) => {
+          if (distBg !== 0) pass.dispatch(distComp, distBg as BindingSetId, 0, 0, 1, 1, 1);
+        },
+      },
+    );
+    if (!distPass.ok) return distPass;
+
+    let svBg = 0;
+    let svUseCloud = false;
+    const svPass = builder.addComputePass(lutPassName('atmosphere-sky-view', 'lut-sky-view'), {
+      when: (frame) =>
+        cloudShadow !== undefined ||
+        cachedSkyViewHadCloudShadow ||
+        computeSkyViewSig(frame) !== cachedSkyViewSig,
+      textureReads: [luts.transHandle, luts.msHandle, cloudMap],
+      textureWrites: [luts.svHandle],
+      prepare: (frame, res) => {
+        svUseCloud =
+          cloudShadow !== undefined && getSkyViewComputeCloudShadowShader() !== undefined;
+        packAtmosphereViewUniform(
+          viewUboF32,
+          frame,
+          state,
+          invVpScratch,
+          sunDirScratch,
+          false,
+          svUseCloud ? cloudShadow : undefined,
+        );
+        if (!svUseCloud) canonicalizeSkyViewCameraAltitude(frame);
+        const slice = res.writeUniform(viewUboBytes);
+        const b = res.beginBindingSet();
+        b.bindUniformSlice(0, slice.offset, slice.length);
+        res.bindTexture(b, 1, luts.transHandle);
+        res.bindTexture(b, 2, luts.msHandle);
+        b.bindSampler(3, frame.postSampler);
+        res.bindTexture(b, 4, luts.svHandle);
+        if (svUseCloud) res.bindTexture(b, 8, cloudMap);
+        svBg = b.finish();
+        cachedSkyViewSig = computeSkyViewSig(frame);
+        cachedSkyViewHadCloudShadow = svUseCloud;
+      },
+      encode: (pass) => {
+        if (svBg === 0) return;
+        const sh = (svUseCloud ? getSkyViewComputeCloudShadowShader() : undefined) ?? svComp;
+        pass.dispatch(sh, svBg as BindingSetId, 0, 0, 24, 26, 1);
+      },
+    });
+    if (!svPass.ok) return svPass;
+    return ok(true);
+  };
+
+  const installRasterBaseLutPasses = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    luts: BaseLutHandles,
+    cloudMap: KernelGraphTextureHandle,
+  ): Result<void, KernelError> => {
+    if (
+      transmittanceShader === undefined ||
+      multiscatterShader === undefined ||
+      skyViewShader === undefined ||
+      distantShader === undefined
+    ) {
+      return ok(undefined);
+    }
+    let transBg = 0;
+    const transPass = builder.addRasterPass(
+      lutPassName('atmosphere-transmittance-fragment', 'lut-transmittance'),
+      {
         when: () => computeMediumSig() !== cachedTransmittanceSig,
         colorAttachments: [
-          { target: transHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+          { target: luts.transHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
         ],
         prepare: (frame, res) => {
           packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
@@ -1780,57 +2314,77 @@ export function createAtmosphereSkyKernelFeature(
           cachedTransmittanceSig = computeMediumSig();
         },
         encode: (pass) => {
-          if (transBg === 0) return;
-          pass.drawFullscreen(transmittanceShader, transBg as BindingSetId);
+          if (transBg !== 0) pass.drawFullscreen(transmittanceShader, transBg as BindingSetId);
         },
-      });
-      if (!transPass.ok) return transPass;
+      },
+    );
+    if (!transPass.ok) return transPass;
 
-      let msBg = 0;
-      const msPass = builder.addRasterPass(`${prefix}.lut-multiscatter`, {
+    let msBg = 0;
+    const msPass = builder.addRasterPass(
+      lutPassName('atmosphere-multiple-scattering-fragment', 'lut-multiscatter'),
+      {
         when: () => computeMediumSig() !== cachedMultiscatterSig,
-        reads: [transHandle],
+        reads: [luts.transHandle],
         colorAttachments: [
-          { target: msHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+          { target: luts.msHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
         ],
         prepare: (frame, res) => {
           packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
           const slice = res.writeUniform(viewUboBytes);
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, slice.offset, slice.length);
-          res.bindTexture(b, 1, transHandle);
+          res.bindTexture(b, 1, luts.transHandle);
           b.bindSampler(3, frame.postSampler);
           msBg = b.finish();
           cachedMultiscatterSig = computeMediumSig();
         },
         encode: (pass) => {
-          if (msBg === 0) return;
-          pass.drawFullscreen(multiscatterShader, msBg as BindingSetId);
+          if (msBg !== 0) pass.drawFullscreen(multiscatterShader, msBg as BindingSetId);
         },
-      });
-      if (!msPass.ok) return msPass;
+      },
+    );
+    if (!msPass.ok) return msPass;
 
-      // Resolved at the start of every frame: the placement for this view's camera.
-      const cloudMap = builder.importTexture(
-        `${prefix}.cloud-shadow`,
-        { format: 'rgba32float' },
-        (frame) => {
-          cloudShadow = cloudShadowSource?.(frame.camera.position);
-          return cloudShadow?.texture ?? frame.defaultWhiteTexture;
+    let distBg = 0;
+    const distPass = builder.addRasterPass(
+      lutPassName('atmosphere-distant-sky-light-fragment', 'lut-distant'),
+      {
+        when: (frame) => computeSunDirSig(frame) !== cachedDistantSig,
+        reads: [luts.transHandle, luts.msHandle],
+        colorAttachments: [
+          { target: luts.distHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+        ],
+        prepare: (frame, res) => {
+          packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
+          const slice = res.writeUniform(viewUboBytes);
+          const b = res.beginBindingSet();
+          b.bindUniformSlice(0, slice.offset, slice.length);
+          res.bindTexture(b, 1, luts.transHandle);
+          res.bindTexture(b, 2, luts.msHandle);
+          b.bindSampler(3, frame.postSampler);
+          distBg = b.finish();
+          cachedDistantSig = computeSunDirSig(frame);
         },
-      );
-      if (!cloudMap.ok) return cloudMap;
+        encode: (pass) => {
+          if (distBg !== 0) pass.drawFullscreen(distantShader, distBg as BindingSetId);
+        },
+      },
+    );
+    if (!distPass.ok) return distPass;
 
-      let svBg = 0;
-      let svUseCloud = false;
-      const svPass = builder.addRasterPass(`${prefix}.lut-sky-view`, {
+    let svBg = 0;
+    let svUseCloud = false;
+    const svPass = builder.addRasterPass(
+      lutPassName('atmosphere-sky-view-fragment', 'lut-sky-view'),
+      {
         when: (frame) =>
           cloudShadow !== undefined ||
           cachedSkyViewHadCloudShadow ||
           computeSkyViewSig(frame) !== cachedSkyViewSig,
-        reads: [transHandle, msHandle, cloudMap.value],
+        reads: [luts.transHandle, luts.msHandle, cloudMap],
         colorAttachments: [
-          { target: svHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+          { target: luts.svHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
         ],
         prepare: (frame, res) => {
           svUseCloud = cloudShadow !== undefined && getSkyViewCloudShadowShader() !== undefined;
@@ -1843,25 +2397,14 @@ export function createAtmosphereSkyKernelFeature(
             false,
             svUseCloud ? cloudShadow : undefined,
           );
-          if (!svUseCloud) {
-            // Canonicalize cameraPos to the quantized altitude bucket so lut-sky-view and
-            // ibl-lut-sky-view produce bit-identical skyViewTexId texels whenever they share
-            // a cachedSkyViewSig entry (e.g. bucket 0 => [0, 0, 0]).
-            const rawAlt = frame.camera.position[1] ?? 0;
-            const bucketAlt =
-              Math.floor(Math.max(0, rawAlt) / SKY_VIEW_ALTITUDE_BUCKET_METERS) *
-              SKY_VIEW_ALTITUDE_BUCKET_METERS;
-            viewUboF32[24] = 0;
-            viewUboF32[25] = bucketAlt;
-            viewUboF32[26] = 0;
-          }
+          if (!svUseCloud) canonicalizeSkyViewCameraAltitude(frame);
           const slice = res.writeUniform(viewUboBytes);
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, slice.offset, slice.length);
-          res.bindTexture(b, 1, transHandle);
-          res.bindTexture(b, 2, msHandle);
+          res.bindTexture(b, 1, luts.transHandle);
+          res.bindTexture(b, 2, luts.msHandle);
           b.bindSampler(3, frame.postSampler);
-          if (svUseCloud) res.bindTexture(b, 5, cloudMap.value);
+          if (svUseCloud) res.bindTexture(b, 5, cloudMap);
           svBg = b.finish();
           cachedSkyViewSig = computeSkyViewSig(frame);
           cachedSkyViewHadCloudShadow = svUseCloud;
@@ -1871,17 +2414,65 @@ export function createAtmosphereSkyKernelFeature(
           const svCloud = svUseCloud ? getSkyViewCloudShadowShader() : undefined;
           pass.drawFullscreen(svCloud ?? skyViewShader, svBg as BindingSetId);
         },
-      });
-      if (!svPass.ok) return svPass;
+      },
+    );
+    return svPass;
+  };
 
-      let distBg = 0;
-      const distPass = builder.addRasterPass(`${prefix}.lut-distant`, {
-        when: (frame) => computeSunDirSig(frame) !== cachedDistantSig,
-        reads: [transHandle, msHandle],
-        colorAttachments: [
-          { target: distHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-        ],
+  const installComputeAerialLutPasses = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    transHandle: KernelGraphTextureHandle,
+    msHandle: KernelGraphTextureHandle,
+  ): Result<AerialLutHandles | undefined, KernelError> => {
+    const aerialComputeRgbShader = getAerialComputeRgbShader();
+    if (
+      !supportsCompute ||
+      aerialLumRgbTexId === undefined ||
+      aerialExtRgbTexId === undefined ||
+      aerialFastTexId === undefined ||
+      aerialComputeRgbShader === undefined
+    ) {
+      return ok(undefined);
+    }
+    const lumRgbRes = builder.importTexture(
+      `${prefix}.aerial-lut-lum-3d`,
+      { format: 'rgba16float', dimension: '3d', width: 32, height: 32, depth: 32 },
+      () => aerialLumRgbTexId as TextureId,
+    );
+    if (!lumRgbRes.ok) return lumRgbRes;
+    const extRgbRes = builder.importTexture(
+      `${prefix}.aerial-lut-ext-3d`,
+      { format: 'rgba16float', dimension: '3d', width: 32, height: 32, depth: 32 },
+      () => aerialExtRgbTexId as TextureId,
+    );
+    if (!extRgbRes.ok) return extRgbRes;
+    const fast3dRes = builder.importTexture(
+      `${prefix}.aerial-lut-fast-3d`,
+      { format: 'rgba16float', dimension: '3d', width: 32, height: 32, depth: 16 },
+      () => aerialFastTexId as TextureId,
+    );
+    if (!fast3dRes.ok) return fast3dRes;
+
+    const lumRgbHandle = lumRgbRes.value;
+    const extRgbHandle = extRgbRes.value;
+    const fast3dHandle = fast3dRes.value;
+
+    let rgbCompBg = 0;
+    const rgbCompPass = builder.addComputePass(
+      lutPassName('atmosphere-aerial-perspective', 'lut-aerial-compute'),
+      {
+        when: (frame) =>
+          !state.backgroundOnly &&
+          state.aerialPerspectiveQuality !== 'fast' &&
+          state.aerialPerspectiveDistanceScale > 0 &&
+          computeAerialSig(frame) !== cachedAerialRgbSig,
+        textureReads: [transHandle, msHandle],
+        textureWrites: [lumRgbHandle, extRgbHandle],
         prepare: (frame, res) => {
+          if (aerialLumRgbTexId === undefined || aerialExtRgbTexId === undefined) {
+            rgbCompBg = 0;
+            return;
+          }
           packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
           const slice = res.writeUniform(viewUboBytes);
           const b = res.beginBindingSet();
@@ -1889,311 +2480,100 @@ export function createAtmosphereSkyKernelFeature(
           res.bindTexture(b, 1, transHandle);
           res.bindTexture(b, 2, msHandle);
           b.bindSampler(3, frame.postSampler);
-          distBg = b.finish();
-          cachedDistantSig = computeSunDirSig(frame);
+          b.bindTexture(5, aerialLumRgbTexId);
+          b.bindTexture(6, aerialExtRgbTexId);
+          rgbCompBg = b.finish();
+          cachedAerialRgbSig = computeAerialSig(frame);
         },
-        encode: (pass) => {
-          if (distBg === 0) return;
-          pass.drawFullscreen(distantShader, distBg as BindingSetId);
+        encode: (passEnc) => {
+          if (rgbCompBg === 0) return;
+          passEnc.dispatch(aerialComputeRgbShader, rgbCompBg as BindingSetId, 0, 0, 8, 8, 8);
         },
-      });
-      if (!distPass.ok) return distPass;
+      },
+    );
+    if (!rgbCompPass.ok) return rgbCompPass;
 
-      let bgId = 0;
-      let skyUseCloud = false;
-      const passRes = builder.addRasterPass(`${prefix}.sky`, {
-        reads: [svHandle, transHandle, msHandle, depthView, cloudMap.value],
-        colorAttachments: [
-          { target: dstColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-        ],
+    let fastCompBg = 0;
+    const fastCompPass = builder.addComputePass(
+      lutPassName('atmosphere-aerial-perspective-fast', 'lut-aerial-compute-fast'),
+      {
+        when: (frame) =>
+          !state.backgroundOnly &&
+          state.aerialPerspectiveQuality === 'fast' &&
+          state.aerialPerspectiveDistanceScale > 0 &&
+          computeAerialSig(frame) !== cachedAerialFastSig,
+        textureReads: [transHandle, msHandle],
+        textureWrites: [fast3dHandle],
         prepare: (frame, res) => {
-          skyUseCloud = cloudShadow !== undefined && getSkyCloudShadowShader() !== undefined;
-          packAtmosphereViewUniform(
-            viewUboF32,
-            frame,
-            state,
-            invVpScratch,
-            sunDirScratch,
-            false,
-            skyUseCloud ? cloudShadow : undefined,
-          );
+          if (aerialFastTexId === undefined) {
+            fastCompBg = 0;
+            return;
+          }
+          packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
           const slice = res.writeUniform(viewUboBytes);
           const b = res.beginBindingSet();
-          res.bindTexture(b, 0, svHandle);
-          b.bindSampler(1, frame.postSampler);
-          b.bindUniformSlice(2, slice.offset, slice.length);
-          res.bindTexture(b, 3, transHandle);
-          res.bindTexture(b, 4, msHandle);
-          res.bindTexture(b, 5, depthView);
-          if (skyUseCloud) res.bindTexture(b, 6, cloudMap.value);
-          bgId = b.finish();
+          b.bindUniformSlice(0, slice.offset, slice.length);
+          res.bindTexture(b, 1, transHandle);
+          res.bindTexture(b, 2, msHandle);
+          b.bindSampler(3, frame.postSampler);
+          b.bindTexture(5, aerialFastTexId);
+          fastCompBg = b.finish();
+          cachedAerialFastSig = computeAerialSig(frame);
         },
-        encode: (pass, frame) => {
-          if (bgId === 0) return;
-          const shader =
-            frame.sampleCount === 4
-              ? ((skyUseCloud ? getSkyMsaaCloudShadowShader() : undefined) ??
-                getSkyMsaaShader() ??
-                skyShader)
-              : ((skyUseCloud ? getSkyCloudShadowShader() : undefined) ?? skyShader);
-          pass.drawFullscreen(shader, bgId as BindingSetId);
+        encode: (passEnc) => {
+          if (fastCompBg === 0) return;
+          const fastShader = getAerialComputeFastShader();
+          if (fastShader === undefined) return;
+          passEnc.dispatch(fastShader, fastCompBg as BindingSetId, 0, 0, 8, 8, 4);
         },
-      });
-      if (!passRes.ok) return passRes;
-
-      return ok(undefined);
-    },
+      },
+    );
+    if (!fastCompPass.ok) return fastCompPass;
+    return ok({ lumRgbHandle, extRgbHandle, fast3dHandle });
   };
 
-  const aerialFeature: KernelRenderFeature<KernelStandardPipelineFrame> | undefined = {
-    name: `${prefix}.aerial`,
-    stage: options.stage ?? 'after-opaque',
-    after: [prefix],
-    before: ['kernel.volumetric-cloud', 'kernel.points-lines'],
-    enabled: options.backgroundOnly !== true && (options.enabled ?? true),
-    install(builder, targets) {
-      if (targets.sceneDepth === undefined) return ok(undefined);
-      const composeExtShader = getComposeExtShader();
-      const composeInscShader = getComposeInscShader();
-      if (
-        composeExtShader === undefined ||
-        composeInscShader === undefined ||
-        !ensureBaseLutResources() ||
-        !ensureAerialLutResources() ||
-        transmittanceTexId === undefined ||
-        multiscatterTexId === undefined ||
-        distantTexId === undefined
-      ) {
-        return ok(undefined);
-      }
-      const dstColor = targets.currentColor ?? targets.sceneColor;
-      const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+  const installRasterAerialLutPasses = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    transHandle: KernelGraphTextureHandle,
+    msHandle: KernelGraphTextureHandle,
+    distHandle: KernelGraphTextureHandle,
+  ): Result<AerialLutHandles | undefined, KernelError> => {
+    if (
+      packedMediumTexId === undefined ||
+      packedAerialRgbTexId === undefined ||
+      packedAerialFastTexId === undefined ||
+      packedMediumShader === undefined ||
+      packedAerialShader === undefined
+    ) {
+      return ok(undefined);
+    }
+    const pmRes = builder.importTexture(
+      `${prefix}.lut-packed-medium`,
+      { format: 'rgba32uint', width: 1024, height: 18 },
+      () => packedMediumTexId as TextureId,
+    );
+    if (!pmRes.ok) return pmRes;
+    const paRgbRes = builder.importTexture(
+      `${prefix}.lut-packed-aerial`,
+      { format: 'rgba32uint', width: 1024, height: 32 },
+      () => packedAerialRgbTexId as TextureId,
+    );
+    if (!paRgbRes.ok) return paRgbRes;
+    const paFastRes = builder.importTexture(
+      `${prefix}.lut-packed-aerial-fast`,
+      { format: 'rgba32uint', width: 1024, height: 16 },
+      () => packedAerialFastTexId as TextureId,
+    );
+    if (!paFastRes.ok) return paFastRes;
 
-      let transHandle = targets.extras?.['atmo-lut-transmittance'];
-      if (transHandle === undefined) {
-        const imported = builder.importTexture(
-          `${prefix}.aerial-ref-transmittance`,
-          { format: 'rgba16float', width: 256, height: 64 },
-          () => transmittanceTexId as TextureId,
-        );
-        if (!imported.ok) return imported;
-        transHandle = imported.value;
-      }
-      let msHandle = targets.extras?.['atmo-lut-multiscatter'];
-      if (msHandle === undefined) {
-        const imported = builder.importTexture(
-          `${prefix}.aerial-ref-multiscatter`,
-          { format: 'rgba16float', width: 32, height: 32 },
-          () => multiscatterTexId as TextureId,
-        );
-        if (!imported.ok) return imported;
-        msHandle = imported.value;
-      }
-      let distHandle = targets.extras?.['atmo-lut-distant'];
-      if (distHandle === undefined) {
-        const imported = builder.importTexture(
-          `${prefix}.aerial-ref-distant`,
-          { format: 'rgba16float', width: 1, height: 1 },
-          () => distantTexId as TextureId,
-        );
-        if (!imported.ok) return imported;
-        distHandle = imported.value;
-      }
+    const pmHandle = pmRes.value;
+    const paRgbHandle = paRgbRes.value;
+    const paFastHandle = paFastRes.value;
 
-      const aerialComputeRgbShader = getAerialComputeRgbShader();
-      if (
-        supportsCompute &&
-        aerialLumRgbTexId !== undefined &&
-        aerialExtRgbTexId !== undefined &&
-        aerialFastTexId !== undefined &&
-        aerialComputeRgbShader !== undefined
-      ) {
-        const lumRgbRes = builder.importTexture(
-          `${prefix}.aerial-lut-lum-3d`,
-          { format: 'rgba16float', dimension: '3d', width: 32, height: 32, depth: 32 },
-          () => aerialLumRgbTexId as TextureId,
-        );
-        if (!lumRgbRes.ok) return lumRgbRes;
-        const extRgbRes = builder.importTexture(
-          `${prefix}.aerial-lut-ext-3d`,
-          { format: 'rgba16float', dimension: '3d', width: 32, height: 32, depth: 32 },
-          () => aerialExtRgbTexId as TextureId,
-        );
-        if (!extRgbRes.ok) return extRgbRes;
-        const fast3dRes = builder.importTexture(
-          `${prefix}.aerial-lut-fast-3d`,
-          { format: 'rgba16float', dimension: '3d', width: 32, height: 32, depth: 16 },
-          () => aerialFastTexId as TextureId,
-        );
-        if (!fast3dRes.ok) return fast3dRes;
-
-        const lumRgbHandle = lumRgbRes.value;
-        const extRgbHandle = extRgbRes.value;
-        const fast3dHandle = fast3dRes.value;
-
-        let rgbCompBg = 0;
-        const rgbCompPass = builder.addComputePass(`${prefix}.lut-aerial-compute`, {
-          when: (frame) =>
-            state.aerialPerspectiveQuality !== 'fast' &&
-            state.aerialPerspectiveDistanceScale > 0 &&
-            computeAerialSig(frame) !== cachedAerialRgbSig,
-          textureReads: [transHandle, msHandle],
-          textureWrites: [lumRgbHandle, extRgbHandle],
-          prepare: (frame, res) => {
-            if (aerialLumRgbTexId === undefined || aerialExtRgbTexId === undefined) {
-              rgbCompBg = 0;
-              return;
-            }
-            packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
-            const slice = res.writeUniform(viewUboBytes);
-            const b = res.beginBindingSet();
-            b.bindUniformSlice(0, slice.offset, slice.length);
-            res.bindTexture(b, 1, transHandle);
-            res.bindTexture(b, 2, msHandle);
-            b.bindSampler(3, frame.postSampler);
-            b.bindTexture(5, aerialLumRgbTexId);
-            b.bindTexture(6, aerialExtRgbTexId);
-            rgbCompBg = b.finish();
-            cachedAerialRgbSig = computeAerialSig(frame);
-          },
-          encode: (passEnc) => {
-            if (rgbCompBg === 0) return;
-            passEnc.dispatch(aerialComputeRgbShader, rgbCompBg as BindingSetId, 0, 0, 8, 8, 8);
-          },
-        });
-        if (!rgbCompPass.ok) return rgbCompPass;
-
-        let fastCompBg = 0;
-        const fastCompPass = builder.addComputePass(`${prefix}.lut-aerial-compute-fast`, {
-          when: (frame) =>
-            state.aerialPerspectiveQuality === 'fast' &&
-            state.aerialPerspectiveDistanceScale > 0 &&
-            computeAerialSig(frame) !== cachedAerialFastSig,
-          textureReads: [transHandle, msHandle],
-          textureWrites: [fast3dHandle],
-          prepare: (frame, res) => {
-            if (aerialFastTexId === undefined) {
-              fastCompBg = 0;
-              return;
-            }
-            packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
-            const slice = res.writeUniform(viewUboBytes);
-            const b = res.beginBindingSet();
-            b.bindUniformSlice(0, slice.offset, slice.length);
-            res.bindTexture(b, 1, transHandle);
-            res.bindTexture(b, 2, msHandle);
-            b.bindSampler(3, frame.postSampler);
-            b.bindTexture(5, aerialFastTexId);
-            fastCompBg = b.finish();
-            cachedAerialFastSig = computeAerialSig(frame);
-          },
-          encode: (passEnc) => {
-            if (fastCompBg === 0) return;
-            const fastShader = getAerialComputeFastShader();
-            if (fastShader === undefined) return;
-            passEnc.dispatch(fastShader, fastCompBg as BindingSetId, 0, 0, 8, 8, 4);
-          },
-        });
-        if (!fastCompPass.ok) return fastCompPass;
-
-        let composeBg = 0;
-        const composePass = builder.addRasterPass(`${prefix}.aerial`, {
-          when: (frame) =>
-            (!state.backgroundOnly && state.aerialPerspectiveDistanceScale > 0) ||
-            (frame.fog !== undefined && frame.fog.mode !== 'none'),
-          reads: [
-            depthView,
-            transHandle,
-            msHandle,
-            lumRgbHandle,
-            extRgbHandle,
-            fast3dHandle,
-            distHandle,
-          ],
-          colorAttachments: [
-            { target: dstColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-          ],
-          prepare: (frame, res) => {
-            packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
-            const slice = res.writeUniform(viewUboBytes);
-            const b = res.beginBindingSet();
-            b.bindUniformSlice(0, slice.offset, slice.length);
-            res.bindTexture(b, 1, depthView);
-            if (state.aerialPerspectiveQuality === 'fast') {
-              res.bindTexture(b, 4, fast3dHandle);
-              res.bindTexture(b, 6, distHandle);
-              b.bindSampler(7, frame.postSampler);
-            } else {
-              res.bindTexture(b, 2, transHandle);
-              res.bindTexture(b, 3, msHandle);
-              res.bindTexture(b, 4, lumRgbHandle);
-              res.bindTexture(b, 5, extRgbHandle);
-              res.bindTexture(b, 6, distHandle);
-              b.bindSampler(7, frame.postSampler);
-            }
-            composeBg = b.finish();
-          },
-          encode: (pass, frame) => {
-            if (composeBg === 0) return;
-            const msaa = frame.sampleCount === 4;
-            if (state.aerialPerspectiveQuality === 'fast') {
-              const fastShader = msaa
-                ? (getComposeFastMsaaShader() ?? getComposeFastShader())
-                : getComposeFastShader();
-              if (fastShader !== undefined) {
-                pass.drawFullscreen(fastShader, composeBg as BindingSetId);
-              }
-            } else {
-              pass.drawFullscreen(
-                msaa ? (getComposeExtMsaaShader() ?? composeExtShader) : composeExtShader,
-                composeBg as BindingSetId,
-              );
-              pass.drawFullscreen(
-                msaa ? (getComposeInscMsaaShader() ?? composeInscShader) : composeInscShader,
-                composeBg as BindingSetId,
-              );
-            }
-          },
-        });
-        if (!composePass.ok) return composePass;
-        return ok(undefined);
-      }
-
-      // WebGL2 / raster packed-LUT path (`a24b021870`).
-      if (
-        packedMediumTexId === undefined ||
-        packedAerialRgbTexId === undefined ||
-        packedAerialFastTexId === undefined ||
-        packedMediumShader === undefined ||
-        packedAerialShader === undefined
-      ) {
-        return ok(undefined);
-      }
-      const pmRes = builder.importTexture(
-        `${prefix}.lut-packed-medium`,
-        { format: 'rgba32uint', width: 1024, height: 18 },
-        () => packedMediumTexId as TextureId,
-      );
-      if (!pmRes.ok) return pmRes;
-      const paRgbRes = builder.importTexture(
-        `${prefix}.lut-packed-aerial`,
-        { format: 'rgba32uint', width: 1024, height: 32 },
-        () => packedAerialRgbTexId as TextureId,
-      );
-      if (!paRgbRes.ok) return paRgbRes;
-      const paFastRes = builder.importTexture(
-        `${prefix}.lut-packed-aerial-fast`,
-        { format: 'rgba32uint', width: 1024, height: 16 },
-        () => packedAerialFastTexId as TextureId,
-      );
-      if (!paFastRes.ok) return paFastRes;
-
-      const pmHandle = pmRes.value;
-      const paRgbHandle = paRgbRes.value;
-      const paFastHandle = paFastRes.value;
-
-      let pmBg = 0;
-      const pmPass = builder.addRasterPass(`${prefix}.lut-packed-medium`, {
+    let pmBg = 0;
+    const pmPass = builder.addRasterPass(
+      lutPassName('atmosphere-packed-medium-fragment', 'lut-packed-medium'),
+      {
         when: (frame) => computeSunDirSig(frame) !== cachedPackedMediumSig,
         reads: [transHandle, msHandle, distHandle],
         colorAttachments: [
@@ -2208,26 +2588,24 @@ export function createAtmosphereSkyKernelFeature(
           cachedPackedMediumSig = computeSunDirSig(frame);
         },
         encode: (pass) => {
-          if (pmBg === 0) return;
-          pass.drawFullscreen(packedMediumShader, pmBg as BindingSetId);
+          if (pmBg !== 0) pass.drawFullscreen(packedMediumShader, pmBg as BindingSetId);
         },
-      });
-      if (!pmPass.ok) return pmPass;
+      },
+    );
+    if (!pmPass.ok) return pmPass;
 
-      let paRgbBg = 0;
-      const paRgbPass = builder.addRasterPass(`${prefix}.lut-packed-aerial`, {
+    let paRgbBg = 0;
+    const paRgbPass = builder.addRasterPass(
+      lutPassName('atmosphere-packed-aerial-fragment', 'lut-packed-aerial'),
+      {
         when: (frame) =>
+          !state.backgroundOnly &&
           state.aerialPerspectiveQuality !== 'fast' &&
           state.aerialPerspectiveDistanceScale > 0 &&
           computeAerialSig(frame) !== cachedAerialRgbSig,
         reads: [transHandle, msHandle],
         colorAttachments: [
-          {
-            target: paRgbHandle,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearColor: [0, 0, 0, 0],
-          },
+          { target: paRgbHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
         ],
         prepare: (frame, res) => {
           packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
@@ -2241,26 +2619,24 @@ export function createAtmosphereSkyKernelFeature(
           cachedAerialRgbSig = computeAerialSig(frame);
         },
         encode: (pass) => {
-          if (paRgbBg === 0) return;
-          pass.drawFullscreen(packedAerialShader, paRgbBg as BindingSetId);
+          if (paRgbBg !== 0) pass.drawFullscreen(packedAerialShader, paRgbBg as BindingSetId);
         },
-      });
-      if (!paRgbPass.ok) return paRgbPass;
+      },
+    );
+    if (!paRgbPass.ok) return paRgbPass;
 
-      let paFastBg = 0;
-      const paFastPass = builder.addRasterPass(`${prefix}.lut-packed-aerial-fast`, {
+    let paFastBg = 0;
+    const paFastPass = builder.addRasterPass(
+      lutPassName('atmosphere-packed-aerial-fast-fragment', 'lut-packed-aerial-fast'),
+      {
         when: (frame) =>
+          !state.backgroundOnly &&
           state.aerialPerspectiveQuality === 'fast' &&
           state.aerialPerspectiveDistanceScale > 0 &&
           computeAerialSig(frame) !== cachedAerialFastSig,
         reads: [transHandle, msHandle],
         colorAttachments: [
-          {
-            target: paFastHandle,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearColor: [0, 0, 0, 0],
-          },
+          { target: paFastHandle, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
         ],
         prepare: (frame, res) => {
           packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
@@ -2274,63 +2650,459 @@ export function createAtmosphereSkyKernelFeature(
           cachedAerialFastSig = computeAerialSig(frame);
         },
         encode: (pass) => {
-          if (paFastBg === 0) return;
-          pass.drawFullscreen(packedAerialShader, paFastBg as BindingSetId);
+          if (paFastBg !== 0) pass.drawFullscreen(packedAerialShader, paFastBg as BindingSetId);
         },
-      });
-      if (!paFastPass.ok) return paFastPass;
+      },
+    );
+    if (!paFastPass.ok) return paFastPass;
+    return ok({ pmHandle, paRgbHandle, paFastHandle });
+  };
 
-      let composeBg = 0;
-      const composePass = builder.addRasterPass(`${prefix}.aerial`, {
-        when: (frame) =>
-          (!state.backgroundOnly && state.aerialPerspectiveDistanceScale > 0) ||
-          (frame.fog !== undefined && frame.fog.mode !== 'none'),
-        reads: [depthView, transHandle, msHandle, distHandle, pmHandle, paRgbHandle, paFastHandle],
-        colorAttachments: [
-          { target: dstColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-        ],
-        prepare: (frame, res) => {
-          packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
-          const slice = res.writeUniform(viewUboBytes);
-          const b = res.beginBindingSet();
-          b.bindUniformSlice(0, slice.offset, slice.length);
-          res.bindTexture(b, 1, depthView);
-          if (state.aerialPerspectiveQuality === 'fast') {
-            res.bindTexture(b, 6, distHandle);
-            res.bindTexture(b, 8, paFastHandle);
-          } else {
-            res.bindTexture(b, 2, transHandle);
-            res.bindTexture(b, 3, msHandle);
-            res.bindTexture(b, 6, distHandle);
-            b.bindSampler(7, frame.postSampler);
-            res.bindTexture(b, 8, paRgbHandle);
-          }
-          composeBg = b.finish();
-        },
-        encode: (pass, frame) => {
-          if (composeBg === 0) return;
-          const msaa = frame.sampleCount === 4;
-          if (state.aerialPerspectiveQuality === 'fast') {
-            const fastShader = msaa
-              ? (getComposeFastMsaaShader() ?? getComposeFastShader())
-              : getComposeFastShader();
-            if (fastShader !== undefined) {
-              pass.drawFullscreen(fastShader, composeBg as BindingSetId);
-            }
-          } else {
-            pass.drawFullscreen(
-              msaa ? (getComposeExtMsaaShader() ?? composeExtShader) : composeExtShader,
-              composeBg as BindingSetId,
-            );
-            pass.drawFullscreen(
-              msaa ? (getComposeInscMsaaShader() ?? composeInscShader) : composeInscShader,
-              composeBg as BindingSetId,
-            );
-          }
-        },
-      });
-      if (!composePass.ok) return composePass;
+  const installPreOpaqueBackgroundPass = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: KernelPipelineTargets,
+    luts: BaseLutHandles,
+    cloudMap: KernelGraphTextureHandle,
+  ): Result<void, KernelError> => {
+    const msaaColor = targets.extras?.msaaColor;
+    const bgTarget = msaaColor ?? targets.currentColor ?? targets.sceneColor;
+    const targetIsMsaa = msaaColor !== undefined && bgTarget === msaaColor;
+    targets.setExtra?.(ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_SLOT, bgTarget);
+
+    let bgId = 0;
+    let skyUseCloud = false;
+    return builder.addRasterPass(lutPassName(ATMOSPHERE_BACKGROUND_STAGE_LABEL, 'sky'), {
+      reads: [luts.svHandle, luts.transHandle, luts.msHandle, cloudMap],
+      colorAttachments: [
+        { target: bgTarget, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      ],
+      prepare: (frame, res) => {
+        skyUseCloud = cloudShadow !== undefined && getPreOpaqueSkyCloudShadowShader() !== undefined;
+        packAtmosphereViewUniform(
+          viewUboF32,
+          frame,
+          state,
+          invVpScratch,
+          sunDirScratch,
+          false,
+          skyUseCloud ? cloudShadow : undefined,
+        );
+        const slice = res.writeUniform(viewUboBytes);
+        const b = res.beginBindingSet();
+        res.bindTexture(b, 0, luts.svHandle);
+        b.bindSampler(1, frame.postSampler);
+        b.bindUniformSlice(2, slice.offset, slice.length);
+        res.bindTexture(b, 3, luts.transHandle);
+        res.bindTexture(b, 4, luts.msHandle);
+        if (skyUseCloud) res.bindTexture(b, 5, cloudMap);
+        bgId = b.finish();
+      },
+      encode: (pass) => {
+        if (bgId === 0) return;
+        const msaa = targetIsMsaa;
+        const shader = msaa
+          ? ((skyUseCloud ? getPreOpaqueSkyMsaaCloudShadowShader() : undefined) ??
+            getPreOpaqueSkyMsaaShader() ??
+            preOpaqueSkyShader)
+          : ((skyUseCloud ? getPreOpaqueSkyCloudShadowShader() : undefined) ?? preOpaqueSkyShader);
+        pass.drawFullscreen(shader, bgId as BindingSetId);
+      },
+    });
+  };
+
+  const installPostOpaqueBackgroundPass = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: KernelPipelineTargets,
+    luts: BaseLutHandles,
+    cloudMap: KernelGraphTextureHandle,
+  ): Result<void, KernelError> => {
+    if (targets.sceneDepth === undefined) return ok(undefined);
+    const dstColor = targets.currentColor ?? targets.sceneColor;
+    const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+    let bgId = 0;
+    let skyUseCloud = false;
+    return builder.addRasterPass(lutPassName(ATMOSPHERE_BACKGROUND_STAGE_LABEL, 'sky'), {
+      reads: [luts.svHandle, luts.transHandle, luts.msHandle, depthView, cloudMap],
+      colorAttachments: [
+        { target: dstColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      ],
+      prepare: (frame, res) => {
+        skyUseCloud = cloudShadow !== undefined && getSkyCloudShadowShader() !== undefined;
+        packAtmosphereViewUniform(
+          viewUboF32,
+          frame,
+          state,
+          invVpScratch,
+          sunDirScratch,
+          false,
+          skyUseCloud ? cloudShadow : undefined,
+        );
+        const slice = res.writeUniform(viewUboBytes);
+        const b = res.beginBindingSet();
+        res.bindTexture(b, 0, luts.svHandle);
+        b.bindSampler(1, frame.postSampler);
+        b.bindUniformSlice(2, slice.offset, slice.length);
+        res.bindTexture(b, 3, luts.transHandle);
+        res.bindTexture(b, 4, luts.msHandle);
+        res.bindTexture(b, 5, depthView);
+        if (skyUseCloud) res.bindTexture(b, 6, cloudMap);
+        bgId = b.finish();
+      },
+      encode: (pass, frame) => {
+        if (bgId === 0) return;
+        const baseSky = getSkyShader() ?? preOpaqueSkyShader;
+        const shader =
+          frame.sampleCount === 4
+            ? ((skyUseCloud ? getSkyMsaaCloudShadowShader() : undefined) ??
+              getSkyMsaaShader() ??
+              baseSky)
+            : ((skyUseCloud ? getSkyCloudShadowShader() : undefined) ?? baseSky);
+        pass.drawFullscreen(shader, bgId as BindingSetId);
+      },
+    });
+  };
+
+  const collectAerialComposeReads = (
+    depthView: ReturnType<KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['view']>,
+    luts: {
+      readonly transHandle: KernelGraphTextureHandle;
+      readonly msHandle: KernelGraphTextureHandle;
+      readonly distHandle: KernelGraphTextureHandle;
+    },
+    aerial: AerialLutHandles,
+    useCompute3d: boolean,
+  ) => {
+    const optional = useCompute3d
+      ? [aerial.lumRgbHandle, aerial.extRgbHandle, aerial.fast3dHandle]
+      : [aerial.pmHandle, aerial.paRgbHandle, aerial.paFastHandle];
+    return [
+      depthView,
+      luts.transHandle,
+      luts.msHandle,
+      luts.distHandle,
+      ...optional.filter((h): h is KernelGraphTextureHandle => h !== undefined),
+    ];
+  };
+
+  const bindAerialComposeInputs = (
+    frame: KernelStandardPipelineFrame,
+    res: Parameters<
+      NonNullable<
+        Parameters<
+          KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['addRasterPass']
+        >[1]['prepare']
+      >
+    >[1],
+    depthView: ReturnType<KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>['view']>,
+    luts: {
+      readonly transHandle: KernelGraphTextureHandle;
+      readonly msHandle: KernelGraphTextureHandle;
+      readonly distHandle: KernelGraphTextureHandle;
+    },
+    aerial: AerialLutHandles,
+    useCompute3d: boolean,
+  ): number => {
+    packAtmosphereViewUniform(viewUboF32, frame, state, invVpScratch, sunDirScratch);
+    if (ownsOpaqueFog && frame.fog !== undefined && frame.fog.mode !== 'none') {
+      viewUboF32[321] = 0;
+    }
+    const slice = res.writeUniform(viewUboBytes);
+    const b = res.beginBindingSet();
+    b.bindUniformSlice(0, slice.offset, slice.length);
+    res.bindTexture(b, 1, depthView);
+    const isFast = state.aerialPerspectiveQuality === 'fast';
+    if (useCompute3d) {
+      if (isFast && aerial.fast3dHandle !== undefined) {
+        res.bindTexture(b, 4, aerial.fast3dHandle);
+        res.bindTexture(b, 6, luts.distHandle);
+        b.bindSampler(7, frame.postSampler);
+      } else if (aerial.lumRgbHandle !== undefined && aerial.extRgbHandle !== undefined) {
+        res.bindTexture(b, 2, luts.transHandle);
+        res.bindTexture(b, 3, luts.msHandle);
+        res.bindTexture(b, 4, aerial.lumRgbHandle);
+        res.bindTexture(b, 5, aerial.extRgbHandle);
+        res.bindTexture(b, 6, luts.distHandle);
+        b.bindSampler(7, frame.postSampler);
+      }
+      return b.finish();
+    }
+    if (isFast && aerial.paFastHandle !== undefined) {
+      res.bindTexture(b, 6, luts.distHandle);
+      res.bindTexture(b, 8, aerial.paFastHandle);
+    } else if (aerial.paRgbHandle !== undefined) {
+      res.bindTexture(b, 2, luts.transHandle);
+      res.bindTexture(b, 3, luts.msHandle);
+      res.bindTexture(b, 6, luts.distHandle);
+      b.bindSampler(7, frame.postSampler);
+      res.bindTexture(b, 8, aerial.paRgbHandle);
+    }
+    return b.finish();
+  };
+
+  const installAerialComposePass = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: KernelPipelineTargets,
+    luts: {
+      readonly transHandle: KernelGraphTextureHandle;
+      readonly msHandle: KernelGraphTextureHandle;
+      readonly distHandle: KernelGraphTextureHandle;
+    },
+    aerial: AerialLutHandles,
+    useCompute3d: boolean,
+  ): Result<void, KernelError> => {
+    const composeExtShader = getComposeExtShader();
+    const composeInscShader = getComposeInscShader();
+    if (
+      targets.sceneDepth === undefined ||
+      composeExtShader === undefined ||
+      composeInscShader === undefined
+    ) {
       return ok(undefined);
+    }
+    const dstColor = targets.currentColor ?? targets.sceneColor;
+    const depthView = builder.view(targets.sceneDepth, { aspect: 'depth-only' });
+    const reads = collectAerialComposeReads(depthView, luts, aerial, useCompute3d);
+    let composeBg = 0;
+    targets.setExtra?.(ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_SLOT, dstColor);
+    return builder.addRasterPass(lutPassName(ATMOSPHERE_COMPOSITION_STAGE_LABEL, 'aerial'), {
+      when: (frame) =>
+        (!state.backgroundOnly && state.aerialPerspectiveDistanceScale > 0) ||
+        (frame.fog !== undefined && frame.fog.mode !== 'none'),
+      reads,
+      colorAttachments: [
+        { target: dstColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 1] },
+      ],
+      prepare: (frame, res) => {
+        composeBg = bindAerialComposeInputs(frame, res, depthView, luts, aerial, useCompute3d);
+      },
+      encode: (pass, frame) => {
+        if (composeBg === 0) return;
+        const msaa = frame.sampleCount === 4;
+        if (state.aerialPerspectiveQuality === 'fast') {
+          const fastShader = msaa
+            ? (getComposeFastMsaaShader() ?? getComposeFastShader())
+            : getComposeFastShader();
+          if (fastShader !== undefined) {
+            pass.drawFullscreen(fastShader, composeBg as BindingSetId);
+          }
+          return;
+        }
+        pass.drawFullscreen(
+          msaa ? (getComposeExtMsaaShader() ?? composeExtShader) : composeExtShader,
+          composeBg as BindingSetId,
+        );
+        pass.drawFullscreen(
+          msaa ? (getComposeInscMsaaShader() ?? composeInscShader) : composeInscShader,
+          composeBg as BindingSetId,
+        );
+      },
+    });
+  };
+
+  const featureStage: KernelRenderFeatureStage = options.stage ?? 'before-opaque';
+  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    name: prefix,
+    stage: featureStage,
+    ...(featureStage === 'before-opaque'
+      ? { before: [`${prefix}.ibl`] }
+      : {
+          after: [
+            'kernel.projected-decals',
+            'kernel.capsule-shadow',
+            'kernel.pcss-contact',
+            'kernel.subsurface-scatter',
+            'lumen-hwrt',
+            'baked-field',
+            'kernel.ssr',
+            'kernel.planar-reflection',
+          ],
+          before: [`${prefix}.aerial`, 'kernel.volumetric-cloud', 'kernel.points-lines'],
+        }),
+    enabled: options.enabled ?? true,
+    install(builder, targets) {
+      if (featureStage !== 'before-opaque' && targets.sceneDepth === undefined) {
+        return ok(undefined);
+      }
+      if (!ensureBaseLutResources()) return ok(undefined);
+      const lutsRes = importBaseLuts(builder);
+      if (!lutsRes.ok) return lutsRes;
+      const luts = lutsRes.value;
+
+      // Resolved at the start of every frame: the placement for this view's camera.
+      const cloudMap = builder.importTexture(
+        `${prefix}.cloud-shadow`,
+        { format: 'rgba16float' },
+        (frame) => {
+          cloudShadow = cloudShadowSource?.(frame.camera.position);
+          return cloudShadow?.texture ?? frame.defaultWhiteTexture;
+        },
+      );
+      if (!cloudMap.ok) return cloudMap;
+
+      let ranComputeBase = false;
+      if (supportsCompute && !state.backgroundOnly) {
+        const compRes = installComputeBaseLutPasses(builder, luts, cloudMap.value);
+        if (!compRes.ok) return compRes;
+        ranComputeBase = compRes.value;
+      }
+      if (!ranComputeBase) {
+        const rastRes = installRasterBaseLutPasses(builder, luts, cloudMap.value);
+        if (!rastRes.ok) return rastRes;
+      }
+
+      let aerial: AerialLutHandles = {};
+      if (!state.backgroundOnly && ensureAerialLutResources()) {
+        const aerialRes = supportsCompute
+          ? installComputeAerialLutPasses(builder, luts.transHandle, luts.msHandle)
+          : installRasterAerialLutPasses(builder, luts.transHandle, luts.msHandle, luts.distHandle);
+        if (!aerialRes.ok) return aerialRes;
+        if (aerialRes.value !== undefined) aerial = aerialRes.value;
+      }
+
+      const cloudSources: KernelGraphAtmosphereCloudSources = {
+        transmittance: luts.transHandle,
+        multipleScattering: luts.msHandle,
+        distantSkyLight: luts.distHandle,
+        getAtmosphereGeometry: () => ({
+          planetRadiusMeters: state.planetRadius,
+          atmosphereHeightMeters: state.atmosphereHeight,
+        }),
+      };
+      const bundle: KernelGraphAtmosphereBundle = {
+        supportsCompute,
+        transmittance: luts.transHandle,
+        multipleScattering: luts.msHandle,
+        skyView: luts.svHandle,
+        distantSkyLight: luts.distHandle,
+        aerialPerspective: aerial.lumRgbHandle,
+        aerialTransmittance: aerial.extRgbHandle,
+        aerialFast: aerial.fast3dHandle,
+        packedMedium: aerial.pmHandle,
+        packedAerial: aerial.paRgbHandle,
+        packedAerialFast: aerial.paFastHandle,
+        cloudSources,
+        isBackgroundOnly: () => state.backgroundOnly,
+        isFastAerialPerspective: () => state.aerialPerspectiveQuality === 'fast',
+        hasAerialPerspective: () =>
+          !state.backgroundOnly && state.aerialPerspectiveDistanceScale > 0,
+        packViewUniform: (out, frame, packOpts) => {
+          packAtmosphereViewUniform(out, frame, state, invVpScratch, sunDirScratch);
+          if (
+            packOpts?.ownsOpaqueFog === true &&
+            frame.fog !== undefined &&
+            frame.fog.mode !== 'none'
+          ) {
+            out[321] = 0;
+          }
+        },
+      };
+      publishGraphAtmosphereExtras(targets, bundle);
+
+      return featureStage === 'before-opaque'
+        ? installPreOpaqueBackgroundPass(builder, targets, luts, cloudMap.value)
+        : installPostOpaqueBackgroundPass(builder, targets, luts, cloudMap.value);
+    },
+  };
+
+  const readExistingAerialLuts = (targets: KernelPipelineTargets): AerialLutHandles | undefined => {
+    const extras = targets.extras;
+    if (extras === undefined) return undefined;
+    if (supportsCompute) {
+      const lumRgbHandle = extras[ATMOSPHERE_LUT_AERIAL_PERSPECTIVE_SLOT];
+      const extRgbHandle = extras[ATMOSPHERE_LUT_AERIAL_TRANSMITTANCE_SLOT];
+      const fast3dHandle = extras[ATMOSPHERE_LUT_AERIAL_FAST_SLOT];
+      return lumRgbHandle !== undefined && extRgbHandle !== undefined && fast3dHandle !== undefined
+        ? { lumRgbHandle, extRgbHandle, fast3dHandle }
+        : undefined;
+    }
+    const pmHandle = extras[ATMOSPHERE_LUT_PACKED_MEDIUM_SLOT];
+    const paRgbHandle = extras[ATMOSPHERE_LUT_PACKED_AERIAL_SLOT];
+    const paFastHandle = extras[ATMOSPHERE_LUT_PACKED_AERIAL_FAST_SLOT];
+    return pmHandle !== undefined && paRgbHandle !== undefined && paFastHandle !== undefined
+      ? { pmHandle, paRgbHandle, paFastHandle }
+      : undefined;
+  };
+
+  const aerialFeature: KernelRenderFeature<KernelStandardPipelineFrame> | undefined = {
+    name: `${prefix}.aerial`,
+    stage: options.aerialStage ?? 'after-opaque',
+    after: [
+      prefix,
+      'kernel.subsurface-scatter',
+      'kernel.ssr',
+      'kernel.planar-reflection',
+      'kernel.opaque-fog',
+    ],
+    before: ['kernel.volumetric-cloud', 'kernel.water-advanced', 'kernel.points-lines'],
+    enabled: options.backgroundOnly !== true && (options.enabled ?? true),
+    install(builder, targets) {
+      if (
+        state.backgroundOnly ||
+        targets.sceneDepth === undefined ||
+        targets.extras?.[ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_SLOT] !== undefined ||
+        !ensureBaseLutResources() ||
+        !ensureAerialLutResources()
+      ) {
+        return ok(undefined);
+      }
+
+      const transRes = resolveSharedLut(
+        builder,
+        targets.extras?.[ATMOSPHERE_LUT_TRANSMITTANCE_SLOT],
+        `${prefix}.aerial-ref-transmittance`,
+        256,
+        64,
+        () => transmittanceTexId,
+      );
+      if (!transRes.ok || transRes.value === undefined)
+        return transRes.ok ? ok(undefined) : transRes;
+      const msRes = resolveSharedLut(
+        builder,
+        targets.extras?.[ATMOSPHERE_LUT_MULTISCATTER_SLOT],
+        `${prefix}.aerial-ref-multiscatter`,
+        32,
+        32,
+        () => multiscatterTexId,
+      );
+      if (!msRes.ok || msRes.value === undefined) return msRes.ok ? ok(undefined) : msRes;
+      const distRes = resolveSharedLut(
+        builder,
+        targets.extras?.[ATMOSPHERE_LUT_DISTANT_SLOT],
+        `${prefix}.aerial-ref-distant`,
+        1,
+        1,
+        () => distantTexId,
+      );
+      if (!distRes.ok || distRes.value === undefined) return distRes.ok ? ok(undefined) : distRes;
+
+      const baseLuts = {
+        transHandle: transRes.value,
+        msHandle: msRes.value,
+        distHandle: distRes.value,
+      };
+      const existingAerial = readExistingAerialLuts(targets);
+      if (existingAerial !== undefined) {
+        return installAerialComposePass(
+          builder,
+          targets,
+          baseLuts,
+          existingAerial,
+          supportsCompute,
+        );
+      }
+
+      const aerialRes = supportsCompute
+        ? installComputeAerialLutPasses(builder, baseLuts.transHandle, baseLuts.msHandle)
+        : installRasterAerialLutPasses(
+            builder,
+            baseLuts.transHandle,
+            baseLuts.msHandle,
+            baseLuts.distHandle,
+          );
+      if (!aerialRes.ok || aerialRes.value === undefined) {
+        return aerialRes.ok ? ok(undefined) : aerialRes;
+      }
+      return installAerialComposePass(builder, targets, baseLuts, aerialRes.value, supportsCompute);
     },
   };
 

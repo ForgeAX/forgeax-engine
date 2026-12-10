@@ -8,12 +8,22 @@ import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type {
   BufferId,
   KernelAssetApi,
+  MeshId,
   SceneVelocityDrawItem,
   SceneVelocityKernelFeatureHandle,
+  TextureId,
 } from '@forgeax/engine-render-kernel';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
-import type { AssetHandle, MaterialAsset, MeshAsset, MeshLodLevel } from '@forgeax/engine-types';
+import { Skin } from '@forgeax/engine-skinning';
+import type {
+  AssetHandle,
+  MaterialAsset,
+  MeshAsset,
+  MeshLodLevel,
+  SkeletonAsset,
+} from '@forgeax/engine-types';
 import { CAMERA_PROJECTION_ORTHOGRAPHIC, Camera } from '../components/camera';
+import { Instances } from '../components/instances';
 import { Lines } from '../components/lines';
 import { MeshFilter } from '../components/mesh-filter';
 import { MeshRenderer } from '../components/mesh-renderer';
@@ -21,10 +31,20 @@ import { Points } from '../components/points';
 import { Visibility } from '../components/visibility';
 import { lodDraws, sphereProjectedHeight } from '../scene/visibility/lod-selector';
 import { writePoseMatrixAt } from './ecs-extract';
+import { isSingleLayerMediumMaterialAsset } from './ecs-medium-surface-wgsl';
 
 const GPU_BUF_VERTEX = 0x20;
 const GPU_BUF_INDEX = 0x10;
 const GPU_BUF_COPY_DST = 0x08;
+const GPU_BUF_UNIFORM = 0x40;
+const GPU_BUF_STORAGE = 0x80;
+const SKIN_UNIFORM_MAX_JOINTS = 255;
+const IDENTITY_MAT4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+export interface EcsSceneVelocitySyncOptions {
+  readonly lookupTextureId?: ((handle: AssetHandle) => TextureId | undefined) | undefined;
+  readonly supportsCompute?: boolean | undefined;
+}
 
 interface AssetSnapshotLike {
   read<T>(handle: number): { readonly ok: true; readonly value: T } | { readonly ok: false };
@@ -41,9 +61,22 @@ interface AssetRegistryLike {
   findByGuid?(guid: string): AssetHandle | undefined;
 }
 
+export interface VelocityMeshRecordLike {
+  readonly meshId: MeshId;
+  readonly skinned: boolean;
+  readonly indexCount: number;
+  readonly vertexCount: number;
+  readonly isUint32Index: boolean;
+  readonly hasSplitStreams?: boolean | undefined;
+  readonly hasExternalVb?: boolean | undefined;
+  readonly boundsMin: readonly [number, number, number];
+  readonly boundsMax: readonly [number, number, number];
+}
+
 interface CachedMeshBuf {
   readonly revision: number;
-  readonly vertexBuf: BufferId;
+  readonly meshId?: MeshId | undefined;
+  readonly vertexBuf: BufferId | undefined;
   readonly vertexCount: number;
   readonly indexBuf: BufferId | undefined;
   readonly indexCount: number;
@@ -51,6 +84,35 @@ interface CachedMeshBuf {
   readonly localAabb: Float32Array;
   readonly lods: readonly MeshLodLevel[] | undefined;
   readonly lodHysteresis: number;
+  maskedVertexBuf?: BufferId | undefined;
+  skinnedMeshId?: MeshId | undefined;
+  skinnedVertexBuf?: BufferId | undefined;
+}
+
+interface CachedSkeletonData {
+  readonly revision: number;
+  readonly jointCount: number;
+  readonly inverseBindMatrices: Float32Array;
+}
+
+interface EntitySkinVelocityState {
+  bufs: [BufferId, BufferId];
+  capacityJoints: number;
+  parity: 0 | 1;
+  prevPalette: Float32Array;
+  hasPrev: boolean;
+}
+
+interface SkinVelocityComp {
+  readonly skeleton: AssetHandle;
+  readonly joints: readonly EntityHandle[];
+}
+
+interface EntityInstanceVelocityState {
+  buffer: BufferId;
+  capacityInstances: number;
+  prevTransforms: Float32Array;
+  prevCount: number;
 }
 
 function resolveVelocityLodHandle(
@@ -265,8 +327,8 @@ function readPositions(mesh: MeshAsset): Float32Array {
   return out;
 }
 
-function matricesDiffer(a: Float32Array, b: Float32Array): boolean {
-  for (let i = 0; i < 16; i++) {
+function matricesDiffer(a: ArrayLike<number>, b: ArrayLike<number>, length = 16): boolean {
+  for (let i = 0; i < length; i++) {
     if (Math.abs((a[i] ?? 0) - (b[i] ?? 0)) > 1e-6) return true;
   }
   return false;
@@ -276,22 +338,185 @@ interface CachedMaterialFlags {
   readonly revision: number;
   readonly transparentOrNoDepthWrite: boolean;
   readonly untrackedDisplacement: boolean;
+  readonly reactive: number;
+  readonly alphaCutoff: number;
+  readonly baseColorTexHandle: AssetHandle | undefined;
 }
 
 const DEFAULT_MATERIAL_FLAGS: CachedMaterialFlags = Object.freeze({
   revision: -1,
   transparentOrNoDepthWrite: false,
   untrackedDisplacement: false,
+  reactive: 0,
+  alphaCutoff: 0,
+  baseColorTexHandle: undefined,
 });
+
+function readNumericScalar(value: unknown, fallback = 0): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  return fallback;
+}
+
+function readTextureAssetHandle(value: unknown): AssetHandle | undefined {
+  if (typeof value === 'number' && value > 0) return value as AssetHandle;
+  if (value !== null && typeof value === 'object' && 'texture' in value) {
+    const tex = (value as { readonly texture?: unknown }).texture;
+    if (typeof tex === 'number' && tex > 0) return tex as AssetHandle;
+  }
+  return undefined;
+}
+
+function hasAnimatedUvScroll(vals: Readonly<Record<string, unknown>>): boolean {
+  const candidates = [vals.uvScroll, vals.uvScrollSpeed, vals.textureScroll, vals.uvVelocity];
+  for (const c of candidates) {
+    if (typeof c === 'number' && Math.abs(c) > 1e-6) return true;
+    if (c !== null && c !== undefined && typeof c === 'object' && 'length' in c) {
+      const arr = c as ArrayLike<number>;
+      for (let i = 0; i < arr.length; i++) {
+        if (Math.abs(arr[i] ?? 0) > 1e-6) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes the temporal reactivity weight `[0, 1]` of an opaque/masked material for
+ * scene velocity encoding. Stationary emissive, alpha-hashed, and alpha-cutout surfaces
+ * are NOT reactive (matching `9f09ae2490~1` `pbr-temporal.wgsl` / `unlit.wgsl`); only
+ * explicit material reactivity or animated UV scroll opts a draw into responsive AA.
+ */
+export function computeMaterialVelocityReactivity(mat: MaterialAsset | undefined): number {
+  if (mat === undefined) return 0;
+  const vals = (mat.values as Readonly<Record<string, unknown>> | undefined) ?? {};
+  let reactive = 0;
+
+  const explicit = Math.max(
+    readNumericScalar(vals.reactive, 0),
+    readNumericScalar(vals.temporalReactive, 0),
+  );
+  if (explicit > 0) reactive = Math.max(reactive, Math.min(1, explicit));
+
+  if (hasAnimatedUvScroll(vals)) {
+    reactive = Math.max(reactive, 0.85);
+  }
+
+  return Math.max(0, Math.min(1, reactive));
+}
+
+function readMaterialAlphaCutoff(mat: MaterialAsset | undefined): number {
+  if (mat === undefined) return 0;
+  const vals = (mat.values as Readonly<Record<string, unknown>> | undefined) ?? {};
+  const cutoff = readNumericScalar(vals.alphaCutoff, 0);
+  if (cutoff > 0) return cutoff;
+  if ('alphaMode' in mat && (mat as { readonly alphaMode?: unknown }).alphaMode === 'mask') {
+    return 0.5;
+  }
+  return 0;
+}
+
+function readUvs(mesh: MeshAsset, vertexCount: number): Float32Array {
+  const attr =
+    mesh.attributeStorage === 'interleaved' ? copyMeshAttribute(mesh, 'uv') : mesh.attributes?.uv;
+  if (attr instanceof Float32Array && attr.length >= vertexCount * 2) return attr;
+  return new Float32Array(vertexCount * 2);
+}
+
+function resolveSkinWeightScale(weightsAttr: ArrayLike<number>): number {
+  if (weightsAttr instanceof Uint8Array) return 1 / 255;
+  if (weightsAttr instanceof Uint16Array) return 1 / 65535;
+  return 1;
+}
+
+function readSkinnedVertex80(mesh: MeshAsset): Float32Array | undefined {
+  const positions = readPositions(mesh);
+  const vertexCount = Math.floor(positions.length / 3);
+  if (vertexCount <= 0) return undefined;
+  const jointsAttr =
+    mesh.attributeStorage === 'interleaved'
+      ? copyMeshAttribute(mesh, 'skinIndex')
+      : mesh.attributes?.skinIndex;
+  const weightsAttr =
+    mesh.attributeStorage === 'interleaved'
+      ? copyMeshAttribute(mesh, 'skinWeight')
+      : mesh.attributes?.skinWeight;
+  if (
+    jointsAttr === undefined ||
+    weightsAttr === undefined ||
+    jointsAttr instanceof ArrayBuffer ||
+    weightsAttr instanceof ArrayBuffer
+  ) {
+    return undefined;
+  }
+  const wScale = resolveSkinWeightScale(weightsAttr);
+  const out = new Float32Array(vertexCount * 20);
+  for (let i = 0; i < vertexCount; i++) {
+    const dst = i * 20;
+    const p = i * 3;
+    const s = i * 4;
+    out[dst] = positions[p] ?? 0;
+    out[dst + 1] = positions[p + 1] ?? 0;
+    out[dst + 2] = positions[p + 2] ?? 0;
+    out[dst + 12] = jointsAttr[s] ?? 0;
+    out[dst + 13] = jointsAttr[s + 1] ?? 0;
+    out[dst + 14] = jointsAttr[s + 2] ?? 0;
+    out[dst + 15] = jointsAttr[s + 3] ?? 0;
+    out[dst + 16] = (weightsAttr[s] ?? 0) * wScale;
+    out[dst + 17] = (weightsAttr[s + 1] ?? 0) * wScale;
+    out[dst + 18] = (weightsAttr[s + 2] ?? 0) * wScale;
+    out[dst + 19] = (weightsAttr[s + 3] ?? 0) * wScale;
+  }
+  return out;
+}
+
+function multiplyMat4ColMajor(
+  a: ArrayLike<number>,
+  b: ArrayLike<number>,
+  bOff: number,
+  out: Float32Array,
+  outOff: number,
+): void {
+  for (let col = 0; col < 4; col++) {
+    const bi = bOff + col * 4;
+    const oi = outOff + col * 4;
+    for (let row = 0; row < 4; row++) {
+      let sum = 0;
+      for (let k = 0; k < 4; k++) {
+        sum += (a[k * 4 + row] ?? 0) * (b[bi + k] ?? 0);
+      }
+      out[oi + row] = sum;
+    }
+  }
+}
+
+function readMaterialPassQueue(mat: MaterialAsset): number | undefined {
+  if ('queue' in mat && typeof mat.queue === 'number') return mat.queue;
+  const pass0 = mat.passes?.[0] as
+    | { readonly queue?: unknown; readonly renderState?: { readonly queue?: unknown } }
+    | undefined;
+  if (typeof pass0?.queue === 'number') return pass0.queue;
+  return typeof pass0?.renderState?.queue === 'number' ? pass0.renderState.queue : undefined;
+}
+
+function isMaterialTransmissive(mat: MaterialAsset): boolean {
+  const vals = mat.values as Readonly<Record<string, unknown>> | undefined;
+  return vals !== undefined && typeof vals.transmission === 'number' && vals.transmission > 0;
+}
 
 function isMaterialTransparentOrNoDepthWrite(mat: MaterialAsset | undefined): boolean {
   if (mat === undefined) return false;
-  if ('queue' in mat && typeof mat.queue === 'number' && mat.queue >= 3000) return true;
+  if (isSingleLayerMediumMaterialAsset(mat)) return true;
+  const queue = readMaterialPassQueue(mat);
+  if (queue !== undefined && queue >= 3000) return true;
   if ('alphaMode' in mat && (mat.alphaMode === 'blend' || mat.alphaMode === 'premultiplied')) {
     return true;
   }
   const rs = mat.passes?.[0]?.renderState;
-  return rs !== undefined && (rs.depthWriteEnabled === false || rs.blend !== undefined);
+  if (rs !== undefined && (rs.depthWriteEnabled === false || rs.blend !== undefined)) {
+    return true;
+  }
+  return isMaterialTransmissive(mat);
 }
 
 function hasMaterialUntrackedDisplacement(mat: MaterialAsset | undefined): boolean {
@@ -304,14 +529,86 @@ function hasMaterialUntrackedDisplacement(mat: MaterialAsset | undefined): boole
   return hasTex && (Math.abs(scale) > 1e-6 || Math.abs(bias) > 1e-6);
 }
 
+function readVelocityRowModelMatrix(
+  gt: { readonly world?: ArrayLike<number> } | undefined,
+  tr:
+    | {
+        readonly pos: ArrayLike<number>;
+        readonly quat: ArrayLike<number>;
+        readonly scale: ArrayLike<number>;
+      }
+    | undefined,
+): Float32Array {
+  const currModel = new Float32Array(16);
+  if (gt?.world !== undefined && gt.world.length >= 16) {
+    for (let i = 0; i < 16; i++) currModel[i] = Number(gt.world[i] ?? 0);
+  } else if (tr !== undefined) {
+    writeTrsMatrix(tr.pos, tr.quat, tr.scale, currModel);
+  } else {
+    currModel[0] = 1;
+    currModel[5] = 1;
+    currModel[10] = 1;
+    currModel[15] = 1;
+  }
+  return currModel;
+}
+
+function buildMeshVelocityDrawBase(
+  meshBuf: CachedMeshBuf,
+  currModel: Float32Array,
+  prevModel: Float32Array,
+  writeVelocity: boolean,
+  motionValid: boolean,
+  reactive: number,
+): SceneVelocityDrawItem {
+  return {
+    ...(meshBuf.meshId !== undefined ? { meshId: meshBuf.meshId } : {}),
+    ...(meshBuf.vertexBuf !== undefined ? { vertexBuf: meshBuf.vertexBuf } : {}),
+    vertexCount: meshBuf.vertexCount,
+    indexBuf: meshBuf.indexBuf,
+    indexCount: meshBuf.indexCount,
+    isUint32: meshBuf.isUint32,
+    currModel,
+    prevModel,
+    writeVelocity,
+    motionValid,
+    reactive,
+  };
+}
+
+function isCachedVelocityMeshCurrent(
+  cached: CachedMeshBuf | undefined,
+  rev: number,
+  reusableRec: VelocityMeshRecordLike | undefined,
+): boolean {
+  if (cached === undefined || cached.revision !== rev) return false;
+  if (reusableRec !== undefined) return cached.meshId === reusableRec.meshId;
+  return cached.meshId === undefined;
+}
+
 export class EcsSceneVelocitySync {
   private readonly meshCache = new Map<number, CachedMeshBuf>();
   private readonly materialCache = new Map<number, CachedMaterialFlags>();
+  private readonly skeletonCache = new Map<number, CachedSkeletonData>();
+  private readonly skinStates = new Map<EntityHandle, EntitySkinVelocityState>();
+  private readonly instanceStates = new Map<EntityHandle, EntityInstanceVelocityState>();
   private lastRegistry: AssetRegistryLike | undefined;
   private readonly prevModels = new Map<EntityHandle, Float32Array>();
   private readonly camScratch = new Float32Array(16);
+  private readonly jointScratch = new Float32Array(16);
+  private paletteScratch = new Float32Array(SKIN_UNIFORM_MAX_JOINTS * 16);
+  private instanceScratch = new Float32Array(64 * 32);
+  private readonly supportsCompute: boolean;
+  private readonly lookupTextureId: ((handle: AssetHandle) => TextureId | undefined) | undefined;
 
-  constructor(private readonly assets: KernelAssetApi) {}
+  constructor(
+    private readonly assets: KernelAssetApi,
+    private readonly lookupMeshRecord?: (handle: AssetHandle) => VelocityMeshRecordLike | undefined,
+    options?: EcsSceneVelocitySyncOptions,
+  ) {
+    this.lookupTextureId = options?.lookupTextureId;
+    this.supportsCompute = options?.supportsCompute !== false;
+  }
 
   sync(
     world: World,
@@ -325,6 +622,7 @@ export class EcsSceneVelocitySync {
     }
     if (this.lastRegistry !== registry) {
       this.materialCache.clear();
+      this.skeletonCache.clear();
       this.lastRegistry = registry;
     }
 
@@ -332,153 +630,655 @@ export class EcsSceneVelocitySync {
     const seenEntities = new Set<EntityHandle>();
     const seenMeshes = new Set<number>();
     const seenMaterials = new Set<number>();
+    const seenSkins = new Set<EntityHandle>();
+    const seenInstances = new Set<EntityHandle>();
     const lodCam = extractVelocityLodCamera(world, this.camScratch);
 
     const q = world.query({
       read: [MeshFilter, MeshRenderer],
-      optional: [GlobalTransform, Transform, Visibility],
+      optional: [GlobalTransform, Transform, Visibility, Skin, Instances],
     });
     if (q.ok) {
       q.value.forEach((row) => {
-        const entity = row.entity;
-        if (world.hasComponent(entity, Lines) || world.hasComponent(entity, Points)) return;
-        const vis = row.get(Visibility);
-        if (vis !== undefined && vis.state === 1) return;
-        const mf = row.get(MeshFilter);
-        const mr = row.get(MeshRenderer);
-        const meshKey = Number(mf.assetHandle);
-        if (meshKey <= 0) return;
-        // Transparent / non-depth-writing meshes must not write to the opaque velocity buffer.
-        const matFlags = this.resolveMaterialFlags(registry, mr.materials?.[0], seenMaterials);
-        if (matFlags.transparentOrNoDepthWrite) return;
-        const meshBuf = this.ensureMeshBuf(registry, mf.assetHandle);
-        if (meshBuf === undefined) return;
-        seenMeshes.add(meshKey);
-        seenEntities.add(entity);
-
-        const currModel = new Float32Array(16);
-        const gt = row.get(GlobalTransform) as { readonly world?: ArrayLike<number> } | undefined;
-        const tr = row.get(Transform);
-        if (gt?.world !== undefined && gt.world.length >= 16) {
-          for (let i = 0; i < 16; i++) currModel[i] = Number(gt.world[i] ?? 0);
-        } else if (tr !== undefined) {
-          writeTrsMatrix(tr.pos, tr.quat, tr.scale, currModel);
-        } else {
-          currModel[0] = 1;
-          currModel[5] = 1;
-          currModel[10] = 1;
-          currModel[15] = 1;
-        }
-
-        const prevStored = this.prevModels.get(entity);
-        const prevModel = new Float32Array(16);
-        let moved = false;
-        if (prevStored !== undefined) {
-          prevModel.set(prevStored, 0);
-          moved = matricesDiffer(currModel, prevStored);
-        } else {
-          prevModel.set(currModel, 0);
-        }
-
-        const untrackedDisp = matFlags.untrackedDisplacement;
-        const motionValid = !untrackedDisp;
-        const writeVelocity = moved || untrackedDisp || writeAllStaticVelocity;
-
-        if (meshBuf.lods !== undefined && meshBuf.lods.length > 0) {
-          const levelBufs: (CachedMeshBuf | undefined)[] = [meshBuf];
-          const ready: boolean[] = [true];
-          for (let li = 0; li < meshBuf.lods.length; li++) {
-            const lodEntry = meshBuf.lods[li];
-            const lodHandle =
-              lodEntry === undefined
-                ? undefined
-                : resolveVelocityLodHandle(world, registry, lodEntry.mesh);
-            if (lodHandle !== undefined) {
-              const lb = this.ensureMeshBuf(registry, lodHandle);
-              if (lb !== undefined) {
-                seenMeshes.add(Number(lodHandle));
-                levelBufs.push(lb);
-                ready.push(true);
-                continue;
-              }
-            }
-            levelBufs.push(undefined);
-            ready.push(false);
-          }
-          const selectedLevels = new Set<number>();
-          if (lodCam !== undefined) {
-            const projH = computeVelocityLodProjectedHeight(meshBuf.localAabb, currModel, lodCam);
-            const active = lodDraws({
-              levels: meshBuf.lods,
-              projectedHeight: projH,
-              hysteresis: meshBuf.lodHysteresis,
-              ready,
-            });
-            for (let ai = 0; ai < active.length; ai++) {
-              const entry = active[ai];
-              if (entry !== undefined) selectedLevels.add(entry.level);
-            }
-          } else {
-            selectedLevels.add(0);
-          }
-          for (let li = 0; li < levelBufs.length; li++) {
-            const lb = levelBufs[li];
-            if (lb === undefined) continue;
-            draws.push({
-              vertexBuf: lb.vertexBuf,
-              vertexCount: lb.vertexCount,
-              indexBuf: lb.indexBuf,
-              indexCount: lb.indexCount,
-              isUint32: lb.isUint32,
-              currModel,
-              prevModel,
-              writeVelocity,
-              motionValid,
-              reactive: 0,
-              instanceCount: selectedLevels.has(li) ? 1 : 0,
-              useIndirect: true,
-            });
-          }
-        } else {
-          draws.push({
-            vertexBuf: meshBuf.vertexBuf,
-            vertexCount: meshBuf.vertexCount,
-            indexBuf: meshBuf.indexBuf,
-            indexCount: meshBuf.indexCount,
-            isUint32: meshBuf.isUint32,
-            currModel,
-            prevModel,
-            writeVelocity,
-            motionValid,
-            reactive: 0,
-          });
-        }
-
-        if (prevStored !== undefined) {
-          prevStored.set(currModel, 0);
-        } else {
-          this.prevModels.set(entity, new Float32Array(currModel));
-        }
+        this.processVelocityEntity(
+          world,
+          registry,
+          row,
+          lodCam,
+          writeAllStaticVelocity,
+          seenEntities,
+          seenMeshes,
+          seenMaterials,
+          seenSkins,
+          seenInstances,
+          draws,
+        );
       });
     }
 
-    this.pruneRetiredCaches(seenEntities, seenMeshes, seenMaterials);
+    this.pruneRetiredCaches(seenEntities, seenMeshes, seenMaterials, seenSkins, seenInstances);
 
     feature.setDraws(draws, writeAllStaticVelocity);
+  }
+
+  private processVelocityEntity(
+    world: World,
+    registry: AssetRegistryLike,
+    row: {
+      readonly entity: EntityHandle;
+      get<T>(comp: T): unknown;
+    },
+    lodCam: VelocityLodCamera | undefined,
+    writeAllStaticVelocity: boolean,
+    seenEntities: Set<EntityHandle>,
+    seenMeshes: Set<number>,
+    seenMaterials: Set<number>,
+    seenSkins: Set<EntityHandle>,
+    seenInstances: Set<EntityHandle>,
+    draws: SceneVelocityDrawItem[],
+  ): void {
+    const entity = row.entity;
+    if (world.hasComponent(entity, Lines) || world.hasComponent(entity, Points)) return;
+    const vis = row.get(Visibility) as { readonly state: number } | undefined;
+    if (vis !== undefined && vis.state === 1) return;
+    const mf = row.get(MeshFilter) as { readonly assetHandle: AssetHandle };
+    const mr = row.get(MeshRenderer) as {
+      readonly materials?: readonly AssetHandle[];
+      readonly renderLayers?: number | undefined;
+    };
+    const meshKey = Number(mf.assetHandle);
+    if (meshKey <= 0) return;
+    // Transparent / non-depth-writing meshes must not write to the opaque velocity buffer.
+    const matFlags = this.resolveMaterialFlags(registry, mr.materials?.[0], seenMaterials);
+    if (matFlags.transparentOrNoDepthWrite) return;
+    const meshBuf = this.ensureMeshBuf(registry, mf.assetHandle);
+    if (meshBuf === undefined) return;
+    seenMeshes.add(meshKey);
+    seenEntities.add(entity);
+
+    const currModel = readVelocityRowModelMatrix(
+      row.get(GlobalTransform) as { readonly world?: ArrayLike<number> } | undefined,
+      row.get(Transform) as
+        | {
+            readonly pos: ArrayLike<number>;
+            readonly quat: ArrayLike<number>;
+            readonly scale: ArrayLike<number>;
+          }
+        | undefined,
+    );
+    const { prevModel, moved } = this.updateEntityModelHistory(entity, currModel);
+    this.emitEntityVelocityDraw(
+      world,
+      registry,
+      entity,
+      mf.assetHandle,
+      meshBuf,
+      matFlags,
+      row.get(Skin) as SkinVelocityComp | undefined,
+      row.get(Instances) as { readonly transforms: Float32Array } | undefined,
+      lodCam,
+      currModel,
+      prevModel,
+      moved,
+      writeAllStaticVelocity,
+      mr.renderLayers,
+      seenMeshes,
+      seenSkins,
+      seenInstances,
+      draws,
+    );
+  }
+
+  private updateEntityModelHistory(
+    entity: EntityHandle,
+    currModel: Float32Array,
+  ): { readonly prevModel: Float32Array; readonly moved: boolean } {
+    const prevStored = this.prevModels.get(entity);
+    const prevModel = new Float32Array(16);
+    let moved = false;
+    if (prevStored !== undefined) {
+      prevModel.set(prevStored, 0);
+      moved = matricesDiffer(currModel, prevStored);
+      prevStored.set(currModel, 0);
+    } else {
+      prevModel.set(currModel, 0);
+      this.prevModels.set(entity, new Float32Array(currModel));
+    }
+    return { prevModel, moved };
+  }
+
+  private emitEntityVelocityDraw(
+    world: World,
+    registry: AssetRegistryLike,
+    entity: EntityHandle,
+    meshHandle: AssetHandle,
+    meshBuf: CachedMeshBuf,
+    matFlags: CachedMaterialFlags,
+    skinComp: SkinVelocityComp | undefined,
+    instComp: { readonly transforms: Float32Array } | undefined,
+    lodCam: VelocityLodCamera | undefined,
+    currModel: Float32Array,
+    prevModel: Float32Array,
+    moved: boolean,
+    writeAllStaticVelocity: boolean,
+    renderLayers: number | undefined,
+    seenMeshes: Set<number>,
+    seenSkins: Set<EntityHandle>,
+    seenInstances: Set<EntityHandle>,
+    draws: SceneVelocityDrawItem[],
+  ): void {
+    const skinDraw =
+      skinComp !== undefined
+        ? this.prepareSkinVelocityDraw(world, registry, entity, meshHandle, meshBuf, skinComp)
+        : undefined;
+    if (skinDraw !== undefined) seenSkins.add(entity);
+    const instDraw =
+      skinDraw === undefined && instComp !== undefined && instComp.transforms.length >= 16
+        ? this.prepareInstanceVelocityDraw(entity, instComp.transforms)
+        : undefined;
+    if (instDraw !== undefined) seenInstances.add(entity);
+
+    const untrackedDisp = matFlags.untrackedDisplacement;
+    const motionValid = !untrackedDisp;
+    const reactive = matFlags.reactive;
+    const writeVelocity =
+      moved ||
+      untrackedDisp ||
+      writeAllStaticVelocity ||
+      skinDraw?.moved === true ||
+      instDraw?.moved === true;
+    const layerField = renderLayers === undefined ? {} : { renderLayers };
+
+    if (skinDraw !== undefined) {
+      this.pushSkinnedVelocityDraw(
+        meshBuf,
+        skinDraw,
+        writeVelocity,
+        motionValid,
+        reactive,
+        renderLayers,
+        draws,
+      );
+      return;
+    }
+    const base: SceneVelocityDrawItem = {
+      ...buildMeshVelocityDrawBase(
+        meshBuf,
+        currModel,
+        prevModel,
+        writeVelocity,
+        motionValid,
+        reactive,
+      ),
+      ...layerField,
+    };
+    if (instDraw !== undefined) {
+      draws.push({
+        ...base,
+        instanceBuf: instDraw.buffer,
+        instanceCount: instDraw.instanceCount,
+      });
+      return;
+    }
+    if (meshBuf.lods !== undefined && meshBuf.lods.length > 0) {
+      this.emitLodVelocityDraws(
+        world,
+        registry,
+        meshBuf,
+        meshBuf.lods,
+        lodCam,
+        currModel,
+        prevModel,
+        writeVelocity,
+        motionValid,
+        reactive,
+        renderLayers,
+        seenMeshes,
+        draws,
+      );
+      return;
+    }
+    const maskedExtras =
+      matFlags.alphaCutoff > 0
+        ? this.resolveMaskedDrawExtras(registry, meshHandle, meshBuf, matFlags)
+        : undefined;
+    draws.push(maskedExtras !== undefined ? { ...base, ...maskedExtras } : base);
+  }
+
+  private pushSkinnedVelocityDraw(
+    meshBuf: CachedMeshBuf,
+    skinDraw: NonNullable<ReturnType<EcsSceneVelocitySync['prepareSkinVelocityDraw']>>,
+    writeVelocity: boolean,
+    motionValid: boolean,
+    reactive: number,
+    renderLayers: number | undefined,
+    draws: SceneVelocityDrawItem[],
+  ): void {
+    draws.push({
+      ...(skinDraw.meshId !== undefined ? { meshId: skinDraw.meshId } : {}),
+      ...(skinDraw.vertexBuf !== undefined ? { vertexBuf: skinDraw.vertexBuf } : {}),
+      vertexCount: meshBuf.vertexCount,
+      indexBuf: skinDraw.meshId !== undefined ? undefined : meshBuf.indexBuf,
+      indexCount: meshBuf.indexCount,
+      isUint32: meshBuf.isUint32,
+      currModel: IDENTITY_MAT4,
+      prevModel: IDENTITY_MAT4,
+      writeVelocity,
+      motionValid,
+      reactive,
+      currJointsBuf: skinDraw.currJointsBuf,
+      prevJointsBuf: skinDraw.prevJointsBuf,
+      jointCount: skinDraw.jointCount,
+      ...(renderLayers === undefined ? {} : { renderLayers }),
+    });
+  }
+
+  private resolveSkeleton(
+    registry: AssetRegistryLike,
+    handle: AssetHandle,
+  ): CachedSkeletonData | undefined {
+    const key = Number(handle);
+    if (key <= 0) return undefined;
+    const revRes = registry.revision(handle);
+    const rev = revRes.ok ? revRes.value : 0;
+    const cached = this.skeletonCache.get(key);
+    if (cached !== undefined && cached.revision === rev) return cached;
+    const skel = readAsset<SkeletonAsset>(registry, handle);
+    if (skel === undefined || skel.kind !== 'skeleton') return undefined;
+    const jointCount = Math.floor(skel.inverseBindMatrices.length / 16);
+    if (jointCount <= 0) return undefined;
+    const entry: CachedSkeletonData = {
+      revision: rev,
+      jointCount,
+      inverseBindMatrices: skel.inverseBindMatrices,
+    };
+    this.skeletonCache.set(key, entry);
+    return entry;
+  }
+
+  private ensureEntitySkinState(
+    entity: EntityHandle,
+    jointCount: number,
+  ): EntitySkinVelocityState | undefined {
+    const existing = this.skinStates.get(entity);
+    const minJoints = this.supportsCompute ? jointCount : SKIN_UNIFORM_MAX_JOINTS;
+    if (existing !== undefined && existing.capacityJoints >= minJoints) {
+      return existing;
+    }
+    if (existing !== undefined) {
+      this.assets.destroyBuffer(existing.bufs[0]);
+      this.assets.destroyBuffer(existing.bufs[1]);
+    }
+    const cap = this.supportsCompute ? Math.max(jointCount, 32) : SKIN_UNIFORM_MAX_JOINTS;
+    const usage = this.supportsCompute
+      ? GPU_BUF_STORAGE | GPU_BUF_COPY_DST
+      : GPU_BUF_UNIFORM | GPU_BUF_COPY_DST;
+    const byteSize = cap * 64;
+    const b0 = this.assets.createBuffer({
+      size: byteSize,
+      usage,
+      label: `scene-velocity.skin.${Number(entity)}.a`,
+    });
+    if (!b0.ok) return undefined;
+    const b1 = this.assets.createBuffer({
+      size: byteSize,
+      usage,
+      label: `scene-velocity.skin.${Number(entity)}.b`,
+    });
+    if (!b1.ok) {
+      this.assets.destroyBuffer(b0.value);
+      return undefined;
+    }
+    const created: EntitySkinVelocityState = {
+      bufs: [b0.value, b1.value],
+      capacityJoints: cap,
+      parity: 0,
+      prevPalette: new Float32Array(cap * 16),
+      hasPrev: false,
+    };
+    this.skinStates.set(entity, created);
+    return created;
+  }
+
+  private resolveSkinnedMeshSource(
+    registry: AssetRegistryLike,
+    meshHandle: AssetHandle,
+    meshBuf: CachedMeshBuf,
+  ):
+    | { readonly meshId?: MeshId | undefined; readonly vertexBuf?: BufferId | undefined }
+    | undefined {
+    const liveRec = this.lookupMeshRecord?.(meshHandle);
+    if (liveRec?.skinned && liveRec.hasExternalVb !== true) {
+      meshBuf.skinnedMeshId = liveRec.meshId;
+      return { meshId: liveRec.meshId };
+    }
+    if (meshBuf.skinnedVertexBuf !== undefined) {
+      return { vertexBuf: meshBuf.skinnedVertexBuf };
+    }
+    const mesh = readAsset<MeshAsset>(registry, meshHandle);
+    if (mesh === undefined) return undefined;
+    const packed = readSkinnedVertex80(mesh);
+    if (packed === undefined) return undefined;
+    const vbRes = this.assets.createBuffer({
+      size: Math.max(80, packed.byteLength),
+      usage: GPU_BUF_VERTEX | GPU_BUF_COPY_DST,
+      label: `scene-velocity.skin-vb.${Number(meshHandle)}`,
+    });
+    if (!vbRes.ok) return undefined;
+    this.assets.writeBuffer(
+      vbRes.value,
+      0,
+      new Uint8Array(packed.buffer, packed.byteOffset, packed.byteLength),
+    );
+    meshBuf.skinnedVertexBuf = vbRes.value;
+    return { vertexBuf: vbRes.value };
+  }
+
+  private prepareSkinVelocityDraw(
+    world: World,
+    registry: AssetRegistryLike,
+    entity: EntityHandle,
+    meshHandle: AssetHandle,
+    meshBuf: CachedMeshBuf,
+    skin: { readonly skeleton: unknown; readonly joints: readonly unknown[] },
+  ):
+    | {
+        readonly meshId?: MeshId | undefined;
+        readonly vertexBuf?: BufferId | undefined;
+        readonly currJointsBuf: BufferId;
+        readonly prevJointsBuf: BufferId;
+        readonly jointCount: number;
+        readonly moved: boolean;
+      }
+    | undefined {
+    const skelHandle = skin.skeleton as AssetHandle;
+    if (skin.joints.length === 0) return undefined;
+    const skel = this.resolveSkeleton(registry, skelHandle);
+    if (skel === undefined) return undefined;
+    const rawCount = Math.min(skel.jointCount, skin.joints.length);
+    const jointCount = this.supportsCompute
+      ? rawCount
+      : Math.min(rawCount, SKIN_UNIFORM_MAX_JOINTS);
+    if (jointCount <= 0) return undefined;
+
+    const meshSource = this.resolveSkinnedMeshSource(registry, meshHandle, meshBuf);
+    if (meshSource === undefined) return undefined;
+    const skinState = this.ensureEntitySkinState(entity, jointCount);
+    if (skinState === undefined) return undefined;
+
+    const uploadJoints = this.supportsCompute ? jointCount : SKIN_UNIFORM_MAX_JOINTS;
+    const neededFloats = uploadJoints * 16;
+    if (this.paletteScratch.length < neededFloats) {
+      this.paletteScratch = new Float32Array(neededFloats);
+    }
+    for (let j = 0; j < jointCount; j++) {
+      const jointEntity = skin.joints[j] as EntityHandle;
+      const gtRes = world.get(jointEntity, GlobalTransform);
+      const trRes = world.get(jointEntity, Transform);
+      writePoseMatrixAt(
+        gtRes.ok ? gtRes.value : undefined,
+        trRes.ok ? trRes.value : undefined,
+        this.jointScratch,
+        0,
+      );
+      multiplyMat4ColMajor(
+        this.jointScratch,
+        skel.inverseBindMatrices,
+        j * 16,
+        this.paletteScratch,
+        j * 16,
+      );
+    }
+    for (let j = jointCount; j < uploadJoints; j++) {
+      this.paletteScratch.set(IDENTITY_MAT4, j * 16);
+    }
+
+    const writeIdx = skinState.parity;
+    const readIdx = writeIdx === 0 ? 1 : 0;
+    const currBuf = skinState.bufs[writeIdx];
+    const prevBuf = skinState.bufs[readIdx];
+    const bytes = new Uint8Array(
+      this.paletteScratch.buffer,
+      this.paletteScratch.byteOffset,
+      neededFloats * 4,
+    );
+    this.assets.writeBuffer(currBuf, 0, bytes);
+    let moved = false;
+    if (!skinState.hasPrev) {
+      this.assets.writeBuffer(prevBuf, 0, bytes);
+      skinState.hasPrev = true;
+    } else {
+      moved = matricesDiffer(this.paletteScratch, skinState.prevPalette, jointCount * 16);
+    }
+    skinState.prevPalette.set(this.paletteScratch.subarray(0, jointCount * 16), 0);
+    skinState.parity = readIdx as 0 | 1;
+    return {
+      ...meshSource,
+      currJointsBuf: currBuf,
+      prevJointsBuf: prevBuf,
+      jointCount,
+      moved,
+    };
+  }
+
+  private prepareInstanceVelocityDraw(
+    entity: EntityHandle,
+    transforms: Float32Array,
+  ):
+    | { readonly buffer: BufferId; readonly instanceCount: number; readonly moved: boolean }
+    | undefined {
+    const instanceCount = Math.floor(transforms.length / 16);
+    if (instanceCount <= 0) return undefined;
+    let state = this.instanceStates.get(entity);
+    if (state === undefined || state.capacityInstances < instanceCount) {
+      if (state !== undefined) this.assets.destroyBuffer(state.buffer);
+      const cap = Math.max(instanceCount, 16);
+      const bufRes = this.assets.createBuffer({
+        size: cap * 128,
+        usage: GPU_BUF_VERTEX | GPU_BUF_COPY_DST,
+        label: `scene-velocity.instances.${Number(entity)}`,
+      });
+      if (!bufRes.ok) return undefined;
+      state = {
+        buffer: bufRes.value,
+        capacityInstances: cap,
+        prevTransforms: new Float32Array(cap * 16),
+        prevCount: 0,
+      };
+      this.instanceStates.set(entity, state);
+    }
+    const floatsNeeded = instanceCount * 32;
+    if (this.instanceScratch.length < floatsNeeded) {
+      this.instanceScratch = new Float32Array(floatsNeeded);
+    }
+    const hasMatchingPrev = state.prevCount === instanceCount;
+    let moved = false;
+    for (let i = 0; i < instanceCount; i++) {
+      const srcOff = i * 16;
+      const dstOff = i * 32;
+      const currSlice = transforms.subarray(srcOff, srcOff + 16);
+      this.instanceScratch.set(currSlice, dstOff);
+      if (hasMatchingPrev) {
+        const prevSlice = state.prevTransforms.subarray(srcOff, srcOff + 16);
+        this.instanceScratch.set(prevSlice, dstOff + 16);
+        if (!moved && matricesDiffer(currSlice, prevSlice)) moved = true;
+      } else {
+        this.instanceScratch.set(currSlice, dstOff + 16);
+      }
+    }
+    this.assets.writeBuffer(
+      state.buffer,
+      0,
+      new Uint8Array(
+        this.instanceScratch.buffer,
+        this.instanceScratch.byteOffset,
+        floatsNeeded * 4,
+      ),
+    );
+    state.prevTransforms.set(transforms.subarray(0, instanceCount * 16), 0);
+    state.prevCount = instanceCount;
+    return { buffer: state.buffer, instanceCount, moved };
+  }
+
+  private resolveMaskedDrawExtras(
+    registry: AssetRegistryLike,
+    meshHandle: AssetHandle,
+    meshBuf: CachedMeshBuf,
+    matFlags: CachedMaterialFlags,
+  ):
+    | {
+        readonly alphaCutoff: number;
+        readonly alphaTextureId?: TextureId | undefined;
+        readonly maskedVertexBuf: BufferId;
+      }
+    | undefined {
+    const texId =
+      matFlags.baseColorTexHandle !== undefined
+        ? this.lookupTextureId?.(matFlags.baseColorTexHandle)
+        : undefined;
+    if (texId === undefined) return undefined;
+    if (meshBuf.maskedVertexBuf === undefined) {
+      const mesh = readAsset<MeshAsset>(registry, meshHandle);
+      if (mesh === undefined) return undefined;
+      const positions = readPositions(mesh);
+      const count = Math.floor(positions.length / 3);
+      if (count <= 0) return undefined;
+      const uvs = readUvs(mesh, count);
+      const packed = new Float32Array(count * 5);
+      for (let i = 0; i < count; i++) {
+        packed[i * 5] = positions[i * 3] ?? 0;
+        packed[i * 5 + 1] = positions[i * 3 + 1] ?? 0;
+        packed[i * 5 + 2] = positions[i * 3 + 2] ?? 0;
+        packed[i * 5 + 3] = uvs[i * 2] ?? 0;
+        packed[i * 5 + 4] = uvs[i * 2 + 1] ?? 0;
+      }
+      const vbRes = this.assets.createBuffer({
+        size: Math.max(20, packed.byteLength),
+        usage: GPU_BUF_VERTEX | GPU_BUF_COPY_DST,
+        label: `scene-velocity.masked-vb.${Number(meshHandle)}`,
+      });
+      if (!vbRes.ok) return undefined;
+      this.assets.writeBuffer(
+        vbRes.value,
+        0,
+        new Uint8Array(packed.buffer, packed.byteOffset, packed.byteLength),
+      );
+      meshBuf.maskedVertexBuf = vbRes.value;
+    }
+    return {
+      alphaCutoff: matFlags.alphaCutoff,
+      alphaTextureId: texId,
+      maskedVertexBuf: meshBuf.maskedVertexBuf,
+    };
+  }
+
+  private emitLodVelocityDraws(
+    world: World,
+    registry: AssetRegistryLike,
+    meshBuf: CachedMeshBuf,
+    lods: readonly MeshLodLevel[],
+    lodCam: VelocityLodCamera | undefined,
+    currModel: Float32Array,
+    prevModel: Float32Array,
+    writeVelocity: boolean,
+    motionValid: boolean,
+    reactive: number,
+    renderLayers: number | undefined,
+    seenMeshes: Set<number>,
+    draws: SceneVelocityDrawItem[],
+  ): void {
+    const levelBufs: (CachedMeshBuf | undefined)[] = [meshBuf];
+    const ready: boolean[] = [true];
+    for (let li = 0; li < lods.length; li++) {
+      const lodEntry = lods[li];
+      const lodHandle =
+        lodEntry === undefined
+          ? undefined
+          : resolveVelocityLodHandle(world, registry, lodEntry.mesh);
+      if (lodHandle !== undefined) {
+        const lb = this.ensureMeshBuf(registry, lodHandle);
+        if (lb !== undefined) {
+          seenMeshes.add(Number(lodHandle));
+          levelBufs.push(lb);
+          ready.push(true);
+          continue;
+        }
+      }
+      levelBufs.push(undefined);
+      ready.push(false);
+    }
+    const selectedLevels = new Set<number>();
+    if (lodCam !== undefined) {
+      const projH = computeVelocityLodProjectedHeight(meshBuf.localAabb, currModel, lodCam);
+      const active = lodDraws({
+        levels: lods,
+        projectedHeight: projH,
+        hysteresis: meshBuf.lodHysteresis,
+        ready,
+      });
+      for (let ai = 0; ai < active.length; ai++) {
+        const entry = active[ai];
+        if (entry !== undefined) selectedLevels.add(entry.level);
+      }
+    } else {
+      selectedLevels.add(0);
+    }
+    for (let li = 0; li < levelBufs.length; li++) {
+      const lb = levelBufs[li];
+      if (lb === undefined) continue;
+      draws.push({
+        ...(lb.meshId !== undefined ? { meshId: lb.meshId } : {}),
+        ...(lb.vertexBuf !== undefined ? { vertexBuf: lb.vertexBuf } : {}),
+        vertexCount: lb.vertexCount,
+        indexBuf: lb.indexBuf,
+        indexCount: lb.indexCount,
+        isUint32: lb.isUint32,
+        currModel,
+        prevModel,
+        writeVelocity,
+        motionValid,
+        reactive,
+        instanceCount: selectedLevels.has(li) ? 1 : 0,
+        useIndirect: true,
+        ...(renderLayers === undefined ? {} : { renderLayers }),
+      });
+    }
+  }
+
+  private destroyCachedMeshBuffers(entry: CachedMeshBuf | undefined): void {
+    if (entry === undefined) return;
+    if (entry.vertexBuf !== undefined) this.assets.destroyBuffer(entry.vertexBuf);
+    if (entry.indexBuf !== undefined) this.assets.destroyBuffer(entry.indexBuf);
+    if (entry.maskedVertexBuf !== undefined) this.assets.destroyBuffer(entry.maskedVertexBuf);
+    if (entry.skinnedVertexBuf !== undefined) this.assets.destroyBuffer(entry.skinnedVertexBuf);
   }
 
   private pruneRetiredCaches(
     seenEntities: ReadonlySet<EntityHandle>,
     seenMeshes: ReadonlySet<number>,
     seenMaterials: ReadonlySet<number>,
+    seenSkins: ReadonlySet<EntityHandle>,
+    seenInstances: ReadonlySet<EntityHandle>,
   ): void {
     for (const entity of this.prevModels.keys()) {
       if (!seenEntities.has(entity)) this.prevModels.delete(entity);
     }
+    for (const [entity, st] of this.skinStates) {
+      if (!seenSkins.has(entity)) {
+        this.assets.destroyBuffer(st.bufs[0]);
+        this.assets.destroyBuffer(st.bufs[1]);
+        this.skinStates.delete(entity);
+      }
+    }
+    for (const [entity, st] of this.instanceStates) {
+      if (!seenInstances.has(entity)) {
+        this.assets.destroyBuffer(st.buffer);
+        this.instanceStates.delete(entity);
+      }
+    }
     for (const [key, entry] of this.meshCache) {
       if (!seenMeshes.has(key)) {
-        this.assets.destroyBuffer(entry.vertexBuf);
-        if (entry.indexBuf !== undefined) this.assets.destroyBuffer(entry.indexBuf);
+        this.destroyCachedMeshBuffers(entry);
         this.meshCache.delete(key);
       }
     }
@@ -501,10 +1301,14 @@ export class EcsSceneVelocitySync {
       if (cached !== undefined && cached.revision === revRes.value) return cached;
     }
     const mat = readAsset<MaterialAsset>(registry, matHandle);
+    const vals = (mat?.values as Readonly<Record<string, unknown>> | undefined) ?? {};
     const entry: CachedMaterialFlags = {
       revision: revRes.ok ? revRes.value : -1,
       transparentOrNoDepthWrite: isMaterialTransparentOrNoDepthWrite(mat),
       untrackedDisplacement: hasMaterialUntrackedDisplacement(mat),
+      reactive: computeMaterialVelocityReactivity(mat),
+      alphaCutoff: readMaterialAlphaCutoff(mat),
+      baseColorTexHandle: readTextureAssetHandle(vals.baseColorTexture ?? vals.albedoTexture),
     };
     if (revRes.ok) this.materialCache.set(key, entry);
     return entry;
@@ -512,6 +1316,72 @@ export class EcsSceneVelocitySync {
 
   resetHistory(): void {
     this.prevModels.clear();
+    for (const st of this.skinStates.values()) {
+      st.hasPrev = false;
+    }
+    for (const st of this.instanceStates.values()) {
+      st.prevCount = 0;
+    }
+  }
+
+  private buildReusableVelocityMeshBuf(
+    key: number,
+    rev: number,
+    reusableRec: VelocityMeshRecordLike,
+    mesh: MeshAsset,
+    cached: CachedMeshBuf | undefined,
+  ): CachedMeshBuf {
+    this.destroyCachedMeshBuffers(cached);
+    const aabb = new Float32Array(6);
+    aabb[0] = reusableRec.boundsMin[0];
+    aabb[1] = reusableRec.boundsMin[1];
+    aabb[2] = reusableRec.boundsMin[2];
+    aabb[3] = reusableRec.boundsMax[0];
+    aabb[4] = reusableRec.boundsMax[1];
+    aabb[5] = reusableRec.boundsMax[2];
+    const entry: CachedMeshBuf = {
+      revision: rev,
+      meshId: reusableRec.meshId,
+      vertexBuf: undefined,
+      vertexCount: reusableRec.vertexCount,
+      indexBuf: undefined,
+      indexCount: reusableRec.indexCount,
+      isUint32: reusableRec.isUint32Index,
+      localAabb: aabb,
+      lods: mesh.lods,
+      lodHysteresis: mesh.lodHysteresis ?? 0,
+    };
+    this.meshCache.set(key, entry);
+    return entry;
+  }
+
+  private uploadVelocityIndexBuffer(
+    key: number,
+    indices: Uint16Array | Uint32Array,
+  ):
+    | { readonly indexBuf: BufferId; readonly indexCount: number; readonly isUint32: boolean }
+    | undefined {
+    const isUint32 = indices instanceof Uint32Array;
+    const ibRaw = new Uint8Array(indices.buffer, indices.byteOffset, indices.byteLength);
+    const paddedSize = Math.max(4, (ibRaw.byteLength + 3) & ~3);
+    const ibRes = this.assets.createBuffer({
+      size: paddedSize,
+      usage: GPU_BUF_INDEX | GPU_BUF_COPY_DST,
+      label: `scene-velocity.ib.${key}`,
+    });
+    if (!ibRes.ok) return undefined;
+    if (paddedSize === ibRaw.byteLength) {
+      this.assets.writeBuffer(ibRes.value, 0, ibRaw);
+    } else {
+      const padded = new Uint8Array(paddedSize);
+      padded.set(ibRaw);
+      this.assets.writeBuffer(ibRes.value, 0, padded);
+    }
+    return {
+      indexBuf: ibRes.value,
+      indexCount: indices.length,
+      isUint32,
+    };
   }
 
   private ensureMeshBuf(
@@ -522,9 +1392,22 @@ export class EcsSceneVelocitySync {
     const revRes = registry.revision(handle);
     const rev = revRes.ok ? revRes.value : 0;
     const cached = this.meshCache.get(key);
-    if (cached !== undefined && cached.revision === rev) return cached;
+    const liveRec = this.lookupMeshRecord?.(handle);
+    const reusableRec =
+      liveRec !== undefined &&
+      liveRec.hasSplitStreams === true &&
+      !liveRec.skinned &&
+      liveRec.hasExternalVb !== true
+        ? liveRec
+        : undefined;
+    if (isCachedVelocityMeshCurrent(cached, rev, reusableRec)) {
+      return cached;
+    }
     const mesh = readAsset<MeshAsset>(registry, handle);
     if (mesh === undefined) return undefined;
+    if (reusableRec !== undefined && reusableRec.vertexCount > 0) {
+      return this.buildReusableVelocityMeshBuf(key, rev, reusableRec, mesh, cached);
+    }
     const positions = readPositions(mesh);
     if (positions.length < 3) return undefined;
     const vbRes = this.assets.createBuffer({
@@ -542,38 +1425,19 @@ export class EcsSceneVelocitySync {
     let indexCount = 0;
     let isUint32 = false;
     if (mesh.indices !== undefined && mesh.indices.length > 0) {
-      isUint32 = mesh.indices instanceof Uint32Array;
-      const ibRaw = new Uint8Array(
-        mesh.indices.buffer,
-        mesh.indices.byteOffset,
-        mesh.indices.byteLength,
-      );
-      const paddedSize = Math.max(4, (ibRaw.byteLength + 3) & ~3);
-      const ibRes = this.assets.createBuffer({
-        size: paddedSize,
-        usage: GPU_BUF_INDEX | GPU_BUF_COPY_DST,
-        label: `scene-velocity.ib.${key}`,
-      });
-      if (!ibRes.ok) {
+      const uploaded = this.uploadVelocityIndexBuffer(key, mesh.indices);
+      if (uploaded === undefined) {
         this.assets.destroyBuffer(vbRes.value);
         return undefined;
       }
-      if (paddedSize === ibRaw.byteLength) {
-        this.assets.writeBuffer(ibRes.value, 0, ibRaw);
-      } else {
-        const padded = new Uint8Array(paddedSize);
-        padded.set(ibRaw);
-        this.assets.writeBuffer(ibRes.value, 0, padded);
-      }
-      indexBuf = ibRes.value;
-      indexCount = mesh.indices.length;
+      indexBuf = uploaded.indexBuf;
+      indexCount = uploaded.indexCount;
+      isUint32 = uploaded.isUint32;
     }
-    if (cached !== undefined) {
-      this.assets.destroyBuffer(cached.vertexBuf);
-      if (cached.indexBuf !== undefined) this.assets.destroyBuffer(cached.indexBuf);
-    }
+    this.destroyCachedMeshBuffers(cached);
     const entry: CachedMeshBuf = {
       revision: rev,
+      meshId: undefined,
       vertexBuf: vbRes.value,
       vertexCount: Math.floor(positions.length / 3),
       indexBuf,
@@ -589,11 +1453,20 @@ export class EcsSceneVelocitySync {
 
   dispose(): void {
     for (const entry of this.meshCache.values()) {
-      this.assets.destroyBuffer(entry.vertexBuf);
-      if (entry.indexBuf !== undefined) this.assets.destroyBuffer(entry.indexBuf);
+      this.destroyCachedMeshBuffers(entry);
+    }
+    for (const st of this.skinStates.values()) {
+      this.assets.destroyBuffer(st.bufs[0]);
+      this.assets.destroyBuffer(st.bufs[1]);
+    }
+    for (const st of this.instanceStates.values()) {
+      this.assets.destroyBuffer(st.buffer);
     }
     this.meshCache.clear();
     this.materialCache.clear();
+    this.skeletonCache.clear();
+    this.skinStates.clear();
+    this.instanceStates.clear();
     this.lastRegistry = undefined;
     this.prevModels.clear();
   }

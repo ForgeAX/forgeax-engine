@@ -945,6 +945,17 @@ describe('KernelStandardPipeline & KernelRenderGraph composition', () => {
     expect(pbrOpaqueB).toBe(pbrOpaqueA);
     expect(registered.filter((r) => r.label === 'standard.4bgl-pbr-opaque')).toHaveLength(1);
 
+    // Wave A optional shaders (colorless/paired MSAA depth resolve, MSAA HZB seed, compact Deferred
+    // GBuffer) remain lazy at startup and materialize cleanly on demand before disposal.
+    expect(registered.some((r) => r.label.includes('depth-resolve-msaa'))).toBe(false);
+    expect(registered.some((r) => r.label.includes('hzb-seed-msaa'))).toBe(false);
+    expect(registered.some((r) => r.label.includes('deferred-gbuffer-compact'))).toBe(false);
+    expect(internal.resources.shaders.depthResolveMsaa).toBeGreaterThan(0);
+    expect(internal.resources.shaders.depthResolveMsaaSurface).toBeGreaterThan(0);
+    expect(internal.resources.shaders.hzbSeedMsaa).toBeGreaterThan(0);
+    expect(internal.resources.shaders.deferredGbufferCompact).toBeGreaterThan(0);
+    expect(internal.resources.shaders.deferredGbufferCompactChannels).toBeGreaterThan(0);
+
     renderer.dispose();
     expect([...destroyed].sort((a, b) => a - b)).toEqual(
       registered.map((r) => r.id).sort((a, b) => a - b),

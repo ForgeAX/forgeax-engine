@@ -88,11 +88,28 @@ export type EcsLumenAutowireConfig =
       readonly enabled?: boolean | undefined;
     });
 
+/** Pre-opaque / pre-lighting HDRP Ambient Occlusion configuration resolved from ECS `AmbientOcclusion`. */
+export interface EcsAmbientOcclusionInput {
+  readonly enabled: boolean;
+  readonly radius: number;
+  readonly intensity: number;
+  readonly bias?: number | undefined;
+  readonly power?: number | undefined;
+  readonly fadeDistance?: number | undefined;
+  readonly fadeRadius?: number | undefined;
+  readonly quality?: number | undefined;
+}
+
 export interface EcsAutowireHostAdapter {
   readonly outputFormat: GPUTextureFormat;
   enableAtmosphereSky(
     options?: AtmosphereSkyKernelFeatureOptions,
   ): Result<AtmosphereSkyKernelFeatureHandle, KernelError>;
+  /**
+   * Routes ECS `AmbientOcclusion` into the pre-opaque / pre-lighting HDRP AO path
+   * (preferred over post-transparent screen-color `kernel.gtao`).
+   */
+  setPreOpaqueAoConfig?(config: EcsAmbientOcclusionInput | undefined): void;
   enableGtao(options?: GtaoKernelFeatureOptions): Result<GtaoKernelFeatureHandle, KernelError>;
   enableSsr(options?: SsrKernelFeatureOptions): Result<SsrKernelFeatureHandle, KernelError>;
   enableTaa(options?: TaaKernelFeatureOptions): Result<TaaKernelFeatureHandle, KernelError>;
@@ -153,6 +170,11 @@ interface AutowireDesiredState {
   hasAo: boolean;
   aoRadius: number;
   aoIntensity: number;
+  aoBias: number | undefined;
+  aoPower: number | undefined;
+  aoFadeDistance: number | undefined;
+  aoFadeRadius: number | undefined;
+  aoQuality: number | undefined;
   hasSsr: boolean;
   ssrMaxDistance: number;
   ssrThickness: number;
@@ -589,6 +611,11 @@ export class EcsAutowireSync {
     hasAo: false,
     aoRadius: 0.75,
     aoIntensity: 1.25,
+    aoBias: undefined,
+    aoPower: undefined,
+    aoFadeDistance: undefined,
+    aoFadeRadius: undefined,
+    aoQuality: undefined,
     hasSsr: false,
     ssrMaxDistance: 16,
     ssrThickness: 0.1,
@@ -683,6 +710,25 @@ export class EcsAutowireSync {
     };
   }
 
+  /**
+   * Returns active pre-opaque / pre-lighting HDRP Ambient Occlusion parameters resolved from
+   * ECS `AmbientOcclusion`, or `undefined` when AO is absent or disabled.
+   */
+  getAmbientOcclusionInput(): EcsAmbientOcclusionInput | undefined {
+    const s = this.state;
+    if (!s.hasAo) return undefined;
+    return {
+      enabled: true,
+      radius: s.aoRadius,
+      intensity: s.aoIntensity,
+      ...(s.aoBias === undefined ? {} : { bias: s.aoBias }),
+      ...(s.aoPower === undefined ? {} : { power: s.aoPower }),
+      ...(s.aoFadeDistance === undefined ? {} : { fadeDistance: s.aoFadeDistance }),
+      ...(s.aoFadeRadius === undefined ? {} : { fadeRadius: s.aoFadeRadius }),
+      ...(s.aoQuality === undefined ? {} : { quality: s.aoQuality }),
+    };
+  }
+
   /** Borrow the optical inputs already collected for this frame's physical sky. */
   get atmosphereOptics(): AtmosphereOptics | undefined {
     return this.state.hasAtmosphere ? this.state : undefined;
@@ -720,6 +766,7 @@ export class EcsAutowireSync {
       readonly disablePrepassEffects?: boolean | undefined;
       readonly disableGtao?: boolean | undefined;
       readonly disableSsr?: boolean | undefined;
+      readonly preferPreOpaqueAo?: boolean | undefined;
     },
   ): void {
     this.collectLightAndSkyState(world);
@@ -732,7 +779,7 @@ export class EcsAutowireSync {
       this.state.hasSsr = false;
     }
     this.applyAtmosphere(host);
-    this.applyGtao(host);
+    this.applyGtao(host, options?.preferPreOpaqueAo === true);
     this.applySsr(host);
     this.applyTemporalAndSmaa(host, cameraSelection);
     this.applyVolumetrics(host);
@@ -823,19 +870,7 @@ export class EcsAutowireSync {
       });
     }
 
-    const aoQ = world.query({ read: [AmbientOcclusion] });
-    if (aoQ.ok) {
-      aoQ.value.forEach((row) => {
-        if (s.hasAo) return;
-        const ao = row.get(AmbientOcclusion);
-        if (!ao.enabled) return;
-        s.hasAo = true;
-        s.aoRadius =
-          ao.radius === AMBIENT_OCCLUSION_INHERIT ? 0.75 : clampNum(ao.radius, 0.05, 32, 0.75);
-        s.aoIntensity =
-          ao.intensity === AMBIENT_OCCLUSION_INHERIT ? 1.25 : clampNum(ao.intensity, 0, 8, 1.25);
-      });
-    }
+    this.collectAmbientOcclusionState(world);
 
     const ssrQ = world.query({ read: [ScreenSpaceReflection] });
     if (ssrQ.ok) {
@@ -1053,7 +1088,52 @@ export class EcsAutowireSync {
     }
   }
 
-  private applyGtao(host: EcsAutowireHostAdapter): void {
+  private collectAmbientOcclusionState(world: World): void {
+    const s = this.state;
+    s.aoBias = undefined;
+    s.aoPower = undefined;
+    s.aoFadeDistance = undefined;
+    s.aoFadeRadius = undefined;
+    s.aoQuality = undefined;
+    const aoQ = world.query({ read: [AmbientOcclusion] });
+    if (!aoQ.ok) return;
+    aoQ.value.forEach((row) => {
+      if (s.hasAo) return;
+      const ao = row.get(AmbientOcclusion);
+      if (!ao.enabled) return;
+      s.hasAo = true;
+      s.aoRadius =
+        ao.radius === AMBIENT_OCCLUSION_INHERIT ? 0.75 : clampNum(ao.radius, 0.05, 32, 0.75);
+      s.aoIntensity =
+        ao.intensity === AMBIENT_OCCLUSION_INHERIT ? 1.25 : clampNum(ao.intensity, 0, 8, 1.25);
+      s.aoBias = ao.bias === AMBIENT_OCCLUSION_INHERIT ? undefined : clampNum(ao.bias, 0, 1, 0.025);
+      s.aoPower =
+        ao.power === AMBIENT_OCCLUSION_INHERIT ? undefined : clampNum(ao.power, 0.1, 8, 1);
+      s.aoFadeDistance =
+        ao.fadeDistance === AMBIENT_OCCLUSION_INHERIT
+          ? undefined
+          : clampNum(ao.fadeDistance, 0, 10_000, 0);
+      s.aoFadeRadius =
+        ao.fadeRadius === AMBIENT_OCCLUSION_INHERIT
+          ? undefined
+          : clampNum(ao.fadeRadius, 0, 10_000, 0);
+      s.aoQuality =
+        ao.quality === AMBIENT_OCCLUSION_INHERIT ? undefined : clampNum(ao.quality, 0, 100, 50);
+    });
+  }
+
+  private applyGtao(host: EcsAutowireHostAdapter, preferPreOpaqueAo: boolean): void {
+    const aoInput = this.getAmbientOcclusionInput();
+    if (typeof host.setPreOpaqueAoConfig === 'function') {
+      host.setPreOpaqueAoConfig(aoInput);
+    }
+    if (typeof host.setPreOpaqueAoConfig === 'function' || preferPreOpaqueAo) {
+      if (this.gtaoInstalled && this.gtaoEnabled) {
+        host.setFeatureEnabled(FEATURE_GTAO, false);
+        this.gtaoEnabled = false;
+      }
+      return;
+    }
     const want = this.state.hasAo;
     if (want && !this.gtaoInstalled) {
       const res = host.enableGtao({
@@ -1235,7 +1315,7 @@ export class EcsAutowireSync {
     if (wantVolume && this.volFogHandle === undefined) {
       const res = host.enableVolumetricFog({
         name: FEATURE_VOLUMETRIC_FOG,
-        stage: 'before-transparent',
+        stage: 'after-transparent',
         enabled: true,
         initialMedia: media,
       });

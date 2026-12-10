@@ -137,18 +137,18 @@ describe('direct shadow parity (layer mask, asymmetric frustum, bias, alphaTest 
     expect(vp).toBeInstanceOf(Float32Array);
     if (vp === undefined) return;
 
-    // Target lies at distance 185 along the view ray: NDC z = (185 - 20) / (520 - 20) = 0.33.
+    // Target lies at distance 185 along the view ray: Reverse-Z NDC z = (520 - 185) / (520 - 20) = 0.67.
     const ndcTarget = projectPoint(vp, target);
     expect(ndcTarget.x).toBeCloseTo(0, 4);
     expect(ndcTarget.y).toBeCloseTo(0, 4);
-    expect(ndcTarget.z).toBeCloseTo((185 - 20) / (520 - 20), 4);
+    expect(ndcTarget.z).toBeCloseTo((520 - 185) / (520 - 20), 4);
 
-    // Near and far planes map to WebGPU [0, 1] depth.
+    // Near and far planes map to WebGPU Reverse-Z [1, 0] depth.
     const rayDir = target.clone().sub(eye).normalize();
     const pNear = eye.clone().addScaledVector(rayDir, 20);
     const pFar = eye.clone().addScaledVector(rayDir, 520);
-    expect(projectPoint(vp, pNear).z).toBeCloseTo(0, 4);
-    expect(projectPoint(vp, pFar).z).toBeCloseTo(1, 4);
+    expect(projectPoint(vp, pNear).z).toBeCloseTo(1, 4);
+    expect(projectPoint(vp, pFar).z).toBeCloseTo(0, 4);
 
     // Asymmetric vertical extent (±180 vs horizontal ±80): point at y_view = +150 stays inside [-1, 1].
     const camRight = new Vector3().crossVectors(rayDir, new Vector3(0, 1, 0)).normalize();

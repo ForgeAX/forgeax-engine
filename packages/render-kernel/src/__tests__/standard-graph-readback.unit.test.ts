@@ -32,7 +32,7 @@ describe('createKernelStandardPipeline windowed + readback graph compilation', (
     expect(compiled.ok).toBe(true);
     if (compiled.ok) {
       const passNames = compiled.value.passes.map((p) => p.name);
-      expect(passNames).toContain('standard-tonemap');
+      expect(passNames).toContain('standard-grade');
       expect(passNames).toContain('standard-readback');
     }
   });
@@ -112,7 +112,7 @@ describe('createKernelStandardPipeline windowed + readback graph compilation', (
       const passNames = info.passes.map((p) => p.name);
       const resourceNames = info.resources.map((r) => r.name);
       expect(passNames).toContain('custom-tonemap-post');
-      expect(passNames).not.toContain('standard-tonemap');
+      expect(passNames).not.toContain('standard-grade');
       expect(resourceNames).not.toContain('standard-ldr-color');
     }
   });
@@ -162,9 +162,9 @@ describe('createKernelStandardPipeline windowed + readback graph compilation', (
       const info = compiled.value.inspect();
       const passNames = info.passes.map((p) => p.name);
       const resourceNames = info.resources.map((r) => r.name);
-      expect(passNames).toContain('standard-tonemap');
+      expect(passNames).toContain('standard-grade');
       expect(passNames).toContain('custom-overlay-post');
-      expect(resourceNames).toContain('standard-ldr-color');
+      expect(resourceNames).toContain('standard-post-encoded-ldr');
     }
   });
 });

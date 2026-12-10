@@ -16,7 +16,7 @@ import {
 import { MATERIAL_UBO_FLOATS, packMaterialParams } from '../pipeline/standard-renderer-helpers.js';
 
 describe('PBR & pipeline asset-parity remediation invariants', () => {
-  it('negates T and B on backfaces and uses vertex-interpolated world_b without fragment Gram-Schmidt', () => {
+  it('negates T and B on backfaces and uses V2P-P1-1 Gram-Schmidt re-orthogonalized TBN in decode_tangent_normal', () => {
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('let q1perp = cross(n, q1);');
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('let q0perp = cross(q0, n);');
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('if (det <= 1e-30)');
@@ -25,15 +25,15 @@ describe('PBR & pipeline asset-parity remediation invariants', () => {
     );
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).not.toContain('frame_sign');
 
-    expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('world_b: vec3<f32>,');
+    expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('_world_b: vec3<f32>,');
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain(
-      'let t_vec = select(-t_raw, t_raw, eff_front);',
+      'let t_proj = world_t.xyz - dot(world_t.xyz, geom_n) * geom_n;',
     );
+    expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('let t0 = t_proj * inverseSqrt(t_len2);');
+    expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('let t_vec = select(-t0, t0, eff_front);');
+    expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain('let b_vec = cross(geom_n, t0) * b_sign;');
     expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).toContain(
-      'select(-world_b, world_b, eff_front) / b_len',
-    );
-    expect(KERNEL_WGSL_PERTURB_NORMAL_ARB).not.toContain(
-      'world_t.xyz - geom_n * dot(world_t.xyz, geom_n)',
+      'return normalize(t_vec * n_ts.x + b_vec * n_ts.y + geom_n * n_ts.z);',
     );
 
     for (const shader of [

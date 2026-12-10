@@ -1,14 +1,19 @@
 // Geometry attribute, index, submesh, and morph-target packing for Direct-to-RenderKernel.
 
 import type {
+  KernelMeshVertexStreamDesc,
   KernelPrimitiveTopology,
+  KernelStandardMeshInput,
   KernelStandardSceneRenderer,
   KernelStandardSubmeshInput,
 } from '@forgeax/engine-render-kernel';
-import type {
-  BufferAttribute,
-  BufferGeometry,
-  InterleavedBufferAttribute,
+import { srgbChannelToLinear } from '@forgeax/engine-types';
+import {
+  type BufferAttribute,
+  type BufferGeometry,
+  DynamicDrawUsage,
+  type InterleavedBufferAttribute,
+  StreamDrawUsage,
 } from 'three/src/Three.Core.js';
 
 import type { DirectMeshRefToken } from './direct-asset-cache-gc';
@@ -34,7 +39,93 @@ export interface DirectMeshEntry {
   refCount: number;
   lastCheckedEpoch: number;
   stagingVertices?: Float32Array | undefined;
+  stagingSplitVertices?: Float32Array | undefined;
+  splitStreamCount?: number | undefined;
   sharedAttrs?: readonly unknown[] | undefined;
+}
+
+export interface PackedGeometryVerticesResult {
+  readonly vertices: Float32Array;
+  readonly vertexCount: number;
+  readonly boundsMin: [number, number, number];
+  readonly boundsMax: [number, number, number];
+  readonly splitVertexData?: Float32Array;
+  readonly vertexStreams?: readonly KernelMeshVertexStreamDesc[];
+}
+
+function encodeVertexColorAlphaW(alpha: number): number {
+  return 3 + Math.max(0, Math.min(1, alpha));
+}
+
+function isSrgbColorAttr(attr: ThreeAttribute | undefined): boolean {
+  if (attr === undefined) return false;
+  const meta = attr as { readonly colorSpace?: string; readonly space?: string };
+  return meta.colorSpace === 'srgb' || meta.space === 'srgb';
+}
+
+function isDynamicAttrUsage(attr: ThreeAttribute | undefined): boolean {
+  if (attr === undefined) return false;
+  const usage =
+    (attr as InterleavedBufferAttribute).isInterleavedBufferAttribute === true
+      ? (attr as InterleavedBufferAttribute).data.usage
+      : (attr as BufferAttribute).usage;
+  return usage === DynamicDrawUsage || usage === StreamDrawUsage;
+}
+
+export function isDynamicGeometryForSplitStreams(geometry: BufferGeometry): boolean {
+  const attrs = geometry.attributes as Record<string, ThreeAttribute | undefined>;
+  return (
+    isDynamicAttrUsage(attrs.position) ||
+    isDynamicAttrUsage(attrs.normal) ||
+    isDynamicAttrUsage(attrs.uv) ||
+    isDynamicAttrUsage(attrs.tangent) ||
+    isDynamicAttrUsage(attrs.color)
+  );
+}
+
+type MorphAttributesWithTangent = BufferGeometry['morphAttributes'] & {
+  readonly tangent?: readonly ThreeAttribute[] | undefined;
+};
+
+function readMorphTangents(geometry: BufferGeometry): readonly ThreeAttribute[] | undefined {
+  return (geometry.morphAttributes as MorphAttributesWithTangent).tangent;
+}
+
+export function hasAnyMorphTargets(geometry: BufferGeometry): boolean {
+  const morph = geometry.morphAttributes;
+  const tangents = readMorphTangents(geometry);
+  return (
+    (morph.position !== undefined && morph.position.length > 0) ||
+    (morph.normal !== undefined && morph.normal.length > 0) ||
+    (tangents !== undefined && tangents.length > 0) ||
+    (morph.color !== undefined && morph.color.length > 0)
+  );
+}
+
+export function resolveInPlaceVertexUpdatePayload(
+  existing: DirectMeshEntry,
+  packed: PackedGeometryVerticesResult,
+): Float32Array | undefined {
+  if (existing.record.hasSplitStreams === true) {
+    if (
+      packed.splitVertexData === undefined ||
+      packed.vertexStreams === undefined ||
+      existing.splitStreamCount !== packed.vertexStreams.length
+    ) {
+      return undefined;
+    }
+    return packed.splitVertexData;
+  }
+  return packed.vertices;
+}
+
+export function splitMeshInputFields(
+  packed: PackedGeometryVerticesResult,
+): Pick<KernelStandardMeshInput, 'splitVertexData' | 'vertexStreams'> | undefined {
+  if (packed.splitVertexData === undefined || packed.vertexStreams === undefined) {
+    return undefined;
+  }
+  return { splitVertexData: packed.splitVertexData, vertexStreams: packed.vertexStreams };
 }
 
 export interface DirectMorphMeshState {
@@ -345,6 +436,22 @@ function readVecComponent(attr: ThreeAttribute | undefined, idx: number, comp: n
   return attr.getW(idx);
 }
 
+function writeVertexColorTail(
+  out: Float32Array,
+  base: number,
+  i: number,
+  vCol: ThreeAttribute,
+  srgb: boolean,
+): void {
+  const r = vCol.getX(i);
+  const g = vCol.getY(i);
+  const b = vCol.getZ(i);
+  out[base + 8] = srgb ? srgbChannelToLinear(r) : r;
+  out[base + 9] = srgb ? srgbChannelToLinear(g) : g;
+  out[base + 10] = srgb ? srgbChannelToLinear(b) : b;
+  out[base + 11] = vCol.itemSize >= 4 ? encodeVertexColorAlphaW(vCol.getW(i)) : 2;
+}
+
 function writeVertexTail(
   out: Float32Array,
   base: number,
@@ -352,6 +459,7 @@ function writeVertexTail(
   uv: ThreeAttribute | undefined,
   tan: ThreeAttribute | undefined,
   vCol: ThreeAttribute | undefined,
+  vColSrgb: boolean,
   skinIdx: ThreeAttribute | undefined,
   skinWgt: ThreeAttribute | undefined,
   skinned: boolean,
@@ -359,10 +467,7 @@ function writeVertexTail(
   out[base + 6] = uv !== undefined ? uv.getX(i) : 0;
   out[base + 7] = uv !== undefined ? uv.getY(i) : 0;
   if (vCol !== undefined) {
-    out[base + 8] = vCol.getX(i);
-    out[base + 9] = vCol.getY(i);
-    out[base + 10] = vCol.getZ(i);
-    out[base + 11] = 2;
+    writeVertexColorTail(out, base, i, vCol, vColSrgb);
   } else if (tan !== undefined) {
     out[base + 8] = tan.getX(i);
     out[base + 9] = tan.getY(i);
@@ -677,7 +782,7 @@ function tryPackDenseStaticVertices(
       readonly boundsMax: [number, number, number];
     }
   | undefined {
-  if (skinned || col !== undefined) return undefined;
+  if (skinned || col !== undefined || isSrgbColorAttr(triCol)) return undefined;
   const posF32 = denseFloat32(pos, 3, count);
   if (posF32 === undefined) return undefined;
   const normF32 = denseFloat32(norm, 3, count);
@@ -1188,6 +1293,85 @@ function packLineColorAlphaChunk(
   }
 }
 
+function decodeSrgbVec3Chunk(
+  out: Float32Array,
+  stride: number,
+  dstOff: number,
+  start: number,
+  end: number,
+): void {
+  for (let i = start, base = start * stride + dstOff; i < end; i++, base += stride) {
+    out[base] = srgbChannelToLinear(out[base] as number);
+    out[base + 1] = srgbChannelToLinear(out[base + 1] as number);
+    out[base + 2] = srgbChannelToLinear(out[base + 2] as number);
+  }
+}
+
+function packTriColorAlphaWChunk(
+  out: Float32Array,
+  stride: number,
+  start: number,
+  end: number,
+  triColView: TypedAttrView,
+): void {
+  const {
+    arr,
+    stride: sStride,
+    offset: sOff,
+    itemSize,
+    denom,
+    signedClamp,
+    isFloat16,
+  } = triColView;
+  if (itemSize < 4) {
+    for (let i = start, base = start * stride + 11; i < end; i++, base += stride) {
+      out[base] = 2;
+    }
+    return;
+  }
+  if (isFloat16) {
+    const lut = getF16ToF32Lut();
+    for (
+      let i = start, base = start * stride + 11, src = start * sStride + sOff + 3;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      out[base] = encodeVertexColorAlphaW(lut[arr[src] as number] as number);
+    }
+    return;
+  }
+  if (denom === 1) {
+    for (
+      let i = start, base = start * stride + 11, src = start * sStride + sOff + 3;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      out[base] = encodeVertexColorAlphaW(arr[src] as number);
+    }
+    return;
+  }
+  const invDenom = 1 / denom;
+  if (signedClamp) {
+    for (
+      let i = start, base = start * stride + 11, src = start * sStride + sOff + 3;
+      i < end;
+      i++, base += stride, src += sStride
+    ) {
+      let a = (arr[src] as number) * invDenom;
+      if (a < -1) a = -1;
+      out[base] = encodeVertexColorAlphaW(a);
+    }
+    return;
+  }
+  for (
+    let i = start, base = start * stride + 11, src = start * sStride + sOff + 3;
+    i < end;
+    i++, base += stride, src += sStride
+  ) {
+    out[base] = encodeVertexColorAlphaW((arr[src] as number) * invDenom);
+  }
+}
+
 function packColorTailChunk(
   out: Float32Array,
   stride: number,
@@ -1195,13 +1379,13 @@ function packColorTailChunk(
   end: number,
   tanView: TypedAttrView | undefined,
   triColView: TypedAttrView | undefined,
+  triColSrgb: boolean,
   colView: TypedAttrView | undefined,
 ): void {
   if (triColView !== undefined) {
     packVec3Chunk(out, stride, 8, start, end, triColView, 0, 0, 0);
-    for (let i = start, base = start * stride + 11; i < end; i++, base += stride) {
-      out[base] = 2;
-    }
+    if (triColSrgb) decodeSrgbVec3Chunk(out, stride, 8, start, end);
+    packTriColorAlphaWChunk(out, stride, start, end, triColView);
   } else if (tanView !== undefined) {
     packVec4Chunk(out, stride, 8, start, end, tanView, 1);
   } else {
@@ -1282,18 +1466,168 @@ function tryPackTypedVertices(
     Number.NEGATIVE_INFINITY,
     Number.NEGATIVE_INFINITY,
   ];
+  const colSrgb = isSrgbColorAttr(col);
+  const triColSrgb = isSrgbColorAttr(triCol);
   for (let start = 0; start < count; start += PACK_CHUNK_VERTICES) {
     const end = Math.min(count, start + PACK_CHUNK_VERTICES);
     packPosChunk(out, stride, start, end, posR.view, bMin, bMax);
     packVec3Chunk(out, stride, 3, start, end, colR.view ?? normR.view, 0, 0, 0);
+    if (colSrgb && colR.view !== undefined) decodeSrgbVec3Chunk(out, stride, 3, start, end);
     packVec2Chunk(out, stride, 6, start, end, uvR.view);
-    packColorTailChunk(out, stride, start, end, tanR.view, triColR.view, colR.view);
+    packColorTailChunk(out, stride, start, end, tanR.view, triColR.view, triColSrgb, colR.view);
     if (skinned) {
       packVec4Chunk(out, stride, 12, start, end, skinIdxR.view, 0);
       packVec4Chunk(out, stride, 16, start, end, skinWgtR.view, 0);
     }
   }
   return { vertices: out, vertexCount: count, boundsMin: bMin, boundsMax: bMax };
+}
+
+function writeSplitColorAlphaTyped(
+  split: Float32Array,
+  colBase: number,
+  count: number,
+  view: TypedAttrView,
+): void {
+  const { arr, stride: sStride, offset: sOff, denom, signedClamp, isFloat16 } = view;
+  if (isFloat16) {
+    const lut = getF16ToF32Lut();
+    for (let v = 0, dst = colBase + 3, src = sOff + 3; v < count; v++, dst += 4, src += sStride) {
+      split[dst] = lut[arr[src] as number] as number;
+    }
+    return;
+  }
+  if (denom === 1) {
+    for (let v = 0, dst = colBase + 3, src = sOff + 3; v < count; v++, dst += 4, src += sStride) {
+      split[dst] = arr[src] as number;
+    }
+    return;
+  }
+  const invDenom = 1 / denom;
+  if (signedClamp) {
+    for (let v = 0, dst = colBase + 3, src = sOff + 3; v < count; v++, dst += 4, src += sStride) {
+      let a = (arr[src] as number) * invDenom;
+      if (a < -1) a = -1;
+      split[dst] = a;
+    }
+    return;
+  }
+  for (let v = 0, dst = colBase + 3, src = sOff + 3; v < count; v++, dst += 4, src += sStride) {
+    split[dst] = (arr[src] as number) * invDenom;
+  }
+}
+
+function writeSplitColorAlpha(
+  split: Float32Array,
+  colBase: number,
+  count: number,
+  triCol: ThreeAttribute,
+): void {
+  const typed = resolveTypedAttr(triCol, count);
+  if (typed !== undefined && typed.itemSize >= 4) {
+    writeSplitColorAlphaTyped(split, colBase, count, typed);
+    return;
+  }
+  for (let v = 0, dst = colBase + 3; v < count; v++, dst += 4) {
+    split[dst] = triCol.getW(v);
+  }
+}
+
+function packSplitStaticThreeMeshStreams(
+  base12: Float32Array,
+  vertexCount: number,
+  triCol: ThreeAttribute | undefined,
+  reuseSplitBuffer?: Float32Array,
+): {
+  readonly splitVertexData: Float32Array;
+  readonly vertexStreams: readonly KernelMeshVertexStreamDesc[];
+} {
+  const hasColor = triCol !== undefined;
+  const needed = vertexCount * (hasColor ? 16 : 12);
+  const split =
+    reuseSplitBuffer !== undefined && reuseSplitBuffer.length === needed
+      ? reuseSplitBuffer
+      : new Float32Array(needed);
+  const posBase = 0;
+  const ntBase = vertexCount * 3;
+  const uvBase = vertexCount * 10;
+  const colBase = vertexCount * 12;
+  for (let v = 0; v < vertexCount; v++) {
+    const src = v * 12;
+    const pDst = posBase + v * 3;
+    split[pDst] = base12[src] as number;
+    split[pDst + 1] = base12[src + 1] as number;
+    split[pDst + 2] = base12[src + 2] as number;
+    const ntDst = ntBase + v * 7;
+    split[ntDst] = base12[src + 3] as number;
+    split[ntDst + 1] = base12[src + 4] as number;
+    split[ntDst + 2] = base12[src + 5] as number;
+    split[ntDst + 3] = base12[src + 8] as number;
+    split[ntDst + 4] = base12[src + 9] as number;
+    split[ntDst + 5] = base12[src + 10] as number;
+    split[ntDst + 6] = base12[src + 11] as number;
+    const uvDst = uvBase + v * 2;
+    split[uvDst] = base12[src + 6] as number;
+    split[uvDst + 1] = base12[src + 7] as number;
+    if (hasColor) {
+      const cDst = colBase + v * 4;
+      split[cDst] = base12[src + 8] as number;
+      split[cDst + 1] = base12[src + 9] as number;
+      split[cDst + 2] = base12[src + 10] as number;
+      split[cDst + 3] = 1;
+    }
+  }
+  if (triCol !== undefined && triCol.itemSize >= 4) {
+    writeSplitColorAlpha(split, colBase, vertexCount, triCol);
+  }
+  const streams: KernelMeshVertexStreamDesc[] = [
+    {
+      offset: 0,
+      size: vertexCount * 12,
+      arrayStride: 12,
+      attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x3' }],
+    },
+    {
+      offset: vertexCount * 12,
+      size: vertexCount * 28,
+      arrayStride: 28,
+      attributes: [
+        { shaderLocation: 1, offset: 0, format: 'float32x3' },
+        { shaderLocation: 3, offset: 12, format: 'float32x4' },
+      ],
+    },
+    {
+      offset: vertexCount * 40,
+      size: vertexCount * 8,
+      arrayStride: 8,
+      attributes: [{ shaderLocation: 2, offset: 0, format: 'float32x2' }],
+    },
+  ];
+  if (hasColor) {
+    streams.push({
+      offset: vertexCount * 48,
+      size: vertexCount * 16,
+      arrayStride: 16,
+      attributes: [{ shaderLocation: 13, offset: 0, format: 'float32x4' }],
+    });
+  }
+  return { splitVertexData: split, vertexStreams: streams };
+}
+
+function finalizePackedGeometry(
+  packed: PackedStaticVerticesResult,
+  emitSplit: boolean,
+  triCol: ThreeAttribute | undefined,
+  reuseSplitBuffer: Float32Array | undefined,
+): PackedGeometryVerticesResult {
+  if (!emitSplit || packed.vertexCount <= 0) return packed;
+  const split = packSplitStaticThreeMeshStreams(
+    packed.vertices,
+    packed.vertexCount,
+    triCol,
+    reuseSplitBuffer,
+  );
+  return { ...packed, ...split };
 }
 
 function readGeometryPackingAttributes(
@@ -1319,18 +1653,67 @@ function readGeometryPackingAttributes(
   };
 }
 
+function packVerticesByGetter(
+  out: Float32Array,
+  stride: number,
+  count: number,
+  skinned: boolean,
+  pos: ThreeAttribute,
+  norm: ThreeAttribute | undefined,
+  col: ThreeAttribute | undefined,
+  uv: ThreeAttribute | undefined,
+  tan: ThreeAttribute | undefined,
+  triCol: ThreeAttribute | undefined,
+  skinIdx: ThreeAttribute | undefined,
+  skinWgt: ThreeAttribute | undefined,
+): PackedStaticVerticesResult {
+  const bMin: [number, number, number] = [
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+    Number.POSITIVE_INFINITY,
+  ];
+  const bMax: [number, number, number] = [
+    Number.NEGATIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+  ];
+  const colSrgb = isSrgbColorAttr(col);
+  const triColSrgb = isSrgbColorAttr(triCol);
+  for (let i = 0; i < count; i++) {
+    const base = i * stride;
+    const px = pos.getX(i);
+    const py = pos.getY(i);
+    const pz = pos.getZ(i);
+    out[base] = px;
+    out[base + 1] = py;
+    out[base + 2] = pz;
+    expandBounds(bMin, bMax, px, py, pz);
+
+    const nSrc = col ?? norm;
+    const nx = nSrc !== undefined ? nSrc.getX(i) : 0;
+    const ny = nSrc !== undefined ? nSrc.getY(i) : 0;
+    const nz = nSrc !== undefined ? nSrc.getZ(i) : 0;
+    out[base + 3] = colSrgb ? srgbChannelToLinear(nx) : nx;
+    out[base + 4] = colSrgb ? srgbChannelToLinear(ny) : ny;
+    out[base + 5] = colSrgb ? srgbChannelToLinear(nz) : nz;
+    writeVertexTail(out, base, i, uv, tan, triCol, triColSrgb, skinIdx, skinWgt, skinned);
+    if (col !== undefined) {
+      out[base + 8] = col.itemSize >= 4 ? col.getW(i) : 1;
+      out[base + 11] = -1;
+    }
+  }
+  return { vertices: out, vertexCount: count, boundsMin: bMin, boundsMax: bMax };
+}
+
 export function packGeometryVertices(
   geometry: BufferGeometry,
   skinned: boolean,
   primitiveTopology: KernelPrimitiveTopology = 'triangle-list',
   reuseBuffer?: Float32Array,
   uvChannel = 0,
-): {
-  readonly vertices: Float32Array;
-  readonly vertexCount: number;
-  readonly boundsMin: [number, number, number];
-  readonly boundsMax: [number, number, number];
-} {
+  allowSplitStreams = true,
+  reuseSplitBuffer?: Float32Array,
+): PackedGeometryVerticesResult {
   const pos = geometry.getAttribute('position') as ThreeAttribute | undefined;
   const stride = skinned ? 20 : 12;
   if (pos === undefined || pos.count === 0) {
@@ -1347,6 +1730,11 @@ export function packGeometryVertices(
     primitiveTopology,
     uvChannel,
   );
+  const emitSplit =
+    allowSplitStreams &&
+    !skinned &&
+    primitiveTopology === 'triangle-list' &&
+    !isDynamicGeometryForSplitStreams(geometry);
 
   const count = pos.count;
   const needed = count * stride;
@@ -1354,69 +1742,38 @@ export function packGeometryVertices(
     reuseBuffer !== undefined && reuseBuffer.length === needed
       ? reuseBuffer
       : new Float32Array(needed);
-  const bMin: [number, number, number] = [
-    Number.POSITIVE_INFINITY,
-    Number.POSITIVE_INFINITY,
-    Number.POSITIVE_INFINITY,
-  ];
-  const bMax: [number, number, number] = [
-    Number.NEGATIVE_INFINITY,
-    Number.NEGATIVE_INFINITY,
-    Number.NEGATIVE_INFINITY,
-  ];
 
-  const fastPacked = tryPackDenseStaticVertices(
-    out,
-    count,
-    skinned,
-    col,
-    tan,
-    pos,
-    norm,
-    uv,
-    triCol,
-  );
-  if (fastPacked !== undefined) return fastPacked;
-
-  const typedPacked = tryPackTypedVertices(
-    out,
-    stride,
-    count,
-    skinned,
-    pos,
-    norm,
-    col,
-    uv,
-    tan,
-    triCol,
-    skinIdx,
-    skinWgt,
-  );
-  if (typedPacked !== undefined) return typedPacked;
-
-  for (let i = 0; i < count; i++) {
-    const base = i * stride;
-    const px = pos.getX(i);
-    const py = pos.getY(i);
-    const pz = pos.getZ(i);
-    out[base] = px;
-    out[base + 1] = py;
-    out[base + 2] = pz;
-    expandBounds(bMin, bMax, px, py, pz);
-
-    const nx = col !== undefined ? col.getX(i) : norm !== undefined ? norm.getX(i) : 0;
-    const ny = col !== undefined ? col.getY(i) : norm !== undefined ? norm.getY(i) : 0;
-    const nz = col !== undefined ? col.getZ(i) : norm !== undefined ? norm.getZ(i) : 0;
-    out[base + 3] = nx;
-    out[base + 4] = ny;
-    out[base + 5] = nz;
-    writeVertexTail(out, base, i, uv, tan, triCol, skinIdx, skinWgt, skinned);
-    if (col !== undefined) {
-      out[base + 8] = col.itemSize >= 4 ? col.getW(i) : 1;
-      out[base + 11] = -1;
-    }
-  }
-  return { vertices: out, vertexCount: count, boundsMin: bMin, boundsMax: bMax };
+  const packed =
+    tryPackDenseStaticVertices(out, count, skinned, col, tan, pos, norm, uv, triCol) ??
+    tryPackTypedVertices(
+      out,
+      stride,
+      count,
+      skinned,
+      pos,
+      norm,
+      col,
+      uv,
+      tan,
+      triCol,
+      skinIdx,
+      skinWgt,
+    ) ??
+    packVerticesByGetter(
+      out,
+      stride,
+      count,
+      skinned,
+      pos,
+      norm,
+      col,
+      uv,
+      tan,
+      triCol,
+      skinIdx,
+      skinWgt,
+    );
+  return finalizePackedGeometry(packed, emitSplit, triCol, reuseSplitBuffer);
 }
 
 export function extractGeometryIndices(
@@ -1528,6 +1885,28 @@ export function buildGeometrySubmeshes(
   });
 }
 
+export function buildUploadMeshSubmeshes(
+  geometry: BufferGeometry,
+  vertexCount: number,
+  indexCount: number,
+  grouped: boolean,
+  closeLineLoop: boolean,
+  wireframe: boolean,
+): KernelStandardSubmeshInput[] {
+  if (closeLineLoop || wireframe) {
+    return [
+      {
+        firstIndex: 0,
+        indexCount,
+        baseVertex: 0,
+        firstVertex: 0,
+        vertexCount,
+      },
+    ];
+  }
+  return buildGeometrySubmeshes(geometry, vertexCount, indexCount, grouped);
+}
+
 export function morphWeightsMatch(weights: readonly number[], snap: Float64Array): boolean {
   if (weights.length !== snap.length) return false;
   for (let i = 0; i < weights.length; i++) {
@@ -1542,17 +1921,96 @@ export function morphBaseVertices(
   stride: number,
   count: number,
 ): Float32Array {
-  const base = new Float32Array(count * 9);
+  const base = new Float32Array(count * 10);
   for (let i = 0; i < count; i++) {
     const src = i * stride;
-    const dst = i * 9;
+    const dst = i * 10;
     for (let lane = 0; lane < 6; lane++) base[dst + lane] = vertices[src + lane] as number;
-    const hasCol = (vertices[src + 11] as number) > 1.5;
-    base[dst + 6] = hasCol ? (vertices[src + 8] as number) : 1;
-    base[dst + 7] = hasCol ? (vertices[src + 9] as number) : 1;
-    base[dst + 8] = hasCol ? (vertices[src + 10] as number) : 1;
+    base[dst + 6] = vertices[src + 8] as number;
+    base[dst + 7] = vertices[src + 9] as number;
+    base[dst + 8] = vertices[src + 10] as number;
+    base[dst + 9] = vertices[src + 11] as number;
   }
   return base;
+}
+
+function blendVertexColorMorph(
+  i: number,
+  active: number,
+  weights: readonly number[],
+  colors: readonly ThreeAttribute[],
+  scale: number,
+  base: Float32Array,
+  rest: number,
+  baseStride: number,
+  staging: Float32Array,
+  off: number,
+): void {
+  const hasBaseSlotW = baseStride >= 10;
+  const baseW = hasBaseSlotW ? (base[rest + 9] as number) : 2;
+  const hasBaseCol = !hasBaseSlotW || baseW > 1.5;
+  let cr = hasBaseCol ? (base[rest + 6] as number) : 1;
+  let cg = hasBaseCol ? (base[rest + 7] as number) : 1;
+  let cb = hasBaseCol ? (base[rest + 8] as number) : 1;
+  let hasAlpha = hasBaseSlotW && baseW >= 2.5;
+  let ca = hasAlpha ? baseW - 3 : 1;
+  const bcr = cr * scale;
+  const bcg = cg * scale;
+  const bcb = cb * scale;
+  const bca = ca * scale;
+  for (let m = 0; m < active; m++) {
+    const w = weights[m] ?? 0;
+    if (w === 0) continue;
+    const color = colors[m];
+    if (color === undefined || i >= color.count) continue;
+    cr = Math.fround(cr + (color.getX(i) - bcr) * w);
+    cg = Math.fround(cg + (color.getY(i) - bcg) * w);
+    cb = Math.fround(cb + (color.getZ(i) - bcb) * w);
+    if (color.itemSize >= 4) {
+      hasAlpha = true;
+      ca = Math.fround(ca + (color.getW(i) - bca) * w);
+    }
+  }
+  staging[off + 8] = cr;
+  staging[off + 9] = cg;
+  staging[off + 10] = cb;
+  staging[off + 11] = hasAlpha ? encodeVertexColorAlphaW(ca) : 2;
+}
+
+function blendVertexTangentMorph(
+  i: number,
+  active: number,
+  weights: readonly number[],
+  tangents: readonly ThreeAttribute[],
+  scale: number,
+  base: Float32Array,
+  rest: number,
+  baseStride: number,
+  staging: Float32Array,
+  off: number,
+): void {
+  const baseW = baseStride >= 10 ? (base[rest + 9] as number) : (staging[off + 11] as number);
+  // Words 8..11 hold vertex colors when w > 1.5; do not overwrite vertex color with tangent morphs.
+  if (baseW > 1.5) return;
+  let tx = baseStride >= 10 ? (base[rest + 6] as number) : (staging[off + 8] as number);
+  let ty = baseStride >= 10 ? (base[rest + 7] as number) : (staging[off + 9] as number);
+  let tz = baseStride >= 10 ? (base[rest + 8] as number) : (staging[off + 10] as number);
+  const btx = tx * scale;
+  const bty = ty * scale;
+  const btz = tz * scale;
+  for (let m = 0; m < active; m++) {
+    const w = weights[m] ?? 0;
+    if (w === 0) continue;
+    const tangent = tangents[m];
+    if (tangent === undefined || i >= tangent.count) continue;
+    tx = Math.fround(tx + (tangent.getX(i) - btx) * w);
+    ty = Math.fround(ty + (tangent.getY(i) - bty) * w);
+    tz = Math.fround(tz + (tangent.getZ(i) - btz) * w);
+  }
+  staging[off + 8] = tx;
+  staging[off + 9] = ty;
+  staging[off + 10] = tz;
+  staging[off + 11] = baseW !== 0 ? baseW : 1;
 }
 
 function blendVertexMorphTargets(
@@ -1561,13 +2019,14 @@ function blendVertexMorphTargets(
   weights: readonly number[],
   positions: readonly ThreeAttribute[] | undefined,
   normals: readonly ThreeAttribute[] | undefined,
+  tangents: readonly ThreeAttribute[] | undefined,
   colors: readonly ThreeAttribute[] | undefined,
   relative: boolean,
   base: Float32Array,
   rest: number,
+  baseStride: number,
   staging: Float32Array,
   off: number,
-  hasMorphColor: boolean,
 ): void {
   let x = base[rest] as number,
     y = base[rest + 1] as number,
@@ -1575,9 +2034,6 @@ function blendVertexMorphTargets(
   let nx = base[rest + 3] as number,
     ny = base[rest + 4] as number,
     nz = base[rest + 5] as number;
-  let cr = base[rest + 6] as number,
-    cg = base[rest + 7] as number,
-    cb = base[rest + 8] as number;
   const scale = relative ? 0 : 1;
   const bx = x * scale,
     by = y * scale,
@@ -1585,9 +2041,6 @@ function blendVertexMorphTargets(
   const bnx = nx * scale,
     bny = ny * scale,
     bnz = nz * scale;
-  const bcr = cr * scale,
-    bcg = cg * scale,
-    bcb = cb * scale;
   for (let m = 0; m < active; m++) {
     const w = weights[m] ?? 0;
     if (w === 0) continue;
@@ -1603,12 +2056,6 @@ function blendVertexMorphTargets(
       ny = Math.fround(ny + (normal.getY(i) - bny) * w);
       nz = Math.fround(nz + (normal.getZ(i) - bnz) * w);
     }
-    const color = colors?.[m];
-    if (color !== undefined && i < color.count) {
-      cr = Math.fround(cr + (color.getX(i) - bcr) * w);
-      cg = Math.fround(cg + (color.getY(i) - bcg) * w);
-      cb = Math.fround(cb + (color.getZ(i) - bcb) * w);
-    }
   }
   staging[off] = x;
   staging[off + 1] = y;
@@ -1616,11 +2063,21 @@ function blendVertexMorphTargets(
   staging[off + 3] = nx;
   staging[off + 4] = ny;
   staging[off + 5] = nz;
-  if (hasMorphColor) {
-    staging[off + 8] = cr;
-    staging[off + 9] = cg;
-    staging[off + 10] = cb;
-    staging[off + 11] = 2;
+  if (colors !== undefined && colors.length > 0) {
+    blendVertexColorMorph(i, active, weights, colors, scale, base, rest, baseStride, staging, off);
+  } else if (tangents !== undefined && tangents.length > 0) {
+    blendVertexTangentMorph(
+      i,
+      active,
+      weights,
+      tangents,
+      scale,
+      base,
+      rest,
+      baseStride,
+      staging,
+      off,
+    );
   }
 }
 
@@ -1646,6 +2103,7 @@ function tryApplyDenseFloat32MorphTargets(
   active: number,
   relative: boolean,
   base: Float32Array,
+  baseStride: number,
   staging: Float32Array,
   stride: number,
   vertexCount: number,
@@ -1669,7 +2127,7 @@ function tryApplyDenseFloat32MorphTargets(
   for (
     let i = 0, off = 0, rest = 0, v3 = 0;
     i < vertexCount;
-    i++, off += stride, rest += 9, v3 += 3
+    i++, off += stride, rest += baseStride, v3 += 3
   ) {
     let x = base[rest] as number;
     let y = base[rest + 1] as number;
@@ -1718,14 +2176,23 @@ export function applyMorphTargetsToStaging(
 ): void {
   const positions = geometry.morphAttributes.position;
   const normals = geometry.morphAttributes.normal;
+  const tangents = readMorphTangents(geometry);
   const colors = geometry.morphAttributes.color;
-  if (positions === undefined && colors === undefined) return;
+  const maxTargets = Math.max(
+    positions?.length ?? 0,
+    normals?.length ?? 0,
+    tangents?.length ?? 0,
+    colors?.length ?? 0,
+  );
+  if (maxTargets === 0) return;
   const relative = geometry.morphTargetsRelative;
-  const maxTargets = Math.max(positions?.length ?? 0, colors?.length ?? 0);
   const active = Math.min(weights.length, maxTargets);
+  const baseStride = base.length >= vertexCount * 10 ? 10 : 9;
   const hasMorphColor = colors !== undefined && colors.length > 0;
+  const hasMorphTangent = tangents !== undefined && tangents.length > 0;
   if (
     !hasMorphColor &&
+    !hasMorphTangent &&
     tryApplyDenseFloat32MorphTargets(
       positions,
       normals,
@@ -1733,6 +2200,7 @@ export function applyMorphTargetsToStaging(
       active,
       relative,
       base,
+      baseStride,
       staging,
       stride,
       vertexCount,
@@ -1740,20 +2208,21 @@ export function applyMorphTargetsToStaging(
   ) {
     return;
   }
-  for (let i = 0, off = 0, rest = 0; i < vertexCount; i++, off += stride, rest += 9) {
+  for (let i = 0, off = 0, rest = 0; i < vertexCount; i++, off += stride, rest += baseStride) {
     blendVertexMorphTargets(
       i,
       active,
       weights,
       positions,
       normals,
+      tangents,
       colors,
       relative,
       base,
       rest,
+      baseStride,
       staging,
       off,
-      hasMorphColor,
     );
   }
 }
@@ -1872,6 +2341,23 @@ function emitPointBillboardQuad(
   }
 }
 
+function readPointBillboardColor(
+  col: ThreeAttribute | undefined,
+  srcIdx: number,
+  colSrgb: boolean,
+): readonly [number, number, number, number] {
+  if (col === undefined) return [1, 0, 0, 1];
+  const r = col.getX(srcIdx);
+  const g = col.getY(srcIdx);
+  const b = col.getZ(srcIdx);
+  return [
+    colSrgb ? srgbChannelToLinear(r) : r,
+    colSrgb ? srgbChannelToLinear(g) : g,
+    colSrgb ? srgbChannelToLinear(b) : b,
+    col.itemSize >= 4 ? encodeVertexColorAlphaW(col.getW(srcIdx)) : 2,
+  ];
+}
+
 export function packPointsBillboardVertices(
   geometry: BufferGeometry,
   worldMatrix: ArrayLike<number>,
@@ -1893,6 +2379,7 @@ export function packPointsBillboardVertices(
   if (count <= 0) return undefined;
 
   const col = geometry.getAttribute('color') as ThreeAttribute | undefined;
+  const colSrgb = isSrgbColorAttr(col);
   const needed = count * 4 * 12;
   const out =
     reuseBuffer !== undefined && reuseBuffer.length === needed
@@ -1943,23 +2430,8 @@ export function packPointsBillboardVertices(
       hw = sizeAttenuation ? Math.max(perspAttenHalf, minPixelW * viewZ) : invProjW * viewZ;
       hh = sizeAttenuation ? Math.max(perspAttenHalf, minPixelH * viewZ) : invProjH * viewZ;
     }
-    const hasCol = col !== undefined;
-    emitPointBillboardQuad(
-      out,
-      p,
-      wx,
-      wy,
-      wz,
-      hw,
-      hh,
-      basis,
-      hasCol ? col.getX(srcIdx) : 1,
-      hasCol ? col.getY(srcIdx) : 0,
-      hasCol ? col.getZ(srcIdx) : 0,
-      hasCol ? 2 : 1,
-      bMin,
-      bMax,
-    );
+    const [cr, cg, cb, cw] = readPointBillboardColor(col, srcIdx, colSrgb);
+    emitPointBillboardQuad(out, p, wx, wy, wz, hw, hh, basis, cr, cg, cb, cw, bMin, bMax);
   }
   return { vertices: out, pointCount: count, boundsMin: bMin, boundsMax: bMax };
 }

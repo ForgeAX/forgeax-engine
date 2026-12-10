@@ -1,0 +1,1031 @@
+// Deferred GBuffer, Deferred Lighting, Deferred Forward-Only Opaque, and SceneData graph passes.
+
+import {
+  DRAW_FLAG_INSTANCING,
+  DRAW_FLAG_OCCLUSION_CANDIDATES,
+  DRAW_FLAG_OCCLUSION_INDIRECT,
+  SORT_FRONT_TO_BACK,
+  SORT_MATERIAL_PSO,
+} from '../command-stream.js';
+import { type KernelError, ok, type Result } from '../errors.js';
+import type {
+  KernelGraphClearColor,
+  KernelGraphColorAttachment,
+  KernelGraphRasterEncoder,
+  KernelGraphTextureHandle,
+  KernelRenderGraphBuilderLike,
+} from '../graph/types.js';
+import type { BindingSetId, ShaderProgramId, TextureOrTempId } from '../handles.js';
+import { PASS_TAG_FORWARD_OPAQUE, PASS_TAG_GBUFFER } from '../pso-key.js';
+import {
+  applyPassViewportScissor,
+  type DeferredGBufferTargets,
+  depthFormatHasStencil,
+  forEachUnexcludedQueueRange,
+  prepareScene4BglBindings,
+  UNFOGGED_RIGID_CUSTOM_QUEUE,
+  UNFOGGED_SKINNED_CUSTOM_QUEUE,
+} from './standard-graph-passes.js';
+import type { KernelStandardPipelineFrame } from './types.js';
+
+interface DeferredGbufferVariant {
+  readonly compact: boolean;
+  readonly withVisibleSurface: boolean;
+  readonly withTemporal: boolean;
+  readonly useCompactChannels: boolean;
+  readonly useCompactTargets: boolean;
+  readonly hasSubsurfaceContext: boolean;
+}
+
+function resolveDeferredGbufferAttachId(v: DeferredGbufferVariant): number {
+  if (v.withVisibleSurface) return v.hasSubsurfaceContext ? 12 : 10;
+  if (v.useCompactChannels && v.withTemporal) return 17;
+  if (v.useCompactTargets && v.withTemporal) return 16;
+  if (v.withTemporal) return v.hasSubsurfaceContext ? 13 : 6;
+  if (v.useCompactChannels) return 15;
+  if (v.useCompactTargets) return 9;
+  return v.hasSubsurfaceContext ? 14 : 5;
+}
+
+function selectDeferredCompactRigidShader(
+  shaders: KernelStandardPipelineFrame['shaders'],
+  v: DeferredGbufferVariant,
+  textured: boolean,
+): ShaderProgramId {
+  if (v.withTemporal) {
+    if (v.useCompactChannels) {
+      return textured
+        ? (shaders.deferredGbufferCompactChannelsTemporal ??
+            shaders.deferredGbufferCompactTemporal ??
+            shaders.deferredGbufferCompact)
+        : (shaders.deferredGbufferCompactChannelsTemporalUntextured ??
+            shaders.deferredGbufferCompactTemporalUntextured ??
+            shaders.deferredGbufferCompactUntextured);
+    }
+    return textured
+      ? (shaders.deferredGbufferCompactTemporal ?? shaders.deferredGbufferCompact)
+      : (shaders.deferredGbufferCompactTemporalUntextured ??
+          shaders.deferredGbufferCompactUntextured);
+  }
+  if (v.useCompactChannels) {
+    return textured
+      ? (shaders.deferredGbufferCompactChannels ?? shaders.deferredGbufferCompact)
+      : (shaders.deferredGbufferCompactChannelsUntextured ??
+          shaders.deferredGbufferCompactUntextured);
+  }
+  return textured ? shaders.deferredGbufferCompact : shaders.deferredGbufferCompactUntextured;
+}
+
+function selectDeferredStandardRigidShader(
+  shaders: KernelStandardPipelineFrame['shaders'],
+  v: DeferredGbufferVariant,
+  textured: boolean,
+): ShaderProgramId {
+  if (v.withVisibleSurface) {
+    return textured
+      ? (shaders.deferredGbufferVisibleSurface ?? shaders.deferredGbufferTemporal)
+      : (shaders.deferredGbufferVisibleSurfaceUntextured ??
+          shaders.deferredGbufferTemporalUntextured);
+  }
+  if (v.withTemporal) {
+    if (v.hasSubsurfaceContext) {
+      return textured
+        ? (shaders.deferredGbufferTemporalSss ?? shaders.deferredGbufferTemporal)
+        : (shaders.deferredGbufferTemporalSssUntextured ??
+            shaders.deferredGbufferTemporalUntextured);
+    }
+    return textured ? shaders.deferredGbufferTemporal : shaders.deferredGbufferTemporalUntextured;
+  }
+  if (v.hasSubsurfaceContext) {
+    return textured
+      ? (shaders.deferredGbufferSss ?? shaders.deferredGbuffer)
+      : (shaders.deferredGbufferSssUntextured ?? shaders.deferredGbufferUntextured);
+  }
+  return textured ? shaders.deferredGbuffer : shaders.deferredGbufferUntextured;
+}
+
+function selectDeferredRigidShader(
+  shaders: KernelStandardPipelineFrame['shaders'],
+  v: DeferredGbufferVariant,
+  textured: boolean,
+): ShaderProgramId {
+  return v.compact
+    ? selectDeferredCompactRigidShader(shaders, v, textured)
+    : selectDeferredStandardRigidShader(shaders, v, textured);
+}
+
+function selectDeferredCompactSkinnedShader(
+  shaders: KernelStandardPipelineFrame['shaders'],
+  v: DeferredGbufferVariant,
+  textured: boolean,
+): ShaderProgramId {
+  if (v.withTemporal) {
+    if (v.useCompactChannels) {
+      return textured
+        ? (shaders.deferredGbufferCompactChannelsTemporalSkinned ??
+            shaders.deferredGbufferCompactTemporalSkinned ??
+            shaders.deferredGbufferCompactSkinned)
+        : (shaders.deferredGbufferCompactChannelsTemporalUntexturedSkinned ??
+            shaders.deferredGbufferCompactTemporalUntexturedSkinned ??
+            shaders.deferredGbufferCompactUntexturedSkinned);
+    }
+    return textured
+      ? (shaders.deferredGbufferCompactTemporalSkinned ?? shaders.deferredGbufferCompactSkinned)
+      : (shaders.deferredGbufferCompactTemporalUntexturedSkinned ??
+          shaders.deferredGbufferCompactUntexturedSkinned);
+  }
+  if (v.useCompactChannels) {
+    return textured
+      ? (shaders.deferredGbufferCompactChannelsSkinned ?? shaders.deferredGbufferCompactSkinned)
+      : (shaders.deferredGbufferCompactChannelsUntexturedSkinned ??
+          shaders.deferredGbufferCompactUntexturedSkinned);
+  }
+  return textured
+    ? shaders.deferredGbufferCompactSkinned
+    : shaders.deferredGbufferCompactUntexturedSkinned;
+}
+
+function selectDeferredStandardSkinnedShader(
+  shaders: KernelStandardPipelineFrame['shaders'],
+  v: DeferredGbufferVariant,
+  textured: boolean,
+): ShaderProgramId {
+  if (v.withVisibleSurface) {
+    return textured
+      ? (shaders.deferredGbufferVisibleSurfaceSkinned ?? shaders.deferredGbufferTemporalSkinned)
+      : (shaders.deferredGbufferVisibleSurfaceUntexturedSkinned ??
+          shaders.deferredGbufferTemporalUntexturedSkinned);
+  }
+  if (v.withTemporal) {
+    if (v.hasSubsurfaceContext) {
+      return textured
+        ? (shaders.deferredGbufferTemporalSssSkinned ?? shaders.deferredGbufferTemporalSkinned)
+        : (shaders.deferredGbufferTemporalSssUntexturedSkinned ??
+            shaders.deferredGbufferTemporalUntexturedSkinned);
+    }
+    return textured
+      ? shaders.deferredGbufferTemporalSkinned
+      : shaders.deferredGbufferTemporalUntexturedSkinned;
+  }
+  if (v.hasSubsurfaceContext) {
+    return textured
+      ? (shaders.deferredGbufferSssSkinned ?? shaders.deferredGbufferSkinned)
+      : (shaders.deferredGbufferSssUntexturedSkinned ?? shaders.deferredGbufferUntexturedSkinned);
+  }
+  return textured ? shaders.deferredGbufferSkinned : shaders.deferredGbufferUntexturedSkinned;
+}
+
+function selectDeferredSkinnedShader(
+  shaders: KernelStandardPipelineFrame['shaders'],
+  v: DeferredGbufferVariant,
+  textured: boolean,
+): ShaderProgramId {
+  return v.compact
+    ? selectDeferredCompactSkinnedShader(shaders, v, textured)
+    : selectDeferredStandardSkinnedShader(shaders, v, textured);
+}
+
+function buildDeferredGBufferColorAttachments(
+  hdrColor: KernelGraphTextureHandle,
+  dgbuf: DeferredGBufferTargets,
+  hdrLoadOp: GPULoadOp,
+  gbufLoadOp: GPULoadOp,
+  hdrClearColor: KernelGraphClearColor<KernelStandardPipelineFrame>,
+): readonly KernelGraphColorAttachment<KernelStandardPipelineFrame>[] {
+  const attachments: KernelGraphColorAttachment<KernelStandardPipelineFrame>[] = [
+    {
+      target: hdrColor,
+      loadOp: hdrLoadOp,
+      storeOp: 'store',
+      clearColor: hdrClearColor,
+    },
+    {
+      target: dgbuf.normalPacked,
+      loadOp: gbufLoadOp,
+      storeOp: 'store',
+      clearColor: [0, 0, 0, 0],
+    },
+    { target: dgbuf.specular, loadOp: gbufLoadOp, storeOp: 'store', clearColor: [0, 0, 0, 0] },
+    { target: dgbuf.albedo, loadOp: gbufLoadOp, storeOp: 'store', clearColor: [0, 0, 0, 0] },
+  ];
+  if (dgbuf.context !== undefined) {
+    attachments.push({
+      target: dgbuf.context,
+      loadOp: gbufLoadOp,
+      storeOp: 'store',
+      clearColor: [0, 0, 0, 0],
+    });
+  }
+  if (dgbuf.receiver !== undefined) {
+    attachments.push({
+      target: dgbuf.receiver,
+      loadOp: gbufLoadOp,
+      storeOp: 'store',
+      clearColor: [0, 0, 0, 0],
+    });
+  }
+  if (dgbuf.visibleSurface !== undefined) {
+    attachments.push({
+      target: dgbuf.visibleSurface,
+      loadOp: gbufLoadOp,
+      storeOp: 'store',
+      clearColor: [0, 0, 0, 0],
+    });
+  }
+  if (dgbuf.temporal !== undefined) {
+    attachments.push({
+      target: dgbuf.temporal,
+      loadOp: gbufLoadOp,
+      storeOp: 'store',
+      clearColor: [0, 0, -1, 1],
+    });
+  }
+  return attachments;
+}
+
+function combineDeferredExcludedQueues(
+  frame: KernelStandardPipelineFrame,
+  forwardOnlyCustom: readonly { readonly queue: number }[],
+): readonly { readonly queue: number }[] {
+  if (forwardOnlyCustom.length === 0) return frame.customDeferredGbufferQueues;
+  return [...frame.customDeferredGbufferQueues, ...forwardOnlyCustom];
+}
+
+function collectForwardOnlyCustomGBufferQueues(
+  frame: KernelStandardPipelineFrame,
+  skipForwardOnlyQueue: boolean,
+): readonly { readonly queue: number; readonly skinned?: boolean | undefined }[] {
+  const gbufQueues = frame.customGBufferQueues;
+  if (!skipForwardOnlyQueue || gbufQueues === undefined || gbufQueues.length === 0) return [];
+  const deferredSet = new Set<number>();
+  for (let i = 0; i < frame.customDeferredGbufferQueues.length; i++) {
+    const e = frame.customDeferredGbufferQueues[i];
+    if (e !== undefined) deferredSet.add(e.queue);
+  }
+  return gbufQueues.filter((e) => !deferredSet.has(e.queue));
+}
+
+function emitForwardOnlyCustomGBufferDraws(
+  pass: KernelGraphRasterEncoder,
+  frame: KernelStandardPipelineFrame,
+  mask: number,
+  drawFlags: number,
+): void {
+  const forwardCustom = collectForwardOnlyCustomGBufferQueues(frame, true);
+  const covers2491Band = frame.customDeferredGbufferQueues.length === 0;
+  for (let i = 0; i < forwardCustom.length; i++) {
+    const entry = forwardCustom[i];
+    if (entry === undefined) continue;
+    if (covers2491Band && entry.queue >= 2491 && entry.queue <= 2500) continue;
+    if (entry.skinned === true && frame.skinnedObjectCount <= 0) continue;
+    pass.drawRenderers({
+      cullId: frame.mainCullId,
+      passTag: PASS_TAG_FORWARD_OPAQUE,
+      sortMode: SORT_MATERIAL_PSO,
+      drawFlags: entry.skinned === true ? DRAW_FLAG_INSTANCING : drawFlags,
+      queueMin: entry.queue,
+      queueMax: entry.queue,
+      layerMask: mask,
+      viewUniformOffset: frame.viewUniformOffset,
+      viewUniformLength: frame.viewUniformLength,
+      extraBindings: frame.shadowBindSet,
+      passAttachmentId: 2,
+    });
+  }
+}
+
+function emitRigidDeferredGbufferRanges(
+  emitGbufRange: (
+    queueMin: number,
+    queueMax: number,
+    overrideShader: ShaderProgramId,
+    sortMode: typeof SORT_FRONT_TO_BACK | typeof SORT_MATERIAL_PSO,
+    drawFlags: number,
+  ) => void,
+  frame: KernelStandardPipelineFrame,
+  skipForwardOnlyQueue: boolean,
+  rigidShader: ShaderProgramId,
+  occlusionFlags: number,
+): void {
+  if (!skipForwardOnlyQueue) {
+    emitGbufRange(0, 2450, rigidShader, SORT_FRONT_TO_BACK, occlusionFlags);
+    return;
+  }
+  if (frame.unfoggedOpaque === true) {
+    emitGbufRange(
+      0,
+      UNFOGGED_RIGID_CUSTOM_QUEUE - 1,
+      rigidShader,
+      SORT_FRONT_TO_BACK,
+      occlusionFlags,
+    );
+    emitGbufRange(
+      UNFOGGED_RIGID_CUSTOM_QUEUE + 1,
+      2345,
+      rigidShader,
+      SORT_FRONT_TO_BACK,
+      occlusionFlags,
+    );
+  } else {
+    emitGbufRange(0, 2345, rigidShader, SORT_FRONT_TO_BACK, occlusionFlags);
+  }
+  emitGbufRange(2349, 2450, rigidShader, SORT_FRONT_TO_BACK, occlusionFlags);
+}
+
+function emitSkinnedDeferredGbufferRanges(
+  emitGbufRange: (
+    queueMin: number,
+    queueMax: number,
+    overrideShader: ShaderProgramId,
+    sortMode: typeof SORT_FRONT_TO_BACK | typeof SORT_MATERIAL_PSO,
+    drawFlags: number,
+  ) => void,
+  frame: KernelStandardPipelineFrame,
+  skipForwardOnlyQueue: boolean,
+  skinnedShader: ShaderProgramId,
+): void {
+  if (frame.skinnedObjectCount <= 0) return;
+  const skinnedMax = skipForwardOnlyQueue ? 2487 : 2490;
+  if (skipForwardOnlyQueue && frame.unfoggedOpaque === true) {
+    emitGbufRange(
+      2451,
+      UNFOGGED_SKINNED_CUSTOM_QUEUE - 1,
+      skinnedShader,
+      SORT_MATERIAL_PSO,
+      DRAW_FLAG_INSTANCING,
+    );
+    emitGbufRange(
+      UNFOGGED_SKINNED_CUSTOM_QUEUE + 1,
+      skinnedMax,
+      skinnedShader,
+      SORT_MATERIAL_PSO,
+      DRAW_FLAG_INSTANCING,
+    );
+  } else {
+    emitGbufRange(2451, skinnedMax, skinnedShader, SORT_MATERIAL_PSO, DRAW_FLAG_INSTANCING);
+  }
+  if (skipForwardOnlyQueue) {
+    emitGbufRange(2490, 2490, skinnedShader, SORT_MATERIAL_PSO, DRAW_FLAG_INSTANCING);
+  }
+}
+
+function resolveDeferredOcclusionFlags(
+  frame: KernelStandardPipelineFrame,
+  twoPhase: boolean,
+  occlusionEnabled: boolean,
+): number {
+  if (twoPhase || !occlusionEnabled || !frame.occlusionCandidates) return DRAW_FLAG_INSTANCING;
+  return (
+    DRAW_FLAG_INSTANCING |
+    DRAW_FLAG_OCCLUSION_CANDIDATES |
+    (frame.occlusionIndirect?.() === true ? DRAW_FLAG_OCCLUSION_INDIRECT : 0)
+  );
+}
+
+function createDeferredGbufferDrawEncoder(
+  variant: DeferredGbufferVariant,
+  attachId: number,
+  skipForwardOnlyQueue: boolean,
+  twoPhase: boolean,
+  occlusionEnabled: boolean,
+): (pass: KernelGraphRasterEncoder, frame: KernelStandardPipelineFrame) => void {
+  return (pass, frame) => {
+    if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;
+    applyPassViewportScissor(pass, frame);
+    const mask = frame.camera.cullMask ?? 0xffff_ffff;
+    const textured = frame.hasTexturedMaterial === true;
+    const rigidShader = selectDeferredRigidShader(frame.shaders, variant, textured);
+    const skinnedShader = selectDeferredSkinnedShader(frame.shaders, variant, textured);
+    const occlusionFlags = resolveDeferredOcclusionFlags(frame, twoPhase, occlusionEnabled);
+    const useDirectRowIndirect =
+      !twoPhase &&
+      !(occlusionEnabled && frame.occlusionCandidates) &&
+      frame.geometryLane !== 'direct' &&
+      frame.encodeDirectRowIndirectDraws !== undefined;
+    const tryIndirectGbuf = (
+      queueMin: number,
+      queueMax: number,
+      overrideShader: ShaderProgramId,
+    ): boolean =>
+      useDirectRowIndirect &&
+      frame.encodeDirectRowIndirectDraws?.(pass, {
+        queueMin,
+        queueMax,
+        layerMask: mask,
+        viewUniformOffset: frame.viewUniformOffset,
+        viewUniformLength: frame.viewUniformLength,
+        extraBindings: 0,
+        overrideShader,
+        passAttachmentId: attachId,
+        viewProj: frame.camera.viewProj,
+      }) === true;
+    const forwardOnlyCustom = collectForwardOnlyCustomGBufferQueues(frame, skipForwardOnlyQueue);
+    const allDeferredExcluded = combineDeferredExcludedQueues(frame, forwardOnlyCustom);
+    const emitGbufRange = (
+      queueMin: number,
+      queueMax: number,
+      overrideShader: ShaderProgramId,
+      sortMode: typeof SORT_FRONT_TO_BACK | typeof SORT_MATERIAL_PSO,
+      drawFlags: number,
+    ) => {
+      forEachUnexcludedQueueRange(
+        queueMin,
+        queueMax,
+        forwardOnlyCustom,
+        () => true,
+        (qMin, qMax) => {
+          if (!tryIndirectGbuf(qMin, qMax, overrideShader)) {
+            pass.drawRenderers({
+              cullId: frame.mainCullId,
+              passTag: PASS_TAG_GBUFFER,
+              sortMode,
+              drawFlags,
+              queueMin: qMin,
+              queueMax: qMax,
+              layerMask: mask,
+              viewUniformOffset: frame.viewUniformOffset,
+              viewUniformLength: frame.viewUniformLength,
+              overrideShader,
+              passAttachmentId: attachId,
+            });
+          }
+        },
+      );
+    };
+    emitRigidDeferredGbufferRanges(
+      emitGbufRange,
+      frame,
+      skipForwardOnlyQueue,
+      rigidShader,
+      occlusionFlags,
+    );
+    forEachUnexcludedQueueRange(
+      2491,
+      2500,
+      allDeferredExcluded,
+      () => true,
+      (qMin, qMax) => {
+        if (!tryIndirectGbuf(qMin, qMax, rigidShader)) {
+          pass.drawRenderers({
+            cullId: frame.mainCullId,
+            passTag: PASS_TAG_GBUFFER,
+            sortMode: SORT_MATERIAL_PSO,
+            drawFlags: DRAW_FLAG_INSTANCING,
+            queueMin: qMin,
+            queueMax: qMax,
+            layerMask: mask,
+            viewUniformOffset: frame.viewUniformOffset,
+            viewUniformLength: frame.viewUniformLength,
+            overrideShader: rigidShader,
+            passAttachmentId: attachId,
+          });
+        }
+      },
+    );
+    for (let q = 0; q < frame.customDeferredGbufferQueues.length; q++) {
+      const entry = frame.customDeferredGbufferQueues[q];
+      if (entry === undefined) continue;
+      if (!tryIndirectGbuf(entry.queue, entry.queue, entry.shaderId)) {
+        pass.drawRenderers({
+          cullId: frame.mainCullId,
+          passTag: PASS_TAG_GBUFFER,
+          sortMode: SORT_MATERIAL_PSO,
+          drawFlags: DRAW_FLAG_INSTANCING,
+          queueMin: entry.queue,
+          queueMax: entry.queue,
+          layerMask: mask,
+          viewUniformOffset: frame.viewUniformOffset,
+          viewUniformLength: frame.viewUniformLength,
+          overrideShader: entry.shaderId,
+          passAttachmentId: attachId,
+        });
+      }
+    }
+    emitSkinnedDeferredGbufferRanges(emitGbufRange, frame, skipForwardOnlyQueue, skinnedShader);
+  };
+}
+
+function addDeferredTwoPhaseLatePasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  hdrColor: KernelGraphTextureHandle,
+  mainDepth: KernelGraphTextureHandle,
+  dgbuf: DeferredGBufferTargets,
+  depthHasStencil: boolean,
+  encodeDraws: (pass: KernelGraphRasterEncoder, frame: KernelStandardPipelineFrame) => void,
+): Result<void, KernelError> {
+  const hzbRes = builder.addComputePass('standard-gbuffer-hzb-cull', {
+    when: (frame) => !frame.compositeOnly,
+    textureReads: [builder.view(mainDepth, { aspect: 'depth-only' })],
+    encode() {
+      // Real GPU early-depth HZB pyramid + late occlusion cull is encoded in WgpuKernelExecutor
+      // at this compute pass boundary between standard-gbuffer (early) and standard-gbuffer-late.
+    },
+  });
+  if (!hzbRes.ok) return hzbRes;
+  return builder.addRasterPass('standard-gbuffer-late', {
+    when: (frame) => !frame.compositeOnly,
+    colorAttachments: buildDeferredGBufferColorAttachments(
+      hdrColor,
+      dgbuf,
+      'load',
+      'load',
+      [0, 0, 0, 0],
+    ),
+    depthAttachment: {
+      target: mainDepth,
+      loadOp: 'load',
+      storeOp: 'store',
+      clearDepth: 0.0,
+      ...(depthHasStencil
+        ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const, clearStencil: 0 }
+        : {}),
+    },
+    encode: encodeDraws,
+  });
+}
+
+function buildDeferredGbufferVariant(
+  dgbuf: DeferredGBufferTargets,
+  compact: boolean,
+): DeferredGbufferVariant {
+  return {
+    compact,
+    withVisibleSurface:
+      !compact && dgbuf.visibleSurface !== undefined && dgbuf.temporal !== undefined,
+    withTemporal: dgbuf.temporal !== undefined,
+    useCompactChannels: compact && dgbuf.receiver !== undefined,
+    useCompactTargets: compact && dgbuf.receiver === undefined,
+    hasSubsurfaceContext: dgbuf.subsurfaceDiffuse !== undefined,
+  };
+}
+
+export function addDeferredGBufferPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  hdrColor: KernelGraphTextureHandle,
+  mainDepth: KernelGraphTextureHandle,
+  dgbuf: DeferredGBufferTargets,
+  hasSkybox: boolean,
+  hasStencil: boolean,
+  skipForwardOnlyQueue = false,
+  compact = false,
+  twoPhase = false,
+  retest = false,
+  emitVisibleSurfaceReadback = true,
+  occlusionEnabled = true,
+  hasPrepopulatedDepth = false,
+): Result<void, KernelError> {
+  const depthHasStencil = hasStencil || depthFormatHasStencil(mainDepth.format);
+  const variant = buildDeferredGbufferVariant(dgbuf, compact);
+  const attachId = resolveDeferredGbufferAttachId(variant);
+  const encodeDraws = createDeferredGbufferDrawEncoder(
+    variant,
+    attachId,
+    skipForwardOnlyQueue,
+    twoPhase,
+    occlusionEnabled,
+  );
+  const gbufLoadOp: GPULoadOp = retest ? 'load' : 'clear';
+  const depthLoadOp: GPULoadOp = retest || hasPrepopulatedDepth ? 'load' : 'clear';
+  const earlyRes = builder.addRasterPass(retest ? 'standard-gbuffer-retest' : 'standard-gbuffer', {
+    when: retest
+      ? (frame) => !frame.compositeOnly && frame.occlusionIndirect?.() === true
+      : (frame) => !frame.compositeOnly,
+    colorAttachments: buildDeferredGBufferColorAttachments(
+      hdrColor,
+      dgbuf,
+      retest || hasSkybox ? 'load' : 'clear',
+      gbufLoadOp,
+      (frame) => frame.clearColor,
+    ),
+    depthAttachment: {
+      target: mainDepth,
+      loadOp: depthLoadOp,
+      storeOp: 'store',
+      clearDepth: 0.0,
+      ...(depthHasStencil
+        ? { stencilLoadOp: depthLoadOp, stencilStoreOp: 'store' as const, clearStencil: 0 }
+        : {}),
+    },
+    encode: retest
+      ? (pass, frame) => {
+          applyPassViewportScissor(pass, frame);
+          if (frame.stencilRef !== undefined) pass.setStencilReference(frame.stencilRef);
+          pass.drawOcclusionRetest();
+        }
+      : encodeDraws,
+  });
+  if (!earlyRes.ok) return earlyRes;
+  if (twoPhase && !retest) {
+    const lateRes = addDeferredTwoPhaseLatePasses(
+      builder,
+      hdrColor,
+      mainDepth,
+      dgbuf,
+      depthHasStencil,
+      encodeDraws,
+    );
+    if (!lateRes.ok) return lateRes;
+  }
+  if (emitVisibleSurfaceReadback && dgbuf.visibleSurface !== undefined) {
+    const obsRes = builder.addReadbackPass('visible-surface-observation', {
+      when: (frame) => !frame.compositeOnly && frame.visibleSurfaceReadbackTicketId !== undefined,
+      source: dgbuf.visibleSurface,
+      ticketId: (frame) => frame.visibleSurfaceReadbackTicketId ?? 0,
+    });
+    if (!obsRes.ok) return obsRes;
+  }
+  return ok(undefined);
+}
+
+export function addDeferredLightingPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  hdrColor: KernelGraphTextureHandle,
+  mainDepth: KernelGraphTextureHandle,
+  shadowDepth: KernelGraphTextureHandle | undefined,
+  dgbuf: DeferredGBufferTargets,
+  contactMask?: KernelGraphTextureHandle,
+  lightFunctionAtlas?: KernelGraphTextureHandle,
+  spotShadowDepth?: KernelGraphTextureHandle,
+  pointShadowDepth?: KernelGraphTextureHandle,
+): Result<void, KernelError> {
+  const depthView = builder.view(mainDepth, { aspect: 'depth-only' });
+  const withRefl = dgbuf.reflectionFallback !== undefined && dgbuf.specularResponse !== undefined;
+  const withSss = dgbuf.subsurfaceDiffuse !== undefined;
+  let gbufBg: BindingSetId = 0 as BindingSetId;
+  const viewOffsetU32 = new Uint32Array(1);
+  return builder.addRasterPass('standard-deferred-lighting', {
+    when: (frame) => !frame.compositeOnly && frame.shaders.deferredLighting !== 0,
+    reads: [
+      dgbuf.normalPacked,
+      dgbuf.specular,
+      dgbuf.albedo,
+      ...(dgbuf.context !== undefined ? [dgbuf.context] : []),
+      ...(dgbuf.receiver !== undefined ? [dgbuf.receiver] : []),
+      depthView,
+      ...(dgbuf.screenAo !== undefined ? [dgbuf.screenAo] : []),
+      ...(dgbuf.temporal !== undefined ? [dgbuf.temporal] : []),
+      ...(shadowDepth !== undefined ? [shadowDepth] : []),
+      ...(spotShadowDepth !== undefined ? [spotShadowDepth] : []),
+      ...(pointShadowDepth !== undefined ? [pointShadowDepth] : []),
+      ...(contactMask !== undefined ? [contactMask] : []),
+      ...(lightFunctionAtlas !== undefined ? [lightFunctionAtlas] : []),
+    ],
+    colorAttachments: [
+      { target: hdrColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 0] },
+      ...(withRefl
+        ? [
+            {
+              target: dgbuf.reflectionFallback,
+              loadOp: 'clear' as const,
+              storeOp: 'store' as const,
+              clearColor: [0, 0, 0, 0] as const,
+            },
+            {
+              target: dgbuf.specularResponse,
+              loadOp: 'clear' as const,
+              storeOp: 'store' as const,
+              clearColor: [0, 0, 0, 0] as const,
+            },
+          ]
+        : []),
+      ...(withSss
+        ? [
+            {
+              target: dgbuf.subsurfaceDiffuse,
+              loadOp: 'clear' as const,
+              storeOp: 'store' as const,
+              clearColor: [0, 0, 0, 0] as const,
+            },
+          ]
+        : []),
+    ],
+    prepare(frame, res) {
+      prepareScene4BglBindings(frame, res, false, shadowDepth, undefined, contactMask);
+      const b = res.beginBindingSet();
+      res.bindTexture(b, 0, dgbuf.normalPacked);
+      res.bindTexture(b, 1, dgbuf.specular);
+      res.bindTexture(b, 2, dgbuf.albedo);
+      res.bindTexture(b, 3, dgbuf.context ?? dgbuf.albedo);
+      res.bindTexture(b, 4, dgbuf.receiver ?? dgbuf.normalPacked);
+      if (dgbuf.screenAo !== undefined) {
+        res.bindTexture(b, 6, dgbuf.screenAo);
+      } else {
+        b.bindTexture(6, frame.defaultWhiteTexture);
+      }
+      b.bindSampler(7, frame.postSampler);
+      res.bindTexture(b, 8, depthView);
+      gbufBg = b.finish();
+    },
+    encode(pass, frame) {
+      applyPassViewportScissor(pass, frame);
+      const shader = withSss
+        ? withRefl
+          ? (frame.shaders.deferredLightingReflectionsSubsurface ??
+            frame.shaders.deferredLightingReflections)
+          : (frame.shaders.deferredLightingSubsurface ?? frame.shaders.deferredLighting)
+        : withRefl
+          ? frame.shaders.deferredLightingReflections
+          : frame.shaders.deferredLighting;
+      const litAttachId = withSss ? (withRefl ? 13 : 12) : withRefl ? 8 : 7;
+      pass.setShaderPipeline(shader, 0, litAttachId, 0);
+      viewOffsetU32[0] = frame.viewUniformOffset;
+      pass.setBindGroup(0, frame.shadowBindSet as BindingSetId, viewOffsetU32);
+      pass.setBindGroup(1, gbufBg);
+      pass.draw(3, 1, 0, 0);
+    },
+  });
+}
+
+export function addDeferredForwardOpaquePass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  hdrColor: KernelGraphTextureHandle,
+  mainDepth: KernelGraphTextureHandle,
+  shadowDepth: KernelGraphTextureHandle | undefined,
+  hasStencil: boolean,
+  lightFunctionAtlas?: KernelGraphTextureHandle,
+  occlusionEnabled = false,
+  retest = false,
+  spotShadowDepth?: KernelGraphTextureHandle,
+  pointShadowDepth?: KernelGraphTextureHandle,
+): Result<void, KernelError> {
+  const reads: KernelGraphTextureHandle[] = [];
+  if (shadowDepth !== undefined) reads.push(shadowDepth);
+  if (spotShadowDepth !== undefined) reads.push(spotShadowDepth);
+  if (pointShadowDepth !== undefined) reads.push(pointShadowDepth);
+  if (lightFunctionAtlas !== undefined) reads.push(lightFunctionAtlas);
+  return builder.addRasterPass(
+    retest ? 'standard-deferred-forward-opaque-retest' : 'standard-deferred-forward-opaque',
+    {
+      when: retest
+        ? (frame) =>
+            !frame.compositeOnly &&
+            frame.shaders.pbrForwardOpaque !== 0 &&
+            frame.occlusionIndirect?.() === true
+        : (frame) => !frame.compositeOnly && frame.shaders.pbrForwardOpaque !== 0,
+      ...(reads.length > 0 ? { reads } : {}),
+      colorAttachments: [
+        { target: hdrColor, loadOp: 'load', storeOp: 'store', clearColor: [0, 0, 0, 0] },
+      ],
+      depthAttachment: {
+        target: mainDepth,
+        loadOp: 'load',
+        storeOp: 'store',
+        ...(hasStencil ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const } : {}),
+      },
+      ...(retest
+        ? {
+            encode(pass, frame) {
+              applyPassViewportScissor(pass, frame);
+              if (frame.stencilRef !== undefined) pass.setStencilReference(frame.stencilRef);
+              pass.drawOcclusionRetest();
+            },
+          }
+        : {
+            prepare(frame, res) {
+              prepareScene4BglBindings(frame, res, false, shadowDepth, undefined, undefined);
+            },
+            encode(pass, frame) {
+              if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;
+              applyPassViewportScissor(pass, frame);
+              const mask = frame.camera.cullMask ?? 0xffff_ffff;
+              const occlusionFlags =
+                occlusionEnabled && frame.occlusionCandidates
+                  ? DRAW_FLAG_INSTANCING |
+                    DRAW_FLAG_OCCLUSION_CANDIDATES |
+                    (frame.occlusionIndirect?.() === true ? DRAW_FLAG_OCCLUSION_INDIRECT : 0)
+                  : DRAW_FLAG_INSTANCING;
+              if (frame.unfoggedOpaque === true) {
+                pass.drawRenderers({
+                  cullId: frame.mainCullId,
+                  passTag: PASS_TAG_FORWARD_OPAQUE,
+                  sortMode: SORT_MATERIAL_PSO,
+                  drawFlags: occlusionFlags,
+                  queueMin: UNFOGGED_RIGID_CUSTOM_QUEUE,
+                  queueMax: UNFOGGED_RIGID_CUSTOM_QUEUE,
+                  layerMask: mask,
+                  viewUniformOffset: frame.viewUniformOffset,
+                  viewUniformLength: frame.viewUniformLength,
+                  extraBindings: frame.shadowBindSet,
+                  passAttachmentId: 2,
+                });
+              }
+              pass.drawRenderers({
+                cullId: frame.mainCullId,
+                passTag: PASS_TAG_FORWARD_OPAQUE,
+                sortMode: SORT_MATERIAL_PSO,
+                drawFlags: occlusionFlags,
+                queueMin: 2346,
+                queueMax: 2347,
+                layerMask: mask,
+                viewUniformOffset: frame.viewUniformOffset,
+                viewUniformLength: frame.viewUniformLength,
+                extraBindings: frame.shadowBindSet,
+                passAttachmentId: 2,
+              });
+              const usedIndirectForwardOnly =
+                !(occlusionEnabled && frame.occlusionCandidates) &&
+                frame.geometryLane !== 'direct' &&
+                frame.encodeDirectRowIndirectDraws?.(pass, {
+                  queueMin: 2348,
+                  queueMax: 2348,
+                  layerMask: mask,
+                  viewUniformOffset: frame.viewUniformOffset,
+                  viewUniformLength: frame.viewUniformLength,
+                  extraBindings: frame.shadowBindSet,
+                  overrideShader: frame.shaders.pbrForwardOpaque,
+                  passAttachmentId: 2,
+                  viewProj: frame.camera.viewProj,
+                }) === true;
+              if (!usedIndirectForwardOnly) {
+                pass.drawRenderers({
+                  cullId: frame.mainCullId,
+                  passTag: PASS_TAG_FORWARD_OPAQUE,
+                  sortMode: SORT_MATERIAL_PSO,
+                  drawFlags: occlusionFlags,
+                  queueMin: 2348,
+                  queueMax: 2348,
+                  layerMask: mask,
+                  viewUniformOffset: frame.viewUniformOffset,
+                  viewUniformLength: frame.viewUniformLength,
+                  extraBindings: frame.shadowBindSet,
+                  overrideShader: frame.shaders.pbrForwardOpaque,
+                  passAttachmentId: 2,
+                });
+              }
+              if (frame.customDeferredGbufferQueues.length === 0) {
+                pass.drawRenderers({
+                  cullId: frame.mainCullId,
+                  passTag: PASS_TAG_FORWARD_OPAQUE,
+                  sortMode: SORT_MATERIAL_PSO,
+                  drawFlags: DRAW_FLAG_INSTANCING,
+                  queueMin: 2491,
+                  queueMax: 2500,
+                  layerMask: mask,
+                  viewUniformOffset: frame.viewUniformOffset,
+                  viewUniformLength: frame.viewUniformLength,
+                  extraBindings: frame.shadowBindSet,
+                  passAttachmentId: 2,
+                });
+              }
+              emitForwardOnlyCustomGBufferDraws(pass, frame, mask, occlusionFlags);
+              if (frame.skinnedObjectCount > 0) {
+                if (frame.unfoggedOpaque === true) {
+                  pass.drawRenderers({
+                    cullId: frame.mainCullId,
+                    passTag: PASS_TAG_FORWARD_OPAQUE,
+                    sortMode: SORT_MATERIAL_PSO,
+                    drawFlags: DRAW_FLAG_INSTANCING,
+                    queueMin: UNFOGGED_SKINNED_CUSTOM_QUEUE,
+                    queueMax: UNFOGGED_SKINNED_CUSTOM_QUEUE,
+                    layerMask: mask,
+                    viewUniformOffset: frame.viewUniformOffset,
+                    viewUniformLength: frame.viewUniformLength,
+                    extraBindings: frame.shadowBindSet,
+                    passAttachmentId: 2,
+                  });
+                }
+                pass.drawRenderers({
+                  cullId: frame.mainCullId,
+                  passTag: PASS_TAG_FORWARD_OPAQUE,
+                  sortMode: SORT_MATERIAL_PSO,
+                  drawFlags: DRAW_FLAG_INSTANCING,
+                  queueMin: 2488,
+                  queueMax: 2489,
+                  layerMask: mask,
+                  viewUniformOffset: frame.viewUniformOffset,
+                  viewUniformLength: frame.viewUniformLength,
+                  extraBindings: frame.shadowBindSet,
+                  passAttachmentId: 2,
+                });
+              }
+            },
+          }),
+    },
+  );
+}
+
+function encodeDeferredSceneDataDraws(
+  pass: KernelGraphRasterEncoder,
+  frame: KernelStandardPipelineFrame,
+  shader: ShaderProgramId,
+): void {
+  if (!frame.supportsScene4Bgl || frame.skipScene4BglDraw) return;
+  applyPassViewportScissor(pass, frame);
+  const mask = frame.camera.cullMask ?? 0xffff_ffff;
+  if (frame.geometryLane !== 'direct' && frame.encodeDirectRowIndirectDraws !== undefined) {
+    pass.drawRenderers({
+      cullId: frame.mainCullId,
+      passTag: PASS_TAG_FORWARD_OPAQUE,
+      sortMode: SORT_FRONT_TO_BACK,
+      drawFlags: DRAW_FLAG_INSTANCING,
+      queueMin: 0,
+      queueMax: 2347,
+      layerMask: mask,
+      viewUniformOffset: frame.viewUniformOffset,
+      viewUniformLength: frame.viewUniformLength,
+      overrideShader: shader,
+      passAttachmentId: 2,
+    });
+    if (
+      !frame.encodeDirectRowIndirectDraws(pass, {
+        queueMin: 2348,
+        queueMax: 2348,
+        layerMask: mask,
+        viewUniformOffset: frame.viewUniformOffset,
+        viewUniformLength: frame.viewUniformLength,
+        extraBindings: 0,
+        overrideShader: shader,
+        passAttachmentId: 2,
+        viewProj: frame.camera.viewProj,
+      })
+    ) {
+      pass.drawRenderers({
+        cullId: frame.mainCullId,
+        passTag: PASS_TAG_FORWARD_OPAQUE,
+        sortMode: SORT_FRONT_TO_BACK,
+        drawFlags: DRAW_FLAG_INSTANCING,
+        queueMin: 2348,
+        queueMax: 2348,
+        layerMask: mask,
+        viewUniformOffset: frame.viewUniformOffset,
+        viewUniformLength: frame.viewUniformLength,
+        overrideShader: shader,
+        passAttachmentId: 2,
+      });
+    }
+    pass.drawRenderers({
+      cullId: frame.mainCullId,
+      passTag: PASS_TAG_FORWARD_OPAQUE,
+      sortMode: SORT_FRONT_TO_BACK,
+      drawFlags: DRAW_FLAG_INSTANCING,
+      queueMin: 2349,
+      queueMax: 2500,
+      layerMask: mask,
+      viewUniformOffset: frame.viewUniformOffset,
+      viewUniformLength: frame.viewUniformLength,
+      overrideShader: shader,
+      passAttachmentId: 2,
+    });
+    return;
+  }
+  pass.drawRenderers({
+    cullId: frame.mainCullId,
+    passTag: PASS_TAG_FORWARD_OPAQUE,
+    sortMode: SORT_FRONT_TO_BACK,
+    drawFlags: DRAW_FLAG_INSTANCING,
+    queueMin: 0,
+    queueMax: 2500,
+    layerMask: mask,
+    viewUniformOffset: frame.viewUniformOffset,
+    viewUniformLength: frame.viewUniformLength,
+    overrideShader: shader,
+    passAttachmentId: 2,
+  });
+}
+
+export function addDeferredSceneDataPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  mainDepth: KernelGraphTextureHandle,
+  hdrFormat: GPUTextureFormat,
+  hasStencil: boolean,
+  existingTemporal?: KernelGraphTextureHandle,
+  clearExisting = false,
+  isMsaa = false,
+): Result<void, KernelError> {
+  let sdTarget: KernelGraphTextureHandle;
+  if (existingTemporal !== undefined) {
+    sdTarget = existingTemporal;
+  } else {
+    const sdTargetRes = builder.importTexture(
+      'standard-scene-temporal',
+      { format: hdrFormat === 'rgba8unorm' ? 'rgba8unorm' : 'rgba16float' },
+      (frame) => frame.deferredSceneDataTextureId ?? (0 as TextureOrTempId),
+    );
+    if (!sdTargetRes.ok) return sdTargetRes;
+    sdTarget = sdTargetRes.value;
+  }
+  const pickShader = (frame: KernelStandardPipelineFrame): ShaderProgramId =>
+    isMsaa
+      ? (frame.shaders.sceneDataTemporalMsaa ?? frame.shaders.sceneDataTemporal)
+      : frame.shaders.sceneDataTemporal;
+  return builder.addRasterPass(isMsaa ? 'standard-scene-data-msaa' : 'standard-scene-data', {
+    when: (frame) =>
+      !frame.compositeOnly &&
+      pickShader(frame) !== 0 &&
+      (existingTemporal !== undefined || frame.deferredSceneDataTextureId !== undefined),
+    colorAttachments: [
+      existingTemporal !== undefined && !clearExisting
+        ? { target: sdTarget, loadOp: 'load', storeOp: 'store' }
+        : { target: sdTarget, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, -1, 1] },
+    ],
+    depthAttachment: {
+      target: mainDepth,
+      loadOp: 'load',
+      storeOp: 'store',
+      ...(hasStencil ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const } : {}),
+    },
+    encode(pass, frame) {
+      encodeDeferredSceneDataDraws(pass, frame, pickShader(frame));
+    },
+  });
+}

@@ -39,6 +39,14 @@ export const WATER_OCEAN_VISUAL_KERNEL_FEATURE = 'kernel.water-ocean-visual-fft'
 export const MIN_WATER_OCEAN_FFT_RESOLUTION = 16;
 export const MAX_WATER_OCEAN_FFT_RESOLUTION = 1024;
 
+export type WaterOceanFftExecutionMode = 'compute' | 'gerstner-fallback';
+
+export interface WaterOceanFftKernelFeatureOptions {
+  readonly name?: string | undefined;
+  /** When `false` (WebGL2), skips FFT compute passes cleanly and reports `gerstner-fallback`. */
+  readonly supportsCompute?: boolean | undefined;
+}
+
 const MAX_STAGES = 2 * Math.log2(MAX_WATER_OCEAN_FFT_RESOLUTION);
 // COPY_SRC | TEXTURE_BINDING | STORAGE_BINDING. Copy source lets a host read a stage back.
 const USAGE = 0x01 | 0x04 | 0x08;
@@ -531,7 +539,9 @@ export type WaterOceanFftRefusal =
   /** More receiver fields than `MAX_WATER_OCEAN_RECEIVER_FIELDS`. */
   | 'receiver-capacity'
   /** A query tile larger than the field, 128 cells or `MAX_WATER_OCEAN_QUERY_PLANES` planes. */
-  | 'query-unsupported';
+  | 'query-unsupported'
+  /** Device lacks compute shaders; dispersive Gerstner waves remain active in the surface shader. */
+  | 'gerstner-fallback';
 
 export interface WaterOceanFftOutput {
   /** RGB signed +Y-up normal, A height in meters. Tiles over `domainLengthM`. */
@@ -553,6 +563,7 @@ export interface WaterOceanFftOutput {
 }
 
 export interface WaterOceanFftInspection {
+  readonly mode: WaterOceanFftExecutionMode;
   readonly size: number;
   readonly bytes: number;
   readonly spectrumBuilds: number;
@@ -564,6 +575,7 @@ export interface WaterOceanFftInspection {
 }
 
 export interface WaterOceanFftKernelFeatureHandle {
+  readonly mode: WaterOceanFftExecutionMode;
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
   /** Sets this frame's work. `undefined` retires the field and frees its textures. */
   set(input: WaterOceanFftInput | undefined): Result<void, WaterOceanFftRefusal>;
@@ -645,11 +657,50 @@ function writeWaveImpulses(uniform: Float32Array, impulses: DispersiveImpulses):
   });
 }
 
-/** `name` names the feature and its passes; a second field of one host needs its own. */
+function createGerstnerFallbackOceanFeatureHandle(name: string): WaterOceanFftKernelFeatureHandle {
+  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    name,
+    stage: 'before-shadow',
+    enabled: false,
+    install() {
+      return ok(undefined);
+    },
+  };
+  return {
+    mode: 'gerstner-fallback',
+    feature,
+    set(input) {
+      return input === undefined ? ok(undefined) : err('gerstner-fallback');
+    },
+    output: () => undefined,
+    inspect: () => ({
+      mode: 'gerstner-fallback',
+      size: 0,
+      bytes: 0,
+      spectrumBuilds: 0,
+      transforms: 0,
+      evolves: 0,
+      absorbs: 0,
+    }),
+    dispose: () => {},
+  };
+}
+
+/** `nameOrOptions` configures the feature name and upfront `supportsCompute` gate. */
 export function createWaterOceanFftKernelFeature(
   assets: KernelAssetApi,
-  name: string = WATER_OCEAN_FFT_KERNEL_FEATURE,
+  nameOrOptions: string | WaterOceanFftKernelFeatureOptions = WATER_OCEAN_FFT_KERNEL_FEATURE,
 ): Result<WaterOceanFftKernelFeatureHandle, KernelError> {
+  const name =
+    typeof nameOrOptions === 'string'
+      ? nameOrOptions
+      : (nameOrOptions.name ?? WATER_OCEAN_FFT_KERNEL_FEATURE);
+  const supportsCompute =
+    typeof nameOrOptions === 'string' ? true : nameOrOptions.supportsCompute !== false;
+  if (!supportsCompute) {
+    return ok(createGerstnerFallbackOceanFeatureHandle(name));
+  }
+
   const programs: ShaderProgramId[] = [];
   for (const [label, code] of [
     ['spectrum', WGSL_SPECTRUM],
@@ -1469,6 +1520,7 @@ export function createWaterOceanFftKernelFeature(
   };
 
   return ok({
+    mode: 'compute',
     feature,
     set(input) {
       buildSpectrum = false;
@@ -1522,6 +1574,7 @@ export function createWaterOceanFftKernelFeature(
       const size = field?.size ?? 0;
       const tile = field?.query;
       return {
+        mode: 'compute',
         size,
         bytes:
           size *

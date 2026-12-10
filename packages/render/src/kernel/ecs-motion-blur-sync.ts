@@ -149,15 +149,23 @@ function buildMovingObjectVelocity(
 
 export class EcsMotionBlurSync {
   private readonly prevViewProj = new Float32Array(16);
+  private readonly outPrevViewProj = new Float32Array(16);
   private hasPrevViewProj = false;
+  private active = false;
   private readonly prevWorldMats = new Map<number, Float32Array>();
   private readonly seenEntities = new Set<number>();
   private readonly scratchWorld = new Float32Array(16);
   private readonly scratchCurrMvp = new Float32Array(16);
   private readonly scratchPrevMvp = new Float32Array(16);
 
+  /** Returns `true` when motion blur was active on the most recent `augmentCamera` call. */
+  isActive(): boolean {
+    return this.active;
+  }
+
   reset(): void {
     this.hasPrevViewProj = false;
+    this.active = false;
     this.prevWorldMats.clear();
     this.seenEntities.clear();
   }
@@ -170,15 +178,18 @@ export class EcsMotionBlurSync {
   ): KernelStandardCameraInput {
     const mb = camera.motionBlur;
     if (mb === undefined || mb.shutterAngle <= 0 || mb.maxRadiusPixels <= 0) {
+      this.active = false;
       if (this.hasPrevViewProj || this.prevWorldMats.size > 0) this.reset();
       return camera;
     }
 
-    const prevVp = this.hasPrevViewProj ? this.prevViewProj : camera.viewProj;
-    const movingObjects = this.collectMovingObjects(world, ecsSource, camera.viewProj, prevVp);
-    const outPrevVp = new Float32Array(prevVp);
-    this.prevViewProj.set(camera.viewProj);
+    const activeVp = camera.unjitteredViewProj ?? camera.viewProj;
+    const prevVp = this.hasPrevViewProj ? this.prevViewProj : activeVp;
+    const movingObjects = this.collectMovingObjects(world, ecsSource, activeVp, prevVp);
+    this.outPrevViewProj.set(prevVp);
+    this.prevViewProj.set(activeVp);
     this.hasPrevViewProj = true;
+    this.active = true;
 
     const dt =
       deltaSeconds !== undefined && Number.isFinite(deltaSeconds) && deltaSeconds > 0
@@ -189,7 +200,7 @@ export class EcsMotionBlurSync {
       motionBlur: {
         ...mb,
         deltaSeconds: dt,
-        prevViewProj: outPrevVp,
+        prevViewProj: this.outPrevViewProj,
         movingObjects,
       },
     };

@@ -31,7 +31,9 @@ import {
   type BindingSetId,
   type KernelAssetApi,
   type KernelError,
+  type KernelGraphTextureHandle,
   type KernelRenderFeature,
+  type KernelRenderGraphBuilderLike,
   type KernelStandardPipelineFrame,
   ok,
   type Result,
@@ -45,6 +47,42 @@ import type { WaterFluidFrame } from '@forgeax/engine-water';
 export const WATER_FLUID_KERNEL_FEATURE = 'kernel.water-fluid';
 /** Identity of the simulation in `Renderer.inspect().featureDiagnostics`. */
 export const WATER_FLUID_FEATURE_IDENTITY = 'water-fluid-simulation';
+const WATER_FLUID_RIPPLE_RASTER_LABEL = 'water-fluid-ripple-raster';
+
+export { WATER_FLUID_RIPPLE_RASTER_LABEL as WATER_FLUID_RIPPLE_RASTER_PASS };
+
+const WATER_FLUID_SHALLOW_RASTER_LABEL = 'water-fluid-shallow-raster';
+
+export { WATER_FLUID_SHALLOW_RASTER_LABEL as WATER_FLUID_SHALLOW_RASTER_PASS };
+
+const WATER_FLUID_PACK_RASTER_LABEL = 'water-fluid-pack-raster';
+
+export { WATER_FLUID_PACK_RASTER_LABEL as WATER_FLUID_PACK_RASTER_PASS };
+
+const WATER_FLUID_BAKE_RASTER_LABEL = 'water-fluid-bake-raster';
+
+export { WATER_FLUID_BAKE_RASTER_LABEL as WATER_FLUID_BAKE_RASTER_PASS };
+
+export type WaterFluidExecutionMode = 'compute' | 'raster' | 'disabled';
+
+export interface WaterFluidKernelFeatureOptions {
+  readonly supportsCompute?: boolean | undefined;
+  readonly supportsStorageTexture?: boolean | undefined;
+  readonly rgba32floatRenderable?: boolean | undefined;
+  readonly rgba16floatRenderable?: boolean | undefined;
+}
+
+/** Selects `'compute'`, `'raster'`, or `'disabled'` from explicit device capability facts. */
+export function resolveWaterFluidExecutionMode(
+  options: WaterFluidKernelFeatureOptions = {},
+): WaterFluidExecutionMode {
+  const supportsCompute = options.supportsCompute ?? true;
+  const supportsStorageTexture = options.supportsStorageTexture ?? supportsCompute;
+  if (supportsCompute && supportsStorageTexture) return 'compute';
+  const rgba32floatRenderable = options.rgba32floatRenderable ?? false;
+  const rgba16floatRenderable = options.rgba16floatRenderable ?? true;
+  return rgba32floatRenderable || rgba16floatRenderable ? 'raster' : 'disabled';
+}
 /** Instances simulated at once. Further instances are refused, not truncated. */
 export const MAX_WATER_FLUID_INSTANCES = 4;
 /** Fixed steps one instance may run per frame: the most a valid recipe can ask for. */
@@ -69,8 +107,22 @@ const STEP_COLLIDER_BASE = STEP_SOURCE_BASE + MAX_WATER_FLUID_SOURCES * 12;
 const STEP_TAIL_BASE = STEP_COLLIDER_BASE + MAX_WATER_FLUID_COLLIDERS * 8;
 const STEP_FLOATS = STEP_TAIL_BASE + 4;
 const FIELD_FLOATS = 16;
-// COPY_SRC | TEXTURE_BINDING | STORAGE_BINDING. Copy source lets a host read a field back.
-const STATE_USAGE = 0x01 | 0x04 | 0x08;
+// COPY_SRC | TEXTURE_BINDING | STORAGE_BINDING (compute path).
+const STATE_USAGE_COMPUTE = 0x01 | 0x04 | 0x08;
+// COPY_SRC | TEXTURE_BINDING | RENDER_ATTACHMENT (WebGL2/non-compute raster fallback — zero STORAGE_BINDING).
+const STATE_USAGE_RASTER = 0x01 | 0x04 | 0x10;
+
+const WGSL_FULLSCREEN_VS = /* wgsl */ `
+@vertex
+fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+  var positions = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0),
+  );
+  return vec4<f32>(positions[vid], 0.0, 1.0);
+}
+`;
 
 const WGSL_STEP_UNIFORM = /* wgsl */ `
 struct FluidStep {
@@ -133,13 +185,7 @@ const WGSL_IMPULSES = /* wgsl */ `
   }
 `;
 
-const rippleWgsl = (format: StateFormat) => /* wgsl */ `
-${WGSL_STEP_UNIFORM}
-// params: x = Laplacian coefficient, y = height kept per step, z = foam kept
-@group(0) @binding(1) var t_current: texture_2d<f32>;
-@group(0) @binding(2) var t_previous: texture_2d<f32>;
-@group(0) @binding(3) var out_state: texture_storage_2d<${format}, write>;
-
+const WGSL_RIPPLE_CORE = /* wgsl */ `
 fn fluid_current(p: vec2<i32>, dims: vec2<i32>) -> vec2<f32> {
   if (u.flags.x < 0.5) {
     return vec2<f32>(0.0);
@@ -148,13 +194,7 @@ fn fluid_current(p: vec2<i32>, dims: vec2<i32>) -> vec2<f32> {
   return textureLoad(t_current, q, 0).rg;
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let dims = vec2<i32>(textureDimensions(out_state));
-  let p = vec2<i32>(gid.xy);
-  if (p.x >= dims.x || p.y >= dims.y) {
-    return;
-  }
+fn fluid_ripple_step(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
   let centre = fluid_current(p, dims);
   let around =
     fluid_current(p + vec2<i32>(-1, 0), dims).x + fluid_current(p + vec2<i32>(1, 0), dims).x +
@@ -168,19 +208,43 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   var foam = centre.y * u.params.z;
   let world = u.grid.xy + ((vec2<f32>(p) + vec2<f32>(0.5)) / vec2<f32>(dims) - vec2<f32>(0.5)) * u.grid.zw;
 ${WGSL_IMPULSES}
-  textureStore(out_state, p, vec4<f32>(height, foam, 0.0, 1.0));
+  return vec4<f32>(height, foam, 0.0, 1.0);
 }
 `;
 
-const shallowWgsl = (format: StateFormat) => /* wgsl */ `
+const rippleWgsl = (format: StateFormat) => /* wgsl */ `
 ${WGSL_STEP_UNIFORM}
-// params: x = g dt / dx, y = velocity kept per step, z = speed limit, w = dt / dx
-// p2: x = dry depth, y = flux depth cap, z = evaporation per step, w = fade-back per step
-// p3: x = foam injection per step, y = 1 / foam speed, z = foam slope minimum, w = 1 / foam slope range
-// p4: x = foam kept per step, y = bed level offset, z = dx, w = source count
-@group(0) @binding(1) var t_state: texture_2d<f32>;
+// params: x = Laplacian coefficient, y = height kept per step, z = foam kept
+@group(0) @binding(1) var t_current: texture_2d<f32>;
+@group(0) @binding(2) var t_previous: texture_2d<f32>;
 @group(0) @binding(3) var out_state: texture_storage_2d<${format}, write>;
-@group(0) @binding(4) var t_bed: texture_2d<f32>;
+${WGSL_RIPPLE_CORE}
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dims = vec2<i32>(textureDimensions(out_state));
+  let p = vec2<i32>(gid.xy);
+  if (p.x >= dims.x || p.y >= dims.y) {
+    return;
+  }
+  textureStore(out_state, p, fluid_ripple_step(p, dims));
+}
+`;
+
+const rippleRasterWgsl = () => /* wgsl */ `
+${WGSL_STEP_UNIFORM}
+@group(0) @binding(1) var t_current: texture_2d<f32>;
+@group(0) @binding(2) var t_previous: texture_2d<f32>;
+${WGSL_FULLSCREEN_VS}
+${WGSL_RIPPLE_CORE}
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let dims = max(vec2<i32>(textureDimensions(t_current, 0)), vec2<i32>(1));
+  let p = clamp(vec2<i32>(pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+  return fluid_ripple_step(p, dims);
+}
+`;
+
+const WGSL_SHALLOW_CORE = /* wgsl */ `
 ${WGSL_BED}
 
 struct Cell {
@@ -252,13 +316,7 @@ fn fluid_flux(velocity: f32, a: Cell, b: Cell) -> f32 {
   return velocity * select(min(b.depth, b.cap), min(a.depth, a.cap), velocity > 0.0);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let dims = vec2<i32>(textureDimensions(out_state));
-  let p = vec2<i32>(gid.xy);
-  if (p.x >= dims.x || p.y >= dims.y) {
-    return;
-  }
+fn fluid_shallow_step(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
   let here = fluid_cell(p, dims);
   // The grid edge is a wall: no flow through it.
   var east = 0.0;
@@ -329,11 +387,46 @@ ${WGSL_IMPULSES}
   }
   velocity = clamp(velocity, vec2<f32>(-u.params.z), vec2<f32>(u.params.z));
   height = max(height, 0.0);
-  textureStore(out_state, p, vec4<f32>(height - rest, foam, velocity.x, velocity.y));
+  return vec4<f32>(height - rest, foam, velocity.x, velocity.y);
 }
 `;
 
-const WGSL_FIELD_UNIFORM = /* wgsl */ `
+const shallowWgsl = (format: StateFormat) => /* wgsl */ `
+${WGSL_STEP_UNIFORM}
+// params: x = g dt / dx, y = velocity kept per step, z = speed limit, w = dt / dx
+// p2: x = dry depth, y = flux depth cap, z = evaporation per step, w = fade-back per step
+// p3: x = foam injection per step, y = 1 / foam speed, z = foam slope minimum, w = 1 / foam slope range
+// p4: x = foam kept per step, y = bed level offset, z = dx, w = source count
+@group(0) @binding(1) var t_state: texture_2d<f32>;
+@group(0) @binding(3) var out_state: texture_storage_2d<${format}, write>;
+@group(0) @binding(4) var t_bed: texture_2d<f32>;
+${WGSL_SHALLOW_CORE}
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dims = vec2<i32>(textureDimensions(out_state));
+  let p = vec2<i32>(gid.xy);
+  if (p.x >= dims.x || p.y >= dims.y) {
+    return;
+  }
+  textureStore(out_state, p, fluid_shallow_step(p, dims));
+}
+`;
+
+const shallowRasterWgsl = () => /* wgsl */ `
+${WGSL_STEP_UNIFORM}
+@group(0) @binding(1) var t_state: texture_2d<f32>;
+@group(0) @binding(2) var t_bed: texture_2d<f32>;
+${WGSL_FULLSCREEN_VS}
+${WGSL_SHALLOW_CORE}
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let dims = max(vec2<i32>(textureDimensions(t_state, 0)), vec2<i32>(1));
+  let p = clamp(vec2<i32>(pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+  return fluid_shallow_step(p, dims);
+}
+`;
+
+const WGSL_FIELD_STRUCT = /* wgsl */ `
 struct FluidField {
   params: vec4<f32>, // x = state valid, yz = slope per elevation difference two texels apart (x, z), w = dry depth
   grid: vec4<f32>,   // xy = centre (world x, z), zw = extent in meters
@@ -342,20 +435,17 @@ struct FluidField {
 };
 @group(0) @binding(0) var<uniform> u: FluidField;
 @group(0) @binding(1) var t_state: texture_2d<f32>;
+`;
+
+const WGSL_FIELD_UNIFORM = /* wgsl */ `
+${WGSL_FIELD_STRUCT}
 @group(0) @binding(2) var out_field: texture_storage_2d<rgba16float, write>;
 `;
 
-const WGSL_FIELD_MAIN = /* wgsl */ `
-@compute @workgroup_size(8, 8, 1)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let dims = vec2<i32>(textureDimensions(out_field));
-  let p = vec2<i32>(gid.xy);
-  if (p.x >= dims.x || p.y >= dims.y) {
-    return;
-  }
+const WGSL_FIELD_EVAL = /* wgsl */ `
+fn fluid_field_eval(p: vec2<i32>, dims: vec2<i32>) -> vec4<f32> {
   if (u.params.x < 0.5) {
-    textureStore(out_field, p, vec4<f32>(0.0));
-    return;
+    return vec4<f32>(0.0);
   }
   let last = dims - vec2<i32>(1);
   let here = fluid_elevation(p, dims);
@@ -364,11 +454,31 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let up = fluid_elevation(clamp(p + vec2<i32>(0, -1), vec2<i32>(0), last), dims);
   let down = fluid_elevation(clamp(p + vec2<i32>(0, 1), vec2<i32>(0), last), dims);
   let foam = textureLoad(t_state, p, 0).g;
-  textureStore(
-    out_field,
-    p,
-    vec4<f32>(here, foam, (right - left) * u.params.y, (down - up) * u.params.z),
-  );
+  return vec4<f32>(here, foam, (right - left) * u.params.y, (down - up) * u.params.z);
+}
+`;
+
+const WGSL_FIELD_MAIN = /* wgsl */ `
+${WGSL_FIELD_EVAL}
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dims = vec2<i32>(textureDimensions(out_field));
+  let p = vec2<i32>(gid.xy);
+  if (p.x >= dims.x || p.y >= dims.y) {
+    return;
+  }
+  textureStore(out_field, p, fluid_field_eval(p, dims));
+}
+`;
+
+const WGSL_FIELD_RASTER_MAIN = /* wgsl */ `
+${WGSL_FULLSCREEN_VS}
+${WGSL_FIELD_EVAL}
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let dims = max(vec2<i32>(textureDimensions(t_state, 0)), vec2<i32>(1));
+  let p = clamp(vec2<i32>(pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+  return fluid_field_eval(p, dims);
 }
 `;
 
@@ -380,11 +490,17 @@ fn fluid_elevation(p: vec2<i32>, dims: vec2<i32>) -> f32 {
 ${WGSL_FIELD_MAIN}
 `;
 
+const WGSL_RIPPLE_FIELD_RASTER = /* wgsl */ `
+${WGSL_FIELD_STRUCT}
+fn fluid_elevation(p: vec2<i32>, dims: vec2<i32>) -> f32 {
+  return textureLoad(t_state, p, 0).r;
+}
+${WGSL_FIELD_RASTER_MAIN}
+`;
+
 // Wet texels publish the free surface relative to the base water level; dry texels publish the
 // base level itself, so terrain occludes them without lifting the water mesh onto dry ground.
-const WGSL_SHALLOW_FIELD = /* wgsl */ `
-${WGSL_FIELD_UNIFORM}
-@group(0) @binding(3) var t_bed: texture_2d<f32>;
+const WGSL_SHALLOW_ELEVATION = /* wgsl */ `
 ${WGSL_BED}
 fn fluid_elevation(p: vec2<i32>, dims: vec2<i32>) -> f32 {
   let world = u.grid.xy + ((vec2<f32>(p) + vec2<f32>(0.5)) / vec2<f32>(dims) - vec2<f32>(0.5)) * u.grid.zw;
@@ -392,7 +508,20 @@ fn fluid_elevation(p: vec2<i32>, dims: vec2<i32>) -> f32 {
   let depth = max(rest, 0.0) + textureLoad(t_state, p, 0).r;
   return select(0.0, depth - rest, depth > u.params.w);
 }
+`;
+
+const WGSL_SHALLOW_FIELD = /* wgsl */ `
+${WGSL_FIELD_UNIFORM}
+@group(0) @binding(3) var t_bed: texture_2d<f32>;
+${WGSL_SHALLOW_ELEVATION}
 ${WGSL_FIELD_MAIN}
+`;
+
+const WGSL_SHALLOW_FIELD_RASTER = /* wgsl */ `
+${WGSL_FIELD_STRUCT}
+@group(0) @binding(2) var t_bed: texture_2d<f32>;
+${WGSL_SHALLOW_ELEVATION}
+${WGSL_FIELD_RASTER_MAIN}
 `;
 
 /** What a water material needs to sample an instance's field. */
@@ -494,6 +623,8 @@ export type WaterFluidRefusal =
   | 'solver-unsupported'
   /** A grid with more sources and sinks than `MAX_WATER_FLUID_SOURCES`. */
   | 'source-capacity'
+  /** Device supports neither compute+storage nor float render targets. */
+  | 'capability-unsupported'
   | 'texture-failed';
 
 export interface WaterFluidAdmission {
@@ -513,6 +644,8 @@ export interface WaterFluidBake {
 }
 
 export interface WaterFluidKernelInspection {
+  readonly mode: WaterFluidExecutionMode;
+  readonly stateFormat: StateFormat | 'none';
   readonly instances: number;
   /** Bytes of state and field textures currently held. */
   readonly bytes: number;
@@ -525,6 +658,7 @@ export interface WaterFluidKernelInspection {
 }
 
 export interface WaterFluidKernelFeatureHandle {
+  readonly mode: WaterFluidExecutionMode;
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
   /**
    * Sets this frame's plans. Instances without a frame are retired and their textures freed.
@@ -544,14 +678,12 @@ export interface WaterFluidKernelFeatureHandle {
   dispose(): void;
 }
 
-// The bake of a grid, on its lattice: the pair the river bake of the water package is made from.
-// Grid: surface height above the rest level (the bed where dry), depth, world x and z velocity
-// at the cell centre. Normal: the surface normal as (along x, along z, up).
-const WGSL_BAKE = /* wgsl */ `
-${WGSL_FIELD_UNIFORM.replace('var out_field: texture_storage_2d<rgba16float, write>', 'var out_grid: texture_storage_2d<rgba16float, write>')}
-@group(0) @binding(3) var t_bed: texture_2d<f32>;
-@group(0) @binding(4) var out_normal: texture_storage_2d<rgba16float, write>;
+const WGSL_BAKE_CORE = /* wgsl */ `
 ${WGSL_BED}
+struct BakeEval {
+  grid: vec4<f32>,
+  normal: vec4<f32>,
+};
 // x = surface above the rest level, y = depth
 fn bake_cell(p: vec2<i32>, dims: vec2<i32>) -> vec2<f32> {
   let q = clamp(p, vec2<i32>(0), dims - vec2<i32>(1));
@@ -564,13 +696,7 @@ fn bake_cell(p: vec2<i32>, dims: vec2<i32>) -> vec2<f32> {
   return vec2<f32>(depth - rest, depth);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let dims = vec2<i32>(textureDimensions(out_grid));
-  let p = vec2<i32>(gid.xy);
-  if (p.x >= dims.x || p.y >= dims.y) {
-    return;
-  }
+fn fluid_bake_eval(p: vec2<i32>, dims: vec2<i32>) -> BakeEval {
   let here = bake_cell(p, dims);
   var velocity = vec2<f32>(0.0);
   if (u.params.x > 0.5) {
@@ -583,7 +709,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
       0.5 * (own.y + select(0.0, north, p.y > 0)),
     );
   }
-  textureStore(out_grid, p, vec4<f32>(here.x, here.y, velocity));
   let left = bake_cell(p + vec2<i32>(-1, 0), dims).x;
   let right = bake_cell(p + vec2<i32>(1, 0), dims).x;
   let up = bake_cell(p + vec2<i32>(0, -1), dims).x;
@@ -595,7 +720,46 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     select(2.0, 1.0, p.y == 0 || p.y == dims.y - 1),
   ) * texel;
   let normal = normalize(vec3<f32>(-(right - left) / span.x, -(down - up) / span.y, 1.0));
-  textureStore(out_normal, p, vec4<f32>(normal, 1.0));
+  return BakeEval(vec4<f32>(here.x, here.y, velocity), vec4<f32>(normal, 1.0));
+}
+`;
+
+// The bake of a grid, on its lattice: the pair the river bake of the water package is made from.
+// Grid: surface height above the rest level (the bed where dry), depth, world x and z velocity
+// at the cell centre. Normal: the surface normal as (along x, along z, up).
+const WGSL_BAKE = /* wgsl */ `
+${WGSL_FIELD_UNIFORM.replace('var out_field: texture_storage_2d<rgba16float, write>', 'var out_grid: texture_storage_2d<rgba16float, write>')}
+@group(0) @binding(3) var t_bed: texture_2d<f32>;
+@group(0) @binding(4) var out_normal: texture_storage_2d<rgba16float, write>;
+${WGSL_BAKE_CORE}
+@compute @workgroup_size(8, 8, 1)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let dims = vec2<i32>(textureDimensions(out_grid));
+  let p = vec2<i32>(gid.xy);
+  if (p.x >= dims.x || p.y >= dims.y) {
+    return;
+  }
+  let res = fluid_bake_eval(p, dims);
+  textureStore(out_grid, p, res.grid);
+  textureStore(out_normal, p, res.normal);
+}
+`;
+
+const WGSL_BAKE_RASTER = /* wgsl */ `
+${WGSL_FIELD_STRUCT}
+@group(0) @binding(2) var t_bed: texture_2d<f32>;
+${WGSL_FULLSCREEN_VS}
+${WGSL_BAKE_CORE}
+struct BakeRasterOut {
+  @location(0) grid: vec4<f32>,
+  @location(1) normal: vec4<f32>,
+};
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> BakeRasterOut {
+  let dims = max(vec2<i32>(textureDimensions(t_state, 0)), vec2<i32>(1));
+  let p = clamp(vec2<i32>(pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
+  let res = fluid_bake_eval(p, dims);
+  return BakeRasterOut(res.grid, res.normal);
 }
 `;
 
@@ -797,9 +961,9 @@ function writeFluidFieldUniform(
   field[14] = levelOffset;
 }
 
-export function createWaterFluidKernelFeature(
+function registerFluidComputeShaders(
   assets: KernelAssetApi,
-): Result<WaterFluidKernelFeatureHandle, KernelError> {
+): Result<Map<string, ShaderProgramId>, KernelError> {
   const programs = new Map<string, ShaderProgramId>();
   for (const [label, code] of [
     ['ripple-field', WGSL_RIPPLE_FIELD],
@@ -822,6 +986,254 @@ export function createWaterFluidKernelFeature(
     }
     programs.set(label, program.value);
   }
+  return ok(programs);
+}
+
+function registerFluidRasterShaders(
+  assets: KernelAssetApi,
+  stateFormat: StateFormat,
+  fieldFormat: StateFormat,
+): Result<Map<string, ShaderProgramId>, KernelError> {
+  const programs = new Map<string, ShaderProgramId>();
+  const RIPPLE_FIELD_RASTER_SLOT = 'ripple-field-raster';
+  const SHALLOW_FIELD_RASTER_SLOT = 'shallow-field-raster';
+  const specs: readonly {
+    readonly key: string;
+    readonly code: string;
+    readonly colorFormats: readonly GPUTextureFormat[];
+  }[] = [
+    { key: 'ripple-raster', code: rippleRasterWgsl(), colorFormats: [stateFormat] },
+    { key: 'shallow-raster', code: shallowRasterWgsl(), colorFormats: [stateFormat] },
+    { key: RIPPLE_FIELD_RASTER_SLOT, code: WGSL_RIPPLE_FIELD_RASTER, colorFormats: [fieldFormat] },
+    {
+      key: SHALLOW_FIELD_RASTER_SLOT,
+      code: WGSL_SHALLOW_FIELD_RASTER,
+      colorFormats: [fieldFormat],
+    },
+    { key: 'bake-raster', code: WGSL_BAKE_RASTER, colorFormats: [fieldFormat, fieldFormat] },
+  ];
+  for (const spec of specs) {
+    const program = assets.registerShaderProgram({
+      code: spec.code,
+      vertexEntryPoint: 'vs_fullscreen',
+      fragmentEntryPoint: 'fs_main',
+      layoutFamilyId: 0,
+      colorFormats: spec.colorFormats,
+      primitiveTopology: 'triangle-list',
+      label: `${WATER_FLUID_KERNEL_FEATURE}.${spec.key}`,
+    });
+    if (!program.ok) {
+      for (const id of programs.values()) assets.destroyShaderProgram(id);
+      return program;
+    }
+    programs.set(spec.key, program.value);
+  }
+  return ok(programs);
+}
+
+function createDisabledFluidFeatureHandle(): WaterFluidKernelFeatureHandle {
+  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+    name: WATER_FLUID_KERNEL_FEATURE,
+    stage: 'before-shadow',
+    enabled: false,
+    install() {
+      return ok(undefined);
+    },
+  };
+  return {
+    mode: 'disabled',
+    feature,
+    setFrames(frames, _bed, grids = NO_GRIDS) {
+      return {
+        accepted: [],
+        acceptedGrids: [],
+        refused: [
+          ...frames.map((frame) => ({
+            instanceId: frame.instance.instanceId,
+            reason: 'capability-unsupported' as const,
+          })),
+          ...grids.map((grid) => ({
+            instanceId: grid.id,
+            reason: 'capability-unsupported' as const,
+          })),
+        ],
+      };
+    },
+    bake: () => undefined,
+    releaseBake: () => {},
+    field: () => undefined,
+    inspect: () => ({
+      mode: 'disabled',
+      stateFormat: 'none',
+      instances: 0,
+      bytes: 0,
+      stepsExecuted: 0,
+      impulsesQueued: 0,
+      impulsesDropped: 0,
+      restarts: 0,
+    }),
+    dispose: () => {},
+  };
+}
+
+interface FluidRasterSlotHandles {
+  readonly bed: KernelGraphTextureHandle;
+  readonly source: KernelGraphTextureHandle;
+  readonly target: KernelGraphTextureHandle;
+  readonly bakeGrid: KernelGraphTextureHandle;
+  readonly bakeNormal: KernelGraphTextureHandle;
+}
+
+function installFluidRasterStepPasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  slot: number,
+  index: number,
+  bed: KernelGraphTextureHandle,
+  read: KernelGraphTextureHandle,
+  previous: KernelGraphTextureHandle,
+  write: KernelGraphTextureHandle,
+  bySlot: readonly (Instance | undefined)[],
+  shader: (label: string) => ShaderProgramId,
+  onStepExecuted: () => void,
+): Result<void, KernelError> {
+  let rippleBindings: BindingSetId | 0 = 0;
+  const ripplePass = builder.addRasterPass(`${WATER_FLUID_RIPPLE_RASTER_LABEL}.${slot}.${index}`, {
+    reads: [read, previous],
+    colorAttachments: [
+      { target: write, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
+    ],
+    when: () => bySlot[slot]?.solver === 'ripple' && index < (bySlot[slot]?.stepCount ?? 0),
+    prepare(_frame, res) {
+      const step = bySlot[slot]?.steps[index];
+      if (step === undefined) return;
+      const slice = res.writeUniform(step.bytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, slice.offset, slice.length);
+      res.bindTexture(b, 1, read);
+      res.bindTexture(b, 2, previous);
+      rippleBindings = b.finish();
+    },
+    encode(pass) {
+      if (bySlot[slot] === undefined || rippleBindings === 0) return;
+      pass.drawFullscreen(shader('ripple-raster'), rippleBindings);
+      onStepExecuted();
+    },
+  });
+  if (!ripplePass.ok) return ripplePass;
+
+  let shallowBindings: BindingSetId | 0 = 0;
+  const shallowPass = builder.addRasterPass(
+    `${WATER_FLUID_SHALLOW_RASTER_LABEL}.${slot}.${index}`,
+    {
+      reads: [read, bed],
+      colorAttachments: [
+        { target: write, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
+      ],
+      when: () => bySlot[slot]?.solver === 'shallow' && index < (bySlot[slot]?.stepCount ?? 0),
+      prepare(_frame, res) {
+        const step = bySlot[slot]?.steps[index];
+        if (step === undefined) return;
+        const slice = res.writeUniform(step.bytes);
+        const b = res.beginBindingSet();
+        b.bindUniformSlice(0, slice.offset, slice.length);
+        res.bindTexture(b, 1, read);
+        res.bindTexture(b, 2, bed);
+        shallowBindings = b.finish();
+      },
+      encode(pass) {
+        if (bySlot[slot] === undefined || shallowBindings === 0) return;
+        pass.drawFullscreen(shader('shallow-raster'), shallowBindings);
+        onStepExecuted();
+      },
+    },
+  );
+  return shallowPass;
+}
+
+function installFluidRasterPackAndBakePasses(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  slot: number,
+  handles: FluidRasterSlotHandles,
+  bySlot: readonly (Instance | undefined)[],
+  shader: (label: string) => ShaderProgramId,
+): Result<void, KernelError> {
+  let packBindings: BindingSetId | 0 = 0;
+  const packPass = builder.addRasterPass(`${WATER_FLUID_PACK_RASTER_LABEL}.${slot}`, {
+    reads: [handles.source, handles.bed],
+    colorAttachments: [
+      { target: handles.target, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
+    ],
+    when: () => bySlot[slot] !== undefined,
+    prepare(_frame, res) {
+      const instance = bySlot[slot];
+      if (instance === undefined) return;
+      const slice = res.writeUniform(instance.fieldBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, slice.offset, slice.length);
+      res.bindTexture(b, 1, handles.source);
+      if (instance.solver === 'shallow') res.bindTexture(b, 2, handles.bed);
+      packBindings = b.finish();
+    },
+    encode(pass) {
+      const instance = bySlot[slot];
+      if (instance === undefined || packBindings === 0) return;
+      pass.drawFullscreen(shader(`${instance.solver}-field-raster`), packBindings);
+    },
+  });
+  if (!packPass.ok) return packPass;
+
+  let bakeBindings: BindingSetId | 0 = 0;
+  return builder.addRasterPass(`${WATER_FLUID_BAKE_RASTER_LABEL}.${slot}`, {
+    reads: [handles.source, handles.bed],
+    colorAttachments: [
+      { target: handles.bakeGrid, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
+      { target: handles.bakeNormal, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 1, 1] },
+    ],
+    when: () => bySlot[slot]?.bakeNow === true,
+    prepare(_frame, res) {
+      const instance = bySlot[slot];
+      if (instance === undefined) return;
+      const slice = res.writeUniform(instance.fieldBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, slice.offset, slice.length);
+      res.bindTexture(b, 1, handles.source);
+      res.bindTexture(b, 2, handles.bed);
+      bakeBindings = b.finish();
+    },
+    encode(pass) {
+      if (bySlot[slot] === undefined || bakeBindings === 0) return;
+      pass.drawFullscreen(shader('bake-raster'), bakeBindings);
+    },
+  });
+}
+
+export function createWaterFluidKernelFeature(
+  assets: KernelAssetApi,
+  options: WaterFluidKernelFeatureOptions = {},
+): Result<WaterFluidKernelFeatureHandle, KernelError> {
+  const mode = resolveWaterFluidExecutionMode(options);
+  if (mode === 'disabled') return ok(createDisabledFluidFeatureHandle());
+
+  const isRaster = mode === 'raster';
+  const stateUsage = isRaster ? STATE_USAGE_RASTER : STATE_USAGE_COMPUTE;
+  const rasterStateFormat: StateFormat =
+    options.rgba32floatRenderable === true ? 'rgba32float' : 'rgba16float';
+  const rasterFieldFormat: StateFormat =
+    options.rgba16floatRenderable === false && options.rgba32floatRenderable === true
+      ? 'rgba32float'
+      : 'rgba16float';
+  const effectiveStateFormat = (requested: StateFormat): StateFormat =>
+    isRaster ? rasterStateFormat : requested;
+  const fieldFormatCode =
+    isRaster && rasterFieldFormat === 'rgba32float'
+      ? TEXTURE_FORMAT_RGBA32_FLOAT
+      : TEXTURE_FORMAT_RGBA16_FLOAT;
+
+  const programsRes = isRaster
+    ? registerFluidRasterShaders(assets, rasterStateFormat, rasterFieldFormat)
+    : registerFluidComputeShaders(assets);
+  if (!programsRes.ok) return programsRes;
+  const programs = programsRes.value;
   const shader = (label: string): ShaderProgramId => programs.get(label) as ShaderProgramId;
 
   const instances = new Map<string, Instance>();
@@ -844,8 +1256,8 @@ export function createWaterFluidKernelFeature(
       assets.createTexture({
         width: instance.width,
         height: instance.height,
-        format: TEXTURE_FORMAT_RGBA16_FLOAT,
-        usage: STATE_USAGE,
+        format: fieldFormatCode,
+        usage: stateUsage,
         label: `${WATER_FLUID_KERNEL_FEATURE}.${instance.slot}.bake.${label}`,
       });
     const grid = make('grid');
@@ -880,10 +1292,12 @@ export function createWaterFluidKernelFeature(
         width,
         height,
         format:
-          index < states && format === 'rgba32float'
-            ? TEXTURE_FORMAT_RGBA32_FLOAT
-            : TEXTURE_FORMAT_RGBA16_FLOAT,
-        usage: STATE_USAGE,
+          index < states
+            ? format === 'rgba32float'
+              ? TEXTURE_FORMAT_RGBA32_FLOAT
+              : TEXTURE_FORMAT_RGBA16_FLOAT
+            : fieldFormatCode,
+        usage: stateUsage,
         label: `${WATER_FLUID_KERNEL_FEATURE}.${slot}.${index === states ? 'field' : `state${index}`}`,
       });
       if (!texture.ok) {
@@ -1119,10 +1533,16 @@ export function createWaterFluidKernelFeature(
     enabled: false,
     install(builder) {
       for (let slot = 0; slot < MAX_WATER_FLUID_INSTANCES; slot++) {
+        const importStateFormat: 'rgba16float' | 'rgba32float' = isRaster
+          ? rasterStateFormat
+          : 'rgba16float';
+        const importFieldFormat: 'rgba16float' | 'rgba32float' = isRaster
+          ? rasterFieldFormat
+          : 'rgba16float';
         const imported = (
           label: string,
           pick: (instance: Instance) => TextureId | undefined,
-          format: 'rgba16float' | 'rgba8unorm' = 'rgba16float',
+          format: 'rgba16float' | 'rgba32float' | 'rgba8unorm' = importStateFormat,
         ) =>
           builder.importTexture(
             `${WATER_FLUID_KERNEL_FEATURE}.${slot}.${label}`,
@@ -1146,6 +1566,24 @@ export function createWaterFluidKernelFeature(
           if (!previous.ok) return previous;
           const write = state('write');
           if (!write.ok) return write;
+          if (isRaster) {
+            const stepRes = installFluidRasterStepPasses(
+              builder,
+              slot,
+              index,
+              bed.value,
+              read.value,
+              previous.value,
+              write.value,
+              bySlot,
+              shader,
+              () => {
+                stepsExecuted++;
+              },
+            );
+            if (!stepRes.ok) return stepRes;
+            continue;
+          }
           let bindings: BindingSetId | 0 = 0;
           const pass = builder.addComputePass(
             `${WATER_FLUID_KERNEL_FEATURE}.${slot}.step${index}`,
@@ -1189,8 +1627,37 @@ export function createWaterFluidKernelFeature(
           (instance) => instance.states[instance.fieldSource],
         );
         if (!source.ok) return source;
-        const target = imported('field.target', (instance) => instance.field);
+        const target = imported('field.target', (instance) => instance.field, importFieldFormat);
         if (!target.ok) return target;
+        const bakeGrid = imported(
+          'bake.grid',
+          (instance) => instance.bake?.grid,
+          importFieldFormat,
+        );
+        if (!bakeGrid.ok) return bakeGrid;
+        const bakeNormal = imported(
+          'bake.normal',
+          (instance) => instance.bake?.normal,
+          importFieldFormat,
+        );
+        if (!bakeNormal.ok) return bakeNormal;
+        if (isRaster) {
+          const rasterTail = installFluidRasterPackAndBakePasses(
+            builder,
+            slot,
+            {
+              bed: bed.value,
+              source: source.value,
+              target: target.value,
+              bakeGrid: bakeGrid.value,
+              bakeNormal: bakeNormal.value,
+            },
+            bySlot,
+            shader,
+          );
+          if (!rasterTail.ok) return rasterTail;
+          continue;
+        }
         let bindings: BindingSetId | 0 = 0;
         const pass = builder.addComputePass(`${WATER_FLUID_KERNEL_FEATURE}.${slot}.field`, {
           textureReads: [source.value, bed.value],
@@ -1222,10 +1689,6 @@ export function createWaterFluidKernelFeature(
           },
         });
         if (!pass.ok) return pass;
-        const bakeGrid = imported('bake.grid', (instance) => instance.bake?.grid);
-        if (!bakeGrid.ok) return bakeGrid;
-        const bakeNormal = imported('bake.normal', (instance) => instance.bake?.normal);
-        if (!bakeNormal.ok) return bakeNormal;
         let bakeBindings: BindingSetId | 0 = 0;
         const bake = builder.addComputePass(`${WATER_FLUID_KERNEL_FEATURE}.${slot}.bake`, {
           textureReads: [source.value, bed.value],
@@ -1264,6 +1727,7 @@ export function createWaterFluidKernelFeature(
   };
 
   return ok({
+    mode,
     feature,
     setFrames(frames, bed, grids = NO_GRIDS) {
       const accepted: WaterFluidFrame[] = [];
@@ -1301,13 +1765,14 @@ export function createWaterFluidKernelFeature(
       };
       // Retire first, so an instance that left frees its slot for one that arrives this frame.
       const retireDeparted = (): void => {
+        const gridStateFmt = effectiveStateFormat('rgba32float');
         for (const [id, instance] of instances) {
           const grid = grids.find((candidate) => candidate.id === id);
           if (
             grid !== undefined &&
             gridRefusal(grid) === undefined &&
             instance.solver === 'shallow' &&
-            instance.format === 'rgba32float' &&
+            instance.format === gridStateFmt &&
             instance.width === grid.resolution[0] &&
             instance.height === grid.resolution[1]
           )
@@ -1319,7 +1784,7 @@ export function createWaterFluidKernelFeature(
             recipe !== undefined &&
             admissible(frame) === undefined &&
             instance.solver === recipe.solverMode &&
-            instance.format === stateFormat(recipe) &&
+            instance.format === effectiveStateFormat(stateFormat(recipe)) &&
             instance.width === recipe.resolution[0] &&
             instance.height === recipe.resolution[1]
           )
@@ -1340,7 +1805,7 @@ export function createWaterFluidKernelFeature(
         const instance = obtain(
           id,
           recipe.solverMode,
-          stateFormat(recipe),
+          effectiveStateFormat(stateFormat(recipe)),
           recipe.resolution[0],
           recipe.resolution[1],
         );
@@ -1360,7 +1825,7 @@ export function createWaterFluidKernelFeature(
         const instance = obtain(
           grid.id,
           'shallow',
-          'rgba32float',
+          effectiveStateFormat('rgba32float'),
           grid.resolution[0],
           grid.resolution[1],
         );
@@ -1394,14 +1859,17 @@ export function createWaterFluidKernelFeature(
     },
     inspect() {
       let bytes = 0;
+      const fieldTexelBytes = isRaster && rasterFieldFormat === 'rgba32float' ? 16 : 8;
       for (const instance of instances.values())
         bytes +=
           instance.width *
           instance.height *
-          (8 +
-            (instance.bake === undefined ? 0 : 16) +
+          (fieldTexelBytes +
+            (instance.bake === undefined ? 0 : fieldTexelBytes * 2) +
             instance.states.length * (instance.format === 'rgba32float' ? 16 : 8));
       return {
+        mode,
+        stateFormat: isRaster ? rasterStateFormat : 'rgba32float',
         instances: instances.size,
         bytes,
         stepsExecuted,

@@ -536,8 +536,11 @@ const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).u
     throw new Error('volumetric-fog graph inspection does not belong to the completed baseline');
   const baselinePassNames = baselineTape.tape.events
     .filter((event) => event.kind === 'beginComputePass' || event.kind === 'beginRenderPass')
-    .map((event) => event.desc?.label)
-    .filter((name) => typeof name === 'string');
+    .flatMap((event) =>
+      typeof event.desc?.label === 'string'
+        ? event.desc.label.split(' + ').map((part) => part.trim()).filter(Boolean)
+        : [],
+    );
   const missingVolumePasses = [
     'volume-inject',
     'volume-integrate',

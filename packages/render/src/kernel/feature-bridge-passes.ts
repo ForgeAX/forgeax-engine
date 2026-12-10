@@ -24,7 +24,6 @@ import {
   type SamplerId,
   type ShaderProgramId,
   type TextureId,
-  type TextureOrTempId,
 } from '@forgeax/engine-render-kernel';
 import {
   addDeformationTextureGraph,
@@ -761,15 +760,9 @@ function resolveTranslucentFogSlot(
   return 1; // straight alpha
 }
 
-function writeReverseZMat4(dst: Float32Array, offset: number, src: ArrayLike<number>): void {
-  for (let i = 0; i < 16; i += 1) {
-    dst[offset + i] = src[i] ?? 0;
-  }
-  // Convert Standard-Z clip row 2 (z in [0, w]) to Reverse-Z (z_rev = w - z).
-  dst[offset + 2] = (src[3] ?? 0) - (src[2] ?? 0);
-  dst[offset + 6] = (src[7] ?? 0) - (src[6] ?? 0);
-  dst[offset + 10] = (src[11] ?? 0) - (src[10] ?? 0);
-  dst[offset + 14] = (src[15] ?? 0) - (src[14] ?? 0);
+function resolveFeaturePointShadowTileDim(frame: KernelStandardPipelineFrame): number {
+  const dim = frame.pointShadowTileDim ?? frame.shadowTileDim;
+  return Math.max(1, dim || 256);
 }
 
 function packFeatureClusterAndShadowParams(
@@ -884,7 +877,7 @@ function packFeatureClusterAndShadowParams(
   clusterU32[23] = 0;
 
   const shadowParamsF32 = new Float32Array(64);
-  const tileDim = Math.max(1, frame.shadowTileDim || 256);
+  const tileDim = resolveFeaturePointShadowTileDim(frame);
   for (let p = 0; p < pointShadows.length && p < 4; p += 1) {
     const ps = pointShadows[p];
     if (ps === undefined) continue;
@@ -932,6 +925,47 @@ function packFeatureClusterAndShadowParams(
   };
 }
 
+function copyMat4IfValid(dst: Float32Array, offset: number, src: Float32Array | undefined): void {
+  if (src !== undefined && src.length >= 16) dst.set(src.subarray(0, 16), offset);
+}
+
+function writeFeatureViewDirectionalShadows(
+  f32: Float32Array,
+  frame: KernelStandardPipelineFrame,
+): void {
+  const dirShadowLight = (frame.lights ?? []).find(
+    (l) => l.kind === 'directional' && l.castShadow === true && l.intensity > 0,
+  );
+  const dirCascadeCount = Math.min(4, frame.dirCascadeCount ?? 0);
+  const hasCsmTex =
+    frame.csmShadowTextureId !== undefined || frame.cachedShadowTextureId !== undefined;
+  if (!frame.hasShadowLight || dirCascadeCount <= 0 || !hasCsmTex || dirShadowLight === undefined) {
+    return;
+  }
+  copyMat4IfValid(f32, 28, frame.csmShadowVps?.[0] ?? frame.cascadeVps[0]);
+  copyMat4IfValid(f32, 60, frame.csmShadowVps?.[1] ?? frame.cascadeVps[1]);
+  copyMat4IfValid(f32, 76, frame.csmShadowVps?.[2] ?? frame.cascadeVps[2]);
+  copyMat4IfValid(f32, 92, frame.csmShadowVps?.[3] ?? frame.cascadeVps[3]);
+  f32[108] = dirShadowLight.shadowDistance ?? 50;
+  f32[111] = 1.0;
+  f32[124] = dirCascadeCount;
+  f32[125] = 0.0;
+  f32[126] = dirShadowLight.shadowBias ?? 0.0015;
+  f32[127] = dirShadowLight.shadowNormalBias ?? 0.02;
+  f32[128] = 2.0;
+  f32[131] = 1.0;
+}
+
+function writeFeatureViewSpotShadows(f32: Float32Array, frame: KernelStandardPipelineFrame): void {
+  const spotSlots = frame.spotShadowSlots ?? [];
+  for (let t = 0; t < spotSlots.length && t < 4; t += 1) {
+    const ss = spotSlots[t];
+    const vp =
+      frame.spotShadowVps?.[t] ?? (ss === undefined ? undefined : frame.cascadeVps[ss.slot]);
+    copyMat4IfValid(f32, 132 + t * 16, vp);
+  }
+}
+
 function buildFeatureViewUboBytes(
   frame: KernelStandardPipelineFrame,
   translucentSlot: number,
@@ -975,45 +1009,8 @@ function buildFeatureViewUboBytes(
   f32[26] = frame.camera.position[2];
   f32[27] = frame.height;
   f32.set(invVp, 44);
-  // Directional shadow CSM matrices & hardware-compare parameters (Reverse-Z shadow bridge, compare: 'greater').
-  const dirShadowLight = (frame.lights ?? []).find(
-    (l) => l.kind === 'directional' && l.castShadow === true && l.intensity > 0,
-  );
-  const dirCascadeCount = Math.min(4, frame.dirCascadeCount ?? 0);
-  if (
-    frame.hasShadowLight &&
-    dirCascadeCount > 0 &&
-    frame.cachedShadowTextureId !== undefined &&
-    dirShadowLight !== undefined
-  ) {
-    const vp0 = frame.cascadeVps[0];
-    if (vp0 !== undefined && vp0.length >= 16) writeReverseZMat4(f32, 28, vp0);
-    const vp1 = frame.cascadeVps[1];
-    if (vp1 !== undefined && vp1.length >= 16) writeReverseZMat4(f32, 60, vp1);
-    const vp2 = frame.cascadeVps[2];
-    if (vp2 !== undefined && vp2.length >= 16) writeReverseZMat4(f32, 76, vp2);
-    const vp3 = frame.cascadeVps[3];
-    if (vp3 !== undefined && vp3.length >= 16) writeReverseZMat4(f32, 92, vp3);
-    const shadowDist = dirShadowLight.shadowDistance ?? 50;
-    f32[108] = shadowDist; // splitPlanes[0].x
-    f32[111] = 1.0; // splitPlanes[0].w > 0.5 -> hardware comparison mode (Reverse-Z compare: 'greater')
-    f32[124] = dirCascadeCount; // cascadeCount
-    f32[125] = 0.0; // cascadeBlend
-    f32[126] = dirShadowLight.shadowBias ?? 0.0015; // depthBias (Reverse-Z: currentDepth + bias > stored)
-    f32[127] = dirShadowLight.shadowNormalBias ?? 0.02; // normalBias
-    f32[128] = 2.0; // directionalShadowFilter.x = PCF3
-    f32[129] = 0.0;
-    f32[130] = 0.0;
-    f32[131] = 1.0;
-  }
-  const spotSlots = frame.spotShadowSlots ?? [];
-  for (let t = 0; t < spotSlots.length && t < 4; t += 1) {
-    const ss = spotSlots[t];
-    const vp = ss === undefined ? undefined : frame.cascadeVps[ss.slot];
-    if (vp !== undefined && vp.length >= 16) {
-      writeReverseZMat4(f32, 132 + t * 16, vp);
-    }
-  }
+  writeFeatureViewDirectionalShadows(f32, frame);
+  writeFeatureViewSpotShadows(f32, frame);
   f32[228] = frame.camera.near ?? 0.1;
   f32[229] = frame.camera.far ?? 1000;
   f32[230] = frame.camera.viewProj[15] === 1 ? 1 : 0;
@@ -1038,6 +1035,45 @@ function buildFeatureViewUboBytes(
 }
 
 const SHADOW_CASTER_FALLBACK_BYTES = new Uint8Array(80);
+
+function resolveGroup0DepthArrayTex(
+  varName: string,
+  frame: KernelStandardPipelineFrame,
+  fallbackTex: TextureId,
+): TextureId {
+  if (!frame.hasShadowLight) return fallbackTex;
+  if (
+    matchesWgslVar(varName, 'shadowMap') &&
+    (frame.dirCascadeCount ?? 0) > 0 &&
+    frame.csmShadowTextureId !== undefined
+  ) {
+    return frame.csmShadowTextureId;
+  }
+  if (
+    matchesWgslVar(varName, 'spotShadowMap') &&
+    (frame.spotShadowSlots?.length ?? 0) > 0 &&
+    frame.spotShadowTextureId !== undefined
+  ) {
+    return frame.spotShadowTextureId;
+  }
+  return fallbackTex;
+}
+
+function resolveGroup0DepthCubeArrayTex(
+  varName: string,
+  frame: KernelStandardPipelineFrame,
+  fallbackTex: TextureId,
+): TextureId {
+  if (
+    frame.hasShadowLight &&
+    matchesWgslVar(varName, 'shadowAtlas') &&
+    (frame.pointShadows?.length ?? 0) > 0 &&
+    frame.pointShadowTextureId !== undefined
+  ) {
+    return frame.pointShadowTextureId;
+  }
+  return fallbackTex;
+}
 
 function bindViewGroup0Resources(
   b: BindingSetBuilder,
@@ -1097,46 +1133,21 @@ function bindViewGroup0Resources(
       const clusterPack = hasClusterBindings
         ? packFeatureClusterAndShadowParams(frame, registry)
         : undefined;
-      const revTargets = registry.getReverseZShadowTargets();
       for (const entry of compiledProg.group0Bindings) {
         if (entry.binding === 0 || entry.binding === 7) continue;
         if (wantsSceneDepth && entry.binding === depthSlot) continue;
         if (entry.kind === 'depth-2d-array') {
-          if (
-            matchesWgslVar(entry.varName, 'shadowMap') &&
-            frame.hasShadowLight &&
-            revTargets !== undefined
-          ) {
-            b.bindTextureView(entry.binding, revTargets.dirArrayTex, {
-              dimension: '2d-array',
-            });
-          } else if (
-            matchesWgslVar(entry.varName, 'spotShadowMap') &&
-            frame.hasShadowLight &&
-            revTargets !== undefined
-          ) {
-            b.bindTextureView(entry.binding, revTargets.spotArrayTex, {
-              dimension: '2d-array',
-            });
-          } else {
-            b.bindTextureView(entry.binding, fb.depthArrayTex, {
-              dimension: '2d-array',
-            });
-          }
+          b.bindTextureView(
+            entry.binding,
+            resolveGroup0DepthArrayTex(entry.varName, frame, fb.depthArrayTex),
+            { dimension: '2d-array' },
+          );
         } else if (entry.kind === 'depth-cube-array') {
-          if (
-            matchesWgslVar(entry.varName, 'shadowAtlas') &&
-            frame.hasShadowLight &&
-            revTargets !== undefined
-          ) {
-            b.bindTextureView(entry.binding, revTargets.pointCubeArrayTex, {
-              dimension: 'cube-array',
-            });
-          } else {
-            b.bindTextureView(entry.binding, fb.depthCubeArrayTex, {
-              dimension: 'cube-array',
-            });
-          }
+          b.bindTextureView(
+            entry.binding,
+            resolveGroup0DepthCubeArrayTex(entry.varName, frame, fb.depthCubeArrayTex),
+            { dimension: 'cube-array' },
+          );
         } else if (entry.kind === 'comparison-sampler') {
           b.bindSampler(
             entry.binding,
@@ -1846,7 +1857,7 @@ function installRasterPass(
   handles: InstalledGraphHandles,
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   targets: KernelPipelineTargets,
-  revShadowReadHandles: readonly KernelGraphTextureHandle[] = [],
+  revShadowReadHandles: readonly KernelGraphTextureRef[] = [],
 ): Result<void, KernelError> {
   const scopeKey = workScopeKey(workScope);
   const baseName = graphPassNameForScope(featureId, workScope, pass.name);
@@ -2067,149 +2078,20 @@ function featureUsesShadowSampling(registry: FeatureBridgeResourceRegistry): boo
   return false;
 }
 
-function installReverseZShadowBridgePasses(
-  featureId: string,
+function collectTypedShadowReadHandles(
   registry: FeatureBridgeResourceRegistry,
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   targets: KernelPipelineTargets,
-): Result<readonly KernelGraphTextureHandle[], KernelError> {
-  if (targets.shadowMap === undefined || !featureUsesShadowSampling(registry)) {
-    return ok([]);
-  }
-  const fb = registry.ensureViewAtmosphereFallbacks();
-  if (fb === undefined) return ok([]);
-  const srcShadowView = builder.view(targets.shadowMap, { aspect: 'depth-only' });
-  const dirHandleRes = builder.importTexture(
-    `${featureId}.shadow-bridge.dir-revz`,
-    { format: 'depth32float', arrayLayerCount: 4 },
-    (frame) =>
-      (registry.ensureReverseZShadowTargets(frame.shadowTileDim)?.dirArrayTex ??
-        fb.depthArrayTex) as TextureOrTempId,
-  );
-  if (!dirHandleRes.ok) return dirHandleRes;
-  const ptHandleRes = builder.importTexture(
-    `${featureId}.shadow-bridge.point-revz`,
-    { format: 'depth32float', arrayLayerCount: 24 },
-    (frame) =>
-      (registry.ensureReverseZShadowTargets(frame.shadowTileDim)?.pointCubeArrayTex ??
-        fb.depthCubeArrayTex) as TextureOrTempId,
-  );
-  if (!ptHandleRes.ok) return ptHandleRes;
-  const spHandleRes = builder.importTexture(
-    `${featureId}.shadow-bridge.spot-revz`,
-    { format: 'depth32float', arrayLayerCount: 4 },
-    (frame) =>
-      (registry.ensureReverseZShadowTargets(frame.shadowTileDim)?.spotArrayTex ??
-        fb.depthArrayTex) as TextureOrTempId,
-  );
-  if (!spHandleRes.ok) return spHandleRes;
-  const dummyHandleRes = builder.importTexture(
-    `${featureId}.shadow-bridge.dummy-color`,
-    { format: 'r8unorm' },
-    (frame) =>
-      (registry.ensureReverseZShadowTargets(frame.shadowTileDim)?.dummyColorTex ??
-        fb.dummyR8Tex) as TextureOrTempId,
-  );
-  if (!dummyHandleRes.ok) return dummyHandleRes;
-
-  const addExtractPass = (
-    name: string,
-    dstHandle: KernelGraphTextureHandle,
-    dstLayer: number,
-    when: (frame: KernelStandardPipelineFrame) => boolean,
-    slotForFrame: (frame: KernelStandardPipelineFrame) => number,
-    flipMode: 0 | 1 | 2,
-  ): Result<void, KernelError> => {
-    let bgId = 0 as BindingSetId;
-    const paramsF32 = new Float32Array(4);
-    const paramsBytes = new Uint8Array(paramsF32.buffer);
-    return builder.addRasterPass(name, {
-      when,
-      reads: [srcShadowView],
-      colorAttachments: [
-        {
-          target: dummyHandleRes.value,
-          loadOp: 'clear',
-          storeOp: 'discard',
-          clearColor: [0, 0, 0, 0],
-        },
-      ],
-      depthAttachment: {
-        target: builder.view(dstHandle, { baseArrayLayer: dstLayer }),
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearDepth: 0.0,
-      },
-      prepare(frame, res) {
-        const slot = slotForFrame(frame);
-        const cols = Math.max(1, frame.shadowAtlasCols);
-        const tileDim = Math.max(1, frame.shadowTileDim);
-        const col = slot % cols;
-        const row = Math.floor(slot / cols);
-        paramsF32[0] = col * tileDim;
-        paramsF32[1] = row * tileDim;
-        paramsF32[2] = tileDim;
-        paramsF32[3] = flipMode;
-        const u = res.writeUniform(paramsBytes);
-        const b = res.beginBindingSet();
-        res.bindTexture(b, 0, srcShadowView);
-        b.bindUniformSlice(1, u.offset, u.length);
-        bgId = b.finish();
-      },
-      encode(passEncoder) {
-        passEncoder.setShaderPipeline(fb.shadowExtractShader, 0, 2, 0);
-        passEncoder.setBindGroup(0, bgId);
-        passEncoder.draw(3, 1, 0, 0);
-      },
-    });
-  };
-
-  for (let c = 0; c < 4; c += 1) {
-    const r = addExtractPass(
-      `${featureId}.shadow-bridge.dir.${c}`,
-      dirHandleRes.value,
-      c,
-      (frame) =>
-        frame.hasShadowLight &&
-        frame.cachedShadowTextureId !== undefined &&
-        (frame.dirCascadeCount ?? 0) > c,
-      () => c,
-      0,
-    );
-    if (!r.ok) return r;
-  }
-  for (let p = 0; p < 4; p += 1) {
-    for (let f = 0; f < 6; f += 1) {
-      const flipMode: 0 | 1 | 2 = f === 2 || f === 3 ? 2 : 1;
-      const r = addExtractPass(
-        `${featureId}.shadow-bridge.point.${p}.${f}`,
-        ptHandleRes.value,
-        p * 6 + f,
-        (frame) =>
-          frame.hasShadowLight &&
-          frame.cachedShadowTextureId !== undefined &&
-          (frame.pointShadows?.length ?? 0) > p,
-        (frame) => (frame.pointShadows?.[p]?.baseSlot ?? 0) + f,
-        flipMode,
-      );
-      if (!r.ok) return r;
-    }
-  }
-  for (let t = 0; t < 4; t += 1) {
-    const r = addExtractPass(
-      `${featureId}.shadow-bridge.spot.${t}`,
-      spHandleRes.value,
-      t,
-      (frame) =>
-        frame.hasShadowLight &&
-        frame.cachedShadowTextureId !== undefined &&
-        (frame.spotShadowSlots?.length ?? 0) > t,
-      (frame) => frame.spotShadowSlots?.[t]?.slot ?? 0,
-      0,
-    );
-    if (!r.ok) return r;
-  }
-  return ok([dirHandleRes.value, ptHandleRes.value, spHandleRes.value]);
+): readonly KernelGraphTextureRef[] {
+  if (!featureUsesShadowSampling(registry)) return [];
+  const out: KernelGraphTextureRef[] = [];
+  const csm = targets.extras?.['csm-shadow-map'] ?? targets.shadowMap;
+  if (csm !== undefined) out.push(builder.view(csm, { aspect: 'depth-only' }));
+  const spot = targets.extras?.['spot-shadow-map'];
+  if (spot !== undefined) out.push(builder.view(spot, { aspect: 'depth-only' }));
+  const point = targets.extras?.['point-shadow-map'];
+  if (point !== undefined) out.push(builder.view(point, { aspect: 'depth-only' }));
+  return out;
 }
 
 export function planHasShadowCasters(live: LiveGeneralPlanState): boolean {
@@ -2387,17 +2269,10 @@ export function installPreShadowFeatureWork(
   return ok(undefined);
 }
 
-export function installShadowCasterFeatureWork(
-  featureId: string,
+function collectShadowCasterBufferReads(
   live: LiveGeneralPlanState,
-  registry: FeatureBridgeResourceRegistry,
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  targets: KernelPipelineTargets,
-): Result<void, KernelError> {
-  if (!planHasShadowCasters(live) || targets.shadowMap === undefined) return ok(undefined);
-  const handles = live.sharedPreShadowHandles;
-  if (handles === undefined) return ok(undefined);
-
+  handles: InstalledGraphHandles,
+): readonly KernelGraphBufferHandle[] | undefined {
   const bufReads = new Set<KernelGraphBufferHandle>();
   for (const work of live.works) {
     const scopeKey = workScopeKey(work.scope);
@@ -2419,73 +2294,228 @@ export function installShadowCasterFeatureWork(
       }
     }
   }
+  return bufReads.size > 0 ? [...bufReads] : undefined;
+}
 
-  const slotGroup0: BindingSetId[] = [];
+function encodeLiveShadowCasterDraws(
+  passEncoder: KernelGraphRasterEncoder,
+  live: LiveGeneralPlanState,
+  registry: FeatureBridgeResourceRegistry,
+  bg0: BindingSetId,
+): void {
+  for (const work of live.works) {
+    if (!isPassScopeActive(live, work.scope)) continue;
+    const scopeKey = workScopeKey(work.scope);
+    for (const pass of work.passes) {
+      if (pass.kind !== 'shadow-caster' || pass.enabled === false) continue;
+      for (const draw of pass.draws) {
+        if (draw.enabled === false) continue;
+        const prog = registry.resolveGraphicsProgram(draw.program, scopeKey);
+        if (prog === undefined) continue;
+        passEncoder.setShaderPipeline(prog.shaderId, 0, 2, 0);
+        passEncoder.setBindGroup(0, bg0);
+        bindDrawGeometryBuffers(passEncoder, draw, registry, scopeKey);
+        issueDrawCommand(passEncoder, draw.draw, registry, scopeKey);
+      }
+    }
+  }
+}
+
+interface ShadowCasterLayerSpec {
+  readonly passName: string;
+  readonly targetTexture: KernelGraphTextureHandle;
+  readonly layerIndex: number;
+  readonly isSpot: boolean;
+  readonly clampNear: boolean;
+  readonly bufferReads: readonly KernelGraphBufferHandle[] | undefined;
+  readonly isActive: (frame: KernelStandardPipelineFrame) => boolean;
+  readonly resolveVp: (frame: KernelStandardPipelineFrame) => Float32Array | undefined;
+}
+
+function addTypedShadowCasterLayerPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  live: LiveGeneralPlanState,
+  registry: FeatureBridgeResourceRegistry,
+  spec: ShadowCasterLayerSpec,
+): Result<void, KernelError> {
   const viewF32 = new Float32Array(352);
   const viewBytes = new Uint8Array(viewF32.buffer);
-  return builder.addRasterPass(`${featureId}.shadow-caster`, {
+  const scBytes = new Uint8Array(80);
+  const scU32 = new Uint32Array(scBytes.buffer);
+  const scF32 = new Float32Array(scBytes.buffer);
+  const layerView = builder.view(spec.targetTexture, {
+    baseArrayLayer: spec.layerIndex,
+    aspect: 'depth-only',
+  });
+  let layerBg0: BindingSetId | undefined;
+  return builder.addRasterPass(spec.passName, {
     when: (frame) =>
-      frame.hasShadowLight &&
-      frame.cachedShadowTextureId !== undefined &&
-      hasEnabledShadowCasterPass(live),
+      frame.hasShadowLight && spec.isActive(frame) && hasEnabledShadowCasterPass(live),
     colorAttachments: [],
     depthAttachment: {
-      target: targets.shadowMap,
+      target: layerView,
       loadOp: 'load',
       storeOp: 'store',
     },
-    ...(bufReads.size > 0 ? { bufferReads: [...bufReads] } : {}),
+    ...(spec.bufferReads === undefined ? {} : { bufferReads: spec.bufferReads }),
     prepare(frame, res) {
-      slotGroup0.length = 0;
-      const slotCount = Math.max(1, frame.cascadeCount);
-      for (let s = 0; s < slotCount; s += 1) {
-        viewF32.fill(0);
-        const vp = frame.cascadeVps[s];
-        if (vp !== undefined && vp.length >= 16) {
-          viewF32.set(vp, 28);
-        }
-        const vSlice = res.writeUniform(viewBytes);
-        const scSlice = res.writeUniform(SHADOW_CASTER_FALLBACK_BYTES);
-        const b = res.beginBindingSet();
-        b.bindUniformSlice(0, vSlice.offset, vSlice.length);
-        b.bindUniformSlice(7, scSlice.offset, scSlice.length);
-        slotGroup0.push(b.finish());
+      viewF32.fill(0);
+      scBytes.fill(0);
+      const vp = spec.resolveVp(frame);
+      if (vp !== undefined && vp.length >= 16) {
+        const vp16 = vp.subarray(0, 16);
+        viewF32.set(vp16, 28);
+        if (spec.isSpot) scF32.set(vp16, 4);
       }
+      viewF32[111] = 1.0;
+      scU32[1] = spec.isSpot ? 1 : 0;
+      scU32[2] = spec.clampNear ? 1 : 0;
+      const vSlice = res.writeUniform(viewBytes);
+      const scSlice = res.writeUniform(scBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, vSlice.offset, vSlice.length);
+      b.bindUniformSlice(7, scSlice.offset, scSlice.length);
+      layerBg0 = b.finish();
     },
-    encode(passEncoder, frame) {
-      const slotCount = Math.min(slotGroup0.length, Math.max(1, frame.cascadeCount));
-      const cols = Math.max(1, frame.shadowAtlasCols);
-      const rows = Math.max(1, frame.shadowAtlasRows);
-      const isTiled = cols > 1 || rows > 1;
-      const tileDim = Math.max(1, frame.shadowTileDim);
-      for (let s = 0; s < slotCount; s += 1) {
-        const bg0 = slotGroup0[s];
-        if (bg0 === undefined) continue;
-        if (isTiled) {
-          const tx = (s % cols) * tileDim;
-          const ty = Math.floor(s / cols) * tileDim;
-          passEncoder.setViewport(tx, ty, tileDim, tileDim, 0, 1);
-          passEncoder.setScissor(tx, ty, tileDim, tileDim);
-        }
-        for (const work of live.works) {
-          if (!isPassScopeActive(live, work.scope)) continue;
-          const scopeKey = workScopeKey(work.scope);
-          for (const pass of work.passes) {
-            if (pass.kind !== 'shadow-caster' || pass.enabled === false) continue;
-            for (const draw of pass.draws) {
-              if (draw.enabled === false) continue;
-              const prog = registry.resolveGraphicsProgram(draw.program, scopeKey);
-              if (prog === undefined) continue;
-              passEncoder.setShaderPipeline(prog.shaderId, 0, 2, 0);
-              passEncoder.setBindGroup(0, bg0);
-              bindDrawGeometryBuffers(passEncoder, draw, registry, scopeKey);
-              issueDrawCommand(passEncoder, draw.draw, registry, scopeKey);
-            }
-          }
-        }
-      }
+    encode(passEncoder) {
+      if (layerBg0 !== undefined)
+        encodeLiveShadowCasterDraws(passEncoder, live, registry, layerBg0);
     },
   });
+}
+
+function countIndexedShadowExtraLayers(
+  extras: Readonly<Record<string, KernelGraphTextureHandle>> | undefined,
+  prefix: string,
+  target: KernelGraphTextureHandle,
+): number {
+  let count = 0;
+  while (extras?.[`${prefix}-${count}`] === target) count += 1;
+  return count;
+}
+
+function resolveSpotShadowLayerVp(
+  frame: KernelStandardPipelineFrame,
+  idx: number,
+): Float32Array | undefined {
+  const slot = frame.spotShadowSlots?.[idx]?.slot;
+  return frame.spotShadowVps?.[idx] ?? (slot === undefined ? undefined : frame.cascadeVps[slot]);
+}
+
+function resolvePointShadowLayerVp(
+  frame: KernelStandardPipelineFrame,
+  idx: number,
+  cubeIdx: number,
+  faceIdx: number,
+): Float32Array | undefined {
+  const baseSlot = frame.pointShadows?.[cubeIdx]?.baseSlot;
+  return (
+    frame.pointShadowVps?.[idx] ??
+    (baseSlot === undefined ? undefined : frame.cascadeVps[baseSlot + faceIdx])
+  );
+}
+
+function installCsmShadowCasterPasses(
+  featureId: string,
+  csmTarget: KernelGraphTextureHandle,
+  csmLayers: number,
+  bufferReads: readonly KernelGraphBufferHandle[] | undefined,
+  live: LiveGeneralPlanState,
+  registry: FeatureBridgeResourceRegistry,
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+): Result<void, KernelError> {
+  for (let idx = 0; idx < csmLayers; idx += 1) {
+    const passName = idx === 0 ? `${featureId}.shadow-caster` : `${featureId}.shadow-caster-${idx}`;
+    const res = addTypedShadowCasterLayerPass(builder, live, registry, {
+      passName,
+      targetTexture: csmTarget,
+      layerIndex: idx,
+      isSpot: false,
+      clampNear: true,
+      bufferReads,
+      isActive: (frame) =>
+        (frame.csmShadowTextureId !== undefined || frame.cachedShadowTextureId !== undefined) &&
+        idx < (frame.dirCascadeCount ?? frame.cascadeCount),
+      resolveVp: (frame) => frame.csmShadowVps?.[idx] ?? frame.cascadeVps[idx],
+    });
+    if (!res.ok) return res;
+  }
+  return ok(undefined);
+}
+
+export function installShadowCasterFeatureWork(
+  featureId: string,
+  live: LiveGeneralPlanState,
+  registry: FeatureBridgeResourceRegistry,
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  targets: KernelPipelineTargets,
+): Result<void, KernelError> {
+  const csmTarget = targets.extras?.['csm-shadow-map'] ?? targets.shadowMap;
+  const spotTarget = targets.extras?.['spot-shadow-map'];
+  const pointTarget = targets.extras?.['point-shadow-map'];
+  const handles = live.sharedPreShadowHandles;
+  if (!planHasShadowCasters(live) || handles === undefined) return ok(undefined);
+  if (csmTarget === undefined && spotTarget === undefined && pointTarget === undefined) {
+    return ok(undefined);
+  }
+  const bufferReads = collectShadowCasterBufferReads(live, handles);
+  if (csmTarget !== undefined) {
+    const res = installCsmShadowCasterPasses(
+      featureId,
+      csmTarget,
+      Math.max(1, targets.shadowMapArrayLayers ?? 1),
+      bufferReads,
+      live,
+      registry,
+      builder,
+    );
+    if (!res.ok) return res;
+  }
+  if (spotTarget !== undefined) {
+    const spotLayers = countIndexedShadowExtraLayers(
+      targets.extras,
+      'spot-shadow-layer',
+      spotTarget,
+    );
+    for (let idx = 0; idx < spotLayers; idx += 1) {
+      const res = addTypedShadowCasterLayerPass(builder, live, registry, {
+        passName: `${featureId}.shadow-caster.spot-${idx}`,
+        targetTexture: spotTarget,
+        layerIndex: idx,
+        isSpot: true,
+        clampNear: false,
+        bufferReads,
+        isActive: (frame) =>
+          frame.spotShadowTextureId !== undefined && idx < (frame.spotShadowSlots?.length ?? 0),
+        resolveVp: (frame) => resolveSpotShadowLayerVp(frame, idx),
+      });
+      if (!res.ok) return res;
+    }
+  }
+  if (pointTarget !== undefined) {
+    const pointLayers = countIndexedShadowExtraLayers(
+      targets.extras,
+      'point-shadow-layer',
+      pointTarget,
+    );
+    for (let idx = 0; idx < pointLayers; idx += 1) {
+      const cubeIdx = Math.floor(idx / 6);
+      const faceIdx = idx % 6;
+      const res = addTypedShadowCasterLayerPass(builder, live, registry, {
+        passName: `${featureId}.shadow-caster.point-${idx}`,
+        targetTexture: pointTarget,
+        layerIndex: idx,
+        isSpot: false,
+        clampNear: false,
+        bufferReads,
+        isActive: (frame) =>
+          frame.pointShadowTextureId !== undefined && cubeIdx < (frame.pointShadows?.length ?? 0),
+        resolveVp: (frame) => resolvePointShadowLayerVp(frame, idx, cubeIdx, faceIdx),
+      });
+      if (!res.ok) return res;
+    }
+  }
+  return ok(undefined);
 }
 
 export function installGeneralFeatureWork(
@@ -2507,9 +2537,7 @@ export function installGeneralFeatureWork(
     handles = handlesRes.value;
   }
 
-  const revShadowRes = installReverseZShadowBridgePasses(featureId, registry, builder, targets);
-  if (!revShadowRes.ok) return revShadowRes;
-  const revShadowReadHandles = revShadowRes.value;
+  const revShadowReadHandles = collectTypedShadowReadHandles(registry, builder, targets);
 
   if (!preInstalled) {
     const installedSdf = new Set<string>();

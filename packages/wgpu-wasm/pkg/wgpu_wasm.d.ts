@@ -174,7 +174,17 @@ export class WasmWgpuRenderKernel {
      */
     set_external_texture(id: number, external: any): void;
     /**
-     * Uploads the 80-byte forward screen-shadow skylight uniform buffer.
+     * Binds the active 2D environment prefilter texture for `LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW`;
+     * id 0 clears the explicit override.
+     */
+    set_forward_screen_prefilter(tex_id: number): void;
+    /**
+     * Uploads the 112-byte L2 `SkyShPolynomial` uniform for `LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW`.
+     */
+    set_forward_screen_sky_sh(bytes: Uint8Array): void;
+    /**
+     * Uploads the 80-byte forward screen-shadow skylight uniform buffer (plus optional trailing
+     * 112-byte `SkyShPolynomial` payload when `bytes.len() > 80`).
      */
     set_forward_screen_skylight(bytes: Uint8Array): void;
     /**
@@ -211,9 +221,28 @@ export class WasmWgpuRenderKernel {
      */
     set_scene_light_modifiers(ies: number, cookie: number, sampler: number, info: number): void;
     /**
+     * Binds the Heitz 64x64 `rgba16float` LTC LUT textures (`@binding(24)` Lambert, `@binding(25)` GGX);
+     * id 0 restores the 1x1 identity fallback.
+     */
+    set_scene_ltc_textures(lambert_tex_id: number, ggx_tex_id: number): void;
+    /**
      * Creates or frees the buffers behind occluded draws.
      */
     set_scene_occlusion_draws_enabled(enabled: boolean): void;
+    /**
+     * Binds the inline planar reflection HDR texture (`@binding(26)`) and 112-byte
+     * `PlanarReflectionUniform` UBO (`@binding(27)`); id 0 restores disabled black fallbacks.
+     */
+    set_scene_planar_reflection(reflection_tex_id: number, uniform_buf_id: number): void;
+    /**
+     * Binds the 3 typed shadow arrays (`@binding(2)` CSM `2d-array`, `@binding(22)` Spot `2d-array`,
+     * `@binding(23)` Point `cube-array`); id 0 restores the Reverse-Z `0.0` fallback.
+     */
+    set_scene_shadow_arrays(csm_tex_id: number, spot_tex_id: number, point_tex_id: number): void;
+    /**
+     * Phase-1 compatibility wrapper forwarding single CSM shadow map binding to `set_scene_shadow_arrays`.
+     */
+    set_scene_shadow_map(tex_id: number): void;
     set_skin_joints(slot_offset: number, joint_matrices: Float32Array): void;
     /**
      * Presents the owned surface in Display P3 (`true`) or sRGB. Returns whether the surface
@@ -231,15 +260,23 @@ export class WasmWgpuRenderKernel {
     submit_frame_words(word_len: number, uniform_data: Uint8Array): number;
     submitted_bitmap_len(): number;
     submitted_bitmap_ptr(): number;
+    supports_compute(): boolean;
+    supports_cube_array_depth(): boolean;
     supports_depth32float_stencil8(): boolean;
     supports_extended_lighting(): boolean;
+    supports_float16_filterable(): boolean;
+    supports_forward_extras(): boolean;
     supports_hzb_occlusion(): boolean;
     supports_indirect_first_instance(): boolean;
     /**
      * Whether the device can run occluded draws (indirect draws with a first instance).
      */
     supports_occlusion_draws(): boolean;
+    supports_r16float_renderable(): boolean;
     supports_rg11b10ufloat_renderable(): boolean;
+    supports_rg16float_renderable(): boolean;
+    supports_rgba16float_renderable(): boolean;
+    supports_rgba32float_renderable(): boolean;
     supports_scene_4bgl(): boolean;
     surface_format(): string | undefined;
     /**
@@ -433,6 +470,8 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_scene_row_to_object_id_ptr: (a: number) => number;
     readonly wasmwgpurenderkernel_set_capture_resolved: (a: number, b: number) => void;
     readonly wasmwgpurenderkernel_set_external_texture: (a: number, b: number, c: any) => [number, number];
+    readonly wasmwgpurenderkernel_set_forward_screen_prefilter: (a: number, b: number) => void;
+    readonly wasmwgpurenderkernel_set_forward_screen_sky_sh: (a: number, b: number, c: number) => void;
     readonly wasmwgpurenderkernel_set_forward_screen_skylight: (a: number, b: number, c: number) => void;
     readonly wasmwgpurenderkernel_set_host_surface_texture: (a: number, b: any) => [number, number];
     readonly wasmwgpurenderkernel_set_mesh_external_vertex_buffer: (a: number, b: number, c: number) => [number, number];
@@ -444,19 +483,31 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_set_scene_cloud_shadow: (a: number, b: number) => void;
     readonly wasmwgpurenderkernel_set_scene_light_function_atlas: (a: number, b: number, c: number) => void;
     readonly wasmwgpurenderkernel_set_scene_light_modifiers: (a: number, b: number, c: number, d: number, e: number) => void;
+    readonly wasmwgpurenderkernel_set_scene_ltc_textures: (a: number, b: number, c: number) => void;
     readonly wasmwgpurenderkernel_set_scene_occlusion_draws_enabled: (a: number, b: number) => void;
+    readonly wasmwgpurenderkernel_set_scene_planar_reflection: (a: number, b: number, c: number) => void;
+    readonly wasmwgpurenderkernel_set_scene_shadow_arrays: (a: number, b: number, c: number, d: number) => void;
+    readonly wasmwgpurenderkernel_set_scene_shadow_map: (a: number, b: number) => void;
     readonly wasmwgpurenderkernel_set_skin_joints: (a: number, b: number, c: number, d: number) => [number, number];
     readonly wasmwgpurenderkernel_set_surface_display_p3: (a: number, b: number) => [number, number, number];
     readonly wasmwgpurenderkernel_set_visible_surface_two_phase: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number) => void;
     readonly wasmwgpurenderkernel_submit_frame_words: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly wasmwgpurenderkernel_submitted_bitmap_len: (a: number) => number;
     readonly wasmwgpurenderkernel_submitted_bitmap_ptr: (a: number) => number;
+    readonly wasmwgpurenderkernel_supports_compute: (a: number) => number;
+    readonly wasmwgpurenderkernel_supports_cube_array_depth: (a: number) => number;
     readonly wasmwgpurenderkernel_supports_depth32float_stencil8: (a: number) => number;
     readonly wasmwgpurenderkernel_supports_extended_lighting: (a: number) => number;
+    readonly wasmwgpurenderkernel_supports_float16_filterable: (a: number) => number;
+    readonly wasmwgpurenderkernel_supports_forward_extras: (a: number) => number;
     readonly wasmwgpurenderkernel_supports_hzb_occlusion: (a: number) => number;
     readonly wasmwgpurenderkernel_supports_indirect_first_instance: (a: number) => number;
     readonly wasmwgpurenderkernel_supports_occlusion_draws: (a: number) => number;
+    readonly wasmwgpurenderkernel_supports_r16float_renderable: (a: number) => number;
     readonly wasmwgpurenderkernel_supports_rg11b10ufloat_renderable: (a: number) => number;
+    readonly wasmwgpurenderkernel_supports_rg16float_renderable: (a: number) => number;
+    readonly wasmwgpurenderkernel_supports_rgba16float_renderable: (a: number) => number;
+    readonly wasmwgpurenderkernel_supports_rgba32float_renderable: (a: number) => number;
     readonly wasmwgpurenderkernel_supports_scene_4bgl: (a: number) => number;
     readonly wasmwgpurenderkernel_surface_format: (a: number) => [number, number];
     readonly wasmwgpurenderkernel_take_device_error: (a: number) => [number, number];
@@ -473,13 +524,13 @@ export interface InitOutput {
     readonly wasmwgpurenderkernel_write_buffer: (a: number, b: number, c: number, d: number, e: number) => [number, number];
     readonly wasmwgpurenderkernel_write_texture_layer: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
     readonly wasmwgpurenderkernel_write_texture_region: (a: number, b: number, c: number, d: number, e: number, f: number, g: number, h: number, i: number, j: number, k: number, l: number, m: number) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h0834ea8620185391: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h0834ea8620185391_132: (a: number, b: number, c: any) => [number, number];
+    readonly wasm_bindgen__convert__closures_____invoke__h0834ea8620185391_133: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h1312d179d1d9248b: (a: number, b: number, c: any, d: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h4bffadade77c80c6: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h4bffadade77c80c6_118: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h4bffadade77c80c6_119: (a: number, b: number, c: any) => [number, number];
     readonly wasm_bindgen__convert__closures_____invoke__h9a8e4b1067196a8b: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h22c87099631b47e6: (a: number, b: number, c: any) => void;
-    readonly wasm_bindgen__convert__closures_____invoke__h22c87099631b47e6_117: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h7dc7bd7b277e1b7e: (a: number, b: number, c: any) => void;
+    readonly wasm_bindgen__convert__closures_____invoke__h7dc7bd7b277e1b7e_131: (a: number, b: number, c: any) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_exn_store: (a: number) => void;

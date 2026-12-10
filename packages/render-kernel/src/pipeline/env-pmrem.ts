@@ -1,5 +1,10 @@
-// Physically based GGX specular PMREM + cosine-weighted Lambertian diffuse irradiance
-// cubemap prefilter for KernelStandardSceneRenderer.
+// Offline / initial equirect CPU fallback for GGX specular PMREM + cosine-weighted Lambertian
+// diffuse irradiance cubemap prefiltering on `KernelStandardSceneRenderer`.
+//
+// Live CubeCamera and ReflectionProbe captures use 100% GPU raster progressive PMREM in
+// `@forgeax/engine-render` (`ibl/pmrem.ts` + `reflection/pmrem-array.ts`) with zero CPU readback.
+// This CPU prefilter is retained strictly for offline/initial equirect fallback when
+// `!rgba16floatRenderable` or no GPU kernel is available.
 //
 // Produces a packed multi-mip RGBA16F cubemap (mip-outer, 6 WebGPU faces inner:
 // +X, -X, +Y, -Y, +Z, -Z) ready for `KernelAssetApi.createTexture`:
@@ -9,6 +14,23 @@
 //   - mip (specMaxMip + 1) = irrMip: solid-angle-weighted cosine diffuse irradiance
 //     E(N) / pi integrated over a band-limited cubemap mip (16x16 per face) so HDR
 //     sun discs never alias into speckles.
+
+/** Minimum logical width unit for CubeUV PMREM atlases (`width = 3 * max(cubeSize, 112)`). */
+export const PMREM_CUBE_UV_MIN_WIDTH_UNIT = 112;
+/** Default progressive GPU PMREM convolution cadence (2 cubemap faces per frame step). */
+export const PMREM_DEFAULT_FACES_PER_STEP = 2;
+
+/** Returns the canonical CubeUV PMREM atlas dimensions matching `ibl-pmrem.wgsl`. */
+export function pmremCubeUvExtent(cubeSize: number): {
+  readonly width: number;
+  readonly height: number;
+} {
+  const safeSize = Math.max(16, Math.floor(cubeSize));
+  return {
+    width: 3 * Math.max(safeSize, PMREM_CUBE_UV_MIN_WIDTH_UNIT),
+    height: 4 * safeSize,
+  };
+}
 
 const PI = Math.PI;
 const TWO_PI = Math.PI * 2;

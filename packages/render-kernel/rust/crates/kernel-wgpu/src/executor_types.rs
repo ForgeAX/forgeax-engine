@@ -186,7 +186,10 @@ pub(crate) struct NativeMesh {
     pub(crate) vb: wgpu::Buffer,
     pub(crate) ib: Option<wgpu::Buffer>,
     pub(crate) vertex_count: u32,
+    /// Stride in bytes between consecutive vertex positions in `vb` (Stream 0 stride when split-stream).
     pub(crate) vertex_stride: u64,
+    /// Original total vertex bytes per vertex across all streams (`vb_bytes / vertex_count`).
+    pub(crate) raw_vertex_stride: u64,
     pub(crate) index_count: u32,
     pub(crate) is_uint32_index: bool,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -203,6 +206,7 @@ pub(crate) struct NativeTex {
     pub(crate) texture: wgpu::Texture,
     pub(crate) view: wgpu::TextureView,
     pub(super) cube_view: Option<wgpu::TextureView>,
+    pub(super) cube_array_view: Option<wgpu::TextureView>,
     pub(super) array_view: Option<wgpu::TextureView>,
     pub(super) width: u32,
     pub(super) height: u32,
@@ -442,7 +446,11 @@ pub(super) fn parse_front_face(name: Option<&str>) -> wgpu::FrontFace {
     }
 }
 
-pub(super) fn decode_binding_subresource_view(tex: &NativeTex, packed: u32) -> Option<wgpu::TextureView> {
+pub(super) fn decode_binding_subresource_view(
+    tex: &NativeTex,
+    packed: u32,
+    supports_cube_array_depth: bool,
+) -> Option<wgpu::TextureView> {
     const BINDING_TEX_CUBE_VIEW_FLAG: u32 = 1 << 31;
     let raw_aspect_code = (packed >> 28) & 0x3;
     let depth_aspect_if_stencil = if tex.format.has_stencil_aspect() {
@@ -455,21 +463,36 @@ pub(super) fn decode_binding_subresource_view(tex: &NativeTex, packed: u32) -> O
         && tex.width == tex.height
     {
         if raw_aspect_code == 3 {
-            let cube_layers = tex
-                .array_layer_count
-                .saturating_sub(tex.array_layer_count % 6)
-                .max(6);
-            return Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
-                label: Some("kernel.cube-array-view"),
-                format: None,
-                dimension: Some(wgpu::TextureViewDimension::CubeArray),
-                usage: None,
-                aspect: depth_aspect_if_stencil,
-                base_mip_level: 0,
-                mip_level_count: Some(tex.mip_level_count),
-                base_array_layer: 0,
-                array_layer_count: Some(cube_layers),
-            }));
+            if supports_cube_array_depth {
+                let cube_layers = tex
+                    .array_layer_count
+                    .saturating_sub(tex.array_layer_count % 6)
+                    .max(6);
+                return Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("kernel.cube-array-view"),
+                    format: None,
+                    dimension: Some(wgpu::TextureViewDimension::CubeArray),
+                    usage: None,
+                    aspect: depth_aspect_if_stencil,
+                    base_mip_level: 0,
+                    mip_level_count: Some(tex.mip_level_count),
+                    base_array_layer: 0,
+                    array_layer_count: Some(cube_layers),
+                }));
+            }
+            if tex.array_layer_count > 6 {
+                return Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
+                    label: Some("kernel.cube-array-fallback-d2array-view"),
+                    format: None,
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    usage: None,
+                    aspect: depth_aspect_if_stencil,
+                    base_mip_level: 0,
+                    mip_level_count: Some(tex.mip_level_count),
+                    base_array_layer: 0,
+                    array_layer_count: Some(tex.array_layer_count),
+                }));
+            }
         }
         return Some(tex.texture.create_view(&wgpu::TextureViewDescriptor {
             label: Some("kernel.cube-view"),

@@ -667,3 +667,12 @@ export function packKernelSkinnedMeshChannels(
     skinWeights,
   );
 }
+
+export function hasPositiveLightRadiance(lt: {
+  readonly intensity: number;
+  readonly color: readonly [number, number, number];
+}): boolean {
+  return (
+    lt.intensity > 0 && ((lt.color[0] ?? 0) > 0 || (lt.color[1] ?? 0) > 0 || (lt.color[2] ?? 0) > 0)
+  );
+}

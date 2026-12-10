@@ -610,6 +610,22 @@ impl NativeRenderKernelHandle {
     }
 
     #[napi(catch_unwind)]
+    pub fn upload_visible_surface_data(
+        &self,
+        visible_surface_rows: napi::bindgen_prelude::Uint32Array,
+        prev_objects_bytes: Uint8Array,
+        temporal_view_bytes: Uint8Array,
+    ) -> Result<()> {
+        self.rt()?
+            .upload_visible_surface_data(
+                visible_surface_rows.as_ref().to_vec(),
+                prev_objects_bytes.as_ref().to_vec(),
+                temporal_view_bytes.as_ref().to_vec(),
+            )
+            .map_err(map_err)
+    }
+
+    #[napi(catch_unwind)]
     pub fn supports_scene_4bgl(&self) -> Result<bool> {
         self.rt()?.supports_scene_4bgl().map_err(map_err)
     }

@@ -139,7 +139,8 @@ describe('CapsuleShadowTileBinner', () => {
     storageFeat.trim();
     storageFeat.dispose();
     expect(destroyedBuffers.length).toBe(2);
-    expect(destroyedShaders.length).toBe(2);
+    // 4x MSAA depth shader is strictly lazy (R1-P0-5), so only the 1x shader is registered/destroyed at init.
+    expect(destroyedShaders.length).toBe(1);
 
     const fallbackFeat = createCapsuleShadowKernelFeature(assets, {
       useUniformFallback: true,
@@ -147,6 +148,6 @@ describe('CapsuleShadowTileBinner', () => {
     fallbackFeat.trim();
     fallbackFeat.dispose();
     expect(destroyedBuffers.length).toBe(2);
-    expect(destroyedShaders.length).toBe(3);
+    expect(destroyedShaders.length).toBe(2);
   });
 });

@@ -7,6 +7,7 @@ import { World } from '@forgeax/engine-ecs';
 import {
   AmbientOcclusion,
   Camera,
+  DEFAULT_STANDARD_PROFILE,
   type FramebufferSnapshotTicket,
   type FrameDomainObservation,
   type FrameReceipt,
@@ -281,8 +282,10 @@ export const CAPTURABLE_COMPAT_GRAPH_TEXTURES: ReadonlySet<string> = new Set([
   'standard-gbuffer-normal-packed',
   'standard-gbuf-normal',
   'standard-grade-output',
+  'standard-ldr-linear',
   'standard-ldr-color',
   'standard-encoded-ldr',
+  'post-scene-color-half',
 ]);
 
 export interface InternalBuilderTextureDecl {
@@ -509,236 +512,330 @@ export function worldHasActiveSkylightEquirect(world: World | undefined): boolea
   return found;
 }
 
-const BLOOM_COMPAT_PASS_NAMES: readonly string[] = Object.freeze([
-  'bloom-prefilter',
-  'bloom-downsample',
-  'bloom-horizontal-4',
-  'bloom-vertical-4',
-  'bloom-horizontal-3',
-  'bloom-vertical-3',
-  'bloom-horizontal-2',
-  'bloom-vertical-2',
-  'bloom-horizontal-1',
-  'bloom-vertical-1',
-  'bloom-horizontal-0',
-  'bloom-vertical-0',
-]);
-
-export const BLOOM_COMPAT_PASS_NAME_MAP: Readonly<Record<string, string>> = Object.freeze({
-  'standard-bloom-extract': 'bloom-prefilter',
-  'standard-bloom-blur-h0': 'bloom-horizontal-0',
-  'standard-bloom-blur-v0': 'bloom-vertical-0',
-  'standard-bloom-blur-h1': 'bloom-horizontal-1',
-  'standard-bloom-blur-v1': 'bloom-vertical-1',
-  'standard-bloom-blur-h2': 'bloom-horizontal-2',
-  'standard-bloom-blur-v2': 'bloom-vertical-2',
-  'standard-bloom-blur-h3': 'bloom-horizontal-3',
-  'standard-bloom-blur-v3': 'bloom-vertical-3',
-  'standard-bloom-blur-h4': 'bloom-horizontal-4',
-  'standard-bloom-blur-v4': 'bloom-vertical-4',
+const COMPAT_PASS_NAME_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  'standard-transparent-pre': 'transparent-before-transmission',
+  'standard-transmission-back': 'transmission-backs',
+  'standard-transmission-copy-2': 'transmission-backdrop-copy',
+  'standard-transmission-mipgen-2': 'transmission-backdrop-mip',
+  'standard-deferred-ssr-trace': 'ssr-trace',
+  'standard-deferred-ssr-compose': 'ssr-compose',
+  'standard-oit-accumulate': 'oit-accumulate',
+  'kernel.oit.accum': 'oit-accumulate',
+  'standard-oit-composite': 'oit-composite',
+  'kernel.oit.composite': 'oit-composite',
+  'standard-contact-mask': 'forward-contact-shadow',
+  'kernel.gtao.horizon': 'ssao-calc',
+  'standard-ssao': 'ssao-calc',
+  'standard-ssao-calc': 'ssao-calc',
+  'standard-deferred-ssao': 'ssao-calc',
+  'standard-forward-ssao': 'ssao-calc',
+  'gtao-calc': 'ssao-calc',
+  'kernel.gtao.denoise': 'ssao-blurred',
+  'standard-ssao-blur': 'ssao-blurred',
+  'gtao-spatial': 'ssao-blurred',
+  'standard-fxaa': 'fxaa',
+  'standard-bg-texture': 'skybox',
+  'standard-skybox': 'skybox',
+  'standard-motion-blur': 'motion-blur',
+  'kernel.auto-exposure.histogram': 'auto-exposure-meter',
+  'kernel.auto-exposure.adapt': 'auto-exposure-adapt',
+  'kernel.smaa.edges-pass': 'smaa-edges',
+  'kernel.smaa.weights-pass': 'smaa-weights',
+  'kernel.smaa.blend-pass': 'smaa-blend',
+  'kernel.subsurface-scatter.v': 'subsurface-compose',
+  'kernel.subsurface-scatter.compose': 'subsurface-compose',
+  'kernel.atmosphere-sky': 'atmosphere-background',
+  'kernel.atmosphere-sky.sky': 'atmosphere-background',
 });
 
-function normalizeCompatPassName(name: string): string {
-  if (
-    name === 'kernel.gtao.horizon' ||
-    name === 'standard-ssao' ||
-    name === 'standard-ssao-calc' ||
-    name === 'standard-deferred-ssao' ||
-    name === 'gtao-calc'
-  ) {
-    return 'ssao-calc';
+function stripCompatCameraPrefix(raw: string): string {
+  const camIdx = raw.indexOf('.camera:');
+  if (camIdx >= 0) {
+    const dotAfterId = raw.indexOf('.', camIdx + 8);
+    if (dotAfterId >= 0 && dotAfterId + 1 < raw.length) {
+      return raw.slice(dotAfterId + 1);
+    }
   }
-  if (name === 'kernel.gtao.denoise' || name === 'standard-ssao-blur' || name === 'gtao-spatial') {
-    return 'ssao-blurred';
-  }
-  if (name === 'standard-gbuffer') return 'standard-scene-surface-data';
-  if (name === 'kernel.oit.accum') return 'oit-accumulate';
-  if (name === 'kernel.oit.composite') return 'oit-composite';
-  if (name === 'standard-fxaa') return 'fxaa';
-  if (name === 'standard-contact-mask') return 'forward-contact-shadow';
-  if (name === 'standard-bg-texture' || name === 'standard-skybox') return 'skybox';
-  if (name === 'standard-forward-opaque') return 'main';
-  if (name === 'standard-motion-blur') return 'motion-blur';
-  if (name === 'standard-tonemap' || name === 'standard-tonemap-linear-ldr') {
-    return 'standard-grade';
-  }
-  if (name === 'standard-output-encoding') return 'standard-encode';
-  if (name === 'kernel.auto-exposure.histogram') return 'auto-exposure-meter';
-  if (name === 'kernel.auto-exposure.adapt') return 'auto-exposure-adapt';
-  if (name === 'kernel.tsr.dilate') return 'tsr-analyze';
-  if (name === 'kernel.tsr.reconstruct') return 'tsr-resolve';
-  if (name === 'kernel.smaa.weights-pass') return 'smaa-weights';
-  if (name === 'kernel.smaa.blend-pass') return 'smaa-blend';
-  if (name === 'kernel.subsurface-scatter.v' || name === 'kernel.subsurface-scatter.compose') {
-    return 'subsurface-compose';
-  }
-  if (name === 'kernel.atmosphere-sky' || name === 'kernel.atmosphere-sky.sky') {
-    return 'atmosphere-background';
-  }
-  const camMatch = name.match(/\.camera:\d+\.(.+)$/);
-  if (camMatch?.[1] !== undefined) return camMatch[1];
-  return name;
+  return raw;
 }
 
-export function expandCompatPassNames(
-  rawPasses: readonly string[],
-  drsActive = false,
-  mediumOpts?: {
-    readonly gpuDriven?: boolean;
-    readonly hasSingleLayerMedium?: boolean;
-    readonly isMsaa?: boolean;
-    readonly planarCapturedFaces?: number;
-  },
-): readonly string[] {
-  const out: string[] = [];
-  if (mediumOpts?.gpuDriven === true) out.push('gpu-driven.view-selection');
-  const planarFaces = mediumOpts?.planarCapturedFaces ?? 0;
-  for (let f = 0; f < planarFaces; f++) {
-    out.push(`planar-reflection-face-${f}`);
-  }
-  const hasMedium = mediumOpts?.hasSingleLayerMedium === true;
-  const isMsaa = mediumOpts?.isMsaa === true;
-  let insertedMedium = false;
-  let insertedBloom = false;
-  const isDeferredLighting = rawPasses.includes('standard-deferred-lighting');
-  const hasExplicitGrade = rawPasses.some(
-    (n) =>
-      n === 'standard-grade' ||
-      n === 'standard-tonemap' ||
-      n === 'output-transform' ||
-      n === 'standard-exposure-white-balance',
-  );
-  const ensureMediumProducers = () => {
-    if (isMsaa) {
-      if (!out.includes('single-layer-medium-opaque-resolve')) {
-        out.push('single-layer-medium-opaque-resolve');
-      }
-      if (!out.includes('single-layer-medium-nearest-resolve')) {
-        out.push('single-layer-medium-nearest-resolve');
-      }
-    } else {
-      if (!out.includes('single-layer-medium-raw-depth-producer')) {
-        out.push('single-layer-medium-raw-depth-producer');
-      }
-      if (!out.includes('single-layer-medium-nearest-depth-sampled-producer')) {
-        out.push('single-layer-medium-nearest-depth-sampled-producer');
-      }
-      if (!out.includes('transmission-backdrop-copy')) {
-        out.push('transmission-backdrop-copy');
-      }
-    }
-  };
-  const hasTransmissionPass =
-    rawPasses.includes('standard-transmission-copy-1') ||
-    rawPasses.includes('standard-transmission-copy-2') ||
-    rawPasses.includes('standard-transmission-back');
-  const hasTransmissionCopy2 = rawPasses.includes('standard-transmission-copy-2');
-  const hasTransmissionMip2 = rawPasses.includes('standard-transmission-mipgen-2');
+interface ExecutedCompatPassFlags {
+  readonly hasForwardOpaque: boolean;
+  readonly hasDeferredLighting: boolean;
+  readonly hasDeferredDraw: boolean;
+  readonly hasTransCopy2: boolean;
+  readonly hasTransMip2: boolean;
+  readonly hasExecutedTransmission: boolean;
+  readonly hasSingleLayerMedium: boolean;
+  readonly hasMediumMsaaResolve: boolean;
+}
+
+function collectStrippedExecutedPasses(rawPasses: readonly string[]): readonly string[] {
+  const stripped: string[] = [];
   for (let i = 0; i < rawPasses.length; i++) {
-    const raw = rawPasses[i] as string;
-    if (raw.startsWith('__compat-capture.')) continue;
-    if (raw === 'kernel.ssr.trace') {
-      out.push('ssr-trace', 'ssr-compose');
-      continue;
-    }
-    if (raw === 'standard-deferred-ssr-trace') {
-      out.push('ssr-trace');
-      continue;
-    }
-    if (raw === 'standard-deferred-ssr-compose') {
-      out.push('ssr-compose');
-      continue;
-    }
-    if (raw === 'standard-gbuffer' && isDeferredLighting) {
-      out.push('standard-gbuffer');
-      continue;
-    }
-    if (raw === 'kernel.smaa.edges-pass') {
-      out.push('smaa-area-upload', 'smaa-search-upload', 'smaa-edges');
-      continue;
-    }
-    if (raw === 'standard-transparent-pre') {
-      out.push('transparent-before-transmission');
-      continue;
-    }
-    if (raw === 'standard-transmission-copy-1') {
-      if (hasMedium) {
-        ensureMediumProducers();
-      } else if (hasTransmissionCopy2) {
-        out.push('transmission-backdrop-pre-copy');
-      } else {
-        out.push('transmission-backdrop-copy');
+    const entry = rawPasses[i];
+    if (entry === undefined || entry.startsWith('__compat-capture.')) continue;
+    const parts = entry.includes(' + ') ? entry.split(' + ') : [entry];
+    for (const part of parts) {
+      if (!part.startsWith('__compat-capture.')) {
+        stripped.push(stripCompatCameraPrefix(part));
       }
-      continue;
     }
-    if (raw === 'standard-transmission-mipgen-1') {
-      out.push(hasTransmissionMip2 ? 'transmission-backdrop-pre-mip' : 'transmission-backdrop-mip');
-      continue;
-    }
-    if (raw === 'standard-transmission-mipgen-2') {
-      out.push('transmission-backdrop-mip');
-      continue;
-    }
-    if (raw === 'standard-transmission-back') {
-      out.push('transmission-backs');
-      continue;
-    }
-    if (raw === 'standard-transmission-copy-2') {
-      out.push('transmission-backdrop-copy');
-      continue;
-    }
-    if (hasMedium && raw === 'standard-forward-transparent') {
-      ensureMediumProducers();
-      out.push('single-layer-medium-color');
-      insertedMedium = true;
-      continue;
-    }
-    if (hasTransmissionPass && !hasMedium && raw === 'standard-forward-transparent') {
-      out.push('transmission-forward');
-      continue;
-    }
-    if (raw === 'kernel.taa.resolve') {
-      if (hasMedium && !insertedMedium) {
-        ensureMediumProducers();
-        out.push('single-layer-medium-color');
-        insertedMedium = true;
-      }
-      out.push('standard-depth-velocity');
-      if (drsActive) out.push('standard-scene-coverage');
-      out.push('taa-resolve');
-      continue;
-    }
-    if (raw.startsWith('standard-bloom-') || raw === 'bloom-downsample') {
-      if (!insertedBloom) {
-        insertedBloom = true;
-        for (const bp of BLOOM_COMPAT_PASS_NAMES) out.push(bp);
-        if (!hasExplicitGrade) out.push('standard-grade');
-      }
-      continue;
-    }
-    if (raw === 'standard-forward-opaque') {
-      out.push('standard-forward-opaque', 'main');
-      continue;
-    }
-    out.push(normalizeCompatPassName(raw));
   }
-  if (hasMedium && !insertedMedium) {
-    ensureMediumProducers();
+  return stripped;
+}
+
+function scanExecutedCompatFlags(stripped: readonly string[]): ExecutedCompatPassFlags {
+  const hasForwardOpaque = stripped.includes('standard-forward-opaque');
+  const hasDeferredLighting = stripped.includes('standard-deferred-lighting');
+  const hasGbuffer = stripped.includes('standard-gbuffer');
+  const hasTransCopy2 = stripped.includes('standard-transmission-copy-2');
+  const hasTransMip2 = stripped.includes('standard-transmission-mipgen-2');
+  const hasExecutedTransmission =
+    hasTransCopy2 ||
+    stripped.includes('standard-transmission-copy-1') ||
+    stripped.includes('standard-transmission-back');
+  return {
+    hasForwardOpaque,
+    hasDeferredLighting,
+    hasDeferredDraw: hasDeferredLighting || (hasGbuffer && !hasForwardOpaque),
+    hasTransCopy2,
+    hasTransMip2,
+    hasExecutedTransmission,
+    hasSingleLayerMedium: stripped.includes('single-layer-medium-color'),
+    hasMediumMsaaResolve: stripped.includes('single-layer-medium-opaque-resolve'),
+  };
+}
+
+function resolveContextCompatPassName(
+  name: string,
+  flags: ExecutedCompatPassFlags,
+): string | undefined {
+  if (name === 'standard-gbuffer') {
+    return flags.hasDeferredLighting ? 'standard-gbuffer' : 'standard-scene-surface-data';
+  }
+  if (name === 'standard-transmission-copy-1') {
+    return flags.hasTransCopy2 ? 'transmission-backdrop-pre-copy' : 'transmission-backdrop-copy';
+  }
+  if (name === 'standard-transmission-mipgen-1') {
+    return flags.hasTransMip2 ? 'transmission-backdrop-pre-mip' : 'transmission-backdrop-mip';
+  }
+  if (name === 'standard-forward-transparent') {
+    return flags.hasExecutedTransmission ? 'transmission-forward' : 'standard-forward-transparent';
+  }
+  return undefined;
+}
+
+/**
+ * Returns the true executed graph pass names in exact execution order, stripping only
+ * internal readback-harness capture probes (`__compat-capture.*`) and normalizing
+ * 1-to-1 kernel pass labels to their public compatibility pass names.
+ * Never fabricates or expands unexecuted passes.
+ */
+export function isCompatGpuDrivenLane(
+  lane: string | undefined,
+  supportsScene4Bgl: boolean,
+): boolean {
+  return lane !== 'direct' && supportsScene4Bgl;
+}
+
+function pushUniquePass(out: string[], name: string): void {
+  if (!out.includes(name)) out.push(name);
+}
+
+function isSmaaEdgesGraphPass(name: string): boolean {
+  return name === 'smaa-edges' || name === 'kernel.smaa.edges-pass';
+}
+
+function pushMultiAliasCompatPass(
+  out: string[],
+  name: string,
+  flags: ExecutedCompatPassFlags,
+): boolean {
+  if (name === 'standard-forward-opaque') {
+    out.push('standard-forward-opaque', 'main');
+    return true;
+  }
+  if (name === 'single-layer-medium-opaque-resolve') {
+    pushUniquePass(out, 'single-layer-medium-opaque-resolve');
+    pushUniquePass(out, 'single-layer-medium-nearest-resolve');
+    return true;
+  }
+  if (
+    flags.hasSingleLayerMedium &&
+    !flags.hasMediumMsaaResolve &&
+    name === 'single-layer-medium-color'
+  ) {
+    pushUniquePass(out, 'single-layer-medium-raw-depth-producer');
+    pushUniquePass(out, 'single-layer-medium-nearest-depth-sampled-producer');
     out.push('single-layer-medium-color');
+    return true;
   }
-  const hasForwardOpaque = rawPasses.includes('standard-forward-opaque');
-  const hasDeferredDraw =
-    rawPasses.includes('standard-deferred-lighting') || rawPasses.includes('standard-gbuffer');
-  if (hasForwardOpaque && !out.includes('forward-display-draws')) {
+  if (name === 'kernel.ssr.trace') {
+    out.push('ssr-trace', 'ssr-compose');
+    return true;
+  }
+  if (isSmaaEdgesGraphPass(name)) {
+    pushUniquePass(out, 'smaa-area-upload');
+    pushUniquePass(out, 'smaa-search-upload');
+    pushUniquePass(out, 'smaa-edges');
+    return true;
+  }
+  return false;
+}
+
+export function collectExecutedCompatPassNames(
+  rawPasses: readonly string[],
+  options?: { readonly gpuDriven?: boolean | undefined },
+): readonly string[] {
+  const stripped = collectStrippedExecutedPasses(rawPasses);
+  const flags = scanExecutedCompatFlags(stripped);
+  const out: string[] = [];
+  if (options?.gpuDriven === true && stripped.length > 0) {
+    out.push('gpu-driven.view-selection');
+  }
+  for (let i = 0; i < stripped.length; i++) {
+    const name = stripped[i] as string;
+    if (pushMultiAliasCompatPass(out, name, flags)) continue;
+    const normalized =
+      resolveContextCompatPassName(name, flags) ?? COMPAT_PASS_NAME_ALIASES[name] ?? name;
+    if (normalized !== 'gpu-driven.view-selection') {
+      out.push(normalized);
+    }
+  }
+  if (flags.hasForwardOpaque && !out.includes('forward-display-draws')) {
     out.push('forward-display-draws');
   }
-  if (hasDeferredDraw && !out.includes('deferred-display-draws')) {
+  if (flags.hasDeferredDraw && !out.includes('deferred-display-draws')) {
     out.push('deferred-display-draws');
   }
-  if (!out.includes('main') && (hasForwardOpaque || hasDeferredDraw)) {
+  if (!out.includes('main') && (flags.hasForwardOpaque || flags.hasDeferredDraw)) {
     out.push('main');
   }
   return out;
+}
+
+/**
+ * Maps executed readback graph passes (`standard-hdr-readback`, `standard-ldr-readback`,
+ * `standard-readback`) to their public observation pass labels on frames where those
+ * observation domains were requested. Never fabricates unexecuted observation passes.
+ */
+export function mapCompatOutputGraphPassNames(
+  passNames: readonly string[],
+  domains: readonly CompatObservationDomain[],
+): readonly string[] {
+  if (domains.length === 0) return passNames;
+  const hasHdr = domains.includes('linear-hdr');
+  const hasLdr = domains.includes('linear-ldr');
+  const hasFinal = domains.includes('final-display');
+  return passNames.map((name) => {
+    if (hasHdr && name === 'standard-hdr-readback') return 'linear-hdr-observation';
+    if (hasLdr && name === 'standard-ldr-readback') return 'linear-ldr-observation';
+    if (hasFinal && name === 'standard-readback') return 'final-display-observation';
+    return name;
+  });
+}
+
+/** True when `name` is an executed Bloom graph pass (prefilter, downsample, or upsample/blur). */
+export function isBloomGraphPassName(name: string): boolean {
+  return (
+    name === 'bloom-prefilter' ||
+    name === 'bloom-downsample' ||
+    name.startsWith('bloom-down-') ||
+    name.startsWith('bloom-up-') ||
+    name.startsWith('bloom-downsample-') ||
+    name.startsWith('bloom-horizontal-') ||
+    name.startsWith('bloom-vertical-') ||
+    name.startsWith('standard-bloom-')
+  );
+}
+
+export type StandardCompatOutputContract = 'standard-output-v1' | 'standard-output-v2';
+
+export interface StandardCompatOutputPolicy {
+  outputDither: boolean;
+  outputContract: StandardCompatOutputContract | undefined;
+  premultipliedAlpha: boolean | undefined;
+}
+
+export function createStandardCompatOutputPolicy(): StandardCompatOutputPolicy {
+  return {
+    outputDither: true,
+    outputContract: undefined,
+    premultipliedAlpha: undefined,
+  };
+}
+
+/**
+ * Applies `configureStandard(...)` output-policy overrides (`outputDither`, `outputContract`,
+ * `premultipliedAlpha`, optional `outputColorSpace`) and returns any requested color space.
+ */
+export function applyStandardCompatOutputPolicy(
+  policy: StandardCompatOutputPolicy,
+  options?: Readonly<Record<string, unknown>>,
+): OutputColorSpace | undefined {
+  if (options === undefined) {
+    policy.outputDither = true;
+    policy.outputContract = undefined;
+    policy.premultipliedAlpha = undefined;
+    return undefined;
+  }
+  if (typeof options.outputDither === 'boolean') {
+    policy.outputDither = options.outputDither;
+  }
+  if (
+    options.outputContract === 'standard-output-v1' ||
+    options.outputContract === 'standard-output-v2'
+  ) {
+    policy.outputContract = options.outputContract;
+  }
+  if (typeof options.premultipliedAlpha === 'boolean') {
+    policy.premultipliedAlpha = options.premultipliedAlpha;
+  }
+  if (options.outputColorSpace === 'srgb' || options.outputColorSpace === 'display-p3') {
+    return options.outputColorSpace;
+  }
+  return undefined;
+}
+
+export function resolveEffectiveOutputContract(
+  policy: StandardCompatOutputPolicy,
+  profile: RenderProfile,
+): StandardCompatOutputContract {
+  return policy.outputContract ?? profile.outputContract ?? 'standard-output-v2';
+}
+
+export function buildStandardOutputWorldOptions(
+  policy: StandardCompatOutputPolicy,
+  profile: RenderProfile,
+  outputColorSpace: OutputColorSpace,
+): {
+  readonly outputColorSpace: OutputColorSpace;
+  readonly portableOutputContract: boolean;
+  readonly outputDither: boolean;
+  readonly outputContract: StandardCompatOutputContract;
+  readonly premultipliedAlpha?: boolean;
+} {
+  const outputContract = resolveEffectiveOutputContract(policy, profile);
+  return {
+    outputColorSpace,
+    portableOutputContract: outputContract === 'standard-output-v1',
+    outputDither: policy.outputDither,
+    outputContract,
+    ...(policy.premultipliedAlpha === undefined
+      ? {}
+      : { premultipliedAlpha: policy.premultipliedAlpha }),
+  };
+}
+
+export function forwardOptionalHostConfigureStandard(
+  host: KernelRenderHost,
+  options?: Readonly<Record<string, unknown>>,
+): void {
+  const maybeHost = host as unknown as {
+    readonly configureStandard?: (opts?: Readonly<Record<string, unknown>>) => void;
+  };
+  maybeHost.configureStandard?.(options);
 }
 
 export const DEFAULT_STATIC_SHADOW_BUDGET_BYTES = 64 * 1024 * 1024;
@@ -927,7 +1024,6 @@ export function isAmbientOcclusionActive(
     }
   }
   if (profile.ambientOcclusion?.enabled === false) return false;
-  if (gtaoState?.active === true) return true;
   const ao = profile.ambientOcclusion;
   return (
     ao !== undefined &&
@@ -1568,7 +1664,6 @@ export function submitOffscreenTargetPasses(
   pendingRenderedMarks: (() => void)[],
   geometryLane?: 'automatic' | 'direct',
 ): Result<void, RenderError> {
-  const gpuDriven = geometryLane !== 'direct' && host.renderer.supportsScene4Bgl;
   // Bind EcsAssetSync.currentWorld before the first full sync so video textures
   // resolve VIDEO_SOURCE_PROVIDER_KEY on frame 1 instead of firing a spurious miss.
   host.ecsSource.resolveTextureAssetId(world, host.renderer, 0 as never);
@@ -1595,8 +1690,8 @@ export function submitOffscreenTargetPasses(
       viewExecuted.length > 0
         ? viewExecuted
         : (host.inspectGraph()?.passes.map((entry) => entry.name) ?? []);
-    const viewExpandedPasses = expandCompatPassNames(viewRawPasses, false, { gpuDriven });
-    pendingRenderedMarks.push(() => p.markRendered(viewExpandedPasses));
+    const viewExecutedPasses = collectExecutedCompatPassNames(viewRawPasses);
+    pendingRenderedMarks.push(() => p.markRendered(viewExecutedPasses));
   }
   for (const vp of cameraViewPasses) {
     const scratchTex = targetRegistry.ensureViewScratchTexture(vp.width, vp.height, outputFormat);
@@ -1810,4 +1905,36 @@ export function installBootMaterialShaderManifest(
       // Ignore already-installed or incompatible manifest entries.
     }
   }
+}
+
+function isDefaultStandardProfileAo(ao: RenderProfile['ambientOcclusion']): boolean {
+  if (ao === DEFAULT_STANDARD_PROFILE.ambientOcclusion) return true;
+  return (
+    Object.isFrozen(ao) &&
+    Object.keys(ao).length === 2 &&
+    ao.enabled === true &&
+    ao.method === DEFAULT_STANDARD_PROFILE.ambientOcclusion.method
+  );
+}
+
+export function isExplicitProfileAoConfig(
+  ao: RenderProfile['ambientOcclusion'] | undefined,
+  inheritedAo?: RenderProfile['ambientOcclusion'] | undefined,
+): boolean {
+  if (ao === undefined || ao.enabled === false) return false;
+  if (inheritedAo !== undefined && ao === inheritedAo) return false;
+  return !isDefaultStandardProfileAo(ao);
+}
+
+export function updateExplicitProfileAoState(
+  gtaoState: CompatGtaoState,
+  nextAo: RenderProfile['ambientOcclusion'] | undefined,
+  prevAo: RenderProfile['ambientOcclusion'] | undefined,
+): void {
+  if (nextAo === undefined || nextAo === prevAo) return;
+  if (nextAo.enabled === false || isDefaultStandardProfileAo(nextAo)) {
+    gtaoState.explicitProfileAo = false;
+    return;
+  }
+  gtaoState.explicitProfileAo = true;
 }

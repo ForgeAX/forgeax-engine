@@ -112,6 +112,7 @@ function raisedLimit(value: number | undefined, defaultValue: number): number | 
 }
 
 const OPTIONAL_ADAPTER_FEATURES: readonly GPUFeatureName[] = [
+  'depth32float-stencil8',
   'texture-compression-bc',
   'texture-compression-etc2',
   'texture-compression-astc',
@@ -133,10 +134,9 @@ const SAMPLED_TEXTURE_TIERS: readonly number[] = [
 type AdapterFeatureProbe = Pick<RhiAdapter, 'features'> & Partial<Pick<RhiAdapter, 'limits'>>;
 
 export function deriveDeviceFeatureAdmission(adapter: AdapterFeatureProbe): DeviceFeatureAdmission {
-  const requiredFeatures: GPUFeatureName[] = [
-    'depth32float-stencil8',
-    ...OPTIONAL_ADAPTER_FEATURES.filter((feature) => adapter.features.has(feature)),
-  ];
+  const requiredFeatures: GPUFeatureName[] = OPTIONAL_ADAPTER_FEATURES.filter((feature) =>
+    adapter.features.has(feature),
+  );
   const limits = adapter.limits;
   const colorAttachmentBytes = limits?.maxColorAttachmentBytesPerSample ?? 0;
   const visibleSurface =

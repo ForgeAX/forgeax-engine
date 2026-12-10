@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   cameraPropagatesSceneAlpha,
+  createStandardOutputV2ParamsBuffer,
+  packStandardOutputV2Params,
   packTonemapOutputUbo,
   supportsPackedSceneHdrFormat,
   TONEMAP_OUTPUT_UBO_FLOATS,
@@ -161,10 +163,36 @@ describe('3D cubemap background skybox & non-MSAA alphaToCoverage gating', () =>
     expect(out[23]).toBe(1);
     expect(out[35]).toBe(1);
 
+    const v2Straight = createStandardOutputV2ParamsBuffer();
+    packStandardOutputV2Params(
+      v2Straight.f32,
+      v2Straight.u32,
+      { position: [0, 0, 5], viewProj: vp },
+      { bloomIntensity: 0, tonemapCode: 0, premultipliedAlpha: false, linearGrade: false },
+    );
+    expect(v2Straight.f32[23]).toBe(0);
+    expect(v2Straight.u32[37]).toBe(0);
+
+    const v2Premul = createStandardOutputV2ParamsBuffer();
+    packStandardOutputV2Params(
+      v2Premul.f32,
+      v2Premul.u32,
+      { position: [0, 0, 5], viewProj: vp, clearColor: [0, 0, 0, 0] },
+      { bloomIntensity: 0, tonemapCode: 0, premultipliedAlpha: true, linearGrade: true },
+    );
+    expect(v2Premul.f32[23]).toBe(1);
+    expect(v2Premul.u32[37]).toBe(1);
+
     for (const wgsl of [WGSL_KERNEL_TONEMAP_OUTPUT, WGSL_KERNEL_TONEMAP_LINEAR_LDR]) {
-      expect(wgsl).toContain('let propagate_alpha = u_out.grain_meta.w > 0.5;');
-      expect(wgsl).toContain('let alpha = select(1.0, clamp(hdr.a, 0.0, 1.0), propagate_alpha);');
-      expect(wgsl).toContain('let straight_alpha = !propagate_alpha || u_out.barrel_meta.w > 0.5;');
+      expect(wgsl).toContain('struct StandardOutputV2Params');
+      expect(wgsl).toContain('if (output.bloom.w == 0.0) { return gradeScene(scene.rgb, bloom); }');
+      expect(wgsl).toContain('if (output.bloom.w != 0.0) {');
+      expect(wgsl).toContain(
+        'return vec4<f32>(clamp(encoded.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);',
+      );
+      expect(wgsl).toContain('if (output.policy.y != 0u) { return vec4<f32>(linear, alpha); }');
+      expect(wgsl).not.toContain('u_out.grain_meta.w');
+      expect(wgsl).not.toContain('u_out.barrel_meta.w');
     }
   });
 

@@ -99,7 +99,7 @@ fn _trn_authored_weights(uv: vec2<f32>) -> vec4<f32> {
  * `@forgeax/engine-shader` `terrain-surface.wgsl` and `terrain-detail-surface.wgsl`.
  * Supports arbitrary >4 layer indices into the baked `rgba16float` `2d-array` textures.
  */
-function buildTerrainBakedWeights4BglShader(): string {
+function buildTerrainBakedWeights4BglShader(forwardExtras = true): string {
   // Slot mapping:
   //   t_albedo = terrainWeightTexture (RGBA8 splatmap)
   //   t_normal = terrainWeightDetail (optional RGBA8 weight-detail texture)
@@ -205,6 +205,7 @@ function buildTerrainBakedWeights4BglShader(): string {
 
   return buildKernel4BglCustomSurfaceWgsl({
     skinned: false,
+    forwardExtras,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
     extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
     helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
@@ -217,7 +218,7 @@ function buildTerrainBakedWeights4BglShader(): string {
  * `terrain-id-surface.wgsl`: discrete mip-0 `textureLoad`, barycentric cell interpolation across
  * arbitrary layer IDs (>4 layers, up to 32+ active layers per section), and baked `2d-array` sampling.
  */
-function buildTerrainBakedIds4BglShader(): string {
+function buildTerrainBakedIds4BglShader(forwardExtras = true): string {
   const fsSurfaceWgsl = /* wgsl */ `
   let _trn_size = textureDimensions(t_albedo, 0);
   let _trn_point = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(_trn_size - vec2<u32>(1u));
@@ -289,6 +290,7 @@ function buildTerrainBakedIds4BglShader(): string {
 
   return buildKernel4BglCustomSurfaceWgsl({
     skinned: false,
+    forwardExtras,
     extraVec4Count: TERRAIN_BAKED_EXTRA_VEC4_COUNT,
     extraGroup1BindingsWgsl: TERRAIN_BAKED_BINDINGS_WGSL,
     helperWgsl: TERRAIN_LAYER_SAMPLING_WGSL,
@@ -1079,9 +1081,12 @@ export class EcsTerrainSync {
     if (!whiteOk || !detailOk || !weightOk) return false;
 
     if (this.supportsScene4Bgl) {
+      const forwardExtras =
+        (this.source as { readonly supportsForwardExtras?: boolean }).supportsForwardExtras !==
+        false;
       const regW = this.source.registerCustomShader(
         TERRAIN_WEIGHTS_SHADER_KEY,
-        buildTerrainBakedWeights4BglShader(),
+        buildTerrainBakedWeights4BglShader(forwardExtras),
         {
           vertexEntryPoint: 'vs_main',
           fragmentEntryPoint: 'fs_main',
@@ -1090,7 +1095,7 @@ export class EcsTerrainSync {
       );
       const regIds = this.source.registerCustomShader(
         TERRAIN_IDS_SHADER_KEY,
-        buildTerrainBakedIds4BglShader(),
+        buildTerrainBakedIds4BglShader(forwardExtras),
         {
           vertexEntryPoint: 'vs_main',
           fragmentEntryPoint: 'fs_main',

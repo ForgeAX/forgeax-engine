@@ -17,10 +17,11 @@ import { ThreeCompatibilityError } from '../compatibility-error';
 import { extractDirectLightsNodeSkylight } from './direct-camera-env';
 import { type DirectCompatibilityLedger, describeThreeOwner } from './direct-compat-ledger';
 import type { ThreeAttribute } from './direct-geometry-packing';
-import type {
-  DirectMaterialEntry,
-  ExtractedMaterialProps,
-  MaterialTextures,
+import {
+  applyMaterialRasterOverridesToKernelInput,
+  type DirectMaterialEntry,
+  type ExtractedMaterialProps,
+  type MaterialTextures,
 } from './direct-material-packing';
 import {
   ALPHA_MAP_SURFACE_WGSL,
@@ -734,7 +735,7 @@ export function buildKernelMaterialInput(
   customShadowShaderKey?: string,
   customGBufferShaderKey?: string,
 ): KernelStandardMaterialInput {
-  return {
+  const base: KernelStandardMaterialInput = {
     key,
     baseColor: props.baseColor,
     emissive: props.emissive,
@@ -794,6 +795,7 @@ export function buildKernelMaterialInput(
     occlusionTextureKey: tex.aoTex?.key,
     label: material.name || `three.mat.${material.id}`,
   };
+  return applyMaterialRasterOverridesToKernelInput(base, props);
 }
 
 export function registerTslGBufferShaderIfNeeded(

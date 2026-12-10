@@ -15,10 +15,13 @@ import {
   type MaterialDynamicInputSchema,
 } from '@forgeax/engine-types';
 
-const STRIPPED_PLANAR_REFLECTION_WGSL = PLANAR_REFLECTION_WGSL.replace(
-  /^\s*#define_import_path\s+[^\n]*\n?/,
-  '',
-);
+// `KERNEL_PBR_BINDINGS_BODY` already declares `struct PlanarReflectionUniform`; strip the
+// duplicate struct header so only the sampling helpers are spliced into custom medium shaders.
+const PLANAR_FUNCS_START = PLANAR_REFLECTION_WGSL.indexOf('const PLANAR_GLOSSY_MAX_TAPS');
+const STRIPPED_PLANAR_REFLECTION_WGSL =
+  PLANAR_FUNCS_START >= 0
+    ? PLANAR_REFLECTION_WGSL.slice(PLANAR_FUNCS_START).trim()
+    : PLANAR_REFLECTION_WGSL.replace(/^\s*#define_import_path\s+[^\n]*\n?/, '');
 
 export const MEDIUM_OPAQUE_DEPTH_BINDING = 10;
 export const MEDIUM_DYN_RECORDS_BINDING = 11;
@@ -355,6 +358,7 @@ export function buildSingleLayerMedium4BglOptions(input: {
   readonly timeExpr: string;
   readonly helperBodyWgsl: string;
   readonly extraGroup1BindingsWgsl?: string | undefined;
+  readonly forwardExtras?: boolean | undefined;
 }): Kernel4BglCustomSurfaceOptions {
   const preamble = input.isV2
     ? SINGLE_LAYER_MEDIUM_V2_PREAMBLE_WGSL
@@ -400,14 +404,13 @@ export function buildSingleLayerMedium4BglOptions(input: {
   let _slm_view = _slm_view_dir(in.world_pos);
   let _slm_range_len = arrayLength(&s_dyn_ranges);
   var _slm_range = vec4<u32>(0u, 0u, 0u, 0u);
-  if (in.medium_obj_idx > 0u) {
-    if (_slm_range_len > 0u && in.medium_obj_idx < _slm_range_len) {
-      let _slm_r_row = s_dyn_ranges[in.medium_obj_idx];
-      if (_slm_r_row.w != 0u) {
-        _slm_range = _slm_r_row;
-      }
+  if (_slm_range_len > 0u && in.medium_obj_idx < _slm_range_len) {
+    let _slm_r_row = s_dyn_ranges[in.medium_obj_idx];
+    if (_slm_r_row.w != 0u) {
+      _slm_range = _slm_r_row;
     }
-  } else {
+  }
+  if (_slm_range.w == 0u && u_medium_frame.range_meta.w == 2u) {
     _slm_range = u_medium_frame.range_meta;
   }
   let _slm_frame_time = select(${input.timeExpr}, u_medium_frame.frame_meta.x, u_medium_frame.range_meta.w != 0u);
@@ -553,6 +556,7 @@ ${v2PostWgsl}
   return {
     skinned: false,
     unlit: true,
+    forwardExtras: input.forwardExtras,
     extraVec4Count: input.extraVec4Count,
     extraGroup1BindingsWgsl: combinedExtraBindings,
     extraVaryings: [{ name: 'medium_obj_idx', type: 'u32', interpolate: 'flat' }],

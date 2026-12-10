@@ -220,40 +220,132 @@ export function resolveMaterialManifestInfoFromRegistry(
   return undefined;
 }
 
+const SAMPLED_TEXTURE_BINDING_RE =
+  /@group\s*\(\s*\d+\s*\)\s*@binding\s*\(\s*\d+\s*\)\s*var(?:\s*<[^>]+>)?\s+[A-Za-z0-9_]+\s*:\s*texture_(?!storage_)/g;
+
+function countSampledTextureBindings(wgsl: string): number {
+  return (wgsl.match(SAMPLED_TEXTURE_BINDING_RE) ?? []).length;
+}
+
+function readMaxSampledTextures(
+  deviceLimits?: Readonly<Record<string, number>>,
+): number | undefined {
+  const limit = deviceLimits?.maxSampledTexturesPerShaderStage;
+  return typeof limit === 'number' && Number.isFinite(limit) && limit > 0 ? limit : undefined;
+}
+
+function fitsSampledTextureLimit(wgsl: string, maxSampledTextures?: number): boolean {
+  return (
+    maxSampledTextures === undefined || countSampledTextureBindings(wgsl) <= maxSampledTextures
+  );
+}
+
+function hasManifestDefine(
+  defs: Readonly<Record<string, boolean>> | undefined,
+  key: string,
+  axis: string,
+): boolean {
+  return defs?.[axis] === true || key.includes(`${axis}=true`);
+}
+
+function scoreManifestVariant(
+  wgsl: string,
+  defs: Readonly<Record<string, boolean>> | undefined,
+  key: string,
+  preferLean: boolean,
+): number {
+  if (!hasManifestDefine(defs, key, 'CLUSTER_FORWARD_AVAILABLE')) return -1;
+  if (defs?.STORAGE_BUFFER_AVAILABLE === false || key.includes('STORAGE_BUFFER_AVAILABLE=false')) {
+    return -1;
+  }
+  let score = 100;
+  if (hasManifestDefine(defs, key, 'ATMOSPHERE_AVAILABLE')) score -= 20;
+  if (hasManifestDefine(defs, key, 'EXTENDED_LIGHTING_AVAILABLE')) score -= 20;
+  if (hasManifestDefine(defs, key, 'PROJECTOR_AVAILABLE')) score -= 10;
+  if (hasManifestDefine(defs, key, 'LEAN_LIGHTING')) score += preferLean ? 25 : -15;
+  if (hasManifestDefine(defs, key, 'ENV_BRDF_LUT')) score -= 10;
+  if (wgsl.includes('texture_depth_cube_array')) score += 30;
+  return score;
+}
+
 function selectPreferredManifestVariantWgsl(
   variants: readonly {
     readonly composedWgsl?: string;
     readonly definesKey?: string;
     readonly defines?: Readonly<Record<string, boolean>>;
   }[],
+  maxSampledTextures?: number,
 ): string | undefined {
+  const preferLean = maxSampledTextures !== undefined && maxSampledTextures < 21;
   let bestWgsl: string | undefined;
   let bestScore = -1;
   for (const v of variants) {
     const wgsl = v.composedWgsl;
     if (typeof wgsl !== 'string' || wgsl.length === 0) continue;
-    const defs = v.defines;
-    const key = v.definesKey ?? '';
-    const hasCluster =
-      defs?.CLUSTER_FORWARD_AVAILABLE === true || key.includes('CLUSTER_FORWARD_AVAILABLE=true');
-    if (!hasCluster) continue;
-    const hasStorage =
-      defs?.STORAGE_BUFFER_AVAILABLE !== false && !key.includes('STORAGE_BUFFER_AVAILABLE=false');
-    if (!hasStorage) continue;
-    let score = 100;
-    if (defs?.ATMOSPHERE_AVAILABLE === true || key.includes('ATMOSPHERE_AVAILABLE=true'))
-      score -= 20;
-    if (
-      defs?.EXTENDED_LIGHTING_AVAILABLE === true ||
-      key.includes('EXTENDED_LIGHTING_AVAILABLE=true')
-    )
-      score -= 20;
-    if (defs?.PROJECTOR_AVAILABLE === true || key.includes('PROJECTOR_AVAILABLE=true')) score -= 10;
-    if (defs?.LEAN_LIGHTING === true || key.includes('LEAN_LIGHTING=true')) score -= 15;
-    if (defs?.ENV_BRDF_LUT === true || key.includes('ENV_BRDF_LUT=true')) score -= 10;
-    if (wgsl.includes('texture_depth_cube_array')) score += 30;
+    if (!fitsSampledTextureLimit(wgsl, maxSampledTextures)) continue;
+    const score = scoreManifestVariant(wgsl, v.defines, v.definesKey ?? '', preferLean);
     if (score > bestScore) {
       bestScore = score;
+      bestWgsl = wgsl;
+    }
+  }
+  return bestWgsl;
+}
+
+function resolveTemplateProgramWgsl(
+  reg: WorldShaderRegistryLike,
+  identifier: string,
+  maxSampledTextures?: number,
+): string | undefined {
+  const preferLean = maxSampledTextures !== undefined && maxSampledTextures < 21;
+  const tpl = reg.programTemplate?.(identifier);
+  const enabledAxes = new Set([
+    'STORAGE_BUFFER_AVAILABLE',
+    'CLUSTER_FORWARD_AVAILABLE',
+    'POINT_SHADOW_AVAILABLE',
+    ...(preferLean ? ['LEAN_LIGHTING'] : []),
+  ]);
+  const selection: Record<string, boolean> =
+    tpl?.axes !== undefined
+      ? Object.fromEntries(tpl.axes.map((axis) => [axis, enabledAxes.has(axis)]))
+      : {
+          ATMOSPHERE_AVAILABLE: false,
+          STORAGE_BUFFER_AVAILABLE: true,
+          CLUSTER_FORWARD_AVAILABLE: true,
+          POINT_SHADOW_AVAILABLE: true,
+          ...(preferLean ? { LEAN_LIGHTING: true } : {}),
+        };
+  const resolved = reg.resolveProgramTemplate?.(identifier, selection);
+  if (!resolved?.ok) return undefined;
+  const wgsl =
+    resolved.value.manifestEntry?.wgsl ?? resolved.value.program?.source ?? resolved.value.source;
+  return typeof wgsl === 'string' &&
+    wgsl.length > 0 &&
+    fitsSampledTextureLimit(wgsl, maxSampledTextures)
+    ? wgsl
+    : undefined;
+}
+
+function resolveEntryFallbackWgsl(
+  reg: WorldShaderRegistryLike,
+  identifier: string,
+  maxSampledTextures?: number,
+): string | undefined {
+  if (typeof reg.entries !== 'function') return undefined;
+  let bestWgsl: string | undefined;
+  let bestBindingCount = Number.POSITIVE_INFINITY;
+  for (const entry of reg.entries()) {
+    if (entry.identifier !== identifier && entry.name !== identifier) continue;
+    const wgsl =
+      typeof entry.source === 'string' && entry.source.length > 0
+        ? entry.source
+        : typeof entry.wgsl === 'string' && entry.wgsl.length > 0
+          ? entry.wgsl
+          : undefined;
+    if (wgsl === undefined || !fitsSampledTextureLimit(wgsl, maxSampledTextures)) continue;
+    const count = (wgsl.match(/@group\s*\(\s*0\s*\)\s*@binding\s*\(/g) ?? []).length;
+    if (count < bestBindingCount) {
+      bestBindingCount = count;
       bestWgsl = wgsl;
     }
   }
@@ -263,33 +355,15 @@ function selectPreferredManifestVariantWgsl(
 function resolveSingleShaderIdentifier(
   reg: WorldShaderRegistryLike,
   identifier: string,
+  maxSampledTextures?: number,
 ): string | undefined {
   const matManifest = reg.materialShaderManifestEntry?.(identifier);
   if (matManifest?.variants !== undefined && matManifest.variants.length > 0) {
-    const preferred = selectPreferredManifestVariantWgsl(matManifest.variants);
+    const preferred = selectPreferredManifestVariantWgsl(matManifest.variants, maxSampledTextures);
     if (preferred !== undefined) return preferred;
   }
-  const tpl = reg.programTemplate?.(identifier);
-  const ENABLED_AXES = new Set([
-    'STORAGE_BUFFER_AVAILABLE',
-    'CLUSTER_FORWARD_AVAILABLE',
-    'POINT_SHADOW_AVAILABLE',
-  ]);
-  const selection: Record<string, boolean> =
-    tpl?.axes !== undefined
-      ? Object.fromEntries(tpl.axes.map((axis) => [axis, ENABLED_AXES.has(axis)]))
-      : {
-          ATMOSPHERE_AVAILABLE: false,
-          STORAGE_BUFFER_AVAILABLE: true,
-          CLUSTER_FORWARD_AVAILABLE: true,
-          POINT_SHADOW_AVAILABLE: true,
-        };
-  const resolved = reg.resolveProgramTemplate?.(identifier, selection);
-  if (resolved?.ok) {
-    const wgsl =
-      resolved.value.manifestEntry?.wgsl ?? resolved.value.program?.source ?? resolved.value.source;
-    if (typeof wgsl === 'string' && wgsl.length > 0) return wgsl;
-  }
+  const tplWgsl = resolveTemplateProgramWgsl(reg, identifier, maxSampledTextures);
+  if (tplWgsl !== undefined) return tplWgsl;
   const matArtifact = reg.findMaterialArtifact?.(identifier);
   if (matArtifact?.ok) {
     const wgsl = matArtifact.value.source ?? matArtifact.value.program?.source;
@@ -299,40 +373,23 @@ function resolveSingleShaderIdentifier(
     const wgsl = matManifest.composedWgsl ?? matManifest.variants?.[0]?.composedWgsl;
     if (typeof wgsl === 'string' && wgsl.length > 0) return wgsl;
   }
-  if (typeof reg.entries === 'function') {
-    let bestWgsl: string | undefined;
-    let bestBindingCount = Number.POSITIVE_INFINITY;
-    for (const entry of reg.entries()) {
-      if (entry.identifier !== identifier && entry.name !== identifier) continue;
-      const wgsl =
-        typeof entry.source === 'string' && entry.source.length > 0
-          ? entry.source
-          : typeof entry.wgsl === 'string' && entry.wgsl.length > 0
-            ? entry.wgsl
-            : undefined;
-      if (wgsl === undefined) continue;
-      const count = (wgsl.match(/@group\s*\(\s*0\s*\)\s*@binding\s*\(/g) ?? []).length;
-      if (count < bestBindingCount) {
-        bestBindingCount = count;
-        bestWgsl = wgsl;
-      }
-    }
-    if (bestWgsl !== undefined) return bestWgsl;
-  }
-  return undefined;
+  return resolveEntryFallbackWgsl(reg, identifier, maxSampledTextures);
 }
 
 export function resolveShaderFromRegistry(
   reg: WorldShaderRegistryLike | undefined,
   identifier: string,
+  deviceLimits?: Readonly<Record<string, number>>,
 ): string | undefined {
   if (reg === undefined) return undefined;
-  const direct = resolveSingleShaderIdentifier(reg, identifier);
+  const maxSampledTextures = readMaxSampledTextures(deviceLimits);
+  const direct = resolveSingleShaderIdentifier(reg, identifier, maxSampledTextures);
   if (direct !== undefined) return direct;
   if (identifier.startsWith('forgeax::')) {
     return resolveSingleShaderIdentifier(
       reg,
       `forgeax_view::${identifier.slice('forgeax::'.length)}`,
+      maxSampledTextures,
     );
   }
   return undefined;

@@ -52,6 +52,66 @@ export interface PointsLinesKernelDrawItem {
   readonly uvRotation?: readonly [number, number, number, number] | undefined;
 }
 
+function packPointsLinesViewUniform(
+  item: PointsLinesKernelDrawItem,
+  viewProj: ArrayLike<number>,
+  width: number,
+  height: number,
+  worldScale: number,
+  viewUboF32: Float32Array,
+): void {
+  viewUboF32.fill(0);
+  viewUboF32.set(viewProj, 0);
+  viewUboF32.set(item.model, 16);
+  viewUboF32[32] = width;
+  viewUboF32[33] = height;
+  if (item.kind === 'points') {
+    viewUboF32[34] = item.pointMinPixelSize;
+    viewUboF32[36] = item.sizeOrWidth;
+    viewUboF32[37] = 0;
+    viewUboF32[38] = item.pointShape;
+    viewUboF32[39] = item.worldUnits ? worldScale : 0;
+    return;
+  }
+  viewUboF32[34] = 0;
+  viewUboF32[36] = item.sizeOrWidth;
+  viewUboF32[37] = 1;
+  viewUboF32[38] = 0;
+  viewUboF32[39] = item.worldUnits ? worldScale : 0;
+  viewUboF32[40] = item.dashSize;
+  viewUboF32[41] = item.gapSize;
+  viewUboF32[42] = item.dashOffset;
+  viewUboF32[43] = item.roundCap ? 1 : 0;
+}
+
+function packPointsLinesMaterialUniform(
+  item: PointsLinesKernelDrawItem,
+  matUboF32: Float32Array,
+): void {
+  matUboF32.fill(0);
+  matUboF32[0] = item.baseColor[0];
+  matUboF32[1] = item.baseColor[1];
+  matUboF32[2] = item.baseColor[2];
+  matUboF32[3] = item.baseColor[3];
+  matUboF32[4] = item.alphaCutoff;
+  matUboF32[5] = 0;
+  const uvT = item.uvTransform;
+  matUboF32[12] = uvT ? uvT[0] : 0;
+  matUboF32[13] = uvT ? uvT[1] : 0;
+  matUboF32[14] = uvT ? uvT[2] : 1;
+  matUboF32[15] = uvT ? uvT[3] : 1;
+  const uvM = item.uvMetadata;
+  matUboF32[16] = uvM ? uvM[0] : 0.5;
+  matUboF32[17] = uvM ? uvM[1] : 0.5;
+  matUboF32[18] = uvM ? uvM[2] : 0;
+  matUboF32[19] = uvM ? uvM[3] : 0;
+  const uvR = item.uvRotation;
+  matUboF32[20] = uvR ? uvR[0] : 1;
+  matUboF32[21] = uvR ? uvR[1] : 0;
+  matUboF32[22] = uvR ? uvR[2] : 0;
+  matUboF32[23] = uvR ? uvR[3] : 0;
+}
+
 export interface PointsLinesKernelFeatureHandle {
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
   setDraws(draws: readonly PointsLinesKernelDrawItem[]): boolean;
@@ -194,7 +254,6 @@ export function createPointsLinesKernelFeature(
       const prepared: PreparedDraw[] = [];
 
       const passRes = builder.addRasterPass('points-lines', {
-        when: () => activeDraws.length > 0,
         colorAttachments: [
           {
             target: colorTarget,
@@ -208,13 +267,16 @@ export function createPointsLinesKernelFeature(
                 target: depthTarget,
                 loadOp: 'load',
                 storeOp: 'store',
+                ...(depthTarget.format.includes('stencil')
+                  ? { stencilLoadOp: 'load' as const, stencilStoreOp: 'store' as const }
+                  : {}),
               },
             }
           : {}),
         prepare(frame, res) {
           prepared.length = 0;
           const sampleCount: 1 | 4 = !is1xTarget && frame.sampleCount === 4 ? 4 : 1;
-          const depthFormat: GPUTextureFormat = 'depth32float';
+          const depthFormat: GPUTextureFormat = depthTarget?.format ?? 'depth32float';
           const proj = frame.camera.proj;
           const worldScale = Math.abs(proj?.[5] ?? 1) * frame.height * 0.5;
           for (let i = 0; i < activeDraws.length; i++) {
@@ -230,55 +292,20 @@ export function createPointsLinesKernelFeature(
             );
             if (shader === undefined) continue;
 
-            viewUboF32.fill(0);
-            viewUboF32.set(frame.camera.viewProj, 0);
-            viewUboF32.set(item.model, 16);
-            viewUboF32[32] = frame.width;
-            viewUboF32[33] = frame.height;
-            if (item.kind === 'points') {
-              viewUboF32[34] = item.pointMinPixelSize;
-              viewUboF32[36] = item.sizeOrWidth;
-              viewUboF32[37] = 0;
-              viewUboF32[38] = item.pointShape;
-              viewUboF32[39] = item.worldUnits ? worldScale : 0;
-            } else {
-              viewUboF32[34] = 0;
-              viewUboF32[36] = item.sizeOrWidth;
-              viewUboF32[37] = 1;
-              viewUboF32[38] = 0;
-              viewUboF32[39] = item.worldUnits ? worldScale : 0;
-              viewUboF32[40] = item.dashSize;
-              viewUboF32[41] = item.gapSize;
-              viewUboF32[42] = item.dashOffset;
-              viewUboF32[43] = item.roundCap ? 1 : 0;
-            }
+            packPointsLinesViewUniform(
+              item,
+              frame.camera.viewProj,
+              frame.width,
+              frame.height,
+              worldScale,
+              viewUboF32,
+            );
             const viewSlice = res.writeUniform(viewUboBytes);
             const b0 = res.beginBindingSet();
             b0.bindUniformSlice(10, viewSlice.offset, viewSlice.length);
             const bg0 = b0.finish();
 
-            matUboF32.fill(0);
-            matUboF32[0] = item.baseColor[0];
-            matUboF32[1] = item.baseColor[1];
-            matUboF32[2] = item.baseColor[2];
-            matUboF32[3] = item.baseColor[3];
-            matUboF32[4] = item.alphaCutoff;
-            matUboF32[5] = 0;
-            const uvT = item.uvTransform;
-            matUboF32[12] = uvT ? uvT[0] : 0;
-            matUboF32[13] = uvT ? uvT[1] : 0;
-            matUboF32[14] = uvT ? uvT[2] : 1;
-            matUboF32[15] = uvT ? uvT[3] : 1;
-            const uvM = item.uvMetadata;
-            matUboF32[16] = uvM ? uvM[0] : 0.5;
-            matUboF32[17] = uvM ? uvM[1] : 0.5;
-            matUboF32[18] = uvM ? uvM[2] : 0;
-            matUboF32[19] = uvM ? uvM[3] : 0;
-            const uvR = item.uvRotation;
-            matUboF32[20] = uvR ? uvR[0] : 1;
-            matUboF32[21] = uvR ? uvR[1] : 0;
-            matUboF32[22] = uvR ? uvR[2] : 0;
-            matUboF32[23] = uvR ? uvR[3] : 0;
+            packPointsLinesMaterialUniform(item, matUboF32);
             const matSlice = res.writeUniform(matUboBytes);
             const b1 = res.beginBindingSet();
             b1.bindUniformSlice(0, matSlice.offset, matSlice.length);

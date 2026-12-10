@@ -1,3 +1,4 @@
+import { WATER_DEFORMATION_INPUTS } from '@forgeax/engine-types';
 import alphaHashSource from './alpha-hash.wgsl?raw';
 import atmosphereOpticsSource from './atmosphere-optics.wgsl?raw';
 import atmosphereTableAccessSource from './atmosphere-table-access.wgsl?raw';
@@ -58,6 +59,8 @@ import pointsLinesSource from './points-lines.wgsl?raw';
 import halfSceneColor from './post-scene-color.wgsl?raw';
 import candidate from './ray-screen-candidate.wgsl?raw';
 import sceneTemporalSource from './scene-temporal.wgsl?raw';
+import singleLayerWaterSource from './single-layer-water.wgsl?raw';
+import singleLayerWaterSurfaceV1Source from './single-layer-water-surface_v1.wgsl?raw';
 import skyProjection from './sky-sh.wgsl?raw';
 import skyPolynomial from './sky-sh-polynomial.wgsl?raw';
 import smaaBlend from './smaa-blend.wgsl?raw';
@@ -77,6 +80,9 @@ import volumeCompositeSource from './volume/volume-composite.wgsl?raw';
 import volumeInjectSource from './volume/volume-inject.wgsl?raw';
 import volumeIntegrateSource from './volume/volume-integrate.wgsl?raw';
 import volumeTemporalSource from './volume/volume-temporal.wgsl?raw';
+import waterTransitionContinuitySource from './water-transition-continuity.wgsl?raw';
+import waterUnderwaterSource from './water-underwater.wgsl?raw';
+import waterWavesSource from './water-waves.wgsl?raw';
 
 /** Sources embedded by the Shader build and consumed directly by runtime pipelines. */
 export const BLOOM_PREFILTER_WGSL = bloomPrefilter;
@@ -651,14 +657,23 @@ export const HZB_OCCLUSION_MIP0_WGSL = hzbOcclusionMip0Source;
 export const HZB_OCCLUSION_DOWNSAMPLE_WGSL = hzbOcclusionDownsampleSource;
 export const GPU_DRIVEN_OCCLUSION_CULL_WGSL = gpuDrivenOcclusionCullSource;
 
-const DECAL_APPLY_DEFERRED_BODY_WGSL = decalApply
-  .replace(/^\s*#import[^\n]*\n/gm, '')
-  .replace(/\nstruct DefaultDecalSurfaceOutput[\s\S]*$/m, '');
+const DECAL_APPLY_DEFERRED_FULL_BODY_WGSL = decalApply.replace(/^\s*#import[^\n]*\n/gm, '');
+
+const DECAL_APPLY_DEFERRED_BODY_WGSL = DECAL_APPLY_DEFERRED_FULL_BODY_WGSL.replace(
+  /\nstruct DefaultDecalSurfaceOutput[\s\S]*$/m,
+  '',
+);
 
 /** Single-authority Deferred G-Buffer DBuffer decal apply WGSL composed from `decal-apply.wgsl`. */
 export const DECAL_APPLY_DEFERRED_WGSL = [
   withoutImportPath(standardGBufferSource),
   DECAL_APPLY_DEFERRED_BODY_WGSL,
+].join('\n');
+
+/** Single-authority Compact Deferred (`standard-gbuffer/4`, `r32uint` `gbuffer-a`) DBuffer decal apply WGSL. */
+export const DECAL_APPLY_DEFERRED_COMPACT_WGSL = [
+  withoutImportPath(standardGBufferSource),
+  DECAL_APPLY_DEFERRED_FULL_BODY_WGSL,
 ].join('\n');
 
 /** Single-authority Forward/Float-GBuffer HDR DBuffer decal apply WGSL composed from `decal-apply-hdr.wgsl`. */
@@ -764,5 +779,212 @@ export const CLOUD_KERNEL_TRACE_WGSL = [
     cloudDepthMinMax,
     'fn cloud_mode0_view_sample_phase(',
     'fn cloud_mode0_pack_depth_km(',
+  ),
+].join('\n');
+
+export {
+  buildStandardOutputV2KernelWgsl,
+  createNeutralStandardOutputCandidateBytes,
+  packStandardOutputCandidate,
+  STANDARD_OUTPUT_CANDIDATE_BYTE_SIZE,
+  STANDARD_OUTPUT_CANDIDATE_FLOATS,
+  STANDARD_OUTPUT_NEUTRAL_CANDIDATE,
+  STANDARD_OUTPUT_V2_DITHER_POLICY,
+  STANDARD_OUTPUT_V2_ENTRY_POINTS,
+  STANDARD_OUTPUT_V2_GAMUT,
+  STANDARD_OUTPUT_V2_PARAMS_FLOATS,
+  STANDARD_OUTPUT_V2_WGSL,
+  type StandardOutputV2EntryPoint,
+  type StandardOutputV2KernelOptions,
+  type StandardOutputV2StageSelection,
+  selectStandardOutputV2EntryPoint,
+} from './standard-output-source.js';
+
+// --- Authoritative Water WGSL ---
+
+/** Single-source authoritative Single-Layer Water WGSL module (`single-layer-water.wgsl`). */
+export const SINGLE_LAYER_WATER_WGSL = withoutImportPath(singleLayerWaterSource);
+
+/** Single-source authoritative `SingleLayerWaterSurfaceInput` / `SingleLayerWaterSurfaceData` ABI. */
+export const SINGLE_LAYER_WATER_SURFACE_V1_WGSL = withoutImportPath(
+  singleLayerWaterSurfaceV1Source,
+);
+
+/** Single-source authoritative Underwater Post-Process WGSL (1x `texture_depth_2d` + A12 Wave-Hessian caustics). */
+export const WATER_UNDERWATER_WGSL = preprocessWgslDefines(
+  waterUnderwaterSource,
+  new Set(['WATER_UNDERWATER_KERNEL_PASS']),
+);
+
+/** Single-source authoritative Underwater Post-Process WGSL (4x `texture_depth_multisampled_2d` + A12 Wave-Hessian caustics). */
+export const WATER_UNDERWATER_MSAA_WGSL = preprocessWgslDefines(
+  waterUnderwaterSource,
+  new Set(['WATER_UNDERWATER_KERNEL_PASS', 'WATER_UNDERWATER_MSAA_DEPTH']),
+);
+
+const WATER_DEFORMATION_V1_ABI_WGSL = `struct WaterDeformationInput {
+  ${WATER_DEFORMATION_INPUTS.map((f) => `${f.name}: ${f.type},`).join('\n  ')}
+};
+struct WaterDeformationOutput {
+  currentPositionM: vec3<f32>,
+  previousPositionM: vec3<f32>,
+  currentNormalYUp: vec3<f32>,
+  previousNormalYUp: vec3<f32>,
+  waterMask: f32,
+  bodyRenderIndex: u32,
+};`;
+
+function buildSingleLayerWaterWavesKernelWgsl(): string {
+  const structsPart = shaderSection(
+    withoutImportPath(waterWavesSource),
+    'struct WaterBodyData {',
+    '@group(2) @binding(16) var<storage, read> waterBodyData',
+  );
+  const funcsRaw = shaderSection(
+    waterWavesSource,
+    'const WATER_WAVE_GRAVITY_M_PER_SEC2',
+    'struct WaterGerstnerSurfaceSample {',
+  );
+  const funcs2d = funcsRaw
+    .replace(
+      /let slice = i32\(waterInfoDescriptor\.sliceAndSize\.x\);[\s\S]*?let p11 = textureLoad\(waterInfoTexture, clamp\(high, vec2<i32>\(0\), maximum\), slice, 0\);/,
+      `let p00 = textureLoad(waterInfoTexture, clamp(low, vec2<i32>(0), maximum), 0);
+  let p10 = textureLoad(waterInfoTexture, clamp(vec2<i32>(high.x, low.y), vec2<i32>(0), maximum), 0);
+  let p01 = textureLoad(waterInfoTexture, clamp(vec2<i32>(low.x, high.y), vec2<i32>(0), maximum), 0);
+  let p11 = textureLoad(waterInfoTexture, clamp(high, vec2<i32>(0), maximum), 0);`,
+    )
+    .replace(
+      /fn waterDynamicBoundsContains[\s\S]*?^\}/m,
+      `fn waterDynamicBoundsContains(bodyIndex: u32, worldPositionM: vec3<f32>) -> bool {
+  let body = waterBodyData[bodyIndex];
+  let bounds = body.dynamicBoundsCenterExtentXZ;
+  if (any(bounds.zw <= vec2<f32>(0.0))) { return true; }
+  let minimum = bounds.xy - bounds.zw * 0.5;
+  let maximum = bounds.xy + bounds.zw * 0.5;
+  let sourceMode = (body.modeZoneSlice.x >> 1u) & 3u;
+  if (sourceMode == 1u) {
+    return all(worldPositionM.xz >= minimum) && all(worldPositionM.xz <= maximum);
+  }
+  return true;
+}`,
+    )
+    .replace(
+      /fn waterBodyVelocity[\s\S]*?^\}/m,
+      `fn waterBodyVelocity(bodyIndex: u32, worldXZ: vec2<f32>, vertexFlowMPerSec: vec2<f32>) -> vec2<f32> {
+  let body = waterBodyData[bodyIndex];
+  let sourceMode = (body.modeZoneSlice.x >> 1u) & 3u;
+  if (sourceMode == 2u) {
+    let baked = waterBakedSample(bodyIndex, worldXZ);
+    if (baked.valid) { return baked.heightDepthVelocity.zw; }
+  }
+  if (sourceMode == 1u && waterInfoDescriptor.centerAndExtent.z > 0.0) {
+    return waterInfoSampleAt(worldXZ).xy * 20.48 - vec2<f32>(10.24);
+  }
+  if (any(body.fixedHeightDepthVelocity.zw != vec2<f32>(0.0))) {
+    return body.fixedHeightDepthVelocity.zw;
+  }
+  return vertexFlowMPerSec;
+}`,
+    )
+    .replace(
+      /fn waterBodyHeightDepth[\s\S]*?^\}/m,
+      `fn waterBodyHeightDepth(bodyIndex: u32, worldXZ: vec2<f32>, bakedHeightDepthAndValidityM: vec3<f32>) -> vec3<f32> {
+  let body = waterBodyData[bodyIndex];
+  let sourceMode = (body.modeZoneSlice.x >> 1u) & 3u;
+  if (sourceMode == 2u) {
+    let baked = waterBakedHeightDepth(bodyIndex, worldXZ);
+    if (baked.z > 0.5) { return baked; }
+  }
+  if (sourceMode == 1u && waterInfoDescriptor.centerAndExtent.z > 0.0) {
+    let info = waterInfoHeightDepth(worldXZ);
+    if (info.z > 0.5) { return info; }
+  }
+  return vec3<f32>(body.fixedHeightDepthVelocity.xy, 1.0);
+}`,
+    )
+    .replace(
+      /fn waterHeightMappingVS[\s\S]*?^\}/m,
+      `fn waterHeightMappingVS(bodyIndex: u32, worldPositionM: vec3<f32>, bakedHeightDepthAndValidityM: vec3<f32>) -> WaterHeightMappingResult {
+  let body = waterBodyData[bodyIndex];
+  var sample = waterBodyHeightDepth(bodyIndex, worldPositionM.xz, bakedHeightDepthAndValidityM);
+  let sourceMode = (body.modeZoneSlice.x >> 1u) & 3u;
+  if (sourceMode == 1u && waterInfoDescriptor.centerAndExtent.z > 0.0 && (body.waveRange.w & 2u) == 0u) {
+    let encodedHeight = waterInfoFilteredSampleAt(worldPositionM.xz, true).z;
+    sample.x = mix(waterInfoDescriptor.heightRange.x, waterInfoDescriptor.heightRange.y, clamp(encodedHeight, 0.0, 1.0));
+    sample.z = select(0.0, 1.0, encodedHeight > 0.0);
+  }
+  let delta = select(0.0, sample.x - worldPositionM.y, sample.z > 0.5 && (body.waveRange.w & 2u) == 0u);
+  let deltaWpoM = vec3<f32>(0.0, delta, 0.0);
+  return WaterHeightMappingResult(worldPositionM + deltaWpoM, deltaWpoM);
+}`,
+    );
+
+  const continuityPart = waterTransitionContinuitySource
+    .replace(/^\s*#(define_import_path|import)[^\n]*\n/gm, '')
+    .replace(/#else[\s\S]*?#endif\n?/g, '')
+    .replace(/#if[^\n]*\n/g, '')
+    .replace(/#endif\n?/g, '');
+
+  return [structsPart, WATER_DEFORMATION_V1_ABI_WGSL, funcs2d, continuityPart].join('\n');
+}
+
+export const SINGLE_LAYER_WATER_WAVES_KERNEL_WGSL = buildSingleLayerWaterWavesKernelWgsl();
+
+function buildSingleLayerWaterOpticsKernelWgsl(): string {
+  const refractedSampleSection = shaderSection(
+    singleLayerWaterSource,
+    'struct WaterSceneSample {',
+    'fn waterEnvBrdf(',
+  )
+    .replace(/surfaceBackdropTexture/g, 't_scene_backdrop')
+    .replace(
+      /textureLoad\(surfaceRawDepthTexture,\s*([^,]+),\s*0\)\.r/g,
+      'textureLoad(surfaceRawDepthTexture, $1, 0)',
+    );
+
+  const aerialSection = shaderSection(
+    singleLayerWaterSource,
+    'struct WaterColorOutput {',
+    'fn waterColor(',
+  ).replace(
+    /fn waterAerialColor\([\s\S]*?air: AtmosphereTransport,/,
+    'struct WaterAtmosphereTransport { luminance: vec3<f32>, transmittance: vec3<f32> };\nfn waterAerialColor(\n  color: vec3<f32>, carried: vec3<f32>, throughput: vec3<f32>, air: WaterAtmosphereTransport,',
+  );
+
+  const temporalHelpers = SCENE_TEMPORAL_WGSL.replace(
+    '@id(64009) override sceneVelocityWithDepthOutput : bool = false;',
+    'const sceneVelocityWithDepthOutput : bool = false;',
+  );
+
+  return [
+    SINGLE_LAYER_WATER_SURFACE_V1_WGSL,
+    temporalHelpers,
+    refractedSampleSection,
+    aerialSection,
+  ].join('\n');
+}
+
+export const SINGLE_LAYER_WATER_OPTICS_KERNEL_WGSL = buildSingleLayerWaterOpticsKernelWgsl();
+
+export const SINGLE_LAYER_WATER_GBUFFER_KERNEL_WGSL = [
+  shaderSection(
+    standardGBufferSource,
+    'const STANDARD_GBUFFER_VALID_BIT',
+    'const STANDARD_GBUFFER_SCREEN_TRACE_CLASSIFIED_BIT',
+  ),
+  shaderSection(
+    standardGBufferSource,
+    'fn encodeStandardGBufferNormal(',
+    'fn decodeStandardGBufferNormal(',
+  ),
+  shaderSection(
+    standardGBufferSource,
+    'const COMPACT_SINGLE_LAYER_WATER',
+    'fn encodeCompactGBuffer(',
+  ),
+  shaderSection(
+    standardGBufferSource,
+    'fn encodeCompactWaterGBuffer(',
+    'fn encodeCompactBaseColor(',
   ),
 ].join('\n');

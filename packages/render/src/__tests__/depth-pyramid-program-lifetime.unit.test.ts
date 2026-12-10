@@ -91,11 +91,13 @@ describe('Depth pyramid program lifetime and portable fragment fallback', () => 
       'depth-init',
       'hzb-seed',
       'hzb-reduce-1',
+      'hzb-reduce-1-publish',
       'hzb-reduce-2',
       'hzb-reduce-3',
+      'hzb-reduce-3-publish',
     ]);
     for (const pass of info.passes.slice(1)) {
-      expect(pass.kind).toBe('raster');
+      expect(pass.kind).toBe(pass.name.endsWith('-publish') ? 'copy-texture' : 'raster');
     }
   });
 

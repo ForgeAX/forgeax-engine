@@ -60,6 +60,8 @@ const KERNEL_DEVICE_LIMIT_NAMES = [
   'maxStorageBuffersPerShaderStage',
   'maxBindGroups',
   'maxVertexAttributes',
+  'maxColorAttachments',
+  'maxColorAttachmentBytesPerSample',
 ] as const;
 
 export interface RawWasmWgpuKernel {
@@ -70,11 +72,19 @@ export interface RawWasmWgpuKernel {
   resize_surface?(width: number, height: number): void;
   set_host_surface_texture?(texture: unknown): void;
   set_capture_resolved(enabled: boolean): void;
+  supports_compute?(): boolean;
   supports_scene_4bgl(): boolean;
+  supports_forward_extras?(): boolean;
   supports_rg11b10ufloat_renderable?(): boolean;
   supports_depth32float_stencil8?(): boolean;
   supports_hzb_occlusion?(): boolean;
   supports_indirect_first_instance?(): boolean;
+  supports_cube_array_depth?(): boolean;
+  supports_float16_filterable?(): boolean;
+  supports_r16float_renderable?(): boolean;
+  supports_rg16float_renderable?(): boolean;
+  supports_rgba16float_renderable?(): boolean;
+  supports_rgba32float_renderable?(): boolean;
   gpu_memory_bytes(): number;
   trim_pool_textures?(): number;
   create_mesh(
@@ -133,7 +143,13 @@ export interface RawWasmWgpuKernel {
   supports_occlusion_draws?(): boolean;
   set_scene_light_modifiers?(ies: number, cookie: number, sampler: number, info: number): void;
   set_reflection_probes?(pmremArray: number, table: number): void;
+  set_scene_shadow_arrays?(csmTexId: number, spotTexId: number, pointTexId: number): void;
+  set_scene_shadow_map?(texId: number): void;
+  set_scene_ltc_textures?(lambertTexId: number, ggxTexId: number): void;
+  set_scene_planar_reflection?(reflectionTexId: number, uniformBufId: number): void;
   set_forward_screen_skylight?(bytes: Uint8Array): void;
+  set_forward_screen_sky_sh?(bytes: Uint8Array): void;
+  set_forward_screen_prefilter?(texId: number): void;
   upload_visible_surface_data?(
     visibleSurfaceRows: Uint32Array,
     prevObjectsBytes: Uint8Array,
@@ -394,6 +410,7 @@ function shaderProgramExtraJson(desc: KernelShaderProgramDesc): string | null {
     cullMode: desc.cullMode,
     frontFace: desc.frontFace,
     maxVertexStreamCount: desc.maxVertexStreamCount,
+    vertexStreamMask: desc.vertexStreamMask,
     prewarmDepthOnly: desc.prewarmDepthOnly,
   };
   // JSON.stringify omits the unset fields.
@@ -453,6 +470,13 @@ export class WasmWgpuRenderKernel
   private boundLightFunctionInfo = 0;
   private boundReflectionProbePmrem = 0;
   private boundReflectionProbeTable = 0;
+  private boundShadowCsm = 0;
+  private boundShadowSpot = 0;
+  private boundShadowPoint = 0;
+  private boundLtcLambert = 0;
+  private boundLtcGgx = 0;
+  private boundPlanarReflectionTex = 0;
+  private boundPlanarReflectionBuf = 0;
 
   /**
    * Creates a kernel that owns its device. With a canvas it presents to that canvas itself;
@@ -462,6 +486,8 @@ export class WasmWgpuRenderKernel
   /** Open frame batches; the views submitted inside one are a single frame to the observer. */
   private frameBatchDepth = 0;
   private frameBatchSubmitted = false;
+  private observerFrameDepth = 0;
+  private observerFrameSubmitted = false;
   private journal: JournaledWasmWgpuKernel | undefined;
   /** Callers waiting for submitted work, in request order. */
   private readonly workDoneWaiters: { readonly serial: number; readonly resolve: () => void }[] =
@@ -765,9 +791,30 @@ export class WasmWgpuRenderKernel
     this.raw.set_capture_resolved(enabled);
   }
 
+  supportsCompute(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    if (typeof this.raw.supports_compute === 'function') {
+      return this.raw.supports_compute() === true;
+    }
+    return this.raw.supports_scene_4bgl();
+  }
+
   supportsScene4Bgl(): boolean {
     if (this.disposed || this.rawPoisoned) return false;
     return this.raw.supports_scene_4bgl();
+  }
+
+  supportsForwardExtras(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    if (typeof this.raw.supports_forward_extras === 'function') {
+      return this.raw.supports_forward_extras() === true;
+    }
+    return this.raw.supports_scene_4bgl();
+  }
+
+  supportsExtendedLighting(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    return this.raw.supports_extended_lighting?.() === true;
   }
 
   supportsRg11b10ufloatRenderable(): boolean {
@@ -788,6 +835,143 @@ export class WasmWgpuRenderKernel
   supportsIndirectFirstInstance(): boolean {
     if (this.disposed || this.rawPoisoned) return false;
     return this.raw.supports_indirect_first_instance?.() === true;
+  }
+
+  supportsCubeArrayDepth(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    return this.raw.supports_cube_array_depth?.() === true;
+  }
+
+  float16Filterable(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    if (typeof this.raw.supports_float16_filterable === 'function') {
+      return this.raw.supports_float16_filterable() === true;
+    }
+    return this.raw.hdr_color_targets?.() === true;
+  }
+
+  r16floatRenderable(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    if (typeof this.raw.supports_r16float_renderable === 'function') {
+      return this.raw.supports_r16float_renderable() === true;
+    }
+    return this.raw.hdr_color_targets?.() === true;
+  }
+
+  rg16floatRenderable(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    if (typeof this.raw.supports_rg16float_renderable === 'function') {
+      return this.raw.supports_rg16float_renderable() === true;
+    }
+    return this.raw.hdr_color_targets?.() === true;
+  }
+
+  rgba16floatRenderable(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    if (typeof this.raw.supports_rgba16float_renderable === 'function') {
+      return this.raw.supports_rgba16float_renderable() === true;
+    }
+    return this.raw.hdr_color_targets?.() === true;
+  }
+
+  rgba32floatRenderable(): boolean {
+    if (this.disposed || this.rawPoisoned) return false;
+    if (typeof this.raw.supports_rgba32float_renderable === 'function') {
+      return this.raw.supports_rgba32float_renderable() === true;
+    }
+    return this.raw.hdr_color_targets?.() === true;
+  }
+
+  maxColorAttachments(): number {
+    return this.deviceLimits()?.maxColorAttachments ?? (this.supportsScene4Bgl() ? 8 : 4);
+  }
+
+  maxColorAttachmentBytesPerSample(): number {
+    return this.deviceLimits()?.maxColorAttachmentBytesPerSample ?? 32;
+  }
+
+  setSceneShadowArrays(
+    csmTexId: TextureId | 0,
+    spotTexId: TextureId | 0,
+    pointTexId: TextureId | 0,
+  ): void {
+    if (this.disposed || this.rawPoisoned) return;
+    const csm = csmTexId >>> 0;
+    const spot = spotTexId >>> 0;
+    const point = pointTexId >>> 0;
+    if (
+      csm === this.boundShadowCsm &&
+      spot === this.boundShadowSpot &&
+      point === this.boundShadowPoint
+    ) {
+      return;
+    }
+    this.boundShadowCsm = csm;
+    this.boundShadowSpot = spot;
+    this.boundShadowPoint = point;
+    this.raw.set_scene_shadow_arrays?.(csm, spot, point);
+  }
+
+  setSceneShadowMap(texId: TextureId | 0): void {
+    this.setSceneShadowArrays(texId, 0, 0);
+  }
+
+  setSceneLtcTextures(lambertTexId: TextureId | 0, ggxTexId: TextureId | 0): void {
+    if (this.disposed || this.rawPoisoned) return;
+    const lambert = lambertTexId >>> 0;
+    const ggx = ggxTexId >>> 0;
+    if (lambert === this.boundLtcLambert && ggx === this.boundLtcGgx) return;
+    this.boundLtcLambert = lambert;
+    this.boundLtcGgx = ggx;
+    this.raw.set_scene_ltc_textures?.(lambert, ggx);
+  }
+
+  setScenePlanarReflection(reflectionTexId: TextureId | 0, uniformBufId: BufferId | 0): void {
+    if (this.disposed || this.rawPoisoned) return;
+    const tex = reflectionTexId >>> 0;
+    const buf = uniformBufId >>> 0;
+    if (tex === this.boundPlanarReflectionTex && buf === this.boundPlanarReflectionBuf) return;
+    this.boundPlanarReflectionTex = tex;
+    this.boundPlanarReflectionBuf = buf;
+    this.raw.set_scene_planar_reflection?.(tex, buf);
+  }
+
+  private clearBoundTextureCache(id: number): void {
+    const u = id >>> 0;
+    if (this.boundShadowCsm === u) this.boundShadowCsm = 0;
+    if (this.boundShadowSpot === u) this.boundShadowSpot = 0;
+    if (this.boundShadowPoint === u) this.boundShadowPoint = 0;
+    if (this.boundLtcLambert === u) this.boundLtcLambert = 0;
+    if (this.boundLtcGgx === u) this.boundLtcGgx = 0;
+    if (this.boundPlanarReflectionTex === u) this.boundPlanarReflectionTex = 0;
+    if (this.boundReflectionProbePmrem === u) this.boundReflectionProbePmrem = 0;
+    if (this.boundLightFunctionAtlas === u) this.boundLightFunctionAtlas = 0;
+    if (this.boundCloudShadow === u) this.boundCloudShadow = 0;
+    if (this.boundLightModifiers[0] === u) this.boundLightModifiers[0] = 0;
+    if (this.boundLightModifiers[1] === u) this.boundLightModifiers[1] = 0;
+  }
+
+  private clearBoundBufferCache(id: number): void {
+    const u = id >>> 0;
+    if (this.boundPlanarReflectionBuf === u) this.boundPlanarReflectionBuf = 0;
+    if (this.boundReflectionProbeTable === u) this.boundReflectionProbeTable = 0;
+    if (this.boundLightFunctionInfo === u) this.boundLightFunctionInfo = 0;
+    if (this.boundLightModifiers[3] === u) this.boundLightModifiers[3] = 0;
+  }
+
+  private createWaveDSceneAssetApi(): Pick<
+    KernelAssetApi,
+    | 'setSceneShadowArrays'
+    | 'setSceneShadowMap'
+    | 'setSceneLtcTextures'
+    | 'setScenePlanarReflection'
+  > {
+    return {
+      setSceneShadowArrays: (csm, spot, point) => this.setSceneShadowArrays(csm, spot, point),
+      setSceneShadowMap: (texId) => this.setSceneShadowMap(texId),
+      setSceneLtcTextures: (lambert, ggx) => this.setSceneLtcTextures(lambert, ggx),
+      setScenePlanarReflection: (tex, buf) => this.setScenePlanarReflection(tex, buf),
+    };
   }
 
   registerTrimListener(listener: () => void): () => void {
@@ -822,65 +1006,11 @@ export class WasmWgpuRenderKernel
     return this.disposed || this.rawPoisoned ? undefined : this.raw.gpu_memory_bytes();
   }
 
-  private createAssetApi(): KernelAssetApi {
-    const unregisterRaw = this.raw.unregister_borrowed_texture?.bind(this.raw);
-    // A caller may release an import after the kernel is disposed; its textures are gone then.
-    const unregister =
-      unregisterRaw === undefined
-        ? undefined
-        : (id: number): void => {
-            if (!this.disposed && !this.rawPoisoned) unregisterRaw(id);
-          };
+  private createOptionalMeshAssetApi(): Pick<
+    KernelAssetApi,
+    'setMeshExternalVertexBuffer' | 'updateMeshVertices' | 'updateMeshIndices'
+  > {
     return {
-      supportsSplitVertexStreams: typeof this.raw.set_mesh_vertex_streams === 'function',
-      createMesh: (desc: KernelMeshDesc, vertexBytes: Uint8Array, indexBytes?: Uint8Array) => {
-        if (this.disposed)
-          return kernelErr('kernel-disposed', 'WasmWgpuRenderKernel', 'live kernel', 'disposed');
-        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createMesh', () =>
-          this.raw.create_mesh(
-            desc.vertexLayoutId,
-            vertexBytes,
-            indexBytes ?? null,
-            desc.indexCount,
-            desc.vertexCount,
-            desc.isUint32Index === true,
-            desc.topology ?? 0,
-            desc.label ?? null,
-          ),
-        );
-        if (!idRes.ok) return idRes;
-        if (
-          desc.submeshes !== undefined &&
-          desc.submeshes.length > 0 &&
-          typeof this.raw.set_mesh_submeshes === 'function'
-        ) {
-          const packed = new Uint32Array(desc.submeshes.length * 5);
-          for (let i = 0; i < desc.submeshes.length; i++) {
-            const s = desc.submeshes[i];
-            if (s === undefined) continue;
-            packed[i * 5] = (s.firstIndex ?? 0) >>> 0;
-            packed[i * 5 + 1] = (s.indexCount ?? 0) >>> 0;
-            packed[i * 5 + 2] = (s.baseVertex ?? 0) | 0;
-            packed[i * 5 + 3] = (s.firstVertex ?? 0) >>> 0;
-            packed[i * 5 + 4] = (s.vertexCount ?? 0) >>> 0;
-          }
-          this.raw.set_mesh_submeshes(idRes.value, packed);
-        }
-        if (
-          desc.vertexStreams !== undefined &&
-          desc.vertexStreams.length > 0 &&
-          typeof this.raw.set_mesh_vertex_streams === 'function'
-        ) {
-          const vsRes = wrapWasmCall(
-            'WasmWgpuRenderKernel.setMeshVertexStreams',
-            () =>
-              this.raw.set_mesh_vertex_streams?.(idRes.value, JSON.stringify(desc.vertexStreams)),
-            idRes.value,
-          );
-          if (!vsRes.ok) return vsRes;
-        }
-        return ok(idRes.value as MeshId);
-      },
       ...(typeof this.raw.set_mesh_external_vertex_buffer === 'function'
         ? {
             setMeshExternalVertexBuffer: (id: MeshId, bufferId: BufferId | undefined) =>
@@ -911,195 +1041,46 @@ export class WasmWgpuRenderKernel
               ),
           }
         : {}),
-      destroyMesh: (id: MeshId) =>
-        wrapWasmCall('WasmWgpuRenderKernel.destroyMesh', () => this.raw.destroy_mesh(id), id),
-      createTexture: (desc: KernelTextureDesc, initialBytes?: Uint8Array) => {
-        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createTexture', () =>
-          this.raw.create_texture(
-            desc.width,
-            desc.height,
-            desc.format,
-            desc.usage ?? 0,
-            initialBytes ?? null,
-            desc.mipLevelCount ?? 1,
-            desc.arrayLayerCount ?? 1,
-            desc.sampleCount ?? 1,
-            desc.label ?? null,
-            desc.dimension ?? null,
-          ),
-        );
-        if (!idRes.ok) return idRes;
-        return ok(idRes.value as TextureId);
-      },
-      destroyTexture: (id: TextureId) =>
-        wrapWasmCall('WasmWgpuRenderKernel.destroyTexture', () => this.raw.destroy_texture(id), id),
-      createDynamicTexture: (desc: DynamicTextureDesc) => {
-        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createDynamicTexture', () =>
-          this.raw.create_dynamic_texture(desc.width, desc.height, desc.format),
-        );
-        if (!idRes.ok) return idRes;
-        return ok(idRes.value as DynamicTextureId);
-      },
-      uploadDynamicTexture: (
-        id: DynamicTextureId,
-        revision: number,
-        width: number,
-        height: number,
-        source: DynamicTextureUploadSource,
-      ) => {
-        if (!isByteDynamicSource(source)) {
-          return kernelErr(
-            'kernel-capability-unsupported',
-            'WasmWgpuRenderKernel.uploadDynamicTexture',
-            'byte-backed DynamicTextureUploadSource',
-            'canvas/image sources are not directly uploadable inside wgpu-wasm',
-            id,
-          );
-        }
-        return wrapWasmCall(
-          'WasmWgpuRenderKernel.uploadDynamicTexture',
-          () => this.raw.upload_dynamic_texture(id, revision, width, height, source),
-          id,
-        );
-      },
-      destroyDynamicTexture: (id: DynamicTextureId) =>
-        wrapWasmCall(
-          'WasmWgpuRenderKernel.destroyDynamicTexture',
-          () => this.raw.destroy_dynamic_texture(id),
-          id,
-        ),
-      createBuffer: (desc: KernelBufferDesc, initialBytes?: Uint8Array) => {
-        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createBuffer', () =>
-          this.raw.create_buffer(desc.size, desc.usage, initialBytes ?? null, desc.label ?? null),
-        );
-        if (!idRes.ok) return idRes;
-        return ok(idRes.value as BufferId);
-      },
-      writeBuffer: (id: BufferId, offset: number, bytes: Uint8Array) =>
-        wrapWasmCall(
-          'WasmWgpuRenderKernel.writeBuffer',
-          () => this.raw.write_buffer(id, offset, bytes),
-          id,
-        ),
-      destroyBuffer: (id: BufferId) =>
-        wrapWasmCall('WasmWgpuRenderKernel.destroyBuffer', () => this.raw.destroy_buffer(id), id),
-      createSampler: (desc: KernelSamplerDesc) => {
-        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createSampler', () =>
-          this.raw.create_sampler(
-            1,
-            desc.addressModeU ?? null,
-            desc.addressModeV ?? null,
-            desc.addressModeW ?? null,
-            desc.magFilter ?? null,
-            desc.minFilter ?? null,
-            desc.mipmapFilter ?? null,
-            desc.compare ?? null,
-            desc.label ?? null,
-            desc.maxAnisotropy ?? null,
-          ),
-        );
-        if (!idRes.ok) return idRes;
-        return ok(idRes.value as SamplerId);
-      },
-      destroySampler: (id: SamplerId) =>
-        wrapWasmCall('WasmWgpuRenderKernel.destroySampler', () => this.raw.destroy_sampler(id), id),
-      registerShaderProgram: (source: KernelShaderProgramDesc) => {
-        const modulation = this.sceneLightModulationWgsl;
-        const desc =
-          modulation === undefined
-            ? source
-            : {
-                ...source,
-                code: source.code.replace(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL, () => modulation),
-              };
-        const vblJson = desc.vertexBufferLayouts ? JSON.stringify(desc.vertexBufferLayouts) : null;
-        const cfJson = desc.colorFormats ? JSON.stringify(desc.colorFormats) : null;
-        const extraJson = shaderProgramExtraJson(desc);
-        const idRes = wrapWasmCall('WasmWgpuRenderKernel.registerShaderProgram', () =>
-          this.raw.register_shader_program(
-            desc.code,
-            desc.vertexEntryPoint ?? null,
-            desc.fragmentEntryPoint ?? null,
-            desc.computeEntryPoint ?? null,
-            desc.layoutFamilyId,
-            vblJson,
-            cfJson,
-            desc.depthFormat ?? null,
-            desc.sampleCount ?? 1,
-            desc.blendMode ?? null,
-            desc.primitiveTopology ?? null,
-            desc.label ?? null,
-            extraJson,
-          ),
-        );
-        if (!idRes.ok) return idRes;
-        return ok(idRes.value as ShaderProgramId);
-      },
-      destroyShaderProgram: (id: ShaderProgramId) =>
-        wrapWasmCall(
-          'WasmWgpuRenderKernel.destroyShaderProgram',
-          () => this.raw.destroy_shader_program(id),
-          id,
-        ),
-      createMaterial: (desc: KernelMaterialDesc, initialParamBytes: Uint8Array) => {
-        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createMaterial', () =>
-          this.raw.create_material(
-            JSON.stringify({ ...desc, queue: desc.queue ?? 1000 }),
-            initialParamBytes,
-          ),
-        );
-        if (!idRes.ok) return idRes;
-        return ok(idRes.value as MaterialId);
-      },
-      ...(typeof this.raw.update_material_params === 'function'
-        ? {
-            updateMaterialParams: (id: MaterialId, paramBytes: Uint8Array) =>
-              wrapWasmCall(
-                'WasmWgpuRenderKernel.updateMaterialParams',
-                () => this.raw.update_material_params?.(id, paramBytes),
-                id,
-              ),
+    };
+  }
+
+  private createSceneLightingAssetApi(): Pick<
+    KernelAssetApi,
+    | 'setReflectionProbes'
+    | 'sceneLighting'
+    | 'setForwardScreenSkylight'
+    | 'setForwardScreenSkySh'
+    | 'setForwardScreenPrefilter'
+  > {
+    const supportsExtendedLighting = this.raw.supports_extended_lighting?.() === true;
+    // Bindings 20-21 (reflection probes) belong to `forward_extras` (>= 16 sampled textures),
+    // not `extended_lighting` (>= 28 sampled textures & >= 7 SSBOs).
+    const supportsForwardExtras =
+      typeof this.raw.supports_forward_extras === 'function'
+        ? this.raw.supports_forward_extras() === true
+        : supportsExtendedLighting || this.raw.supports_scene_4bgl();
+    const setReflectionProbesFn =
+      supportsForwardExtras && typeof this.raw.set_reflection_probes === 'function'
+        ? (ids: { readonly pmremArray: TextureId; readonly table: BufferId } | undefined) => {
+            if (this.disposed || this.rawPoisoned) return;
+            const pmrem = ids?.pmremArray ?? 0;
+            const table = ids?.table ?? 0;
+            if (
+              pmrem === this.boundReflectionProbePmrem &&
+              table === this.boundReflectionProbeTable
+            ) {
+              return;
+            }
+            this.boundReflectionProbePmrem = pmrem;
+            this.boundReflectionProbeTable = table;
+            this.raw.set_reflection_probes?.(pmrem, table);
           }
+        : undefined;
+    return {
+      ...(setReflectionProbesFn !== undefined
+        ? { setReflectionProbes: setReflectionProbesFn }
         : {}),
-      destroyMaterial: (id: MaterialId) =>
-        wrapWasmCall(
-          'WasmWgpuRenderKernel.destroyMaterial',
-          () => this.raw.destroy_material(id),
-          id,
-        ),
-      ...(typeof this.raw.set_scene_bounds_enabled === 'function'
-        ? {
-            sceneCulling: {
-              setBoundsEnabled: (enabled: boolean) => {
-                if (!this.disposed && !this.rawPoisoned)
-                  this.raw.set_scene_bounds_enabled?.(enabled);
-              },
-              boundsBytes: () =>
-                this.disposed || this.rawPoisoned ? 0 : (this.raw.scene_bounds_bytes?.() ?? 0),
-              supportsIndirectDraws: () =>
-                this.disposed || this.rawPoisoned
-                  ? false
-                  : (this.raw.supports_occlusion_draws?.() ?? false),
-              setIndirectDrawsEnabled: (enabled: boolean) => {
-                if (!this.disposed && !this.rawPoisoned)
-                  this.raw.set_scene_occlusion_draws_enabled?.(enabled);
-              },
-              indirectDrawsBytes: () =>
-                this.disposed || this.rawPoisoned
-                  ? 0
-                  : (this.raw.scene_occlusion_draws_bytes?.() ?? 0),
-            },
-          }
-        : {}),
-      ...(typeof this.raw.set_skin_joints === 'function'
-        ? {
-            setSkinJoints: (slotOffset: number, jointMatrices: Float32Array) =>
-              this.callRaw('WasmWgpuRenderKernel.setSkinJoints', () =>
-                this.raw.set_skin_joints?.(slotOffset, jointMatrices),
-              ),
-          }
-        : {}),
-      ...(this.raw.supports_extended_lighting?.() === true
+      ...(supportsExtendedLighting
         ? {
             sceneLighting: {
               setProjectionSource: (wgsl: string) => {
@@ -1138,25 +1119,8 @@ export class WasmWgpuRenderKernel
                 this.boundCloudShadow = map;
                 this.raw.set_scene_cloud_shadow?.(map);
               },
-              ...(typeof this.raw.set_reflection_probes === 'function'
-                ? {
-                    setReflectionProbes: (
-                      ids: { readonly pmremArray: TextureId; readonly table: BufferId } | undefined,
-                    ) => {
-                      if (this.disposed || this.rawPoisoned) return;
-                      const pmrem = ids?.pmremArray ?? 0;
-                      const table = ids?.table ?? 0;
-                      if (
-                        pmrem === this.boundReflectionProbePmrem &&
-                        table === this.boundReflectionProbeTable
-                      ) {
-                        return;
-                      }
-                      this.boundReflectionProbePmrem = pmrem;
-                      this.boundReflectionProbeTable = table;
-                      this.raw.set_reflection_probes?.(pmrem, table);
-                    },
-                  }
+              ...(setReflectionProbesFn !== undefined
+                ? { setReflectionProbes: setReflectionProbesFn }
                 : {}),
               writeTextureLayer: (
                 id: TextureId,
@@ -1172,44 +1136,63 @@ export class WasmWgpuRenderKernel
             },
           }
         : {}),
-      ...(this.raw.native_device !== undefined &&
-      this.raw.import_gpu_texture !== undefined &&
-      unregister !== undefined
-        ? {
-            nativeGpuDevice: () =>
-              this.disposed || this.rawPoisoned
-                ? this.ownedDevice
-                : (this.raw.native_device?.() as GPUDevice | undefined),
-            importGpuTexture: (texture: GPUTexture) => {
-              const id = this.nextBorrowedTextureId++ as TextureId;
-              const imported = wrapWasmCall(
-                'WasmWgpuRenderKernel.importGpuTexture',
-                () => this.raw.import_gpu_texture?.(id, texture),
-                id,
-              );
-              return imported.ok ? ok(id) : imported;
-            },
-            unregisterBorrowedTexture: (id: TextureId) => unregister(id),
-            ...(this.raw.set_external_texture === undefined
-              ? {}
-              : {
-                  setExternalTexture: (
-                    externalId: number,
-                    external: GPUExternalTexture | undefined,
-                  ) =>
-                    wrapWasmCall(
-                      'WasmWgpuRenderKernel.setExternalTexture',
-                      () => this.raw.set_external_texture?.(externalId, external),
-                      externalId,
-                    ),
-                }),
-          }
-        : {}),
       ...(typeof this.raw.set_forward_screen_skylight === 'function'
         ? {
             setForwardScreenSkylight: (bytes: Uint8Array) => {
               if (!this.disposed && !this.rawPoisoned)
                 this.raw.set_forward_screen_skylight?.(bytes);
+            },
+          }
+        : {}),
+      ...(typeof this.raw.set_forward_screen_sky_sh === 'function'
+        ? {
+            setForwardScreenSkySh: (bytes: Uint8Array) => {
+              if (!this.disposed && !this.rawPoisoned) this.raw.set_forward_screen_sky_sh?.(bytes);
+            },
+          }
+        : {}),
+      ...(typeof this.raw.set_forward_screen_prefilter === 'function'
+        ? {
+            setForwardScreenPrefilter: (texId: TextureId | undefined) => {
+              if (!this.disposed && !this.rawPoisoned)
+                this.raw.set_forward_screen_prefilter?.(texId ?? 0);
+            },
+          }
+        : {}),
+    };
+  }
+
+  private createCullingAndHzbAssetApi(): Pick<
+    KernelAssetApi,
+    | 'sceneCulling'
+    | 'uploadVisibleSurfaceData'
+    | 'uploadOcclusionCullingData'
+    | 'getSceneRowToObjectId'
+    | 'resetVisibleSurfaceHzb'
+    | 'getHzbController'
+  > {
+    return {
+      ...(typeof this.raw.set_scene_bounds_enabled === 'function'
+        ? {
+            sceneCulling: {
+              setBoundsEnabled: (enabled: boolean) => {
+                if (!this.disposed && !this.rawPoisoned)
+                  this.raw.set_scene_bounds_enabled?.(enabled);
+              },
+              boundsBytes: () =>
+                this.disposed || this.rawPoisoned ? 0 : (this.raw.scene_bounds_bytes?.() ?? 0),
+              supportsIndirectDraws: () =>
+                this.disposed || this.rawPoisoned
+                  ? false
+                  : (this.raw.supports_occlusion_draws?.() ?? false),
+              setIndirectDrawsEnabled: (enabled: boolean) => {
+                if (!this.disposed && !this.rawPoisoned)
+                  this.raw.set_scene_occlusion_draws_enabled?.(enabled);
+              },
+              indirectDrawsBytes: () =>
+                this.disposed || this.rawPoisoned
+                  ? 0
+                  : (this.raw.scene_occlusion_draws_bytes?.() ?? 0),
             },
           }
         : {}),
@@ -1309,6 +1292,66 @@ export class WasmWgpuRenderKernel
               this.hzbController ??= this.createHzbController();
               return this.hzbController;
             },
+          }
+        : {}),
+    };
+  }
+
+  private createNativeAndTransferAssetApi(): Pick<
+    KernelAssetApi,
+    | 'nativeGpuDevice'
+    | 'importGpuTexture'
+    | 'unregisterBorrowedTexture'
+    | 'setExternalTexture'
+    | 'discardReadbackTicket'
+    | 'writeTextureRegion'
+    | 'readBuffer'
+    | 'copyExternalImageToTexture'
+    | 'uploadTextureExternalImage'
+  > {
+    const unregisterRaw = this.raw.unregister_borrowed_texture?.bind(this.raw);
+    // A caller may release an import after the kernel is disposed; its textures are gone then.
+    const unregister =
+      unregisterRaw === undefined
+        ? undefined
+        : (id: number): void => {
+            if (!this.disposed && !this.rawPoisoned) unregisterRaw(id);
+          };
+    return {
+      ...(this.raw.native_device !== undefined &&
+      this.raw.import_gpu_texture !== undefined &&
+      unregister !== undefined
+        ? {
+            nativeGpuDevice: () =>
+              this.disposed || this.rawPoisoned
+                ? this.ownedDevice
+                : (this.raw.native_device?.() as GPUDevice | undefined),
+            importGpuTexture: (texture: GPUTexture) => {
+              const id = this.nextBorrowedTextureId++ as TextureId;
+              const imported = wrapWasmCall(
+                'WasmWgpuRenderKernel.importGpuTexture',
+                () => this.raw.import_gpu_texture?.(id, texture),
+                id,
+              );
+              return imported.ok ? ok(id) : imported;
+            },
+            unregisterBorrowedTexture: (id: TextureId) => {
+              this.clearBoundTextureCache(id);
+              unregister(id);
+            },
+            ...(this.raw.set_external_texture === undefined
+              ? {}
+              : {
+                  setExternalTexture: (
+                    externalId: number,
+                    external: GPUExternalTexture | undefined,
+                  ) =>
+                    wrapWasmCall(
+                      'WasmWgpuRenderKernel.setExternalTexture',
+                      () => this.raw.set_external_texture?.(externalId, external),
+                      externalId,
+                    ),
+                }),
           }
         : {}),
       ...(typeof this.raw.discard_readback_ticket === 'function'
@@ -1444,6 +1487,249 @@ export class WasmWgpuRenderKernel
               ),
           }
         : {}),
+    };
+  }
+
+  private createAssetApi(): KernelAssetApi {
+    return {
+      supportsSplitVertexStreams: typeof this.raw.set_mesh_vertex_streams === 'function',
+      createMesh: (desc: KernelMeshDesc, vertexBytes: Uint8Array, indexBytes?: Uint8Array) => {
+        if (this.disposed)
+          return kernelErr('kernel-disposed', 'WasmWgpuRenderKernel', 'live kernel', 'disposed');
+        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createMesh', () =>
+          this.raw.create_mesh(
+            desc.vertexLayoutId,
+            vertexBytes,
+            indexBytes ?? null,
+            desc.indexCount,
+            desc.vertexCount,
+            desc.isUint32Index === true,
+            desc.topology ?? 0,
+            desc.label ?? null,
+          ),
+        );
+        if (!idRes.ok) return idRes;
+        if (
+          desc.submeshes !== undefined &&
+          desc.submeshes.length > 0 &&
+          typeof this.raw.set_mesh_submeshes === 'function'
+        ) {
+          const packed = new Uint32Array(desc.submeshes.length * 5);
+          for (let i = 0; i < desc.submeshes.length; i++) {
+            const s = desc.submeshes[i];
+            if (s === undefined) continue;
+            packed[i * 5] = (s.firstIndex ?? 0) >>> 0;
+            packed[i * 5 + 1] = (s.indexCount ?? 0) >>> 0;
+            packed[i * 5 + 2] = (s.baseVertex ?? 0) | 0;
+            packed[i * 5 + 3] = (s.firstVertex ?? 0) >>> 0;
+            packed[i * 5 + 4] = (s.vertexCount ?? 0) >>> 0;
+          }
+          this.raw.set_mesh_submeshes(idRes.value, packed);
+        }
+        if (
+          desc.vertexStreams !== undefined &&
+          desc.vertexStreams.length > 0 &&
+          typeof this.raw.set_mesh_vertex_streams === 'function'
+        ) {
+          const vsRes = wrapWasmCall(
+            'WasmWgpuRenderKernel.setMeshVertexStreams',
+            () =>
+              this.raw.set_mesh_vertex_streams?.(idRes.value, JSON.stringify(desc.vertexStreams)),
+            idRes.value,
+          );
+          if (!vsRes.ok) return vsRes;
+        }
+        return ok(idRes.value as MeshId);
+      },
+      ...this.createOptionalMeshAssetApi(),
+      destroyMesh: (id: MeshId) =>
+        wrapWasmCall('WasmWgpuRenderKernel.destroyMesh', () => this.raw.destroy_mesh(id), id),
+      createTexture: (desc: KernelTextureDesc, initialBytes?: Uint8Array) => {
+        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createTexture', () =>
+          this.raw.create_texture(
+            desc.width,
+            desc.height,
+            desc.format,
+            desc.usage ?? 0,
+            initialBytes ?? null,
+            desc.mipLevelCount ?? 1,
+            desc.arrayLayerCount ?? 1,
+            desc.sampleCount ?? 1,
+            desc.label ?? null,
+            desc.dimension ?? null,
+          ),
+        );
+        if (!idRes.ok) return idRes;
+        return ok(idRes.value as TextureId);
+      },
+      destroyTexture: (id: TextureId) => {
+        this.clearBoundTextureCache(id);
+        return wrapWasmCall(
+          'WasmWgpuRenderKernel.destroyTexture',
+          () => this.raw.destroy_texture(id),
+          id,
+        );
+      },
+      createDynamicTexture: (desc: DynamicTextureDesc) => {
+        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createDynamicTexture', () =>
+          this.raw.create_dynamic_texture(desc.width, desc.height, desc.format),
+        );
+        if (!idRes.ok) return idRes;
+        return ok(idRes.value as DynamicTextureId);
+      },
+      uploadDynamicTexture: (
+        id: DynamicTextureId,
+        revision: number,
+        width: number,
+        height: number,
+        source: DynamicTextureUploadSource,
+      ) => {
+        if (!isByteDynamicSource(source)) {
+          return kernelErr(
+            'kernel-capability-unsupported',
+            'WasmWgpuRenderKernel.uploadDynamicTexture',
+            'byte-backed DynamicTextureUploadSource',
+            'canvas/image sources are not directly uploadable inside wgpu-wasm',
+            id,
+          );
+        }
+        return wrapWasmCall(
+          'WasmWgpuRenderKernel.uploadDynamicTexture',
+          () => this.raw.upload_dynamic_texture(id, revision, width, height, source),
+          id,
+        );
+      },
+      destroyDynamicTexture: (id: DynamicTextureId) => {
+        this.clearBoundTextureCache(id);
+        return wrapWasmCall(
+          'WasmWgpuRenderKernel.destroyDynamicTexture',
+          () => this.raw.destroy_dynamic_texture(id),
+          id,
+        );
+      },
+      createBuffer: (desc: KernelBufferDesc, initialBytes?: Uint8Array) => {
+        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createBuffer', () =>
+          this.raw.create_buffer(desc.size, desc.usage, initialBytes ?? null, desc.label ?? null),
+        );
+        if (!idRes.ok) return idRes;
+        return ok(idRes.value as BufferId);
+      },
+      writeBuffer: (id: BufferId, offset: number, bytes: Uint8Array) =>
+        wrapWasmCall(
+          'WasmWgpuRenderKernel.writeBuffer',
+          () => this.raw.write_buffer(id, offset, bytes),
+          id,
+        ),
+      destroyBuffer: (id: BufferId) => {
+        this.clearBoundBufferCache(id);
+        return wrapWasmCall(
+          'WasmWgpuRenderKernel.destroyBuffer',
+          () => this.raw.destroy_buffer(id),
+          id,
+        );
+      },
+      createSampler: (desc: KernelSamplerDesc) => {
+        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createSampler', () =>
+          this.raw.create_sampler(
+            1,
+            desc.addressModeU ?? null,
+            desc.addressModeV ?? null,
+            desc.addressModeW ?? null,
+            desc.magFilter ?? null,
+            desc.minFilter ?? null,
+            desc.mipmapFilter ?? null,
+            desc.compare ?? null,
+            desc.label ?? null,
+            desc.maxAnisotropy ?? null,
+          ),
+        );
+        if (!idRes.ok) return idRes;
+        return ok(idRes.value as SamplerId);
+      },
+      destroySampler: (id: SamplerId) => {
+        if (this.boundLightModifiers[2] === id >>> 0) this.boundLightModifiers[2] = 0;
+        return wrapWasmCall(
+          'WasmWgpuRenderKernel.destroySampler',
+          () => this.raw.destroy_sampler(id),
+          id,
+        );
+      },
+      registerShaderProgram: (source: KernelShaderProgramDesc) => {
+        const modulation = this.sceneLightModulationWgsl;
+        const desc =
+          modulation === undefined
+            ? source
+            : {
+                ...source,
+                code: source.code.replace(KERNEL_LIGHT_FUNCTION_FALLBACK_WGSL, () => modulation),
+              };
+        const vblJson = desc.vertexBufferLayouts ? JSON.stringify(desc.vertexBufferLayouts) : null;
+        const cfJson = desc.colorFormats ? JSON.stringify(desc.colorFormats) : null;
+        const extraJson = shaderProgramExtraJson(desc);
+        const idRes = wrapWasmCall('WasmWgpuRenderKernel.registerShaderProgram', () =>
+          this.raw.register_shader_program(
+            desc.code,
+            desc.vertexEntryPoint ?? null,
+            desc.fragmentEntryPoint ?? null,
+            desc.computeEntryPoint ?? null,
+            desc.layoutFamilyId,
+            vblJson,
+            cfJson,
+            desc.depthFormat ?? null,
+            desc.sampleCount ?? 1,
+            desc.blendMode ?? null,
+            desc.primitiveTopology ?? null,
+            desc.label ?? null,
+            extraJson,
+          ),
+        );
+        if (!idRes.ok) return idRes;
+        return ok(idRes.value as ShaderProgramId);
+      },
+      destroyShaderProgram: (id: ShaderProgramId) =>
+        wrapWasmCall(
+          'WasmWgpuRenderKernel.destroyShaderProgram',
+          () => this.raw.destroy_shader_program(id),
+          id,
+        ),
+      createMaterial: (desc: KernelMaterialDesc, initialParamBytes: Uint8Array) => {
+        const idRes = wrapWasmCall('WasmWgpuRenderKernel.createMaterial', () =>
+          this.raw.create_material(
+            JSON.stringify({ ...desc, queue: desc.queue ?? 1000 }),
+            initialParamBytes,
+          ),
+        );
+        if (!idRes.ok) return idRes;
+        return ok(idRes.value as MaterialId);
+      },
+      ...(typeof this.raw.update_material_params === 'function'
+        ? {
+            updateMaterialParams: (id: MaterialId, paramBytes: Uint8Array) =>
+              wrapWasmCall(
+                'WasmWgpuRenderKernel.updateMaterialParams',
+                () => this.raw.update_material_params?.(id, paramBytes),
+                id,
+              ),
+          }
+        : {}),
+      destroyMaterial: (id: MaterialId) =>
+        wrapWasmCall(
+          'WasmWgpuRenderKernel.destroyMaterial',
+          () => this.raw.destroy_material(id),
+          id,
+        ),
+      ...(typeof this.raw.set_skin_joints === 'function'
+        ? {
+            setSkinJoints: (slotOffset: number, jointMatrices: Float32Array) =>
+              this.callRaw('WasmWgpuRenderKernel.setSkinJoints', () =>
+                this.raw.set_skin_joints?.(slotOffset, jointMatrices),
+              ),
+          }
+        : {}),
+      ...this.createSceneLightingAssetApi(),
+      ...this.createWaveDSceneAssetApi(),
+      ...this.createCullingAndHzbAssetApi(),
+      ...this.createNativeAndTransferAssetApi(),
     };
   }
 
@@ -1656,6 +1942,7 @@ export class WasmWgpuRenderKernel
     });
     if (!submitRes.ok) return submitRes;
     if (this.frameBatchDepth > 0) this.frameBatchSubmitted = true;
+    else if (this.observerFrameDepth > 0) this.observerFrameSubmitted = true;
     else this.frameSubmitted?.();
     if (this.deviceErrorListeners.size > 0) {
       const deviceError = this.raw.take_device_error?.();
@@ -1912,6 +2199,18 @@ export class WasmWgpuRenderKernel
       }
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
     }
+  }
+
+  beginObserverFrame(): void {
+    this.observerFrameDepth += 1;
+  }
+
+  endObserverFrame(): void {
+    this.observerFrameDepth = Math.max(0, this.observerFrameDepth - 1);
+    if (this.observerFrameDepth > 0 || !this.observerFrameSubmitted) return;
+    this.observerFrameSubmitted = false;
+    if (this.frameBatchDepth > 0) this.frameBatchSubmitted = true;
+    else this.frameSubmitted?.();
   }
 
   beginFrameBatch(): void {

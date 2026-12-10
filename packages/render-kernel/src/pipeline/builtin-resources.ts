@@ -61,7 +61,7 @@ export class BuiltinResources {
             depthStencil: {
               format: 'depth32float',
               depthWriteEnabled: true,
-              depthCompare: 'less',
+              depthCompare: 'greater-equal',
               depthBias: 0,
               depthBiasSlopeScale: 0,
               depthBiasClamp: 0,

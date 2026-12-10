@@ -2,7 +2,13 @@
 
 import {
   BLOOM_DOWNSAMPLE_4_WGSL,
+  createNeutralStandardOutputCandidateBytes,
+  LTC_TABLE_HEIGHT,
+  LTC_TABLE_WIDTH,
+  LTC_TABLES,
   POST_SCENE_COLOR_HALF_WGSL,
+  STANDARD_OUTPUT_V2_WGSL,
+  type StandardOutputV2EntryPoint,
   TONEMAP_SHADER_MODE,
 } from '@forgeax/engine-shader';
 import type {
@@ -21,23 +27,54 @@ import {
   type TextureFormatCode,
 } from '../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../errors.js';
-import type { MaterialId, MeshId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
+import type {
+  BufferId,
+  MaterialId,
+  MeshId,
+  SamplerId,
+  ShaderProgramId,
+  TextureId,
+} from '../handles.js';
 import {
   LAYOUT_FAMILY_DEFERRED_LIGHTING,
+  LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE,
   LAYOUT_FAMILY_DEPTH_POSITION_ONLY,
   LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
   LAYOUT_FAMILY_FORWARD_SHADOW_PROJECT,
   LAYOUT_FAMILY_SCENE_4BGL,
+  packRenderStateStencilRef,
   RENDER_STATE_ADDITIVE_BLEND,
   RENDER_STATE_ALPHA_BLEND,
+  RENDER_STATE_ALPHA_TO_COVERAGE,
   RENDER_STATE_CULL_BACK,
   RENDER_STATE_CULL_FRONT,
   RENDER_STATE_CULL_NONE,
   RENDER_STATE_DEPTH_ALWAYS,
+  RENDER_STATE_DEPTH_EQUAL,
+  RENDER_STATE_DEPTH_GREATER,
   RENDER_STATE_DEPTH_GREATER_EQUAL,
+  RENDER_STATE_DEPTH_LESS,
+  RENDER_STATE_DEPTH_LESS_EQUAL,
   RENDER_STATE_DEPTH_WRITE,
+  RENDER_STATE_FRONT_FACE_CW,
+  RENDER_STATE_MULTIPLICATIVE_BLEND,
+  RENDER_STATE_PREMULTIPLIED_BLEND,
+  RENDER_STATE_SEEDED_EQUAL,
 } from '../pso-key.js';
+import {
+  buildBloomDownsampleComputeShader,
+  resolveBloomQualityLevel,
+  WGSL_KERNEL_BLOOM_PREFILTER,
+} from './bloom-kernels.js';
 import { BuiltinResources, RENDER_ENTRY_POINTS } from './builtin-resources.js';
+import {
+  classifyOitMaterial,
+  createOitAccumulateColorTargets,
+  createOitAccumulateDepthStencil,
+  OIT_FRAGMENT_ENTRY,
+  OIT_PREMULTIPLIED_FRAGMENT_ENTRY,
+  registerOitCompositeShader,
+} from './features/oit-composite-feature.js';
 import {
   FORWARD_DIRECTIONAL_SHADOW_PASS,
   FORWARD_SHADOW_COLOR_ENTRY,
@@ -48,36 +85,54 @@ import {
   WGSL_FORWARD_SHADOW_PROJECTION,
 } from './forward-screen-shadow.js';
 import {
+  buildKernel4BglPbrOitWgsl,
+  buildKernel4BglPbrWgsl,
+  buildKernelDeferredLightingWgsl,
+  buildKernelUniformPbrOitWgsl,
+  buildKernelUniformPbrWgsl,
+  downgradeDeferredGbufferTemporalToScene4Bgl,
   KERNEL_VERTEX_LAYOUT_DEBUG_LINES,
   KERNEL_VERTEX_LAYOUT_SKINNED,
   KERNEL_VERTEX_LAYOUT_STANDARD,
   KERNEL_WGSL_IBL_MULTISCATTER,
   KERNEL_WGSL_SPECULAR_AA,
+  UNIFORM_PBR_FLAG_INLINE_SSR,
+  UNIFORM_PBR_FLAG_PLANAR_REFLECTION,
+  UNIFORM_PBR_FLAG_RECT_AREA_LTC,
+  UNIFORM_PBR_FLAGS_ALL,
+  UNIFORM_PBR_FLAGS_OIT_ALL,
   WGSL_KERNEL_4BGL_DEPTH,
   WGSL_KERNEL_4BGL_GBUFFER,
   WGSL_KERNEL_4BGL_GBUFFER_SKINNED,
   WGSL_KERNEL_4BGL_NORMAL,
-  WGSL_KERNEL_4BGL_PBR,
-  WGSL_KERNEL_4BGL_PBR_FORWARD_SUN_SHADOW,
-  WGSL_KERNEL_4BGL_PBR_OPAQUE,
-  WGSL_KERNEL_4BGL_PBR_OPAQUE_SKINNED,
-  WGSL_KERNEL_4BGL_PBR_SKINNED,
   WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL,
+  WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL_SCENE4BGL,
   WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE,
   WGSL_KERNEL_BLOOM_BLUR_H,
   WGSL_KERNEL_BLOOM_BLUR_V,
-  WGSL_KERNEL_BLOOM_COMPOSITE,
   WGSL_KERNEL_BLOOM_EXTRACT_H,
   WGSL_KERNEL_CONTACT_SHADOW_MASK,
   WGSL_KERNEL_DEBUG_LINES,
   WGSL_KERNEL_DEFERRED_GBUFFER,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_SKINNED,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_SKINNED_UNTEXTURED,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_TEMPORAL,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_TEMPORAL_SKINNED,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_TEMPORAL_SKINNED_UNTEXTURED,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_TEMPORAL_UNTEXTURED,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_UNTEXTURED,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_SKINNED,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_SKINNED_UNTEXTURED,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_SSS,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_SSS_SKINNED,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_SSS_SKINNED_UNTEXTURED,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_SSS_UNTEXTURED,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_TEMPORAL,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_TEMPORAL_SKINNED,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_TEMPORAL_SKINNED_UNTEXTURED,
+  WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_TEMPORAL_UNTEXTURED,
   WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_UNTEXTURED,
   WGSL_KERNEL_DEFERRED_GBUFFER_SKINNED,
   WGSL_KERNEL_DEFERRED_GBUFFER_SKINNED_TEMPORAL,
@@ -86,27 +141,29 @@ import {
   WGSL_KERNEL_DEFERRED_GBUFFER_TEMPORAL,
   WGSL_KERNEL_DEFERRED_GBUFFER_UNTEXTURED,
   WGSL_KERNEL_DEFERRED_GBUFFER_UNTEXTURED_TEMPORAL,
-  WGSL_KERNEL_DEFERRED_LIGHTING,
-  WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS,
-  WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS_SUBSURFACE,
-  WGSL_KERNEL_DEFERRED_LIGHTING_SUBSURFACE,
+  WGSL_KERNEL_DEPTH_COPY,
   WGSL_KERNEL_DEPTH_PREPASS,
   WGSL_KERNEL_DEPTH_PREPASS_SKINNED,
   WGSL_KERNEL_DEPTH_RESOLVE_MSAA,
+  WGSL_KERNEL_DEPTH_RESOLVE_MSAA_SURFACE,
   WGSL_KERNEL_ENV_BACKGROUND,
   WGSL_KERNEL_ENV_BACKGROUND_CUBE,
   WGSL_KERNEL_FALLBACK_DEPTH,
   WGSL_KERNEL_FALLBACK_DEPTH_INSTANCED,
+  WGSL_KERNEL_FALLBACK_DEPTH_MASKED,
+  WGSL_KERNEL_FALLBACK_DEPTH_MASKED_SKINNED,
   WGSL_KERNEL_FALLBACK_DEPTH_SKINNED,
   WGSL_KERNEL_FXAA,
   WGSL_KERNEL_HZB_REDUCE,
   WGSL_KERNEL_HZB_SEED,
+  WGSL_KERNEL_HZB_SEED_MSAA,
   WGSL_KERNEL_MEDIUM_MSAA_PAIRED_RESOLVE,
   WGSL_KERNEL_MEDIUM_MSAA_PAIRED_RESOLVE_WITH_DEPTH,
   WGSL_KERNEL_PRESENT_BLIT,
   WGSL_KERNEL_SHADOW_DEPTH,
   WGSL_KERNEL_SHADOW_MASKED,
   WGSL_KERNEL_SHADOW_MASKED_SKINNED,
+  WGSL_KERNEL_SHADOW_SKINNED,
   WGSL_KERNEL_SHADOW_TILE_CLEAR,
   WGSL_KERNEL_SHADOW_TILE_EXTRACT,
   WGSL_KERNEL_SKYBOX,
@@ -117,10 +174,17 @@ import {
   WGSL_KERNEL_UI_LAYER_OVERLAY,
   WGSL_KERNEL_UI_OVERLAY,
   WGSL_KERNEL_UI_OVERLAY_STRAIGHT,
-  WGSL_KERNEL_UNIFORM_PBR,
-  WGSL_KERNEL_UNIFORM_PBR_INSTANCED,
-  WGSL_KERNEL_UNIFORM_PBR_SKINNED,
+  WGSL_KERNEL_UNIFORM_UNLIT_OIT,
 } from './shaders.js';
+import {
+  OIT_NON_ELIGIBLE_TRANSPARENT_QUEUE,
+  OIT_RIGID_PREMUL_QUEUE,
+  OIT_RIGID_STRAIGHT_QUEUE,
+  OIT_SKINNED_PREMUL_QUEUE,
+  OIT_SKINNED_STRAIGHT_QUEUE,
+  TRANSMISSION_BACK_TRANSPARENT_QUEUE,
+  TRANSMISSION_FRONT_TRANSPARENT_QUEUE,
+} from './standard-graph-passes.js';
 import { GPU_TEX_RENDER_ATTACHMENT, GPU_TEX_TEXTURE_BINDING } from './standard-renderer-helpers.js';
 import type {
   KernelResourceKey,
@@ -130,6 +194,8 @@ import type {
   KernelStandardMaterialInput,
   KernelStandardMeshInput,
   KernelTonemapMode,
+  UniformPbrOitVariantKind,
+  UniformPbrVariantKind,
 } from './types.js';
 
 export function topologyToMeshCode(topology: KernelStandardMeshInput['topology']): number {
@@ -146,6 +212,8 @@ export interface CachedMeshRecord {
   readonly indexCount: number;
   readonly vertexCount: number;
   readonly isUint32Index: boolean;
+  readonly hasSplitStreams?: boolean | undefined;
+  hasExternalVb?: boolean | undefined;
   submeshes: readonly {
     readonly firstIndex: number;
     readonly indexCount: number;
@@ -196,6 +264,28 @@ export function resolveSupportsScene4Bgl(kernel: RenderKernelExecutionTarget): b
   return false;
 }
 
+export function resolveSupportsCompute(kernel: RenderKernelExecutionTarget): boolean {
+  if (typeof kernel.supportsCompute === 'function') return kernel.supportsCompute();
+  if (typeof kernel.supportsCompute === 'boolean') return kernel.supportsCompute;
+  return resolveSupportsScene4Bgl(kernel);
+}
+
+export function resolveSupportsForwardExtras(kernel: RenderKernelExecutionTarget): boolean {
+  if (typeof kernel.supportsForwardExtras === 'function') return kernel.supportsForwardExtras();
+  if (typeof kernel.supportsForwardExtras === 'boolean') return kernel.supportsForwardExtras;
+  return resolveSupportsScene4Bgl(kernel);
+}
+
+export function resolveSupportsExtendedLighting(kernel: RenderKernelExecutionTarget): boolean {
+  if (typeof kernel.supportsExtendedLighting === 'function') {
+    return kernel.supportsExtendedLighting();
+  }
+  if (typeof kernel.supportsExtendedLighting === 'boolean') {
+    return kernel.supportsExtendedLighting;
+  }
+  return resolveSupportsScene4Bgl(kernel);
+}
+
 export function resolveSupportsDepth32FloatStencil8(kernel: RenderKernelExecutionTarget): boolean {
   if (typeof kernel.supportsDepth32FloatStencil8 === 'function') {
     return kernel.supportsDepth32FloatStencil8();
@@ -216,6 +306,53 @@ export function resolveSupportsRg11b10ufloatRenderable(
     return kernel.supportsRg11b10ufloatRenderable;
   }
   return false;
+}
+
+function readOptionalKernelBool(
+  kernel: RenderKernelExecutionTarget,
+  cap: boolean | (() => boolean) | undefined,
+  fallback: boolean,
+): boolean {
+  if (typeof cap === 'function') return cap.call(kernel);
+  if (typeof cap === 'boolean') return cap;
+  return fallback;
+}
+
+export function resolveSupportsCubeArrayDepth(kernel: RenderKernelExecutionTarget): boolean {
+  return readOptionalKernelBool(
+    kernel,
+    kernel.supportsCubeArrayDepth,
+    resolveSupportsScene4Bgl(kernel),
+  );
+}
+
+export function resolveFloat16Filterable(kernel: RenderKernelExecutionTarget): boolean {
+  return readOptionalKernelBool(kernel, kernel.float16Filterable, true);
+}
+
+export function resolveR16FloatRenderable(kernel: RenderKernelExecutionTarget): boolean {
+  return readOptionalKernelBool(kernel, kernel.r16floatRenderable, true);
+}
+
+export function resolveRg16FloatRenderable(kernel: RenderKernelExecutionTarget): boolean {
+  return readOptionalKernelBool(kernel, kernel.rg16floatRenderable, true);
+}
+
+export function resolveRgba16FloatRenderable(kernel: RenderKernelExecutionTarget): boolean {
+  return readOptionalKernelBool(kernel, kernel.rgba16floatRenderable, true);
+}
+
+export function resolveSupportsStorageTexture(kernel: RenderKernelExecutionTarget): boolean {
+  return resolveSupportsCompute(kernel);
+}
+
+export interface StandardResourceCapabilities {
+  readonly supportsCubeArrayDepth?: boolean | undefined;
+  readonly float16Filterable?: boolean | undefined;
+  readonly r16floatRenderable?: boolean | undefined;
+  readonly rg16floatRenderable?: boolean | undefined;
+  readonly rgba16floatRenderable?: boolean | undefined;
+  readonly supportsStorageTexture?: boolean | undefined;
 }
 
 export function tonemapModeToCode(mode: KernelTonemapMode | undefined): number {
@@ -392,7 +529,13 @@ const STAGE_VERTEX_FRAGMENT = 3;
 
 export function buildUniformPbrBindGroupLayouts(
   mode: 'standard' | 'skinned' | 'instanced',
+  float16Filterable = true,
+  featureFlags: number = UNIFORM_PBR_FLAGS_ALL,
 ): readonly (readonly KernelBindGroupLayoutEntry[])[] {
+  const ltcSampleType = float16Filterable ? 'float' : 'unfilterable-float';
+  const hasSsr = (featureFlags & UNIFORM_PBR_FLAG_INLINE_SSR) !== 0;
+  const hasPlanar = (featureFlags & UNIFORM_PBR_FLAG_PLANAR_REFLECTION) !== 0;
+  const hasLtc = (featureFlags & UNIFORM_PBR_FLAG_RECT_AREA_LTC) !== 0;
   const entries: KernelBindGroupLayoutEntry[] = [
     { binding: 0, visibility: STAGE_VERTEX_FRAGMENT, buffer: { type: 'uniform' } },
     { binding: 1, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
@@ -402,17 +545,15 @@ export function buildUniformPbrBindGroupLayouts(
     { binding: 5, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
     { binding: 6, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
     { binding: 7, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
-    { binding: 8, visibility: STAGE_FRAGMENT, texture: { sampleType: 'depth' } },
+    {
+      binding: 8,
+      visibility: STAGE_FRAGMENT,
+      texture: { sampleType: 'depth', viewDimension: '2d-array' },
+    },
     { binding: 9, visibility: STAGE_FRAGMENT, sampler: { type: 'comparison' } },
     { binding: 10, visibility: STAGE_FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
   ];
-  if (mode === 'skinned') {
-    entries.push({
-      binding: 11,
-      visibility: STAGE_VERTEX,
-      texture: { sampleType: 'unfilterable-float' },
-    });
-  } else if (mode === 'instanced') {
+  if (mode === 'skinned' || mode === 'instanced') {
     entries.push({ binding: 11, visibility: STAGE_VERTEX, buffer: { type: 'uniform' } });
   }
   entries.push(
@@ -422,16 +563,282 @@ export function buildUniformPbrBindGroupLayouts(
       texture: { sampleType: 'float', viewDimension: 'cube' },
     },
     { binding: 13, visibility: STAGE_FRAGMENT, texture: { sampleType: 'uint' } },
-    { binding: 14, visibility: STAGE_FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
-    { binding: 15, visibility: STAGE_FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
-    { binding: 28, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
   );
+  if (hasSsr) {
+    entries.push({
+      binding: 14,
+      visibility: STAGE_FRAGMENT,
+      texture: { sampleType: 'unfilterable-float' },
+    });
+  }
+  entries.push(
+    { binding: 15, visibility: STAGE_FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
+    {
+      binding: 22,
+      visibility: STAGE_FRAGMENT,
+      texture: { sampleType: 'depth', viewDimension: '2d-array' },
+    },
+  );
+  if (hasLtc) {
+    entries.push(
+      { binding: 24, visibility: STAGE_FRAGMENT, texture: { sampleType: ltcSampleType } },
+      { binding: 25, visibility: STAGE_FRAGMENT, texture: { sampleType: ltcSampleType } },
+    );
+  }
+  if (hasPlanar) {
+    entries.push(
+      { binding: 26, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } },
+      { binding: 27, visibility: STAGE_FRAGMENT, buffer: { type: 'uniform' } },
+    );
+  }
+  if (hasSsr) {
+    entries.push({ binding: 28, visibility: STAGE_FRAGMENT, texture: { sampleType: 'float' } });
+  }
   return [entries];
 }
 
-const UNIFORM_PBR_STANDARD_LAYOUT = buildUniformPbrBindGroupLayouts('standard');
-const UNIFORM_PBR_SKINNED_LAYOUT = buildUniformPbrBindGroupLayouts('skinned');
-const UNIFORM_PBR_INSTANCED_LAYOUT = buildUniformPbrBindGroupLayouts('instanced');
+const UNIFORM_PBR_BGL_CACHE = new Map<string, readonly (readonly KernelBindGroupLayoutEntry[])[]>();
+
+export function getCachedUniformPbrBgl(
+  mode: 'standard' | 'skinned' | 'instanced',
+  float16Filterable: boolean,
+  featureFlags: number,
+): readonly (readonly KernelBindGroupLayoutEntry[])[] {
+  const key = `${mode}:${float16Filterable ? 1 : 0}:${featureFlags}`;
+  const cached = UNIFORM_PBR_BGL_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  const built = buildUniformPbrBindGroupLayouts(mode, float16Filterable, featureFlags);
+  UNIFORM_PBR_BGL_CACHE.set(key, built);
+  return built;
+}
+
+interface UniformPbrVariantSpec {
+  readonly mode: 'standard' | 'skinned' | 'instanced';
+  readonly skinned: boolean;
+  readonly instanced: boolean;
+  readonly routeB: boolean;
+  readonly transparent: boolean;
+  readonly topology?: 'line-list' | 'line-strip' | 'point-list';
+  readonly label: string;
+}
+
+const UNIFORM_PBR_VARIANT_SPECS: Record<UniformPbrVariantKind, UniformPbrVariantSpec> = {
+  opaque: {
+    mode: 'standard',
+    skinned: false,
+    instanced: false,
+    routeB: false,
+    transparent: false,
+    label: 'standard.uniform-pbr-opaque',
+  },
+  transparent: {
+    mode: 'standard',
+    skinned: false,
+    instanced: false,
+    routeB: false,
+    transparent: true,
+    label: 'standard.uniform-pbr-transparent',
+  },
+  instanced: {
+    mode: 'instanced',
+    skinned: false,
+    instanced: true,
+    routeB: false,
+    transparent: false,
+    label: 'standard.uniform-pbr-instanced',
+  },
+  'opaque-skinned': {
+    mode: 'skinned',
+    skinned: true,
+    instanced: false,
+    routeB: false,
+    transparent: false,
+    label: 'standard.uniform-pbr-opaque-skinned',
+  },
+  'transparent-skinned': {
+    mode: 'skinned',
+    skinned: true,
+    instanced: false,
+    routeB: false,
+    transparent: true,
+    label: 'standard.uniform-pbr-transparent-skinned',
+  },
+  'line-list': {
+    mode: 'standard',
+    skinned: false,
+    instanced: false,
+    routeB: false,
+    transparent: false,
+    topology: 'line-list',
+    label: 'standard.uniform-pbr-line-list',
+  },
+  'line-strip': {
+    mode: 'standard',
+    skinned: false,
+    instanced: false,
+    routeB: false,
+    transparent: false,
+    topology: 'line-strip',
+    label: 'standard.uniform-pbr-line-strip',
+  },
+  points: {
+    mode: 'standard',
+    skinned: false,
+    instanced: false,
+    routeB: false,
+    transparent: false,
+    topology: 'point-list',
+    label: 'standard.uniform-pbr-points',
+  },
+  'forward-screen': {
+    mode: 'standard',
+    skinned: false,
+    instanced: false,
+    routeB: true,
+    transparent: false,
+    label: 'standard.uniform-pbr-forward-screen',
+  },
+  'forward-screen-skinned': {
+    mode: 'skinned',
+    skinned: true,
+    instanced: false,
+    routeB: true,
+    transparent: false,
+    label: 'standard.uniform-pbr-forward-screen-skinned',
+  },
+  'forward-screen-instanced': {
+    mode: 'instanced',
+    skinned: false,
+    instanced: true,
+    routeB: true,
+    transparent: false,
+    label: 'standard.uniform-pbr-forward-screen-instanced',
+  },
+};
+
+function buildUniformPbrVariantProgramDesc(
+  kind: UniformPbrVariantKind,
+  flags: number,
+  hdr: GPUTextureFormat,
+  float16Filterable: boolean,
+  alphaState: {
+    readonly colorTargets: readonly {
+      readonly format: GPUTextureFormat;
+      readonly blendMode: 'alpha';
+    }[];
+    readonly depthStencil: {
+      readonly format: 'depth32float';
+      readonly depthWriteEnabled: boolean;
+      readonly depthCompare: 'greater-equal';
+    };
+  },
+): KernelShaderProgramDesc {
+  const spec = UNIFORM_PBR_VARIANT_SPECS[kind];
+  const base = {
+    code: buildKernelUniformPbrWgsl({
+      skinned: spec.skinned,
+      instanced: spec.instanced,
+      ltcManualBilinear: !float16Filterable,
+      forwardScreenMode: spec.routeB ? 'route-b' : 'none',
+      featureFlags: flags,
+    }),
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: spec.routeB ? 'fs_forward_screen' : 'fs_opaque',
+    layoutFamilyId: 0,
+    bindGroupLayouts: getCachedUniformPbrBgl(spec.mode, float16Filterable, flags),
+    vertexBufferLayouts: spec.skinned
+      ? KERNEL_VERTEX_LAYOUT_SKINNED
+      : KERNEL_VERTEX_LAYOUT_STANDARD,
+    ...(spec.topology === undefined ? {} : { primitiveTopology: spec.topology }),
+    label: `${spec.label}.v${flags}`,
+  };
+  return spec.transparent
+    ? { ...base, ...alphaState }
+    : { ...base, colorFormats: [hdr], depthFormat: 'depth32float' };
+}
+
+interface UniformOitVariantSpec {
+  readonly mode: 'standard' | 'skinned' | 'instanced';
+  readonly skinned: boolean;
+  readonly instanced: boolean;
+  readonly unlit: boolean;
+  readonly premul: boolean;
+  readonly label: string;
+}
+
+const UNIFORM_OIT_VARIANT_SPECS: Record<UniformPbrOitVariantKind, UniformOitVariantSpec> = {
+  oit: {
+    mode: 'standard',
+    skinned: false,
+    instanced: false,
+    unlit: false,
+    premul: false,
+    label: 'standard.uniform-pbr-oit',
+  },
+  'oit-premul': {
+    mode: 'standard',
+    skinned: false,
+    instanced: false,
+    unlit: false,
+    premul: true,
+    label: 'standard.uniform-pbr-oit-premul',
+  },
+  'skinned-oit': {
+    mode: 'skinned',
+    skinned: true,
+    instanced: false,
+    unlit: false,
+    premul: false,
+    label: 'standard.uniform-pbr-skinned-oit',
+  },
+  'instanced-oit': {
+    mode: 'instanced',
+    skinned: false,
+    instanced: true,
+    unlit: false,
+    premul: false,
+    label: 'standard.uniform-pbr-instanced-oit',
+  },
+  'unlit-oit': {
+    mode: 'standard',
+    skinned: false,
+    instanced: false,
+    unlit: true,
+    premul: false,
+    label: 'standard.uniform-unlit-oit',
+  },
+};
+
+function buildUniformOitVariantProgramDesc(
+  kind: UniformPbrOitVariantKind,
+  flags: number,
+  float16Filterable: boolean,
+  oitColorTargets: ReturnType<typeof createOitAccumulateColorTargets>,
+  oitDepthStencil: ReturnType<typeof createOitAccumulateDepthStencil>,
+): KernelShaderProgramDesc {
+  const spec = UNIFORM_OIT_VARIANT_SPECS[kind];
+  const code = spec.unlit
+    ? WGSL_KERNEL_UNIFORM_UNLIT_OIT
+    : buildKernelUniformPbrOitWgsl({
+        skinned: spec.skinned,
+        instanced: spec.instanced,
+        ltcManualBilinear: !float16Filterable,
+        featureFlags: flags,
+      });
+  return {
+    code,
+    vertexEntryPoint: 'vs_main',
+    fragmentEntryPoint: spec.premul ? OIT_PREMULTIPLIED_FRAGMENT_ENTRY : OIT_FRAGMENT_ENTRY,
+    layoutFamilyId: 0,
+    bindGroupLayouts: getCachedUniformPbrBgl(spec.mode, float16Filterable, flags),
+    vertexBufferLayouts: spec.skinned
+      ? KERNEL_VERTEX_LAYOUT_SKINNED
+      : KERNEL_VERTEX_LAYOUT_STANDARD,
+    colorTargets: oitColorTargets,
+    depthStencil: oitDepthStencil,
+    label: `${spec.label}.v${flags}`,
+  };
+}
 const SKYBOX_LAYOUT: readonly (readonly KernelBindGroupLayoutEntry[])[] = [
   [{ binding: 0, visibility: STAGE_FRAGMENT, buffer: { type: 'uniform' } }],
 ];
@@ -474,6 +881,10 @@ function defineLazyShaderMap<T extends Record<string, () => ShaderProgramId>>(
   return Object.freeze(target) as { readonly [K in keyof T]: ShaderProgramId };
 }
 
+function resolveDeferredTemporalTargetFormat(hdr: GPUTextureFormat): GPUTextureFormat {
+  return hdr === 'rgba8unorm' ? 'rgba8unorm' : 'rgba16float';
+}
+
 function standardPrograms(
   builtin: BuiltinResources,
   assets: KernelAssetApi,
@@ -484,7 +895,15 @@ function standardPrograms(
   specularAaWgsl?: string,
   environmentMultiScatteringWgsl?: string,
   bloomFormat: GPUTextureFormat = hdr,
+  supportsForwardExtras = supported,
+  supportsCompute = supported,
+  capabilities?: StandardResourceCapabilities,
 ) {
+  const supportsCubeArrayDepth = capabilities?.supportsCubeArrayDepth ?? supported;
+  const supportsTemporalGroup3 = supported && typeof assets.uploadVisibleSurfaceData === 'function';
+  const float16Filterable = capabilities?.float16Filterable ?? true;
+  const r16floatRenderable = capabilities?.r16floatRenderable ?? true;
+  const ltcManualBilinear = !float16Filterable;
   const allocatedShaders: ShaderProgramId[] = [];
   const eagerShader = (desc: KernelShaderProgramDesc): ShaderProgramId => {
     const id = builtin.shader(desc);
@@ -539,7 +958,7 @@ function standardPrograms(
           depthStencil: {
             format: 'depth32float',
             depthWriteEnabled: true,
-            depthCompare: 'less',
+            depthCompare: 'greater-equal',
             depthBias: 0,
             depthBiasSlopeScale: 0,
             depthBiasClamp: 0,
@@ -605,72 +1024,135 @@ function standardPrograms(
       ),
     );
 
-  const pbr = lazyShader(() =>
-    supported
-      ? {
-          code: applySpecularAa(WGSL_KERNEL_4BGL_PBR),
-          vertexEntryPoint: 'vs_scene_index',
-          fragmentEntryPoint: 'fs_opaque',
-          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-          colorFormats: [hdr],
-          depthFormat: 'depth32float',
-          label: 'standard.4bgl-pbr',
-        }
-      : undefined,
+  const make4BglPbr = (
+    opts: {
+      readonly skinned?: boolean;
+      readonly noDiscard?: boolean;
+      readonly forwardScreenMode?: 'none' | 'route-a' | 'route-b';
+    },
+    label: string,
+  ) =>
+    lazyShader(() =>
+      supported
+        ? {
+            code: applySpecularAa(
+              buildKernel4BglPbrWgsl({
+                skinned: opts.skinned,
+                noDiscard: opts.noDiscard,
+                forwardExtras: supportsForwardExtras,
+                pointShadow: supportsCubeArrayDepth,
+                ltcManualBilinear,
+                forwardScreenMode: opts.forwardScreenMode ?? 'none',
+              }),
+            ),
+            vertexEntryPoint: opts.skinned === true ? 'vs_main' : 'vs_scene_index',
+            fragmentEntryPoint:
+              opts.forwardScreenMode === 'route-a'
+                ? 'fs_forward_sun_shadow'
+                : opts.forwardScreenMode === 'route-b'
+                  ? 'fs_forward_screen'
+                  : 'fs_opaque',
+            layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+            vertexBufferLayouts:
+              opts.skinned === true ? KERNEL_VERTEX_LAYOUT_SKINNED : KERNEL_VERTEX_LAYOUT_STANDARD,
+            colorFormats: [hdr],
+            depthFormat: 'depth32float',
+            label,
+          }
+        : undefined,
+    );
+
+  const pbr = make4BglPbr({}, 'standard.4bgl-pbr');
+  const pbrForwardSunShadow = make4BglPbr(
+    { forwardScreenMode: 'route-a' },
+    'standard.4bgl-pbr-forward-sun-shadow',
   );
-  const pbrForwardSunShadow = lazyShader(() =>
-    supported
-      ? {
-          code: applySpecularAa(WGSL_KERNEL_4BGL_PBR_FORWARD_SUN_SHADOW),
-          vertexEntryPoint: 'vs_scene_index',
-          fragmentEntryPoint: 'fs_forward_sun_shadow',
-          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-          colorFormats: [hdr],
-          depthFormat: 'depth32float',
-          label: 'standard.4bgl-pbr-forward-sun-shadow',
-        }
-      : undefined,
+  const pbrForwardSunShadowSkinned = make4BglPbr(
+    { skinned: true, forwardScreenMode: 'route-a' },
+    'standard.4bgl-pbr-forward-sun-shadow-skinned',
   );
-  const pbrOpaque = lazyShader(() =>
-    supported
-      ? {
-          code: applySpecularAa(WGSL_KERNEL_4BGL_PBR_OPAQUE),
-          vertexEntryPoint: 'vs_scene_index',
-          fragmentEntryPoint: 'fs_opaque',
-          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-          colorFormats: [hdr],
-          depthFormat: 'depth32float',
-          label: 'standard.4bgl-pbr-opaque',
-        }
-      : undefined,
+  const pbrForwardScreen = make4BglPbr(
+    { forwardScreenMode: 'route-b' },
+    'standard.4bgl-pbr-forward-screen',
   );
+  const pbrForwardScreenSkinned = make4BglPbr(
+    { skinned: true, forwardScreenMode: 'route-b' },
+    'standard.4bgl-pbr-forward-screen-skinned',
+  );
+  const pbrForwardScreenOpaque = make4BglPbr(
+    { noDiscard: true, forwardScreenMode: 'route-b' },
+    'standard.4bgl-pbr-forward-screen-opaque',
+  );
+  const pbrForwardScreenOpaqueSkinned = make4BglPbr(
+    { skinned: true, noDiscard: true, forwardScreenMode: 'route-b' },
+    'standard.4bgl-pbr-forward-screen-opaque-skinned',
+  );
+  const pbrOpaque = make4BglPbr({ noDiscard: true }, 'standard.4bgl-pbr-opaque');
   const pbrForwardOpaque = pbrOpaque;
-  const skinnedPbrOpaque = lazyShader(() =>
-    supported
-      ? {
-          code: applySpecularAa(WGSL_KERNEL_4BGL_PBR_OPAQUE_SKINNED),
-          vertexEntryPoint: 'vs_main',
-          fragmentEntryPoint: 'fs_opaque',
-          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
-          colorFormats: [hdr],
-          depthFormat: 'depth32float',
-          label: 'standard.4bgl-pbr-opaque-skinned',
-        }
-      : undefined,
+  const skinnedPbrOpaque = make4BglPbr(
+    { skinned: true, noDiscard: true },
+    'standard.4bgl-pbr-opaque-skinned',
   );
+  const make4BglOit = (skinned: boolean, premultiplied: boolean, label: string) =>
+    lazyShader(() =>
+      supported
+        ? {
+            code: applySpecularAa(
+              buildKernel4BglPbrOitWgsl({
+                skinned,
+                forwardExtras: supportsForwardExtras,
+                pointShadow: supportsCubeArrayDepth,
+                ltcManualBilinear,
+              }),
+            ),
+            vertexEntryPoint: skinned ? 'vs_main' : 'vs_scene_index',
+            fragmentEntryPoint: premultiplied
+              ? OIT_PREMULTIPLIED_FRAGMENT_ENTRY
+              : OIT_FRAGMENT_ENTRY,
+            layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+            vertexBufferLayouts: skinned
+              ? KERNEL_VERTEX_LAYOUT_SKINNED
+              : KERNEL_VERTEX_LAYOUT_STANDARD,
+            colorTargets: createOitAccumulateColorTargets(r16floatRenderable),
+            depthStencil: createOitAccumulateDepthStencil('depth32float'),
+            label,
+          }
+        : undefined,
+    );
+  const pbrOit = make4BglOit(false, false, 'standard.4bgl-pbr-oit');
+  const pbrOitPremultiplied = make4BglOit(false, true, 'standard.4bgl-pbr-oit-premul');
+  const skinnedPbrOit = make4BglOit(true, false, 'standard.4bgl-skinned-oit');
+  const skinnedPbrOitPremultiplied = make4BglOit(true, true, 'standard.4bgl-skinned-oit-premul');
+  let oitCompositeId: ShaderProgramId | undefined;
+  let oitCompositeMsaaId: ShaderProgramId | undefined;
+  const getOitComposite = (): ShaderProgramId => {
+    if (oitCompositeId !== undefined) return oitCompositeId;
+    const res = registerOitCompositeShader(assets, { hdrFormat: hdr, sampleCount: 1 });
+    oitCompositeId = res.ok ? res.value : (0 as ShaderProgramId);
+    if (oitCompositeId !== 0) allocatedShaders.push(oitCompositeId);
+    return oitCompositeId;
+  };
+  const getOitCompositeMsaa = (): ShaderProgramId => {
+    if (oitCompositeMsaaId !== undefined) return oitCompositeMsaaId;
+    const res = registerOitCompositeShader(assets, { hdrFormat: hdr, sampleCount: 4 });
+    oitCompositeMsaaId = res.ok ? res.value : (0 as ShaderProgramId);
+    if (oitCompositeMsaaId !== 0) allocatedShaders.push(oitCompositeMsaaId);
+    return oitCompositeMsaaId;
+  };
+  const temporalFormat = resolveDeferredTemporalTargetFormat(hdr);
   const sceneDataTemporal = lazyShader(() =>
     supported
       ? {
-          code: WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL,
+          code: supportsTemporalGroup3
+            ? WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL
+            : WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL_SCENE4BGL,
           vertexEntryPoint: 'vs_main',
           fragmentEntryPoint: 'fs_temporal',
-          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+          layoutFamilyId: supportsTemporalGroup3
+            ? LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE
+            : LAYOUT_FAMILY_SCENE_4BGL,
           vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-          colorTargets: [{ format: hdr, blendMode: 'none' }],
+          colorTargets: [{ format: temporalFormat, blendMode: 'none' }],
           depthStencil: {
             format: 'depth32float',
             depthWriteEnabled: false,
@@ -680,24 +1162,34 @@ function standardPrograms(
         }
       : undefined,
   );
-  const skinnedPbr = lazyShader(() =>
+  const sceneDataTemporalMsaa = lazyShader(() =>
     supported
       ? {
-          code: applySpecularAa(WGSL_KERNEL_4BGL_PBR_SKINNED),
+          code: supportsTemporalGroup3
+            ? WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL
+            : WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL_SCENE4BGL,
           vertexEntryPoint: 'vs_main',
-          fragmentEntryPoint: 'fs_opaque',
-          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
-          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
-          colorFormats: [hdr],
-          depthFormat: 'depth32float',
-          label: 'standard.4bgl-pbr-skinned',
+          fragmentEntryPoint: 'fs_temporal',
+          layoutFamilyId: supportsTemporalGroup3
+            ? LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE
+            : LAYOUT_FAMILY_SCENE_4BGL,
+          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
+          colorTargets: [{ format: temporalFormat, blendMode: 'none' }],
+          depthStencil: {
+            format: 'depth32float',
+            depthWriteEnabled: false,
+            depthCompare: 'greater-equal',
+          },
+          sampleCount: 4,
+          label: 'standard.4bgl-scene-data-temporal-msaa',
         }
       : undefined,
   );
+  const skinnedPbr = make4BglPbr({ skinned: true }, 'standard.4bgl-pbr-skinned');
   const shadowDepthStencil = {
     format: 'depth32float' as const,
     depthWriteEnabled: true,
-    depthCompare: 'less-equal' as const,
+    depthCompare: 'greater-equal' as const,
     depthBias: 0,
     depthBiasSlopeScale: 0.0,
     depthBiasClamp: 0.0,
@@ -745,6 +1237,79 @@ function standardPrograms(
         }
       : undefined,
   );
+  const skinnedShadowOpaque = lazyShader(() =>
+    supported
+      ? {
+          code: WGSL_KERNEL_SHADOW_SKINNED,
+          vertexEntryPoint: 'vs_shadow',
+          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
+          colorFormats: [],
+          depthStencil: shadowDepthStencil,
+          label: 'standard.default-shadow-caster-skinned-opaque',
+        }
+      : undefined,
+  );
+  const shadowReflected = lazyShader(() =>
+    supported
+      ? {
+          code: WGSL_KERNEL_SHADOW_DEPTH,
+          vertexEntryPoint: 'vs_shadow',
+          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
+          maxVertexStreamCount: 2,
+          colorFormats: [],
+          depthStencil: shadowDepthStencil,
+          frontFace: 'cw' as const,
+          label: 'standard.default-shadow-caster-reflected',
+        }
+      : undefined,
+  );
+  const shadowMaskedReflected = lazyShader(() =>
+    supported
+      ? {
+          code: WGSL_KERNEL_SHADOW_MASKED,
+          vertexEntryPoint: 'vs_shadow',
+          fragmentEntryPoint: 'fs_shadow_masked',
+          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
+          maxVertexStreamCount: 3,
+          colorFormats: [],
+          depthStencil: shadowDepthStencil,
+          frontFace: 'cw' as const,
+          label: 'standard.default-shadow-caster-masked-reflected',
+        }
+      : undefined,
+  );
+  const skinnedShadowReflected = lazyShader(() =>
+    supported
+      ? {
+          code: WGSL_KERNEL_SHADOW_MASKED_SKINNED,
+          vertexEntryPoint: 'vs_shadow',
+          fragmentEntryPoint: 'fs_shadow_masked',
+          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
+          colorFormats: [],
+          depthStencil: shadowDepthStencil,
+          frontFace: 'cw' as const,
+          label: 'standard.default-shadow-caster-skinned-reflected',
+        }
+      : undefined,
+  );
+  const skinnedShadowOpaqueReflected = lazyShader(() =>
+    supported
+      ? {
+          code: WGSL_KERNEL_SHADOW_SKINNED,
+          vertexEntryPoint: 'vs_shadow',
+          layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+          vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
+          colorFormats: [],
+          depthStencil: shadowDepthStencil,
+          frontFace: 'cw' as const,
+          label: 'standard.default-shadow-caster-skinned-opaque-reflected',
+        }
+      : undefined,
+  );
   const unbiasedDepth = {
     format: 'depth32float' as const,
     depthWriteEnabled: true,
@@ -762,12 +1327,16 @@ function standardPrograms(
     layout: typeof KERNEL_VERTEX_LAYOUT_STANDARD,
     label: string,
     unbiased = false,
+    maxVertexStreamCount?: number,
+    fragmentEntryPoint?: string,
   ) =>
     lazyShader(() => ({
       code,
       vertexEntryPoint: 'vs_shadow',
+      ...(fragmentEntryPoint === undefined ? {} : { fragmentEntryPoint }),
       layoutFamilyId: 0,
       vertexBufferLayouts: layout,
+      ...(maxVertexStreamCount === undefined ? {} : { maxVertexStreamCount }),
       colorFormats: [],
       depthStencil: unbiased ? unbiasedDepth : shadowDepthStencil,
       label,
@@ -796,7 +1365,7 @@ function standardPrograms(
     WGSL_KERNEL_DEPTH_PREPASS,
     KERNEL_VERTEX_LAYOUT_STANDARD,
     'standard.depth-prepass',
-    2,
+    1,
   );
   const depthPrepassSkinned = prepass4(
     WGSL_KERNEL_DEPTH_PREPASS_SKINNED,
@@ -904,28 +1473,50 @@ function standardPrograms(
     WGSL_KERNEL_FALLBACK_DEPTH,
     KERNEL_VERTEX_LAYOUT_STANDARD,
     'standard.fallback-shadow-depth',
+    false,
+    1,
   );
   const fallbackShadowDepthInstanced = fbDepth(
     WGSL_KERNEL_FALLBACK_DEPTH_INSTANCED,
     KERNEL_VERTEX_LAYOUT_STANDARD,
     'standard.fallback-shadow-depth-instanced',
+    false,
+    1,
   );
   const fallbackShadowDepthSkinned = fbDepth(
     WGSL_KERNEL_FALLBACK_DEPTH_SKINNED,
     KERNEL_VERTEX_LAYOUT_SKINNED,
     'standard.fallback-shadow-depth-skinned',
   );
+  const fallbackShadowDepthMasked = fbDepth(
+    WGSL_KERNEL_FALLBACK_DEPTH_MASKED,
+    KERNEL_VERTEX_LAYOUT_STANDARD,
+    'standard.fallback-shadow-depth-masked',
+    false,
+    3,
+    'fs_shadow_masked',
+  );
+  const fallbackShadowDepthMaskedSkinned = fbDepth(
+    WGSL_KERNEL_FALLBACK_DEPTH_MASKED_SKINNED,
+    KERNEL_VERTEX_LAYOUT_SKINNED,
+    'standard.fallback-shadow-depth-masked-skinned',
+    false,
+    undefined,
+    'fs_shadow_masked',
+  );
   const fallbackDepthPrepass = fbDepth(
     WGSL_KERNEL_FALLBACK_DEPTH,
     KERNEL_VERTEX_LAYOUT_STANDARD,
     'standard.fallback-depth-prepass',
     true,
+    1,
   );
   const fallbackDepthPrepassInstanced = fbDepth(
     WGSL_KERNEL_FALLBACK_DEPTH_INSTANCED,
     KERNEL_VERTEX_LAYOUT_STANDARD,
     'standard.fallback-depth-prepass-instanced',
     true,
+    1,
   );
   const fallbackDepthPrepassSkinned = fbDepth(
     WGSL_KERNEL_FALLBACK_DEPTH_SKINNED,
@@ -933,27 +1524,27 @@ function standardPrograms(
     'standard.fallback-depth-prepass-skinned',
     true,
   );
+  const fallbackDepthPrepassMasked = fbDepth(
+    WGSL_KERNEL_FALLBACK_DEPTH_MASKED,
+    KERNEL_VERTEX_LAYOUT_STANDARD,
+    'standard.fallback-depth-prepass-masked',
+    true,
+    3,
+    'fs_shadow_masked',
+  );
+  const fallbackDepthPrepassMaskedSkinned = fbDepth(
+    WGSL_KERNEL_FALLBACK_DEPTH_MASKED_SKINNED,
+    KERNEL_VERTEX_LAYOUT_SKINNED,
+    'standard.fallback-depth-prepass-masked-skinned',
+    true,
+    undefined,
+    'fs_shadow_masked',
+  );
   const contactShadowMask = screen(
     WGSL_KERNEL_CONTACT_SHADOW_MASK,
     'rgba8unorm',
     'standard.contact-shadow-mask',
   );
-  const uniform = {
-    code: WGSL_KERNEL_UNIFORM_PBR,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_opaque',
-    layoutFamilyId: 0,
-    bindGroupLayouts: UNIFORM_PBR_STANDARD_LAYOUT,
-    vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-  };
-  const uniformSkinned = {
-    code: WGSL_KERNEL_UNIFORM_PBR_SKINNED,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_opaque',
-    layoutFamilyId: 0,
-    bindGroupLayouts: UNIFORM_PBR_SKINNED_LAYOUT,
-    vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_SKINNED,
-  };
   const alphaState = {
     colorTargets: [{ format: hdr, blendMode: 'alpha' as const }],
     depthStencil: {
@@ -962,60 +1553,76 @@ function standardPrograms(
       depthCompare: 'greater-equal' as const,
     },
   };
-  const uniformPbrOpaque = lazyShader(() => ({
-    ...uniform,
-    colorFormats: [hdr],
-    depthFormat: 'depth32float',
-    label: 'standard.uniform-pbr-opaque',
-  }));
-  const uniformPbrInstanced = lazyShader(() => ({
-    code: WGSL_KERNEL_UNIFORM_PBR_INSTANCED,
-    vertexEntryPoint: 'vs_main',
-    fragmentEntryPoint: 'fs_opaque',
-    layoutFamilyId: 0,
-    bindGroupLayouts: UNIFORM_PBR_INSTANCED_LAYOUT,
-    vertexBufferLayouts: KERNEL_VERTEX_LAYOUT_STANDARD,
-    colorFormats: [hdr],
-    depthFormat: 'depth32float',
-    label: 'standard.uniform-pbr-instanced',
-  }));
-  const uniformPbrTransparent = lazyShader(() => ({
-    ...uniform,
-    ...alphaState,
-    label: 'standard.uniform-pbr-transparent',
-  }));
-  const uniformPbrOpaqueSkinned = lazyShader(() => ({
-    ...uniformSkinned,
-    colorFormats: [hdr],
-    depthFormat: 'depth32float',
-    label: 'standard.uniform-pbr-opaque-skinned',
-  }));
-  const uniformPbrTransparentSkinned = lazyShader(() => ({
-    ...uniformSkinned,
-    ...alphaState,
-    label: 'standard.uniform-pbr-transparent-skinned',
-  }));
-  const uniformPbrLineList = lazyShader(() => ({
-    ...uniform,
-    colorFormats: [hdr],
-    depthFormat: 'depth32float',
-    primitiveTopology: 'line-list',
-    label: 'standard.uniform-pbr-line-list',
-  }));
-  const uniformPbrLineStrip = lazyShader(() => ({
-    ...uniform,
-    colorFormats: [hdr],
-    depthFormat: 'depth32float',
-    primitiveTopology: 'line-strip',
-    label: 'standard.uniform-pbr-line-strip',
-  }));
-  const uniformPbrPoints = lazyShader(() => ({
-    ...uniform,
-    colorFormats: [hdr],
-    depthFormat: 'depth32float',
-    primitiveTopology: 'point-list',
-    label: 'standard.uniform-pbr-points',
-  }));
+  const oitColorTargets = createOitAccumulateColorTargets(r16floatRenderable);
+  const oitDepthStencil = createOitAccumulateDepthStencil('depth32float');
+  const uniformPbrCache = new Map<string, ShaderProgramId>();
+  const getUniformPbrShader = (
+    kind: UniformPbrVariantKind,
+    featureFlags: number,
+  ): ShaderProgramId => {
+    const mask =
+      kind === 'transparent' || kind === 'transparent-skinned'
+        ? UNIFORM_PBR_FLAGS_OIT_ALL
+        : UNIFORM_PBR_FLAGS_ALL;
+    const flags = featureFlags & mask;
+    const key = `${kind}:${flags}`;
+    const existing = uniformPbrCache.get(key);
+    if (existing !== undefined) return existing;
+    const res = assets.registerShaderProgram(
+      buildUniformPbrVariantProgramDesc(kind, flags, hdr, float16Filterable, alphaState),
+    );
+    const id = res.ok ? res.value : (0 as ShaderProgramId);
+    uniformPbrCache.set(key, id);
+    if (id !== 0) allocatedShaders.push(id);
+    return id;
+  };
+  const uniformOitCache = new Map<string, ShaderProgramId>();
+  const getUniformPbrOitShader = (
+    kind: UniformPbrOitVariantKind,
+    featureFlags: number,
+  ): ShaderProgramId => {
+    const flags = featureFlags & UNIFORM_PBR_FLAGS_OIT_ALL;
+    const key = `${kind}:${flags}`;
+    const existing = uniformOitCache.get(key);
+    if (existing !== undefined) return existing;
+    const res = assets.registerShaderProgram(
+      buildUniformOitVariantProgramDesc(
+        kind,
+        flags,
+        float16Filterable,
+        oitColorTargets,
+        oitDepthStencil,
+      ),
+    );
+    const id = res.ok ? res.value : (0 as ShaderProgramId);
+    uniformOitCache.set(key, id);
+    if (id !== 0) allocatedShaders.push(id);
+    return id;
+  };
+  const uniformPbrOpaque = () => getUniformPbrShader('opaque', UNIFORM_PBR_FLAGS_ALL);
+  const uniformPbrInstanced = () => getUniformPbrShader('instanced', UNIFORM_PBR_FLAGS_ALL);
+  const uniformPbrForwardScreen = () =>
+    getUniformPbrShader('forward-screen', UNIFORM_PBR_FLAGS_ALL);
+  const uniformPbrForwardScreenSkinned = () =>
+    getUniformPbrShader('forward-screen-skinned', UNIFORM_PBR_FLAGS_ALL);
+  const uniformPbrForwardScreenInstanced = () =>
+    getUniformPbrShader('forward-screen-instanced', UNIFORM_PBR_FLAGS_ALL);
+  const uniformPbrOit = () => getUniformPbrOitShader('oit', UNIFORM_PBR_FLAGS_OIT_ALL);
+  const uniformPbrOitPremultiplied = () =>
+    getUniformPbrOitShader('oit-premul', UNIFORM_PBR_FLAGS_OIT_ALL);
+  const uniformPbrSkinnedOit = () =>
+    getUniformPbrOitShader('skinned-oit', UNIFORM_PBR_FLAGS_OIT_ALL);
+  const uniformPbrInstancedOit = () =>
+    getUniformPbrOitShader('instanced-oit', UNIFORM_PBR_FLAGS_OIT_ALL);
+  const uniformUnlitOit = () => getUniformPbrOitShader('unlit-oit', UNIFORM_PBR_FLAGS_OIT_ALL);
+  const uniformPbrTransparent = () => getUniformPbrShader('transparent', UNIFORM_PBR_FLAGS_OIT_ALL);
+  const uniformPbrOpaqueSkinned = () =>
+    getUniformPbrShader('opaque-skinned', UNIFORM_PBR_FLAGS_ALL);
+  const uniformPbrTransparentSkinned = () =>
+    getUniformPbrShader('transparent-skinned', UNIFORM_PBR_FLAGS_OIT_ALL);
+  const uniformPbrLineList = () => getUniformPbrShader('line-list', UNIFORM_PBR_FLAGS_ALL);
+  const uniformPbrLineStrip = () => getUniformPbrShader('line-strip', UNIFORM_PBR_FLAGS_ALL);
+  const uniformPbrPoints = () => getUniformPbrShader('points', UNIFORM_PBR_FLAGS_ALL);
   // Keep a minimal core set eager so renderer construction still verifies shader
   // registration and rolls back built-in acquisitions atomically on device/budget failure.
   const presentBlitOutputId = eagerShader({
@@ -1061,24 +1668,36 @@ function standardPrograms(
     lineStrip: primitive('line-strip', 'standard.4bgl-line-strip'),
     points: primitive('point-list', 'standard.4bgl-points'),
   });
-  const deferredColorTargets = (withTemporal: boolean, compact = false, withSubsurface = false) => [
-    { format: hdr, blendMode: 'none' as const },
-    { format: 'rg32uint' as const, blendMode: 'none' as const },
-    { format: 'r32uint' as const, blendMode: 'none' as const },
-    { format: 'r32uint' as const, blendMode: 'none' as const },
-    ...(compact && !withTemporal
-      ? withSubsurface
-        ? [{ format: 'rg32uint' as const, blendMode: 'none' as const }]
-        : []
+  const deferredColorTargets = (
+    withTemporal: boolean,
+    compact = false,
+    withSubsurface = false,
+    withCompactChannels = false,
+  ) =>
+    compact
+      ? [
+          { format: hdr, blendMode: 'none' as const },
+          { format: 'r32uint' as const, blendMode: 'none' as const },
+          { format: 'r32uint' as const, blendMode: 'none' as const },
+          { format: 'r32uint' as const, blendMode: 'none' as const },
+          { format: 'r32uint' as const, blendMode: 'none' as const },
+          ...(withCompactChannels
+            ? [{ format: 'r32uint' as const, blendMode: 'none' as const }]
+            : []),
+          ...(withTemporal ? [{ format: temporalFormat, blendMode: 'none' as const }] : []),
+        ]
       : [
+          { format: hdr, blendMode: 'none' as const },
+          { format: 'rg32uint' as const, blendMode: 'none' as const },
+          { format: 'r32uint' as const, blendMode: 'none' as const },
+          { format: 'r32uint' as const, blendMode: 'none' as const },
           {
             format: withSubsurface ? ('rg32uint' as const) : ('r32uint' as const),
             blendMode: 'none' as const,
           },
           { format: 'rg32uint' as const, blendMode: 'none' as const },
-        ]),
-    ...(withTemporal ? [{ format: hdr, blendMode: 'none' as const }] : []),
-  ];
+          ...(withTemporal ? [{ format: temporalFormat, blendMode: 'none' as const }] : []),
+        ];
   const makeDeferredGbuf = (
     code: string,
     skinned: boolean,
@@ -1087,19 +1706,27 @@ function standardPrograms(
     label: string,
     compact = false,
     compactSss = false,
+    compactChannels = false,
   ): (() => ShaderProgramId) =>
     lazyShader(() =>
       supported
         ? {
-            code: applySpecularAa(code),
+            code: applySpecularAa(
+              withTemporal && !supportsTemporalGroup3
+                ? downgradeDeferredGbufferTemporalToScene4Bgl(code)
+                : code,
+            ),
             vertexEntryPoint: 'vs_main',
             fragmentEntryPoint: compact ? 'fs_gbuffer_compact' : 'fs_gbuffer',
-            layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+            layoutFamilyId:
+              withTemporal && supportsTemporalGroup3
+                ? LAYOUT_FAMILY_DEFERRED_VISIBLE_SURFACE
+                : LAYOUT_FAMILY_SCENE_4BGL,
             ...(untextured ? { customMaterialLayout: [] } : {}),
             vertexBufferLayouts: skinned
               ? KERNEL_VERTEX_LAYOUT_SKINNED
               : KERNEL_VERTEX_LAYOUT_STANDARD,
-            colorTargets: deferredColorTargets(withTemporal, compact, compactSss),
+            colorTargets: deferredColorTargets(withTemporal, compact, compactSss, compactChannels),
             depthFormat: 'depth32float',
             sampleCount: 1,
             label,
@@ -1110,10 +1737,20 @@ function standardPrograms(
     color: { operation: 'add' as const, srcFactor: 'one' as const, dstFactor: 'one' as const },
     alpha: { operation: 'add' as const, srcFactor: 'zero' as const, dstFactor: 'one' as const },
   };
+  const skyDepthStencil = {
+    format: 'depth32float' as const,
+    depthWriteEnabled: false,
+    depthCompare: 'always' as const,
+  };
   const shaders = defineLazyShaderMap({
     shadow,
     shadowMasked,
     skinnedShadow,
+    skinnedShadowOpaque,
+    shadowReflected,
+    shadowMaskedReflected,
+    skinnedShadowReflected,
+    skinnedShadowOpaqueReflected,
     depthPrepass,
     depthPrepassSkinned,
     depthPositionOnly,
@@ -1125,9 +1762,13 @@ function standardPrograms(
     fallbackShadowDepth,
     fallbackShadowDepthInstanced,
     fallbackShadowDepthSkinned,
+    fallbackShadowDepthMasked,
+    fallbackShadowDepthMaskedSkinned,
     fallbackDepthPrepass,
     fallbackDepthPrepassInstanced,
     fallbackDepthPrepassSkinned,
+    fallbackDepthPrepassMasked,
+    fallbackDepthPrepassMaskedSkinned,
     contactShadowMask,
     uniformPbrOpaque,
     uniformPbrInstanced,
@@ -1137,11 +1778,33 @@ function standardPrograms(
     uniformPbrLineList,
     uniformPbrLineStrip,
     uniformPbrPoints,
+    uniformPbrForwardScreen,
+    uniformPbrForwardScreenSkinned,
+    uniformPbrForwardScreenInstanced,
+    uniformPbrOit,
+    uniformPbrOitPremultiplied,
+    uniformPbrSkinnedOit,
+    uniformPbrInstancedOit,
+    uniformUnlitOit,
     normalOverride: scene(WGSL_KERNEL_4BGL_NORMAL, 'standard.4bgl-normal'),
     depthOverride: scene(WGSL_KERNEL_4BGL_DEPTH, 'standard.4bgl-depth'),
     pbrForwardSunShadow,
+    pbrForwardSunShadowSkinned,
+    pbrForwardScreen,
+    pbrForwardScreenSkinned,
+    pbrForwardScreenOpaque,
+    pbrForwardScreenOpaqueSkinned,
+    pbrOit,
+    pbrOitPremultiplied,
+    skinnedPbrOit,
+    skinnedPbrOitPremultiplied,
+    oitComposite: getOitComposite,
+    oitCompositeMsaa: getOitCompositeMsaa,
     pbrForwardOpaque,
+    pbrOpaque,
+    skinnedPbrOpaque,
     sceneDataTemporal,
+    sceneDataTemporalMsaa,
     gbuffer: lazyShader(() => ({
       code: applySpecularAa(WGSL_KERNEL_4BGL_GBUFFER),
       ...RENDER_ENTRY_POINTS,
@@ -1398,10 +2061,130 @@ function standardPrograms(
       true,
       true,
     ),
+    deferredGbufferCompactChannels: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS,
+      false,
+      false,
+      false,
+      'standard.deferred-gbuffer-compact-channels',
+      true,
+      false,
+      true,
+    ),
+    deferredGbufferCompactChannelsSkinned: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_SKINNED,
+      true,
+      false,
+      false,
+      'standard.deferred-gbuffer-compact-channels-skinned',
+      true,
+      false,
+      true,
+    ),
+    deferredGbufferCompactChannelsUntextured: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_UNTEXTURED,
+      false,
+      true,
+      false,
+      'standard.deferred-gbuffer-compact-channels-untextured',
+      true,
+      false,
+      true,
+    ),
+    deferredGbufferCompactChannelsUntexturedSkinned: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_SKINNED_UNTEXTURED,
+      true,
+      true,
+      false,
+      'standard.deferred-gbuffer-compact-channels-untextured-skinned',
+      true,
+      false,
+      true,
+    ),
+    deferredGbufferCompactTemporal: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_TEMPORAL,
+      false,
+      false,
+      true,
+      'standard.deferred-gbuffer-compact-temporal',
+      true,
+    ),
+    deferredGbufferCompactTemporalSkinned: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_TEMPORAL_SKINNED,
+      true,
+      false,
+      true,
+      'standard.deferred-gbuffer-compact-temporal-skinned',
+      true,
+    ),
+    deferredGbufferCompactTemporalUntextured: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_TEMPORAL_UNTEXTURED,
+      false,
+      true,
+      true,
+      'standard.deferred-gbuffer-compact-temporal-untextured',
+      true,
+    ),
+    deferredGbufferCompactTemporalUntexturedSkinned: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_TEMPORAL_SKINNED_UNTEXTURED,
+      true,
+      true,
+      true,
+      'standard.deferred-gbuffer-compact-temporal-untextured-skinned',
+      true,
+    ),
+    deferredGbufferCompactChannelsTemporal: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_TEMPORAL,
+      false,
+      false,
+      true,
+      'standard.deferred-gbuffer-compact-channels-temporal',
+      true,
+      false,
+      true,
+    ),
+    deferredGbufferCompactChannelsTemporalSkinned: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_TEMPORAL_SKINNED,
+      true,
+      false,
+      true,
+      'standard.deferred-gbuffer-compact-channels-temporal-skinned',
+      true,
+      false,
+      true,
+    ),
+    deferredGbufferCompactChannelsTemporalUntextured: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_TEMPORAL_UNTEXTURED,
+      false,
+      true,
+      true,
+      'standard.deferred-gbuffer-compact-channels-temporal-untextured',
+      true,
+      false,
+      true,
+    ),
+    deferredGbufferCompactChannelsTemporalUntexturedSkinned: makeDeferredGbuf(
+      WGSL_KERNEL_DEFERRED_GBUFFER_COMPACT_CHANNELS_TEMPORAL_SKINNED_UNTEXTURED,
+      true,
+      true,
+      true,
+      'standard.deferred-gbuffer-compact-channels-temporal-untextured-skinned',
+      true,
+      false,
+      true,
+    ),
     deferredLighting: lazyShader(() =>
       supported
         ? {
-            code: applySpecularAa(WGSL_KERNEL_DEFERRED_LIGHTING),
+            code: applySpecularAa(
+              buildKernelDeferredLightingWgsl({
+                withReflections: false,
+                withSubsurface: false,
+                forwardExtras: supportsForwardExtras,
+                pointShadow: supportsCubeArrayDepth,
+                ltcManualBilinear,
+              }),
+            ),
             vertexEntryPoint: 'vs_standard_deferred',
             fragmentEntryPoint: 'fs_standard_deferred',
             layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
@@ -1414,7 +2197,15 @@ function standardPrograms(
     deferredLightingReflections: lazyShader(() =>
       supported
         ? {
-            code: applySpecularAa(WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS),
+            code: applySpecularAa(
+              buildKernelDeferredLightingWgsl({
+                withReflections: true,
+                withSubsurface: false,
+                forwardExtras: supportsForwardExtras,
+                pointShadow: supportsCubeArrayDepth,
+                ltcManualBilinear,
+              }),
+            ),
             vertexEntryPoint: 'vs_standard_deferred',
             fragmentEntryPoint: 'fs_standard_deferred_reflections',
             layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
@@ -1431,7 +2222,15 @@ function standardPrograms(
     deferredLightingSubsurface: lazyShader(() =>
       supported
         ? {
-            code: applySpecularAa(WGSL_KERNEL_DEFERRED_LIGHTING_SUBSURFACE),
+            code: applySpecularAa(
+              buildKernelDeferredLightingWgsl({
+                withReflections: false,
+                withSubsurface: true,
+                forwardExtras: supportsForwardExtras,
+                pointShadow: supportsCubeArrayDepth,
+                ltcManualBilinear,
+              }),
+            ),
             vertexEntryPoint: 'vs_standard_deferred',
             fragmentEntryPoint: 'fs_standard_deferred_sss',
             layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
@@ -1447,7 +2246,15 @@ function standardPrograms(
     deferredLightingReflectionsSubsurface: lazyShader(() =>
       supported
         ? {
-            code: applySpecularAa(WGSL_KERNEL_DEFERRED_LIGHTING_REFLECTIONS_SUBSURFACE),
+            code: applySpecularAa(
+              buildKernelDeferredLightingWgsl({
+                withReflections: true,
+                withSubsurface: true,
+                forwardExtras: supportsForwardExtras,
+                pointShadow: supportsCubeArrayDepth,
+                ltcManualBilinear,
+              }),
+            ),
             vertexEntryPoint: 'vs_standard_deferred',
             fragmentEntryPoint: 'fs_standard_deferred_reflections_sss',
             layoutFamilyId: LAYOUT_FAMILY_DEFERRED_LIGHTING,
@@ -1491,6 +2298,39 @@ function standardPrograms(
         SKYBOX_LAYOUT,
       ),
     ),
+    envBackgroundDepth: lazyShader(() => ({
+      ...fullscreenDesc(
+        WGSL_KERNEL_ENV_BACKGROUND,
+        hdr,
+        'standard.env-background-depth',
+        { vertexEntryPoint: 'vs_main', fragmentEntryPoint: 'fs_main' },
+        undefined,
+        ENV_BG_2D_LAYOUT,
+      ),
+      depthStencil: skyDepthStencil,
+    })),
+    envBackgroundCubeDepth: lazyShader(() => ({
+      ...fullscreenDesc(
+        WGSL_KERNEL_ENV_BACKGROUND_CUBE,
+        hdr,
+        'standard.env-background-cube-depth',
+        { vertexEntryPoint: 'vs_main', fragmentEntryPoint: 'fs_main' },
+        undefined,
+        ENV_BG_CUBE_LAYOUT,
+      ),
+      depthStencil: skyDepthStencil,
+    })),
+    skyboxDepth: lazyShader(() => ({
+      ...fullscreenDesc(
+        WGSL_KERNEL_SKYBOX,
+        hdr,
+        'standard.skybox-depth',
+        { vertexEntryPoint: 'vs_main', fragmentEntryPoint: 'skybox_fs' },
+        undefined,
+        SKYBOX_LAYOUT,
+      ),
+      depthStencil: skyDepthStencil,
+    })),
     ssaoFullDepth: screen(
       WGSL_KERNEL_SSAO_FULL_DEPTH,
       'r8unorm',
@@ -1504,6 +2344,13 @@ function standardPrograms(
       'standard.hzb-seed',
       undefined,
       'fs_hzb_seed',
+    ),
+    hzbSeedMsaa: screen(
+      WGSL_KERNEL_HZB_SEED_MSAA,
+      'r32float',
+      'standard.hzb-seed-msaa',
+      undefined,
+      'fs_hzb_seed_msaa',
     ),
     hzbReduce: screen(
       WGSL_KERNEL_HZB_REDUCE,
@@ -1521,15 +2368,42 @@ function standardPrograms(
     ),
     depthResolveMsaa: lazyShader(() => ({
       code: WGSL_KERNEL_DEPTH_RESOLVE_MSAA,
-      ...RENDER_ENTRY_POINTS,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_resolve_depth',
       layoutFamilyId: 0,
-      colorTargets: [{ format: 'r8unorm', writeMask: 0 }],
+      colorFormats: [],
       depthStencil: {
         format: 'depth32float',
         depthWriteEnabled: true,
         depthCompare: 'always',
       },
       label: 'standard.depth-resolve-msaa',
+    })),
+    depthResolveMsaaSurface: lazyShader(() => ({
+      code: WGSL_KERNEL_DEPTH_RESOLVE_MSAA_SURFACE,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_resolve_surface',
+      layoutFamilyId: 0,
+      colorFormats: ['rgba16float'],
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'always',
+      },
+      label: 'standard.depth-resolve-msaa-surface',
+    })),
+    depthCopyColorless: lazyShader(() => ({
+      code: WGSL_KERNEL_DEPTH_COPY,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_copy_depth',
+      layoutFamilyId: 0,
+      colorFormats: [],
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'always',
+      },
+      label: 'standard.depth-copy-colorless',
     })),
     mediumMsaaPairedResolve: lazyShader(() => ({
       code: WGSL_KERNEL_MEDIUM_MSAA_PAIRED_RESOLVE,
@@ -1574,17 +2448,12 @@ function standardPrograms(
       },
       label: 'standard.shadow-tile-clear',
     })),
+    bloomPrefilter: screen(WGSL_KERNEL_BLOOM_PREFILTER, bloomFormat, 'standard.bloom-prefilter'),
     bloomExtractH: screen(WGSL_KERNEL_BLOOM_EXTRACT_H, bloomFormat, 'standard.bloom-extract-h'),
     bloomBlurH: screen(WGSL_KERNEL_BLOOM_BLUR_H, bloomFormat, 'standard.bloom-blur-h'),
     bloomBlurV: screen(WGSL_KERNEL_BLOOM_BLUR_V, bloomFormat, 'standard.bloom-blur-v'),
-    bloomComposite: screen(
-      WGSL_KERNEL_BLOOM_COMPOSITE,
-      hdr,
-      'standard.bloom-composite',
-      'additive',
-    ),
     bloomDownsample4: lazyShader(() =>
-      supported
+      supportsCompute
         ? {
             code: BLOOM_DOWNSAMPLE_4_WGSL,
             computeEntryPoint: 'reduce_bloom',
@@ -1602,18 +2471,14 @@ function standardPrograms(
           }
         : undefined,
     ),
-    bloomDownsampleRaster: lazyShader(() =>
-      !supported
-        ? {
-            code: POST_SCENE_COLOR_HALF_WGSL,
-            vertexEntryPoint: 'vs_main',
-            fragmentEntryPoint: 'fs_main',
-            layoutFamilyId: 0,
-            colorFormats: [bloomFormat],
-            label: 'bloom-downsample-raster',
-          }
-        : undefined,
-    ),
+    bloomDownsampleRaster: lazyShader(() => ({
+      code: POST_SCENE_COLOR_HALF_WGSL,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: 'fs_main',
+      layoutFamilyId: 0,
+      colorFormats: [bloomFormat],
+      label: 'bloom-downsample-raster',
+    })),
     tonemapLdr: screen(
       WGSL_KERNEL_TONEMAP_OUTPUT,
       'rgba8unorm',
@@ -1654,14 +2519,75 @@ function standardPrograms(
       'alpha',
     ),
   });
+  const v2Cache = new Map<string, ShaderProgramId>();
+  const getStandardOutputV2Shader = (
+    entryPoint: StandardOutputV2EntryPoint,
+    format: GPUTextureFormat,
+  ): ShaderProgramId => {
+    const key = `${entryPoint}:${format}`;
+    const existing = v2Cache.get(key);
+    if (existing !== undefined) return existing;
+    const res = assets.registerShaderProgram({
+      code: STANDARD_OUTPUT_V2_WGSL,
+      vertexEntryPoint: 'vs_main',
+      fragmentEntryPoint: entryPoint,
+      layoutFamilyId: 0,
+      colorFormats: [format],
+      label: `standard.output-v2.${entryPoint}.${format}`,
+    });
+    const id = res.ok ? res.value : (0 as ShaderProgramId);
+    v2Cache.set(key, id);
+    if (id !== 0) allocatedShaders.push(id);
+    return id;
+  };
+  const bloomComputeCache = new Map<number, ShaderProgramId>();
+  const getBloomDownsampleComputeShader = (quality: number | undefined): ShaderProgramId => {
+    if (!supportsCompute) return 0 as ShaderProgramId;
+    const tier = resolveBloomQualityLevel(quality);
+    const existing = bloomComputeCache.get(tier);
+    if (existing !== undefined) return existing;
+    const levels = tier - 1;
+    const bglEntries: KernelBindGroupLayoutEntry[] = [
+      { binding: 0, texture: { sampleType: 'unfilterable-float' } },
+    ];
+    for (let i = 1; i <= levels; i++) {
+      bglEntries.push({
+        binding: i,
+        storageTexture: { access: 'write-only', format: 'rgba16float' },
+      });
+    }
+    const res = assets.registerShaderProgram({
+      code: buildBloomDownsampleComputeShader(tier),
+      computeEntryPoint: 'reduce_bloom',
+      layoutFamilyId: 0,
+      bindGroupLayouts: [bglEntries],
+      label: `bloom-downsample-q${tier}`,
+    });
+    const id = res.ok ? res.value : (0 as ShaderProgramId);
+    bloomComputeCache.set(tier, id);
+    if (id !== 0) allocatedShaders.push(id);
+    return id;
+  };
   const disposeShaders = (): void => {
     for (let i = 0; i < allocatedShaders.length; i++) {
       const id = allocatedShaders[i];
       if (id !== undefined && id !== 0) assets.destroyShaderProgram(id);
     }
     allocatedShaders.length = 0;
+    v2Cache.clear();
+    bloomComputeCache.clear();
+    uniformPbrCache.clear();
+    uniformOitCache.clear();
   };
-  return { materialPrograms, shaders, disposeShaders };
+  return {
+    materialPrograms,
+    shaders,
+    getStandardOutputV2Shader,
+    getBloomDownsampleComputeShader,
+    getUniformPbrShader,
+    getUniformPbrOitShader,
+    disposeShaders,
+  };
 }
 
 export function updateCachedMaterialRecord(
@@ -1686,20 +2612,62 @@ export function lookupOptionalTexture(
   return key === undefined ? undefined : textures.get(key);
 }
 
+function computeMaterialBlendBits(
+  input: KernelStandardMaterialInput,
+  transparent: boolean,
+  additive: boolean,
+): number {
+  if (input.noBlending === true) return 0;
+  if (input.blendMode === 'multiply') return RENDER_STATE_MULTIPLICATIVE_BLEND;
+  if (additive || input.blendMode === 'additive') return RENDER_STATE_ADDITIVE_BLEND;
+  if (input.blendMode === 'premultiplied' || (transparent && input.premultipliedAlpha === true)) {
+    return RENDER_STATE_PREMULTIPLIED_BLEND;
+  }
+  if (transparent || input.blendMode === 'alpha') return RENDER_STATE_ALPHA_BLEND;
+  return 0;
+}
+
+function computeMaterialDepthCompareBits(input: KernelStandardMaterialInput): number {
+  if (input.depthTest === false) return RENDER_STATE_DEPTH_ALWAYS;
+  if (input.depthCompare === undefined) return RENDER_STATE_DEPTH_GREATER_EQUAL;
+  switch (input.depthCompare) {
+    case 'less':
+      return RENDER_STATE_DEPTH_LESS;
+    case 'less-equal':
+      return RENDER_STATE_DEPTH_LESS_EQUAL;
+    case 'greater':
+      return RENDER_STATE_DEPTH_GREATER;
+    case 'greater-equal':
+      return RENDER_STATE_DEPTH_GREATER_EQUAL;
+    case 'equal':
+      return RENDER_STATE_DEPTH_EQUAL;
+    case 'always':
+      return RENDER_STATE_DEPTH_ALWAYS;
+    default:
+      return RENDER_STATE_DEPTH_GREATER_EQUAL;
+  }
+}
+
+function computeMaterialSeededEqualBits(
+  input: KernelStandardMaterialInput,
+  transparent: boolean,
+  depthWrite: boolean,
+  masked: boolean,
+): number {
+  return !transparent &&
+    depthWrite &&
+    (masked || input.alphaHash === true || (input.clippingPlanes?.length ?? 0) > 0)
+    ? RENDER_STATE_SEEDED_EQUAL
+    : 0;
+}
+
 export function computeMaterialRenderStateBits(
   input: KernelStandardMaterialInput,
   transparent: boolean,
   additive: boolean,
-  _masked: boolean,
+  masked: boolean,
 ): number {
-  const blendBits =
-    input.noBlending === true
-      ? 0
-      : additive
-        ? RENDER_STATE_ADDITIVE_BLEND
-        : transparent
-          ? RENDER_STATE_ALPHA_BLEND
-          : 0;
+  const blendBits = computeMaterialBlendBits(input, transparent, additive);
   const depthWrite = input.depthWrite !== undefined ? input.depthWrite : !transparent;
   const cullBits =
     input.cullMode === 'none' || input.doubleSided === true
@@ -1707,9 +2675,23 @@ export function computeMaterialRenderStateBits(
       : input.cullMode === 'front'
         ? RENDER_STATE_CULL_FRONT
         : RENDER_STATE_CULL_BACK;
-  const depthCompareBits =
-    input.depthTest === false ? RENDER_STATE_DEPTH_ALWAYS : RENDER_STATE_DEPTH_GREATER_EQUAL;
-  return depthCompareBits | blendBits | (depthWrite ? RENDER_STATE_DEPTH_WRITE : 0) | cullBits;
+  const depthCompareBits = computeMaterialDepthCompareBits(input);
+  const a2cBits = input.alphaToCoverage === true ? RENDER_STATE_ALPHA_TO_COVERAGE : 0;
+  const frontFaceBits = input.frontFace === 'cw' ? RENDER_STATE_FRONT_FACE_CW : 0;
+  const stencilRefBits =
+    input.stencilRef !== undefined ? packRenderStateStencilRef(input.stencilRef) : 0;
+  const seededEqualBits = computeMaterialSeededEqualBits(input, transparent, depthWrite, masked);
+  return (
+    (depthCompareBits |
+      blendBits |
+      (depthWrite ? RENDER_STATE_DEPTH_WRITE : 0) |
+      cullBits |
+      a2cBits |
+      frontFaceBits |
+      stencilRefBits |
+      seededEqualBits) >>>
+    0
+  );
 }
 
 export type MaterialPrograms = ReturnType<typeof standardPrograms>['materialPrograms'];
@@ -1720,9 +2702,28 @@ export type StandardResources = ReturnType<typeof standardPrograms> & {
   readonly defaultWhiteTexture: TextureId;
   readonly defaultFlatNormalTexture: TextureId;
   readonly defaultShadowTexture: TextureId;
+  readonly defaultSpotShadowTexture: TextureId;
   readonly defaultEnvCubeTexture: TextureId;
   readonly defaultLutTexture: TextureId;
+  readonly ltcLambertTexture: TextureId;
+  readonly ltcGgxTexture: TextureId;
+  readonly defaultPlanarReflectionTexture: TextureId;
+  readonly defaultPlanarReflectionUniformBuffer: BufferId;
+  readonly neutralAutoExposureCandidateBuf: BufferId;
 };
+
+function isPureOpaqueStandardMaterial(input: KernelStandardMaterialInput): boolean {
+  return (
+    input.preserveFragmentDiscard !== true &&
+    input.transparent !== true &&
+    input.alphaMode !== 'blend' &&
+    input.alphaMode !== 'mask' &&
+    input.additive !== true &&
+    input.alphaHash !== true &&
+    input.alphaToCoverage !== true &&
+    (input.clippingPlanes?.length ?? 0) === 0
+  );
+}
 
 export function resolveMaterialShaderProgram(
   input: KernelStandardMaterialInput,
@@ -1741,16 +2742,7 @@ export function resolveMaterialShaderProgram(
     return { shaderProgramId: shaders.points, skinned: false };
   }
   const skinned = input.skinned === true;
-  const isPureOpaque =
-    allowNoDiscardOpaque &&
-    input.preserveFragmentDiscard !== true &&
-    input.transparent !== true &&
-    input.alphaMode !== 'blend' &&
-    input.alphaMode !== 'mask' &&
-    input.additive !== true &&
-    input.alphaHash !== true &&
-    input.alphaToCoverage !== true;
-  if (isPureOpaque) {
+  if (allowNoDiscardOpaque && isPureOpaqueStandardMaterial(input)) {
     const id = skinned ? shaders.skinnedPbrOpaque : shaders.pbrOpaque;
     if (id !== 0) return { shaderProgramId: id, skinned };
   }
@@ -1856,6 +2848,52 @@ function materialCanDiscard(
   );
 }
 
+/**
+ * Classifies a transparent material into non-overlapping WBOIT sub-queue bands (`3000`/`3250`
+ * rigid straight/premul, `3500`/`3750` skinned straight/premul) or sorted non-OIT (`>= 4000`),
+ * preserving SLW water (`2550`), custom-shadow transparents (`3900..3999`), and explicit `>= 4000`.
+ */
+export function resolveTransparentMaterialQueue(
+  input: KernelStandardMaterialInput,
+  skinned: boolean,
+): number {
+  if (input.queue !== undefined && (input.queue === 2550 || input.queue >= 3900)) {
+    return input.queue;
+  }
+  const eligibility = classifyOitMaterial({
+    transparent: true,
+    alphaMode: input.alphaMode,
+    baseColor: input.baseColor,
+    blendMode: input.blendMode,
+    additive: input.additive,
+    noBlending: input.noBlending,
+    premultipliedAlpha: input.premultipliedAlpha,
+    depthWrite: input.depthWrite,
+    transmission: input.transmission,
+    alphaToCoverage: input.alphaToCoverage,
+    customShaderKey: input.customShaderKey,
+    skinned,
+    supportsSkinnedOit: true,
+    unlit: input.unlit,
+    primitiveTopology: input.primitiveTopology,
+  });
+  if (!eligibility.eligible) {
+    if (input.queue === 3001) return TRANSMISSION_BACK_TRANSPARENT_QUEUE;
+    if (input.queue === 3002) return TRANSMISSION_FRONT_TRANSPARENT_QUEUE;
+    return OIT_NON_ELIGIBLE_TRANSPARENT_QUEUE;
+  }
+  if (skinned) {
+    return eligibility.premultiplied ? OIT_SKINNED_PREMUL_QUEUE : OIT_SKINNED_STRAIGHT_QUEUE;
+  }
+  if (eligibility.premultiplied) {
+    return OIT_RIGID_PREMUL_QUEUE;
+  }
+  if (input.queue !== undefined && input.queue >= 2501 && input.queue <= 3199) {
+    return input.queue;
+  }
+  return OIT_RIGID_STRAIGHT_QUEUE;
+}
+
 export function resolveNewMaterialSetup(
   input: KernelStandardMaterialInput,
   customShaders: ReadonlyMap<
@@ -1900,14 +2938,13 @@ export function resolveNewMaterialSetup(
     allowNoDiscardOpaque,
   );
   const renderStateBits = computeMaterialRenderStateBits(input, transparent, additive, masked);
-  const queue =
-    input.queue !== undefined && !(alphaHashed && input.queue === 2000)
+  const queue = transparent
+    ? resolveTransparentMaterialQueue(input, skinned)
+    : input.queue !== undefined && !(alphaHashed && input.queue === 2000)
       ? input.queue
-      : transparent
-        ? 3000
-        : masked || alphaHashed
-          ? 2450
-          : 2000;
+      : masked || alphaHashed
+        ? 2450
+        : 2000;
   const baseColorTexId = lookupOptionalTexture(textures, input.baseColorTextureKey);
   const normalTexId = lookupOptionalTexture(textures, input.normalTextureKey);
   const mrTexId = lookupOptionalTexture(textures, input.metallicRoughnessTextureKey);
@@ -1955,6 +2992,9 @@ export function createStandardResources(
   specularAaWgsl?: string,
   environmentMultiScatteringWgsl?: string,
   bloomFormat: GPUTextureFormat = hdrFormat,
+  supportsForwardExtras = supports4Bgl,
+  supportsCompute = supports4Bgl,
+  capabilities?: StandardResourceCapabilities,
 ): Result<StandardResources, KernelError> {
   return BuiltinResources.create(assets, (builtin) => {
     const postSampler = builtin.take(
@@ -1991,22 +3031,33 @@ export function createStandardResources(
       ),
       (id) => assets.destroyTexture(id),
     );
-    // Half-float (0.5, 0.5, 1.0, 1.0) decodes exactly to tangent (0, 0, 1) in tbn.wgsl.
+    // Use rgba8unorm on WebGL2 fallback (avoid unfilterable linear-sampled rgba16float);
+    // WebGPU 4-BGL retains half-float (0.5, 0.5, 1.0, 1.0) which decodes exactly to (0, 0, 1).
     const defaultFlatNormalTexel = new Uint16Array([0x3800, 0x3800, 0x3c00, 0x3c00]);
     const defaultFlatNormalTexture = builtin.take(
-      assets.createTexture(
-        {
-          width: 1,
-          height: 1,
-          format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
-          label: 'standard.default-flat-normal',
-        },
-        new Uint8Array(
-          defaultFlatNormalTexel.buffer,
-          defaultFlatNormalTexel.byteOffset,
-          defaultFlatNormalTexel.byteLength,
-        ),
-      ),
+      supports4Bgl
+        ? assets.createTexture(
+            {
+              width: 1,
+              height: 1,
+              format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
+              label: 'standard.default-flat-normal',
+            },
+            new Uint8Array(
+              defaultFlatNormalTexel.buffer,
+              defaultFlatNormalTexel.byteOffset,
+              defaultFlatNormalTexel.byteLength,
+            ),
+          )
+        : assets.createTexture(
+            {
+              width: 1,
+              height: 1,
+              format: TEXTURE_FORMAT_RGBA8_UNORM as TextureFormatCode,
+              label: 'standard.default-flat-normal',
+            },
+            new Uint8Array([128, 128, 255, 255]),
+          ),
       (id) => assets.destroyTexture(id),
     );
     const defaultShadowSampler = builtin.take(
@@ -2015,7 +3066,7 @@ export function createStandardResources(
         minFilter: 'linear',
         addressModeU: 'clamp-to-edge',
         addressModeV: 'clamp-to-edge',
-        compare: 'less',
+        compare: 'greater',
         label: 'standard.default-shadow-sampler',
       }),
       (id) => assets.destroySampler(id),
@@ -2024,12 +3075,93 @@ export function createStandardResources(
       assets.createTexture({
         width: 1,
         height: 1,
+        arrayLayerCount: 2,
         format: TEXTURE_FORMAT_DEPTH32_FLOAT as TextureFormatCode,
         usage: GPU_TEX_TEXTURE_BINDING | GPU_TEX_RENDER_ATTACHMENT,
-        label: 'standard.default-shadow',
+        label: 'standard.default-shadow-csm',
       }),
       (id) => assets.destroyTexture(id),
     );
+    const defaultSpotShadowTexture = builtin.take(
+      assets.createTexture({
+        width: 1,
+        height: 1,
+        arrayLayerCount: 2,
+        format: TEXTURE_FORMAT_DEPTH32_FLOAT as TextureFormatCode,
+        usage: GPU_TEX_TEXTURE_BINDING | GPU_TEX_RENDER_ATTACHMENT,
+        label: 'standard.default-shadow-spot',
+      }),
+      (id) => assets.destroyTexture(id),
+    );
+    const ltcLambertBytes = new Uint8Array(
+      LTC_TABLES.lambert.buffer,
+      LTC_TABLES.lambert.byteOffset,
+      LTC_TABLES.lambert.byteLength,
+    );
+    const ltcGgxBytes = new Uint8Array(
+      LTC_TABLES.ggx.buffer,
+      LTC_TABLES.ggx.byteOffset,
+      LTC_TABLES.ggx.byteLength,
+    );
+    const ltcLambertTexture = builtin.take(
+      assets.createTexture(
+        {
+          width: LTC_TABLE_WIDTH,
+          height: LTC_TABLE_HEIGHT,
+          format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
+          usage: GPU_TEX_TEXTURE_BINDING | 0x02,
+          label: 'standard.ltc-lambert',
+        },
+        ltcLambertBytes,
+      ),
+      (id) => assets.destroyTexture(id),
+    );
+    const ltcGgxTexture = builtin.take(
+      assets.createTexture(
+        {
+          width: LTC_TABLE_WIDTH,
+          height: LTC_TABLE_HEIGHT,
+          format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
+          usage: GPU_TEX_TEXTURE_BINDING | 0x02,
+          label: 'standard.ltc-ggx',
+        },
+        ltcGgxBytes,
+      ),
+      (id) => assets.destroyTexture(id),
+    );
+    assets.setSceneLtcTextures?.(ltcLambertTexture, ltcGgxTexture);
+    const defaultPlanarReflectionTexture = builtin.take(
+      assets.createTexture(
+        {
+          width: 1,
+          height: 1,
+          format: TEXTURE_FORMAT_RGBA8_UNORM as TextureFormatCode,
+          label: 'standard.default-planar-reflection',
+        },
+        new Uint8Array([0, 0, 0, 0]),
+      ),
+      (id) => assets.destroyTexture(id),
+    );
+    const defaultPlanarReflectionUniformBuffer = builtin.take(
+      assets.createBuffer({
+        size: 128,
+        usage: 0x0040 | 0x0008,
+        label: 'standard.default-planar-reflection-ubo',
+      }),
+      (id) => assets.destroyBuffer(id),
+    );
+    assets.writeBuffer?.(defaultPlanarReflectionUniformBuffer, 0, new Uint8Array(128));
+    const neutralAutoExposureCandidateBuf = builtin.take(
+      assets.createBuffer({
+        size: 256,
+        usage: 0x0040 | 0x0008,
+        label: 'standard.neutral-ae-candidate-ubo',
+      }),
+      (id) => assets.destroyBuffer(id),
+    );
+    const neutralCandidatePadded = new Uint8Array(256);
+    neutralCandidatePadded.set(createNeutralStandardOutputCandidateBytes(), 0);
+    assets.writeBuffer?.(neutralAutoExposureCandidateBuf, 0, neutralCandidatePadded);
     const defaultEnvCubeTexture = builtin.take(
       assets.createTexture(
         {
@@ -2071,6 +3203,9 @@ export function createStandardResources(
       specularAaWgsl,
       environmentMultiScatteringWgsl,
       bloomFormat,
+      supportsForwardExtras,
+      supportsCompute,
+      capabilities,
     );
     return {
       postSampler,
@@ -2079,8 +3214,14 @@ export function createStandardResources(
       defaultWhiteTexture,
       defaultFlatNormalTexture,
       defaultShadowTexture,
+      defaultSpotShadowTexture,
       defaultEnvCubeTexture,
       defaultLutTexture,
+      ltcLambertTexture,
+      ltcGgxTexture,
+      defaultPlanarReflectionTexture,
+      defaultPlanarReflectionUniformBuffer,
+      neutralAutoExposureCandidateBuf,
       ...programs,
     };
   });

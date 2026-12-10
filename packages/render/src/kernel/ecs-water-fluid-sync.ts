@@ -30,18 +30,24 @@ import {
   MAX_WATER_FLUID_COLLIDERS,
   WATER_FLUID_KERNEL_FEATURE,
   type WaterFluidBed,
+  type WaterFluidExecutionMode,
   type WaterFluidField,
   type WaterFluidGrid,
   type WaterFluidGridCollider,
   type WaterFluidGridSource,
   type WaterFluidKernelFeatureHandle,
+  type WaterFluidKernelFeatureOptions,
   type WaterFluidKernelInspection,
   type WaterFluidRefusal,
 } from '../water/fluid-kernel-feature';
 
 export interface WaterFluidSyncHostAdapter {
-  enableWaterFluid(): Result<WaterFluidKernelFeatureHandle, KernelError>;
+  enableWaterFluid(
+    options?: WaterFluidKernelFeatureOptions,
+  ): Result<WaterFluidKernelFeatureHandle, KernelError>;
   setFeatureEnabled(name: string, enabled: boolean): boolean;
+  /** Optional explicit device capability facts driving compute vs raster vs disabled fluid mode. */
+  readonly fluidCapabilities?: WaterFluidKernelFeatureOptions | undefined;
   /** The terrain bed under a water body, named as the fluid plans name bodies. */
   waterFluidBed(bodyGuid: string): WaterFluidBed | undefined;
   /** The pixels of a texture named in `readbacks()` for the submitted frame. */
@@ -61,6 +67,8 @@ export type WaterFluidSyncIssue =
   /** The feature does not simulate this instance; its plan is not confirmed. */
   | { readonly kind: 'refused'; readonly instanceId: string; readonly reason: WaterFluidRefusal }
   | { readonly kind: 'feature-failed'; readonly error: KernelError }
+  /** Device lacks both compute+storage and float render targets; fluid simulation is disabled. */
+  | { readonly kind: 'capability-unsupported'; readonly mode: 'disabled' }
   /** The water system rejected a simulated frame as stale. */
   | { readonly kind: 'submit-failed'; readonly error: WaterFluidError }
   /** More opted-in rigid bodies than a grid takes, or shapes without a column form; these do not displace water. */
@@ -70,6 +78,7 @@ export type WaterFluidSyncIssue =
 
 export interface WaterFluidSyncStatus {
   readonly active: boolean;
+  readonly mode: WaterFluidExecutionMode;
   readonly issues: readonly WaterFluidSyncIssue[];
   readonly feature: WaterFluidKernelInspection | undefined;
 }
@@ -81,15 +90,19 @@ interface AdvancedPending {
   readonly id: string;
   readonly simulation: WaterAdvancedSimulation;
   readonly frame: WaterAdvancedFrame;
-  /** Readback tickets of the frame's bake pair: grid, normal. */
-  bake?: { readonly name: string; readonly tickets: readonly [number, number] };
+  /** Readback tickets and pixel format of the frame's bake pair: grid, normal. */
+  bake?: {
+    readonly name: string;
+    readonly tickets: readonly [number, number];
+    readonly format: 'rgba16float' | 'rgba32float';
+  };
 }
 
 /** A texture the host reads back with the frame, for `readbackTicket`. */
 export interface WaterFluidReadback {
   readonly textureId: TextureId;
   readonly ticketId: number;
-  readonly format: 'rgba16float';
+  readonly format: 'rgba16float' | 'rgba32float';
 }
 const NO_READBACKS: readonly WaterFluidReadback[] = Object.freeze([]);
 // Tickets of this sync's own readbacks; far from the small ids callers pick.
@@ -256,44 +269,14 @@ export class EcsWaterFluidSync {
   private water: WaterSystem | undefined;
   private clockSeconds = 0;
 
-  /**
-   * `elapsedSeconds` is the scene clock when the host has one; otherwise the plans advance by
-   * `deltaSeconds`, or by a sixtieth of a second per frame.
-   */
-  sync(
+  private collectAdvancedSimulations(
     world: World,
     host: WaterFluidSyncHostAdapter,
-    sourceFrame: number,
-    elapsedSeconds: number | undefined,
-    deltaSeconds: number | undefined,
-  ): void {
-    this.issues = NO_ISSUES;
-    this.pending = NO_FRAMES;
-    this.advanced = [];
-    this.bakeReadbacks = NO_READBACKS;
-    this.host = host;
-    this.sourceFrame = sourceFrame;
-    this.clockSeconds = elapsedSeconds ?? this.clockSeconds + (deltaSeconds ?? 1 / 60);
-    this.water = world.hasResource(WATER_SYSTEM_RESOURCE)
-      ? world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE)
-      : undefined;
-    let frames = NO_FRAMES;
-    if (this.water !== undefined) {
-      const planned = this.water.fluid.prepare(
-        this.clockSeconds,
-        this.deviceGeneration,
-        sourceFrame,
-      );
-      if (planned.ok) frames = planned.value;
-      else this.issues = [{ kind: 'plan-failed', error: planned.error }];
-    }
+  ): { readonly grids: WaterFluidGrid[]; readonly candidates: AdvancedPending[] } {
     const grids: WaterFluidGrid[] = [];
     const candidates: AdvancedPending[] = [];
     let bodies: ReturnType<typeof waterShallowColliders> | undefined;
     for (const simulation of this.water?.advancedSimulations() ?? []) {
-      // The simulation waits for its body's terrain bed when its recipe requires WaterInfo. The
-      // kernel bed is an 8-bit depth encoding around the body's level, so the target fields
-      // describe that, not a float WaterInfo target.
       const config = simulation.recipe.asset.shallowStageConfig;
       if (config.waterInfoRequired) {
         const bed = host.waterFluidBed(simulation.body.guid);
@@ -337,13 +320,58 @@ export class EcsWaterFluidSync {
       grids.push(waterAdvancedGrid(frame, bodies?.colliders));
       candidates.push({ id, simulation, frame });
     }
+    return { grids, candidates };
+  }
+
+  /**
+   * `elapsedSeconds` is the scene clock when the host has one; otherwise the plans advance by
+   * `deltaSeconds`, or by a sixtieth of a second per frame.
+   */
+  sync(
+    world: World,
+    host: WaterFluidSyncHostAdapter,
+    sourceFrame: number,
+    elapsedSeconds: number | undefined,
+    deltaSeconds: number | undefined,
+  ): void {
+    this.issues = NO_ISSUES;
+    this.pending = NO_FRAMES;
+    this.advanced = [];
+    this.bakeReadbacks = NO_READBACKS;
+    this.host = host;
+    this.sourceFrame = sourceFrame;
+    this.clockSeconds = elapsedSeconds ?? this.clockSeconds + (deltaSeconds ?? 1 / 60);
+    this.water = world.hasResource(WATER_SYSTEM_RESOURCE)
+      ? world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE)
+      : undefined;
+    let frames = NO_FRAMES;
+    if (this.water !== undefined) {
+      const planned = this.water.fluid.prepare(
+        this.clockSeconds,
+        this.deviceGeneration,
+        sourceFrame,
+      );
+      if (planned.ok) frames = planned.value;
+      else this.issues = [{ kind: 'plan-failed', error: planned.error }];
+    }
+    const { grids, candidates } = this.collectAdvancedSimulations(world, host);
     if (frames.length + grids.length > 0 && this.handle === undefined) {
-      const created = host.enableWaterFluid();
+      const created = host.enableWaterFluid(host.fluidCapabilities);
       if (created.ok) this.handle = created.value;
       else this.issues = [...this.issues, { kind: 'feature-failed', error: created.error }];
     }
     const handle = this.handle;
     if (handle === undefined) return;
+    if (handle.mode === 'disabled') {
+      if (frames.length + grids.length > 0) {
+        this.issues = [...this.issues, { kind: 'capability-unsupported', mode: 'disabled' }];
+      }
+      if (this.enabled) {
+        host.setFeatureEnabled(WATER_FLUID_KERNEL_FEATURE, false);
+        this.enabled = false;
+      }
+      return;
+    }
     const admission = handle.setFrames(frames, (bodyGuid) => host.waterFluidBed(bodyGuid), grids);
     this.pending = admission.accepted;
     this.advanced = candidates.filter((entry) => admission.acceptedGrids.includes(entry.id));
@@ -360,6 +388,22 @@ export class EcsWaterFluidSync {
     }
   }
 
+  private resolveBakeFormat(
+    handle: NonNullable<EcsWaterFluidSync['handle']>,
+    bake: { readonly format?: 'rgba16float' | 'rgba32float' | undefined },
+  ): 'rgba16float' | 'rgba32float' {
+    if (bake.format === 'rgba32float' || bake.format === 'rgba16float') return bake.format;
+    const caps = this.host?.fluidCapabilities;
+    if (
+      handle.mode === 'raster' &&
+      caps?.rgba16floatRenderable === false &&
+      caps?.rgba32floatRenderable === true
+    ) {
+      return 'rgba32float';
+    }
+    return 'rgba16float';
+  }
+
   /** Reserves readback tickets for every accepted simulation whose frame requests a bake. */
   private scheduleBakes(world: World, handle: NonNullable<EcsWaterFluidSync['handle']>): void {
     for (const entry of this.advanced) {
@@ -367,6 +411,10 @@ export class EcsWaterFluidSync {
       const bake = handle.bake(entry.id);
       // No pair: the frame is still confirmed, and the simulation is told the copy is unavailable.
       if (bake === undefined) continue;
+      const format = this.resolveBakeFormat(
+        handle,
+        bake as { readonly format?: 'rgba16float' | 'rgba32float' | undefined },
+      );
       const tickets = [this.nextTicket++, this.nextTicket++] as const;
       entry.bake = {
         name: waterAdvancedOutputNames(
@@ -375,11 +423,12 @@ export class EcsWaterFluidSync {
           world.identity,
         ).bake,
         tickets,
+        format,
       };
       this.bakeReadbacks = [
         ...this.bakeReadbacks,
-        { textureId: bake.grid, ticketId: tickets[0], format: 'rgba16float' },
-        { textureId: bake.normal, ticketId: tickets[1], format: 'rgba16float' },
+        { textureId: bake.grid, ticketId: tickets[0], format },
+        { textureId: bake.normal, ticketId: tickets[1], format },
       ];
     }
   }
@@ -427,12 +476,13 @@ export class EcsWaterFluidSync {
             simulation.unavailableReadbacks(frame, grid.ok ? normal : grid);
             return;
           }
+          const bytesPerPixel = bake.format === 'rgba32float' ? 16 : 8;
           const row = (name: string, read: typeof grid.value) => ({
             name,
-            format: 'rgba16float' as const,
+            format: bake.format,
             width: read.width,
             height: read.height,
-            bytesPerRow: read.width * 8,
+            bytesPerRow: read.width * bytesPerPixel,
             bytes: read.pixels,
             completion,
           });
@@ -452,6 +502,11 @@ export class EcsWaterFluidSync {
   }
 
   status(): WaterFluidSyncStatus {
-    return { active: this.enabled, issues: this.issues, feature: this.handle?.inspect() };
+    return {
+      active: this.enabled,
+      mode: this.handle?.mode ?? 'disabled',
+      issues: this.issues,
+      feature: this.handle?.inspect(),
+    };
   }
 }

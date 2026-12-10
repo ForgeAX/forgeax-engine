@@ -90,9 +90,10 @@ it.each([
           const captureName = `${captureDirectory}/${options.renderPath}-msaa${options.msaa ? 4 : 1}-${transparent ? 'members' : 'empty'}`;
           writeFileSync(`${captureName}.rhitape`, encoded.bytes);
           writeFileSync(`${captureName}.json`, JSON.stringify(passes, null, 2));
-          const isDedicatedTransparentPass = (label: string | undefined) =>
-            label === 'standard-forward-transparent' ||
-            (label?.split(' + ').includes('transparent') ?? false);
+          const isDedicatedTransparentPass = (label: string | undefined) => {
+            const parts = label?.split(' + ') ?? [];
+            return parts.includes('standard-forward-transparent') || parts.includes('transparent');
+          };
           const dedicatedTransparent = passes.filter((pass) =>
             isDedicatedTransparentPass(pass.label),
           );

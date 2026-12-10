@@ -38,6 +38,8 @@ export interface CameraPostEffectsKernelFeatureHandle {
    * Returns `true` when the pass count or depth-read topology changed and the graph must rebuild.
    */
   setEffects(effects: readonly CameraPostEffectPassInput[]): boolean;
+  /** Returns `true` when one or more camera post-effects are active (signals TSR fused half bypass). */
+  hasActiveEffects(): boolean;
   dispose(): void;
 }
 
@@ -97,15 +99,8 @@ export function createCameraPostEffectsKernelFeature(
 
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
-    stage: options.stage ?? 'before-post',
-    after: [
-      'kernel.gtao',
-      'kernel.taa',
-      'kernel.tsr',
-      'kernel.auto-exposure.half',
-      'kernel.auto-exposure',
-      'kernel.outline',
-    ],
+    stage: options.stage ?? 'after-motion-blur',
+    before: ['kernel.post-scene-color-half', 'kernel.auto-exposure'],
     enabled: options.enabled ?? true,
     install(builder, targets) {
       if (activeEffects.length === 0) return ok(undefined);
@@ -203,6 +198,9 @@ export function createCameraPostEffectsKernelFeature(
       const changed = nextSig !== lastTopologySig;
       lastTopologySig = nextSig;
       return changed;
+    },
+    hasActiveEffects(): boolean {
+      return !disposed && activeEffects.length > 0;
     },
     dispose() {
       if (disposed) return;

@@ -1,12 +1,12 @@
 // Authoritative HDRP Screen SSAO & GTAO pipelines on KernelRenderGraph.
 // Consumes the single-authority WGSL from `@forgeax/engine-shader` (`hdrp-ssao.wgsl`),
-// shares the per-view HZB Depth Pyramid (`r32float`), consumes GBuffer normals + scene velocity
-// in deferred mode, packs half-res visibility + octahedral normal (`rgba8unorm`, #3498) in
-// forward mode, preserves `#5763` half-texel-center depth reconstruction, and pools persistent
-// GTAO history via `TemporalHistoryPool` (reclaimed by `trimPoolTextures()` / `dispose()`).
+// shares the per-view HZB Depth Pyramid (`r32float`), runs Deferred GTAO/SSAO pre-lighting
+// across both compute and non-compute (WebGL2) raster paths, supports both full (`standard-gbuffer/2`)
+// and compact (`standard-gbuffer/4`) GBuffer layouts + motion-vector reprojection (`sceneTemporal`
+// and packed `r32uint` velocity), provides pre-opaque single-channel Forward Screen SSAO for
+// Route A/B, and retires legacy post-opaque HDR-multiplying Forward SSAO (`E-P0-6`).
 
 import {
-  HDRP_AO_MODULATE_WGSL,
   HDRP_SCREEN_GTAO_DEPTH_COMPUTE_WGSL,
   HDRP_SCREEN_GTAO_DEPTH_RASTER_WGSL,
   HDRP_SCREEN_GTAO_NORMAL_COMPUTE_WGSL,
@@ -14,6 +14,7 @@ import {
   HDRP_SCREEN_GTAO_RESOLVE_WGSL,
   HDRP_SCREEN_GTAO_SPATIAL_WGSL,
   HDRP_SCREEN_GTAO_TEMPORAL_SCENE_DATA_WGSL,
+  HDRP_SCREEN_GTAO_TEMPORAL_VELOCITY_WGSL,
   HDRP_SCREEN_GTAO_TEMPORAL_WGSL,
   HDRP_SCREEN_SSAO_COARSE_UPSAMPLE_WGSL,
   HDRP_SCREEN_SSAO_COARSE_WGSL,
@@ -26,13 +27,13 @@ import {
   HDRP_SSAO_DEPTH_CALC_MSAA_WGSL,
   HDRP_SSAO_DEPTH_CALC_WGSL,
 } from '@forgeax/engine-shader';
-import { COLOR_DOMAIN_LINEAR_HDR } from '../command-stream.js';
 import type { KernelAssetApi } from '../contract.js';
 import { TEXTURE_FORMAT_R8_UNORM, TEXTURE_FORMAT_RGBA8_UNORM } from '../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../errors.js';
 import type { TemporalHistoryPool, TemporalHistorySlot } from '../graph/temporal-history.js';
 import type {
   KernelGraphTextureHandle,
+  KernelGraphTextureRef,
   KernelRenderGraphBuilderLike,
   MutableKernelPipelineTargets,
 } from '../graph/types.js';
@@ -43,13 +44,11 @@ import type {
   TextureId,
   TextureOrTempId,
 } from '../handles.js';
-import type { KernelDepthPyramidGraphOutput } from './depth-pyramid.js';
-import { invertProjectionMat4 } from './features/gtao-feature.js';
+import { invertKernelProjectionMat4, type KernelDepthPyramidGraphOutput } from './depth-pyramid.js';
 import { kernelMat4Invert, kernelMat4Multiply } from './math.js';
 import type { KernelStandardPipelineFrame } from './types.js';
 
 const SCREEN_AO_UNIFORM_BYTES = 272; // 3 mat4 (192) + 5 vec4 (80) = 272 B
-const SSAO_UNIFORM_BYTES = 256; // 3 mat4 (192) + 4 vec4 (64) = 256 B
 const SSAO_KERNEL_SAMPLE_COUNT = 64;
 const SSAO_KERNEL_BYTES = SSAO_KERNEL_SAMPLE_COUNT * 16;
 
@@ -66,9 +65,65 @@ const GPU_TEX_RENDER_ATTACHMENT = 0x10;
 const GTAO_HISTORY_USAGE =
   GPU_TEX_COPY_SRC | GPU_TEX_COPY_DST | GPU_TEX_TEXTURE_BINDING | GPU_TEX_RENDER_ATTACHMENT;
 
+/** Targets extra key publishing pre-opaque single-channel Forward AO (`r8unorm`). */
+const FORWARD_SCREEN_AO_EXTRA_SLOT = 'forwardScreenAo' as const;
+
+export { FORWARD_SCREEN_AO_EXTRA_SLOT as FORWARD_SCREEN_AO_EXTRA_KEY };
+
+function toCompactNormalLayoutWgsl(wgsl: string): string {
+  return wgsl.replace(
+    'const standardSceneNormalLayout : u32 = 1u;',
+    'const standardSceneNormalLayout : u32 = 2u;',
+  );
+}
+
+function toPortableGtaoRasterWgsl(wgsl: string, supportsCompute: boolean): string {
+  if (supportsCompute) return wgsl;
+  // GLSL ES 3.00 / WebGL2 lacks `textureQueryLevels`; `screenSsao.sourceExtent.z` carries exact HZB mip count.
+  return wgsl.replace(
+    'textureNumLevels(ssaoFurthestDepth)',
+    'max(u32(screenSsao.sourceExtent.z), 1u)',
+  );
+}
+
+function buildScreenSsaoFullDepthWgsl(): string {
+  const withoutNormalBinding = HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL.replace(
+    '@group(0) @binding(2) var gbuffer_normal : texture_2d<u32>;\n',
+    '',
+  ).replace(
+    '@group(0) @binding(3) var ssaoFurthestDepth : texture_2d<f32>;',
+    '@group(0) @binding(2) var ssaoFurthestDepth : texture_2d<f32>;',
+  );
+  const withoutNormalData = withoutNormalBinding.replace(
+    /fn screenSsaoNormalData\([\s\S]*?\n\}\n/,
+    '',
+  );
+  const entryStart = withoutNormalData.indexOf('@fragment\nfn fs_ssao_full_normal(');
+  const body = entryStart >= 0 ? withoutNormalData.slice(0, entryStart) : withoutNormalData;
+  return `${body}
+fn screenSsaoResolvedDepth(in: SsaoVsOut, surface: vec4f, valid: bool) -> f32 {
+  return screenSsaoFinish(in, surface, screenSsaoVisibility(in, surface, false), valid);
+}
+
+@fragment
+fn fs_ssao_full_depth(in: SsaoVsOut) -> @location(0) f32 {
+  let pixel = vec2i(in.position.xy);
+  let depth = textureLoad(hdr_depth, pixel, 0);
+  let surface = screenSsaoDepthData(pixel, depth);
+  return screenSsaoResolvedDepth(in, surface, depth > 0.0);
+}
+`;
+}
+
+/**
+ * Authoritative pre-opaque depth-only HDRP Screen SSAO (`vs_ssao`, `fs_ssao_full_depth`),
+ * derived directly from `@forgeax/engine-shader` `HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL`.
+ * Dense bindings: `0=screenSsao(uniform)`, `1=hdr_depth(depth)`, `2=ssaoFurthestDepth(f32)`.
+ */
+export const HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL = buildScreenSsaoFullDepthWgsl();
+
 function buildDeterministicSsaoKernel(): Float32Array {
   const out = new Float32Array(SSAO_KERNEL_SAMPLE_COUNT * 4);
-  // Deterministic Halton(2, 3, 5) hemisphere kernel matching `packages/render/src/ssao-buffers.ts`
   const halton = (index: number, base: number): number => {
     let f = 1;
     let r = 0;
@@ -86,31 +141,22 @@ function buildDeterministicSsaoKernel(): Float32Array {
     const phi = 2 * Math.PI * u;
     const cosTheta = Math.max(0.05, v);
     const sinTheta = Math.sqrt(Math.max(0, 1 - cosTheta * cosTheta));
-    let x = Math.cos(phi) * sinTheta;
-    let y = Math.sin(phi) * sinTheta;
-    let z = cosTheta;
     const t = i / SSAO_KERNEL_SAMPLE_COUNT;
     const scale = 0.1 + 0.9 * t * t;
-    x *= scale;
-    y *= scale;
-    z *= scale;
-    out[i * 4] = x;
-    out[i * 4 + 1] = y;
-    out[i * 4 + 2] = z;
+    out[i * 4] = Math.cos(phi) * sinTheta * scale;
+    out[i * 4 + 1] = Math.sin(phi) * sinTheta * scale;
+    out[i * 4 + 2] = cosTheta * scale;
     out[i * 4 + 3] = 0;
   }
   return out;
 }
 
 function buildDeterministicSsaoNoiseBytes(): Uint8Array {
-  // 4x4 RGBA8 rotation noise texture (RG in [0..255] mapping to [-1..1] XY tangent rotations, B=0)
   const out = new Uint8Array(4 * 4 * 4);
   for (let i = 0; i < 16; i++) {
     const angle = ((i * 7 + 3) % 16) * ((2 * Math.PI) / 16);
-    const cx = Math.cos(angle) * 0.5 + 0.5;
-    const sy = Math.sin(angle) * 0.5 + 0.5;
-    out[i * 4] = Math.round(cx * 255);
-    out[i * 4 + 1] = Math.round(sy * 255);
+    out[i * 4] = Math.round((Math.cos(angle) * 0.5 + 0.5) * 255);
+    out[i * 4 + 1] = Math.round((Math.sin(angle) * 0.5 + 0.5) * 255);
     out[i * 4 + 2] = 128;
     out[i * 4 + 3] = 255;
   }
@@ -119,23 +165,31 @@ function buildDeterministicSsaoNoiseBytes(): Uint8Array {
 
 export interface KernelHdrpAoShaders {
   readonly screenSsaoFullNormal: ShaderProgramId;
+  readonly screenSsaoFullNormalCompact?: ShaderProgramId | undefined;
+  readonly screenSsaoFullDepth?: ShaderProgramId | undefined;
   readonly screenSsaoSetup: ShaderProgramId;
+  readonly screenSsaoSetupCompact?: ShaderProgramId | undefined;
   readonly screenSsaoSetupCoarse: ShaderProgramId;
   readonly screenSsaoCoarse: ShaderProgramId;
   readonly screenSsaoCoarseUpsample: ShaderProgramId;
   readonly screenSsaoFullNormalUpsample: ShaderProgramId;
+  readonly screenSsaoFullNormalUpsampleCompact?: ShaderProgramId | undefined;
   readonly screenGtaoDepthRaster: ShaderProgramId;
   readonly screenGtaoDepthCompute: ShaderProgramId;
   readonly screenGtaoNormalRaster: ShaderProgramId;
+  readonly screenGtaoNormalRasterCompact?: ShaderProgramId | undefined;
   readonly screenGtaoNormalCompute: ShaderProgramId;
+  readonly screenGtaoNormalComputeCompact?: ShaderProgramId | undefined;
   readonly screenGtaoSpatial: ShaderProgramId;
   readonly screenGtaoTemporal: ShaderProgramId;
   readonly screenGtaoTemporalSceneData: ShaderProgramId;
+  readonly screenGtaoTemporalVelocity?: ShaderProgramId | undefined;
   readonly screenGtaoResolve: ShaderProgramId;
   readonly forwardDepthCalc: ShaderProgramId;
   readonly forwardDepthCalcMsaa: ShaderProgramId;
   readonly forwardDepthBlur: ShaderProgramId;
   readonly forwardDepthBlurMsaa: ShaderProgramId;
+  /** Retired post-opaque HDR modulate shader ID (always `0`; Forward AO runs pre-opaque). */
   readonly forwardModulate: ShaderProgramId;
   readonly kernelBytes: Uint8Array;
   readonly noiseTexture: TextureId;
@@ -143,172 +197,231 @@ export interface KernelHdrpAoShaders {
   dispose(): void;
 }
 
-/** Registers the authoritative HDRP SSAO & GTAO shader programs from `@forgeax/engine-shader`. */
-export function createKernelHdrpAoShaders(
+interface RasterScreenAoShaderSet {
+  readonly screenSsaoFullNormal: ShaderProgramId;
+  readonly screenSsaoFullNormalCompact: ShaderProgramId;
+  readonly screenSsaoFullDepth: ShaderProgramId;
+  readonly screenSsaoSetup: ShaderProgramId;
+  readonly screenSsaoSetupCompact: ShaderProgramId;
+  readonly screenSsaoSetupCoarse: ShaderProgramId;
+  readonly screenSsaoCoarse: ShaderProgramId;
+  readonly screenSsaoCoarseUpsample: ShaderProgramId;
+  readonly screenSsaoFullNormalUpsample: ShaderProgramId;
+  readonly screenSsaoFullNormalUpsampleCompact: ShaderProgramId;
+  readonly screenGtaoDepthRaster: ShaderProgramId;
+  readonly screenGtaoNormalRaster: ShaderProgramId;
+  readonly screenGtaoNormalRasterCompact: ShaderProgramId;
+  readonly screenGtaoSpatial: ShaderProgramId;
+  readonly screenGtaoTemporal: ShaderProgramId;
+  readonly screenGtaoTemporalSceneData: ShaderProgramId;
+  readonly screenGtaoTemporalVelocity: ShaderProgramId;
+  readonly screenGtaoResolve: ShaderProgramId;
+}
+
+function registerFsAo(
   assets: KernelAssetApi,
-  hdrFormat: GPUTextureFormat,
+  code: string,
+  fragmentEntryPoint: string,
+  colorFormat: GPUTextureFormat,
+  label: string,
+): Result<ShaderProgramId, KernelError> {
+  return assets.registerShaderProgram({
+    code,
+    vertexEntryPoint: 'vs_ssao',
+    fragmentEntryPoint,
+    layoutFamilyId: 0,
+    colorFormats: [colorFormat],
+    label,
+  });
+}
+
+function registerRasterScreenAoShaders(
+  assets: KernelAssetApi,
   supportsCompute: boolean,
-): Result<KernelHdrpAoShaders, KernelError> {
-  const zero = 0 as ShaderProgramId;
-  const regFs = (
-    code: string,
-    fragmentEntryPoint: string,
-    colorFormat: GPUTextureFormat,
-    label: string,
-  ) =>
-    assets.registerShaderProgram({
-      code,
-      vertexEntryPoint: 'vs_ssao',
-      fragmentEntryPoint,
-      layoutFamilyId: 0,
-      colorFormats: [colorFormat],
-      label,
-    });
-
-  let screenSsaoFullNormal = zero;
-  let screenSsaoSetup = zero;
-  let screenSsaoSetupCoarse = zero;
-  let screenSsaoCoarse = zero;
-  let screenSsaoCoarseUpsample = zero;
-  let screenSsaoFullNormalUpsample = zero;
-  let screenGtaoDepthRaster = zero;
-  let screenGtaoDepthCompute = zero;
-  let screenGtaoNormalRaster = zero;
-  let screenGtaoNormalCompute = zero;
-  let screenGtaoSpatial = zero;
-  let screenGtaoTemporal = zero;
-  let screenGtaoTemporalSceneData = zero;
-  let screenGtaoResolve = zero;
-
-  if (supportsCompute) {
-    const s1 = regFs(
+): Result<RasterScreenAoShaderSet, KernelError> {
+  const specs: readonly (readonly [string, string, GPUTextureFormat, string])[] = [
+    [
       HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL,
       'fs_ssao_full_normal',
       'r8unorm',
       'standard.hdrp-ssao-full-normal',
-    );
-    if (!s1.ok) return s1;
-    screenSsaoFullNormal = s1.value;
-
-    const s2 = regFs(
-      HDRP_SCREEN_SSAO_SETUP_WGSL,
+    ],
+    [
+      toCompactNormalLayoutWgsl(HDRP_SCREEN_SSAO_FULL_NORMAL_WGSL),
+      'fs_ssao_full_normal',
+      'r8unorm',
+      'standard.hdrp-ssao-full-normal-compact',
+    ],
+    [
+      HDRP_SCREEN_SSAO_FULL_DEPTH_WGSL,
+      'fs_ssao_full_depth',
+      'r8unorm',
+      'standard.hdrp-ssao-full-depth',
+    ],
+    [HDRP_SCREEN_SSAO_SETUP_WGSL, 'fs_ssao_setup', 'rgba16float', 'standard.hdrp-ssao-setup'],
+    [
+      toCompactNormalLayoutWgsl(HDRP_SCREEN_SSAO_SETUP_WGSL),
       'fs_ssao_setup',
       'rgba16float',
-      'standard.hdrp-ssao-setup',
-    );
-    if (!s2.ok) return s2;
-    screenSsaoSetup = s2.value;
-
-    const s2c = regFs(
+      'standard.hdrp-ssao-setup-compact',
+    ],
+    [
       HDRP_SCREEN_SSAO_SETUP_COARSE_WGSL,
       'fs_ssao_setup_coarse',
       'rgba16float',
       'standard.hdrp-ssao-setup-coarse',
-    );
-    if (!s2c.ok) return s2c;
-    screenSsaoSetupCoarse = s2c.value;
-
-    const s3 = regFs(
-      HDRP_SCREEN_SSAO_COARSE_WGSL,
-      'fs_ssao_coarse',
-      'r8unorm',
-      'standard.hdrp-ssao-coarse',
-    );
-    if (!s3.ok) return s3;
-    screenSsaoCoarse = s3.value;
-
-    const s3u = regFs(
+    ],
+    [HDRP_SCREEN_SSAO_COARSE_WGSL, 'fs_ssao_coarse', 'r8unorm', 'standard.hdrp-ssao-coarse'],
+    [
       HDRP_SCREEN_SSAO_COARSE_UPSAMPLE_WGSL,
       'fs_ssao_coarse_upsample',
       'r8unorm',
       'standard.hdrp-ssao-coarse-upsample',
-    );
-    if (!s3u.ok) return s3u;
-    screenSsaoCoarseUpsample = s3u.value;
-
-    const s4 = regFs(
+    ],
+    [
       HDRP_SCREEN_SSAO_FULL_NORMAL_UPSAMPLE_WGSL,
       'fs_ssao_full_normal_upsample',
       'r8unorm',
       'standard.hdrp-ssao-full-normal-upsample',
-    );
-    if (!s4.ok) return s4;
-    screenSsaoFullNormalUpsample = s4.value;
-
-    const g0 = regFs(
-      HDRP_SCREEN_GTAO_DEPTH_RASTER_WGSL,
+    ],
+    [
+      toCompactNormalLayoutWgsl(HDRP_SCREEN_SSAO_FULL_NORMAL_UPSAMPLE_WGSL),
+      'fs_ssao_full_normal_upsample',
+      'r8unorm',
+      'standard.hdrp-ssao-full-normal-upsample-compact',
+    ],
+    [
+      toPortableGtaoRasterWgsl(HDRP_SCREEN_GTAO_DEPTH_RASTER_WGSL, supportsCompute),
       'fs_gtao_depth',
       'r8unorm',
       'standard.hdrp-gtao-depth-raster',
-    );
-    if (!g0.ok) return g0;
-    screenGtaoDepthRaster = g0.value;
-
-    const g0c = assets.registerShaderProgram({
-      code: HDRP_SCREEN_GTAO_DEPTH_COMPUTE_WGSL,
-      computeEntryPoint: 'cs_gtao_depth',
-      layoutFamilyId: 0,
-      label: 'standard.hdrp-gtao-depth-compute',
-    });
-    if (!g0c.ok) return g0c;
-    screenGtaoDepthCompute = g0c.value;
-
-    const g1 = regFs(
-      HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL,
+    ],
+    [
+      toPortableGtaoRasterWgsl(HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL, supportsCompute),
       'fs_gtao_normal',
       'r8unorm',
       'standard.hdrp-gtao-normal-raster',
-    );
-    if (!g1.ok) return g1;
-    screenGtaoNormalRaster = g1.value;
-
-    const g1c = assets.registerShaderProgram({
-      code: HDRP_SCREEN_GTAO_NORMAL_COMPUTE_WGSL,
-      computeEntryPoint: 'cs_gtao_normal',
-      layoutFamilyId: 0,
-      label: 'standard.hdrp-gtao-normal-compute',
-    });
-    if (!g1c.ok) return g1c;
-    screenGtaoNormalCompute = g1c.value;
-
-    const g2 = regFs(
-      HDRP_SCREEN_GTAO_SPATIAL_WGSL,
-      'fs_gtao_spatial',
+    ],
+    [
+      toPortableGtaoRasterWgsl(
+        toCompactNormalLayoutWgsl(HDRP_SCREEN_GTAO_NORMAL_RASTER_WGSL),
+        supportsCompute,
+      ),
+      'fs_gtao_normal',
       'r8unorm',
-      'standard.hdrp-gtao-spatial',
-    );
-    if (!g2.ok) return g2;
-    screenGtaoSpatial = g2.value;
-
-    const g3 = regFs(
-      HDRP_SCREEN_GTAO_TEMPORAL_WGSL,
-      'fs_gtao_temporal',
-      'r8unorm',
-      'standard.hdrp-gtao-temporal',
-    );
-    if (!g3.ok) return g3;
-    screenGtaoTemporal = g3.value;
-
-    const g3sd = regFs(
+      'standard.hdrp-gtao-normal-raster-compact',
+    ],
+    [HDRP_SCREEN_GTAO_SPATIAL_WGSL, 'fs_gtao_spatial', 'r8unorm', 'standard.hdrp-gtao-spatial'],
+    [HDRP_SCREEN_GTAO_TEMPORAL_WGSL, 'fs_gtao_temporal', 'r8unorm', 'standard.hdrp-gtao-temporal'],
+    [
       HDRP_SCREEN_GTAO_TEMPORAL_SCENE_DATA_WGSL,
       'fs_gtao_temporal_scene_data',
       'r8unorm',
       'standard.hdrp-gtao-temporal-scene-data',
-    );
-    if (!g3sd.ok) return g3sd;
-    screenGtaoTemporalSceneData = g3sd.value;
-
-    const g4 = regFs(
-      HDRP_SCREEN_GTAO_RESOLVE_WGSL,
-      'fs_gtao_resolve',
+    ],
+    [
+      HDRP_SCREEN_GTAO_TEMPORAL_VELOCITY_WGSL,
+      'fs_gtao_temporal_velocity',
       'r8unorm',
-      'standard.hdrp-gtao-resolve',
-    );
-    if (!g4.ok) return g4;
-    screenGtaoResolve = g4.value;
+      'standard.hdrp-gtao-temporal-velocity',
+    ],
+    [HDRP_SCREEN_GTAO_RESOLVE_WGSL, 'fs_gtao_resolve', 'r8unorm', 'standard.hdrp-gtao-resolve'],
+  ];
+  const ids: ShaderProgramId[] = [];
+  for (const [code, entry, format, label] of specs) {
+    const res = registerFsAo(assets, code, entry, format, label);
+    if (!res.ok) return res;
+    ids.push(res.value);
+  }
+  return ok({
+    screenSsaoFullNormal: ids[0] as ShaderProgramId,
+    screenSsaoFullNormalCompact: ids[1] as ShaderProgramId,
+    screenSsaoFullDepth: ids[2] as ShaderProgramId,
+    screenSsaoSetup: ids[3] as ShaderProgramId,
+    screenSsaoSetupCompact: ids[4] as ShaderProgramId,
+    screenSsaoSetupCoarse: ids[5] as ShaderProgramId,
+    screenSsaoCoarse: ids[6] as ShaderProgramId,
+    screenSsaoCoarseUpsample: ids[7] as ShaderProgramId,
+    screenSsaoFullNormalUpsample: ids[8] as ShaderProgramId,
+    screenSsaoFullNormalUpsampleCompact: ids[9] as ShaderProgramId,
+    screenGtaoDepthRaster: ids[10] as ShaderProgramId,
+    screenGtaoNormalRaster: ids[11] as ShaderProgramId,
+    screenGtaoNormalRasterCompact: ids[12] as ShaderProgramId,
+    screenGtaoSpatial: ids[13] as ShaderProgramId,
+    screenGtaoTemporal: ids[14] as ShaderProgramId,
+    screenGtaoTemporalSceneData: ids[15] as ShaderProgramId,
+    screenGtaoTemporalVelocity: ids[16] as ShaderProgramId,
+    screenGtaoResolve: ids[17] as ShaderProgramId,
+  });
+}
+
+function registerComputeGtaoShaders(assets: KernelAssetApi): Result<
+  {
+    readonly screenGtaoDepthCompute: ShaderProgramId;
+    readonly screenGtaoNormalCompute: ShaderProgramId;
+    readonly screenGtaoNormalComputeCompact: ShaderProgramId;
+  },
+  KernelError
+> {
+  const g0c = assets.registerShaderProgram({
+    code: HDRP_SCREEN_GTAO_DEPTH_COMPUTE_WGSL,
+    computeEntryPoint: 'cs_gtao_depth',
+    layoutFamilyId: 0,
+    label: 'standard.hdrp-gtao-depth-compute',
+  });
+  if (!g0c.ok) return g0c;
+
+  const g1c = assets.registerShaderProgram({
+    code: HDRP_SCREEN_GTAO_NORMAL_COMPUTE_WGSL,
+    computeEntryPoint: 'cs_gtao_normal',
+    layoutFamilyId: 0,
+    label: 'standard.hdrp-gtao-normal-compute',
+  });
+  if (!g1c.ok) return g1c;
+
+  const g1cc = assets.registerShaderProgram({
+    code: toCompactNormalLayoutWgsl(HDRP_SCREEN_GTAO_NORMAL_COMPUTE_WGSL),
+    computeEntryPoint: 'cs_gtao_normal',
+    layoutFamilyId: 0,
+    label: 'standard.hdrp-gtao-normal-compute-compact',
+  });
+  if (!g1cc.ok) return g1cc;
+
+  return ok({
+    screenGtaoDepthCompute: g0c.value,
+    screenGtaoNormalCompute: g1c.value,
+    screenGtaoNormalComputeCompact: g1cc.value,
+  });
+}
+
+/**
+ * Registers the authoritative HDRP SSAO & GTAO shader programs from `@forgeax/engine-shader`.
+ * Raster Deferred SSAO & GTAO shaders are registered unconditionally (including non-compute WebGL2);
+ * compute GTAO shaders are gated strictly by `supportsCompute && supportsStorageTexture`.
+ */
+export function createKernelHdrpAoShaders(
+  assets: KernelAssetApi,
+  _hdrFormat: GPUTextureFormat,
+  supportsCompute: boolean,
+  supportsStorageTexture = supportsCompute,
+): Result<KernelHdrpAoShaders, KernelError> {
+  const zero = 0 as ShaderProgramId;
+  const rasterRes = registerRasterScreenAoShaders(assets, supportsCompute);
+  if (!rasterRes.ok) return rasterRes;
+
+  let screenGtaoDepthCompute = zero;
+  let screenGtaoNormalCompute = zero;
+  let screenGtaoNormalComputeCompact = zero;
+  if (supportsCompute && supportsStorageTexture) {
+    const compRes = registerComputeGtaoShaders(assets);
+    if (!compRes.ok) return compRes;
+    screenGtaoDepthCompute = compRes.value.screenGtaoDepthCompute;
+    screenGtaoNormalCompute = compRes.value.screenGtaoNormalCompute;
+    screenGtaoNormalComputeCompact = compRes.value.screenGtaoNormalComputeCompact;
   }
 
-  const fCalc = regFs(
+  const fCalc = registerFsAo(
+    assets,
     HDRP_SSAO_DEPTH_CALC_WGSL,
     'fs_ssao_calc_depth',
     'rgba8unorm',
@@ -316,14 +429,8 @@ export function createKernelHdrpAoShaders(
   );
   if (!fCalc.ok) return fCalc;
 
-  const fCalcMsaa = regFs(
-    HDRP_SSAO_DEPTH_CALC_MSAA_WGSL,
-    'fs_ssao_calc_depth',
-    'rgba8unorm',
-    'standard.hdrp-ssao-depth-calc-msaa',
-  );
-
-  const fBlur = regFs(
+  const fBlur = registerFsAo(
+    assets,
     HDRP_SSAO_DEPTH_BLUR_WGSL,
     'fs_ssao_blur_depth',
     'r8unorm',
@@ -331,20 +438,28 @@ export function createKernelHdrpAoShaders(
   );
   if (!fBlur.ok) return fBlur;
 
-  const fBlurMsaa = regFs(
-    HDRP_SSAO_DEPTH_BLUR_MSAA_WGSL,
-    'fs_ssao_blur_depth',
-    'r8unorm',
-    'standard.hdrp-ssao-depth-blur-msaa',
-  );
+  // Never compile `texture_depth_multisampled_2d` when `!supportsCompute` (WebGL2).
+  let forwardDepthCalcMsaa = fCalc.value;
+  let forwardDepthBlurMsaa = fBlur.value;
+  if (supportsCompute) {
+    const fCalcMsaa = registerFsAo(
+      assets,
+      HDRP_SSAO_DEPTH_CALC_MSAA_WGSL,
+      'fs_ssao_calc_depth',
+      'rgba8unorm',
+      'standard.hdrp-ssao-depth-calc-msaa',
+    );
+    if (fCalcMsaa.ok) forwardDepthCalcMsaa = fCalcMsaa.value;
 
-  const fMod = regFs(
-    HDRP_AO_MODULATE_WGSL,
-    'fs_ao_modulate',
-    hdrFormat,
-    'standard.hdrp-ao-modulate',
-  );
-  if (!fMod.ok) return fMod;
+    const fBlurMsaa = registerFsAo(
+      assets,
+      HDRP_SSAO_DEPTH_BLUR_MSAA_WGSL,
+      'fs_ssao_blur_depth',
+      'r8unorm',
+      'standard.hdrp-ssao-depth-blur-msaa',
+    );
+    if (fBlurMsaa.ok) forwardDepthBlurMsaa = fBlurMsaa.value;
+  }
 
   const noiseBytes = buildDeterministicSsaoNoiseBytes();
   const noiseTexRes = assets.createTexture(
@@ -378,25 +493,15 @@ export function createKernelHdrpAoShaders(
   let disposed = false;
 
   return ok({
-    screenSsaoFullNormal,
-    screenSsaoSetup,
-    screenSsaoSetupCoarse,
-    screenSsaoCoarse,
-    screenSsaoCoarseUpsample,
-    screenSsaoFullNormalUpsample,
-    screenGtaoDepthRaster,
+    ...rasterRes.value,
     screenGtaoDepthCompute,
-    screenGtaoNormalRaster,
     screenGtaoNormalCompute,
-    screenGtaoSpatial,
-    screenGtaoTemporal,
-    screenGtaoTemporalSceneData,
-    screenGtaoResolve,
+    screenGtaoNormalComputeCompact,
     forwardDepthCalc: fCalc.value,
-    forwardDepthCalcMsaa: fCalcMsaa.ok ? fCalcMsaa.value : fCalc.value,
+    forwardDepthCalcMsaa,
     forwardDepthBlur: fBlur.value,
-    forwardDepthBlurMsaa: fBlurMsaa.ok ? fBlurMsaa.value : fBlur.value,
-    forwardModulate: fMod.value,
+    forwardDepthBlurMsaa,
+    forwardModulate: zero,
     kernelBytes,
     noiseTexture,
     noiseSampler,
@@ -409,12 +514,17 @@ export function createKernelHdrpAoShaders(
   });
 }
 
-function writeScreenAoCameraMatrices(
+/**
+ * Packs `ScreenSsaoUniform` camera matrices (`view`, `projection`, `inverseProjection`) and
+ * `sourceExtent` (`[width, height, hzbMipCount, 0]`) safely for finite and infinite Reverse-Z.
+ */
+export function writeScreenAoCameraMatrices(
   out: Float32Array,
   frame: KernelStandardPipelineFrame,
   width: number,
   height: number,
   invProjScratch: Float32Array,
+  hzbMipLevelCount = 1,
 ): void {
   const view = frame.camera.view;
   if (view !== undefined && view.length >= 16) {
@@ -425,16 +535,16 @@ function writeScreenAoCameraMatrices(
   const proj = frame.camera.proj;
   if (proj !== undefined && proj.length >= 16) {
     out.set(proj.subarray(0, 16), 16);
-    invertProjectionMat4(proj, invProjScratch);
+    invertKernelProjectionMat4(proj, invProjScratch);
     out.set(invProjScratch, 32);
   } else {
     out.set(IDENTITY_MAT4, 16);
-    invertProjectionMat4(undefined, invProjScratch);
+    invertKernelProjectionMat4(undefined, invProjScratch);
     out.set(invProjScratch, 32);
   }
   out[64] = width;
   out[65] = height;
-  out[66] = 0;
+  out[66] = Math.max(1, hzbMipLevelCount | 0);
   out[67] = 0;
 }
 
@@ -449,7 +559,59 @@ export interface AddKernelDeferredSsaoOptions {
   readonly hzb: KernelDepthPyramidGraphOutput;
   readonly width: number;
   readonly height: number;
+  /** True when GBuffer uses 24 B/px compact `standard-gbuffer/4` (`r32uint` `gbuffer-a`). */
+  readonly compactGbuffer?: boolean | undefined;
   readonly shaders: KernelHdrpAoShaders;
+}
+
+function selectSsaoNormalShaders(shaders: KernelHdrpAoShaders, compact: boolean) {
+  return {
+    fullNormal:
+      compact && shaders.screenSsaoFullNormalCompact && shaders.screenSsaoFullNormalCompact !== 0
+        ? shaders.screenSsaoFullNormalCompact
+        : shaders.screenSsaoFullNormal,
+    setup:
+      compact && shaders.screenSsaoSetupCompact && shaders.screenSsaoSetupCompact !== 0
+        ? shaders.screenSsaoSetupCompact
+        : shaders.screenSsaoSetup,
+    fullNormalUpsample:
+      compact &&
+      shaders.screenSsaoFullNormalUpsampleCompact &&
+      shaders.screenSsaoFullNormalUpsampleCompact !== 0
+        ? shaders.screenSsaoFullNormalUpsampleCompact
+        : shaders.screenSsaoFullNormalUpsample,
+  };
+}
+
+function writeDeferredSsaoLevelUniform(
+  uboF32: Float32Array,
+  frame: KernelStandardPipelineFrame,
+  w: number,
+  h: number,
+  invProjScratch: Float32Array,
+  hzbMipCount: number,
+  level: number,
+  outW: number,
+  phase: number,
+): void {
+  writeScreenAoCameraMatrices(uboF32, frame, w, h, invProjScratch, hzbMipCount);
+  const cfg = frame.deferredAoConfig;
+  uboF32[48] = cfg?.intensity ?? 0.5;
+  uboF32[49] = cfg?.power ?? 2.0;
+  uboF32[50] = cfg?.fadeDistance ?? 80.0;
+  uboF32[51] = cfg?.fadeRadius ?? 50.0;
+  uboF32[52] = cfg?.radius ?? 2.0;
+  uboF32[53] = 0.0;
+  uboF32[54] = (cfg?.bias ?? 3.0) / 1000.0;
+  uboF32[55] = cfg?.qualityPermutation ?? 3;
+  uboF32[56] = 0.6;
+  uboF32[57] = 1.7;
+  uboF32[58] = 0.01;
+  uboF32[59] = level;
+  uboF32[60] = phase * 2.48;
+  uboF32[61] = phase * 7.52;
+  uboF32[62] = outW / w;
+  uboF32[63] = 0;
 }
 
 /**
@@ -462,7 +624,9 @@ export function addKernelDeferredSsaoPasses(
   options: AddKernelDeferredSsaoOptions,
 ): Result<void, KernelError> {
   const { mainDepth, normalPacked, destination, hzb, shaders } = options;
-  if (shaders.screenSsaoFullNormal === 0) return ok(undefined);
+  const compact = options.compactGbuffer === true;
+  const ssaoSh = selectSsaoNormalShaders(shaders, compact);
+  if (ssaoSh.fullNormal === 0) return ok(undefined);
 
   const w = Math.max(1, options.width | 0);
   const h = Math.max(1, options.height | 0);
@@ -477,49 +641,23 @@ export function addKernelDeferredSsaoPasses(
   const uboF32 = new Float32Array(SCREEN_AO_UNIFORM_BYTES / 4);
   const uboBytes = new Uint8Array(uboF32.buffer);
   const invProjScratch = new Float32Array(16);
+  const hzbMips = hzb.plan.mipLevelCount;
 
-  const writeLevelUniform = (
+  const writeLevel = (
     frame: KernelStandardPipelineFrame,
     level: number,
     outW: number,
     phase: number,
   ): void => {
-    writeScreenAoCameraMatrices(uboF32, frame, w, h, invProjScratch);
-    const cfg = frame.deferredAoConfig;
-    const intensity = cfg?.intensity ?? 0.5;
-    const power = cfg?.power ?? 2.0;
-    const fadeDistance = cfg?.fadeDistance ?? 80.0;
-    const fadeRadius = cfg?.fadeRadius ?? 50.0;
-    const radius = cfg?.radius ?? 2.0;
-    const bias = (cfg?.bias ?? 3.0) / 1000.0;
-    const permutation = cfg?.qualityPermutation ?? 3;
-
-    uboF32[48] = intensity;
-    uboF32[49] = power;
-    uboF32[50] = fadeDistance;
-    uboF32[51] = fadeRadius;
-    uboF32[52] = radius;
-    uboF32[53] = 0.0; // screen-space radius by default (SSAO_DEFAULT_RADIUS = 2, radiusInWorldSpace = false)
-    uboF32[54] = bias;
-    uboF32[55] = permutation;
-    uboF32[56] = 0.6; // mipBlend
-    uboF32[57] = 1.7; // mipScale
-    uboF32[58] = 0.01; // mipThreshold
-    uboF32[59] = level;
-    uboF32[60] = phase * 2.48;
-    uboF32[61] = phase * 7.52;
-    uboF32[62] = outW / w;
-    uboF32[63] = 0;
+    writeDeferredSsaoLevelUniform(uboF32, frame, w, h, invProjScratch, hzbMips, level, outW, phase);
   };
 
-  // Use the full 3-level HDRP pyramid matching `9f09ae2490~1` `standard-screen-ssao.ts`
-  // when all pyramid shaders are registered and the viewport is large enough.
   const usePyramid =
-    shaders.screenSsaoSetup !== 0 &&
+    ssaoSh.setup !== 0 &&
     shaders.screenSsaoSetupCoarse !== 0 &&
     shaders.screenSsaoCoarse !== 0 &&
     shaders.screenSsaoCoarseUpsample !== 0 &&
-    shaders.screenSsaoFullNormalUpsample !== 0;
+    ssaoSh.fullNormalUpsample !== 0;
 
   if (!usePyramid) {
     let bg: BindingSetId = 0 as BindingSetId;
@@ -531,7 +669,7 @@ export function addKernelDeferredSsaoPasses(
       ],
       prepare(frame, res) {
         const phase = frame.temporalActive === true ? (frame.temporalFrameIndex ?? 0) & 7 : 0;
-        writeLevelUniform(frame, 0, w, phase);
+        writeLevel(frame, 0, w, phase);
         const u = res.writeUniform(uboBytes);
         const b = res.beginBindingSet();
         b.bindUniformSlice(0, u.offset, u.length);
@@ -542,7 +680,7 @@ export function addKernelDeferredSsaoPasses(
       },
       encode(pass) {
         if (bg === 0) return;
-        pass.drawFullscreen(shaders.screenSsaoFullNormal, bg);
+        pass.drawFullscreen(ssaoSh.fullNormal, bg);
       },
     });
   }
@@ -589,7 +727,7 @@ export function addKernelDeferredSsaoPasses(
     ],
     prepare(frame, res) {
       currentPhase = frame.temporalActive === true ? (frame.temporalFrameIndex ?? 0) & 7 : 0;
-      writeLevelUniform(frame, 1, halfW, currentPhase);
+      writeLevel(frame, 1, halfW, currentPhase);
       const u = res.writeUniform(uboBytes);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, u.offset, u.length);
@@ -599,7 +737,7 @@ export function addKernelDeferredSsaoPasses(
     },
     encode(pass) {
       if (setupHalfBg === 0) return;
-      pass.drawFullscreen(shaders.screenSsaoSetup, setupHalfBg);
+      pass.drawFullscreen(ssaoSh.setup, setupHalfBg);
     },
   });
   if (!p1.ok) return p1;
@@ -612,7 +750,7 @@ export function addKernelDeferredSsaoPasses(
       { target: quarterSetup, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 1, 0] },
     ],
     prepare(frame, res) {
-      writeLevelUniform(frame, 2, quarterW, currentPhase);
+      writeLevel(frame, 2, quarterW, currentPhase);
       const u = res.writeUniform(uboBytes);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, u.offset, u.length);
@@ -634,7 +772,7 @@ export function addKernelDeferredSsaoPasses(
       { target: quarterAo, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
     ],
     prepare(frame, res) {
-      writeLevelUniform(frame, 2, quarterW, currentPhase);
+      writeLevel(frame, 2, quarterW, currentPhase);
       const u = res.writeUniform(uboBytes);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, u.offset, u.length);
@@ -657,7 +795,7 @@ export function addKernelDeferredSsaoPasses(
       { target: halfAo, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
     ],
     prepare(frame, res) {
-      writeLevelUniform(frame, 1, halfW, currentPhase);
+      writeLevel(frame, 1, halfW, currentPhase);
       const u = res.writeUniform(uboBytes);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, u.offset, u.length);
@@ -682,7 +820,7 @@ export function addKernelDeferredSsaoPasses(
       { target: destination, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
     ],
     prepare(frame, res) {
-      writeLevelUniform(frame, 0, w, currentPhase);
+      writeLevel(frame, 0, w, currentPhase);
       const u = res.writeUniform(uboBytes);
       const b = res.beginBindingSet();
       b.bindUniformSlice(0, u.offset, u.length);
@@ -695,37 +833,228 @@ export function addKernelDeferredSsaoPasses(
     },
     encode(pass) {
       if (fullBg === 0) return;
-      pass.drawFullscreen(shaders.screenSsaoFullNormalUpsample, fullBg);
+      pass.drawFullscreen(ssaoSh.fullNormalUpsample, fullBg);
     },
   });
 }
 
 // ---------------------------------------------------------------------------
-// 2. Deferred HDRP Screen GTAO (consuming GBuffer normal + velocity + shared HZB)
+// 2. Deferred / Pre-Opaque HDRP Screen GTAO (compute + non-compute raster)
 // ---------------------------------------------------------------------------
 
 export interface AddKernelDeferredGtaoOptions {
   readonly mainDepth: KernelGraphTextureHandle;
-  readonly normalPacked: KernelGraphTextureHandle;
+  /** Optional when `useNormals === false` (pre-opaque depth-only GTAO). */
+  readonly normalPacked?: KernelGraphTextureHandle | undefined;
+  /** Scene temporal (`rgba16float`) OR packed velocity (`r32uint`) for motion-vector reprojection. */
   readonly sceneTemporal?: KernelGraphTextureHandle | undefined;
   readonly destination: KernelGraphTextureHandle;
   readonly hzb: KernelDepthPyramidGraphOutput;
   readonly width: number;
   readonly height: number;
+  /** True when GBuffer uses 24 B/px compact `standard-gbuffer/4` (`r32uint` `gbuffer-a`). */
+  readonly compactGbuffer?: boolean | undefined;
   readonly spatialFilter?: boolean | undefined;
   readonly temporalFilter?: boolean | undefined;
   readonly downsample?: boolean | undefined;
   readonly useNormals?: boolean | undefined;
   readonly useCompute?: boolean | undefined;
-  readonly historyPool: TemporalHistoryPool;
+  readonly historyPool?: TemporalHistoryPool | undefined;
   readonly shaders: KernelHdrpAoShaders;
   readonly onHistoryAdvance?: ((frames: number) => void) | undefined;
 }
 
+function selectGtaoCalcShaders(
+  shaders: KernelHdrpAoShaders,
+  useNormals: boolean,
+  compact: boolean,
+): { readonly compute: ShaderProgramId; readonly raster: ShaderProgramId } {
+  if (!useNormals) {
+    return {
+      compute: shaders.screenGtaoDepthCompute,
+      raster: shaders.screenGtaoDepthRaster,
+    };
+  }
+  const compute =
+    compact &&
+    shaders.screenGtaoNormalComputeCompact &&
+    shaders.screenGtaoNormalComputeCompact !== 0
+      ? shaders.screenGtaoNormalComputeCompact
+      : shaders.screenGtaoNormalCompute;
+  const raster =
+    compact && shaders.screenGtaoNormalRasterCompact && shaders.screenGtaoNormalRasterCompact !== 0
+      ? shaders.screenGtaoNormalRasterCompact
+      : shaders.screenGtaoNormalRaster;
+  return { compute, raster };
+}
+
+function selectGtaoTemporalShader(
+  shaders: KernelHdrpAoShaders,
+  sceneTemporal: KernelGraphTextureHandle | undefined,
+): ShaderProgramId {
+  if (sceneTemporal === undefined) return shaders.screenGtaoTemporal;
+  if (
+    sceneTemporal.format === 'r32uint' &&
+    shaders.screenGtaoTemporalVelocity !== undefined &&
+    shaders.screenGtaoTemporalVelocity !== 0
+  ) {
+    return shaders.screenGtaoTemporalVelocity;
+  }
+  return shaders.screenGtaoTemporalSceneData !== 0
+    ? shaders.screenGtaoTemporalSceneData
+    : shaders.screenGtaoTemporal;
+}
+
+function writeGtaoCalcParams(
+  paramsUboF32: Float32Array,
+  frame: KernelStandardPipelineFrame,
+  fullW: number,
+  fullH: number,
+  invProjScratch: Float32Array,
+  hzbMips: number,
+  useSpatial: boolean,
+  phase: number,
+): void {
+  writeScreenAoCameraMatrices(paramsUboF32, frame, fullW, fullH, invProjScratch, hzbMips);
+  const cfg = frame.deferredAoConfig;
+  const perm = Math.max(0, Math.min(4, cfg?.qualityPermutation ?? 3));
+  const thicknessBlend = cfg?.thicknessBlend ?? 0.5;
+  paramsUboF32[48] = cfg?.intensity ?? 0.5;
+  paramsUboF32[49] = cfg?.power ?? 2.0;
+  paramsUboF32[50] = cfg?.fadeDistance ?? 80.0;
+  paramsUboF32[51] = cfg?.fadeRadius ?? 50.0;
+  paramsUboF32[52] = cfg?.falloffEnd ?? cfg?.radius ?? 2.0;
+  paramsUboF32[53] = Math.min(0.99, 1 - thicknessBlend * thicknessBlend);
+  paramsUboF32[54] = GTAO_STEP_COUNTS[perm] ?? 8;
+  paramsUboF32[55] = Math.max(0, 2 - perm);
+  paramsUboF32[56] = useSpatial ? 1.0 : 0.0;
+  paramsUboF32[57] = 0;
+  paramsUboF32[58] = 0;
+  paramsUboF32[59] = 0;
+  paramsUboF32[60] = GTAO_ANGLE_OFFSETS[phase % 6] ?? 0;
+  paramsUboF32[61] = GTAO_TEXEL_OFFSETS[Math.floor(phase / 6) % 4] ?? 0.025;
+  paramsUboF32[62] = cfg?.numAngles ?? 2;
+  paramsUboF32[63] = cfg?.filterWidth ?? 5;
+}
+
+interface GtaoTemporalPassContext {
+  readonly depthView: KernelGraphTextureRef;
+  readonly temporalInputAo: KernelGraphTextureHandle;
+  readonly sceneTemporal: KernelGraphTextureHandle | undefined;
+  readonly aoW: number;
+  readonly aoH: number;
+  readonly paramsUboF32: Float32Array;
+  readonly historyPool: TemporalHistoryPool;
+  readonly shaders: KernelHdrpAoShaders;
+  readonly getHistoryFrames: () => number;
+  readonly setHistoryFrames: (next: number) => void;
+  readonly onHistoryAdvance?: ((frames: number) => void) | undefined;
+}
+
+function addGtaoTemporalPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  ctx: GtaoTemporalPassContext,
+): Result<KernelGraphTextureHandle, KernelError> {
+  const { depthView, temporalInputAo, sceneTemporal, aoW, aoH, historyPool, shaders } = ctx;
+  let historySlot: TemporalHistorySlot | undefined;
+  const resolveSlot = (): TemporalHistorySlot | undefined => {
+    const r = historyPool.acquire('gtao-history', {
+      width: aoW,
+      height: aoH,
+      format: TEXTURE_FORMAT_R8_UNORM,
+      usage: GTAO_HISTORY_USAGE,
+      labelPrefix: 'gtao-history-',
+      seedZeros: false,
+    });
+    historySlot = r.ok ? r.value : undefined;
+    return historySlot;
+  };
+
+  const rRes = builder.importTexture(
+    'gtao-history-read',
+    { format: 'r8unorm', width: aoW, height: aoH },
+    () => resolveSlot()?.read ?? (0 as TextureOrTempId),
+  );
+  if (!rRes.ok) return rRes;
+
+  const wRes = builder.importTexture(
+    'gtao-history-write',
+    { format: 'r8unorm', width: aoW, height: aoH },
+    () => resolveSlot()?.write ?? (0 as TextureOrTempId),
+  );
+  if (!wRes.ok) return wRes;
+
+  const temporalShader = selectGtaoTemporalShader(shaders, sceneTemporal);
+  const tempReads: KernelGraphTextureRef[] = [depthView, temporalInputAo, rRes.value];
+  if (sceneTemporal !== undefined) tempReads.push(sceneTemporal);
+
+  const reprojUboF32 = new Float32Array(SCREEN_AO_UNIFORM_BYTES / 4);
+  const reprojUboBytes = new Uint8Array(reprojUboF32.buffer);
+  const invViewScratch = new Float32Array(16);
+  const prevVp = new Float32Array(16);
+  const currVp = new Float32Array(16);
+  const reprojMat = new Float32Array(16);
+  const prevJitter = new Float32Array(2);
+
+  let temporalBg: BindingSetId = 0 as BindingSetId;
+  const tempPass = builder.addRasterPass('gtao-temporal', {
+    when: (frame) => !frame.compositeOnly,
+    reads: tempReads,
+    colorAttachments: [
+      { target: wRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
+    ],
+    prepare(frame, res) {
+      reprojUboF32.set(ctx.paramsUboF32);
+      const prevCount = ctx.getHistoryFrames();
+      const histValid = prevCount > 0 && historySlot?.historyValid === true;
+      const viewMat = frame.camera.view ?? IDENTITY_MAT4;
+      const projMat = frame.camera.proj ?? IDENTITY_MAT4;
+      kernelMat4Multiply(projMat, viewMat, currVp);
+      if (histValid) {
+        kernelMat4Invert(viewMat, invViewScratch);
+        kernelMat4Multiply(prevVp, invViewScratch, reprojMat);
+        reprojUboF32.set(reprojMat, 0);
+      }
+      const jitter = frame.camera.jitterNdc;
+      const currJitterU = jitter !== undefined ? jitter[0] * 0.5 : 0;
+      const currJitterV = jitter !== undefined ? -jitter[1] * 0.5 : 0;
+      reprojUboF32[60] = histValid ? 1.0 : 0.0;
+      reprojUboF32[61] = frame.deferredAoConfig?.temporalBlendWeight ?? 0.1;
+      reprojUboF32[62] = currJitterU - (prevJitter[0] ?? 0);
+      reprojUboF32[63] = currJitterV - (prevJitter[1] ?? 0);
+
+      const u = res.writeUniform(reprojUboBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindTexture(b, 1, depthView);
+      res.bindTexture(b, 2, temporalInputAo);
+      res.bindTexture(b, 3, rRes.value);
+      if (sceneTemporal !== undefined) {
+        res.bindTexture(b, 4, sceneTemporal);
+      }
+      temporalBg = b.finish();
+
+      prevVp.set(currVp);
+      prevJitter[0] = currJitterU;
+      prevJitter[1] = currJitterV;
+      const nextCount = histValid ? prevCount + 1 : 1;
+      ctx.setHistoryFrames(nextCount);
+      ctx.onHistoryAdvance?.(nextCount);
+    },
+    encode(pass) {
+      if (temporalBg === 0) return;
+      pass.drawFullscreen(temporalShader, temporalBg);
+    },
+  });
+  if (!tempPass.ok) return tempPass;
+  return ok(wRes.value);
+}
+
 /**
- * Installs Deferred HDRP Screen GTAO (`gtao-calc` -> optional `gtao-spatial` -> `gtao-temporal`
- * -> `gtao-resolve`) onto `KernelRenderGraph`, consuming GBuffer `normalPacked`, `sceneTemporal`,
- * `mainDepth`, and shared `hzb`, with `TemporalHistoryPool` (`'gtao-history-'`).
+ * Installs Deferred / Pre-Opaque HDRP Screen GTAO (`gtao-calc-compute` or raster `gtao-calc`
+ * -> optional `gtao-spatial` -> optional `gtao-temporal` with motion-vector reprojection
+ * -> `gtao-resolve`) onto `KernelRenderGraph`.
+ * Runs pre-lighting on both compute (WebGPU/Native) and non-compute raster (WebGL2) backends.
  */
 export function addKernelDeferredGtaoPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
@@ -733,7 +1062,10 @@ export function addKernelDeferredGtaoPasses(
 ): Result<void, KernelError> {
   const { mainDepth, normalPacked, sceneTemporal, destination, hzb, historyPool, shaders } =
     options;
-  if (shaders.screenGtaoNormalRaster === 0 || shaders.screenGtaoResolve === 0) {
+  const useNormals = options.useNormals !== false && normalPacked !== undefined;
+  const compact = options.compactGbuffer === true;
+  const calcShaders = selectGtaoCalcShaders(shaders, useNormals, compact);
+  if (calcShaders.raster === 0 || shaders.screenGtaoResolve === 0) {
     return ok(undefined);
   }
 
@@ -743,16 +1075,10 @@ export function addKernelDeferredGtaoPasses(
   const aoW = downsample ? Math.max(1, Math.ceil(fullW / 2)) : fullW;
   const aoH = downsample ? Math.max(1, Math.ceil(fullH / 2)) : fullH;
   const useSpatial = options.spatialFilter !== false;
-  const useTemporal = options.temporalFilter !== false;
-  const useNormals = options.useNormals !== false;
-  const computeShader = useNormals
-    ? shaders.screenGtaoNormalCompute
-    : shaders.screenGtaoDepthCompute;
-  const rasterShader = useNormals ? shaders.screenGtaoNormalRaster : shaders.screenGtaoDepthRaster;
-  const useCompute = options.useCompute === true && computeShader !== 0;
+  const useTemporal = options.temporalFilter !== false && historyPool !== undefined;
+  const useCompute = options.useCompute === true && calcShaders.compute !== 0;
 
   const depthView = builder.view(mainDepth, { aspect: 'depth-only' });
-
   const rawTargetRes = builder.createTexture('gtao-calc', {
     format: useCompute ? 'rgba8unorm' : 'r8unorm',
     width: aoW,
@@ -763,78 +1089,30 @@ export function addKernelDeferredGtaoPasses(
 
   const paramsUboF32 = new Float32Array(SCREEN_AO_UNIFORM_BYTES / 4);
   const paramsUboBytes = new Uint8Array(paramsUboF32.buffer);
-  const reprojUboF32 = new Float32Array(SCREEN_AO_UNIFORM_BYTES / 4);
-  const reprojUboBytes = new Uint8Array(reprojUboF32.buffer);
   const invProjScratch = new Float32Array(16);
-  const invViewScratch = new Float32Array(16);
-  const prevVp = new Float32Array(16);
-  const currVp = new Float32Array(16);
-  const reprojMat = new Float32Array(16);
-  const prevJitter = new Float32Array(2);
+  const hzbMips = hzb.plan.mipLevelCount;
   let historyFrames = 0;
 
-  let historySlot: TemporalHistorySlot | undefined;
-  let historyReadHandle: KernelGraphTextureHandle | undefined;
-  let historyWriteHandle: KernelGraphTextureHandle | undefined;
-
-  if (useTemporal) {
-    const resolveSlot = (): TemporalHistorySlot | undefined => {
-      const r = historyPool.acquire('gtao-history', {
-        width: aoW,
-        height: aoH,
-        format: TEXTURE_FORMAT_R8_UNORM,
-        usage: GTAO_HISTORY_USAGE,
-        labelPrefix: 'gtao-history-',
-        seedZeros: false,
-      });
-      historySlot = r.ok ? r.value : undefined;
-      return historySlot;
-    };
-    const rRes = builder.importTexture(
-      'gtao-history-read',
-      { format: 'r8unorm', width: aoW, height: aoH },
-      () => resolveSlot()?.read ?? (0 as TextureOrTempId),
-    );
-    if (!rRes.ok) return rRes;
-    historyReadHandle = rRes.value;
-
-    const wRes = builder.importTexture(
-      'gtao-history-write',
-      { format: 'r8unorm', width: aoW, height: aoH },
-      () => resolveSlot()?.write ?? (0 as TextureOrTempId),
-    );
-    if (!wRes.ok) return wRes;
-    historyWriteHandle = wRes.value;
-  }
-
-  // Pass 1: `gtao-calc` (fragment -> r8unorm) or `gtao-calc-compute` (compute -> rgba8unorm storage)
   const writeCalcUniforms = (frame: KernelStandardPipelineFrame) => {
-    writeScreenAoCameraMatrices(paramsUboF32, frame, fullW, fullH, invProjScratch);
-    const cfg = frame.deferredAoConfig;
-    const perm = Math.max(0, Math.min(4, cfg?.qualityPermutation ?? 3));
     const phase = useTemporal && historyFrames > 0 ? historyFrames : 0;
-    const thicknessBlend = cfg?.thicknessBlend ?? 0.5;
-    paramsUboF32[48] = cfg?.intensity ?? 0.5;
-    paramsUboF32[49] = cfg?.power ?? 2.0;
-    paramsUboF32[50] = cfg?.fadeDistance ?? 80.0;
-    paramsUboF32[51] = cfg?.fadeRadius ?? 50.0;
-    paramsUboF32[52] = cfg?.falloffEnd ?? cfg?.radius ?? 2.0;
-    paramsUboF32[53] = Math.min(0.99, 1 - thicknessBlend * thicknessBlend);
-    paramsUboF32[54] = GTAO_STEP_COUNTS[perm] ?? 8;
-    paramsUboF32[55] = Math.max(0, 2 - perm);
-    paramsUboF32[56] = useSpatial ? 1.0 : 0.0;
-    paramsUboF32[57] = 0;
-    paramsUboF32[58] = 0;
-    paramsUboF32[59] = 0;
-    paramsUboF32[60] = GTAO_ANGLE_OFFSETS[phase % 6] ?? 0;
-    paramsUboF32[61] = GTAO_TEXEL_OFFSETS[Math.floor(phase / 6) % 4] ?? 0.025;
-    paramsUboF32[62] = cfg?.numAngles ?? 2;
-    paramsUboF32[63] = cfg?.filterWidth ?? 5;
+    writeGtaoCalcParams(
+      paramsUboF32,
+      frame,
+      fullW,
+      fullH,
+      invProjScratch,
+      hzbMips,
+      useSpatial,
+      phase,
+    );
   };
+
   let calcBg: BindingSetId = 0 as BindingSetId;
-  const calcReads = useNormals
-    ? [depthView, normalPacked, hzb.pyramidView]
-    : [depthView, hzb.pyramidView];
+  const calcReads: KernelGraphTextureRef[] =
+    useNormals && normalPacked !== undefined
+      ? [depthView, normalPacked, hzb.pyramidView]
+      : [depthView, hzb.pyramidView];
+
   const calcPass = useCompute
     ? builder.addComputePass('gtao-calc-compute', {
         when: (frame) => !frame.compositeOnly,
@@ -846,7 +1124,7 @@ export function addKernelDeferredGtaoPasses(
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, u.offset, u.length);
           res.bindTexture(b, 1, depthView);
-          if (useNormals) {
+          if (useNormals && normalPacked !== undefined) {
             res.bindTexture(b, 2, normalPacked);
             res.bindTexture(b, 3, hzb.pyramidView);
             res.bindTexture(b, 4, rawTarget);
@@ -858,7 +1136,15 @@ export function addKernelDeferredGtaoPasses(
         },
         encode(pass) {
           if (calcBg === 0) return;
-          pass.dispatch(computeShader, calcBg, 0, 0, Math.ceil(aoW / 8), Math.ceil(aoH / 8), 1);
+          pass.dispatch(
+            calcShaders.compute,
+            calcBg,
+            0,
+            0,
+            Math.ceil(aoW / 8),
+            Math.ceil(aoH / 8),
+            1,
+          );
         },
       })
     : builder.addRasterPass('gtao-calc', {
@@ -873,7 +1159,7 @@ export function addKernelDeferredGtaoPasses(
           const b = res.beginBindingSet();
           b.bindUniformSlice(0, u.offset, u.length);
           res.bindTexture(b, 1, depthView);
-          if (useNormals) {
+          if (useNormals && normalPacked !== undefined) {
             res.bindTexture(b, 2, normalPacked);
             res.bindTexture(b, 3, hzb.pyramidView);
           } else {
@@ -883,12 +1169,11 @@ export function addKernelDeferredGtaoPasses(
         },
         encode(pass) {
           if (calcBg === 0) return;
-          pass.drawFullscreen(rasterShader, calcBg);
+          pass.drawFullscreen(calcShaders.raster, calcBg);
         },
       });
   if (!calcPass.ok) return calcPass;
 
-  // Pass 2: optional `gtao-spatial` (5x5 / 3x3 depth-plane bilateral filter)
   let currentAo: KernelGraphTextureHandle = rawTarget;
   if (useSpatial) {
     const spatialRes = builder.createTexture('gtao-spatial', {
@@ -921,73 +1206,26 @@ export function addKernelDeferredGtaoPasses(
     currentAo = spatialRes.value;
   }
 
-  // Pass 3: `gtao-temporal` (reprojects previous history using GBuffer sceneTemporal or camera motion)
-  if (useTemporal && historyReadHandle !== undefined && historyWriteHandle !== undefined) {
-    const temporalInputAo = currentAo;
-    const useSceneData = sceneTemporal !== undefined;
-    const temporalShader = useSceneData
-      ? shaders.screenGtaoTemporalSceneData
-      : shaders.screenGtaoTemporal;
-    const tempReads = [depthView, temporalInputAo, historyReadHandle];
-    if (sceneTemporal !== undefined) tempReads.push(sceneTemporal);
-    let temporalBg: BindingSetId = 0 as BindingSetId;
-    const tempPass = builder.addRasterPass('gtao-temporal', {
-      when: (frame) => !frame.compositeOnly,
-      reads: tempReads,
-      colorAttachments: [
-        {
-          target: historyWriteHandle,
-          loadOp: 'clear',
-          storeOp: 'store',
-          clearColor: [1, 1, 1, 1],
-        },
-      ],
-      prepare(frame, res) {
-        reprojUboF32.set(paramsUboF32);
-        const histValid = historyFrames > 0 && historySlot?.historyValid === true;
-        const viewMat = frame.camera.view ?? IDENTITY_MAT4;
-        const projMat = frame.camera.proj ?? IDENTITY_MAT4;
-        kernelMat4Multiply(projMat, viewMat, currVp);
-        if (histValid) {
-          kernelMat4Invert(viewMat, invViewScratch);
-          kernelMat4Multiply(prevVp, invViewScratch, reprojMat);
-          reprojUboF32.set(reprojMat, 0);
-        }
-        const jitter = frame.camera.jitterNdc;
-        const currJitterU = jitter !== undefined ? jitter[0] * 0.5 : 0;
-        const currJitterV = jitter !== undefined ? -jitter[1] * 0.5 : 0;
-        reprojUboF32[60] = histValid ? 1.0 : 0.0;
-        reprojUboF32[61] = frame.deferredAoConfig?.temporalBlendWeight ?? 0.1;
-        reprojUboF32[62] = currJitterU - (prevJitter[0] ?? 0);
-        reprojUboF32[63] = currJitterV - (prevJitter[1] ?? 0);
-
-        const u = res.writeUniform(reprojUboBytes);
-        const b = res.beginBindingSet();
-        b.bindUniformSlice(0, u.offset, u.length);
-        res.bindTexture(b, 1, depthView);
-        res.bindTexture(b, 2, temporalInputAo);
-        res.bindTexture(b, 3, historyReadHandle);
-        if (sceneTemporal !== undefined) {
-          res.bindTexture(b, 4, sceneTemporal);
-        }
-        temporalBg = b.finish();
-
-        prevVp.set(currVp);
-        prevJitter[0] = currJitterU;
-        prevJitter[1] = currJitterV;
-        historyFrames = histValid ? historyFrames + 1 : 1;
-        options.onHistoryAdvance?.(historyFrames);
+  if (useTemporal && historyPool !== undefined) {
+    const tempOut = addGtaoTemporalPass(builder, {
+      depthView,
+      temporalInputAo: currentAo,
+      sceneTemporal,
+      aoW,
+      aoH,
+      paramsUboF32,
+      historyPool,
+      shaders,
+      getHistoryFrames: () => historyFrames,
+      setHistoryFrames: (n) => {
+        historyFrames = n;
       },
-      encode(pass) {
-        if (temporalBg === 0) return;
-        pass.drawFullscreen(temporalShader, temporalBg);
-      },
+      onHistoryAdvance: options.onHistoryAdvance,
     });
-    if (!tempPass.ok) return tempPass;
-    currentAo = historyWriteHandle;
+    if (!tempOut.ok) return tempOut;
+    currentAo = tempOut.value;
   }
 
-  // Pass 4: `gtao-resolve` (4-tap bilinear min-resolve into full-res `destination`)
   let resolveBg: BindingSetId = 0 as BindingSetId;
   return builder.addRasterPass('gtao-resolve', {
     when: (frame) => !frame.compositeOnly,
@@ -1008,9 +1246,88 @@ export function addKernelDeferredGtaoPasses(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Forward HDRP SSAO (UE #3498 half-res rgba8unorm normal+vis -> r8unorm blur -> modulate)
-//    Runs at the opaque ambient stage (BEFORE transparents/water/fog/DoF!).
+// 3. Pre-Opaque Forward Screen SSAO (Route A / Route B single-channel AO)
+//    Post-opaque HDR multiplication is RETIRED (`E-P0-6`).
 // ---------------------------------------------------------------------------
+
+export interface AddKernelPreOpaqueScreenSsaoOptions {
+  readonly mainDepth: KernelGraphTextureHandle;
+  readonly hzb: KernelDepthPyramidGraphOutput;
+  readonly destination: KernelGraphTextureHandle;
+  readonly width: number;
+  readonly height: number;
+  readonly shaders: KernelHdrpAoShaders;
+  readonly targets?: MutableKernelPipelineTargets | undefined;
+}
+
+/**
+ * Installs pre-opaque single-channel Forward Screen SSAO (`ssao-calc`, `fs_ssao_full_depth`)
+ * reading single-sample/resolved `mainDepth` + shared HZB mip 0 and writing `r8unorm` visibility
+ * into `destination` for Route A (`forward-directional-shadow` channel A) or Route B
+ * (`forward-screen-data` tile 0). Never touches or multiplies post-opaque HDR color.
+ */
+export function addKernelPreOpaqueScreenSsaoPass(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  options: AddKernelPreOpaqueScreenSsaoOptions,
+): Result<void, KernelError> {
+  const { mainDepth, hzb, destination, shaders } = options;
+  const shader = shaders.screenSsaoFullDepth ?? (0 as ShaderProgramId);
+  const hzbLevel0 = hzb.levelViews[0];
+  if (shader === 0 || hzbLevel0 === undefined) return ok(undefined);
+
+  const w = Math.max(1, options.width | 0);
+  const h = Math.max(1, options.height | 0);
+  const depthView = builder.view(mainDepth, { aspect: 'depth-only' });
+  const uboF32 = new Float32Array(SCREEN_AO_UNIFORM_BYTES / 4);
+  const uboBytes = new Uint8Array(uboF32.buffer);
+  const invProjScratch = new Float32Array(16);
+
+  let bg: BindingSetId = 0 as BindingSetId;
+  const passRes = builder.addRasterPass('ssao-calc', {
+    when: (frame) => !frame.compositeOnly,
+    reads: [depthView, hzbLevel0],
+    colorAttachments: [
+      { target: destination, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
+    ],
+    prepare(frame, res) {
+      const phase = frame.temporalActive === true ? (frame.temporalFrameIndex ?? 0) & 7 : 0;
+      writeScreenAoCameraMatrices(uboF32, frame, w, h, invProjScratch, hzb.plan.mipLevelCount);
+      const fwd = frame.forwardAoConfig;
+      const def = frame.deferredAoConfig;
+      uboF32[48] = fwd?.intensity ?? def?.intensity ?? 0.5;
+      uboF32[49] = def?.power ?? 2.0;
+      uboF32[50] = def?.fadeDistance ?? 80.0;
+      uboF32[51] = def?.fadeRadius ?? 50.0;
+      uboF32[52] = fwd?.radius ?? def?.radius ?? 2.0;
+      uboF32[53] = 0.0;
+      uboF32[54] = (fwd?.bias ?? def?.bias ?? 3.0) / 1000.0;
+      uboF32[55] = def?.qualityPermutation ?? 3;
+      uboF32[56] = 0.6;
+      uboF32[57] = 1.7;
+      uboF32[58] = 0.01;
+      uboF32[59] = 0;
+      uboF32[60] = phase * 2.48;
+      uboF32[61] = phase * 7.52;
+      uboF32[62] = 1.0;
+      uboF32[63] = 0;
+
+      const u = res.writeUniform(uboBytes);
+      const b = res.beginBindingSet();
+      b.bindUniformSlice(0, u.offset, u.length);
+      res.bindTexture(b, 1, depthView);
+      res.bindTexture(b, 2, hzbLevel0);
+      bg = b.finish();
+    },
+    encode(pass) {
+      if (bg === 0) return;
+      pass.drawFullscreen(shader, bg);
+    },
+  });
+  if (!passRes.ok) return passRes;
+
+  options.targets?.setExtra?.(FORWARD_SCREEN_AO_EXTRA_SLOT, destination);
+  return ok(undefined);
+}
 
 export interface AddKernelForwardSsaoOptions {
   readonly targets: MutableKernelPipelineTargets;
@@ -1018,145 +1335,37 @@ export interface AddKernelForwardSsaoOptions {
   readonly hdrFormat: GPUTextureFormat;
   readonly isMsaaDepth: boolean;
   readonly shaders: KernelHdrpAoShaders;
+  /** Optional pre-opaque `r8unorm` destination target (Route A / Route B). */
+  readonly destination?: KernelGraphTextureHandle | undefined;
+  /** Optional shared per-view HZB for pre-opaque `ssao-calc` (`fs_ssao_full_depth`). */
+  readonly hzb?: KernelDepthPyramidGraphOutput | undefined;
+  readonly width?: number | undefined;
+  readonly height?: number | undefined;
 }
 
 /**
- * Installs Forward HDRP SSAO right after opaque geometry (BEFORE transparents/fog/DoF):
- *   1. `ssao-calc` (half-res `rgba8unorm`: R=visibility, GB=octahedral world normal per `#3498`,
- *      exact `#5763` half-texel-center depth reconstruction)
- *   2. `ssao-blur` (half-res `r8unorm` 5x5 depth-plane bilateral filter)
- *   3. `ssao-modulate` (applies `r8unorm` AO onto opaque `targets.currentColor`)
+ * Retired post-opaque Forward SSAO compatibility guard (`E-P0-6`).
+ * Forward AO MUST NEVER multiply post-opaque HDR color (which would wrongly darken direct
+ * sunlight, specular highlights, and emissives).
+ * - When called with pre-opaque `destination` + shared `hzb`, delegates to `addKernelPreOpaqueScreenSsaoPass`
+ *   to populate the single-channel `r8unorm` AO target for Route A/B.
+ * - When called without `destination` (legacy post-opaque hook), acts as a clean no-op without
+ *   allocating HDR targets or calling `targets.setCurrentColor`.
  */
 export function addKernelForwardSsaoPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   options: AddKernelForwardSsaoOptions,
 ): Result<void, KernelError> {
-  const { targets, mainDepth, hdrFormat, isMsaaDepth, shaders } = options;
-  const rawRes = builder.createTexture('standard-ssao-raw', {
-    format: 'rgba8unorm',
-    scale: 0.5,
-  });
-  if (!rawRes.ok) return rawRes;
-
-  const blurRes = builder.createTexture('standard-ssao-blur', {
-    format: 'r8unorm',
-    scale: 0.5,
-  });
-  if (!blurRes.ok) return blurRes;
-
-  const aoOut = builder.createTexture('standard-hdr-ao', {
-    format: hdrFormat,
-    colorDomain: COLOR_DOMAIN_LINEAR_HDR,
-  });
-  if (!aoOut.ok) return aoOut;
-
-  const hdrIn = targets.currentColor;
-  const depthView = builder.view(mainDepth, { aspect: 'depth-only' });
-
-  const ssaoUboF32 = new Float32Array(SSAO_UNIFORM_BYTES / 4);
-  const ssaoUboBytes = new Uint8Array(ssaoUboF32.buffer);
-  const invProjScratch = new Float32Array(16);
-
-  let calcBg: BindingSetId = 0 as BindingSetId;
-  const calcPass = builder.addRasterPass('standard-ssao-calc', {
-    when: (frame) => !frame.compositeOnly,
-    reads: [depthView],
-    colorAttachments: [
-      { target: rawRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [1, 0.5, 0.5, 1] },
-    ],
-    prepare(frame, res) {
-      const view = frame.camera.view;
-      if (view !== undefined && view.length >= 16) {
-        ssaoUboF32.set(view.subarray(0, 16), 0);
-      } else {
-        ssaoUboF32.set(IDENTITY_MAT4, 0);
-      }
-      const proj = frame.camera.proj;
-      if (proj !== undefined && proj.length >= 16) {
-        ssaoUboF32.set(proj.subarray(0, 16), 16);
-        invertProjectionMat4(proj, invProjScratch);
-        ssaoUboF32.set(invProjScratch, 32);
-      } else {
-        ssaoUboF32.set(IDENTITY_MAT4, 16);
-        invertProjectionMat4(undefined, invProjScratch);
-        ssaoUboF32.set(invProjScratch, 32);
-      }
-      const cfg = frame.forwardAoConfig;
-      ssaoUboF32[48] = cfg?.intensity ?? 0.5;
-      ssaoUboF32[49] = cfg?.radius ?? 0.5;
-      ssaoUboF32[50] = cfg?.bias ?? 0.025;
-      ssaoUboF32[51] = cfg?.sampleCount ?? 16;
-      ssaoUboF32[52] = cfg?.method === 'gtao' ? 1.0 : 0.0;
-      ssaoUboF32[53] = cfg?.thickness ?? 0.5;
-      ssaoUboF32[54] = 1.0; // distanceExponent
-      ssaoUboF32[55] = 1.0; // distanceFallOff
-
-      const uSsao = res.writeUniform(ssaoUboBytes);
-      const uKernel = res.writeUniform(shaders.kernelBytes);
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uSsao.offset, uSsao.length);
-      b.bindUniformSlice(1, uKernel.offset, uKernel.length);
-      b.bindTexture(2, shaders.noiseTexture);
-      b.bindSampler(3, shaders.noiseSampler);
-      res.bindTexture(b, 4, depthView);
-      calcBg = b.finish();
-    },
-    encode(pass) {
-      if (calcBg === 0) return;
-      pass.drawFullscreen(
-        isMsaaDepth ? shaders.forwardDepthCalcMsaa : shaders.forwardDepthCalc,
-        calcBg,
-      );
-    },
-  });
-  if (!calcPass.ok) return calcPass;
-
-  let blurBg: BindingSetId = 0 as BindingSetId;
-  const blurPass = builder.addRasterPass('standard-ssao-blur', {
-    when: (frame) => !frame.compositeOnly,
-    reads: [depthView, rawRes.value],
-    colorAttachments: [
-      { target: blurRes.value, loadOp: 'clear', storeOp: 'store', clearColor: [1, 1, 1, 1] },
-    ],
-    prepare(_frame, res) {
-      const uSsao = res.writeUniform(ssaoUboBytes);
-      const b = res.beginBindingSet();
-      b.bindUniformSlice(0, uSsao.offset, uSsao.length);
-      res.bindTexture(b, 1, depthView);
-      res.bindTexture(b, 2, rawRes.value);
-      blurBg = b.finish();
-    },
-    encode(pass) {
-      if (blurBg === 0) return;
-      pass.drawFullscreen(
-        isMsaaDepth ? shaders.forwardDepthBlurMsaa : shaders.forwardDepthBlur,
-        blurBg,
-      );
-    },
-  });
-  if (!blurPass.ok) return blurPass;
-
-  let modBg: BindingSetId = 0 as BindingSetId;
-  const modPass = builder.addRasterPass('standard-ssao', {
-    when: (frame) => !frame.compositeOnly,
-    reads: [hdrIn, blurRes.value],
-    colorAttachments: [
-      { target: aoOut.value, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 1] },
-    ],
-    prepare(frame, res) {
-      const b = res.beginBindingSet();
-      res.bindTexture(b, 0, hdrIn);
-      res.bindTexture(b, 1, blurRes.value);
-      b.bindSampler(2, frame.postSampler);
-      modBg = b.finish();
-    },
-    encode(pass) {
-      if (modBg === 0) return;
-      pass.drawFullscreen(shaders.forwardModulate, modBg);
-    },
-  });
-  if (!modPass.ok) return modPass;
-
-  targets.setCurrentColor(aoOut.value);
+  if (options.destination !== undefined && options.hzb !== undefined) {
+    return addKernelPreOpaqueScreenSsaoPass(builder, {
+      mainDepth: options.mainDepth,
+      hzb: options.hzb,
+      destination: options.destination,
+      width: options.width ?? options.targets.sceneExtent?.width ?? 1,
+      height: options.height ?? options.targets.sceneExtent?.height ?? 1,
+      shaders: options.shaders,
+      targets: options.targets,
+    });
+  }
   return ok(undefined);
 }

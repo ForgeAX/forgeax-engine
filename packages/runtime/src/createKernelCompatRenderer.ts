@@ -84,13 +84,16 @@ import {
 } from './kernel-compat-extras';
 import {
   allocateReadbackTicketSet,
+  applyStandardCompatOutputPolicy,
   applyStandardProfileGtao,
   applyStandardProfileOcclusion,
+  buildStandardOutputWorldOptions,
   CAPTURABLE_COMPAT_GRAPH_TEXTURES,
   type CompatObservationDomain,
   type CompatObservationInclude,
   checkFeatureTextureReadbackBudget,
   clearOptionalPostRenderSurfaceHook,
+  collectExecutedCompatPassNames,
   collectWrittenBuilderTextureIds,
   compatFormatBytesPerTexel,
   createBlackUiBackdropWorld,
@@ -98,17 +101,20 @@ import {
   createCompatInitialization,
   createCompatKernelReadbackDevice,
   createDebugLineSync,
+  createStandardCompatOutputPolicy,
   createSubmissionCompletion,
   createTextureGenerationTracker,
   DEFAULT_STATIC_SHADOW_BUDGET_BYTES,
-  expandCompatPassNames,
+  forwardOptionalHostConfigureStandard,
   getOptionalHostGraphTarget,
   getOptionalHostRhiDevice,
   type InternalBuilderPassDecl,
   type InternalBuilderTextureDecl,
   installBootMaterialShaderManifest,
   isAmbientOcclusionActive,
+  isCompatGpuDrivenLane,
   isCompatKernelReadbackBuffer,
+  isExplicitProfileAoConfig,
   LINEAR_READBACK_TICKETS,
   MAX_UNREAD_VISIBLE_SURFACE_OBSERVATIONS,
   makeKernelCompatError,
@@ -124,6 +130,7 @@ import {
   submitKernelWorldChecked,
   submitOffscreenTargetPasses,
   syncUiPaintSource,
+  updateExplicitProfileAoState,
   validateCompatStartupBudgets,
   worldHasCamera,
   worldHasVideoSourceProvider,
@@ -172,7 +179,7 @@ import {
   type PreparedCompatTargetFrame,
   type PreparedDisplayViews,
 } from './kernel-compat-targets';
-import { createCompatTemporalTracker, inspectWorldTemporalState } from './kernel-compat-temporal';
+import { createCompatTemporalTracker } from './kernel-compat-temporal';
 import { createKernelCompatVolumetricTracker } from './kernel-compat-volumetric';
 import {
   createKernelGpuHitProxyFeeder,
@@ -563,6 +570,7 @@ export async function createKernelCompatRenderer(
     ...DEFAULT_STANDARD_PROFILE,
     ...options.standardProfile,
   };
+  const standardOutputPolicy = createStandardCompatOutputPolicy();
   const gtaoState = createCompatGtaoState();
   const occlusionState = { installed: false, refused: false };
   const compatReadbackDevice = createCompatKernelReadbackDevice();
@@ -578,7 +586,7 @@ export async function createKernelCompatRenderer(
     );
   const installedFeatures: RenderFeature<unknown>[] = [];
   if (options.standardProfile !== undefined) {
-    if (options.standardProfile.ambientOcclusion !== undefined) {
+    if (isExplicitProfileAoConfig(options.standardProfile.ambientOcclusion)) {
       gtaoState.explicitProfileAo = true;
     }
     applyStandardProfileOcclusion(host, currentProfile, occlusionState);
@@ -1105,7 +1113,6 @@ export async function createKernelCompatRenderer(
   let lastSubmittedWorld: World | undefined;
   let lastSubmittedMapping: BarrelDistortionMapping | undefined;
   let lastPublishedReceipt: FrameReceipt | undefined;
-  let lastGeometryLane: 'automatic' | 'direct' | undefined;
   let committedPerFramePassNames: readonly string[] | undefined;
   let committedCameraViews:
     | ReturnType<KernelCompatTargetRegistry['inspectCameraViews']>
@@ -1726,15 +1733,12 @@ export async function createKernelCompatRenderer(
         : (host.inspectGraph()?.passes.map((p) => p.name) ?? []);
     const committedAntialias = resolveCameraAntialiasLabel(world, cameraEntityKey);
     temporalTracker.afterDraw(world, committedAntialias, width, height, cameraEntityKey);
-    const committedTemporal = inspectWorldTemporalState(world, committedAntialias);
-    const committedGpuDriven = lastGeometryLane !== 'direct' && host.renderer.supportsScene4Bgl;
-    const committedMediumStats = host.getSurfaceDynamicInputStats();
-    const committedReflStatus = host.getReflectionStatus();
-    committedPerFramePassNames = expandCompatPassNames(committedRaw, committedTemporal.drsActive, {
+    const committedGpuDriven = isCompatGpuDrivenLane(
+      lastRequestedLane,
+      host.renderer.supportsScene4Bgl,
+    );
+    committedPerFramePassNames = collectExecutedCompatPassNames(committedRaw, {
       gpuDriven: committedGpuDriven,
-      hasSingleLayerMedium: committedMediumStats.hasSingleLayerMedium,
-      isMsaa: committedAntialias === 'msaa' || committedAntialias === 'msaa-fxaa',
-      planarCapturedFaces: committedReflStatus.planarCapturedFacesThisFrame,
     });
     const { capabilities: committedCaps } = buildCompatCapabilities(
       kernelRenderer.kernelDeviceCaps,
@@ -1987,7 +1991,6 @@ export async function createKernelCompatRenderer(
       return offscreenRes;
     }
     clearPendingDisplayTimingParts();
-    const viewGpuDriven = geometryLane !== 'direct' && host.renderer.supportsScene4Bgl;
     for (const view of displayViews) {
       if (!view.needsRender) continue;
       const viewDeferredSsr =
@@ -2016,6 +2019,11 @@ export async function createKernelCompatRenderer(
           : {}),
         forwardPrepass: currentProfile.forwardPrepass,
         directOutput: currentProfile.directOutput,
+        ...buildStandardOutputWorldOptions(
+          standardOutputPolicy,
+          currentProfile,
+          outputColorSpaceReport.effective,
+        ),
         ...(sceneHdrFormat !== undefined ? { sceneHdrFormat } : {}),
         ...(geometryLane !== undefined ? { geometryLane } : {}),
         ...(viewDeferredSsr !== undefined ? { deferredSsr: viewDeferredSsr } : {}),
@@ -2040,10 +2048,11 @@ export async function createKernelCompatRenderer(
         viewExecuted.length > 0
           ? viewExecuted
           : (host.inspectGraph()?.passes.map((p) => p.name) ?? []);
-      const viewExpandedPasses = expandCompatPassNames(viewRawPasses, false, {
+      const viewGpuDriven = isCompatGpuDrivenLane(geometryLane, host.renderer.supportsScene4Bgl);
+      const viewExecutedPasses = collectExecutedCompatPassNames(viewRawPasses, {
         gpuDriven: viewGpuDriven,
       });
-      pendingRenderedMarks.push(() => view.markRendered(viewExpandedPasses));
+      pendingRenderedMarks.push(() => view.markRendered(viewExecutedPasses));
     }
     return ok({
       ...display.value,
@@ -2457,8 +2466,11 @@ export async function createKernelCompatRenderer(
           hdrReadbackTicketId: params.ticketSet?.hdrTicketId,
           ldrReadbackTicketId: params.ticketSet?.ldrTicketId,
           visibleSurfaceReadbackTicketId: params.ticketSet?.visibleSurfaceTicketId,
-          outputColorSpace: outputColorSpaceReport.effective,
-          portableOutputContract: currentProfile.outputContract === 'standard-output-v1',
+          ...buildStandardOutputWorldOptions(
+            standardOutputPolicy,
+            currentProfile,
+            outputColorSpaceReport.effective,
+          ),
           contactShadows: currentProfile.contactShadows,
           snapshotCopies:
             params.targetFrame.snapshotCopies.length > 0
@@ -2836,7 +2848,6 @@ export async function createKernelCompatRenderer(
         rawGeometryLane === 'direct' || rawGeometryLane === 'automatic'
           ? rawGeometryLane
           : undefined;
-      lastGeometryLane = geometryLane;
       lastRequestedLane =
         rawGeometryLane === 'direct'
           ? 'direct'
@@ -3378,9 +3389,11 @@ export async function createKernelCompatRenderer(
         if (failure !== undefined) {
           return err(makeKernelCompatError(failure, 'render-profile-invalid'));
         }
-        if (profile.ambientOcclusion !== undefined) {
-          gtaoState.explicitProfileAo = true;
-        }
+        updateExplicitProfileAoState(
+          gtaoState,
+          profile.ambientOcclusion,
+          currentProfile.ambientOcclusion,
+        );
         currentProfile = nextProfile;
         applyStandardProfileOcclusion(host, currentProfile, occlusionState);
         applyStandardProfileGtao(host, currentProfile, gtaoState);
@@ -3742,9 +3755,12 @@ export async function createKernelCompatRenderer(
         rendererAdapter as unknown as { onError(cb: (error: RenderError) => void): () => void }
       ).onError(listener);
     },
-    configureStandard(_options?: Readonly<Record<string, unknown>>) {
-      // Standard output-policy overrides (such as outputDither=false in parity
-      // captures) are accepted without error on the Kernel compat host.
+    configureStandard(options?: Readonly<Record<string, unknown>>) {
+      const requestedColorSpace = applyStandardCompatOutputPolicy(standardOutputPolicy, options);
+      if (requestedColorSpace !== undefined) {
+        rendererAdapter.setOutputColorSpace(requestedColorSpace);
+      }
+      forwardOptionalHostConfigureStandard(host, options);
     },
     detachScene(world?: World) {
       if (world === undefined || attachedWorld === world) attachedWorld = undefined;

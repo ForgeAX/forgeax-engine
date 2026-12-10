@@ -426,7 +426,7 @@ export const ALPHA_MAP_SURFACE_WGSL = `  let am_uv = vec2<f32>(
 export const UNBIASED_SHADOW_DEPTH_STENCIL = {
   format: 'depth32float' as const,
   depthWriteEnabled: true,
-  depthCompare: 'less' as const,
+  depthCompare: 'greater-equal' as const,
   depthBias: 0,
   depthBiasSlopeScale: 0,
   depthBiasClamp: 0,
@@ -467,6 +467,7 @@ export function buildStandardShadowCullWgsl(skinned = false): string {
 struct ShadowViewUniform {
   view_proj: mat4x4<f32>,
   light_vp: mat4x4<f32>,
+  caster_meta: vec4<f32>,
 };
 struct MaterialUniform {
   albedo: vec4<f32>,
@@ -497,7 +498,7 @@ struct SceneObjectGpu {
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;${skinBinding}
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 struct VsOut {
-  @builtin(position) pos: vec4<f32>,
+  @invariant @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
 };
 @vertex
@@ -507,8 +508,12 @@ fn vs_shadow(
   @builtin(instance_index) inst: u32,
 ) -> VsOut {
   let obj = s_objects[s_instance_rows[inst]];${skinMatrix}
+  var clip = u_view.light_vp * (${worldExpr} * vec4<f32>(pos, 1.0));
+  if (u_view.caster_meta.z > 0.5) {
+    clip.z = min(clip.z, clip.w);
+  }
   var o: VsOut;
-  o.pos = u_view.light_vp * (${worldExpr} * vec4<f32>(pos, 1.0));
+  o.pos = clip;
   o.uv = uv;
   return o;
 }
@@ -532,6 +537,7 @@ export function buildAlphaMapShadowWgsl(): string {
 struct ShadowViewUniform {
   view_proj: mat4x4<f32>,
   light_vp: mat4x4<f32>,
+  caster_meta: vec4<f32>,
 };
 struct MaterialUniform {
   albedo: vec4<f32>,
@@ -565,14 +571,18 @@ struct SceneObjectGpu {
 @group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
 @group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
 struct VsOut {
-  @builtin(position) pos: vec4<f32>,
+  @invariant @builtin(position) pos: vec4<f32>,
   @location(0) uv: vec2<f32>,
 };
 @vertex
 fn vs_shadow(@location(0) pos: vec3<f32>, @location(2) uv: vec2<f32>, @builtin(instance_index) inst: u32) -> VsOut {
   let obj = s_objects[s_instance_rows[inst]];
+  var clip = u_view.light_vp * (obj.world * vec4<f32>(pos, 1.0));
+  if (u_view.caster_meta.z > 0.5) {
+    clip.z = min(clip.z, clip.w);
+  }
   var o: VsOut;
-  o.pos = u_view.light_vp * (obj.world * vec4<f32>(pos, 1.0));
+  o.pos = clip;
   o.uv = uv;
   return o;
 }

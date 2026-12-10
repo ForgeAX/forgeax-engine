@@ -1,5 +1,5 @@
 // Canonical 4-Pass Froxel Volumetric Fog KernelRenderFeature on KernelRenderGraph:
-//   Pass 1 (Compute): `volume-inject`    — packed 4-slices-per-layer froxel visibility (CSM + Spot shadow atlas)
+//   Pass 1 (Compute): `volume-inject`    — packed 4-slices-per-layer froxel visibility (CSM + Spot 2d-array shadows)
 //   Pass 2 (Compute): `volume-integrate` — multi-owner Beer-Lambert ray quadrature, 11x 3D density fields,
 //                                          HG phase, Atmosphere solar transmittance, Spot projector, and Light Function Atlas
 //   Pass 3 (Compute): `volume-temporal`  — inverse-VP reprojection + 3x3 neighborhood clamp into TemporalHistoryPool
@@ -22,6 +22,7 @@ import {
   VOLUME_INTEGRATE_KERNEL_WGSL,
   VOLUME_TEMPORAL_KERNEL_WGSL,
 } from '@forgeax/engine-shader';
+import type { BindingSetBuilder } from '../../command-stream.js';
 import type { KernelAssetApi } from '../../contract.js';
 import { TEXTURE_FORMAT_R8_UNORM, TEXTURE_FORMAT_RGBA16_FLOAT } from '../../dynamic-texture.js';
 import { type KernelError, kernelErr, ok, type Result } from '../../errors.js';
@@ -39,6 +40,7 @@ import type {
   ShaderProgramId,
   TextureId,
 } from '../../handles.js';
+import { extractProjectionNearFar } from '../depth-pyramid.js';
 import { kernelMat4Invert } from '../math.js';
 import type { KernelStandardPipelineFrame } from '../types.js';
 
@@ -53,6 +55,141 @@ export const DIRECT_LIGHT_SLOT_FLOATS = 28; // 112 bytes
 export const DIRECT_LIGHT_SLOT_BYTES = DIRECT_LIGHT_SLOT_FLOATS * Float32Array.BYTES_PER_ELEMENT;
 const MAX_VOLUME_CLUSTER_LIGHTS = 32;
 const LIGHT_FUNCTION_INFO_STRIDE_BYTES = 80;
+const DEPTH_2D_ARRAY_VIEW_SUBRESOURCE = { dimension: '2d-array' as const };
+
+function bindDepth2dArrayTexture(b: BindingSetBuilder, slot: number, texId: TextureId): void {
+  if (typeof b.bindTextureView === 'function') {
+    b.bindTextureView(slot, texId, DEPTH_2D_ARRAY_VIEW_SUBRESOURCE);
+  } else {
+    b.bindTexture(slot, texId);
+  }
+}
+
+function resolveLegacySpotAtlasLayer(
+  atlasSlot: number,
+  frame: KernelStandardPipelineFrame,
+  csmCount: number,
+): number {
+  if (atlasSlot < 0) return -1;
+  const slots = frame.spotShadowSlots;
+  if (slots !== undefined) {
+    for (let i = 0; i < slots.length; i++) {
+      if (slots[i]?.slot === atlasSlot) {
+        return i < 4 ? i : -1;
+      }
+    }
+  }
+  const localLayer = atlasSlot >= csmCount ? atlasSlot - csmCount : atlasSlot;
+  return localLayer >= 0 && localLayer < 4 ? localLayer : -1;
+}
+
+function resolveSpotShadowLayer(
+  sp: FroxelVolumetricPunctualLight,
+  frame: KernelStandardPipelineFrame,
+  csmCount: number,
+  mediumCastShadow: boolean,
+  hasSpotShadow: boolean,
+  spotTileCursor: number,
+): number {
+  if (sp.shadowTile !== undefined && Number.isFinite(sp.shadowTile)) {
+    const layer = Math.trunc(sp.shadowTile);
+    return layer >= 0 && layer < 4 ? layer : -1;
+  }
+  if (sp.shadowAtlasSlot !== undefined && Number.isFinite(sp.shadowAtlasSlot)) {
+    return resolveLegacySpotAtlasLayer(Math.trunc(sp.shadowAtlasSlot), frame, csmCount);
+  }
+  const canAutoAssign =
+    mediumCastShadow &&
+    hasSpotShadow &&
+    spotTileCursor < 4 &&
+    spotTileCursor < (frame.spotShadowVps?.length ?? 0);
+  return canAutoAssign ? spotTileCursor : -1;
+}
+
+function packVolumeCascadeSplits(
+  viewUboF32: Float32Array,
+  frame: KernelStandardPipelineFrame,
+  csmCount: number,
+  maxCascadeRange: number,
+): void {
+  let prevSplit = 0;
+  for (let c = 0; c < 4; c++) {
+    const frameSplit = c < 3 ? frame.cascadeSplits?.[c] : undefined;
+    const frac = csmCount <= 1 ? 1 : (c + 1) / csmCount;
+    const raw =
+      frameSplit !== undefined && Number.isFinite(frameSplit) && frameSplit > 0
+        ? frameSplit
+        : maxCascadeRange * frac;
+    const split = Math.max(prevSplit, raw);
+    viewUboF32[108 + c * 4] = split;
+    prevSplit = split;
+  }
+}
+
+const CSM_VIEW_UBO_OFFSETS = [28, 60, 76, 92] as const;
+
+function hasDirectionalShadowMedium(activeMedia: readonly FroxelVolumetricMediumInput[]): boolean {
+  for (let i = 0; i < activeMedia.length; i++) {
+    const m = activeMedia[i];
+    if (m !== undefined && m.lightKind === 'directional' && m.castShadow === true) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function packVolumeCsmMatrices(
+  viewUboF32: Float32Array,
+  invVpScratch: Float32Array,
+  frame: KernelStandardPipelineFrame,
+  csmCount: number,
+  maxCascadeRange: number,
+): void {
+  const csmVps = frame.csmShadowVps ?? frame.cascadeVps;
+  viewUboF32.set(invVpScratch, 44);
+  for (let c = 0; c < csmCount; c++) {
+    const vp = csmVps[c];
+    const offset = CSM_VIEW_UBO_OFFSETS[c];
+    if (vp !== undefined && offset !== undefined) {
+      viewUboF32.set(vp, offset);
+    }
+  }
+  packVolumeCascadeSplits(viewUboF32, frame, csmCount, maxCascadeRange);
+}
+
+function packVolumeCsmAndShadowParams(
+  viewUboF32: Float32Array,
+  shadowParamsF32: Float32Array,
+  invVpScratch: Float32Array,
+  frame: KernelStandardPipelineFrame,
+  activeMedia: readonly FroxelVolumetricMediumInput[],
+  hasShadowTarget: boolean,
+  hasSpotShadowTarget: boolean,
+  maxCascadeRange: number,
+): number {
+  const csmCount = Math.min(Math.max(0, frame.dirCascadeCount ?? frame.cascadeCount), 4);
+  packVolumeCsmMatrices(viewUboF32, invVpScratch, frame, csmCount, maxCascadeRange);
+
+  const anyDirShadow = hasDirectionalShadowMedium(activeMedia);
+  const hasDirShadow = hasShadowTarget && frame.hasShadowLight && anyDirShadow && csmCount > 0;
+  const hasSpotShadow = hasSpotShadowTarget && frame.hasShadowLight;
+  viewUboF32[124] = hasDirShadow ? csmCount : 0;
+  viewUboF32[125] = 0;
+  viewUboF32[126] = 0.0015;
+  viewUboF32[127] = 0;
+  viewUboF32[128] = 2; // PCF3
+
+  const spotLayers = Math.min(frame.spotArrayLayers ?? frame.spotShadowVps?.length ?? 0, 4);
+  shadowParamsF32[0] = hasDirShadow ? 1 : 0;
+  shadowParamsF32[1] = hasDirShadow ? csmCount : 0;
+  shadowParamsF32[2] = hasSpotShadow ? 1 : 0;
+  shadowParamsF32[3] = hasSpotShadow ? spotLayers : 0;
+  shadowParamsF32[4] = -1;
+  shadowParamsF32[5] = -1;
+  shadowParamsF32[6] = -1;
+  shadowParamsF32[7] = -1;
+  return csmCount;
+}
 
 const GPU_BUF_COPY_DST = 0x08;
 const GPU_BUF_STORAGE = 0x80;
@@ -606,6 +743,261 @@ function computeOpticalSignature(
   return parts.join('|');
 }
 
+function resolveInitialFroxelMedia(
+  options: FroxelVolumetricFogFeatureOptions,
+): readonly FroxelVolumetricMediumInput[] {
+  if (options.initialMedia !== undefined && options.initialMedia.length > 0) {
+    return options.initialMedia.slice(0, MAX_FROXEL_VOLUMETRIC_OWNERS);
+  }
+  if (
+    options.density !== undefined ||
+    options.far !== undefined ||
+    options.albedo !== undefined ||
+    options.sunIntensity !== undefined
+  ) {
+    return [buildGlobalMedium(options)];
+  }
+  return [];
+}
+
+function isAnyFroxelMediumVisible(
+  activeMedia: readonly FroxelVolumetricMediumInput[],
+  count: number,
+  frame: KernelStandardPipelineFrame,
+): boolean {
+  for (let i = 0; i < count; i++) {
+    const m = activeMedia[i];
+    if (m === undefined) continue;
+    if (!hasValidBoundedBox(m.boundsMin, m.boundsMax)) return true;
+    if (
+      isBoundsVisibleInFrustum(
+        m.boundsMin,
+        m.boundsMax as readonly [number, number, number],
+        frame.camera.position,
+        frame.camera.viewProj,
+        frame.camera.view,
+        frame.width,
+        frame.height,
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveFroxelMemberBounds(
+  m: FroxelVolumetricMediumInput,
+  camX: number,
+  camY: number,
+  camZ: number,
+): {
+  readonly maxDist: number;
+  readonly bminX: number;
+  readonly bminY: number;
+  readonly bminZ: number;
+  readonly bmaxX: number;
+  readonly bmaxY: number;
+  readonly bmaxZ: number;
+} {
+  const maxDist = Math.max(0.5, m.maxDistance);
+  if (hasValidBoundedBox(m.boundsMin, m.boundsMax)) {
+    const bmin = m.boundsMin as readonly [number, number, number];
+    const bmax = m.boundsMax as readonly [number, number, number];
+    return {
+      maxDist,
+      bminX: bmin[0],
+      bminY: bmin[1],
+      bminZ: bmin[2],
+      bmaxX: bmax[0],
+      bmaxY: bmax[1],
+      bmaxZ: bmax[2],
+    };
+  }
+  return {
+    maxDist,
+    bminX: camX - maxDist,
+    bminY: camY - maxDist,
+    bminZ: camZ - maxDist,
+    bmaxX: camX + maxDist,
+    bmaxY: camY + maxDist,
+    bmaxZ: camZ + maxDist,
+  };
+}
+
+interface FroxelComputeResources {
+  readonly lightDataBufferId: BufferId;
+  readonly lfInfoBufferId: BufferId;
+  readonly injectShaderId: ShaderProgramId;
+  readonly integrateShaderId: ShaderProgramId;
+  readonly integrateMsaaShaderId: ShaderProgramId;
+  readonly temporalShaderId: ShaderProgramId;
+}
+
+function createFroxelComputeResources(
+  assets: KernelAssetApi,
+  featureName: string,
+  lightDataBytes: number,
+  lightDataU8: Uint8Array,
+  lfInfoCapacityBytes: number,
+  regShader: (
+    desc: Parameters<KernelAssetApi['registerShaderProgram']>[0],
+  ) => Result<ShaderProgramId, KernelError>,
+): Result<FroxelComputeResources, KernelError> {
+  const lightDataBufRes = assets.createBuffer(
+    {
+      size: lightDataBytes,
+      usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST,
+      label: `${featureName}.light-data`,
+    },
+    lightDataU8,
+  );
+  if (!lightDataBufRes.ok) return lightDataBufRes;
+  const lightDataBufferId = lightDataBufRes.value;
+
+  const initialLfBytes = new Uint8Array(lfInfoCapacityBytes);
+  const lfInfoBufRes = assets.createBuffer(
+    {
+      size: lfInfoCapacityBytes,
+      usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST,
+      label: `${featureName}.light-function-info`,
+    },
+    initialLfBytes,
+  );
+  if (!lfInfoBufRes.ok) {
+    assets.destroyBuffer(lightDataBufferId);
+    return lfInfoBufRes;
+  }
+  const lfInfoBufferId = lfInfoBufRes.value;
+
+  const cleanupBuffers = (): void => {
+    assets.destroyBuffer(lfInfoBufferId);
+    assets.destroyBuffer(lightDataBufferId);
+  };
+
+  const injectBindGroupLayout = [
+    { binding: 0, buffer: { type: 'uniform' as const } },
+    { binding: 1, texture: { sampleType: 'depth' as const, viewDimension: '2d-array' as const } },
+    { binding: 2, sampler: { type: 'comparison' as const } },
+    { binding: 3, buffer: { type: 'uniform' as const } },
+    {
+      binding: 4,
+      storageTexture: {
+        access: 'write-only' as const,
+        format: 'rgba8unorm' as const,
+        viewDimension: '2d-array' as const,
+      },
+    },
+    { binding: 5, buffer: { type: 'read-only-storage' as const } },
+    { binding: 6, buffer: { type: 'uniform' as const } },
+    { binding: 7, buffer: { type: 'uniform' as const } },
+    { binding: 8, texture: { sampleType: 'depth' as const, viewDimension: '2d-array' as const } },
+  ];
+  const buildIntegrateBindGroupLayout = (msaaDepth: boolean) => [
+    { binding: 0, texture: { sampleType: 'float' as const, viewDimension: '2d-array' as const } },
+    {
+      binding: 1,
+      texture: {
+        sampleType: 'depth' as const,
+        viewDimension: '2d' as const,
+        ...(msaaDepth ? { multisampled: true } : {}),
+      },
+    },
+    {
+      binding: 2,
+      storageTexture: {
+        access: 'write-only' as const,
+        format: 'rgba16float' as const,
+        viewDimension: '2d' as const,
+      },
+    },
+    { binding: 3, buffer: { type: 'uniform' as const } },
+    { binding: 4, buffer: { type: 'uniform' as const } },
+    { binding: 5, sampler: { type: 'filtering' as const } },
+    { binding: 6, texture: { sampleType: 'float' as const, viewDimension: '3d' as const } },
+    { binding: 7, sampler: { type: 'filtering' as const } },
+    { binding: 8, buffer: { type: 'read-only-storage' as const } },
+    { binding: 9, buffer: { type: 'uniform' as const } },
+    { binding: 10, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
+    { binding: 11, sampler: { type: 'filtering' as const } },
+    { binding: 12, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
+    { binding: 13, sampler: { type: 'filtering' as const } },
+    { binding: 14, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
+    { binding: 15, buffer: { type: 'read-only-storage' as const } },
+    ...Array.from({ length: MAX_FROXEL_VOLUMETRIC_OWNERS - 1 }, (_, i) => ({
+      binding: 16 + i,
+      texture: { sampleType: 'float' as const, viewDimension: '3d' as const },
+    })),
+  ];
+  const temporalBindGroupLayout = [
+    { binding: 0, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
+    { binding: 1, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
+    {
+      binding: 2,
+      storageTexture: {
+        access: 'write-only' as const,
+        format: 'rgba16float' as const,
+        viewDimension: '2d' as const,
+      },
+    },
+    { binding: 3, buffer: { type: 'uniform' as const } },
+    { binding: 4, buffer: { type: 'uniform' as const } },
+  ];
+
+  const injRes = regShader({
+    code: VOLUME_INJECT_KERNEL_WGSL,
+    computeEntryPoint: 'volume_inject',
+    layoutFamilyId: 0,
+    bindGroupLayouts: [injectBindGroupLayout],
+    label: `${featureName}.inject`,
+  });
+  if (!injRes.ok) {
+    cleanupBuffers();
+    return injRes;
+  }
+
+  const integRes = regShader({
+    code: VOLUME_INTEGRATE_KERNEL_WGSL,
+    computeEntryPoint: 'volume_integrate',
+    layoutFamilyId: 0,
+    bindGroupLayouts: [buildIntegrateBindGroupLayout(false)],
+    label: `${featureName}.integrate`,
+  });
+  if (!integRes.ok) {
+    cleanupBuffers();
+    return integRes;
+  }
+
+  const integMsaaRes = regShader({
+    code: VOLUME_INTEGRATE_KERNEL_MSAA_WGSL,
+    computeEntryPoint: 'volume_integrate',
+    layoutFamilyId: 0,
+    bindGroupLayouts: [buildIntegrateBindGroupLayout(true)],
+    label: `${featureName}.integrate.msaa`,
+  });
+
+  const tmpRes = regShader({
+    code: VOLUME_TEMPORAL_KERNEL_WGSL,
+    computeEntryPoint: 'volume_temporal',
+    layoutFamilyId: 0,
+    bindGroupLayouts: [temporalBindGroupLayout],
+    label: `${featureName}.temporal`,
+  });
+  if (!tmpRes.ok) {
+    cleanupBuffers();
+    return tmpRes;
+  }
+
+  return ok({
+    lightDataBufferId,
+    lfInfoBufferId,
+    injectShaderId: injRes.value,
+    integrateShaderId: integRes.value,
+    integrateMsaaShaderId: integMsaaRes.ok ? integMsaaRes.value : integRes.value,
+    temporalShaderId: tmpRes.value,
+  });
+}
+
 /**
  * Creates the single canonical 4-pass Froxel Volumetric Fog `KernelRenderFeature`.
  *
@@ -685,44 +1077,15 @@ export function createFroxelVolumetricFogFeature(
   const densitySamplerId: SamplerId = densitySamplerRes.value;
 
   // Persistent GPU storage buffers for punctual DirectLightSlot[] and LightFunctionAtlasLightInfo[].
+  // Only allocate GPU_BUF_STORAGE buffers when `supportsCompute` is true so WebGL2 installs cleanly.
   const lightDataBytes = MAX_VOLUME_CLUSTER_LIGHTS * DIRECT_LIGHT_SLOT_BYTES;
   const lightDataF32 = new Float32Array(MAX_VOLUME_CLUSTER_LIGHTS * DIRECT_LIGHT_SLOT_FLOATS);
   const lightDataU32 = new Uint32Array(lightDataF32.buffer);
   const lightDataU8 = new Uint8Array(lightDataF32.buffer);
-  const lightDataBufRes = assets.createBuffer(
-    {
-      size: lightDataBytes,
-      usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST,
-      label: `${featureName}.light-data`,
-    },
-    lightDataU8,
-  );
-  if (!lightDataBufRes.ok) {
-    assets.destroySampler(densitySamplerId);
-    assets.destroySampler(linearSamplerId);
-    assets.destroyTexture(defaultDensityTexId);
-    return lightDataBufRes;
-  }
-  const lightDataBufferId: BufferId = lightDataBufRes.value;
+  let lightDataBufferId: BufferId | undefined;
 
   let lfInfoCapacityBytes = 32 * LIGHT_FUNCTION_INFO_STRIDE_BYTES;
-  const initialLfBytes = new Uint8Array(lfInfoCapacityBytes);
-  const lfInfoBufRes = assets.createBuffer(
-    {
-      size: lfInfoCapacityBytes,
-      usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST,
-      label: `${featureName}.light-function-info`,
-    },
-    initialLfBytes,
-  );
-  if (!lfInfoBufRes.ok) {
-    assets.destroyBuffer(lightDataBufferId);
-    assets.destroySampler(densitySamplerId);
-    assets.destroySampler(linearSamplerId);
-    assets.destroyTexture(defaultDensityTexId);
-    return lfInfoBufRes;
-  }
-  let lfInfoBufferId: BufferId = lfInfoBufRes.value;
+  let lfInfoBufferId: BufferId | undefined;
   let lastUploadedLfRevision = -1;
 
   // Register authoritative WGSL shaders from `@forgeax/engine-shader` (`volume/volume-*.wgsl`).
@@ -739,121 +1102,24 @@ export function createFroxelVolumetricFogFeature(
   let temporalShaderId: ShaderProgramId | undefined;
 
   if (supportsCompute) {
-    const injectBindGroupLayout = [
-      { binding: 0, buffer: { type: 'uniform' as const } },
-      { binding: 1, texture: { sampleType: 'depth' as const, viewDimension: '2d' as const } },
-      { binding: 2, sampler: { type: 'comparison' as const } },
-      { binding: 3, buffer: { type: 'uniform' as const } },
-      {
-        binding: 4,
-        storageTexture: {
-          access: 'write-only' as const,
-          format: 'rgba8unorm' as const,
-          viewDimension: '2d-array' as const,
-        },
-      },
-      { binding: 5, buffer: { type: 'read-only-storage' as const } },
-      { binding: 6, buffer: { type: 'uniform' as const } },
-      { binding: 7, buffer: { type: 'uniform' as const } },
-    ];
-    const buildIntegrateBindGroupLayout = (msaaDepth: boolean) => [
-      { binding: 0, texture: { sampleType: 'float' as const, viewDimension: '2d-array' as const } },
-      {
-        binding: 1,
-        texture: {
-          sampleType: 'depth' as const,
-          viewDimension: '2d' as const,
-          ...(msaaDepth ? { multisampled: true } : {}),
-        },
-      },
-      {
-        binding: 2,
-        storageTexture: {
-          access: 'write-only' as const,
-          format: 'rgba16float' as const,
-          viewDimension: '2d' as const,
-        },
-      },
-      { binding: 3, buffer: { type: 'uniform' as const } },
-      { binding: 4, buffer: { type: 'uniform' as const } },
-      { binding: 5, sampler: { type: 'filtering' as const } },
-      { binding: 6, texture: { sampleType: 'float' as const, viewDimension: '3d' as const } },
-      { binding: 7, sampler: { type: 'filtering' as const } },
-      { binding: 8, buffer: { type: 'read-only-storage' as const } },
-      { binding: 9, buffer: { type: 'uniform' as const } },
-      { binding: 10, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
-      { binding: 11, sampler: { type: 'filtering' as const } },
-      { binding: 12, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
-      { binding: 13, sampler: { type: 'filtering' as const } },
-      { binding: 14, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
-      { binding: 15, buffer: { type: 'read-only-storage' as const } },
-      ...Array.from({ length: MAX_FROXEL_VOLUMETRIC_OWNERS - 1 }, (_, i) => ({
-        binding: 16 + i,
-        texture: { sampleType: 'float' as const, viewDimension: '3d' as const },
-      })),
-    ];
-    const temporalBindGroupLayout = [
-      { binding: 0, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
-      { binding: 1, texture: { sampleType: 'float' as const, viewDimension: '2d' as const } },
-      {
-        binding: 2,
-        storageTexture: {
-          access: 'write-only' as const,
-          format: 'rgba16float' as const,
-          viewDimension: '2d' as const,
-        },
-      },
-      { binding: 3, buffer: { type: 'uniform' as const } },
-      { binding: 4, buffer: { type: 'uniform' as const } },
-    ];
-
-    const injRes = regShader({
-      code: VOLUME_INJECT_KERNEL_WGSL,
-      computeEntryPoint: 'volume_inject',
-      layoutFamilyId: 0,
-      bindGroupLayouts: [injectBindGroupLayout],
-      label: `${featureName}.inject`,
-    });
-    if (!injRes.ok) {
+    const computeRes = createFroxelComputeResources(
+      assets,
+      featureName,
+      lightDataBytes,
+      lightDataU8,
+      lfInfoCapacityBytes,
+      regShader,
+    );
+    if (!computeRes.ok) {
       cleanupResources();
-      return injRes;
+      return computeRes;
     }
-    injectShaderId = injRes.value;
-
-    const integRes = regShader({
-      code: VOLUME_INTEGRATE_KERNEL_WGSL,
-      computeEntryPoint: 'volume_integrate',
-      layoutFamilyId: 0,
-      bindGroupLayouts: [buildIntegrateBindGroupLayout(false)],
-      label: `${featureName}.integrate`,
-    });
-    if (!integRes.ok) {
-      cleanupResources();
-      return integRes;
-    }
-    integrateShaderId = integRes.value;
-
-    const integMsaaRes = regShader({
-      code: VOLUME_INTEGRATE_KERNEL_MSAA_WGSL,
-      computeEntryPoint: 'volume_integrate',
-      layoutFamilyId: 0,
-      bindGroupLayouts: [buildIntegrateBindGroupLayout(true)],
-      label: `${featureName}.integrate.msaa`,
-    });
-    integrateMsaaShaderId = integMsaaRes.ok ? integMsaaRes.value : integrateShaderId;
-
-    const tmpRes = regShader({
-      code: VOLUME_TEMPORAL_KERNEL_WGSL,
-      computeEntryPoint: 'volume_temporal',
-      layoutFamilyId: 0,
-      bindGroupLayouts: [temporalBindGroupLayout],
-      label: `${featureName}.temporal`,
-    });
-    if (!tmpRes.ok) {
-      cleanupResources();
-      return tmpRes;
-    }
-    temporalShaderId = tmpRes.value;
+    lightDataBufferId = computeRes.value.lightDataBufferId;
+    lfInfoBufferId = computeRes.value.lfInfoBufferId;
+    injectShaderId = computeRes.value.injectShaderId;
+    integrateShaderId = computeRes.value.integrateShaderId;
+    integrateMsaaShaderId = computeRes.value.integrateMsaaShaderId;
+    temporalShaderId = computeRes.value.temporalShaderId;
   }
 
   // Lazy per-(colorFormat, neighbors, msaa) composite pipeline cache so direct-target rgba8unorm
@@ -892,7 +1158,7 @@ export function createFroxelVolumetricFogFeature(
     return res.value;
   };
   // Prewarm primary HDR composite variant so cold compile validates WGSL upfront.
-  if (getCompositeShader(hdrFormat, compositeNeighbors, false) === undefined) {
+  if (supportsCompute && getCompositeShader(hdrFormat, compositeNeighbors, false) === undefined) {
     cleanupResources();
     return kernelErr(
       'kernel-shader-compile-failed',
@@ -916,8 +1182,8 @@ export function createFroxelVolumetricFogFeature(
   const sceneParamsBytes = new Uint8Array(volumeSetF32.buffer, 0, VOLUME_MEMBER_FLOATS * 4);
   const clusterUboU32 = new Uint32Array(8);
   const clusterUboBytes = new Uint8Array(clusterUboU32.buffer);
-  const shadowAtlasF32 = new Float32Array(8);
-  const shadowAtlasBytes = new Uint8Array(shadowAtlasF32.buffer);
+  const shadowParamsF32 = new Float32Array(8);
+  const shadowParamsBytes = new Uint8Array(shadowParamsF32.buffer);
   const invVpScratch = new Float32Array(16);
   const prevViewProj = new Float32Array(16);
   const prevCamPos: [number, number, number] = [0, 0, 0];
@@ -926,17 +1192,7 @@ export function createFroxelVolumetricFogFeature(
   let historyValidThisFrame = false;
   let lastActiveSlot: TemporalHistorySlot | undefined;
 
-  let activeMedia: readonly FroxelVolumetricMediumInput[] = [];
-  if (options.initialMedia !== undefined && options.initialMedia.length > 0) {
-    activeMedia = options.initialMedia.slice(0, MAX_FROXEL_VOLUMETRIC_OWNERS);
-  } else if (
-    options.density !== undefined ||
-    options.far !== undefined ||
-    options.albedo !== undefined ||
-    options.sunIntensity !== undefined
-  ) {
-    activeMedia = [buildGlobalMedium(options)];
-  }
+  let activeMedia: readonly FroxelVolumetricMediumInput[] = resolveInitialFroxelMedia(options);
   let lfBindings: FroxelVolumetricLightFunctionBindings | undefined;
   let frameVisible = false;
   let lastFrustumCulled = false;
@@ -952,14 +1208,21 @@ export function createFroxelVolumetricFogFeature(
       assets.destroyShaderProgram(s);
     }
     ownedShaders.length = 0;
-    assets.destroyBuffer(lfInfoBufferId);
-    assets.destroyBuffer(lightDataBufferId);
+    if (lfInfoBufferId !== undefined) {
+      assets.destroyBuffer(lfInfoBufferId);
+      lfInfoBufferId = undefined;
+    }
+    if (lightDataBufferId !== undefined) {
+      assets.destroyBuffer(lightDataBufferId);
+      lightDataBufferId = undefined;
+    }
     assets.destroySampler(densitySamplerId);
     assets.destroySampler(linearSamplerId);
     assets.destroyTexture(defaultDensityTexId);
   }
 
   function ensureLfBufferUploaded(): void {
+    if (!supportsCompute || lfInfoBufferId === undefined) return;
     if (lfBindings === undefined) return;
     if (lfBindings.revision === lastUploadedLfRevision) return;
     const bytes = lfBindings.infoBytes;
@@ -1043,9 +1306,47 @@ export function createFroxelVolumetricFogFeature(
     lightDataF32[base + 27] = 0;
   }
 
+  function assignSpotShadowTile(
+    sp: FroxelVolumetricPunctualLight,
+    frame: KernelStandardPipelineFrame,
+    csmCount: number,
+    mediumCastShadow: boolean,
+    hasSpotShadow: boolean,
+    spotTileCursor: number,
+  ): { readonly assignedTile: number; readonly nextCursor: number } {
+    const spotLayer = resolveSpotShadowLayer(
+      sp,
+      frame,
+      csmCount,
+      mediumCastShadow,
+      hasSpotShadow,
+      spotTileCursor,
+    );
+    if (
+      spotTileCursor >= 4 ||
+      (spotLayer < 0 && sp.hasProjector !== true && sp.lightViewProj === undefined)
+    ) {
+      return { assignedTile: -1, nextCursor: spotTileCursor };
+    }
+    const assignedTile = spotTileCursor;
+    const spotVp =
+      sp.lightViewProj ?? (spotLayer >= 0 ? frame.spotShadowVps?.[spotLayer] : undefined);
+    if (spotVp !== undefined && spotVp.length === 16) {
+      viewUboF32.set(spotVp, 132 + assignedTile * 16);
+    }
+    if (spotLayer >= 0) {
+      shadowParamsF32[4 + assignedTile] = spotLayer;
+    }
+    if (sp.projectorTextureId !== undefined && activeProjectorTexId === undefined) {
+      activeProjectorTexId = sp.projectorTextureId;
+    }
+    return { assignedTile, nextCursor: spotTileCursor + 1 };
+  }
+
   function prepareFrameState(
     frame: KernelStandardPipelineFrame,
     hasShadowTarget: boolean,
+    hasSpotShadowTarget: boolean,
     hasAtmosphereLut: boolean,
   ): void {
     const thisPrepareToken = frameCounter;
@@ -1061,29 +1362,7 @@ export function createFroxelVolumetricFogFeature(
     }
 
     // PR #4077: Frustum-cull validated bounded fog sets outside the current view.
-    let anyVisible = false;
-    for (let i = 0; i < count; i++) {
-      const m = activeMedia[i];
-      if (m === undefined) continue;
-      if (!hasValidBoundedBox(m.boundsMin, m.boundsMax)) {
-        anyVisible = true;
-        break;
-      }
-      if (
-        isBoundsVisibleInFrustum(
-          m.boundsMin,
-          m.boundsMax as readonly [number, number, number],
-          frame.camera.position,
-          frame.camera.viewProj,
-          frame.camera.view,
-          frame.width,
-          frame.height,
-        )
-      ) {
-        anyVisible = true;
-        break;
-      }
-    }
+    const anyVisible = isAnyFroxelMediumVisible(activeMedia, count, frame);
     frameVisible = anyVisible;
     lastFrustumCulled = !anyVisible;
     if (!anyVisible) {
@@ -1122,41 +1401,26 @@ export function createFroxelVolumetricFogFeature(
     viewUboF32[26] = frame.camera.position[2];
     viewUboF32[27] = frame.height;
 
-    const csmCount = Math.min(frame.dirCascadeCount ?? frame.cascadeCount, 4);
-    if (csmCount > 0 && frame.cascadeVps[0] !== undefined) {
-      viewUboF32.set(frame.cascadeVps[0], 28);
-    }
-    viewUboF32.set(invVpScratch, 44);
-    if (csmCount > 1 && frame.cascadeVps[1] !== undefined) {
-      viewUboF32.set(frame.cascadeVps[1], 60);
-    }
-    if (csmCount > 2 && frame.cascadeVps[2] !== undefined) {
-      viewUboF32.set(frame.cascadeVps[2], 76);
-    }
-    if (csmCount > 3 && frame.cascadeVps[3] !== undefined) {
-      viewUboF32.set(frame.cascadeVps[3], 92);
-    }
-    // Split planes: cover full volume distance range across active cascades.
-    const maxCascadeRange = Math.max(frame.camera.far ?? 100, 100);
-    for (let c = 0; c < 4; c++) {
-      const frac = csmCount <= 1 ? 1 : (c + 1) / csmCount;
-      viewUboF32[108 + c * 4] = maxCascadeRange * frac;
-    }
-    const anyDirShadow = activeMedia.some(
-      (m) => m.lightKind === 'directional' && m.castShadow === true,
+    const projRange = extractProjectionNearFar(frame.camera);
+    const maxCascadeRange = Math.max(projRange.far, 100);
+    const csmCount = packVolumeCsmAndShadowParams(
+      viewUboF32,
+      shadowParamsF32,
+      invVpScratch,
+      frame,
+      activeMedia,
+      hasShadowTarget,
+      hasSpotShadowTarget,
+      maxCascadeRange,
     );
-    viewUboF32[124] = hasShadowTarget && frame.hasShadowLight && anyDirShadow ? csmCount : 0;
-    viewUboF32[125] = 0;
-    viewUboF32[126] = 0.0015;
-    viewUboF32[127] = 0;
-    viewUboF32[128] = 2; // PCF3
+    const hasSpotShadow = hasSpotShadowTarget && frame.hasShadowLight;
 
     // Temporal matrices & previous camera state.
     viewUboF32.set(frame.camera.viewProj, 196);
     viewUboF32.set(hasPrevCamera ? prevViewProj : frame.camera.viewProj, 212);
-    viewUboF32[228] = frame.camera.near ?? 0.1;
-    viewUboF32[229] = frame.camera.far ?? 1000;
-    viewUboF32[230] = 0; // perspective
+    viewUboF32[228] = projRange.near;
+    viewUboF32[229] = projRange.far;
+    viewUboF32[230] = projRange.isOrtho;
     viewUboF32[231] = 0;
     viewUboF32[232] = hasPrevCamera ? prevCamPos[0] : frame.camera.position[0];
     viewUboF32[233] = hasPrevCamera ? prevCamPos[1] : frame.camera.position[1];
@@ -1193,15 +1457,6 @@ export function createFroxelVolumetricFogFeature(
     // Pack VolumeSet (scene + up to 11 members) and DirectLightSlot[] storage buffer.
     volumeSetF32.fill(0);
     lightDataF32.fill(0);
-    shadowAtlasF32.fill(0);
-    shadowAtlasF32[0] = Math.max(1, frame.shadowAtlasCols);
-    shadowAtlasF32[1] = Math.max(1, frame.shadowAtlasRows);
-    shadowAtlasF32[2] = csmCount;
-    shadowAtlasF32[3] = hasShadowTarget && frame.hasShadowLight ? 1 : 0;
-    shadowAtlasF32[4] = -1;
-    shadowAtlasF32[5] = -1;
-    shadowAtlasF32[6] = -1;
-    shadowAtlasF32[7] = -1;
 
     let lightSlotCursor = 0;
     let spotTileCursor = 0;
@@ -1225,26 +1480,12 @@ export function createFroxelVolumetricFogFeature(
     for (let i = 0; i < count; i++) {
       const m = activeMedia[i] as FroxelVolumetricMediumInput;
       const offset = (i + 1) * VOLUME_MEMBER_FLOATS;
-      const bounded = hasValidBoundedBox(m.boundsMin, m.boundsMax);
-      const maxDist = Math.max(0.5, m.maxDistance);
-      const bminX = bounded
-        ? (m.boundsMin as readonly [number, number, number])[0]
-        : camX - maxDist;
-      const bminY = bounded
-        ? (m.boundsMin as readonly [number, number, number])[1]
-        : camY - maxDist;
-      const bminZ = bounded
-        ? (m.boundsMin as readonly [number, number, number])[2]
-        : camZ - maxDist;
-      const bmaxX = bounded
-        ? (m.boundsMax as readonly [number, number, number])[0]
-        : camX + maxDist;
-      const bmaxY = bounded
-        ? (m.boundsMax as readonly [number, number, number])[1]
-        : camY + maxDist;
-      const bmaxZ = bounded
-        ? (m.boundsMax as readonly [number, number, number])[2]
-        : camZ + maxDist;
+      const { maxDist, bminX, bminY, bminZ, bmaxX, bmaxY, bmaxZ } = resolveFroxelMemberBounds(
+        m,
+        camX,
+        camY,
+        camZ,
+      );
 
       unionMinX = Math.min(unionMinX, bminX);
       unionMinY = Math.min(unionMinY, bminY);
@@ -1309,25 +1550,16 @@ export function createFroxelVolumetricFogFeature(
         };
         if (lightSlotCursor < MAX_VOLUME_CLUSTER_LIGHTS) {
           spotSlot = lightSlotCursor++;
-          let assignedTile = -1;
-          if (
-            spotTileCursor < 4 &&
-            (sp.shadowAtlasSlot !== undefined ||
-              sp.hasProjector === true ||
-              sp.lightViewProj !== undefined)
-          ) {
-            assignedTile = spotTileCursor++;
-            if (sp.lightViewProj !== undefined && sp.lightViewProj.length === 16) {
-              viewUboF32.set(sp.lightViewProj, 132 + assignedTile * 16);
-            }
-            if (sp.shadowAtlasSlot !== undefined) {
-              shadowAtlasF32[4 + assignedTile] = sp.shadowAtlasSlot;
-            }
-            if (sp.projectorTextureId !== undefined && activeProjectorTexId === undefined) {
-              activeProjectorTexId = sp.projectorTextureId;
-            }
-          }
-          packPunctualSlot(spotSlot, 1, sp, assignedTile);
+          const tileResult = assignSpotShadowTile(
+            sp,
+            frame,
+            csmCount,
+            m.castShadow === true,
+            hasSpotShadow,
+            spotTileCursor,
+          );
+          spotTileCursor = tileResult.nextCursor;
+          packPunctualSlot(spotSlot, 1, sp, tileResult.assignedTile);
         }
       }
 
@@ -1380,7 +1612,7 @@ export function createFroxelVolumetricFogFeature(
     clusterUboU32[6] = 0;
     clusterUboU32[7] = 0;
 
-    if (lightSlotCursor > 0) {
+    if (lightSlotCursor > 0 && lightDataBufferId !== undefined) {
       assets.writeBuffer(lightDataBufferId, 0, lightDataU8);
     }
     ensureLfBufferUploaded();
@@ -1405,6 +1637,91 @@ export function createFroxelVolumetricFogFeature(
     hasPrevCamera = true;
   }
 
+  function isComputePipelineReady(): boolean {
+    return (
+      supportsCompute &&
+      lightDataBufferId !== undefined &&
+      lfInfoBufferId !== undefined &&
+      injectShaderId !== undefined &&
+      integrateShaderId !== undefined &&
+      temporalShaderId !== undefined
+    );
+  }
+
+  function allocateFroxelGraphTargets(
+    builder: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[0],
+    packedLayers: number,
+    ensureHistorySlot: () => TemporalHistorySlot | undefined,
+  ): Result<
+    {
+      readonly froxelHandle: KernelGraphTextureHandle;
+      readonly resolvedHandle: KernelGraphTextureHandle;
+      readonly historyReadHandle: KernelGraphTextureHandle;
+      readonly historyWriteHandle: KernelGraphTextureHandle;
+    },
+    KernelError
+  > {
+    const froxelRes = builder.createTexture('volume-froxel', {
+      format: 'rgba8unorm',
+      dimension: '2d',
+      width: froxelExtent.width,
+      height: froxelExtent.height,
+      arrayLayerCount: packedLayers,
+    });
+    if (!froxelRes.ok) return froxelRes;
+
+    const resolvedRes = builder.createTexture('volume-resolved-current', {
+      format: 'rgba16float',
+      dimension: '2d',
+      width: resolvedExtent.width,
+      height: resolvedExtent.height,
+    });
+    if (!resolvedRes.ok) return resolvedRes;
+
+    const historyReadRes = builder.importTexture(
+      'volume-history',
+      {
+        format: 'rgba16float',
+        dimension: '2d',
+        width: resolvedExtent.width,
+        height: resolvedExtent.height,
+      },
+      () => ensureHistorySlot()?.read ?? (0 as never),
+    );
+    if (!historyReadRes.ok) return historyReadRes;
+
+    const historyWriteRes = builder.importTexture(
+      'volume-temporal',
+      {
+        format: 'rgba16float',
+        dimension: '2d',
+        width: resolvedExtent.width,
+        height: resolvedExtent.height,
+      },
+      () => ensureHistorySlot()?.write ?? (0 as never),
+    );
+    if (!historyWriteRes.ok) return historyWriteRes;
+
+    return ok({
+      froxelHandle: froxelRes.value,
+      resolvedHandle: resolvedRes.value,
+      historyReadHandle: historyReadRes.value,
+      historyWriteHandle: historyWriteRes.value,
+    });
+  }
+
+  function resolveAtmosphereTransmittanceExtra(
+    extras: Readonly<Record<string, KernelGraphTextureHandle>> | undefined,
+  ): KernelGraphTextureHandle | undefined {
+    if (extras === undefined) return undefined;
+    const direct = extras['atmo-lut-transmittance'];
+    if (direct !== undefined) return direct;
+    const bundle = extras.atmosphere as
+      | { readonly transmittance?: KernelGraphTextureHandle | undefined }
+      | undefined;
+    return bundle?.transmittance;
+  }
+
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: featureName,
     stage: options.stage ?? 'after-transparent',
@@ -1421,45 +1738,22 @@ export function createFroxelVolumetricFogFeature(
       const colorTarget = targets.currentColor ?? targets.sceneColor;
       const sceneDepth = targets.sceneDepth;
       if (colorTarget === undefined || sceneDepth === undefined) return ok(undefined);
-      if (
-        !supportsCompute ||
-        injectShaderId === undefined ||
-        integrateShaderId === undefined ||
-        temporalShaderId === undefined
-      ) {
+      if (!isComputePipelineReady() || lightDataBufferId === undefined) {
         return ok(undefined);
       }
+      const lightBufId = lightDataBufferId;
 
       const depthView = builder.view(sceneDepth, { aspect: 'depth-only' });
-      const shadowView =
-        targets.shadowMap !== undefined
-          ? builder.view(targets.shadowMap, { aspect: 'depth-only' })
-          : undefined;
-      const atmoTransLut = targets.extras?.['atmo-lut-transmittance'];
+      // Bind typed `2d-array` shadow handles directly (without `aspect: 'depth-only'`
+      // subresource views, which collapse multi-layer textures to a single `2d` layer).
+      const shadowTarget = targets.shadowMap;
+      const spotShadowTarget = targets.extras?.['standard-shadow-spot'];
+      const atmoTransLut = resolveAtmosphereTransmittanceExtra(targets.extras);
       const lfAtlasTex = targets.extras?.['light-function-atlas'];
 
       // Packed 2D-array froxel visibility target managed by KernelRenderGraph's TransientTexturePool.
       // At least 2 array layers guarantees a default `2d-array` TextureView on both WebGPU and Native wgpu.
       const packedLayers = Math.max(2, Math.ceil(froxelExtent.depth / VOLUME_FROXEL_PACKING_Z));
-      const froxelRes = builder.createTexture('volume-froxel', {
-        format: 'rgba8unorm',
-        dimension: '2d',
-        width: froxelExtent.width,
-        height: froxelExtent.height,
-        arrayLayerCount: packedLayers,
-      });
-      if (!froxelRes.ok) return froxelRes;
-      const froxelHandle = froxelRes.value;
-
-      const resolvedRes = builder.createTexture('volume-resolved-current', {
-        format: 'rgba16float',
-        dimension: '2d',
-        width: resolvedExtent.width,
-        height: resolvedExtent.height,
-      });
-      if (!resolvedRes.ok) return resolvedRes;
-      const resolvedHandle = resolvedRes.value;
-
       // Persistent 2D ping-pong history pair owned by TemporalHistoryPool (reclaimed by trimPoolTextures()).
       const historyUsage =
         GPU_TEX_TEXTURE_BINDING | GPU_TEX_STORAGE_BINDING | GPU_TEX_COPY_SRC | GPU_TEX_COPY_DST;
@@ -1475,31 +1769,10 @@ export function createFroxelVolumetricFogFeature(
         return lastActiveSlot;
       };
 
-      const historyReadRes = builder.importTexture(
-        'volume-history',
-        {
-          format: 'rgba16float',
-          dimension: '2d',
-          width: resolvedExtent.width,
-          height: resolvedExtent.height,
-        },
-        () => ensureHistorySlot()?.read ?? (0 as never),
-      );
-      if (!historyReadRes.ok) return historyReadRes;
-      const historyReadHandle: KernelGraphTextureHandle = historyReadRes.value;
-
-      const historyWriteRes = builder.importTexture(
-        'volume-temporal',
-        {
-          format: 'rgba16float',
-          dimension: '2d',
-          width: resolvedExtent.width,
-          height: resolvedExtent.height,
-        },
-        () => ensureHistorySlot()?.write ?? (0 as never),
-      );
-      if (!historyWriteRes.ok) return historyWriteRes;
-      const historyWriteHandle: KernelGraphTextureHandle = historyWriteRes.value;
+      const graphTargetsRes = allocateFroxelGraphTargets(builder, packedLayers, ensureHistorySlot);
+      if (!graphTargetsRes.ok) return graphTargetsRes;
+      const { froxelHandle, resolvedHandle, historyReadHandle, historyWriteHandle } =
+        graphTargetsRes.value;
 
       const froxelDispatchX = Math.ceil(froxelExtent.width / 8);
       const froxelDispatchY = Math.ceil(froxelExtent.height / 8);
@@ -1508,30 +1781,52 @@ export function createFroxelVolumetricFogFeature(
 
       // Pass 1: `volume-inject`
       let injectBg = 0;
+      const injectReads: KernelGraphTextureHandle[] = [];
+      if (shadowTarget !== undefined) injectReads.push(shadowTarget);
+      if (spotShadowTarget !== undefined) injectReads.push(spotShadowTarget);
       const injectPass = builder.addComputePass('volume-inject', {
         when: (frame) => {
           frameCounter += 1;
           ensureHistorySlot();
-          prepareFrameState(frame, shadowView !== undefined, atmoTransLut !== undefined);
+          prepareFrameState(
+            frame,
+            shadowTarget !== undefined || frame.csmShadowTextureId !== undefined,
+            spotShadowTarget !== undefined || frame.spotShadowTextureId !== undefined,
+            atmoTransLut !== undefined,
+          );
           return frameVisible;
         },
-        textureReads: shadowView === undefined ? [] : [shadowView],
+        textureReads: injectReads,
         textureWrites: [froxelHandle],
         prepare: (frame, r) => {
           const viewSlice = r.writeUniform(viewUboBytes);
           const setSlice = r.writeUniform(volumeSetBytes);
           const clusterSlice = r.writeUniform(clusterUboBytes);
-          const shadowSlice = r.writeUniform(shadowAtlasBytes);
+          const shadowSlice = r.writeUniform(shadowParamsBytes);
           const b = r.beginBindingSet();
           b.bindUniformSlice(0, viewSlice.offset, viewSlice.length);
-          if (shadowView !== undefined) r.bindTexture(b, 1, shadowView);
-          else b.bindTexture(1, frame.defaultShadowTexture);
+          if (shadowTarget !== undefined) {
+            r.bindTexture(b, 1, shadowTarget);
+          } else {
+            bindDepth2dArrayTexture(b, 1, frame.csmShadowTextureId ?? frame.defaultShadowTexture);
+          }
           b.bindSampler(2, frame.defaultShadowSampler);
           b.bindUniformSlice(3, setSlice.offset, setSlice.length);
           r.bindTexture(b, 4, froxelHandle);
-          b.bindBuffer(5, lightDataBufferId);
+          b.bindBuffer(5, lightBufId);
           b.bindUniformSlice(6, clusterSlice.offset, clusterSlice.length);
           b.bindUniformSlice(7, shadowSlice.offset, shadowSlice.length);
+          if (spotShadowTarget !== undefined) {
+            r.bindTexture(b, 8, spotShadowTarget);
+          } else {
+            bindDepth2dArrayTexture(
+              b,
+              8,
+              frame.spotShadowTextureId ??
+                frame.defaultSpotShadowTextureId ??
+                frame.defaultShadowTexture,
+            );
+          }
           injectBg = b.finish();
         },
         encode: (pass) => {
@@ -1574,7 +1869,7 @@ export function createFroxelVolumetricFogFeature(
           b.bindSampler(5, linearSamplerId);
           b.bindTexture(6, activeDensityTexIds[0] ?? defaultDensityTexId);
           b.bindSampler(7, densitySamplerId);
-          b.bindBuffer(8, lightDataBufferId);
+          b.bindBuffer(8, lightBufId);
           b.bindUniformSlice(9, clusterSlice.offset, clusterSlice.length);
           b.bindTexture(10, activeProjectorTexId ?? frame.defaultWhiteTexture);
           b.bindSampler(11, linearSamplerId);
@@ -1588,7 +1883,7 @@ export function createFroxelVolumetricFogFeature(
           } else {
             b.bindTexture(14, frame.defaultWhiteTexture);
           }
-          b.bindBuffer(15, lfInfoBufferId);
+          if (lfInfoBufferId !== undefined) b.bindBuffer(15, lfInfoBufferId);
           for (let oi = 1; oi < MAX_FROXEL_VOLUMETRIC_OWNERS; oi++) {
             b.bindTexture(
               15 + oi,

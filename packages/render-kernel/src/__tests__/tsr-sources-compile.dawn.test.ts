@@ -49,8 +49,6 @@ it('compiles every UE 5.8.1 TSR compute and raster WGSL source as a standalone m
     'kernel.tsr.reconstructHalf',
     'kernel.tsr.reconstructFull',
     'kernel.tsr.reconstructFullHalf',
-    'kernel.tsr.syncOpaqueExposure',
-    'kernel.tsr.syncTsrExposure',
   ]);
 
   const rasterSources = collectSources(false);

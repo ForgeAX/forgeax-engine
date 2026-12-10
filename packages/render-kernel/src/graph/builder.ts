@@ -20,20 +20,33 @@ import {
   type CompiledBufferSlot,
   type CompiledGraphPassEntry,
   CompiledKernelGraph,
-  unwrapTextureHandle,
 } from './compiled.js';
+import {
+  type CompiledRasterBatch,
+  hasStencilAspect,
+  type PlacedColorAttachment,
+  planRasterBatches,
+  RasterBatchCandidates,
+  staticColorSubresourceKey,
+  unwrapTextureHandle,
+} from './raster-batching.js';
 import type {
   CompiledKernelGraphInfo,
   KernelGraphBufferHandle,
+  KernelGraphColorAttachmentInfo,
   KernelGraphComputePassDesc,
   KernelGraphCopyBufferPassDesc,
   KernelGraphCopyTexturePassDesc,
   KernelGraphCopyTextureToBufferPassDesc,
   KernelGraphDependencyInfo,
+  KernelGraphDepthAttachment,
+  KernelGraphDepthAttachmentInfo,
   KernelGraphImportedTextureDesc,
+  KernelGraphLoadOp,
   KernelGraphNativeUiPassDesc,
   KernelGraphPassInfo,
   KernelGraphPassKind,
+  KernelGraphRasterBatchInfo,
   KernelGraphRasterPassDesc,
   KernelGraphReadbackPassDesc,
   KernelGraphResourceInfo,
@@ -55,9 +68,11 @@ import type {
 export function createPipelineTargets(init: {
   readonly sceneColor: KernelGraphTextureHandle;
   readonly outputTarget: KernelGraphTextureHandle;
+  readonly hdrFormat?: GPUTextureFormat | undefined;
   readonly sceneDepth?: KernelGraphTextureHandle;
   readonly resolvedDepth?: KernelGraphTextureHandle;
   readonly shadowMap?: KernelGraphTextureHandle;
+  readonly shadowMapArrayLayers?: number | undefined;
   readonly ldrColor?: KernelGraphTextureHandle;
   readonly sceneScale?: number;
   readonly sceneExtent?: { readonly width: number; readonly height: number };
@@ -69,9 +84,13 @@ export function createPipelineTargets(init: {
   const extraBufferResolvers: Record<string, () => BufferId> = {};
   const targets: MutableKernelPipelineTargets = {
     sceneColor: init.sceneColor,
+    ...(init.hdrFormat === undefined ? {} : { hdrFormat: init.hdrFormat }),
     ...(init.sceneDepth === undefined ? {} : { sceneDepth: init.sceneDepth }),
     ...(init.resolvedDepth === undefined ? {} : { resolvedDepth: init.resolvedDepth }),
     ...(init.shadowMap === undefined ? {} : { shadowMap: init.shadowMap }),
+    ...(init.shadowMapArrayLayers === undefined
+      ? {}
+      : { shadowMapArrayLayers: init.shadowMapArrayLayers }),
     ...(init.ldrColor === undefined ? {} : { ldrColor: init.ldrColor }),
     ...(init.sceneScale === undefined ? {} : { sceneScale: init.sceneScale }),
     ...(init.sceneExtent === undefined ? {} : { sceneExtent: init.sceneExtent }),
@@ -194,6 +213,7 @@ interface DeclaredTexture<Frame> {
   readonly arrayLayerCount: number;
   readonly dimension: '2d' | '3d';
   readonly colorDomain: number;
+  readonly usage: number;
   readonly resolve?: (frame: Frame) => TextureOrTempId;
 }
 
@@ -247,12 +267,103 @@ interface TextureTracking {
   lastPass: number;
   lastWriter: number;
   lastReaders: number[];
+  /** Pass index of the most recent unconditional sole color-resolve to this transient texture, if unobserved since. */
+  resolvedPass: number;
+  /** Static subresource key of that unobserved resolve. */
+  resolvedView: string | undefined;
+  /** Static subresource key cleared on `firstPass` (unconditional, sole access, `loadOp === 'clear'`). */
+  firstClear: string | undefined;
+  /** Number of times this texture was touched in `lastPass` (detects repeated/multi-role access within one pass). */
+  lastPassTouchCount: number;
+}
+
+interface ResolveCandidate {
+  readonly textureId: number;
+  readonly prevPass: number;
+  readonly prevView: string | undefined;
+  readonly key: string | undefined;
 }
 
 function touchTex(track: TextureTracking, passIndex: number, usageBit: number): void {
   track.derivedUsage |= usageBit;
   if (track.firstPass === -1) track.firstPass = passIndex;
-  track.lastPass = passIndex;
+  if (track.lastPass === passIndex) {
+    track.lastPassTouchCount += 1;
+  } else {
+    track.lastPass = passIndex;
+    track.lastPassTouchCount = 1;
+  }
+  track.resolvedPass = -1;
+  track.resolvedView = undefined;
+}
+
+/**
+ * True when a multisampled texture is strictly transient and private to render-attachment
+ * passes (never persistent/imported/surface, and never used for sampling, storage, or copies).
+ */
+function privateSamples<Frame>(
+  decl: DeclaredTexture<Frame> | undefined,
+  track: TextureTracking | undefined,
+): boolean {
+  if (decl === undefined || track === undefined) return false;
+  if (decl.origin !== 'transient') return false;
+  if (decl.sampleCount <= 1) return false;
+  return ((decl.usage | track.derivedUsage) & ~USAGE_RENDER_ATTACHMENT) === 0;
+}
+
+function addOmittedResolve(
+  omittedResolves: Map<number, Set<number>>,
+  passIndex: number,
+  resolveTextureId: number,
+): void {
+  let set = omittedResolves.get(passIndex);
+  if (set === undefined) {
+    set = new Set<number>();
+    omittedResolves.set(passIndex, set);
+  }
+  set.add(resolveTextureId);
+}
+
+function formatLoadOp<Frame>(
+  op: KernelGraphLoadOp<Frame> | undefined,
+  defaultOp: 'clear' | 'load',
+): 'clear' | 'load' | 'dynamic' {
+  if (op === undefined) return defaultOp;
+  return typeof op === 'function' ? 'dynamic' : op;
+}
+
+function toColorAttachmentInfo<Frame>(
+  a: PlacedColorAttachment<Frame>,
+): KernelGraphColorAttachmentInfo {
+  const target = unwrapTextureHandle(a.target).name;
+  const resolveTarget =
+    a.resolveTarget === undefined ? undefined : unwrapTextureHandle(a.resolveTarget).name;
+  return Object.freeze({
+    target,
+    ...(resolveTarget === undefined ? {} : { resolveTarget }),
+    resolveOmitted: a.resolveOmitted,
+    loadOp: typeof a.loadOp === 'function' ? 'dynamic' : a.loadOp,
+    storeOp: a.storeOp,
+    requestedStoreOp: a.requestedStoreOp,
+  });
+}
+
+function toDepthAttachmentInfo<Frame>(
+  d: KernelGraphDepthAttachment<Frame> | undefined,
+): KernelGraphDepthAttachmentInfo | undefined {
+  if (d === undefined) return undefined;
+  const target = unwrapTextureHandle(d.target).name;
+  return Object.freeze({
+    target,
+    loadOp: formatLoadOp(d.loadOp, 'clear'),
+    storeOp: d.storeOp ?? 'store',
+    readOnly: d.readOnly === true,
+    ...(d.stencilLoadOp === undefined
+      ? {}
+      : { stencilLoadOp: typeof d.stencilLoadOp === 'function' ? 'dynamic' : d.stencilLoadOp }),
+    ...(d.stencilStoreOp === undefined ? {} : { stencilStoreOp: d.stencilStoreOp }),
+    stencilReadOnly: d.stencilReadOnly === true,
+  });
 }
 
 function recordRead(
@@ -367,50 +478,6 @@ function collectRasterWrittenRefs<Frame>(
   return written;
 }
 
-function rasterAttachmentSignature<Frame>(desc: KernelGraphRasterPassDesc<Frame>): string {
-  const parts: string[] = [];
-  for (const c of desc.colorAttachments) {
-    const h = unwrapTextureHandle(c.target);
-    const r = c.resolveTarget === undefined ? -1 : unwrapTextureHandle(c.resolveTarget).id;
-    const mip = c.target.kind === 'graph-texture-view' ? c.target.baseMipLevel : 0;
-    const layer = c.target.kind === 'graph-texture-view' ? c.target.baseArrayLayer : 0;
-    parts.push(`c:${h.id}:${r}:${mip}:${layer}`);
-  }
-  if (desc.depthAttachment !== undefined) {
-    const h = unwrapTextureHandle(desc.depthAttachment.target);
-    const mip =
-      desc.depthAttachment.target.kind === 'graph-texture-view'
-        ? desc.depthAttachment.target.baseMipLevel
-        : 0;
-    const layer =
-      desc.depthAttachment.target.kind === 'graph-texture-view'
-        ? desc.depthAttachment.target.baseArrayLayer
-        : 0;
-    parts.push(
-      `d:${h.id}:${mip}:${layer}:${desc.depthAttachment.readOnly ? 1 : 0}:${desc.depthAttachment.stencilReadOnly ? 1 : 0}`,
-    );
-  }
-  return parts.join('|');
-}
-
-function isUnconditionalLoad<Frame>(desc: KernelGraphRasterPassDesc<Frame>): boolean {
-  for (const c of desc.colorAttachments) {
-    if (c.loadOp !== 'load') return false;
-  }
-  if (desc.depthAttachment !== undefined && !desc.depthAttachment.readOnly) {
-    if (desc.depthAttachment.loadOp !== 'load') return false;
-  }
-  if (
-    desc.depthAttachment !== undefined &&
-    !desc.depthAttachment.stencilReadOnly &&
-    desc.depthAttachment.stencilLoadOp !== undefined &&
-    desc.depthAttachment.stencilLoadOp !== 'load'
-  ) {
-    return false;
-  }
-  return true;
-}
-
 export interface KernelRenderGraphCompileOptions {
   readonly surfaceSize: { readonly width: number; readonly height: number };
 }
@@ -455,6 +522,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       arrayLayerCount: Math.max(1, desc.depth ?? desc.arrayLayerCount ?? 1),
       dimension: desc.dimension ?? '2d',
       colorDomain: desc.colorDomain ?? COLOR_DOMAIN_LINEAR_HDR,
+      usage: desc.usage ?? 0,
     });
     return ok({ kind: 'graph-texture', id, name, origin: 'transient', format: desc.format });
   }
@@ -482,11 +550,12 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       ...(desc.width === undefined ? {} : { width: desc.width }),
       ...(desc.height === undefined ? {} : { height: desc.height }),
       scale: 1,
-      sampleCount: 1,
+      sampleCount: desc.dimension === '3d' ? 1 : (desc.sampleCount ?? 1),
       mipLevelCount: desc.mipLevelCount === 0 ? 0 : Math.max(1, desc.mipLevelCount ?? 1),
       arrayLayerCount: Math.max(1, desc.depth ?? desc.arrayLayerCount ?? 1),
       dimension: desc.dimension ?? '2d',
       colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+      usage: 0,
       resolve,
     });
     return ok({ kind: 'graph-texture', id, name, origin: 'imported', format: desc.format });
@@ -518,6 +587,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       arrayLayerCount: 1,
       dimension: '2d',
       colorDomain: COLOR_DOMAIN_LINEAR_HDR,
+      usage: 0,
       ...(resolve === undefined ? {} : { resolve }),
     });
     return ok({ kind: 'graph-texture', id, name, origin: 'surface', format: desc.format });
@@ -689,35 +759,45 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     const surfaceW = Math.max(1, Math.floor(options.surfaceSize.width));
     const surfaceH = Math.max(1, Math.floor(options.surfaceSize.height));
     const tracking: TextureTracking[] = this.textures.map((t) => ({
-      derivedUsage: 0,
+      derivedUsage: t.usage,
       initialized: t.origin !== 'transient',
       firstPass: -1,
       lastPass: -1,
       lastWriter: -1,
       lastReaders: [],
+      resolvedPass: -1,
+      resolvedView: undefined,
+      firstClear: undefined,
+      lastPassTouchCount: 0,
     }));
     const deps: KernelGraphDependencyInfo[] = [];
+    const omittedResolves = new Map<number, Set<number>>();
     const passNameList = this.passes.map((p) => p.name);
 
-    const analysisErr = this.analyzePasses(tracking, passNameList, deps);
+    const analysisErr = this.analyzePasses(tracking, passNameList, deps, omittedResolves);
     if (analysisErr !== undefined) return analysisErr;
 
     const resourceInfos = this.buildResourceInfos(tracking, surfaceW, surfaceH);
-    const { compiledPasses, passInfos } = this.lowerPassesAndBatches(tracking);
+    const { compiledPasses, compiledBatches, passInfos, rasterBatchInfos } =
+      this.lowerPassesAndBatches(tracking, omittedResolves);
     const compiledTexSlots = this.textures.map((t, i) => {
       const infoItem = resourceInfos[i];
       if (infoItem === undefined) {
         throw new Error(`KernelRenderGraphBuilder: missing resource info for slot ${i}`);
       }
-      return buildCompiledTextureSlot(i, infoItem, t.colorDomain, t.resolve);
+      const extentKnown =
+        t.origin !== 'imported' ||
+        (t.width !== undefined && t.width > 0 && t.height !== undefined && t.height > 0);
+      return buildCompiledTextureSlot(i, infoItem, t.colorDomain, t.resolve, extentKnown);
     });
-    const info: CompiledKernelGraphInfo = {
-      surfaceSize: { width: surfaceW, height: surfaceH },
-      resources: resourceInfos,
-      passes: passInfos,
-      dependencies: deps,
-      installedFeatures: [...this.installedFeatures],
-    };
+    const info: CompiledKernelGraphInfo = Object.freeze({
+      surfaceSize: Object.freeze({ width: surfaceW, height: surfaceH }),
+      resources: Object.freeze(resourceInfos),
+      passes: Object.freeze(passInfos),
+      rasterBatches: Object.freeze(rasterBatchInfos),
+      dependencies: Object.freeze(deps),
+      installedFeatures: Object.freeze([...this.installedFeatures]),
+    });
     kernelRenderGraphCompileCounter += 1;
     return ok(
       new CompiledKernelGraph(
@@ -725,6 +805,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
         compiledTexSlots,
         [...this.buffers],
         compiledPasses,
+        compiledBatches,
         info,
       ),
     );
@@ -734,11 +815,12 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     tracking: TextureTracking[],
     passNames: readonly string[],
     deps: KernelGraphDependencyInfo[],
+    omittedResolves: Map<number, Set<number>>,
   ): Result<never, KernelError> | undefined {
     for (let i = 0; i < this.passes.length; i++) {
       const p = this.passes[i];
       if (p === undefined) continue;
-      const res = this.analyzeSinglePass(p, i, tracking, passNames, deps);
+      const res = this.analyzeSinglePass(p, i, tracking, passNames, deps, omittedResolves);
       if (!res.ok) return res;
     }
     return undefined;
@@ -750,10 +832,19 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     tracking: TextureTracking[],
     passNames: readonly string[],
     deps: KernelGraphDependencyInfo[],
+    omittedResolves: Map<number, Set<number>>,
   ): Result<void, KernelError> {
     switch (pass.kind) {
       case 'raster':
-        return this.analyzeRasterPass(pass.name, pass.desc, index, tracking, passNames, deps);
+        return this.analyzeRasterPass(
+          pass.name,
+          pass.desc,
+          index,
+          tracking,
+          passNames,
+          deps,
+          omittedResolves,
+        );
       case 'compute':
         return this.analyzeComputePass(pass.name, pass.desc, index, tracking, passNames, deps);
       case 'copy-texture':
@@ -854,6 +945,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     tracking: TextureTracking[],
     passNames: readonly string[],
     deps: KernelGraphDependencyInfo[],
+    omittedResolves: Map<number, Set<number>>,
   ): Result<void, KernelError> {
     const writtenRefs = collectRasterWrittenRefs(desc);
     const readRes = this.analyzeRasterReads(
@@ -866,6 +958,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       deps,
     );
     if (!readRes.ok) return readRes;
+    const resolveCandidates: ResolveCandidate[] = [];
     const colorRes = this.analyzeRasterColors(
       passName,
       desc.colorAttachments,
@@ -873,9 +966,10 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       tracking,
       passNames,
       deps,
+      resolveCandidates,
     );
     if (!colorRes.ok) return colorRes;
-    return this.analyzeRasterDepth(
+    const depthRes = this.analyzeRasterDepth(
       passName,
       desc.depthAttachment,
       index,
@@ -883,6 +977,46 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       passNames,
       deps,
     );
+    if (!depthRes.ok) return depthRes;
+
+    // Track unconditional sole-access color resolves (for intermediate resolve elision) and
+    // unconditional sole-access first clears (for MSAA storeOp: 'auto' discard placement).
+    if (desc.when === undefined) {
+      for (const candidate of resolveCandidates) {
+        const rDecl = this.textures[candidate.textureId];
+        const rTrack = tracking[candidate.textureId];
+        if (
+          rDecl?.origin !== 'transient' ||
+          rTrack === undefined ||
+          candidate.key === undefined ||
+          rTrack.lastPass !== index ||
+          rTrack.lastPassTouchCount !== 1
+        ) {
+          continue;
+        }
+        rTrack.resolvedPass = index;
+        rTrack.resolvedView = candidate.key;
+        if (candidate.prevPass >= 0 && candidate.prevView === candidate.key) {
+          addOmittedResolve(omittedResolves, candidate.prevPass, candidate.textureId);
+        }
+      }
+      for (const a of desc.colorAttachments) {
+        if (a.loadOp !== 'clear') continue;
+        const h = unwrapTextureHandle(a.target);
+        const track = tracking[h.id];
+        const targetKey = staticColorSubresourceKey(a.target, a.mipLevel, a.arrayLayer);
+        if (
+          track !== undefined &&
+          targetKey !== undefined &&
+          track.firstPass === index &&
+          track.lastPass === index &&
+          track.lastPassTouchCount === 1
+        ) {
+          track.firstClear = targetKey;
+        }
+      }
+    }
+    return ok(undefined);
   }
 
   private analyzeRasterReads(
@@ -924,6 +1058,7 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     tracking: TextureTracking[],
     passNames: readonly string[],
     deps: KernelGraphDependencyInfo[],
+    resolveCandidates: ResolveCandidate[],
   ): Result<void, KernelError> {
     for (const a of attachments) {
       const h = unwrapTextureHandle(a.target);
@@ -939,6 +1074,12 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
         const rh = unwrapTextureHandle(a.resolveTarget);
         const rTrack = tracking[rh.id];
         if (rTrack !== undefined) {
+          resolveCandidates.push({
+            textureId: rh.id,
+            prevPass: rTrack.resolvedPass,
+            prevView: rTrack.resolvedView,
+            key: staticColorSubresourceKey(a.resolveTarget, a.mipLevel, a.arrayLayer),
+          });
           touchTex(rTrack, index, USAGE_RENDER_ATTACHMENT);
           recordWrite(rTrack, rh.name, index, passName, passNames, deps);
         }
@@ -1085,78 +1226,211 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
     });
   }
 
-  private lowerPassesAndBatches(tracking: readonly TextureTracking[]): {
+  private placeColorAttachments(
+    passIndex: number,
+    desc: KernelGraphRasterPassDesc<Frame>,
+    tracking: readonly TextureTracking[],
+    omittedForPass: ReadonlySet<number> | undefined,
+    lastSubgraph: number,
+  ): {
+    readonly placedColorAttachments: readonly PlacedColorAttachment<Frame>[];
+    readonly autoDiscarded: readonly string[];
+  } {
+    const autoDiscarded: string[] = [];
+    const placedColorAttachments = desc.colorAttachments.map((a): PlacedColorAttachment<Frame> => {
+      const resolveHandle =
+        a.resolveTarget === undefined ? undefined : unwrapTextureHandle(a.resolveTarget);
+      const omit = resolveHandle !== undefined && omittedForPass?.has(resolveHandle.id) === true;
+      const requestedStoreOp = a.storeOp ?? 'store';
+      let storeOp: 'store' | 'discard';
+      if (requestedStoreOp === 'discard') {
+        storeOp = 'discard';
+      } else if (requestedStoreOp === 'auto') {
+        const targetHandle = unwrapTextureHandle(a.target);
+        const decl = this.textures[targetHandle.id];
+        const tr = tracking[targetHandle.id];
+        const targetKey = staticColorSubresourceKey(a.target, a.mipLevel, a.arrayLayer);
+        // Exact pre-deletion 7-condition MSAA auto-discard placement:
+        // 1. !omit (this pass actually resolves the MSAA target)
+        // 2. resolveTarget !== undefined
+        // 3. pass.when === undefined (unconditional)
+        // 4. target is a valid static private-samples transient MSAA texture/view
+        // 5. tr.lastPass === passIndex (last pass using this MSAA resource)
+        // 6. lastSubgraph < passIndex (no opaque subgraph barrier after this pass)
+        // 7. tr.firstClear === targetKey (first use of this MSAA resource cleared this view)
+        if (
+          !omit &&
+          a.resolveTarget !== undefined &&
+          desc.when === undefined &&
+          targetKey !== undefined &&
+          privateSamples(decl, tr) &&
+          tr?.lastPass === passIndex &&
+          lastSubgraph < passIndex &&
+          tr.firstClear === targetKey
+        ) {
+          autoDiscarded.push(targetHandle.name);
+          storeOp = 'discard';
+        } else {
+          storeOp = 'store';
+        }
+      } else {
+        storeOp = 'store';
+      }
+      return Object.freeze({
+        target: a.target,
+        ...(omit || a.resolveTarget === undefined ? {} : { resolveTarget: a.resolveTarget }),
+        resolveOmitted: omit,
+        ...(a.mipLevel === undefined ? {} : { mipLevel: a.mipLevel }),
+        ...(a.arrayLayer === undefined ? {} : { arrayLayer: a.arrayLayer }),
+        loadOp: a.loadOp,
+        storeOp,
+        requestedStoreOp,
+        ...(a.clearColor === undefined ? {} : { clearColor: a.clearColor }),
+      });
+    });
+    return {
+      placedColorAttachments: Object.freeze(placedColorAttachments),
+      autoDiscarded: Object.freeze(autoDiscarded),
+    };
+  }
+
+  private lowerPassesAndBatches(
+    tracking: readonly TextureTracking[],
+    omittedResolves: ReadonlyMap<number, ReadonlySet<number>>,
+  ): {
     compiledPasses: CompiledGraphPassEntry<Frame>[];
+    compiledBatches: readonly (CompiledRasterBatch<Frame> | undefined)[];
     passInfos: KernelGraphPassInfo[];
+    rasterBatchInfos: KernelGraphRasterBatchInfo[];
   } {
     const compiledPasses: CompiledGraphPassEntry<Frame>[] = [];
-    const passInfos: KernelGraphPassInfo[] = [];
-    let batchId = -1;
-    let prevSig: string | undefined;
+    const autoDiscardedByPass: (readonly string[])[] = [];
+    const candidates = new RasterBatchCandidates<Frame>();
+    // KernelRenderGraph passes declare all accesses explicitly (no opaque subgraph barriers).
+    const lastSubgraph = -1;
 
+    // 1. Place color attachments (elide unobserved intermediate resolves & resolve storeOp: 'auto')
+    //    and collect consecutive compatible raster batch candidates BEFORE planning batches.
     for (let i = 0; i < this.passes.length; i++) {
       const p = this.passes[i];
       if (p === undefined) continue;
       if (p.kind === 'raster') {
-        const sig = rasterAttachmentSignature(p.desc);
-        const canMerge =
-          prevSig !== undefined &&
-          prevSig === sig &&
-          p.desc.when === undefined &&
-          isUnconditionalLoad(p.desc);
-        if (!canMerge) batchId += 1;
-        prevSig = p.desc.when === undefined ? sig : undefined;
+        const depthTex =
+          p.desc.depthAttachment === undefined
+            ? undefined
+            : this.textures[unwrapTextureHandle(p.desc.depthAttachment.target).id];
+        const depthHasStencil = depthTex !== undefined && hasStencilAspect(depthTex.format);
+        candidates.append(i, p.desc, depthHasStencil);
 
-        const autoDiscarded: string[] = [];
-        const resolvedStoreOps = p.desc.colorAttachments.map((a) => {
-          if (a.storeOp === 'discard') return 'discard' as const;
-          if (a.storeOp === 'auto') {
-            const h = unwrapTextureHandle(a.target);
-            const decl = this.textures[h.id];
-            const tr = tracking[h.id];
-            const canDiscard =
-              decl !== undefined &&
-              tr !== undefined &&
-              decl.origin === 'transient' &&
-              decl.sampleCount > 1 &&
-              a.loadOp === 'clear' &&
-              a.resolveTarget !== undefined &&
-              tr.lastPass === i;
-            if (canDiscard) {
-              autoDiscarded.push(h.name);
-              return 'discard' as const;
-            }
-          }
-          return 'store' as const;
-        });
-
+        const placed = this.placeColorAttachments(
+          i,
+          p.desc,
+          tracking,
+          omittedResolves.get(i),
+          lastSubgraph,
+        );
         compiledPasses.push({
           kind: 'raster',
           name: p.name,
           labelId: i + 1,
           desc: p.desc,
-          resolvedStoreOps,
+          placedColorAttachments: placed.placedColorAttachments,
         });
-        passInfos.push({
-          name: p.name,
-          kind: 'raster',
-          index: i,
-          rasterBatch: batchId,
-          autoDiscardedAttachments: autoDiscarded,
-        });
+        autoDiscardedByPass.push(placed.autoDiscarded);
       } else {
-        prevSig = undefined;
         compiledPasses.push(this.lowerNonRasterPass(p, i));
-        passInfos.push({
-          name: p.name,
-          kind: p.kind as KernelGraphPassKind,
-          index: i,
-          rasterBatch: -1,
-          autoDiscardedAttachments: [],
-        });
+        autoDiscardedByPass.push(Object.freeze([]));
       }
     }
-    return { compiledPasses, passInfos };
+
+    // 2. Plan real GPU raster batches from placed attachments and consecutive candidates.
+    const compiledBatches = planRasterBatches(compiledPasses, candidates.finish());
+
+    // 3. Emit truthful logical pass & GPU raster-batch inspection records.
+    const passInfos: KernelGraphPassInfo[] = [];
+    const rasterBatchInfos: KernelGraphRasterBatchInfo[] = [];
+    let nextBatchId = 0;
+    let activeBatchId = -1;
+
+    for (let i = 0; i < compiledPasses.length; i++) {
+      const entry = compiledPasses[i];
+      if (entry === undefined) continue;
+      if (entry.kind === 'raster') {
+        const batch = compiledBatches[i];
+        const passColorInfos = Object.freeze(
+          entry.placedColorAttachments.map(toColorAttachmentInfo),
+        );
+        const passDepthInfo = toDepthAttachmentInfo(entry.desc.depthAttachment);
+        if (batch !== undefined) {
+          if (batch.first === i) {
+            activeBatchId = nextBatchId++;
+            const batchColorInfos = Object.freeze(
+              batch.colorAttachments.map(toColorAttachmentInfo),
+            );
+            const batchDepthInfo = toDepthAttachmentInfo(batch.depthAttachment);
+            rasterBatchInfos.push(
+              Object.freeze({
+                batchId: activeBatchId,
+                first: batch.first,
+                last: batch.last,
+                name: batch.name,
+                names: batch.names,
+                colorAttachments: batchColorInfos,
+                ...(batchDepthInfo === undefined ? {} : { depthAttachment: batchDepthInfo }),
+              }),
+            );
+          }
+          passInfos.push(
+            Object.freeze({
+              name: entry.name,
+              kind: 'raster' as const,
+              index: i,
+              rasterBatch: activeBatchId,
+              rasterBatchNames: batch.names,
+              autoDiscardedAttachments: autoDiscardedByPass[i] ?? Object.freeze([]),
+              colorAttachments: passColorInfos,
+              ...(passDepthInfo === undefined ? {} : { depthAttachment: passDepthInfo }),
+            }),
+          );
+        } else {
+          const batchId = nextBatchId++;
+          rasterBatchInfos.push(
+            Object.freeze({
+              batchId,
+              first: i,
+              last: i,
+              name: entry.name,
+              names: Object.freeze([entry.name]),
+              colorAttachments: passColorInfos,
+              ...(passDepthInfo === undefined ? {} : { depthAttachment: passDepthInfo }),
+            }),
+          );
+          passInfos.push(
+            Object.freeze({
+              name: entry.name,
+              kind: 'raster' as const,
+              index: i,
+              rasterBatch: batchId,
+              autoDiscardedAttachments: autoDiscardedByPass[i] ?? Object.freeze([]),
+              colorAttachments: passColorInfos,
+              ...(passDepthInfo === undefined ? {} : { depthAttachment: passDepthInfo }),
+            }),
+          );
+        }
+      } else {
+        passInfos.push(
+          Object.freeze({
+            name: entry.name,
+            kind: entry.kind as KernelGraphPassKind,
+            index: i,
+            rasterBatch: -1,
+            autoDiscardedAttachments: Object.freeze([]),
+          }),
+        );
+      }
+    }
+
+    return { compiledPasses, compiledBatches, passInfos, rasterBatchInfos };
   }
 
   private lowerNonRasterPass(

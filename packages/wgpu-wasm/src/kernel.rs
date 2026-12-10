@@ -13,7 +13,7 @@ use forgeax_render_kernel_wgpu::types::{
     NativeTextureDesc, NativeVertexBufferLayout,
 };
 use forgeax_render_kernel_wgpu::hzb_occlusion::TwoPhaseHzbPending;
-use forgeax_render_kernel_wgpu::WgpuKernelExecutor;
+use forgeax_render_kernel_wgpu::{WgpuKernelExecutor, SPLIT_STREAM_MASK_TAG_BIT};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
@@ -38,6 +38,8 @@ struct JsExtraPipelineState {
     front_face: Option<String>,
     #[serde(default)]
     max_vertex_stream_count: Option<u32>,
+    #[serde(default)]
+    vertex_stream_mask: Option<u32>,
     #[serde(default)]
     prewarm_depth_only: bool,
 }
@@ -293,15 +295,8 @@ pub async fn create_kernel_for_canvas(
     if surface.is_none() {
         surface = create_surface(target.take())?;
     }
-    let info = adapter.get_info();
-    let mut executor = WgpuKernelExecutor::from_device_and_queue(
-        device,
-        queue,
-        info.name,
-        format!("{:?}", info.backend),
-    );
     let mut surface_display_p3 = false;
-    if let Some((surface, width, height)) = surface {
+    let surface_setup = if let Some((surface, width, height)) = surface {
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
@@ -328,11 +323,43 @@ pub async fn create_kernel_for_canvas(
         surface_display_p3 = caps
             .color_spaces(format)
             .contains(wgpu::SurfaceColorSpaces::DISPLAY_P3);
+        Some((surface, config))
+    } else {
+        None
+    };
+    let hdr = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
+    let (max_vertex_ssbos, max_fragment_ssbos) = device
+        .as_webgpu()
+        .and_then(|raw| {
+            let value: &JsValue = raw.as_ref();
+            js_sys::Reflect::get(value, &JsValue::from_str("limits")).ok()
+        })
+        .map(|limits_js| {
+            let read_u32 = |key: &str| {
+                js_sys::Reflect::get(&limits_js, &JsValue::from_str(key))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .map(|n| n as u32)
+            };
+            (
+                read_u32("maxStorageBuffersInVertexStage"),
+                read_u32("maxStorageBuffersInFragmentStage"),
+            )
+        })
+        .unwrap_or((None, None));
+    let mut executor = WgpuKernelExecutor::from_adapter_device_and_queue_with_stage_limits(
+        adapter,
+        device,
+        queue,
+        max_vertex_ssbos,
+        max_fragment_ssbos,
+    );
+    if let Some((surface, config)) = surface_setup {
         executor
             .attach_configured_surface(surface, config)
             .map_err(map_exec_err)?;
     }
-    let hdr = adapter.get_texture_format_features(wgpu::TextureFormat::Rgba16Float);
     let mut kernel = new_kernel(executor);
     kernel.owns_device = true;
     kernel.surface_display_p3 = surface_display_p3;
@@ -378,8 +405,16 @@ impl WasmWgpuRenderKernel {
         self.capture_resolved = enabled;
     }
 
+    pub fn supports_compute(&self) -> bool {
+        self.executor.supports_compute()
+    }
+
     pub fn supports_scene_4bgl(&self) -> bool {
         self.executor.supports_scene_4bgl()
+    }
+
+    pub fn supports_forward_extras(&self) -> bool {
+        self.executor.supports_forward_extras()
     }
 
     pub fn supports_rg11b10ufloat_renderable(&self) -> bool {
@@ -396,6 +431,30 @@ impl WasmWgpuRenderKernel {
 
     pub fn supports_indirect_first_instance(&self) -> bool {
         self.executor.supports_indirect_first_instance()
+    }
+
+    pub fn supports_cube_array_depth(&self) -> bool {
+        self.executor.supports_cube_array_depth()
+    }
+
+    pub fn supports_float16_filterable(&self) -> bool {
+        self.executor.supports_float16_filterable()
+    }
+
+    pub fn supports_r16float_renderable(&self) -> bool {
+        self.executor.supports_r16float_renderable()
+    }
+
+    pub fn supports_rg16float_renderable(&self) -> bool {
+        self.executor.supports_rg16float_renderable()
+    }
+
+    pub fn supports_rgba16float_renderable(&self) -> bool {
+        self.executor.supports_rgba16float_renderable()
+    }
+
+    pub fn supports_rgba32float_renderable(&self) -> bool {
+        self.executor.supports_rgba32float_renderable()
     }
 
     pub fn gpu_memory_bytes(&self) -> f64 {
@@ -707,6 +766,8 @@ impl WasmWgpuRenderKernel {
             limits.max_storage_buffers_per_shader_stage,
             limits.max_bind_groups,
             limits.max_vertex_attributes,
+            limits.max_color_attachments,
+            limits.max_color_attachment_bytes_per_sample,
         ]
     }
 
@@ -783,9 +844,51 @@ impl WasmWgpuRenderKernel {
             .set_scene_reflection_probes(id(pmrem_array), id(table));
     }
 
-    /// Uploads the 80-byte forward screen-shadow skylight uniform buffer.
+    /// Binds the 3 typed shadow arrays (`@binding(2)` CSM `2d-array`, `@binding(22)` Spot `2d-array`,
+    /// `@binding(23)` Point `cube-array`); id 0 restores the Reverse-Z `0.0` fallback.
+    pub fn set_scene_shadow_arrays(&mut self, csm_tex_id: u32, spot_tex_id: u32, point_tex_id: u32) {
+        let id = |value: u32| (value != 0).then_some(value);
+        self.executor
+            .set_scene_shadow_arrays(id(csm_tex_id), id(spot_tex_id), id(point_tex_id));
+    }
+
+    /// Phase-1 compatibility wrapper forwarding single CSM shadow map binding to `set_scene_shadow_arrays`.
+    pub fn set_scene_shadow_map(&mut self, tex_id: u32) {
+        self.set_scene_shadow_arrays(tex_id, 0, 0);
+    }
+
+    /// Binds the Heitz 64x64 `rgba16float` LTC LUT textures (`@binding(24)` Lambert, `@binding(25)` GGX);
+    /// id 0 restores the 1x1 identity fallback.
+    pub fn set_scene_ltc_textures(&mut self, lambert_tex_id: u32, ggx_tex_id: u32) {
+        let id = |value: u32| (value != 0).then_some(value);
+        self.executor
+            .set_scene_ltc_textures(id(lambert_tex_id), id(ggx_tex_id));
+    }
+
+    /// Binds the inline planar reflection HDR texture (`@binding(26)`) and 112-byte
+    /// `PlanarReflectionUniform` UBO (`@binding(27)`); id 0 restores disabled black fallbacks.
+    pub fn set_scene_planar_reflection(&mut self, reflection_tex_id: u32, uniform_buf_id: u32) {
+        let id = |value: u32| (value != 0).then_some(value);
+        self.executor
+            .set_scene_planar_reflection(id(reflection_tex_id), id(uniform_buf_id));
+    }
+
+    /// Uploads the 80-byte forward screen-shadow skylight uniform buffer (plus optional trailing
+    /// 112-byte `SkyShPolynomial` payload when `bytes.len() > 80`).
     pub fn set_forward_screen_skylight(&mut self, bytes: &[u8]) {
         self.executor.set_forward_screen_skylight(bytes);
+    }
+
+    /// Uploads the 112-byte L2 `SkyShPolynomial` uniform for `LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW`.
+    pub fn set_forward_screen_sky_sh(&mut self, bytes: &[u8]) {
+        self.executor.set_forward_screen_sky_sh(bytes);
+    }
+
+    /// Binds the active 2D environment prefilter texture for `LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW`;
+    /// id 0 clears the explicit override.
+    pub fn set_forward_screen_prefilter(&mut self, tex_id: u32) {
+        self.executor
+            .set_forward_screen_prefilter((tex_id != 0).then_some(tex_id));
     }
 
     /// Uploads deferred visible-surface indirection rows, previous-frame object transforms,
@@ -1136,9 +1239,13 @@ impl WasmWgpuRenderKernel {
             let _ = self.core.destroy_shader(id);
             return Err(map_exec_err(err));
         }
-        if extra.max_vertex_stream_count.is_some() {
+        let stream_selector = extra
+            .vertex_stream_mask
+            .map(|mask| SPLIT_STREAM_MASK_TAG_BIT | (mask & 0x7fff_ffff))
+            .or(extra.max_vertex_stream_count);
+        if stream_selector.is_some() {
             self.executor
-                .set_shader_max_vertex_stream_count(id, extra.max_vertex_stream_count);
+                .set_shader_max_vertex_stream_count(id, stream_selector);
         }
         if extra.prewarm_depth_only {
             self.executor.prewarm_depth_only_shader(id);

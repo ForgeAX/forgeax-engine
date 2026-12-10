@@ -7,8 +7,8 @@
 //   - Shadow-Map PCSS state tracking (`DirectionalLight.shadowFilter` pcssMedium / pcssHigh)
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import {
+  classifyOitTransparentDraw,
   type KernelAssetApi,
   type KernelError,
   type KernelOwnedAssetApi,
@@ -23,14 +23,12 @@ import {
   type LightShaftsKernelFeatureOptions,
   MAX_WATER_ADVANCED_BODIES,
   MAX_WATER_ADVANCED_WAVES,
-  OIT_VERTEX_FLOATS,
-  OIT_VERTEX_MODE_PBR_PREMUL,
-  OIT_VERTEX_MODE_PBR_STRAIGHT,
-  OIT_VERTEX_MODE_UNLIT_PREMUL,
-  OIT_VERTEX_MODE_UNLIT_STRAIGHT,
+  OIT_ACCUM_FORMAT,
   type OitCompositeKernelFeatureHandle,
   type OitCompositeKernelFeatureOptions,
+  type OitWeightFormat,
   type Result,
+  resolveOitWeightFormat,
   type StereoCompositeKernelFeatureHandle,
   type StereoCompositeKernelFeatureOptions,
   type SubsurfaceScatterKernelFeatureHandle,
@@ -52,7 +50,6 @@ import type {
   AssetHandle,
   MaterialAsset,
   MaterialRenderState,
-  MeshAsset,
   WaterBodyAsset,
   WaterZoneAsset,
 } from '@forgeax/engine-types';
@@ -72,11 +69,7 @@ import { ReflectionProbe } from '../components/reflection-probe';
 import { StereoCamera, StereoLayoutValue, stereoFrustumShift } from '../components/stereo-camera';
 import { Visibility, VisibilityStateValue } from '../components/visibility';
 import type { AtmosphereOptics } from '../environment/ground-solar';
-import {
-  classifyOitDraw,
-  type OitDrawEligibility,
-  type OitIneligibleReason,
-} from '../oit/eligibility';
+import type { OitDrawEligibility, OitIneligibleReason } from '../oit/eligibility';
 import { type CloudSyncHostAdapter, type CloudSyncStatus, EcsCloudSync } from './ecs-cloud-sync';
 import type { EcsEnvFrameBinding } from './ecs-env-sync';
 import { writePoseMatrixAt } from './ecs-extract';
@@ -174,8 +167,12 @@ export interface SubsystemsFrameContext {
   readonly envBinding: EcsEnvFrameBinding;
   /** Materials of the entities the scene source renders this frame. */
   readonly materialUse: MaterialUseIndex;
-  /** Entities `collectOitClaimedEntities` moved from the sorted pass to weighted blending. */
+  /** Entities `collectOitClaimedEntities` marked for weighted blended OIT. */
   readonly oitClaimedEntities?: ReadonlySet<EntityHandle> | undefined;
+  /** Whether the active backend can render to `r16float` (`oit-weight` format gate). */
+  readonly r16floatRenderable?: boolean | undefined;
+  /** Active HDR scene color format paired with WBOIT composite. */
+  readonly hdrFormat?: GPUTextureFormat | undefined;
   readonly renderPath?: 'forward' | 'deferred' | undefined;
   readonly subsurfaceQuality?: 'low' | 'high' | undefined;
   readonly deltaSeconds?: number | undefined;
@@ -184,6 +181,8 @@ export interface SubsystemsFrameContext {
 
 export interface SubsystemsHostAdapter extends CloudSyncHostAdapter {
   readonly outputFormat: GPUTextureFormat;
+  readonly hdrFormat?: GPUTextureFormat | undefined;
+  readonly r16floatRenderable?: boolean | undefined;
   enableWaterAdvanced(
     options?: WaterAdvancedKernelFeatureOptions,
   ): Result<WaterAdvancedKernelFeatureHandle, KernelError>;
@@ -250,6 +249,8 @@ export interface SubsystemsSyncStatus {
   readonly subsurfaceActive: boolean;
   readonly oitActive: boolean;
   readonly oitTriangleCount: number;
+  readonly oitEligibleCount: number;
+  readonly oitWeightFormat: OitWeightFormat;
   readonly oitRequestedMode: 'sorted' | 'weighted-blended';
   readonly oitAccumulatedDrawCount: number;
   readonly oitSortedDrawCount: number;
@@ -405,14 +406,6 @@ const IMPLICIT_STRAIGHT_OVER_BLEND: GPUBlendState = {
   alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
 };
 
-interface OitMaterialInfo {
-  readonly rgba: readonly [number, number, number, number];
-  readonly metallic: number;
-  readonly roughness: number;
-  readonly emissive: readonly [number, number, number];
-  readonly isUnlit: boolean;
-}
-
 const DEFAULT_STANDARD_SURFACE_MODULES = new Set([
   '',
   'forgeax::standard_surface',
@@ -453,7 +446,7 @@ function canonicalOitShaderId(
   return moduleName;
 }
 
-function readMaterialTranslucentInfo(mat: MaterialAsset): OitMaterialInfo | undefined {
+function isMaterialTranslucent(mat: MaterialAsset): boolean {
   const vals = mat.values as Record<string, unknown> | undefined;
   const passes = 'passes' in mat ? mat.passes : undefined;
   const hasBlend = passes?.some((p) => p.renderState?.blend !== undefined) === true;
@@ -461,30 +454,8 @@ function readMaterialTranslucentInfo(mat: MaterialAsset): OitMaterialInfo | unde
   const bc = vals?.baseColor as ArrayLike<number> | undefined;
   const opacity = typeof vals?.opacity === 'number' ? vals.opacity : undefined;
   const a = opacity ?? (bc !== undefined && bc.length >= 4 ? Number(bc[3]) : 1);
-  if (!hasBlend && alphaMode !== 'blend' && !(a < 0.99)) return undefined;
-  if (a <= 1e-3) return undefined;
-  const fwdPass = selectForwardPass(mat);
-  const mod = fwdPass?.program?.module;
-  const isUnlit = mod === 'forgeax::default-unlit' || mod === 'forgeax_material::unlit';
-  const metallic = typeof vals?.metallic === 'number' ? vals.metallic : 0;
-  const roughness = typeof vals?.roughness === 'number' ? vals.roughness : 0.5;
-  const em = vals?.emissive as ArrayLike<number> | undefined;
-  const emInt = typeof vals?.emissiveIntensity === 'number' ? vals.emissiveIntensity : 1;
-  return {
-    rgba: [
-      bc !== undefined ? Number(bc[0]) : 1,
-      bc !== undefined ? Number(bc[1]) : 1,
-      bc !== undefined ? Number(bc[2]) : 1,
-      Math.min(1, Math.max(0, a)),
-    ],
-    metallic: Number.isFinite(metallic) ? metallic : 0,
-    roughness: Number.isFinite(roughness) ? roughness : 0.5,
-    emissive:
-      em !== undefined && em.length >= 3
-        ? [Number(em[0]) * emInt, Number(em[1]) * emInt, Number(em[2]) * emInt]
-        : [0, 0, 0],
-    isUnlit,
-  };
+  if (!hasBlend && alphaMode !== 'blend' && !(a < 0.99)) return false;
+  return a > 1e-3;
 }
 
 function classifyMaterialAssetForOit(mat: MaterialAsset, skinned: boolean): OitDrawEligibility {
@@ -495,100 +466,29 @@ function classifyMaterialAssetForOit(mat: MaterialAsset, skinned: boolean): OitD
   const surfaceSlot = (
     pass?.program as { readonly moduleSlots?: { readonly surface?: string } } | undefined
   )?.moduleSlots?.surface;
-  return classifyOitDraw({
+  const vals = mat.values as Record<string, unknown> | undefined;
+  const transmissionVal = typeof vals?.transmission === 'number' ? vals.transmission : 0;
+  const hasTransmissionTex =
+    vals?.transmissionTexture !== undefined ||
+    (mat as { readonly textures?: Record<string, unknown> }).textures?.transmissionTexture !==
+      undefined;
+  const domain = (mat as { readonly domain?: string }).domain;
+  return classifyOitTransparentDraw({
     materialShaderId: canonicalOitShaderId(pass?.program?.module, surfaceSlot),
     skinned,
     renderState: effectiveState,
     fragmentEntry: pass?.program?.fragmentEntry,
+    transmission: Number.isFinite(transmissionVal) ? transmissionVal : 0,
+    refraction: vals?.refraction === true || hasTransmissionTex,
+    domain,
   });
 }
 
-function appendWorldTrianglesForOit(
-  mesh: MeshAsset,
-  worldMat: Float32Array,
-  info: OitMaterialInfo,
-  premultiplied: boolean,
-  out: number[],
-): void {
-  const posWin = meshAttributeWindow(mesh, 'position');
-  if (posWin === undefined || posWin.count < 3) return;
-  const normWin = meshAttributeWindow(mesh, 'normal');
-  const { data: pos, offset, stride } = posWin;
-  const indices = mesh.indices;
-  const triCount =
-    indices !== undefined ? Math.floor(indices.length / 3) : Math.floor(posWin.count / 3);
-  const m0 = Number(worldMat[0]);
-  const m1 = Number(worldMat[1]);
-  const m2 = Number(worldMat[2]);
-  const m4 = Number(worldMat[4]);
-  const m5 = Number(worldMat[5]);
-  const m6 = Number(worldMat[6]);
-  const m8 = Number(worldMat[8]);
-  const m9 = Number(worldMat[9]);
-  const m10 = Number(worldMat[10]);
-  const m12 = Number(worldMat[12]);
-  const m13 = Number(worldMat[13]);
-  const m14 = Number(worldMat[14]);
-  const mode = info.isUnlit
-    ? premultiplied
-      ? OIT_VERTEX_MODE_UNLIT_PREMUL
-      : OIT_VERTEX_MODE_UNLIT_STRAIGHT
-    : premultiplied
-      ? OIT_VERTEX_MODE_PBR_PREMUL
-      : OIT_VERTEX_MODE_PBR_STRAIGHT;
-
-  for (let t = 0; t < triCount; t++) {
-    for (let k = 0; k < 3; k++) {
-      const vi = indices !== undefined ? Number(indices[t * 3 + k]) : t * 3 + k;
-      const base = offset + vi * stride;
-      const lx = Number(pos[base]);
-      const ly = Number(pos[base + 1]);
-      const lz = Number(pos[base + 2]);
-      let nx = 0;
-      let ny = 1;
-      let nz = 0;
-      if (normWin !== undefined && vi < normWin.count) {
-        const nb = normWin.offset + vi * normWin.stride;
-        const lnx = Number(normWin.data[nb]);
-        const lny = Number(normWin.data[nb + 1]);
-        const lnz = Number(normWin.data[nb + 2]);
-        const wnx = m0 * lnx + m4 * lny + m8 * lnz;
-        const wny = m1 * lnx + m5 * lny + m9 * lnz;
-        const wnz = m2 * lnx + m6 * lny + m10 * lnz;
-        const nLen = Math.hypot(wnx, wny, wnz);
-        if (nLen > 1e-6) {
-          nx = wnx / nLen;
-          ny = wny / nLen;
-          nz = wnz / nLen;
-        }
-      }
-      out.push(
-        m0 * lx + m4 * ly + m8 * lz + m12,
-        m1 * lx + m5 * ly + m9 * lz + m13,
-        m2 * lx + m6 * ly + m10 * lz + m14,
-        info.roughness,
-        info.rgba[0],
-        info.rgba[1],
-        info.rgba[2],
-        info.rgba[3],
-        nx,
-        ny,
-        nz,
-        info.metallic,
-        info.emissive[0],
-        info.emissive[1],
-        info.emissive[2],
-        mode,
-      );
-    }
-  }
-}
-
 /**
- * Returns the set of visible translucent `MeshRenderer` entities claimed by Weighted Blended OIT
- * for the current frame so `EcsSceneSource` skips them from the standard sorted transparent pass
- * (preventing double-blending). Uses canonical `classifyOitDraw` so additive, depth-writing,
- * skinned, and custom-shader transparent draws remain in the sorted pass.
+ * Returns the set of visible translucent `MeshRenderer` entities eligible for Weighted Blended OIT
+ * for the current frame. Uses canonical `classifyOitTransparentDraw` so additive, multiplicative,
+ * transmissive, refractive, decal, depth-writing, skinned, and custom-shader transparent draws
+ * remain in the sorted transparent pass without reading or flattening mesh geometry on the CPU.
  */
 export function collectOitClaimedEntities(world: World): ReadonlySet<EntityHandle> | undefined {
   let wantOit = false;
@@ -615,7 +515,7 @@ export function collectOitClaimedEntities(world: World): ReadonlySet<EntityHandl
       const matHandle = row.get(MeshRenderer).materials[0];
       if (matHandle === undefined || Number(matHandle) === 0) return;
       const mat = readAsset<MaterialAsset>(registry, matHandle as unknown as AssetHandle);
-      if (mat === undefined || readMaterialTranslucentInfo(mat) === undefined) return;
+      if (mat === undefined || !isMaterialTranslucent(mat)) return;
       const eligibility = classifyMaterialAssetForOit(mat, row.get(Skin) !== undefined);
       if (eligibility.eligible) {
         claimed.add(row.entity);
@@ -806,6 +706,10 @@ export class EcsSubsystemsSync {
     return this.waterCameraUnderwater;
   }
 
+  get isOitActive(): boolean {
+    return this.oitEnabled;
+  }
+
   private cloudSync = new EcsCloudSync();
 
   private sssHandle: SubsurfaceScatterKernelFeatureHandle | undefined;
@@ -814,6 +718,7 @@ export class EcsSubsystemsSync {
   private oitHandle: OitCompositeKernelFeatureHandle | undefined;
   private oitEnabled = false;
   private oitTriangleCount = 0;
+  private oitWeightFormat: OitWeightFormat = 'r16float';
   private oitRequestedMode: 'sorted' | 'weighted-blended' = 'sorted';
   private oitAccumulatedDrawCount = 0;
   private oitSortedDrawCount = 0;
@@ -878,7 +783,7 @@ export class EcsSubsystemsSync {
         ctx.renderPath,
         ctx.subsurfaceQuality,
       );
-      this.syncOit(world, registry, host, ctx, sun);
+      this.syncOit(world, registry, host, ctx);
       this.syncPcss(sun);
       this.syncLightShafts(world, host, sun);
       this.msaaSampleCount = resolveCameraMsaaSampleCount(world);
@@ -1022,7 +927,7 @@ export class EcsSubsystemsSync {
     this.waterUnderwaterPost = underwater && postProcessingEnabled;
     const shouldEnable = found && postProcessingEnabled;
     if (shouldEnable && this.waterHandle === undefined) {
-      const created = host.enableWaterAdvanced({ enabled: true });
+      const created = host.enableWaterAdvanced({ enabled: true, stage: 'post' });
       if (created.ok) {
         this.waterHandle = created.value;
         this.waterEnabled = true;
@@ -1131,22 +1036,27 @@ export class EcsSubsystemsSync {
   }
 
   /**
-   * Translucent entities left in the sorted pass: every one when no camera asks for weighted
-   * blending, otherwise those with additive or special blending.
+   * Classifies translucent entities tracked in `materialUse` without reading mesh vertex data or
+   * mutating scene meshes. Under `sorted`, all translucent draws stay sorted; under
+   * `weighted-blended`, eligible draws count toward GPU `standard-oit-accumulate` while
+   * ineligible draws (additive/multiplicative/custom blend, depthWrite, transmission, refraction,
+   * decals, skinned, custom shader) stay in `standard-transparent`.
    */
-  private countSortedTranslucent(
+  private tallyMaterialUseTranslucent(
     world: World,
     registry: AssetRegistryLike,
     materialUse: MaterialUseIndex,
+    claimed: ReadonlySet<EntityHandle> | undefined,
     wantOit: boolean,
     ineligible: Record<OitIneligibleReason, number>,
-  ): number {
+  ): { readonly eligibleDraws: number; readonly sortedDraws: number } {
+    let eligibleDraws = 0;
     let sortedDraws = 0;
     for (const key of materialUse.materials()) {
       const users = materialUse.usersOfFirstSlot(key);
       if (users.size === 0) continue;
       const mat = this.readFrameMaterial(registry, key as unknown as AssetHandle);
-      if (mat === undefined || readMaterialTranslucentInfo(mat) === undefined) continue;
+      if (mat === undefined || !isMaterialTranslucent(mat)) continue;
       if (!wantOit) {
         sortedDraws += users.size;
         continue;
@@ -1158,43 +1068,39 @@ export class EcsSubsystemsSync {
         continue;
       }
       for (const entity of users) {
+        if (claimed?.has(entity) === true) continue;
         if (world.hasComponent(entity, Skin)) {
           sortedDraws += 1;
           ineligible['program-without-oit-output'] += 1;
+        } else {
+          eligibleDraws += 1;
         }
       }
     }
-    return sortedDraws;
+    return { eligibleDraws, sortedDraws };
   }
 
-  /** Weighted blending draws exactly the entities claimed away from the sorted pass. */
-  private accumulateClaimedTriangles(
+  /** Counts eligible WBOIT draws among claimed entities using material metadata only (zero CPU mesh reads). */
+  private countClaimedEligibleDraws(
     world: World,
     registry: AssetRegistryLike,
     claimed: ReadonlySet<EntityHandle> | undefined,
-    packed: number[],
+    wantOit: boolean,
   ): number {
-    if (claimed === undefined) return 0;
-    let accumulatedDraws = 0;
+    if (!wantOit || claimed === undefined || claimed.size === 0) return 0;
+    let eligibleDraws = 0;
     for (const entity of claimed) {
       const renderer = world.get(entity, MeshRenderer);
-      const filter = world.get(entity, MeshFilter);
-      const local = world.get(entity, Transform);
-      if (!renderer.ok || !filter.ok || !local.ok) continue;
+      if (!renderer.ok) continue;
       const matHandle = renderer.value.materials[0];
       if (matHandle === undefined) continue;
       const mat = this.readFrameMaterial(registry, matHandle as unknown as AssetHandle);
-      const info = mat === undefined ? undefined : readMaterialTranslucentInfo(mat);
-      const mesh = readAsset<MeshAsset>(registry, filter.value.assetHandle);
-      if (mat === undefined || info === undefined || mesh === undefined) continue;
-      const verdict = classifyMaterialAssetForOit(mat, false);
-      if (!verdict.eligible) continue;
-      accumulatedDraws += 1;
-      const global = world.get(entity, GlobalTransform);
-      writePoseMatrixAt(global.ok ? global.value : undefined, local.value, this.matScratch, 0);
-      appendWorldTrianglesForOit(mesh, this.matScratch, info, verdict.premultiplied, packed);
+      if (mat === undefined || !isMaterialTranslucent(mat)) continue;
+      if (classifyMaterialAssetForOit(mat, world.hasComponent(entity, Skin)).eligible) {
+        eligibleDraws += 1;
+      }
     }
-    return accumulatedDraws;
+    return eligibleDraws;
   }
 
   private syncOit(
@@ -1202,7 +1108,6 @@ export class EcsSubsystemsSync {
     registry: AssetRegistryLike | undefined,
     host: SubsystemsHostAdapter,
     ctx: SubsystemsFrameContext,
-    sun: ReturnType<typeof extractPrimarySun>,
   ): void {
     let wantOit = false;
     const camQ = world.query({ read: [Camera] });
@@ -1215,39 +1120,41 @@ export class EcsSubsystemsSync {
     }
     this.oitRequestedMode = wantOit ? 'weighted-blended' : 'sorted';
 
-    const packed: number[] = [];
+    const r16floatRenderable = ctx.r16floatRenderable ?? host.r16floatRenderable ?? true;
+    const hdrFormat = ctx.hdrFormat ?? host.hdrFormat ?? OIT_ACCUM_FORMAT;
+    this.oitWeightFormat = resolveOitWeightFormat(r16floatRenderable);
+
     const ineligible: Record<OitIneligibleReason, number> = {
       'blend-not-eligible': 0,
       'depth-write-enabled': 0,
       'program-without-oit-output': 0,
     };
-    let accumulatedDraws = 0;
+    let eligibleCount = 0;
     let sortedDraws = 0;
     if (registry !== undefined) {
-      sortedDraws = this.countSortedTranslucent(
+      const tallied = this.tallyMaterialUseTranslucent(
         world,
         registry,
         ctx.materialUse,
+        ctx.oitClaimedEntities,
         wantOit,
         ineligible,
       );
-      accumulatedDraws = this.accumulateClaimedTriangles(
-        world,
-        registry,
-        ctx.oitClaimedEntities,
-        packed,
-      );
+      sortedDraws = tallied.sortedDraws;
+      eligibleCount =
+        tallied.eligibleDraws +
+        this.countClaimedEligibleDraws(world, registry, ctx.oitClaimedEntities, wantOit);
     }
 
-    this.oitAccumulatedDrawCount = accumulatedDraws;
+    this.oitAccumulatedDrawCount = eligibleCount;
     this.oitSortedDrawCount = sortedDraws;
     this.oitIneligible = ineligible;
+    // Retired CPU 65k-triangle flattening: GPU `standard-oit-accumulate` renders ECS meshes directly.
+    this.oitTriangleCount = 0;
 
-    const vertexCount = Math.floor(packed.length / OIT_VERTEX_FLOATS);
-    this.oitTriangleCount = Math.floor(vertexCount / 3);
-    const active = wantOit && vertexCount >= 3;
+    const active = wantOit && eligibleCount > 0;
     if (active && this.oitHandle === undefined) {
-      const created = host.enableOit({ enabled: true });
+      const created = host.enableOit({ enabled: true, hdrFormat, r16floatRenderable });
       if (created.ok) {
         this.oitHandle = created.value;
         this.oitEnabled = true;
@@ -1255,16 +1162,11 @@ export class EcsSubsystemsSync {
     }
     if (this.oitHandle === undefined) return;
     if (active) {
-      const skyColor = ctx.skylight?.skyColor ?? [1, 1, 1];
-      const skyIntensity = ctx.skylight?.intensity ?? 0;
-      this.oitHandle.setTriangles(new Float32Array(packed), vertexCount, {
-        fog: ctx.fog,
-        exposure: ctx.camera.exposure ?? 1.0,
-        sunDirection: sun.towardSun,
-        sunColor: sun.color,
-        sunIntensity: sun.found ? sun.intensity : 0,
-        skylightColor: skyColor,
-        skylightIntensity: skyIntensity,
+      this.oitHandle.setState({
+        enabled: true,
+        eligibleCount,
+        r16floatRenderable,
+        hdrFormat,
       });
     } else {
       this.oitHandle.clear();
@@ -1558,6 +1460,8 @@ export class EcsSubsystemsSync {
       subsurfaceActive: this.sssEnabled,
       oitActive: this.oitEnabled,
       oitTriangleCount: this.oitTriangleCount,
+      oitEligibleCount: this.oitAccumulatedDrawCount,
+      oitWeightFormat: this.oitWeightFormat,
       oitRequestedMode: this.oitRequestedMode,
       oitAccumulatedDrawCount: this.oitAccumulatedDrawCount,
       oitSortedDrawCount: this.oitSortedDrawCount,
@@ -1592,6 +1496,7 @@ export class EcsSubsystemsSync {
     this.oitHandle = undefined;
     this.oitEnabled = false;
     this.oitTriangleCount = 0;
+    this.oitWeightFormat = 'r16float';
     this.oitRequestedMode = 'sorted';
     this.oitAccumulatedDrawCount = 0;
     this.oitSortedDrawCount = 0;

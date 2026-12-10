@@ -11,6 +11,7 @@ import {
   type KernelRenderFeature,
   type KernelStandardPipelineFrame,
   prefilterEnvironmentCubemapRgb32f,
+  type RenderKernelExecutionTarget,
   type Result,
   TEXTURE_FORMAT_RGBA16_FLOAT,
   type TextureId,
@@ -18,6 +19,13 @@ import {
 import type { AssetHandle, EquirectAsset } from '@forgeax/engine-types';
 import { SkyboxBackground } from '../components/skybox-background';
 import { Skylight } from '../components/skylight';
+import {
+  GPU_TEXTURE_USAGE_COPY_DST,
+  GPU_TEXTURE_USAGE_COPY_SRC,
+  GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+} from '../gpu-texture-usage';
+import { KernelPmremPrefilterRunner, pmremExtent } from '../ibl/pmrem';
 
 interface AssetSnapshotLike {
   read<T>(handle: number): { readonly ok: true; readonly value: T } | { readonly ok: false };
@@ -59,6 +67,8 @@ export interface EcsEnvFrameBinding {
 }
 
 export interface EcsEnvFeatureHostAdapter {
+  readonly kernel?: RenderKernelExecutionTarget | undefined;
+  readonly rgba16floatRenderable?: boolean | undefined;
   installKernelFeature(
     feature: KernelRenderFeature<KernelStandardPipelineFrame>,
   ): Result<void, KernelError>;
@@ -66,7 +76,13 @@ export interface EcsEnvFeatureHostAdapter {
 }
 
 const FEATURE_CUBEMAP_SKYBOX = 'kernel.cubemap-skybox';
-const GPU_TEX_USAGE_SAMPLE_COPY_DST = 0x04 | 0x02;
+const GPU_TEX_USAGE_SAMPLE_COPY_DST =
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEXTURE_USAGE_COPY_DST;
+const GPU_TEX_USAGE_PMREM_ATLAS =
+  GPU_TEXTURE_USAGE_RENDER_ATTACHMENT |
+  GPU_TEXTURE_USAGE_TEXTURE_BINDING |
+  GPU_TEXTURE_USAGE_COPY_SRC |
+  GPU_TEXTURE_USAGE_COPY_DST;
 
 function getWorldAssetRegistry(world: World): AssetRegistryLike | undefined {
   const candidate = (world as { readonly assets?: unknown }).assets;
@@ -262,32 +278,329 @@ function samplePmremCubeLevel(
   }
 }
 
-function buildCubeUvPrefilterAndSkySh(
+const PROG_PMREM_SIZE = 16;
+const PROG_PMREM_DIRS = 6 * PROG_PMREM_SIZE * PROG_PMREM_SIZE;
+const PROG_PMREM_SAMPLES = 32;
+
+interface ProgressivePmremTables {
+  readonly basis: Float32Array;
+  readonly localH: Float32Array;
+}
+
+let cachedProgTables: ProgressivePmremTables | undefined;
+
+function radicalInverseVdC(bitsIn: number): number {
+  let b = ((bitsIn << 16) | (bitsIn >>> 16)) >>> 0;
+  b = (((b & 0x55555555) << 1) | ((b & 0xaaaaaaaa) >>> 1)) >>> 0;
+  b = (((b & 0x33333333) << 2) | ((b & 0xcccccccc) >>> 2)) >>> 0;
+  b = (((b & 0x0f0f0f0f) << 4) | ((b & 0xf0f0f0f0) >>> 4)) >>> 0;
+  b = (((b & 0x00ff00ff) << 8) | ((b & 0xff00ff00) >>> 8)) >>> 0;
+  return b * (1 / 0x1_0000_0000);
+}
+
+function getProgressivePmremTables(): ProgressivePmremTables {
+  if (cachedProgTables !== undefined) return cachedProgTables;
+  const basis = new Float32Array(PROG_PMREM_DIRS * 9);
+  const dTmp = new Float64Array(3);
+  for (let f = 0; f < 6; f++) {
+    for (let y = 0; y < PROG_PMREM_SIZE; y++) {
+      const v = ((y + 0.5) * 2) / PROG_PMREM_SIZE - 1;
+      for (let x = 0; x < PROG_PMREM_SIZE; x++) {
+        const u = ((x + 0.5) * 2) / PROG_PMREM_SIZE - 1;
+        writeFaceDir(f, u, v, dTmp);
+        const len = Math.hypot(dTmp[0] as number, dTmp[1] as number, dTmp[2] as number) || 1;
+        const nx = (dTmp[0] as number) / len;
+        const ny = (dTmp[1] as number) / len;
+        const nz = (dTmp[2] as number) / len;
+        const upX = Math.abs(nz) < 0.999 ? 0 : 1;
+        const upZ = Math.abs(nz) < 0.999 ? 1 : 0;
+        let tx = -upZ * ny;
+        let ty = upZ * nx - upX * nz;
+        let tz = upX * ny;
+        const tl = Math.hypot(tx, ty, tz) || 1;
+        tx /= tl;
+        ty /= tl;
+        tz /= tl;
+        const idx = ((f * PROG_PMREM_SIZE + y) * PROG_PMREM_SIZE + x) * 9;
+        basis[idx] = nx;
+        basis[idx + 1] = ny;
+        basis[idx + 2] = nz;
+        basis[idx + 3] = tx;
+        basis[idx + 4] = ty;
+        basis[idx + 5] = tz;
+        basis[idx + 6] = ny * tz - nz * ty;
+        basis[idx + 7] = nz * tx - nx * tz;
+        basis[idx + 8] = nx * ty - ny * tx;
+      }
+    }
+  }
+  const localH = new Float32Array(8 * PROG_PMREM_SAMPLES * 3);
+  for (let level = 1; level <= 8; level++) {
+    const t = level / 8.0;
+    const prev = (level - 1) / 8.0;
+    const rough = Math.sqrt(t * t - prev * prev) * t * 1.25;
+    const a2 = rough ** 4;
+    for (let i = 0; i < PROG_PMREM_SAMPLES; i++) {
+      const xix = radicalInverseVdC(i);
+      const xiy = i / PROG_PMREM_SAMPLES;
+      const phi = 2 * Math.PI * xix;
+      const cosT = Math.sqrt((1 - xiy) / (1 + (a2 - 1) * xiy));
+      const sinT = Math.sqrt(Math.max(0, 1 - cosT * cosT));
+      const idx = ((level - 1) * PROG_PMREM_SAMPLES + i) * 3;
+      localH[idx] = Math.cos(phi) * sinT;
+      localH[idx + 1] = Math.sin(phi) * sinT;
+      localH[idx + 2] = cosT;
+    }
+  }
+  cachedProgTables = { basis, localH };
+  return cachedProgTables;
+}
+
+function sampleFloatCubeDir(
+  cubeRgb: Float32Array,
+  size: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  out: Float64Array,
+): void {
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  const az = Math.abs(dz);
+  let face = 0;
+  let sc = 0;
+  let tc = 0;
+  let ma = 1;
+  if (ax >= ay && ax >= az) {
+    ma = ax || 1e-8;
+    face = dx > 0 ? 0 : 1;
+    sc = dx > 0 ? -dz : dz;
+    tc = -dy;
+  } else if (ay >= ax && ay >= az) {
+    ma = ay || 1e-8;
+    face = dy > 0 ? 2 : 3;
+    sc = dx;
+    tc = dy > 0 ? dz : -dz;
+  } else {
+    ma = az || 1e-8;
+    face = dz > 0 ? 4 : 5;
+    sc = dz > 0 ? dx : -dx;
+    tc = -dy;
+  }
+  const fx = Math.max(0, Math.min(size - 1, 0.5 * (sc / ma + 1) * size - 0.5));
+  const fy = Math.max(0, Math.min(size - 1, 0.5 * (tc / ma + 1) * size - 0.5));
+  const x0 = fx | 0;
+  const y0 = fy | 0;
+  const x1 = x0 + 1 < size ? x0 + 1 : x0;
+  const y1 = y0 + 1 < size ? y0 + 1 : y0;
+  const wx = fx - x0;
+  const wy = fy - y0;
+  const fb = face * size * size * 3;
+  const i00 = fb + (y0 * size + x0) * 3;
+  const i10 = fb + (y0 * size + x1) * 3;
+  const i01 = fb + (y1 * size + x0) * 3;
+  const i11 = fb + (y1 * size + x1) * 3;
+  const w00 = (1 - wx) * (1 - wy);
+  const w10 = wx * (1 - wy);
+  const w01 = (1 - wx) * wy;
+  const w11 = wx * wy;
+  for (let c = 0; c < 3; c++) {
+    out[c] =
+      (cubeRgb[i00 + c] as number) * w00 +
+      (cubeRgb[i10 + c] as number) * w10 +
+      (cubeRgb[i01 + c] as number) * w01 +
+      (cubeRgb[i11 + c] as number) * w11;
+  }
+}
+
+function convolveProgressivePmremStep(
+  src: Float32Array,
+  dst: Float32Array,
+  tables: ProgressivePmremTables,
+  level: number,
+): void {
+  const { basis, localH } = tables;
+  const hOff = (level - 1) * PROG_PMREM_SAMPLES * 3;
+  const sTmp = new Float64Array(3);
+  for (let d = 0; d < PROG_PMREM_DIRS; d++) {
+    const bOff = d * 9;
+    const nx = basis[bOff] as number;
+    const ny = basis[bOff + 1] as number;
+    const nz = basis[bOff + 2] as number;
+    const tx = basis[bOff + 3] as number;
+    const ty = basis[bOff + 4] as number;
+    const tz = basis[bOff + 5] as number;
+    const bx = basis[bOff + 6] as number;
+    const by = basis[bOff + 7] as number;
+    const bz = basis[bOff + 8] as number;
+    let sr = 0;
+    let sg = 0;
+    let sb = 0;
+    let sw = 0;
+    for (let i = 0; i < PROG_PMREM_SAMPLES; i++) {
+      const hi = hOff + i * 3;
+      const hlx = localH[hi] as number;
+      const hly = localH[hi + 1] as number;
+      const hlz = localH[hi + 2] as number;
+      const hx = tx * hlx + bx * hly + nx * hlz;
+      const hy = ty * hlx + by * hly + ny * hlz;
+      const hz = tz * hlx + bz * hly + nz * hlz;
+      const ndoth = nx * hx + ny * hy + nz * hz;
+      const lx = 2 * ndoth * hx - nx;
+      const ly = 2 * ndoth * hy - ny;
+      const lz = 2 * ndoth * hz - nz;
+      const ndotl = nx * lx + ny * ly + nz * lz;
+      if (ndotl > 0) {
+        sampleFloatCubeDir(src, PROG_PMREM_SIZE, lx, ly, lz, sTmp);
+        sr += (sTmp[0] as number) * ndotl;
+        sg += (sTmp[1] as number) * ndotl;
+        sb += (sTmp[2] as number) * ndotl;
+        sw += ndotl;
+      }
+    }
+    const invW = sw > 0 ? 1 / sw : 0;
+    dst[d * 3] = sr * invW;
+    dst[d * 3 + 1] = sg * invW;
+    dst[d * 3 + 2] = sb * invW;
+  }
+}
+
+function pmremRoughnessToCubeUvLevel(roughness: number): number {
+  let mip: number;
+  if (roughness >= 0.8) mip = (1.0 - roughness) * 5.0 - 2.0;
+  else if (roughness >= 0.4) mip = (0.8 - roughness) * 7.5 - 1.0;
+  else if (roughness >= 0.305) mip = (0.4 - roughness) / 0.095 + 2.0;
+  else if (roughness >= 0.21) mip = (0.305 - roughness) / 0.095 + 3.0;
+  else mip = -2.0 * Math.log2(Math.max(1.16 * roughness, 1e-6));
+  return 6.0 - Math.max(-2.0, Math.min(6.0, mip));
+}
+
+function writeProgressiveLevelIntoCubemapMip(
+  outU16: Uint16Array,
+  mipOffset: number,
+  mSize: number,
+  l0: Float32Array,
+  l1: Float32Array,
+  lf: number,
+): void {
+  const dTmp = new Float64Array(3);
+  const s0 = new Float64Array(3);
+  const s1 = new Float64Array(3);
+  const invSize = 2 / mSize;
+  for (let f = 0; f < 6; f++) {
+    const faceBase = mipOffset + f * mSize * mSize * 4;
+    for (let y = 0; y < mSize; y++) {
+      const v = (y + 0.5) * invSize - 1;
+      for (let x = 0; x < mSize; x++) {
+        writeFaceDir(f, (x + 0.5) * invSize - 1, v, dTmp);
+        sampleFloatCubeDir(
+          l0,
+          PROG_PMREM_SIZE,
+          dTmp[0] as number,
+          dTmp[1] as number,
+          dTmp[2] as number,
+          s0,
+        );
+        if (lf > 1e-4) {
+          sampleFloatCubeDir(
+            l1,
+            PROG_PMREM_SIZE,
+            dTmp[0] as number,
+            dTmp[1] as number,
+            dTmp[2] as number,
+            s1,
+          );
+          s0[0] = (s0[0] as number) * (1 - lf) + (s1[0] as number) * lf;
+          s0[1] = (s0[1] as number) * (1 - lf) + (s1[1] as number) * lf;
+          s0[2] = (s0[2] as number) * (1 - lf) + (s1[2] as number) * lf;
+        }
+        const di = faceBase + (y * mSize + x) * 4;
+        outU16[di] = float32ToHalf(s0[0] as number);
+        outU16[di + 1] = float32ToHalf(s0[1] as number);
+        outU16[di + 2] = float32ToHalf(s0[2] as number);
+        outU16[di + 3] = 0x3c00;
+      }
+    }
+  }
+}
+
+function alignCubemapSpecularMipsToProgressivePmrem(
+  baseCubeRgb: Float32Array,
+  baseSize: number,
   pmremData: Uint8Array,
   faceSize: number,
   mipCount: number,
-): {
-  readonly width: number;
-  readonly height: number;
-  readonly prefilter2dBytes: Uint8Array;
-  readonly skySh: Float32Array;
-} {
+): void {
+  const specMaxMip = Math.max(0, mipCount - 2);
+  if (specMaxMip < 2) return;
+  const tables = getProgressivePmremTables();
+  const levels = Array.from({ length: 9 }, () => new Float32Array(PROG_PMREM_DIRS * 3));
+  const sTmp = new Float64Array(3);
+  const l0 = levels[0] as Float32Array;
+  for (let d = 0; d < PROG_PMREM_DIRS; d++) {
+    const bOff = d * 9;
+    sampleFloatCubeDir(
+      baseCubeRgb,
+      baseSize,
+      tables.basis[bOff] as number,
+      tables.basis[bOff + 1] as number,
+      tables.basis[bOff + 2] as number,
+      sTmp,
+    );
+    l0[d * 3] = sTmp[0] as number;
+    l0[d * 3 + 1] = sTmp[1] as number;
+    l0[d * 3 + 2] = sTmp[2] as number;
+  }
+  for (let level = 1; level <= 8; level++) {
+    convolveProgressivePmremStep(
+      levels[level - 1] as Float32Array,
+      levels[level] as Float32Array,
+      tables,
+      level,
+    );
+  }
   const u16 = new Uint16Array(pmremData.buffer, pmremData.byteOffset, pmremData.byteLength >>> 1);
-  const mipSizes: number[] = [];
-  const mipOffsets: number[] = [];
-  let off = 0;
+  let mipOffset = 0;
+  for (let m = 0; m <= specMaxMip; m++) {
+    const mSize = Math.max(1, faceSize >> m);
+    if (m >= 2) {
+      const t = m / specMaxMip;
+      const r = t >= 1 ? 1 : (1.7 - Math.sqrt(Math.max(2.89 - 2.8 * t, 0))) / 1.4;
+      const lvl = pmremRoughnessToCubeUvLevel(r);
+      const li0 = Math.max(0, Math.min(8, Math.floor(lvl)));
+      const li1 = Math.min(8, li0 + 1);
+      writeProgressiveLevelIntoCubemapMip(
+        u16,
+        mipOffset,
+        mSize,
+        levels[li0] as Float32Array,
+        levels[li1] as Float32Array,
+        lvl - li0,
+      );
+    }
+    mipOffset += 6 * mSize * mSize * 4;
+  }
+}
+
+function computeSkyShFromPmremCube(
+  pmremData: Uint8Array,
+  faceSize: number,
+  mipCount: number,
+): Float32Array {
+  const u16 = new Uint16Array(pmremData.buffer, pmremData.byteOffset, pmremData.byteLength >>> 1);
+  let irrOffset = 0;
+  const irrMip = Math.max(0, mipCount - 1);
+  let irrSize = Math.max(1, faceSize >> irrMip);
   for (let m = 0; m < mipCount; m++) {
     const s = Math.max(1, faceSize >> m);
-    mipSizes.push(s);
-    mipOffsets.push(off);
-    off += 6 * s * s * 4;
+    if (m === irrMip) {
+      irrSize = s;
+      break;
+    }
+    irrOffset += 6 * s * s * 4;
   }
-  const specMaxMip = Math.max(0, mipCount - 2);
-  const irrMip = Math.max(0, mipCount - 1);
 
-  // 1) Project cosine-irradiance cubemap (mip = irrMip) onto L2 SkyShPolynomial (28 floats).
-  const irrSize = mipSizes[irrMip] ?? 1;
-  const irrOffset = mipOffsets[irrMip] ?? 0;
+  // Project cosine-irradiance cubemap (mip = irrMip) onto L2 SkyShPolynomial (28 floats).
   const shL = new Float64Array(9 * 3);
   const c0 = 0.28209479177387814;
   const c1 = 0.4886025119029199;
@@ -359,12 +672,34 @@ function buildCubeUvPrefilterAndSkySh(
     skySh[(3 + ch) * 4 + 3] = c2 * l7;
     skySh[24 + ch] = c4 * l8;
   }
+  return skySh;
+}
 
-  // 2) Pack 2D CubeUV PMREM atlas (baseSize = 64 -> width = 384, height = 256) matching ibl-pmrem.wgsl.
+function buildCpuCubeUvPrefilter2d(
+  pmremData: Uint8Array,
+  faceSize: number,
+  mipCount: number,
+): {
+  readonly width: number;
+  readonly height: number;
+  readonly prefilter2dBytes: Uint8Array;
+} {
+  const u16 = new Uint16Array(pmremData.buffer, pmremData.byteOffset, pmremData.byteLength >>> 1);
+  const mipSizes: number[] = [];
+  const mipOffsets: number[] = [];
+  let off = 0;
+  for (let m = 0; m < mipCount; m++) {
+    const s = Math.max(1, faceSize >> m);
+    mipSizes.push(s);
+    mipOffsets.push(off);
+    off += 6 * s * s * 4;
+  }
+  const specMaxMip = Math.max(0, mipCount - 2);
+
+  // Pack 2D CubeUV PMREM atlas (`width = 3 * max(baseSize, 112)`, `height = 4 * baseSize`) matching ibl-pmrem.wgsl.
   const baseSize = 64;
   const maxCubeUvMip = 6;
-  const width = 384;
-  const height = 4 * baseSize; // 256
+  const { width, height } = pmremExtent(baseSize);
   const atlasU16 = new Uint16Array(width * height * 4);
   const s0 = new Float64Array(3);
   const s1 = new Float64Array(3);
@@ -442,7 +777,6 @@ function buildCubeUvPrefilterAndSkySh(
     width,
     height,
     prefilter2dBytes: new Uint8Array(atlasU16.buffer, atlasU16.byteOffset, atlasU16.byteLength),
-    skySh,
   };
 }
 
@@ -493,6 +827,7 @@ function projectEquirectToCubemapRgb32f(
  */
 export class EcsEnvSync {
   private readonly cubes = new Map<number, CachedEnvCube>();
+  private gpuPmremRunner: KernelPmremPrefilterRunner | undefined;
   private skyboxFeatureInstalled = false;
   private skyboxFeatureEnabled = false;
 
@@ -502,7 +837,7 @@ export class EcsEnvSync {
     host: EcsEnvFeatureHostAdapter,
   ): EcsEnvFrameBinding {
     const registry = getWorldAssetRegistry(world);
-    const skylightEnv = this.syncSkylightEquirect(world, registry, assets);
+    const skylightEnv = this.syncSkylightEquirect(world, registry, assets, host);
     const skyboxBg = this.syncSkyboxBackground(world, registry, assets, host);
     return skyboxBg === undefined ? skylightEnv : { ...skylightEnv, ...skyboxBg };
   }
@@ -511,6 +846,7 @@ export class EcsEnvSync {
     world: World,
     registry: AssetRegistryLike | undefined,
     assets: KernelAssetApi & KernelOwnedAssetApi,
+    host: EcsEnvFeatureHostAdapter,
   ): EcsEnvFrameBinding {
     if (registry === undefined) return {};
     let handleVal = 0;
@@ -533,7 +869,12 @@ export class EcsEnvSync {
       });
     }
     if (handleVal <= 0) return {};
-    const cube = this.ensureEquirectCube(registry, assets, handleVal as unknown as AssetHandle);
+    const cube = this.ensureEquirectCube(
+      registry,
+      assets,
+      host,
+      handleVal as unknown as AssetHandle,
+    );
     if (cube === undefined) return {};
     return {
       envCubeTextureId: cube.textureId,
@@ -570,7 +911,7 @@ export class EcsEnvSync {
     }
     const cube =
       handleVal > 0 && registry !== undefined
-        ? this.ensureEquirectCube(registry, assets, handleVal as unknown as AssetHandle)
+        ? this.ensureEquirectCube(registry, assets, host, handleVal as unknown as AssetHandle)
         : undefined;
     if (this.skyboxFeatureInstalled && this.skyboxFeatureEnabled) {
       host.setFeatureEnabled(FEATURE_CUBEMAP_SKYBOX, false);
@@ -602,9 +943,62 @@ export class EcsEnvSync {
     };
   }
 
+  private buildGpuPrefilter2dAtlas(
+    assets: KernelAssetApi & KernelOwnedAssetApi,
+    host: EcsEnvFeatureHostAdapter,
+    rawCubeTextureId: TextureId,
+    cubeSize: number,
+    key: number,
+  ): TextureId | undefined {
+    if (host.kernel === undefined || host.rgba16floatRenderable === false) return undefined;
+    if (this.gpuPmremRunner === undefined) {
+      this.gpuPmremRunner = new KernelPmremPrefilterRunner(
+        host.kernel,
+        assets,
+        'rgba16float',
+        'ecs.env-pmrem.gpu',
+      );
+    }
+    if (!this.gpuPmremRunner.ready) return undefined;
+    const ext = pmremExtent(cubeSize);
+    const atlasRes = assets.createTexture({
+      width: ext.width,
+      height: ext.height,
+      format: TEXTURE_FORMAT_RGBA16_FLOAT,
+      usage: GPU_TEX_USAGE_PMREM_ATLAS,
+      label: `ecs.env-pmrem-2d.gpu.${key}`,
+    });
+    if (!atlasRes.ok) return undefined;
+    const prevRes = assets.createTexture({
+      width: ext.width,
+      height: ext.height,
+      format: TEXTURE_FORMAT_RGBA16_FLOAT,
+      usage: GPU_TEX_USAGE_SAMPLE_COPY_DST,
+      label: `ecs.env-prefilter-prev.${key}`,
+    });
+    if (!prevRes.ok) {
+      assets.destroyTexture(atlasRes.value);
+      return undefined;
+    }
+    const run = this.gpuPmremRunner.runImmediate({
+      rawCubeTextureId,
+      targetTextureId: atlasRes.value,
+      previousLevelsTextureId: prevRes.value,
+      cubeSize,
+      sourceIsCameraCube: false,
+    });
+    assets.destroyTexture(prevRes.value);
+    if (run.status !== 'complete') {
+      assets.destroyTexture(atlasRes.value);
+      return undefined;
+    }
+    return atlasRes.value;
+  }
+
   private ensureEquirectCube(
     registry: AssetRegistryLike,
     assets: KernelAssetApi & KernelOwnedAssetApi,
+    host: EcsEnvFeatureHostAdapter,
     handle: AssetHandle,
   ): CachedEnvCube | undefined {
     const key = Number(handle);
@@ -623,6 +1017,15 @@ export class EcsEnvSync {
     const faceSize = isFloat ? 128 : 64;
     const baseCube = projectEquirectToCubemapRgb32f(srcRgb, eq.width, eq.height, faceSize);
     const pmrem = prefilterEnvironmentCubemapRgb32f(baseCube, faceSize);
+    if (host.kernel !== undefined && host.rgba16floatRenderable !== false) {
+      alignCubemapSpecularMipsToProgressivePmrem(
+        baseCube,
+        faceSize,
+        pmrem.data,
+        pmrem.faceSize,
+        pmrem.mipCount,
+      );
+    }
     const texRes = assets.createTexture(
       {
         width: pmrem.faceSize,
@@ -631,22 +1034,30 @@ export class EcsEnvSync {
         usage: GPU_TEX_USAGE_SAMPLE_COPY_DST,
         mipLevelCount: pmrem.mipCount,
         arrayLayerCount: 6,
+        textureBindingViewDimension: 'cube',
         label: `ecs.env-pmrem.${key}`,
       },
       pmrem.data,
     );
     if (!texRes.ok) return existing;
-    const derived = buildCubeUvPrefilterAndSkySh(pmrem.data, pmrem.faceSize, pmrem.mipCount);
-    const pf2dRes = assets.createTexture(
-      {
-        width: derived.width,
-        height: derived.height,
-        format: TEXTURE_FORMAT_RGBA16_FLOAT,
-        usage: GPU_TEX_USAGE_SAMPLE_COPY_DST,
-        label: `ecs.env-pmrem-2d.${key}`,
-      },
-      derived.prefilter2dBytes,
-    );
+    const skySh = computeSkyShFromPmremCube(pmrem.data, pmrem.faceSize, pmrem.mipCount);
+    const gpuAtlasId = this.buildGpuPrefilter2dAtlas(assets, host, texRes.value, 64, key);
+    const pf2dTextureId =
+      gpuAtlasId ??
+      (() => {
+        const cpuAtlas = buildCpuCubeUvPrefilter2d(pmrem.data, pmrem.faceSize, pmrem.mipCount);
+        const pf2dRes = assets.createTexture(
+          {
+            width: cpuAtlas.width,
+            height: cpuAtlas.height,
+            format: TEXTURE_FORMAT_RGBA16_FLOAT,
+            usage: GPU_TEX_USAGE_SAMPLE_COPY_DST,
+            label: `ecs.env-pmrem-2d.${key}`,
+          },
+          cpuAtlas.prefilter2dBytes,
+        );
+        return pf2dRes.ok ? pf2dRes.value : undefined;
+      })();
     if (existing !== undefined) {
       assets.destroyTexture(existing.textureId);
       if (existing.prefilter2dTextureId !== undefined) {
@@ -656,8 +1067,8 @@ export class EcsEnvSync {
     const entry: CachedEnvCube = {
       revision: revRes.value,
       textureId: texRes.value,
-      prefilter2dTextureId: pf2dRes.ok ? pf2dRes.value : undefined,
-      skySh: derived.skySh,
+      prefilter2dTextureId: pf2dTextureId,
+      skySh,
       mipCount: pmrem.mipCount,
       faceSize: pmrem.faceSize,
     };
@@ -666,6 +1077,8 @@ export class EcsEnvSync {
   }
 
   dispose(assets: KernelAssetApi & KernelOwnedAssetApi): void {
+    this.gpuPmremRunner?.dispose();
+    this.gpuPmremRunner = undefined;
     for (const entry of this.cubes.values()) {
       assets.destroyTexture(entry.textureId);
       if (entry.prefilter2dTextureId !== undefined) {

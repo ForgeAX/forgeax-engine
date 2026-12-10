@@ -201,7 +201,15 @@ export interface NativeAddonHandle {
   updateMaterialParams?(id: number, paramBytes: Uint8Array): void;
   destroyMaterial(id: number): void;
   setSkinJoints?(slotOffset: number, jointMatrices: Float32Array): void;
+  uploadVisibleSurfaceData?(
+    visibleSurfaceRows: Uint32Array,
+    prevObjectsBytes: Uint8Array,
+    temporalViewBytes: Uint8Array,
+  ): void;
+  supportsCompute?(): boolean;
   supportsScene4Bgl?(): boolean;
+  supportsForwardExtras?(): boolean;
+  supportsExtendedLighting?(): boolean;
   commitSceneDelta(bytes: Uint8Array): number;
   beginFrame(frameId: number, width: number, height: number): void;
   cull(
@@ -784,7 +792,10 @@ export interface NativeOffscreenCanvasTarget {
 export class NativeRenderKernel {
   readonly backendKind: KernelBackendKind = 'rust-wgpu-native';
   readonly mode = 'native' as const;
+  readonly supportsCompute: boolean;
   readonly supportsScene4Bgl: boolean;
+  readonly supportsForwardExtras: boolean;
+  readonly supportsExtendedLighting: boolean;
   private sceneAccelSupported: boolean;
   readonly version: string;
   readonly assets: NativeKernelAssetApi;
@@ -813,12 +824,16 @@ export class NativeRenderKernel {
         window !== undefined ? JSON.stringify(window) : null,
       );
     this.supportsScene4Bgl = this.handle.supportsScene4Bgl?.() ?? true;
+    this.supportsCompute = this.handle.supportsCompute?.() ?? this.supportsScene4Bgl;
+    this.supportsForwardExtras = this.handle.supportsForwardExtras?.() ?? this.supportsScene4Bgl;
+    this.supportsExtendedLighting = this.handle.supportsExtendedLighting?.() ?? false;
     this.sceneAccelSupported = this.readNativeSceneAccelSupport();
     const updateMeshVertices = this.handle.updateMeshVertices?.bind(this.handle);
     const updateMeshIndices = this.handle.updateMeshIndices?.bind(this.handle);
     const updateMeshSubmeshes = this.handle.updateMeshSubmeshes?.bind(this.handle);
     const updateMaterialParams = this.handle.updateMaterialParams?.bind(this.handle);
     const setSkinJoints = this.handle.setSkinJoints?.bind(this.handle);
+    const uploadVisibleSurfaceData = this.handle.uploadVisibleSurfaceData?.bind(this.handle);
     this.assets = {
       supportsSplitVertexStreams: false,
       createMesh: (desc, vertexBytes, indexBytes) => {
@@ -900,11 +915,17 @@ export class NativeRenderKernel {
           () => this.handle.createSampler(JSON.stringify(desc)) as SamplerId,
         ),
       destroySampler: (id) => this.wrap('destroySampler', () => this.handle.destroySampler(id)),
-      registerShaderProgram: (desc) =>
-        this.wrap(
+      registerShaderProgram: (desc) => {
+        const noColorTargets =
+          (desc.colorFormats !== undefined || desc.colorTargets !== undefined) &&
+          (desc.colorFormats?.length ?? 0) === 0 &&
+          (desc.colorTargets?.length ?? 0) === 0;
+        const payload = noColorTargets ? { ...desc, noColorTargets: true } : desc;
+        return this.wrap(
           'registerShaderProgram',
-          () => this.handle.registerShaderProgram(JSON.stringify(desc)) as ShaderProgramId,
-        ),
+          () => this.handle.registerShaderProgram(JSON.stringify(payload)) as ShaderProgramId,
+        );
+      },
       destroyShaderProgram: (id) =>
         this.wrap('destroyShaderProgram', () => this.handle.destroyShaderProgram(id)),
       createMaterial: (desc, initialParamBytes) =>
@@ -924,6 +945,17 @@ export class NativeRenderKernel {
         : {
             setSkinJoints: (slotOffset: number, jointMatrices: Float32Array) =>
               this.wrap('setSkinJoints', () => setSkinJoints(slotOffset, jointMatrices)),
+          }),
+      ...(uploadVisibleSurfaceData === undefined
+        ? {}
+        : {
+            uploadVisibleSurfaceData: (
+              visibleSurfaceRows: Uint32Array,
+              prevObjectsBytes: Uint8Array,
+              temporalViewBytes: Uint8Array,
+            ) => {
+              uploadVisibleSurfaceData(visibleSurfaceRows, prevObjectsBytes, temporalViewBytes);
+            },
           }),
     };
   }

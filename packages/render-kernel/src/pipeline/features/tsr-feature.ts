@@ -1,3 +1,4 @@
+import { getRegisteredSceneVelocitySource } from './scene-velocity-feature';
 // UE 5.8.1 15-Pass Temporal Super Resolution (TSR) KernelRenderFeature for
 // `@forgeax/engine-render-kernel`. Consumes the single-authority WGSL stages
 // directly from `@forgeax/engine-shader`:
@@ -59,12 +60,13 @@ import {
   TEXTURE_FORMAT_RGBA8_UNORM,
   TEXTURE_FORMAT_RGBA16_FLOAT,
 } from '../../dynamic-texture.js';
-import { type KernelError, ok, type Result } from '../../errors.js';
+import { type KernelError, kernelErr, ok, type Result } from '../../errors.js';
 import { TemporalHistoryPool, type TemporalHistorySlot } from '../../graph/temporal-history.js';
 import type {
   KernelGraphBufferHandle,
   KernelGraphTextureHandle,
   KernelGraphTextureRef,
+  KernelPipelineTargets,
   KernelRenderFeature,
   KernelRenderFeatureStage,
 } from '../../graph/types.js';
@@ -83,9 +85,69 @@ import {
   SCENE_VELOCITY_EXTRA_KEY,
   SCENE_VELOCITY_VIEW_BYTES,
 } from './scene-velocity-feature.js';
-import type { TaaSceneVelocitySource } from './taa-feature.js';
+import {
+  commitTemporalViewHistory,
+  createTemporalViewHistorySnapshot,
+  deriveTemporalViewEvaluationInput,
+  evaluateTemporalViewResetReason,
+  type TaaSceneVelocitySource,
+  type TemporalViewEvaluationInput,
+  type TemporalViewHistorySnapshot,
+  type TemporalViewResetReason,
+} from './taa-feature.js';
 
-export const TSR_OPAQUE_GUIDE_EXTRA_KEY = 'tsrOpaqueGuide';
+const TSR_OPAQUE_GUIDE_EXTRA_SLOT = 'tsrOpaqueGuide';
+
+export { TSR_OPAQUE_GUIDE_EXTRA_SLOT as TSR_OPAQUE_GUIDE_EXTRA_KEY };
+export const TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE = 32;
+const AUTO_EXPOSURE_CANDIDATE_SLOT = 'auto-exposure-candidate';
+
+export interface TsrRasterCapabilityInput {
+  readonly rgba16floatRenderable?: boolean | undefined;
+  readonly maxColorAttachments?: number | undefined;
+  readonly maxColorAttachmentBytesPerSample?: number | undefined;
+}
+
+export interface TsrCapabilityInput extends TsrRasterCapabilityInput {
+  readonly compute?: boolean | undefined;
+  readonly storageTexture?: boolean | undefined;
+}
+
+/** True when the device supports compute + storage-texture TSR. */
+export function usesTsrCompute(caps: {
+  readonly compute?: boolean | undefined;
+  readonly storageTexture?: boolean | undefined;
+}): boolean {
+  return caps.compute === true && caps.storageTexture === true;
+}
+
+/** Authoritative raster capability pre-check (`9f09ae2490~1:tsr/capabilities.ts`). */
+export function supportsTsrRaster(caps: TsrRasterCapabilityInput): boolean {
+  return (
+    caps.rgba16floatRenderable === true &&
+    (caps.maxColorAttachments ?? 0) >= 4 &&
+    (caps.maxColorAttachmentBytesPerSample ?? TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE) >=
+      TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE
+  );
+}
+
+/** True when the device supports either compute TSR or raster fallback TSR. */
+export function supportsTsrCapabilities(caps: TsrCapabilityInput): boolean {
+  return usesTsrCompute(caps) || supportsTsrRaster(caps);
+}
+
+/**
+ * Automatic view material texture mip bias (`9f09ae2490~1:temporal/view.ts:53-58`,
+ * UE 5.8.1 SceneVisibility.cpp:5336-5351 with Offset=-0.3, Min=-2, Quantization=1024):
+ * `-0.296875` at 100%, `-1.296875` at 50% DRS.
+ */
+export function temporalMaterialTextureMipBias(renderScale: number): number {
+  const resolutionFraction = Math.max(1e-4, renderScale);
+  const bias = -Math.max(-Math.log2(resolutionFraction), 0) - 0.3;
+  const clamped = Math.min(Math.max(Math.max(bias, -2), -4), 4);
+  const step = 8 / 1024;
+  return Math.ceil(clamped / step) * step;
+}
 
 const FIRST_PRIMES = [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61] as const;
 
@@ -102,10 +164,8 @@ const RESURRECTION_SLOT_USAGE = 0x01 | 0x02 | 0x04;
 const GPU_BUF_COPY_SRC = 0x04;
 const GPU_BUF_COPY_DST = 0x08;
 const GPU_BUF_UNIFORM = 0x40;
-const GPU_BUF_STORAGE = 0x80;
 
-// GPU-resident exposure sync for pre-fog `tsr-measure-opaque`: reads AutoExposure EyeAdaptationBuffer
-// (`vec4<f32>(gain, validFlag, gen, fallback)`) with fallback guard when uninitialized or invalid.
+// Translucent & secondary-reactivity rejection pass (consumes opaque luma delta + SSR/Water SLW reactivity).
 const WGSL_TSR_TRANSLUCENT_RESPONSE_COMMON = /* wgsl */ `
 struct TsrResponseParams {
   jitter: vec2<f32>,
@@ -135,8 +195,9 @@ struct TsrResponseParams {
 @group(0) @binding(5) var inputGcsTex: texture_2d<f32>;
 @group(0) @binding(6) var historyGcsTex: texture_2d<f32>;
 @group(0) @binding(7) var resurrectedTex: texture_2d<f32>;
-@group(0) @binding(8) var linearSampler: sampler;
-@group(0) @binding(9) var<uniform> params: TsrResponseParams;
+@group(0) @binding(8) var secondaryReactivityTex: texture_2d<f32>;
+@group(0) @binding(9) var linearSampler: sampler;
+@group(0) @binding(10) var<uniform> params: TsrResponseParams;
 
 struct TsrTranslucentResponseOut {
   @location(0) guide: vec4<f32>,
@@ -145,7 +206,25 @@ struct TsrTranslucentResponseOut {
 };
 
 fn tsrLoadShare(p: vec2<i32>, maxIn: vec2<i32>) -> f32 {
+  if (params.resurrection.w == 0u) {
+    return 0.0;
+  }
   return clamp(textureLoad(moireFieldTex, clamp(p, vec2<i32>(0), maxIn), 0).z * 4.0, 0.0, 1.0);
+}
+
+fn tsrLoadSecondaryReactivity(p: vec2<i32>, maxIn: vec2<i32>) -> f32 {
+  if (params.hasSecondary == 0u) {
+    return 0.0;
+  }
+  let cp = clamp(p, vec2<i32>(0), maxIn);
+  let secDims = max(vec2<i32>(textureDimensions(secondaryReactivityTex)), vec2<i32>(1));
+  let uv = (vec2<f32>(cp) + vec2<f32>(0.5)) / max(params.inputSize, vec2<f32>(1.0));
+  let secPx = clamp(vec2<i32>(uv * vec2<f32>(secDims)), vec2<i32>(0), secDims - vec2<i32>(1));
+  let v = textureLoad(secondaryReactivityTex, secPx, 0).r;
+  if (v != v || abs(v) > 3.402823e+38) {
+    return 1.0;
+  }
+  return clamp(v, 0.0, 1.0);
 }
 
 fn tsrLoadPrevResponse(p: vec2<i32>, maxIn: vec2<i32>) -> vec4<f32> {
@@ -167,6 +246,7 @@ fn evalTsrTranslucentResponse(pixel: vec2<i32>) -> TsrTranslucentResponseOut {
   let maxIn = max(vec2<i32>(params.inputSize) - vec2<i32>(1), vec2<i32>(0));
   let cp = clamp(pixel, vec2<i32>(0), maxIn);
   let share = tsrLoadShare(cp, maxIn);
+  let secReactive = tsrLoadSecondaryReactivity(cp, maxIn);
   var prev1 = share;
   var prev2 = share;
   var depart1 = 0.0;
@@ -180,7 +260,7 @@ fn evalTsrTranslucentResponse(pixel: vec2<i32>) -> TsrTranslucentResponseOut {
     depart1 = smoothstep(0.03, 0.15, prev1 - share);
     depart2 = smoothstep(0.03, 0.15, prev2 - max(prev1, share));
     arrive = smoothstep(0.03, 0.15, share - prev1);
-    if (share < 0.05 && depart1 <= 0.25 && depart2 <= 0.25) {
+    if (share < 0.05 && secReactive < 0.05 && depart1 <= 0.25 && depart2 <= 0.25) {
       for (var dy = -2; dy <= 2; dy = dy + 1) {
         for (var dx = -2; dx <= 2; dx = dx + 1) {
           if (dx == 0 && dy == 0) { continue; }
@@ -194,7 +274,7 @@ fn evalTsrTranslucentResponse(pixel: vec2<i32>) -> TsrTranslucentResponseOut {
       }
     }
   }
-  let reject = max(depart1, arrive);
+  let reject = max(max(depart1, arrive), secReactive);
   var dec = textureLoad(decisionInTex, cp, 0);
   var guide = textureLoad(guideInTex, cp, 0);
   let inp = textureLoad(inputGcsTex, cp, 0);
@@ -203,6 +283,7 @@ fn evalTsrTranslucentResponse(pixel: vec2<i32>) -> TsrTranslucentResponseOut {
     !isResurrected &&
     params.resurrection.x != 0u &&
     share < 0.05 &&
+    secReactive < 0.05 &&
     (depart1 > 0.25 || depart2 > 0.25 || (departNear && dec.r < 0.95));
   var resurrectedHere = false;
   if (wantsResurrect) {
@@ -246,9 +327,9 @@ fn evalTsrTranslucentResponse(pixel: vec2<i32>) -> TsrTranslucentResponseOut {
 
 const WGSL_TSR_TRANSLUCENT_RESPONSE_COMPUTE = /* wgsl */ `
 ${WGSL_TSR_TRANSLUCENT_RESPONSE_COMMON}
-@group(0) @binding(10) var guideOutTex: texture_storage_2d<rgba16float, write>;
-@group(0) @binding(11) var decisionOutTex: texture_storage_2d<rgba8unorm, write>;
-@group(0) @binding(12) var responseOutTex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(11) var guideOutTex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(12) var decisionOutTex: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(13) var responseOutTex: texture_storage_2d<rgba8unorm, write>;
 
 @compute @workgroup_size(8, 8)
 fn tsr_translucent_response(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -275,63 +356,10 @@ fn tsr_translucent_response_fragment(@builtin(position) pos: vec4<f32>) -> TsrTr
 }
 `;
 
-const WGSL_TSR_SYNC_OPAQUE_EXPOSURE = /* wgsl */ `
-@group(0) @binding(0) var<storage, read> eyeState: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read_write> opaqueParams: array<vec4<f32>>;
-@group(0) @binding(2) var<uniform> syncCfg: vec4<f32>;
-
-@compute @workgroup_size(1)
-fn sync_opaque_exposure() {
-  let st = eyeState[0];
-  let eyeValid = syncCfg.x > 0.5 && st.y > 0.5 && st.x == st.x && st.x > 0.0 && st.x < 1e20;
-  let expVal = select(syncCfg.y, st.x, eyeValid);
-  opaqueParams[0] = vec4<f32>(expVal, 0.0, 0.0, 0.0);
-}
-`;
-
-// GPU-resident exposure sync into `TsrParams.flicker.z/w`, `TsrParams.resurrection.y`, and the
-// 4-float per-view exposure history ring (`[hist0, hist1, resSlot0, resSlot1]`).
-const WGSL_TSR_SYNC_PARAMS_EXPOSURE = /* wgsl */ `
-@group(0) @binding(0) var<storage, read> eyeState: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read_write> tsrParamsWords: array<u32>;
-@group(0) @binding(2) var<storage, read_write> exposureHistory: array<f32>;
-@group(0) @binding(3) var<uniform> syncCfg: vec4<u32>;
-
-@compute @workgroup_size(1)
-fn sync_tsr_exposure() {
-  let flags = syncCfg.x;
-  let useEye = (flags & 1u) != 0u;
-  let historyValid = (flags & 2u) != 0u;
-  let hasResSource = (flags & 4u) != 0u;
-  let resStoreDue = (flags & 8u) != 0u;
-  let readIdx = (flags >> 4u) & 1u;
-  let writeIdx = (flags >> 5u) & 1u;
-  let resSourceSlot = (flags >> 6u) & 1u;
-  let resStoreSlot = (flags >> 7u) & 1u;
-  let fallbackExp = bitcast<f32>(syncCfg.y);
-  let st = eyeState[0];
-  let eyeValid = useEye && st.y > 0.5 && st.x == st.x && st.x > 0.0 && st.x < 1e20;
-  let currExp = select(fallbackExp, st.x, eyeValid);
-  tsrParamsWords[22u] = bitcast<u32>(currExp);
-  let prevStored = exposureHistory[readIdx];
-  let prevValid = historyValid && prevStored == prevStored && prevStored > 0.0 && prevStored < 1e20;
-  tsrParamsWords[23u] = bitcast<u32>(select(currExp, prevStored, prevValid));
-  if (hasResSource) {
-    let resStored = exposureHistory[2u + resSourceSlot];
-    let resValid = resStored == resStored && resStored > 0.0 && resStored < 1e20;
-    tsrParamsWords[77u] = bitcast<u32>(select(currExp, resStored, resValid));
-  }
-  exposureHistory[writeIdx] = currExp;
-  if (resStoreDue) {
-    exposureHistory[2u + resStoreSlot] = currExp;
-  }
-}
-`;
-
 function resolveTsrExposure(
   camera: KernelStandardCameraInput,
   exposureHint: number,
-  eyeAdaptBuf: BufferId | undefined,
+  hasAutoExposureCandidate: boolean,
 ): { readonly useEyeAdapt: boolean; readonly fallbackExp: number } {
   const aeMode = camera.autoExposure?.mode;
   const isAuto = aeMode !== undefined && aeMode !== 'manual';
@@ -339,7 +367,7 @@ function resolveTsrExposure(
     ? (camera.autoExposure?.fallback ?? camera.exposure ?? exposureHint)
     : (camera.exposure ?? exposureHint);
   return {
-    useEyeAdapt: isAuto && eyeAdaptBuf !== undefined && eyeAdaptBuf !== 0,
+    useEyeAdapt: isAuto && hasAutoExposureCandidate,
     fallbackExp: Math.max(0.001, fallbackExp),
   };
 }
@@ -394,9 +422,46 @@ export function computeTsrJitter(
   outNdc[1] = (-jyPx * 2) / Math.max(1, renderHeight);
 }
 
+/** Reusable zero-allocation scratch state for `applyTsrJitterToCamera`. */
+export interface TsrCameraJitterScratch {
+  readonly unjitteredViewProj: Float32Array;
+  readonly jitteredViewProj: Float32Array;
+  readonly jitteredProj: Float32Array;
+  readonly jitterNdc: [number, number];
+  readonly cameraOut: Record<string, unknown>;
+}
+
+export function createTsrCameraJitterScratch(): TsrCameraJitterScratch {
+  return {
+    unjitteredViewProj: new Float32Array(16),
+    jitteredViewProj: new Float32Array(16),
+    jitteredProj: new Float32Array(16),
+    jitterNdc: [0, 0],
+    cameraOut: {},
+  };
+}
+
+const defaultTsrCameraJitterScratch = createTsrCameraJitterScratch();
+
+function applyJitterToClipMat4(
+  src: ArrayLike<number>,
+  dst: Float32Array,
+  jx: number,
+  jy: number,
+): void {
+  dst.set(src, 0);
+  for (let col = 0; col < 4; col++) {
+    const base = col * 4;
+    const wRow = dst[base + 3] ?? 0;
+    dst[base] = (dst[base] ?? 0) + jx * wRow;
+    dst[base + 1] = (dst[base + 1] ?? 0) + jy * wRow;
+  }
+}
+
 /**
  * Applies subpixel Halton(2,3) jitter to a camera's projection & viewProj matrices
  * (preserving `unjitteredViewProj` and `jitterNdc` for TAA, TSR & Lumen HWRT reprojection).
+ * Zero per-frame heap allocations: reuses `out` or the module scratch buffer and result record.
  */
 export function applyTsrJitterToCamera(
   camera: KernelStandardCameraInput,
@@ -405,8 +470,10 @@ export function applyTsrJitterToCamera(
   renderHeight: number,
   renderScale: number,
   usePrimePeriod = true,
+  out?: TsrCameraJitterScratch,
 ): KernelStandardCameraInput {
-  const ndc: [number, number] = [0, 0];
+  const scratch = out ?? defaultTsrCameraJitterScratch;
+  const ndc = scratch.jitterNdc;
   computeTsrJitter(
     frameIndex,
     renderWidth,
@@ -416,33 +483,37 @@ export function applyTsrJitterToCamera(
     undefined,
     usePrimePeriod,
   );
-  const unjitteredVp = new Float32Array(camera.viewProj);
-  const jitteredVp = new Float32Array(camera.viewProj);
   const jx = ndc[0];
   const jy = ndc[1];
-  for (let col = 0; col < 4; col++) {
-    const base = col * 4;
-    const wRow = jitteredVp[base + 3] ?? 0;
-    jitteredVp[base] = (jitteredVp[base] ?? 0) + jx * wRow;
-    jitteredVp[base + 1] = (jitteredVp[base + 1] ?? 0) + jy * wRow;
+  scratch.unjitteredViewProj.set(camera.viewProj, 0);
+  applyJitterToClipMat4(camera.viewProj, scratch.jitteredViewProj, jx, jy);
+
+  const hasProj = camera.proj !== undefined && camera.proj.length >= 16;
+  if (hasProj && camera.proj !== undefined) {
+    applyJitterToClipMat4(camera.proj, scratch.jitteredProj, jx, jy);
   }
-  let jitteredProj = camera.proj;
-  if (camera.proj !== undefined && camera.proj.length >= 16) {
-    jitteredProj = new Float32Array(camera.proj);
-    for (let col = 0; col < 4; col++) {
-      const base = col * 4;
-      const wRow = jitteredProj[base + 3] ?? 0;
-      jitteredProj[base] = (jitteredProj[base] ?? 0) + jx * wRow;
-      jitteredProj[base + 1] = (jitteredProj[base + 1] ?? 0) + jy * wRow;
+
+  const target = scratch.cameraOut;
+  for (const key in target) {
+    if (Object.hasOwn(target, key) && !Object.hasOwn(camera, key)) {
+      delete target[key];
     }
   }
-  return {
-    ...camera,
-    viewProj: jitteredVp,
-    ...(jitteredProj === undefined ? {} : { proj: jitteredProj }),
-    unjitteredViewProj: unjitteredVp,
-    jitterNdc: ndc,
-  };
+  const srcRecord = camera as unknown as Record<string, unknown>;
+  for (const key in srcRecord) {
+    if (Object.hasOwn(srcRecord, key)) {
+      target[key] = srcRecord[key];
+    }
+  }
+  target.viewProj = scratch.jitteredViewProj;
+  target.unjitteredViewProj = scratch.unjitteredViewProj;
+  target.jitterNdc = ndc;
+  if (hasProj) {
+    target.proj = scratch.jitteredProj;
+  } else if (camera.proj === undefined) {
+    delete target.proj;
+  }
+  return target as unknown as KernelStandardCameraInput;
 }
 
 function mat4Identity(out: Float32Array): Float32Array {
@@ -631,19 +702,25 @@ export interface TsrKernelFeatureOptions {
   readonly resurrection?: boolean | undefined;
   /** Committed frames between persistent resurrection snapshots (UE5 prime default `31`). */
   readonly resurrectionInterval?: number | undefined;
-  /** Optional provider returning the GPU EyeAdaptationBuffer (`vec4<f32>`). */
+  /** Optional provider returning the GPU Auto-Exposure candidate buffer (`vec4<f32>`). */
   readonly eyeAdaptationSource?: (() => BufferId | undefined) | undefined;
   /** Optional provider returning the authoritative `View` 1408B UBO from `scene-velocity-feature`. */
   readonly sceneVelocityProvider?: (() => TaaSceneVelocitySource | undefined) | undefined;
-  /** When true, emit fused half-res HDR output from `tsr_reconstruct` into `targets.extras.postSceneColorHalf`. */
+  /** When true, emit fused half-res HDR output from `tsr_reconstruct` into `targets.extras['post-scene-color-half']`. */
   readonly emitHalfOutput?: boolean | undefined;
   /** When false (e.g. WebGL2), runs the 15-pass raster fragment TSR fallback instead of compute + storage textures. */
   readonly supportsCompute?: boolean | undefined;
+  /** Raster fallback capability gate: device supports rendering to `rgba16float` targets. */
+  readonly rgba16floatRenderable?: boolean | undefined;
+  /** Raster fallback capability gate: device max MRT color attachments (TSR requires `>= 4`). */
+  readonly maxColorAttachments?: number | undefined;
+  /** Raster fallback capability gate: device max color attachment bytes per sample (TSR requires `>= 32`). */
+  readonly maxColorAttachmentBytesPerSample?: number | undefined;
   readonly enabled?: boolean | undefined;
 }
 
 export interface TsrKernelFeatureHandle {
-  /** Pre-transparent feature capturing `tsr-opaque-guide` before fog and translucency mutate scene color. */
+  /** Post-opaque feature capturing `tsr-opaque-guide` before SSR, reflections, fog, water, and translucency. */
   readonly opaqueFeature: KernelRenderFeature<KernelStandardPipelineFrame>;
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
   setRenderScale(scale: number): void;
@@ -654,6 +731,7 @@ export interface TsrKernelFeatureHandle {
   setEmitHalfOutput(emit: boolean): boolean;
   setActiveViewKey(viewKey: string): void;
   inspectResurrection(): TsrResurrectionInspection;
+  getLastResetReason(): TemporalViewResetReason | undefined;
   resetHistory(): void;
   dispose(): void;
 }
@@ -725,8 +803,6 @@ function registerTsrShaders(
     readonly reconstructHalf: ShaderProgramId;
     readonly reconstructFull: ShaderProgramId;
     readonly reconstructFullHalf: ShaderProgramId;
-    readonly syncOpaqueExposure: ShaderProgramId | undefined;
-    readonly syncTsrExposure: ShaderProgramId | undefined;
     readonly all: readonly ShaderProgramId[];
   },
   KernelError
@@ -750,8 +826,6 @@ function registerTsrShaders(
     ['reconstructHalf', TSR_RECONSTRUCT_LEAN_HALF_WGSL, 'tsr_reconstruct'],
     ['reconstructFull', TSR_RECONSTRUCT_WGSL, 'tsr_reconstruct'],
     ['reconstructFullHalf', TSR_RECONSTRUCT_HALF_WGSL, 'tsr_reconstruct'],
-    ['syncOpaqueExposure', WGSL_TSR_SYNC_OPAQUE_EXPOSURE, 'sync_opaque_exposure'],
-    ['syncTsrExposure', WGSL_TSR_SYNC_PARAMS_EXPOSURE, 'sync_tsr_exposure'],
   ] as const;
 
   const rasterSpecs: readonly (readonly [string, string, string, readonly GPUTextureFormat[]])[] = [
@@ -873,10 +947,338 @@ function registerTsrShaders(
     reconstructHalf: req('reconstructHalf'),
     reconstructFull: req('reconstructFull'),
     reconstructFullHalf: req('reconstructFullHalf'),
-    syncOpaqueExposure: map.syncOpaqueExposure,
-    syncTsrExposure: map.syncTsrExposure,
     all: created,
   });
+}
+
+function findPublishedAutoExposureCandidate(
+  targets: KernelPipelineTargets,
+): KernelGraphBufferHandle | undefined {
+  const direct = targets.extraBuffers?.[AUTO_EXPOSURE_CANDIDATE_SLOT];
+  if (direct !== undefined) return direct;
+  const legacy = (targets.extras as Readonly<Record<string, unknown>> | undefined)?.[
+    AUTO_EXPOSURE_CANDIDATE_SLOT
+  ];
+  if (
+    legacy !== undefined &&
+    legacy !== null &&
+    typeof legacy === 'object' &&
+    (legacy as { readonly kind?: string }).kind === 'graph-buffer'
+  ) {
+    return legacy as KernelGraphBufferHandle;
+  }
+  return undefined;
+}
+
+function resolveTsrSecondaryReactivity(
+  targets: KernelPipelineTargets,
+): KernelGraphTextureHandle | undefined {
+  return (
+    targets.extras?.['secondary-reactivity'] ??
+    targets.extras?.ssrSecondaryReactivity ??
+    targets.extras?.[SCENE_SECONDARY_REACTIVITY_EXTRA_KEY]
+  );
+}
+
+function packTsrProjectionZ(
+  paramsF32: Float32Array,
+  proj: Float32Array | undefined,
+  near: number,
+  far: number,
+  isOrtho: boolean,
+): void {
+  if (proj !== undefined && proj.length >= 16) {
+    paramsF32[56] = proj[10] ?? 0;
+    paramsF32[57] = proj[14] ?? 0;
+    paramsF32[58] = proj[11] ?? 0;
+    paramsF32[59] = proj[15] ?? 1;
+    return;
+  }
+  if (!isOrtho && (!Number.isFinite(far) || far <= 0)) {
+    // Infinite Reverse-Z perspective: clip.z = near, clip.w = -viewZ.
+    paramsF32[56] = 0;
+    paramsF32[57] = near;
+    paramsF32[58] = -1;
+    paramsF32[59] = 0;
+    return;
+  }
+  const safeFar = Number.isFinite(far) ? far : near + 1000;
+  const denom = Math.max(safeFar - near, 1e-5);
+  if (isOrtho) {
+    paramsF32[56] = 1 / denom;
+    paramsF32[57] = safeFar / denom;
+    paramsF32[58] = 0;
+    paramsF32[59] = 1;
+  } else {
+    paramsF32[56] = near / denom;
+    paramsF32[57] = (safeFar * near) / denom;
+    paramsF32[58] = -1;
+    paramsF32[59] = 0;
+  }
+}
+
+function installTsrExposureCopyPasses(
+  builder: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[0],
+  handles: {
+    readonly aeCandidate: KernelGraphBufferHandle;
+    readonly tsrParams: KernelGraphBufferHandle;
+    readonly exposureHistory: KernelGraphBufferHandle;
+  },
+  getState: (frame: KernelStandardPipelineFrame) => {
+    readonly useEyeAdapt: boolean;
+    readonly hadGpuExposure: boolean;
+    readonly reset: boolean;
+    readonly resSource: 0 | 1 | undefined;
+    readonly resStoreDue: boolean;
+    readonly resStoreSlot: 0 | 1;
+  },
+): Result<void, KernelError> {
+  // Byte offsets inside TsrParams (320B): flicker.z = 88, flicker.w = 92, resurrection.y = 308.
+  // exposureHistoryBuf (16B): [0: prevExp, 4: resSlot0Exp, 8: resSlot1Exp, 12: pad].
+  const passes = [
+    builder.addCopyBufferPass('tsr-exposure-sync-current', {
+      source: handles.aeCandidate,
+      sourceOffset: 0,
+      destination: handles.tsrParams,
+      destinationOffset: 22 * 4,
+      byteLength: 4,
+      when: (frame) => getState(frame).useEyeAdapt,
+    }),
+    builder.addCopyBufferPass('tsr-exposure-sync-previous', {
+      source: handles.exposureHistory,
+      sourceOffset: 0,
+      destination: handles.tsrParams,
+      destinationOffset: 23 * 4,
+      byteLength: 4,
+      when: (frame) => {
+        const st = getState(frame);
+        return !st.reset && (st.useEyeAdapt || st.hadGpuExposure);
+      },
+    }),
+    builder.addCopyBufferPass('tsr-exposure-sync-previous-reset', {
+      source: handles.aeCandidate,
+      sourceOffset: 0,
+      destination: handles.tsrParams,
+      destinationOffset: 23 * 4,
+      byteLength: 4,
+      when: (frame) => {
+        const st = getState(frame);
+        return st.reset && st.useEyeAdapt;
+      },
+    }),
+    builder.addCopyBufferPass('tsr-exposure-sync-resurrection-0', {
+      source: handles.exposureHistory,
+      sourceOffset: 4,
+      destination: handles.tsrParams,
+      destinationOffset: 77 * 4,
+      byteLength: 4,
+      when: (frame) => {
+        const st = getState(frame);
+        return st.resSource === 0 && (st.useEyeAdapt || st.hadGpuExposure);
+      },
+    }),
+    builder.addCopyBufferPass('tsr-exposure-sync-resurrection-1', {
+      source: handles.exposureHistory,
+      sourceOffset: 8,
+      destination: handles.tsrParams,
+      destinationOffset: 77 * 4,
+      byteLength: 4,
+      when: (frame) => {
+        const st = getState(frame);
+        return st.resSource === 1 && (st.useEyeAdapt || st.hadGpuExposure);
+      },
+    }),
+    builder.addCopyBufferPass('tsr-exposure-history-shift', {
+      source: handles.tsrParams,
+      sourceOffset: 22 * 4,
+      destination: handles.exposureHistory,
+      destinationOffset: 0,
+      byteLength: 4,
+      when: (frame) => {
+        const st = getState(frame);
+        return st.useEyeAdapt || st.hadGpuExposure;
+      },
+    }),
+    builder.addCopyBufferPass('tsr-exposure-resurrection-store-0', {
+      source: handles.tsrParams,
+      sourceOffset: 22 * 4,
+      destination: handles.exposureHistory,
+      destinationOffset: 4,
+      byteLength: 4,
+      when: (frame) => {
+        const st = getState(frame);
+        return st.resStoreDue && st.resStoreSlot === 0 && (st.useEyeAdapt || st.hadGpuExposure);
+      },
+    }),
+    builder.addCopyBufferPass('tsr-exposure-resurrection-store-1', {
+      source: handles.tsrParams,
+      sourceOffset: 22 * 4,
+      destination: handles.exposureHistory,
+      destinationOffset: 8,
+      byteLength: 4,
+      when: (frame) => {
+        const st = getState(frame);
+        return st.resStoreDue && st.resStoreSlot === 1 && (st.useEyeAdapt || st.hadGpuExposure);
+      },
+    }),
+  ];
+  for (const r of passes) {
+    if (!r.ok) return r;
+  }
+  return ok(undefined);
+}
+
+function checkTsrRasterSupport(
+  options: TsrKernelFeatureOptions,
+  hdrFormat: GPUTextureFormat,
+): Result<void, KernelError> {
+  const rasterSupported = supportsTsrRaster({
+    rgba16floatRenderable: options.rgba16floatRenderable ?? hdrFormat === 'rgba16float',
+    maxColorAttachments: options.maxColorAttachments ?? 4,
+    maxColorAttachmentBytesPerSample:
+      options.maxColorAttachmentBytesPerSample ?? TSR_RASTER_ATTACHMENT_BYTES_PER_SAMPLE,
+  });
+  if (rasterSupported) return ok(undefined);
+  return kernelErr(
+    'kernel-capability-unsupported',
+    'createTsrKernelFeature',
+    'rgba16floatRenderable && maxColorAttachments >= 4 && maxColorAttachmentBytesPerSample >= 32',
+    'TSR raster fallback requires rgba16float renderability and 4 MRT color attachments (>= 32 B/sample); fall back to TAA or FXAA',
+  );
+}
+
+interface TsrFrameParamsPackContext {
+  readonly paramsBytes: Uint8Array;
+  readonly paramsF32: Float32Array;
+  readonly paramsU32: Uint32Array;
+  readonly f32BitsF: Float32Array;
+  readonly f32BitsU: Uint32Array;
+  readonly matScratchA: Float32Array;
+  readonly matScratchB: Float32Array;
+  readonly matScratchC: Float32Array;
+  readonly currUnjitteredVp: Float32Array;
+}
+
+interface TsrFrameParamsViewState {
+  readonly prevInputW: number;
+  readonly prevInputH: number;
+  readonly prevJitterUv: readonly [number, number];
+  readonly tsrFrameIndex: number;
+  readonly prevGuideExposure: number;
+  readonly prevUnjitteredVp: Float32Array;
+  readonly prevCamPos: readonly [number, number, number];
+  readonly resurrectionSlots: readonly [
+    { readonly viewProjection: Float32Array; readonly exposure: number },
+    { readonly viewProjection: Float32Array; readonly exposure: number },
+  ];
+}
+
+function packTsrFrameParamsCore(
+  ctx: TsrFrameParamsPackContext,
+  frame: KernelStandardPipelineFrame,
+  vs: TsrFrameParamsViewState,
+  frameInW: number,
+  frameInH: number,
+  frameOutW: number,
+  frameOutH: number,
+  historyValid: boolean,
+  hasSecondary: boolean,
+  hasCoverage: boolean,
+  fallbackExp: number,
+  leanTemporal: boolean,
+  hasTransparent = false,
+): void {
+  const { paramsBytes, paramsF32, paramsU32 } = ctx;
+  const cam = frame.camera;
+  const jxUv = cam.jitterNdc !== undefined ? cam.jitterNdc[0] * 0.5 : 0;
+  const jyUv = cam.jitterNdc !== undefined ? -cam.jitterNdc[1] * 0.5 : 0;
+  const analysisValid = historyValid && vs.prevInputW === frameInW && vs.prevInputH === frameInH;
+  const deltaSeconds = Math.max(0.001, Math.min(0.25, frame.deltaSeconds ?? 1 / 60));
+
+  paramsBytes.fill(0);
+  paramsF32[0] = jxUv;
+  paramsF32[1] = jyUv;
+  paramsF32[2] = historyValid ? vs.prevJitterUv[0] : 0;
+  paramsF32[3] = historyValid ? vs.prevJitterUv[1] : 0;
+  paramsF32[4] = frameInW;
+  paramsF32[5] = frameInH;
+  paramsF32[6] = vs.prevInputW > 0 ? vs.prevInputW : frameInW;
+  paramsF32[7] = vs.prevInputH > 0 ? vs.prevInputH : frameInH;
+  paramsU32[8] = historyValid ? 1 : 0;
+  paramsU32[9] = analysisValid ? 1 : 0;
+  paramsU32[10] = vs.tsrFrameIndex >>> 0;
+  paramsU32[11] = hasSecondary ? 1 : 0;
+  paramsU32[12] = hasCoverage ? 1 : 0;
+  paramsF32[13] = deltaSeconds;
+  paramsF32[14] = frameOutW;
+  paramsF32[15] = frameOutH;
+
+  const flicker = computeFlickerTerms(deltaSeconds, frameInW);
+  paramsF32[20] = flicker.invThreshold;
+  paramsF32[21] = flicker.invMaxParallax;
+  paramsF32[22] = fallbackExp;
+  paramsF32[23] = historyValid ? vs.prevGuideExposure : fallbackExp;
+  paramsU32[78] = leanTemporal ? 1 : 0;
+  paramsU32[79] = hasTransparent ? 1 : 0;
+}
+
+function packTsrFrameParamsMatrices(
+  ctx: TsrFrameParamsPackContext,
+  frame: KernelStandardPipelineFrame,
+  vs: TsrFrameParamsViewState,
+  frameInW: number,
+  historyValid: boolean,
+  frameResSource: 0 | 1 | undefined,
+): void {
+  const {
+    paramsF32,
+    paramsU32,
+    f32BitsF,
+    f32BitsU,
+    matScratchA,
+    matScratchB,
+    matScratchC,
+    currUnjitteredVp,
+  } = ctx;
+  const cam = frame.camera;
+  const proj = cam.proj;
+  const proj0 = proj?.[0] ?? 0;
+  const isOrtho =
+    cam.projection === 'orthographic' || (proj !== undefined && (proj[15] ?? 0) > 0.5);
+  const halfExtent = proj !== undefined && Math.abs(proj0) > 1e-6 ? 1 / proj0 : 1;
+  const near = cam.near ?? 0.1;
+  const far = cam.far ?? 100;
+  paramsF32[16] = isOrtho ? 0 : halfExtent / frameInW;
+  paramsF32[17] = isOrtho ? halfExtent / frameInW : 0;
+  paramsF32[18] = isOrtho ? (Number.isFinite(far) ? far : near + 1000) : 0;
+  paramsF32[19] = 0;
+
+  const prevVpRef = historyValid ? vs.prevUnjitteredVp : currUnjitteredVp;
+  paramsF32.set(clipToClip(matScratchA, matScratchB, matScratchC, currUnjitteredVp, prevVpRef), 24);
+  const dx = historyValid ? vs.prevCamPos[0] - cam.position[0] : 0;
+  const dy = historyValid ? vs.prevCamPos[1] - cam.position[1] : 0;
+  const dz = historyValid ? vs.prevCamPos[2] - cam.position[2] : 0;
+  paramsF32.set(
+    clipToClip(matScratchA, matScratchB, matScratchC, currUnjitteredVp, prevVpRef, [dx, dy, dz]),
+    40,
+  );
+
+  packTsrProjectionZ(paramsF32, proj, near, far, isOrtho);
+
+  if (frameResSource !== undefined) {
+    const slot = vs.resurrectionSlots[frameResSource];
+    paramsF32.set(
+      clipToClip(matScratchA, matScratchB, matScratchC, currUnjitteredVp, slot.viewProjection),
+      60,
+    );
+    paramsU32[76] = 1;
+    f32BitsF[0] = slot.exposure;
+    paramsU32[77] = f32BitsU[0] ?? 0;
+  } else {
+    paramsF32.set(mat4Identity(matScratchA), 60);
+    paramsU32[76] = 0;
+    paramsU32[77] = 0;
+  }
 }
 
 export function createTsrKernelFeature(
@@ -887,6 +1289,10 @@ export function createTsrKernelFeature(
   const stage: KernelRenderFeatureStage = options.stage ?? 'before-post';
   const hdrFormat: GPUTextureFormat = options.hdrFormat ?? 'rgba16float';
   const useCompute = options.supportsCompute !== false;
+  if (!useCompute) {
+    const rasterCheck = checkTsrRasterSupport(options, hdrFormat);
+    if (!rasterCheck.ok) return rasterCheck;
+  }
   const historyUsage = useCompute ? STORAGE_HISTORY_USAGE : RASTER_HISTORY_USAGE;
   const ownsPool = options.historyPool === undefined;
   const historyPool = options.historyPool ?? new TemporalHistoryPool(assets);
@@ -948,6 +1354,7 @@ export function createTsrKernelFeature(
     Math.trunc(options.resurrectionInterval ?? TSR_RESURRECTION_INTERVAL),
   );
   let activeViewKey = '';
+  let lastResetReason: TemporalViewResetReason | undefined;
 
   let dummyEyeAdaptBuf: BufferId | undefined;
   const ensureDummyEyeAdaptBuf = (): BufferId => {
@@ -955,10 +1362,10 @@ export function createTsrKernelFeature(
     const res = assets.createBuffer(
       {
         size: 16,
-        usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST | GPU_BUF_COPY_SRC,
+        usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST | GPU_BUF_COPY_SRC,
         label: `${name}.dummy-eye-adapt`,
       },
-      new Uint8Array(16),
+      new Uint8Array(new Float32Array([1, 0, 0.18, 0]).buffer),
     );
     dummyEyeAdaptBuf = res.ok ? res.value : (0 as BufferId);
     return dummyEyeAdaptBuf;
@@ -979,6 +1386,7 @@ export function createTsrKernelFeature(
     readonly responseKey: string;
     readonly labelSuffix: string;
     readonly resurrectionSlots: [ResurrectionSlot, ResurrectionSlot];
+    readonly temporalHistory: TemporalViewHistorySnapshot;
     resurrectionFrame: number;
     pendingResurrection: PendingResurrectionStore | undefined;
     readonly prevUnjitteredVp: Float32Array;
@@ -988,7 +1396,6 @@ export function createTsrKernelFeature(
     prevInputW: number;
     prevInputH: number;
     prevGuideExposure: number;
-    exposureParity: 0 | 1;
     hadGpuExposure: boolean;
     tsrFrameIndex: number;
     opaqueParamsBuf: BufferId | undefined;
@@ -1013,6 +1420,7 @@ export function createTsrKernelFeature(
       responseKey: `${keyPrefix}.response-history`,
       labelSuffix: suffix,
       resurrectionSlots: [makeResurrectionSlot(), makeResurrectionSlot()],
+      temporalHistory: createTemporalViewHistorySnapshot(),
       resurrectionFrame: 0,
       pendingResurrection: undefined,
       prevUnjitteredVp: new Float32Array(16),
@@ -1022,7 +1430,6 @@ export function createTsrKernelFeature(
       prevInputW: 0,
       prevInputH: 0,
       prevGuideExposure: 1,
-      exposureParity: 0,
       hadGpuExposure: false,
       tsrFrameIndex: 0,
       opaqueParamsBuf: undefined,
@@ -1040,11 +1447,12 @@ export function createTsrKernelFeature(
     readonly tsrParamsBuf: BufferId;
     readonly exposureHistoryBuf: BufferId;
   } => {
+    // Strictly UNIFORM | COPY_DST | COPY_SRC (no STORAGE flag) so addCopyBufferPass works on WebGPU & WebGL2.
     if (vs.opaqueParamsBuf === undefined) {
       const res = assets.createBuffer(
         {
           size: 16,
-          usage: GPU_BUF_UNIFORM | GPU_BUF_STORAGE | GPU_BUF_COPY_DST | GPU_BUF_COPY_SRC,
+          usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST | GPU_BUF_COPY_SRC,
           label: `${name}.${vs.labelSuffix}opaque-params`,
         },
         new Uint8Array(new Float32Array([1, 0, 0, 0]).buffer),
@@ -1055,7 +1463,7 @@ export function createTsrKernelFeature(
       const res = assets.createBuffer(
         {
           size: TSR_PARAMS_BYTES,
-          usage: GPU_BUF_UNIFORM | GPU_BUF_STORAGE | GPU_BUF_COPY_DST | GPU_BUF_COPY_SRC,
+          usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST | GPU_BUF_COPY_SRC,
           label: `${name}.${vs.labelSuffix}params`,
         },
         new Uint8Array(TSR_PARAMS_BYTES),
@@ -1066,7 +1474,7 @@ export function createTsrKernelFeature(
       const res = assets.createBuffer(
         {
           size: 16,
-          usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST | GPU_BUF_COPY_SRC,
+          usage: GPU_BUF_COPY_DST | GPU_BUF_COPY_SRC,
           label: `${name}.${vs.labelSuffix}exposure-history`,
         },
         new Uint8Array(new Float32Array([1, 1, 1, 1]).buffer),
@@ -1191,17 +1599,13 @@ export function createTsrKernelFeature(
     return fallbackVelTex ?? (0 as never);
   };
 
-  // Scratch buffers for 320B TsrParams, 16B opaqueParams, 16B sync configs, and fallback 1408B View UBO
+  // Scratch buffers for 320B TsrParams, 16B opaqueParams, exposure history seed, and fallback 1408B View UBO
   const paramsBuf = new ArrayBuffer(TSR_PARAMS_BYTES);
   const paramsF32 = new Float32Array(paramsBuf);
   const paramsU32 = new Uint32Array(paramsBuf);
   const paramsBytes = new Uint8Array(paramsBuf);
   const opaqueF32 = new Float32Array(4);
   const opaqueBytes = new Uint8Array(opaqueF32.buffer);
-  const syncOpaqueF32 = new Float32Array(4);
-  const syncOpaqueBytes = new Uint8Array(syncOpaqueF32.buffer);
-  const syncTsrU32 = new Uint32Array(4);
-  const syncTsrBytes = new Uint8Array(syncTsrU32.buffer);
   const seedHistoryF32 = new Float32Array(4);
   const seedHistoryBytes = new Uint8Array(seedHistoryF32.buffer);
   const fallbackViewF32 = new Float32Array(SCENE_VELOCITY_VIEW_BYTES / 4);
@@ -1209,14 +1613,14 @@ export function createTsrKernelFeature(
   const matScratchA = new Float32Array(16);
   const matScratchB = new Float32Array(16);
   const matScratchC = new Float32Array(16);
+  const frameCurrUnjitteredVpScratch = new Float32Array(16);
   const f32BitsF = new Float32Array(1);
   const f32BitsU = new Uint32Array(f32BitsF.buffer);
 
-  // Helper that installs `tsr-measure-opaque` (plus optional GPU eye-adaptation exposure sync)
-  // onto any graph builder — used by `opaqueFeature` (`before-transparent`) and as an inline
-  // fallback if a caller registers only `feature` without `opaqueFeature`.
+  // Installs `tsr-measure-opaque` plus `addCopyBufferPass` exposure sync (identical on WebGPU & WebGL2).
   const installOpaqueMeasurePasses = (
     builder: Parameters<KernelRenderFeature<KernelStandardPipelineFrame>['install']>[0],
+    targets: KernelPipelineTargets,
     srcColor: KernelGraphTextureHandle,
     opaqueGuide: KernelGraphTextureHandle,
     labelPrefix: string,
@@ -1224,122 +1628,83 @@ export function createTsrKernelFeature(
     let opaqueInW = 1;
     let opaqueInH = 1;
     let opaqueBg: BindingSetId = 0 as BindingSetId;
-    let syncOpaqueBg: BindingSetId = 0 as BindingSetId;
+    let opaquePreparedFor: KernelStandardPipelineFrame | undefined;
+    let opaqueUseEyeAdapt = false;
 
-    if (useCompute && shaders.syncOpaqueExposure !== undefined) {
-      const eyeBufRes = builder.importBuffer(`${labelPrefix}.eye-adapt`, () =>
-        resolveEyeAdaptBuf(),
+    const publishedAeHandle = findPublishedAutoExposureCandidate(targets);
+    let aeCandidateHandle: KernelGraphBufferHandle;
+    if (publishedAeHandle !== undefined) {
+      aeCandidateHandle = publishedAeHandle;
+    } else {
+      const aeRes = builder.importBuffer(
+        `${labelPrefix}.auto-exposure-candidate`,
+        () =>
+          targets.extraBufferResolvers?.[AUTO_EXPOSURE_CANDIDATE_SLOT]?.() ?? resolveEyeAdaptBuf(),
       );
-      if (!eyeBufRes.ok) return eyeBufRes;
-      const opaqueParamsRes = builder.importBuffer(
-        `${labelPrefix}.opaque-params`,
-        () => ensureViewGpuBuffers(getViewState(activeViewKey)).opaqueParamsBuf,
-      );
-      if (!opaqueParamsRes.ok) return opaqueParamsRes;
-      const eyeBufHandle: KernelGraphBufferHandle = eyeBufRes.value;
-      const opaqueParamsHandle: KernelGraphBufferHandle = opaqueParamsRes.value;
-      const syncShader = shaders.syncOpaqueExposure;
-
-      const syncPass = builder.addComputePass('tsr-opaque-exposure-sync', {
-        bufferReads: [eyeBufHandle],
-        bufferWrites: [opaqueParamsHandle],
-        when(frame) {
-          const { useEyeAdapt } = resolveTsrExposure(
-            frame.camera,
-            exposureHint,
-            resolveEyeAdaptRaw(),
-          );
-          return useEyeAdapt;
-        },
-        prepare(frame, res) {
-          const vs = getViewState(activeViewKey);
-          const bufs = ensureViewGpuBuffers(vs);
-          const { useEyeAdapt, fallbackExp } = resolveTsrExposure(
-            frame.camera,
-            exposureHint,
-            resolveEyeAdaptRaw(),
-          );
-          syncOpaqueF32[0] = useEyeAdapt ? 1 : 0;
-          syncOpaqueF32[1] = fallbackExp;
-          syncOpaqueF32[2] = 0;
-          syncOpaqueF32[3] = 0;
-          const cfgSlice = res.writeUniform(syncOpaqueBytes);
-          const b = res.beginBindingSet();
-          b.bindBuffer(0, resolveEyeAdaptBuf());
-          b.bindBuffer(1, bufs.opaqueParamsBuf);
-          b.bindUniformSlice(2, cfgSlice.offset, cfgSlice.length);
-          syncOpaqueBg = b.finish();
-        },
-        encode(pass) {
-          if (syncOpaqueBg !== 0) pass.dispatch(syncShader, syncOpaqueBg, 0, 0, 1, 1, 1);
-        },
-      });
-      if (!syncPass.ok) return syncPass;
-
-      return builder.addComputePass('tsr-measure-opaque', {
-        textureReads: [srcColor],
-        textureWrites: [opaqueGuide],
-        bufferReads: [opaqueParamsHandle],
-        prepare(frame, res) {
-          const outW = Math.max(1, frame.width | 0);
-          const outH = Math.max(1, frame.height | 0);
-          const effScale = Math.max(0.5, Math.min(1.0, frame.renderScale ?? renderScale));
-          opaqueInW = Math.max(1, Math.round(outW * effScale));
-          opaqueInH = Math.max(1, Math.round(outH * effScale));
-          const vs = getViewState(activeViewKey);
-          const bufs = ensureViewGpuBuffers(vs);
-          const { fallbackExp } = resolveTsrExposure(
-            frame.camera,
-            exposureHint,
-            resolveEyeAdaptRaw(),
-          );
-          opaqueF32[0] = fallbackExp;
-          opaqueF32[1] = 0;
-          opaqueF32[2] = 0;
-          opaqueF32[3] = 0;
-          assets.writeBuffer(bufs.opaqueParamsBuf, 0, opaqueBytes);
-          const b = res.beginBindingSet();
-          res.bindTexture(b, 0, srcColor);
-          res.bindTexture(b, 1, opaqueGuide);
-          b.bindBuffer(2, bufs.opaqueParamsBuf);
-          opaqueBg = b.finish();
-        },
-        encode(pass) {
-          pass.dispatch(
-            shaders.opaque,
-            opaqueBg,
-            0,
-            0,
-            Math.ceil(opaqueInW / 8),
-            Math.ceil(opaqueInH / 8),
-            1,
-          );
-        },
-      });
+      if (!aeRes.ok) return aeRes;
+      aeCandidateHandle = aeRes.value;
     }
+    const opaqueParamsRes = builder.importBuffer(
+      `${labelPrefix}.opaque-params`,
+      () => ensureViewGpuBuffers(getViewState(activeViewKey)).opaqueParamsBuf,
+    );
+    if (!opaqueParamsRes.ok) return opaqueParamsRes;
+    const opaqueParamsHandle = opaqueParamsRes.value;
 
-    const prepareRasterOrSimple = (
-      frame: KernelStandardPipelineFrame,
-      res: Parameters<NonNullable<Parameters<typeof builder.addRasterPass>[1]['prepare']>>[1],
-    ) => {
+    const prepareOpaqueParamsBuffer = (frame: KernelStandardPipelineFrame): void => {
+      if (opaquePreparedFor === frame) return;
+      opaquePreparedFor = frame;
       const outW = Math.max(1, frame.width | 0);
       const outH = Math.max(1, frame.height | 0);
       const effScale = Math.max(0.5, Math.min(1.0, frame.renderScale ?? renderScale));
-      opaqueInW = Math.max(1, Math.round(outW * effScale));
-      opaqueInH = Math.max(1, Math.round(outH * effScale));
-      const { fallbackExp } = resolveTsrExposure(frame.camera, exposureHint, undefined);
+      const inExt = resolveRenderScaledExtent(outW, outH, effScale);
+      opaqueInW = inExt.width;
+      opaqueInH = inExt.height;
+      const vs = getViewState(activeViewKey);
+      const bufs = ensureViewGpuBuffers(vs);
+      const hasAeCandidate =
+        publishedAeHandle !== undefined ||
+        targets.extraBufferResolvers?.[AUTO_EXPOSURE_CANDIDATE_SLOT] !== undefined ||
+        resolveEyeAdaptRaw() !== undefined;
+      const { useEyeAdapt, fallbackExp } = resolveTsrExposure(
+        frame.camera,
+        exposureHint,
+        hasAeCandidate,
+      );
+      opaqueUseEyeAdapt = useEyeAdapt;
       opaqueF32[0] = fallbackExp;
       opaqueF32[1] = 0;
       opaqueF32[2] = 0;
       opaqueF32[3] = 0;
-      const opaqueSlice = res.writeUniform(opaqueBytes);
+      assets.writeBuffer(bufs.opaqueParamsBuf, 0, opaqueBytes);
+    };
+
+    const copyPassRes = builder.addCopyBufferPass('tsr-opaque-exposure-sync', {
+      source: aeCandidateHandle,
+      sourceOffset: 0,
+      destination: opaqueParamsHandle,
+      destinationOffset: 0,
+      byteLength: 4,
+      when(frame) {
+        prepareOpaqueParamsBuffer(frame);
+        return opaqueUseEyeAdapt;
+      },
+    });
+    if (!copyPassRes.ok) return copyPassRes;
+
+    const prepareOpaqueBindings = (
+      frame: KernelStandardPipelineFrame,
+      res: Parameters<NonNullable<Parameters<typeof builder.addRasterPass>[1]['prepare']>>[1],
+    ): void => {
+      prepareOpaqueParamsBuffer(frame);
+      const bufs = ensureViewGpuBuffers(getViewState(activeViewKey));
       const b = res.beginBindingSet();
       res.bindTexture(b, 0, srcColor);
       if (useCompute) {
         res.bindTexture(b, 1, opaqueGuide);
-        b.bindUniformSlice(2, opaqueSlice.offset, opaqueSlice.length);
+        b.bindBuffer(2, bufs.opaqueParamsBuf);
       } else {
-        b.bindUniformSlice(1, opaqueSlice.offset, opaqueSlice.length);
+        b.bindBuffer(1, bufs.opaqueParamsBuf);
       }
       opaqueBg = b.finish();
     };
@@ -1348,7 +1713,8 @@ export function createTsrKernelFeature(
       ? builder.addComputePass('tsr-measure-opaque', {
           textureReads: [srcColor],
           textureWrites: [opaqueGuide],
-          prepare: prepareRasterOrSimple,
+          bufferReads: [opaqueParamsHandle],
+          prepare: prepareOpaqueBindings,
           encode(pass) {
             pass.dispatch(
               shaders.opaque,
@@ -1363,10 +1729,11 @@ export function createTsrKernelFeature(
         })
       : builder.addRasterPass('tsr-measure-opaque', {
           reads: [srcColor],
+          bufferReads: [opaqueParamsHandle],
           colorAttachments: [
             { target: opaqueGuide, loadOp: 'clear', storeOp: 'store', clearColor: [0, 0, 0, 0] },
           ],
-          prepare: prepareRasterOrSimple,
+          prepare: prepareOpaqueBindings,
           encode(pass) {
             pass.setViewport(0, 0, opaqueInW, opaqueInH, 0, 1);
             pass.setScissor(0, 0, opaqueInW, opaqueInH);
@@ -1375,11 +1742,21 @@ export function createTsrKernelFeature(
         });
   };
 
-  // Pre-transparent feature: captures `tsr-opaque-guide` before fog and translucency mutate scene color
-  // so `tsr-moire-clamp` measures true `InputLumaModification` (UE 5.8.1 TSRMeasureFlickeringLuma).
+  // Post-opaque feature (`after-opaque`): captures `tsr-opaque-guide` after GI/SSS/Deferred Lighting
+  // and strictly before SSR, reflections, atmosphere, fog, clouds, water, and translucency.
   const opaqueFeature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: `${name}.opaque`,
-    stage: 'before-transparent',
+    stage: 'after-opaque',
+    after: ['baked-field', 'kernel.subsurface-scatter'],
+    before: [
+      'kernel.ssr',
+      'kernel.planar-reflection',
+      'kernel.atmosphere-sky.aerial',
+      'kernel.opaque-fog',
+      'kernel.volumetric-cloud',
+      'kernel.water-advanced',
+      'kernel.volumetric-fog',
+    ],
     enabled: options.enabled ?? true,
     install(builder, targets) {
       if (targets.sceneDepth === undefined) return ok(undefined);
@@ -1391,8 +1768,8 @@ export function createTsrKernelFeature(
       });
       if (!opaqueGuideRes.ok) return opaqueGuideRes;
       const opaqueGuide = opaqueGuideRes.value;
-      targets.setExtra?.(TSR_OPAQUE_GUIDE_EXTRA_KEY, opaqueGuide);
-      return installOpaqueMeasurePasses(builder, srcColor, opaqueGuide, `${name}.opaque`);
+      targets.setExtra?.(TSR_OPAQUE_GUIDE_EXTRA_SLOT, opaqueGuide);
+      return installOpaqueMeasurePasses(builder, targets, srcColor, opaqueGuide, `${name}.opaque`);
     },
   };
 
@@ -1410,15 +1787,20 @@ export function createTsrKernelFeature(
     install(builder, targets) {
       if (targets.sceneDepth === undefined) return ok(undefined);
       const srcColor = targets.currentColor ?? targets.sceneColor;
-      const depthSource = targets.extras?.gbufDepth ?? targets.sceneDepth;
+      const depthSource =
+        targets.resolvedDepth ??
+        targets.extras?.resolvedDepth ??
+        targets.extras?.gbufDepth ??
+        targets.sceneDepth;
       const depthView = builder.view(depthSource, { aspect: 'depth-only' });
       const sceneVelHandle = targets.extras?.[SCENE_VELOCITY_EXTRA_KEY];
       const coverageHandle = targets.extras?.[SCENE_COVERAGE_EXTRA_KEY];
-      const secondaryHandle = targets.extras?.[SCENE_SECONDARY_REACTIVITY_EXTRA_KEY];
+      const secondaryHandle = resolveTsrSecondaryReactivity(targets);
       const hasCoverage = coverageHandle !== undefined;
       const hasSecondary = secondaryHandle !== undefined;
       const leanTemporal = useCompute && !hasCoverage && !hasSecondary;
-      const hasTranslucentResponse = targets.hasTransparent === true;
+      const hasTransparent = targets.hasTransparent === true;
+      const hasTranslucentResponse = hasTransparent || hasSecondary;
       let translucentResponseProgram: ShaderProgramId | undefined;
       if (hasTranslucentResponse) {
         const trRes = ensureTranslucentResponseShader();
@@ -1439,10 +1821,6 @@ export function createTsrKernelFeature(
       let frameInH = 1;
       let frameOutW = 1;
       let frameOutH = 1;
-      let frameParamsSlice: { readonly offset: number; readonly length: number } = {
-        offset: 0,
-        length: TSR_PARAMS_BYTES,
-      };
       let frameViewSlice: { readonly offset: number; readonly length: number } = {
         offset: 0,
         length: SCENE_VELOCITY_VIEW_BYTES,
@@ -1453,9 +1831,10 @@ export function createTsrKernelFeature(
       let frameReset = true;
       let frameCurrExposure = 1;
       let frameUseEyeAdapt = false;
-      let frameCurrUnjitteredVp: Float32Array | undefined;
+      let frameEvalInput: TemporalViewEvaluationInput | undefined;
       let framePreparedFor: KernelStandardPipelineFrame | undefined;
-      let frameParamsPreparedFor: KernelStandardPipelineFrame | undefined;
+      let frameParamsBufPreparedFor: KernelStandardPipelineFrame | undefined;
+      let frameViewPreparedFor: KernelStandardPipelineFrame | undefined;
 
       const ensureSlots = (frame: KernelStandardPipelineFrame): void => {
         if (framePreparedFor === frame) return;
@@ -1471,6 +1850,22 @@ export function createTsrKernelFeature(
         frameInH = inH;
         frameOutW = outW;
         frameOutH = outH;
+
+        const viewId =
+          activeViewKey.length > 0 ? activeViewKey : (frame.camera.viewHistoryKey ?? 'default');
+        const evalInput = deriveTemporalViewEvaluationInput(frame, outW, outH, viewId);
+        frameEvalInput = evalInput;
+        const resetReason = evaluateTemporalViewResetReason(evalInput, vs.temporalHistory);
+        lastResetReason = resetReason;
+        if (resetReason !== undefined && resetReason !== 'first-frame') {
+          historyPool.invalidate(vs.colorKey);
+          historyPool.invalidate(vs.stabKey);
+          historyPool.invalidate(vs.dilatedKey);
+          historyPool.invalidate(vs.guideKey);
+          historyPool.invalidate(vs.moireKey);
+          historyPool.invalidate(vs.responseKey);
+          vs.hasPrevVp = false;
+        }
 
         const cRes = historyPool.acquire(vs.colorKey, {
           width: outW,
@@ -1534,7 +1929,8 @@ export function createTsrKernelFeature(
           ensureResurrectionSlot(vs, 1, outW, outH, inW, inH);
         }
 
-        const historyValid = colorSlot?.historyValid === true && vs.hasPrevVp;
+        const historyValid =
+          resetReason === undefined && colorSlot?.historyValid === true && vs.hasPrevVp;
         frameReset = !historyValid;
         frameResSource = resurrection
           ? pickSourceSlot(vs.resurrectionFrame, vs.resurrectionSlots, inW, inH, frameReset)
@@ -1688,7 +2084,7 @@ export function createTsrKernelFeature(
         builder.createTexture(label, { format });
 
       let opaqueGuide: KernelGraphTextureHandle;
-      const preOpaqueGuide = targets.extras?.[TSR_OPAQUE_GUIDE_EXTRA_KEY];
+      const preOpaqueGuide = targets.extras?.[TSR_OPAQUE_GUIDE_EXTRA_SLOT];
       if (preOpaqueGuide !== undefined) {
         opaqueGuide = preOpaqueGuide;
       } else {
@@ -1701,6 +2097,7 @@ export function createTsrKernelFeature(
         opaqueGuide = opaqueGuideRes.value;
         const inlineOpaqueRes = installOpaqueMeasurePasses(
           builder,
+          targets,
           srcColor,
           opaqueGuide,
           `${name}.inline-opaque`,
@@ -1817,151 +2214,108 @@ export function createTsrKernelFeature(
       const decision = decisionRes.value;
       const spatial = spatialRes.value;
 
-      let tsrParamsBufHandle: KernelGraphBufferHandle | undefined;
-      let eyeAdaptBufHandle: KernelGraphBufferHandle | undefined;
-      let exposureHistBufHandle: KernelGraphBufferHandle | undefined;
-      if (useCompute) {
-        const pRes = builder.importBuffer(
-          `${name}.params-buf`,
-          () => ensureViewGpuBuffers(frameViewState).tsrParamsBuf,
+      const publishedAeHandle = findPublishedAutoExposureCandidate(targets);
+      let aeCandidateHandle: KernelGraphBufferHandle;
+      if (publishedAeHandle !== undefined) {
+        aeCandidateHandle = publishedAeHandle;
+      } else {
+        const aeRes = builder.importBuffer(
+          `${name}.auto-exposure-candidate`,
+          () =>
+            targets.extraBufferResolvers?.[AUTO_EXPOSURE_CANDIDATE_SLOT]?.() ??
+            resolveEyeAdaptBuf(),
         );
-        if (!pRes.ok) return pRes;
-        tsrParamsBufHandle = pRes.value;
-        const eRes = builder.importBuffer(`${name}.eye-adapt-buf`, () => resolveEyeAdaptBuf());
-        if (!eRes.ok) return eRes;
-        eyeAdaptBufHandle = eRes.value;
-        const hRes = builder.importBuffer(
-          `${name}.exposure-history-buf`,
-          () => ensureViewGpuBuffers(frameViewState).exposureHistoryBuf,
-        );
-        if (!hRes.ok) return hRes;
-        exposureHistBufHandle = hRes.value;
+        if (!aeRes.ok) return aeRes;
+        aeCandidateHandle = aeRes.value;
       }
+      const pRes = builder.importBuffer(
+        `${name}.params-buf`,
+        () => ensureViewGpuBuffers(getViewState(activeViewKey)).tsrParamsBuf,
+      );
+      if (!pRes.ok) return pRes;
+      const tsrParamsBufHandle: KernelGraphBufferHandle = pRes.value;
+      const hRes = builder.importBuffer(
+        `${name}.exposure-history-buf`,
+        () => ensureViewGpuBuffers(getViewState(activeViewKey)).exposureHistoryBuf,
+      );
+      if (!hRes.ok) return hRes;
+      const exposureHistBufHandle: KernelGraphBufferHandle = hRes.value;
+
+      const framePackCtx: TsrFrameParamsPackContext = {
+        paramsBytes,
+        paramsF32,
+        paramsU32,
+        f32BitsF,
+        f32BitsU,
+        matScratchA,
+        matScratchB,
+        matScratchC,
+        currUnjitteredVp: frameCurrUnjitteredVpScratch,
+      };
+      const prepareFrameParamsBuffer = (frame: KernelStandardPipelineFrame): void => {
+        ensureSlots(frame);
+        if (frameParamsBufPreparedFor === frame) return;
+        frameParamsBufPreparedFor = frame;
+        const vs = frameViewState;
+        const cam = frame.camera;
+        const unjitVp = cam.unjitteredViewProj ?? cam.viewProj;
+        frameCurrUnjitteredVpScratch.set(unjitVp, 0);
+        const historyValid = !frameReset;
+        const hasAeCandidate =
+          publishedAeHandle !== undefined ||
+          targets.extraBufferResolvers?.[AUTO_EXPOSURE_CANDIDATE_SLOT] !== undefined ||
+          resolveEyeAdaptRaw() !== undefined;
+        const { useEyeAdapt, fallbackExp } = resolveTsrExposure(cam, exposureHint, hasAeCandidate);
+        frameUseEyeAdapt = useEyeAdapt;
+        frameCurrExposure = fallbackExp;
+
+        packTsrFrameParamsCore(
+          framePackCtx,
+          frame,
+          vs,
+          frameInW,
+          frameInH,
+          frameOutW,
+          frameOutH,
+          historyValid,
+          hasSecondary,
+          hasCoverage,
+          fallbackExp,
+          leanTemporal,
+          hasTransparent,
+        );
+        packTsrFrameParamsMatrices(framePackCtx, frame, vs, frameInW, historyValid, frameResSource);
+
+        const bufs = ensureViewGpuBuffers(vs);
+        assets.writeBuffer(bufs.tsrParamsBuf, 0, paramsBytes);
+        if (useEyeAdapt && !vs.hadGpuExposure) {
+          seedHistoryF32[0] = vs.prevGuideExposure;
+          seedHistoryF32[1] = vs.resurrectionSlots[0].exposure;
+          seedHistoryF32[2] = vs.resurrectionSlots[1].exposure;
+          seedHistoryF32[3] = 1;
+          assets.writeBuffer(bufs.exposureHistoryBuf, 0, seedHistoryBytes);
+          vs.hadGpuExposure = true;
+        }
+      };
 
       const prepareSharedParams = (
         frame: KernelStandardPipelineFrame,
         res: Parameters<NonNullable<Parameters<typeof builder.addComputePass>[1]['prepare']>>[1],
       ): void => {
-        ensureSlots(frame);
-        if (frameParamsPreparedFor === frame) return;
-        frameParamsPreparedFor = frame;
+        prepareFrameParamsBuffer(frame);
+        if (frameViewPreparedFor === frame) return;
+        frameViewPreparedFor = frame;
         const vs = frameViewState;
         const cam = frame.camera;
-        const unjitVp = cam.unjitteredViewProj ?? cam.viewProj;
-        frameCurrUnjitteredVp = new Float32Array(unjitVp);
-        const jxUv = cam.jitterNdc !== undefined ? cam.jitterNdc[0] * 0.5 : 0;
-        const jyUv = cam.jitterNdc !== undefined ? -cam.jitterNdc[1] * 0.5 : 0;
         const historyValid = !frameReset;
-        const analysisValid =
-          historyValid && vs.prevInputW === frameInW && vs.prevInputH === frameInH;
-        const deltaSeconds = Math.max(0.001, Math.min(0.25, frame.deltaSeconds ?? 1 / 60));
-        const { useEyeAdapt, fallbackExp } = resolveTsrExposure(
-          cam,
-          exposureHint,
-          useCompute ? resolveEyeAdaptRaw() : undefined,
-        );
-        frameUseEyeAdapt = useEyeAdapt;
-        frameCurrExposure = fallbackExp;
-
-        paramsBytes.fill(0);
-        paramsF32[0] = jxUv;
-        paramsF32[1] = jyUv;
-        paramsF32[2] = historyValid ? vs.prevJitterUv[0] : 0;
-        paramsF32[3] = historyValid ? vs.prevJitterUv[1] : 0;
-        paramsF32[4] = frameInW;
-        paramsF32[5] = frameInH;
-        paramsF32[6] = vs.prevInputW > 0 ? vs.prevInputW : frameInW;
-        paramsF32[7] = vs.prevInputH > 0 ? vs.prevInputH : frameInH;
-        paramsU32[8] = historyValid ? 1 : 0;
-        paramsU32[9] = analysisValid ? 1 : 0;
-        paramsU32[10] = vs.tsrFrameIndex >>> 0;
-        paramsU32[11] = hasSecondary ? 1 : 0;
-        paramsU32[12] = hasCoverage ? 1 : 0;
-        paramsF32[13] = deltaSeconds;
-        paramsF32[14] = frameOutW;
-        paramsF32[15] = frameOutH;
-
         const proj = cam.proj;
-        const proj0 = proj?.[0] ?? 0;
         const isOrtho =
           cam.projection === 'orthographic' || (proj !== undefined && (proj[15] ?? 0) > 0.5);
-        const halfExtent = proj !== undefined && Math.abs(proj0) > 1e-6 ? 1 / proj0 : 1;
         const near = cam.near ?? 0.1;
         const far = cam.far ?? 100;
-        paramsF32[16] = isOrtho ? 0 : halfExtent / frameInW;
-        paramsF32[17] = isOrtho ? halfExtent / frameInW : 0;
-        paramsF32[18] = isOrtho ? far : 0;
-        paramsF32[19] = 0;
+        const prevVpRef = historyValid ? vs.prevUnjitteredVp : frameCurrUnjitteredVpScratch;
 
-        const flicker = computeFlickerTerms(deltaSeconds, frameInW);
-        paramsF32[20] = flicker.invThreshold;
-        paramsF32[21] = flicker.invMaxParallax;
-        paramsF32[22] = fallbackExp;
-        paramsF32[23] = historyValid ? vs.prevGuideExposure : fallbackExp;
-
-        const prevVpRef = historyValid ? vs.prevUnjitteredVp : unjitVp;
-        paramsF32.set(clipToClip(matScratchA, matScratchB, matScratchC, unjitVp, prevVpRef), 24);
-        const dx = historyValid ? vs.prevCamPos[0] - cam.position[0] : 0;
-        const dy = historyValid ? vs.prevCamPos[1] - cam.position[1] : 0;
-        const dz = historyValid ? vs.prevCamPos[2] - cam.position[2] : 0;
-        paramsF32.set(
-          clipToClip(matScratchA, matScratchB, matScratchC, unjitVp, prevVpRef, [dx, dy, dz]),
-          40,
-        );
-
-        if (proj !== undefined && proj.length >= 16) {
-          paramsF32[56] = proj[10] ?? 0;
-          paramsF32[57] = proj[14] ?? 0;
-          paramsF32[58] = proj[11] ?? 0;
-          paramsF32[59] = proj[15] ?? 1;
-        } else {
-          const denom = Math.max(far - near, 1e-5);
-          if (isOrtho) {
-            paramsF32[56] = 1 / denom;
-            paramsF32[57] = far / denom;
-            paramsF32[58] = 0;
-            paramsF32[59] = 1;
-          } else {
-            paramsF32[56] = near / denom;
-            paramsF32[57] = (far * near) / denom;
-            paramsF32[58] = -1;
-            paramsF32[59] = 0;
-          }
-        }
-
-        if (frameResSource !== undefined) {
-          const slot = vs.resurrectionSlots[frameResSource];
-          paramsF32.set(
-            clipToClip(matScratchA, matScratchB, matScratchC, unjitVp, slot.viewProjection),
-            60,
-          );
-          paramsU32[76] = 1;
-          f32BitsF[0] = slot.exposure;
-          paramsU32[77] = f32BitsU[0] ?? 0;
-        } else {
-          paramsF32.set(mat4Identity(matScratchA), 60);
-          paramsU32[76] = 0;
-          paramsU32[77] = 0;
-        }
-        paramsU32[78] = leanTemporal ? 1 : 0;
-        paramsU32[79] = 0;
-
-        if (useCompute) {
-          const bufs = ensureViewGpuBuffers(vs);
-          assets.writeBuffer(bufs.tsrParamsBuf, 0, paramsBytes);
-          if (useEyeAdapt && !vs.hadGpuExposure) {
-            seedHistoryF32[0] = vs.prevGuideExposure;
-            seedHistoryF32[1] = vs.prevGuideExposure;
-            seedHistoryF32[2] = vs.resurrectionSlots[0].exposure;
-            seedHistoryF32[3] = vs.resurrectionSlots[1].exposure;
-            assets.writeBuffer(bufs.exposureHistoryBuf, 0, seedHistoryBytes);
-            vs.hadGpuExposure = true;
-          }
-        } else {
-          frameParamsSlice = res.writeUniform(paramsBytes);
-        }
-
-        const velSource = sceneVelocityProvider?.();
+        const velSource = sceneVelocityProvider?.() ?? getRegisteredSceneVelocitySource(targets);
         if (velSource !== undefined) {
           frameViewSlice = res.writeUniform(velSource.getVelocityViewBytes());
         } else {
@@ -1969,71 +2323,36 @@ export function createTsrKernelFeature(
           fallbackViewF32.set(cam.viewProj, 0);
           kernelMat4Invert(cam.viewProj, matScratchA);
           fallbackViewF32.set(matScratchA, 44);
-          fallbackViewF32.set(unjitVp, 196);
+          fallbackViewF32.set(frameCurrUnjitteredVpScratch, 196);
           fallbackViewF32.set(prevVpRef, 212);
           fallbackViewF32[228] = near;
-          fallbackViewF32[229] = far;
+          fallbackViewF32[229] = Number.isFinite(far) ? far : 0;
           fallbackViewF32[230] = isOrtho ? 1 : 0;
           fallbackViewF32[231] = historyValid ? 1 : 0;
           frameViewSlice = res.writeUniform(fallbackViewBytes);
         }
       };
 
-      if (
-        useCompute &&
-        shaders.syncTsrExposure !== undefined &&
-        tsrParamsBufHandle !== undefined &&
-        eyeAdaptBufHandle !== undefined &&
-        exposureHistBufHandle !== undefined
-      ) {
-        const syncShader = shaders.syncTsrExposure;
-        let syncTsrBg: BindingSetId = 0 as BindingSetId;
-        const syncTsrPass = builder.addComputePass('tsr-exposure-sync', {
-          bufferReads: [eyeAdaptBufHandle],
-          bufferWrites: [tsrParamsBufHandle, exposureHistBufHandle],
-          when(frame) {
-            ensureSlots(frame);
-            const { useEyeAdapt } = resolveTsrExposure(
-              frame.camera,
-              exposureHint,
-              resolveEyeAdaptRaw(),
-            );
-            return useEyeAdapt || frameViewState.hadGpuExposure;
-          },
-          prepare(frame, res) {
-            prepareSharedParams(frame, res);
-            const vs = frameViewState;
-            const bufs = ensureViewGpuBuffers(vs);
-            const writeIdx = vs.exposureParity;
-            const readIdx = writeIdx === 0 ? 1 : 0;
-            const flags =
-              (frameUseEyeAdapt ? 1 : 0) |
-              (!frameReset ? 2 : 0) |
-              (frameResSource !== undefined ? 4 : 0) |
-              (frameResStoreDue ? 8 : 0) |
-              (readIdx << 4) |
-              (writeIdx << 5) |
-              ((frameResSource ?? 0) << 6) |
-              (frameResStoreSlot << 7);
-            syncTsrU32[0] = flags >>> 0;
-            f32BitsF[0] = frameCurrExposure;
-            syncTsrU32[1] = f32BitsU[0] ?? 0;
-            syncTsrU32[2] = 0;
-            syncTsrU32[3] = 0;
-            const cfgSlice = res.writeUniform(syncTsrBytes);
-            const b = res.beginBindingSet();
-            b.bindBuffer(0, resolveEyeAdaptBuf());
-            b.bindBuffer(1, bufs.tsrParamsBuf);
-            b.bindBuffer(2, bufs.exposureHistoryBuf);
-            b.bindUniformSlice(3, cfgSlice.offset, cfgSlice.length);
-            syncTsrBg = b.finish();
-          },
-          encode(pass) {
-            if (syncTsrBg !== 0) pass.dispatch(syncShader, syncTsrBg, 0, 0, 1, 1, 1);
-          },
-        });
-        if (!syncTsrPass.ok) return syncTsrPass;
-      }
+      const exposureCopyRes = installTsrExposureCopyPasses(
+        builder,
+        {
+          aeCandidate: aeCandidateHandle,
+          tsrParams: tsrParamsBufHandle,
+          exposureHistory: exposureHistBufHandle,
+        },
+        (frame) => {
+          prepareFrameParamsBuffer(frame);
+          return {
+            useEyeAdapt: frameUseEyeAdapt,
+            hadGpuExposure: frameViewState.hadGpuExposure,
+            reset: frameReset,
+            resSource: frameResSource,
+            resStoreDue: frameResStoreDue,
+            resStoreSlot: frameResStoreSlot,
+          };
+        },
+      );
+      if (!exposureCopyRes.ok) return exposureCopyRes;
 
       // Helper for adding the 14 uniform-layout UE 5.8.1 compute or raster stages
       const addStage = (spec: {
@@ -2056,6 +2375,7 @@ export function createTsrKernelFeature(
         if (!useCompute) {
           return builder.addRasterPass(spec.passName, {
             reads: textureReads,
+            bufferReads: [tsrParamsBufHandle],
             colorAttachments: spec.writes.map((target) => ({
               target,
               loadOp: 'clear' as const,
@@ -2065,6 +2385,7 @@ export function createTsrKernelFeature(
             ...(spec.when === undefined ? {} : { when: spec.when }),
             prepare(frame, res) {
               prepareSharedParams(frame, res);
+              const bufs = ensureViewGpuBuffers(frameViewState);
               const b = res.beginBindingSet();
               const count = spec.reads.length;
               for (let i = 0; i < count; i++) {
@@ -2072,7 +2393,7 @@ export function createTsrKernelFeature(
                 if (readRef !== undefined) res.bindTexture(b, i, readRef);
               }
               b.bindSampler(count, linearSampler);
-              b.bindUniformSlice(count + 1, frameParamsSlice.offset, frameParamsSlice.length);
+              b.bindBuffer(count + 1, bufs.tsrParamsBuf);
               if (spec.bindVelocity) {
                 res.bindTexture(b, 17, depthView);
                 b.bindUniformSlice(18, frameViewSlice.offset, frameViewSlice.length);
@@ -2093,7 +2414,7 @@ export function createTsrKernelFeature(
         return builder.addComputePass(spec.passName, {
           textureReads,
           textureWrites: [...spec.writes],
-          ...(tsrParamsBufHandle !== undefined ? { bufferReads: [tsrParamsBufHandle] } : {}),
+          bufferReads: [tsrParamsBufHandle],
           ...(spec.when === undefined ? {} : { when: spec.when }),
           prepare(frame, res) {
             prepareSharedParams(frame, res);
@@ -2306,6 +2627,7 @@ export function createTsrKernelFeature(
                   inputGcs,
                   historyGcs,
                   resurrected,
+                  secondaryHandle ?? dilatedRead,
                 ],
                 writes: [guideWrite, decision, responseWrite],
                 wgX: 8,
@@ -2344,14 +2666,12 @@ export function createTsrKernelFeature(
           wgX: leanTemporal ? 16 : 8,
           wgY: 8,
           outputDomain: true,
-          onPrepare(frame) {
+          onPrepare() {
             const vs = frameViewState;
-            const unjitVp =
-              frameCurrUnjitteredVp ?? frame.camera.unjitteredViewProj ?? frame.camera.viewProj;
             vs.pendingResurrection = frameResStoreDue
               ? {
                   slot: frameResStoreSlot,
-                  viewProjection: Float32Array.from(unjitVp),
+                  viewProjection: Float32Array.from(frameCurrUnjitteredVpScratch),
                   inputWidth: frameInW,
                   inputHeight: frameInH,
                   exposure: frameCurrExposure,
@@ -2362,19 +2682,26 @@ export function createTsrKernelFeature(
           onEncoded(frame) {
             const vs = frameViewState;
             const cam = frame.camera;
-            const unjitVp = frameCurrUnjitteredVp ?? cam.unjitteredViewProj ?? cam.viewProj;
-            vs.prevUnjitteredVp.set(unjitVp, 0);
-            vs.prevCamPos[0] = cam.position[0];
-            vs.prevCamPos[1] = cam.position[1];
-            vs.prevCamPos[2] = cam.position[2];
-            vs.prevJitterUv[0] = cam.jitterNdc !== undefined ? cam.jitterNdc[0] * 0.5 : 0;
-            vs.prevJitterUv[1] = cam.jitterNdc !== undefined ? -cam.jitterNdc[1] * 0.5 : 0;
-            vs.prevInputW = frameInW;
-            vs.prevInputH = frameInH;
-            vs.prevGuideExposure = frameCurrExposure;
-            vs.exposureParity = vs.exposureParity === 0 ? 1 : 0;
-            vs.hasPrevVp = true;
-            vs.tsrFrameIndex += 1;
+            if (cam.skipTemporal !== true) {
+              vs.prevUnjitteredVp.set(frameCurrUnjitteredVpScratch, 0);
+              if (frameEvalInput !== undefined) {
+                commitTemporalViewHistory(
+                  vs.temporalHistory,
+                  frameEvalInput,
+                  frameCurrUnjitteredVpScratch,
+                );
+              }
+              vs.prevCamPos[0] = cam.position[0];
+              vs.prevCamPos[1] = cam.position[1];
+              vs.prevCamPos[2] = cam.position[2];
+              vs.prevJitterUv[0] = cam.jitterNdc !== undefined ? cam.jitterNdc[0] * 0.5 : 0;
+              vs.prevJitterUv[1] = cam.jitterNdc !== undefined ? -cam.jitterNdc[1] * 0.5 : 0;
+              vs.prevInputW = frameInW;
+              vs.prevInputH = frameInH;
+              vs.prevGuideExposure = frameCurrExposure;
+              vs.hasPrevVp = true;
+              vs.tsrFrameIndex += 1;
+            }
 
             // Commit staged resurrection snapshot metadata after successful pass encoding
             // (matching UE5 / resurrection.ts::commitResurrection).
@@ -2476,6 +2803,9 @@ export function createTsrKernelFeature(
         captures: resurrectionCaptures,
       };
     },
+    getLastResetReason() {
+      return lastResetReason;
+    },
     resetHistory() {
       for (const vs of viewStates.values()) {
         historyPool.invalidate(vs.colorKey);
@@ -2487,9 +2817,11 @@ export function createTsrKernelFeature(
         vs.resurrectionSlots[0].storedAt = undefined;
         vs.resurrectionSlots[1].storedAt = undefined;
         vs.pendingResurrection = undefined;
+        vs.temporalHistory.hasSubmitted = false;
         vs.hasPrevVp = false;
         vs.hadGpuExposure = false;
       }
+      lastResetReason = 'discontinuity';
     },
     dispose() {
       for (const id of shaders.all) assets.destroyShaderProgram(id);

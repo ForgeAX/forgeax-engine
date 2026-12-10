@@ -35,7 +35,7 @@ pub use android_policy::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use android_policy::{probe_adapter_info, run_one_frame_selftest};
-pub use executor::WgpuKernelExecutor;
+pub use executor::{SPLIT_STREAM_MASK_TAG_BIT, WgpuKernelExecutor};
 #[cfg(feature = "vello-gpu")]
 pub use executor::PendingVelloGpuUi;
 #[cfg(not(target_arch = "wasm32"))]

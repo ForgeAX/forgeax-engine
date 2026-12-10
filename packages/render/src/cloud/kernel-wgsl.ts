@@ -48,7 +48,13 @@ export const CLOUD_FRAME = {
   emissive: 116,
   /** `CLOUD_FRAME_MATERIAL_VEC4S` vec4f: parameters of a `program` medium. */
   material: 120,
-  floats: 152,
+  /** `vec4f`: rgb ground-level solar transmittance fallback, w reserved. */
+  groundSolar: 152,
+  /** `vec4f`: xyz planet origin (km), w planet radius (km) for `AtmosphereMedium`. */
+  atmosphereOriginRadius: 156,
+  /** `vec4f`: x atmosphere thickness (km), yzw reserved for `AtmosphereMedium`. */
+  atmosphereGeometry: 160,
+  floats: 164,
 } as const;
 
 const CLOUD_FRAME_WGSL = /* wgsl */ `
@@ -78,6 +84,9 @@ struct CloudFrame {
   sun_illuminance: vec4f,     // rgb
   emissive: vec4f,            // rgb analytic emission per meter
   material: array<vec4f, 8>,  // program medium parameters, packed by the cook's slot table
+  ground_solar: vec4f,        // rgb ground-level solar transmittance, w unused
+  atmosphere_origin_radius: vec4f, // xyz planet origin km, w planet radius km
+  atmosphere_geometry: vec4f,      // x atmosphere height km, yzw unused
 };
 @group(0) @binding(0) var<uniform> cloud: CloudFrame;
 
@@ -242,8 +251,75 @@ function programBindingsWgsl(
   return `${decls.join('\n')}\n`;
 }
 
+const CLOUD_KERNEL_ATMOSPHERE_STUB_PATTERN =
+  /struct AtmosphereMedium \{ planet: vec4f \}\s*fn atmosphere_position\([\s\S]*?fn atmosphere_solar_transmittance\([\s\S]*?\}/;
+
+const CLOUD_KERNEL_REAL_ATMOSPHERE_WGSL = /* wgsl */ `
+struct AtmosphereMedium {
+  originRadius: vec4f,
+  geometry: vec4f,
+};
+
+fn atmosphere_position(medium: AtmosphereMedium, worldPosition: vec3f) -> vec3f {
+  return worldPosition * 0.001 - medium.originRadius.xyz + vec3f(0.0, medium.originRadius.w, 0.0);
+}
+
+fn cloud_atmo_sphere(p: vec3f, direction: vec3f, radius: f32) -> vec2f {
+  let b = dot(p, direction);
+  let lengthP = length(p);
+  let c = (lengthP - radius) * (lengthP + radius);
+  let discriminant = b * b - c;
+  if discriminant < 0.0 { return vec2f(-1.0); }
+  let root = sqrt(discriminant);
+  return vec2f(-b - root, -b + root);
+}
+
+fn cloud_atmo_planet_visibility(medium: AtmosphereMedium, p: vec3f, sun: vec3f) -> f32 {
+  let radius = length(p);
+  if radius <= medium.originRadius.w {
+    return select(0.0, 1.0, radius == medium.originRadius.w && dot(p, sun) >= 0.0);
+  }
+  let ground = cloud_atmo_sphere(p, sun, medium.originRadius.w);
+  return select(1.0, 0.0, ground.x > 0.0 || ground.y > 0.0);
+}
+
+fn atmosphere_solar_transmittance(
+  medium: AtmosphereMedium,
+  p: vec3f,
+  directionToLight: vec3f,
+  transmittance: texture_2d<f32>,
+  filtering: sampler,
+) -> vec3f {
+  let bottom = medium.originRadius.w;
+  if bottom <= 0.0 || medium.geometry.x <= 0.0 { return vec3f(1.0); }
+  if cloud_atmo_planet_visibility(medium, p, directionToLight) < 0.5 { return vec3f(0.0); }
+  var position = p;
+  let top = bottom + medium.geometry.x;
+  if length(position) > top {
+    let interval = cloud_atmo_sphere(position, directionToLight, top);
+    if interval.x < 0.0 { return vec3f(1.0); }
+    position += directionToLight * interval.x;
+  }
+  let radius = clamp(length(position), bottom, top);
+  let mu = dot(position, directionToLight) / max(length(position), 0.0001);
+  let H = sqrt((top - bottom) * (top + bottom));
+  let rho = sqrt(max((radius - bottom) * (radius + bottom), 0.0));
+  let dist = max(-radius * mu + sqrt(max(radius * radius * mu * mu + (top - radius) * (top + radius), 0.0)), 0.0);
+  let minimum = top - radius;
+  let maximum = rho + H;
+  let uv = vec2f((dist - minimum) / max(maximum - minimum, 0.00001), rho / max(H, 0.00001));
+  let dims = vec2f(textureDimensions(transmittance, 0));
+  let subUv = (vec2f(0.5) + clamp(uv, vec2f(0.0), vec2f(1.0)) * (dims - vec2f(1.0))) / dims;
+  return textureSampleLevel(transmittance, filtering, subUv, 0.0).rgb;
+}
+`;
+
 /** Shared program text: frame uniform, the selected medium and the production kernels. */
 function cloudProgramWgsl(medium: CloudKernelMedium, programWgsl: string | undefined): string {
+  const prelude = CLOUD_KERNEL_PRELUDE_WGSL.replace(
+    CLOUD_KERNEL_ATMOSPHERE_STUB_PATTERN,
+    CLOUD_KERNEL_REAL_ATMOSPHERE_WGSL,
+  );
   const mediumWgsl =
     medium === 'program'
       ? `${programWgsl ?? ''}\n${PROGRAM_MEDIUM_ADAPTER_WGSL}`
@@ -257,7 +333,7 @@ function cloudProgramWgsl(medium: CloudKernelMedium, programWgsl: string | undef
     medium === 'sampled'
       ? CLOUD_KERNEL_TRACE_WGSL
       : CLOUD_KERNEL_TRACE_WGSL.replaceAll('texture_3d<f32>', 'texture_2d<f32>');
-  return [CLOUD_KERNEL_PRELUDE_WGSL, CLOUD_FRAME_WGSL, mediumWgsl, kernels].join('\n');
+  return [prelude, CLOUD_FRAME_WGSL, mediumWgsl, kernels].join('\n');
 }
 
 function depthWgsl(binding: number, msaa: boolean): string {
@@ -290,11 +366,11 @@ fn cloud_trace_ray(uv: vec2f, range: vec2f, step_phase: f32) -> CloudSampledTrac
   let settings = CloudSampledTraceSettings(cloud.layer, CLOUD_PLANET_RADIUS_METERS, range.y,
     15000.0, 2u, u32(cloud.sampling.x), u32(cloud.sampling.y), true, cloud.optical.w > 0.5,
     cloud.probe.w > 0.5, cloud.sampling.z, step_phase);
-  var atmosphere: AtmosphereMedium;
+  let atmosphere = AtmosphereMedium(cloud.atmosphere_origin_radius, cloud.atmosphere_geometry);
   let lighting = CloudTraceLighting(cloud.sun_direction.xyz, cloud.sun_illuminance.rgb,
     cloud.phase, cloud.multiple_scattering, cloud.shadow, true, cloud.map_origin,
     cloud.map_right, cloud.map_up, cloud.map_direction, cloud.map_settings, atmosphere,
-    vec4f(cloud.sky_ambient.rgb, 0.0), cloud.environment, vec4f(1.0));
+    cloud.sky_ambient, cloud.environment, cloud.ground_solar);
   return trace_sampled_cloud_lit(ray.origin, cloud_planet_position(ray.origin),
     ray.direction, cloud.wind_erosion.xyz, cloud_controls(), t_pattern, t_mask, t_profile,
     t_body, s_wrap, vec3f(0.0), settings, range.x, lighting, t_shadow_map, t_pattern, t_pattern);

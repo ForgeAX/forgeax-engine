@@ -59,7 +59,7 @@ function writeReferenceVertexAux(
     out[base + 8] = triCol.getX(i);
     out[base + 9] = triCol.getY(i);
     out[base + 10] = triCol.getZ(i);
-    out[base + 11] = 2;
+    out[base + 11] = triCol.itemSize >= 4 ? 3 + Math.max(0, Math.min(1, triCol.getW(i))) : 2;
   }
   if (col !== undefined) {
     out[base + 8] = col.itemSize >= 4 ? col.getW(i) : 1;

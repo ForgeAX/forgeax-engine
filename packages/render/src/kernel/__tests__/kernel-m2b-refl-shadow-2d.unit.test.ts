@@ -53,7 +53,11 @@ describe('Kernel parity unit checks: planar reflection mips/fog, shadow bias/fil
       .unwrap();
 
     let nextTexId = 10;
-    const createdTextures: Array<{ width: number; height: number; mipLevelCount?: number }> = [];
+    const createdTextures: Array<{
+      width: number;
+      height: number;
+      mipLevelCount?: number | undefined;
+    }> = [];
     const assets = {
       createTexture(desc: { width: number; height: number; mipLevelCount?: number }) {
         createdTextures.push({
@@ -68,6 +72,7 @@ describe('Kernel parity unit checks: planar reflection mips/fog, shadow bias/fil
 
     let lastCapture: Parameters<ReflectionHostAdapter['renderCaptureView']>[0] | undefined;
     let lastPlanarParams: PlanarReflectionRuntimeParams | undefined;
+    let inlineBindingActive = false;
     const host: ReflectionHostAdapter = {
       hdrFormat: 'rgba16float',
       enablePlanarReflection() {
@@ -81,6 +86,12 @@ describe('Kernel parity unit checks: planar reflection mips/fog, shadow bias/fil
           featureName: 'kernel.planar-reflection',
           setReflection(p) {
             lastPlanarParams = p;
+          },
+          setInlineBinding(active) {
+            inlineBindingActive = active;
+          },
+          isInlineBindingActive() {
+            return inlineBindingActive;
           },
           dispose() {},
         });

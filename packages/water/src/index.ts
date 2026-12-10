@@ -4,7 +4,18 @@ export * from './async-buoyancy.js';
 export * from './body-geometry.js';
 export * from './body-spline.js';
 export * from './buoyancy.js';
-export * from './capability-report.js';
+export {
+  createWaterCapabilityReport,
+  type WaterCapabilityReport,
+  type WaterCapabilityRequest,
+  type WaterCapabilitySelection,
+  type WaterCapabilityStatus,
+  type WaterConfiguration,
+  type WaterDeviceFacts,
+  type WaterQuality,
+  type WaterRendererFacts,
+  type WaterSubfeature,
+} from './capability-report.js';
 export * from './contracts.js';
 export * from './fluid-simulation.js';
 export * from './foam-input.js';

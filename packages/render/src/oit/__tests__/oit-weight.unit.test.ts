@@ -1,11 +1,23 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
+  createOitAccumulateColorTargets,
+  createOitAccumulateDepthStencil,
   createOitCompositeKernelFeature,
   type KernelAssetApi,
   type KernelOwnedAssetApi,
   type KernelShaderProgramDesc,
+  OIT_ACCUM_CLEAR,
+  OIT_ACCUM_FORMAT,
+  OIT_ACCUMULATE_WGSL_HELPER,
+  OIT_COMPOSITE_BLEND_STATE,
+  OIT_COMPOSITE_WGSL,
+  OIT_FRAGMENT_ENTRY,
+  OIT_PREMULTIPLIED_FRAGMENT_ENTRY,
+  OIT_SHARED_BLEND_STATE,
+  OIT_WEIGHT_CLEAR,
   ok,
+  resolveOitWeightFormat,
   type ShaderProgramId,
 } from '@forgeax/engine-render-kernel';
 import type { MaterialRenderState } from '@forgeax/engine-types';
@@ -22,6 +34,12 @@ import * as weight from '../weight';
 
 const OIT_WGSL = readFileSync(
   fileURLToPath(new URL('../../../../shader/src/oit.wgsl', import.meta.url)),
+  'utf8',
+);
+const OIT_PBR_SHADERS_SOURCE = readFileSync(
+  fileURLToPath(
+    new URL('../../../../render-kernel/src/pipeline/oit-pbr-shaders.ts', import.meta.url),
+  ),
   'utf8',
 );
 
@@ -160,8 +178,9 @@ describe('classifyOitDraw', () => {
     expect(new Set(reasons)).toEqual(new Set(OIT_INELIGIBLE_REASONS));
   });
 
-  it('owns blend, write mask and depth write in the kernel OIT accumulate pipelines', () => {
+  it('owns shared blend, Reverse-Z read-only depth, single-sample composite feature, and real PBR OIT shaders', () => {
     const registered: KernelShaderProgramDesc[] = [];
+    const createdBuffers: unknown[] = [];
     let nextId = 1;
     const assets: KernelAssetApi & KernelOwnedAssetApi = {
       createMesh: () => ok(nextId++ as never),
@@ -171,7 +190,10 @@ describe('classifyOitDraw', () => {
       createDynamicTexture: () => ok(nextId++ as never),
       uploadDynamicTexture: () => ok(undefined),
       destroyDynamicTexture: () => ok(undefined),
-      createBuffer: () => ok(nextId++ as never),
+      createBuffer: (desc) => {
+        createdBuffers.push(desc);
+        return ok(nextId++ as never);
+      },
       writeBuffer: () => ok(undefined),
       destroyBuffer: () => ok(undefined),
       createSampler: () => ok(nextId++ as never),
@@ -185,26 +207,74 @@ describe('classifyOitDraw', () => {
       destroyMaterial: () => ok(undefined),
     };
 
+    // Authoritative accumulate pipeline descriptors (shared across both WBOIT MRTs).
+    expect(OIT_SHARED_BLEND_STATE).toEqual(OIT_ACCUMULATE_BLEND);
+    expect(OIT_ACCUM_FORMAT).toBe('rgba16float');
+    expect(OIT_ACCUM_CLEAR).toEqual([0, 0, 0, 1]);
+    expect(OIT_WEIGHT_CLEAR).toEqual([0, 0, 0, 0]);
+    expect(resolveOitWeightFormat(true)).toBe('r16float');
+    expect(resolveOitWeightFormat(false)).toBe('rgba16float');
+    expect(createOitAccumulateColorTargets(true)).toEqual([
+      { format: 'rgba16float', blendState: OIT_ACCUMULATE_BLEND },
+      { format: 'r16float', blendState: OIT_ACCUMULATE_BLEND },
+    ]);
+    expect(createOitAccumulateColorTargets(false)).toEqual([
+      { format: 'rgba16float', blendState: OIT_ACCUMULATE_BLEND },
+      { format: 'rgba16float', blendState: OIT_ACCUMULATE_BLEND },
+    ]);
+    expect(createOitAccumulateDepthStencil('depth32float')).toEqual({
+      format: 'depth32float',
+      depthWriteEnabled: false,
+      depthCompare: 'greater-equal',
+    });
+    expect(createOitAccumulateDepthStencil('depth32float-stencil8')).toEqual({
+      format: 'depth32float-stencil8',
+      depthWriteEnabled: false,
+      depthCompare: 'greater-equal',
+    });
+
+    // `createOitCompositeKernelFeature` registers only the 1x composite pipeline (zero CPU stub shaders or buffers).
     const feature = createOitCompositeKernelFeature(assets).unwrap();
     try {
-      const accumPrograms = registered.filter((desc) => desc.fragmentEntryPoint === 'fs_oit');
-      expect(accumPrograms).toHaveLength(2);
-      for (const prog of accumPrograms) {
-        expect(prog.colorTargets).toEqual([
-          { format: 'rgba16float', blendState: OIT_ACCUMULATE_BLEND },
-          { format: 'r16float', blendState: OIT_ACCUMULATE_BLEND },
-        ]);
-        expect(prog.alphaToCoverage).toBeUndefined();
-        expect(prog.depthStencil).toEqual({
-          format: 'depth32float',
-          depthWriteEnabled: false,
-          depthCompare: 'greater-equal',
-        });
-        expect(prog.cullMode).toBe('none');
-      }
+      expect(createdBuffers).toHaveLength(0);
+      expect(registered).toHaveLength(1);
+      expect(registered.filter((desc) => desc.fragmentEntryPoint === OIT_FRAGMENT_ENTRY)).toEqual(
+        [],
+      );
+      expect(registered[0]).toMatchObject({
+        code: OIT_COMPOSITE_WGSL,
+        vertexEntryPoint: 'vs_oit_composite',
+        fragmentEntryPoint: 'fs_oit_composite',
+        colorTargets: [{ format: 'rgba16float', blendState: OIT_COMPOSITE_BLEND_STATE }],
+      });
+      expect(registered[0]?.sampleCount).toBeUndefined();
+      expect(feature.weightFormat).toBe('r16float');
+      expect(feature.hdrFormat).toBe('rgba16float');
+      expect(feature.getState()).toEqual({
+        enabled: false,
+        eligibleCount: 0,
+        r16floatRenderable: true,
+        hdrFormat: 'rgba16float',
+      });
+      feature.setState({ enabled: true, eligibleCount: 3 });
+      expect(feature.getState()).toMatchObject({ enabled: true, eligibleCount: 3 });
+      feature.clear();
+      expect(feature.getState()).toMatchObject({ enabled: false, eligibleCount: 0 });
     } finally {
       feature.dispose();
     }
+
+    // Real ECS PBR/Unlit OIT accumulation shaders live in `oit-pbr-shaders.ts` and splice `OIT_ACCUMULATE_WGSL_HELPER`.
+    expect(OIT_ACCUMULATE_WGSL_HELPER).toContain('struct OitOutput');
+    expect(OIT_ACCUMULATE_WGSL_HELPER).toContain('fn oitDepthWeight(');
+    expect(OIT_ACCUMULATE_WGSL_HELPER).toContain('fn oitAccumulateProjected(');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain(OIT_FRAGMENT_ENTRY);
+    expect(OIT_PBR_SHADERS_SOURCE).toContain(OIT_PREMULTIPLIED_FRAGMENT_ENTRY);
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('OIT_ACCUMULATE_WGSL_HELPER');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('WGSL_KERNEL_4BGL_PBR_OIT');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('WGSL_KERNEL_4BGL_SKINNED_OIT');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('WGSL_KERNEL_UNIFORM_PBR_OIT');
+    expect(OIT_PBR_SHADERS_SOURCE).toContain('WGSL_KERNEL_UNIFORM_UNLIT_OIT');
   });
 });
 

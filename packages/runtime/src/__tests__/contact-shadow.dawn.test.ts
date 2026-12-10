@@ -93,11 +93,23 @@ it('contact shadows darken only the anti-light contact band and replay from RHI 
     if (isLegacyInlineDeferred) {
       expect(topology('on')).toEqual(topology('off'));
     } else {
-      // Kernel conditionally allocates contact-depth + contact-mask passes only when enabled;
-      // the remaining scene/post draw topology must match identically.
-      const onTopo = topology('on');
-      const offTopo = topology('off');
-      expect(onTopo.slice(onTopo.length - offTopo.length)).toEqual(offTopo);
+      // Kernel conditionally allocates the contact-shadow mask pass (reusing GBuffer mainDepth)
+      // only when enabled; stripping contact-shadow mask work(s) must match the 'off' topology identically.
+      const contactMaskIndices = new Set<number>();
+      onModel?.works.forEach((work, index) => {
+        if (
+          work.pipeline.shaders.some((shader) =>
+            shader.source?.includes('directionalContactShadow'),
+          )
+        ) {
+          contactMaskIndices.add(index);
+        }
+      });
+      expect(contactMaskIndices.size).toBeGreaterThan(0);
+      const onTopoWithoutContact = topology('on').filter(
+        (_, index) => !contactMaskIndices.has(index),
+      );
+      expect(onTopoWithoutContact).toEqual(topology('off'));
     }
     const replayed: Record<string, Float32Array> = {};
     const adapter = (await webgpu.rhi.requestAdapter()).unwrap();

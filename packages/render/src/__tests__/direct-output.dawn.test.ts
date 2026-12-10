@@ -179,7 +179,8 @@ async function renderDawnShowcase(options: {
           colorAttachmentResolveTargetHandleIds?: readonly (string | undefined)[];
         };
         const label = event.desc.label ?? '';
-        if (label.split(' + ').includes('main') || label === 'standard-forward-opaque') {
+        const labelMembers = label.split(' + ');
+        if (labelMembers.includes('main') || labelMembers.includes('standard-forward-opaque')) {
           const viewId = event.colorAttachmentViewHandleIds?.[0];
           const texId = viewId === undefined ? undefined : viewToTex.get(viewId);
           if (texId !== undefined) mainColorFormat = texFormats.get(texId);

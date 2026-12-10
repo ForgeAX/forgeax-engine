@@ -6,7 +6,11 @@
 // once per mesh revision — weight updates never destroy or re-upload the mesh.
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { meshAttributeWindow } from '@forgeax/engine-geometry';
+import {
+  copyMeshAttribute,
+  decodeTangentFrame32,
+  meshAttributeWindow,
+} from '@forgeax/engine-geometry';
 import {
   type BufferId,
   type KernelResourceKey,
@@ -19,7 +23,7 @@ import {
   type MorphGeometrySourceDesc,
 } from '@forgeax/engine-render-kernel';
 import { MorphWeights } from '@forgeax/engine-scene';
-import type { AssetHandle, MeshAsset } from '@forgeax/engine-types';
+import type { AssetHandle, MeshAsset, VertexAttributeMap } from '@forgeax/engine-types';
 import { MeshFilter } from '../components/mesh-filter';
 import { MeshRenderer } from '../components/mesh-renderer';
 import { buildKernelVerticesFromMeshAsset, type EcsAssetSync } from './ecs-asset-sync';
@@ -146,8 +150,11 @@ function buildMorphSourceDesc(base: MeshAsset): MorphGeometrySourceDesc | undefi
   if (targets.some((t) => t.normal !== undefined)) {
     channels.push({ key: 'normal', bit: MORPH_CHANNEL_NORMAL, offset: 3, components: 3 });
   }
-  // Kernel layout shares words 8..11 between tangent and vertex colors.
-  if (!built.hasVertexColors && targets.some((t) => t.tangent !== undefined)) {
+  // Kernel layout shares words 8..11 between tangent and vertex colors while legacy @location(3)
+  // color packing is active (w > 1.5); enable tangent morphs whenever words 8..11 carry tangents.
+  const tangentSlotHasColor =
+    built.hasVertexColors && vertexCount > 0 && (built.vertices[11] ?? 0) > 1.5;
+  if (!tangentSlotHasColor && targets.some((t) => t.tangent !== undefined)) {
     channels.push({ key: 'tangent', bit: MORPH_CHANNEL_TANGENT, offset: 8, components: 4 });
   }
   if (channels.length === 0) return undefined;
@@ -204,6 +211,23 @@ function weightsEqual(a: Float32Array, b: ArrayLike<number>, count: number): boo
   return true;
 }
 
+const UV_CHANNEL_KEYS = ['uv', 'uv1', 'uv2', 'uv3', 'uv4', 'uv5', 'uv6', 'uv7'] as const;
+
+function applyTangentMorphDeltaCpu(base: Float32Array, delta: Float32Array, weight: number): void {
+  const vertexCount = Math.floor(base.length / 4);
+  // glTF/canonical morph targets may author tangent deltas as 3-component xyz or 4-component xyzw;
+  // handedness (lane 3) is always preserved from the rest frame.
+  const srcStride = delta.length === vertexCount * 3 ? 3 : 4;
+  const count = Math.min(vertexCount, Math.floor(delta.length / srcStride));
+  for (let v = 0; v < count; v++) {
+    const dst = v * 4;
+    const src = v * srcStride;
+    base[dst] = (base[dst] ?? 0) + weight * (delta[src] ?? 0);
+    base[dst + 1] = (base[dst + 1] ?? 0) + weight * (delta[src + 1] ?? 0);
+    base[dst + 2] = (base[dst + 2] ?? 0) + weight * (delta[src + 2] ?? 0);
+  }
+}
+
 function applyMorphChannelCpu(
   base: Float32Array,
   targets: NonNullable<MeshAsset['morphTargets']>,
@@ -211,24 +235,57 @@ function applyMorphChannelCpu(
   count: number,
   channel: 'position' | 'normal' | 'tangent',
 ): void {
-  const stride = channel === 'tangent' ? 4 : 3;
   for (let t = 0; t < count; t++) {
     const w = Number(weights[t] ?? 0);
     if (!Number.isFinite(w) || w === 0) continue;
     const delta = targets[t]?.[channel];
     if (delta === undefined) continue;
-    const len = Math.min(base.length, delta.length);
     if (channel === 'tangent') {
-      for (let i = 0; i + 3 < len; i += stride) {
-        base[i] = (base[i] ?? 0) + w * (delta[i] ?? 0);
-        base[i + 1] = (base[i + 1] ?? 0) + w * (delta[i + 1] ?? 0);
-        base[i + 2] = (base[i + 2] ?? 0) + w * (delta[i + 2] ?? 0);
-      }
+      applyTangentMorphDeltaCpu(base, delta, w);
     } else {
+      const len = Math.min(base.length, delta.length);
       for (let i = 0; i < len; i++) {
         base[i] = (base[i] ?? 0) + w * (delta[i] ?? 0);
       }
     }
+  }
+}
+
+function unpackBaseNormalAndTangent(base: MeshAsset): {
+  readonly normal: Float32Array | undefined;
+  readonly tangent: Float32Array | undefined;
+} {
+  if (base.attributes.tangentFrame !== undefined) {
+    const frame = meshAttributeWindow(base, 'tangentFrame');
+    if (frame !== undefined && frame.count > 0) {
+      const normal = new Float32Array(frame.count * 3);
+      const tangent = new Float32Array(frame.count * 4);
+      const scratch = new Float32Array(7);
+      for (let i = 0; i < frame.count; i++) {
+        decodeTangentFrame32(frame.data[frame.offset + i * frame.stride] as number, scratch);
+        const nOff = i * 3;
+        normal[nOff] = scratch[0] as number;
+        normal[nOff + 1] = scratch[1] as number;
+        normal[nOff + 2] = scratch[2] as number;
+        const tOff = i * 4;
+        tangent[tOff] = scratch[3] as number;
+        tangent[tOff + 1] = scratch[4] as number;
+        tangent[tOff + 2] = scratch[5] as number;
+        tangent[tOff + 3] = scratch[6] as number;
+      }
+      return { normal, tangent };
+    }
+  }
+  return {
+    normal: copyFloatChannel(base, 'normal'),
+    tangent: copyFloatChannel(base, 'tangent'),
+  };
+}
+
+function copyUvChannelsInto(base: MeshAsset, attributes: VertexAttributeMap): void {
+  for (const key of UV_CHANNEL_KEYS) {
+    const uv = copyFloatChannel(base, key);
+    if (uv !== undefined) attributes[key] = uv;
   }
 }
 
@@ -242,31 +299,30 @@ function buildStandaloneCpuMorphedMesh(
   const position = copyFloatChannel(base, 'position');
   if (position === undefined) return undefined;
   applyMorphChannelCpu(position, targets, weights, targetCount, 'position');
-  const normal = copyFloatChannel(base, 'normal');
+  const { normal, tangent } = unpackBaseNormalAndTangent(base);
   if (normal !== undefined) applyMorphChannelCpu(normal, targets, weights, targetCount, 'normal');
-  const tangent = copyFloatChannel(base, 'tangent');
   if (tangent !== undefined) {
     applyMorphChannelCpu(tangent, targets, weights, targetCount, 'tangent');
   }
-  const uv = copyFloatChannel(base, 'uv');
   const color = copyFloatChannel(base, 'color');
   const skinIndex = copyUint16Channel(base, 'skinIndex');
-  const skinWeight = copyFloatChannel(base, 'skinWeight');
+  const skinWeight = copyMeshAttribute(base, 'skinWeight') ?? copyFloatChannel(base, 'skinWeight');
+  const attributes: VertexAttributeMap = {
+    position,
+    ...(normal === undefined ? {} : { normal }),
+    ...(tangent === undefined ? {} : { tangent }),
+    ...(color === undefined ? {} : { color }),
+    ...(skinIndex === undefined ? {} : { skinIndex }),
+    ...(skinWeight === undefined ? {} : { skinWeight }),
+  };
+  copyUvChannelsInto(base, attributes);
   const aabb = computeBaseAabbFromInterleaved(position, position.length / 3, 3, undefined);
   return {
     ...base,
     attributeStorage: undefined,
     vertices: new Float32Array(0),
     aabb: new Float32Array(aabb),
-    attributes: {
-      position,
-      ...(normal === undefined ? {} : { normal }),
-      ...(tangent === undefined ? {} : { tangent }),
-      ...(uv === undefined ? {} : { uv }),
-      ...(color === undefined ? {} : { color }),
-      ...(skinIndex === undefined ? {} : { skinIndex }),
-      ...(skinWeight === undefined ? {} : { skinWeight }),
-    },
+    attributes,
   };
 }
 

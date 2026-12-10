@@ -82,12 +82,12 @@ it('presents 60 real WebGL2 frames with the portable histogram exposure plan', {
       // Numeric exposure stays on the GPU; inspection never invents a CPU estimate.
       actual: null,
       actualState: 'gpu-resident',
-      cost: { histogramBytes: 1024, passCount: 5, physicalPassCount: 5 },
+      cost: { histogramBytes: 1024, passCount: 4, physicalPassCount: 4 },
       receipt: { committed: true },
     });
     expect(output.autoExposure?.recentFailure).toBeUndefined();
     expect(output.graphPassNames.filter((name) => name.startsWith('auto-exposure-'))).toHaveLength(
-      5,
+      4,
     );
     expect(app.lastError).toBeUndefined();
   } finally {

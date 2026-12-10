@@ -3604,7 +3604,36 @@ async function captureSurfaceMsaaEdgeFrame(input: {
     (candidate) => candidate.domain === 'linear-hdr',
   ) as SurfaceOpticalLinearHdrObservation | undefined;
   const inspection = input.renderer.inspect();
-  const submission = inspection.renderScene.submission;
+  const verified = verifySurfaceMsaaObservationSubmission(
+    receipt,
+    observation,
+    inspection.renderScene.submission,
+  );
+  const pairedPasses = verifySurfaceMsaaPairedPasses(
+    inspection.perFramePassNames,
+    input.sampleCount,
+  );
+  return Object.freeze({
+    sampleCount: input.sampleCount,
+    cameraOffsetX: input.cameraOffsetX,
+    receipt: Object.freeze({
+      frameId: receipt.frameId,
+      deviceGeneration: receipt.deviceGeneration,
+      backendId: requireSurfaceReceiptBackendId(receipt, 'surface-msaa-edge'),
+      graphGeneration: receipt.graphGeneration,
+    }),
+    observation: verified.observation,
+    resourceGeneration: verified.resourceGeneration,
+    viewIdentity: verified.viewIdentity,
+    pairedPasses: Object.freeze([...pairedPasses]),
+  });
+}
+
+function verifySurfaceMsaaObservationSubmission(
+  receipt: FrameReceipt,
+  observation: SurfaceOpticalLinearHdrObservation | undefined,
+  submission: ReturnType<Renderer['inspect']>['renderScene']['submission'],
+) {
   if (
     observation === undefined ||
     observation.metadata.format !== 'rgba16float' ||
@@ -3622,35 +3651,34 @@ async function captureSurfaceMsaaEdgeFrame(input: {
   ) {
     throw new Error('surface-msaa-edge: observation/submission identity is incomplete');
   }
-  const pairedPasses = inspection.perFramePassNames.filter((name) =>
-    name.startsWith('single-layer-medium-'),
-  );
-  const expectedPasses =
-    input.sampleCount === 4
-      ? ['single-layer-medium-opaque-resolve', 'single-layer-medium-nearest-resolve']
-      : [
-          'single-layer-medium-raw-depth-producer',
-          'single-layer-medium-nearest-depth-sampled-producer',
-        ];
-  if (expectedPasses.some((name) => !pairedPasses.includes(name))) {
-    throw new Error(
-      `surface-msaa-edge: ${input.sampleCount}x paired pass facts missing ${JSON.stringify(pairedPasses)}`,
-    );
-  }
-  return Object.freeze({
-    sampleCount: input.sampleCount,
-    cameraOffsetX: input.cameraOffsetX,
-    receipt: Object.freeze({
-      frameId: receipt.frameId,
-      deviceGeneration: receipt.deviceGeneration,
-      backendId: requireSurfaceReceiptBackendId(receipt, 'surface-msaa-edge'),
-      graphGeneration: receipt.graphGeneration,
-    }),
+  return {
     observation,
     resourceGeneration: submission.resourceGeneration,
     viewIdentity: submission.viewIdentity,
-    pairedPasses: Object.freeze([...pairedPasses]),
-  });
+  };
+}
+
+function verifySurfaceMsaaPairedPasses(allPasses: readonly string[], sampleCount: 1 | 4) {
+  const pairedPasses = allPasses.filter(
+    (name) =>
+      name.startsWith('single-layer-medium-') ||
+      name === 'standard-opaque-depth-snapshot' ||
+      name === 'standard-transmission-copy-1',
+  );
+  const prereqPass =
+    sampleCount === 4 ? 'single-layer-medium-opaque-resolve' : 'standard-opaque-depth-snapshot';
+  const prereqIdx = allPasses.indexOf(prereqPass);
+  const mediumIdx = allPasses.indexOf('single-layer-medium-color');
+  if (
+    prereqIdx < 0 ||
+    mediumIdx <= prereqIdx ||
+    (sampleCount === 1 && allPasses.includes('single-layer-medium-opaque-resolve'))
+  ) {
+    throw new Error(
+      `surface-msaa-edge: ${sampleCount}x paired pass facts missing ${JSON.stringify(pairedPasses)}`,
+    );
+  }
+  return pairedPasses;
 }
 
 function detachSurfaceMsaaEdgeCapture(capture: SurfaceMsaaEdgeCapture): Omit<

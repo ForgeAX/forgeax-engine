@@ -451,27 +451,33 @@ describe('SpotLight shadow slot isolation (RC-E1)', () => {
     expect(view.f32[SPOT_SHADOW_VP_FLOAT_OFFSET + 15]).toBe(1);
   });
 
-  it('emits dedicated spot_shadow_lights/vp/rect WGSL sampling routed via spot_shadow_for without flags_meta.z fallback', () => {
+  it('emits dedicated spot_shadow_lights/vp and Wave D texture_depth_2d_array t_shadow_spot sampling via spot_shadow_for', () => {
     expect(KERNEL_STANDARD_VIEW_UNIFORM).toContain('spot_shadow_lights: array<vec4<i32>, 2>,');
     expect(KERNEL_STANDARD_VIEW_UNIFORM).toContain('spot_shadow_vp: array<mat4x4<f32>, 8>,');
     expect(KERNEL_STANDARD_VIEW_UNIFORM).toContain('spot_shadow_atlas_rect: array<vec4<f32>, 8>,');
 
     for (const shader of [WGSL_KERNEL_4BGL_PBR, WGSL_KERNEL_4BGL_PBR_SKINNED]) {
+      expect(shader).toContain('var t_shadow_spot: texture_depth_2d_array;');
       expect(shader).toContain('fn spot_shadow_for(');
       expect(shader).toContain('fn calc_spot_receiver_plane_gradient(');
       expect(shader).toContain('fn sample_spot_shadow_pcf(');
       expect(shader).toContain('u_view.spot_shadow_vp[spot_idx]');
-      expect(shader).toContain('u_view.spot_shadow_atlas_rect[spot_idx]');
+      expect(shader).toContain('let layer = i32(spot_idx);');
+      expect(shader).toContain(
+        'shadow_sample_compare_2d_array(t_shadow_spot, tap_uv, layer, tap_d)',
+      );
       expect(shader).toContain('shadow_clip.w > 1e-5');
       expect(shader).toContain('let use_plane_grad = (u_view.view_flags.x & 16u) == 0u;');
       expect(shader).toContain(
         'let ue_slope = clamp(sqrt(max(1.0 - nol * nol, 0.0)) / max(nol, 1e-4), 0.0, 2.0);',
       );
-      expect(shader).toContain('min(0.0, dot(grad, (u1 - atlas_uv) * inv_rect))');
+      expect(shader).toContain(
+        'let tap_d = clamp(base_depth + max(0.0, dot(grad, tap_uv - layer_uv)), 0.0, 1.0);',
+      );
       expect(shader).toContain('else if (kind == 2u)');
       expect(shader).toContain('let spot_slot = spot_shadow_for(i);');
       expect(shader).toContain(
-        'sample_spot_shadow_pcf(u32(spot_slot), _sh_world_pos, geom_n, l, sp_sh.y, sp_sh.z)',
+        'sample_spot_shadow_pcf(u32(spot_slot), _sh_world_pos, geom_n, l, sp_sh.y, sp_sh.z, in.pos.xy)',
       );
       // Ensure SpotLights never fall back to flags_meta.z / sample_cascade_pcf.
       expect(shader).not.toContain(

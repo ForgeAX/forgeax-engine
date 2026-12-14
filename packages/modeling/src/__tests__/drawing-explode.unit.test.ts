@@ -6,14 +6,13 @@ import {
   drawingDxf,
   drawingSvg,
   type ExplodedPart,
-  explodeDrawing,
   explodeMesh,
   lookFrame,
-  meshViewEdges,
   model,
   ORTHO_VIEWS,
   resolveDrawing,
-} from '../index';
+} from '..';
+import { explodeDrawing, meshViewEdges } from './helpers/drawing-explode';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
 

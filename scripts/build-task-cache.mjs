@@ -144,7 +144,7 @@ export function rootToolchainFiles(root) {
 export function packageInputFiles(root, directory) {
   // Producer scratch is not authored input; keep recipes, patches and outputs
   // under their existing source/provenance and output-inventory checks.
-  const excludedPaths = new Set([resolve(root, 'packages/dawn-node/.native-build')]);
+  const excludedPaths = new Set();
   if (existsSync(resolve(directory, 'Cargo.toml'))) excludedPaths.add(resolve(directory, 'target'));
   const producerFiles = ['physics-rapier2d', 'physics-rapier3d'].some(
     (name) => resolve(directory) === resolve(root, 'packages', name),

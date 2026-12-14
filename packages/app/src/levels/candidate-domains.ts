@@ -118,6 +118,8 @@ export class CandidateDomains {
   }
   *reprepare(): Generator<void> {
     if (!this.canReprepare()) throw Error('a changed Level source requires a new candidate');
+    // An earlier attempt may have been left mid-wait when participation changed.
+    while (this.wait !== undefined) yield;
     yield* this.retireNative();
     this.refreshViews = false;
     yield* this.prepareNative();
@@ -168,10 +170,10 @@ export class CandidateDomains {
 
   /**
    * Static collision switches with the source inside the same fixed boundary, so a Level with
-   * colliders exchanges like one without.
+   * colliders exchanges like one without, and so does a Level that holds colliders alone.
    */
   get canExchangeVisual(): boolean {
-    return this.options.render.hasRasterRows && this.isCurrent();
+    return this.isCurrent();
   }
 
   restoreVisualSource(active: boolean): void {

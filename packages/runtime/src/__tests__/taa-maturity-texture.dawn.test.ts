@@ -1,9 +1,10 @@
 import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { testAssets } from './helpers/runtime-assets';
 import { downsample, error, json, save, scene } from './taa-maturity.fixture';
 

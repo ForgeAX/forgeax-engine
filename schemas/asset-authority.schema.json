@@ -350,11 +350,11 @@
         "authority": {
           "id": "game-project-manifest-authority",
           "kind": "engine-project-manifest",
-          "sources": ["packages/project/src/loader.ts"]
+          "sources": ["packages/devkit/src/project/loader.ts"]
         },
-        "runtimeSource": ["packages/project/src/loader.ts"],
+        "runtimeSource": ["packages/devkit/src/project/loader.ts"],
         "lifecycle": "manifest-validated-not-cataloged",
-        "owner": "packages/project",
+        "owner": "packages/devkit",
         "catalog": "excluded",
         "sourceKeyPolicy": "not-applicable",
         "producerIds": ["engine-project-manifest"]
@@ -452,11 +452,11 @@
         "authority": {
           "id": "audio-source-meta-authority",
           "kind": "external-source-and-meta",
-          "sources": ["packages/audio-webaudio/src/audio-importer.ts"]
+          "sources": ["packages/audio/src/importer/index.ts"]
         },
-        "runtimeSource": ["packages/audio-webaudio/src/audio-importer.ts"],
+        "runtimeSource": ["packages/audio/src/importer/index.ts"],
         "lifecycle": "source-meta-to-catalog-buffer-or-verified-stream",
-        "owner": "packages/audio-webaudio and packages/import",
+        "owner": "packages/audio and packages/import",
         "catalog": "included",
         "sourceKeyPolicy": "required",
         "producerIds": ["audio-webaudio-importer", "import-runner"]
@@ -690,8 +690,8 @@
       },
       {
         "id": "audio-webaudio-importer",
-        "owner": "packages/audio-webaudio",
-        "sourceFiles": ["packages/audio-webaudio/src/audio-importer.ts"],
+        "owner": "packages/audio",
+        "sourceFiles": ["packages/audio/src/importer/index.ts"],
         "categories": ["audio"],
         "outputs": [
           {
@@ -788,10 +788,10 @@
       },
       {
         "id": "engine-project-manifest",
-        "owner": "packages/project",
+        "owner": "packages/devkit",
         "sourceFiles": [
-          "packages/project/src/loader.ts",
-          "packages/project/src/__tests__/schema.test.ts"
+          "packages/devkit/src/project/loader.ts",
+          "packages/devkit/src/project/__tests__/schema.test.ts"
         ],
         "categories": ["game-config"],
         "outputs": [

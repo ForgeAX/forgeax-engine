@@ -1,4 +1,4 @@
-import type { SamplerDescriptor, TextureFormat } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-types';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,
   GPU_TEXTURE_USAGE_COPY_SRC,
@@ -25,7 +25,7 @@ export interface RenderFeatureTextureDescriptor {
   /** Ordinary scene materials sample this output after feature production. */
   readonly consumer?: 'material';
 }
-export type RenderFeatureSamplerDescriptor = Omit<SamplerDescriptor, 'label'>;
+export type RenderFeatureSamplerDescriptor = Omit<GPUSamplerDescriptor, 'label'>;
 /** The exact admitted RHI usage mask, or zero for an invalid feature texture. */
 export function featureTextureUsage(value: RenderFeatureTextureDescriptor): number {
   const layers = value.layers ?? 1;

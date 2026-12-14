@@ -9,23 +9,23 @@ import {
   MeshRenderer,
   renderPublicationTransfers,
 } from '@forgeax/engine-render';
-import { RhiError } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   replayDeviceRequest,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { createBuiltinMaterialAsset } from '@forgeax/engine-shader';
 import { ok } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { expect } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { compactTape } from './compact-tape.fixture';

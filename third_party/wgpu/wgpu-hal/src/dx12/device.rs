@@ -227,6 +227,7 @@ impl super::Device {
             mem_allocator,
             compiler_container,
             shader_cache: Default::default(),
+            in_flight_shaders: Default::default(),
             disk_shader_cache: super::disk_cache::DiskShaderCache::from_env(),
             counters: Default::default(),
             limits: limits.clone(),
@@ -408,14 +409,98 @@ impl super::Device {
             }
         };
 
-        {
-            let mut shader_cache = self.shader_cache.lock();
-            let nr_of_shaders_compiled = shader_cache.nr_of_shaders_compiled;
-            if let Some(value) = shader_cache.entries.get_mut(&key) {
-                value.last_used = nr_of_shaders_compiled;
-                return Ok(value.shader.clone());
+        enum InFlightClaim {
+            Wait(Arc<super::InFlightShaderSlot>),
+            Lead(Arc<super::InFlightShaderSlot>),
+        }
+
+        struct InFlightShaderGuard<'a> {
+            map: &'a Mutex<hashbrown::HashMap<ShaderCacheKey, Arc<super::InFlightShaderSlot>>>,
+            key: ShaderCacheKey,
+            slot: Arc<super::InFlightShaderSlot>,
+            finished: bool,
+        }
+
+        impl InFlightShaderGuard<'_> {
+            fn finish_ok(mut self, shader: super::CompiledShader) {
+                self.map.lock().remove(&self.key);
+                *self.slot.state.lock() = super::InFlightShaderState::Ready(shader);
+                self.slot.ready.notify_all();
+                self.finished = true;
             }
         }
+
+        impl Drop for InFlightShaderGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.map.lock().remove(&self.key);
+                    *self.slot.state.lock() = super::InFlightShaderState::Failed;
+                    self.slot.ready.notify_all();
+                }
+            }
+        }
+
+        let guard = loop {
+            {
+                let mut shader_cache = self.shader_cache.lock();
+                let nr_of_shaders_compiled = shader_cache.nr_of_shaders_compiled;
+                if let Some(value) = shader_cache.entries.get_mut(&key) {
+                    value.last_used = nr_of_shaders_compiled;
+                    return Ok(value.shader.clone());
+                }
+            }
+
+            let claim = {
+                let mut in_flight = self.in_flight_shaders.lock();
+                if let Some(existing) = in_flight.get(&key) {
+                    InFlightClaim::Wait(Arc::clone(existing))
+                } else {
+                    let slot = Arc::new(super::InFlightShaderSlot {
+                        state: Mutex::new(super::InFlightShaderState::Pending),
+                        ready: parking_lot::Condvar::new(),
+                    });
+                    in_flight.insert(key.clone(), Arc::clone(&slot));
+                    InFlightClaim::Lead(slot)
+                }
+            };
+
+            match claim {
+                InFlightClaim::Wait(slot) => {
+                    let mut state = slot.state.lock();
+                    while matches!(*state, super::InFlightShaderState::Pending) {
+                        slot.ready.wait(&mut state);
+                    }
+                    if let super::InFlightShaderState::Ready(ref compiled) = *state {
+                        return Ok(compiled.clone());
+                    }
+                    // Leader failed or panicked — loop around to re-check cache or compile.
+                    continue;
+                }
+                InFlightClaim::Lead(slot) => {
+                    let guard = InFlightShaderGuard {
+                        map: &self.in_flight_shaders,
+                        key: key.clone(),
+                        slot,
+                        finished: false,
+                    };
+                    // Re-check shader_cache once after claiming leadership in case a previous
+                    // leader completed right before we inserted our in-flight slot.
+                    let cached = {
+                        let mut shader_cache = self.shader_cache.lock();
+                        let nr_of_shaders_compiled = shader_cache.nr_of_shaders_compiled;
+                        shader_cache.entries.get_mut(&key).map(|value| {
+                            value.last_used = nr_of_shaders_compiled;
+                            value.shader.clone()
+                        })
+                    };
+                    if let Some(shader) = cached {
+                        guard.finish_ok(shader.clone());
+                        return Ok(shader);
+                    }
+                    break guard;
+                }
+            }
+        };
 
         let source_name = stage.module.raw_name.as_deref();
         let stage_str = naga::back::hlsl::shader_stage_to_hlsl_str(naga_stage);
@@ -479,14 +564,15 @@ impl super::Device {
             };
             shader_cache.entries.insert(key, value);
 
-            // Retain all entries that have been used since we compiled the last 100 shaders.
-            if shader_cache.entries.len() > 200 {
+            // Retain recently used compiled shaders across large multi-material scenes.
+            if shader_cache.entries.len() > 1024 {
                 shader_cache
                     .entries
-                    .retain(|_, v| v.last_used >= nr_of_shaders_compiled - 100);
+                    .retain(|_, v| v.last_used >= nr_of_shaders_compiled.saturating_sub(512));
             }
         }
 
+        guard.finish_ok(compiled_shader.clone());
         Ok(compiled_shader)
     }
 

@@ -3,7 +3,7 @@
 // This is the dawn-side counterpart of the browser AC-02 case in
 // `renderer-ready.test.ts`. The browser case uses a vitest mock GPUDevice
 // with a recorded `order[]` log to spy on `createShaderModule`; the dawn
-// project drives the real wgpu-wasm + naga binding through `rhi-wgpu`.
+// project drives the real render-wasm + naga binding through `rhi-wgpu`.
 // Asserting `ready.ok === true` is sufficient for the dual-impl regression
 // gate: pre-fix the unconditional Step 2 entry-scan would reject because
 // the empty manifest carries neither the `f_schlick` PBR entry nor the

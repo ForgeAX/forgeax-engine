@@ -1,4 +1,3 @@
-import type { Buffer, RhiDevice, Sampler, Texture } from '@forgeax/engine-rhi';
 
 export const EXTENDED_LIGHTING_TOPOLOGY = 'extendedLighting' as const;
 export const IES_SLICE_CAPACITY = 32;
@@ -58,17 +57,21 @@ export interface ExtendedLightingResourceCandidate {
   readonly iesSliceCount: number;
   readonly cookieSliceCount: number;
   readonly cookieMatrices: number;
-  readonly sampler: Sampler;
-  readonly iesTexture: Texture | undefined;
-  readonly cookieTexture: Texture | undefined;
-  readonly cookieMatrixBuffer: Buffer | undefined;
+  readonly sampler: GPUSampler;
+  readonly iesTexture: GPUTexture | undefined;
+  readonly cookieTexture: GPUTexture | undefined;
+  readonly cookieMatrixBuffer: GPUBuffer | undefined;
   readonly descriptorBytes: number;
   readonly uploadCount: number;
 }
 
 export function deriveExtendedLightingCapability(
   device: {
-    readonly caps: Pick<RhiDevice['caps'], 'storageBuffer' | 'rgba16floatRenderable' | 'samplerAliasing'>;
+    readonly caps: {
+      readonly storageBuffer: boolean;
+      readonly rgba16floatRenderable: boolean;
+      readonly samplerAliasing: boolean;
+    };
     readonly limits: Readonly<Record<string, number | undefined>>;
   },
 ): ExtendedLightingCapabilityResult {

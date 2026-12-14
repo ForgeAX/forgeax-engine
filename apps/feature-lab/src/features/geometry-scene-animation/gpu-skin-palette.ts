@@ -1,9 +1,9 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import type { EntityHandle } from '@forgeax/engine/ecs';
 import { packInterleavedVertexAttributes } from '@forgeax/engine/geometry';
+import { Skin } from '@forgeax/engine/geometry/skinning';
 import { quat } from '@forgeax/engine/math';
 import { ChildOf, GlobalTransform, Name, Transform } from '@forgeax/engine/scene';
-import { Skin } from '@forgeax/engine/skinning';
 import type { MeshAsset, SkeletonAsset, VertexAttributeMap } from '@forgeax/engine/types';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { material, spawnMesh, spawnStage } from '../../lab/stage';

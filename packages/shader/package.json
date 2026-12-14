@@ -5,7 +5,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "sideEffects": false,
-  "description": "Runtime shader registry \u2014 content-addressable manifest lookup \u2192 rhi.createShaderModule. Physically isolated from the build-time triple @forgeax/engine-shader-compiler / @forgeax/engine-naga / @forgeax/engine-wgpu-wasm (AC-06 \u4e09\u91cd\u95f8\u95e8 grep \u5b88\u62a4).",
+  "description": "Runtime shader registry — content-addressable manifest lookup → rhi.createShaderModule. Physically isolated from the build-time pair @forgeax/engine-shader-compiler (including ./naga) / @forgeax/engine-render-wasm (AC-06 三重闸门 grep 守护).",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -30,7 +30,6 @@
   "dependencies": {
     "@forgeax/engine-codec": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "@noble/hashes": "^2.2.0"

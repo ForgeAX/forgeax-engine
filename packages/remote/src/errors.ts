@@ -8,7 +8,7 @@
 // `implements` the type-side interface so the two sides cannot drift
 // (architecture-principles #1 SSOT).
 //
-// Shape (mirrors @forgeax/engine-rhi/src/errors.ts RhiError 4-field surface for
+// Shape (mirrors @forgeax/engine-types RhiError 4-field surface for
 // charter proposition 5 consistent abstraction):
 // - `RemoteErrorCode` = closed union 5 members (re-exported from types).
 //   tsc strict-mode guards exhaustive switch completeness (charter
@@ -37,7 +37,7 @@ import type {
 export type { RemoteErrorCode };
 
 /**
- * Structured remote error. Four core fields plus bounded detail, mirroring `@forgeax/engine-rhi`
+ * Structured remote error. Four core fields plus bounded detail, mirroring `@forgeax/engine-types`
  * `RhiError` (charter proposition 5 consistent abstraction; AGENTS.md
  * "Errors are structured"). The class `implements RemoteErrorShape`
  * (the structural interface re-exported from `@forgeax/engine-types`) so the type

@@ -202,6 +202,7 @@ message(STATUS "[forgeax-v8-host] Layer 1 native library: ${FORGEAX_NATIVE_LIB}"
 set(FORGEAX_V8_HOST_CORE_SOURCES
   src/binding_v8_generated.cc
   src/v8_host.cc
+  src/v8_profiler_bridge.cc
   src/esm_loader.cc
   src/worker_pool.cc
   src/inspector_stub.cc
@@ -222,6 +223,7 @@ target_include_directories(forgeax_v8_host_core
 target_compile_definitions(forgeax_v8_host_core
   PUBLIC
     ${V8_SDK_DEFINES}
+    $<$<BOOL:${WIN32}>:NOMINMAX>
     $<$<BOOL:${FORGEAX_ENABLE_INSPECTOR}>:FORGEAX_ENABLE_INSPECTOR=1>
 )
 
@@ -278,7 +280,7 @@ elseif(APPLE)
   )
 elseif(WIN32)
   list(APPEND FORGEAX_PLATFORM_SYS_LIBS
-    winmm dbghelp shlwapi ws2_32 user32 gdi32 bcrypt d3d12 dxgi ole32 advapi32 ntdll userenv imm32 dwmapi uxtheme
+    winmm dbghelp shlwapi ws2_32 user32 gdi32 bcrypt d3d12 dxgi ole32 advapi32 ntdll userenv imm32 dwmapi uxtheme psapi
   )
 else()
   list(APPEND FORGEAX_PLATFORM_SYS_LIBS pthread dl m)
@@ -315,7 +317,19 @@ elseif(IOS)
   target_link_libraries(forgeax_v8_host PUBLIC forgeax_v8_host_core)
 else()
   # Desktop CLI executable (`forgeax-v8-host`) for macOS / Linux / Windows
-  add_executable(forgeax-v8-host src/main_desktop.cc)
+  if(APPLE)
+    set(FORGEAX_DESKTOP_HTTP_SRC src/desktop_http_apple.mm)
+  elseif(WIN32)
+    set(FORGEAX_DESKTOP_HTTP_SRC src/desktop_http_win.cc)
+  else()
+    set(FORGEAX_DESKTOP_HTTP_SRC src/desktop_http_stub.cc)
+  endif()
+  add_executable(forgeax-v8-host src/main_desktop.cc ${FORGEAX_DESKTOP_HTTP_SRC})
+  if(APPLE)
+    set_source_files_properties(src/desktop_http_apple.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
+  elseif(WIN32)
+    target_link_libraries(forgeax-v8-host PRIVATE winhttp)
+  endif()
   target_link_libraries(forgeax-v8-host PRIVATE forgeax_v8_host_core)
 
   # Opt-in C++ unit test verifying V8Host::PumpOnce() time-slices self-reposting V8 platform tasks.

@@ -1,4 +1,4 @@
-import type { TextureFormat } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-types';
 import { ok } from '@forgeax/engine-types';
 import { expectTypeOf } from 'vitest';
 import type { RenderFeaturePlan, RenderFeatureWorkPlan } from '../features/plan';

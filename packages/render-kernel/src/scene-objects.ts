@@ -97,6 +97,177 @@ export class KernelSceneMatrixPages<T extends Float32Array | Float64Array> {
   }
 }
 
+/** Fixed slot count per transform slab chunk (`2048 * 64 B = 128 KiB`, never relocated). */
+export const KERNEL_TRANSFORM_SLAB_CHUNK_SLOTS = 2048;
+
+export interface KernelTransformSlabSlot {
+  readonly chunkIndex: number;
+  readonly slotIndex: number;
+  /** Persistent 16-float subarray view into the chunk's contiguous `Float32Array`. */
+  readonly view: Float32Array;
+  objectId: number;
+  freed: boolean;
+}
+
+interface TransformSlabChunk {
+  readonly objectIds: Uint32Array;
+  readonly matrices: Float32Array;
+  readonly freeList: number[];
+  highWater: number;
+  usedCount: number;
+}
+
+/**
+ * Chunked, non-relocating contiguous `Float32Array` transform slab (`128 KiB` per chunk).
+ *
+ * Designed as a general low-level render-kernel channel shared by Three.js adapters
+ * (`Object3D.matrixWorld.elements` direct binding) and future native ECS `GlobalTransform`
+ * contiguous columns:
+ * - Chunks never reallocate or move, so handed-out `subarray` views stay valid until freed.
+ * - `free(slot, detachTarget)` copies the slot's 16 floats into an independent `Float32Array(16)`
+ *   on `detachTarget.elements` before recycling the slot, preventing stale JS references from
+ *   corrupting reused slots.
+ * - `writeToDelta(writer)` emits each active chunk prefix `[0..highWater)` in two bulk `Uint8Array.set`
+ *   calls (zero per-object JS loop), leaving dirty filtering to Rust `OP_SET_TRANSFORMS`.
+ */
+export class KernelTransformSlab {
+  private readonly chunks: TransformSlabChunk[] = [];
+  private activeSlotCount = 0;
+  private readonly chunkSlots: number;
+
+  constructor(chunkSlots = KERNEL_TRANSFORM_SLAB_CHUNK_SLOTS) {
+    this.chunkSlots = Math.max(1, chunkSlots | 0);
+  }
+
+  get activeCount(): number {
+    return this.activeSlotCount;
+  }
+
+  get chunkCount(): number {
+    return this.chunks.length;
+  }
+
+  allocate(objectId: number, initialElements?: ArrayLike<number>): KernelTransformSlabSlot {
+    let chunkIndex = -1;
+    let chunk: TransformSlabChunk | undefined;
+    for (let i = 0; i < this.chunks.length; i++) {
+      const c = this.chunks[i] as TransformSlabChunk;
+      if (c.usedCount < this.chunkSlots) {
+        chunkIndex = i;
+        chunk = c;
+        break;
+      }
+    }
+    if (chunk === undefined) {
+      chunkIndex = this.chunks.length;
+      chunk = {
+        objectIds: new Uint32Array(this.chunkSlots),
+        matrices: new Float32Array(this.chunkSlots * 16),
+        freeList: [],
+        highWater: 0,
+        usedCount: 0,
+      };
+      this.chunks.push(chunk);
+    }
+    const slotIndex =
+      chunk.freeList.length > 0 ? (chunk.freeList.pop() as number) : chunk.highWater;
+    if (slotIndex >= chunk.highWater) {
+      chunk.highWater = slotIndex + 1;
+    }
+    const base = slotIndex * 16;
+    const view = chunk.matrices.subarray(base, base + 16);
+    if (initialElements !== undefined) {
+      for (let k = 0; k < 16; k++) {
+        view[k] = initialElements[k] as number;
+      }
+    } else {
+      view.fill(0);
+      view[0] = 1;
+      view[5] = 1;
+      view[10] = 1;
+      view[15] = 1;
+    }
+    chunk.objectIds[slotIndex] = objectId >>> 0;
+    chunk.usedCount += 1;
+    this.activeSlotCount += 1;
+    return {
+      chunkIndex,
+      slotIndex,
+      view,
+      objectId: objectId >>> 0,
+      freed: false,
+    };
+  }
+
+  rebindObjectId(slot: KernelTransformSlabSlot, objectId: number): void {
+    if (slot.freed) return;
+    const chunk = this.chunks[slot.chunkIndex];
+    if (chunk === undefined) return;
+    const id = objectId >>> 0;
+    chunk.objectIds[slot.slotIndex] = id;
+    slot.objectId = id;
+  }
+
+  free(
+    slot: KernelTransformSlabSlot,
+    detachTarget?: { elements: ArrayLike<number> } | undefined,
+  ): void {
+    if (slot.freed) return;
+    // Detach on Free: copy back to a standalone Float32Array(16) before releasing the slot.
+    if (detachTarget !== undefined && detachTarget.elements === slot.view) {
+      detachTarget.elements = new Float32Array(slot.view);
+    }
+    slot.freed = true;
+    slot.objectId = 0;
+    const chunk = this.chunks[slot.chunkIndex];
+    if (chunk === undefined) return;
+    chunk.objectIds[slot.slotIndex] = 0;
+    chunk.usedCount = Math.max(0, chunk.usedCount - 1);
+    this.activeSlotCount = Math.max(0, this.activeSlotCount - 1);
+    if (slot.slotIndex + 1 === chunk.highWater) {
+      let hw = slot.slotIndex;
+      while (hw > 0 && chunk.objectIds[hw - 1] === 0) {
+        hw -= 1;
+      }
+      chunk.highWater = hw;
+      if (chunk.freeList.length > 0) {
+        let write = 0;
+        for (let i = 0; i < chunk.freeList.length; i++) {
+          const idx = chunk.freeList[i] as number;
+          if (idx < hw) chunk.freeList[write++] = idx;
+        }
+        chunk.freeList.length = write;
+      }
+    } else {
+      chunk.freeList.push(slot.slotIndex);
+    }
+  }
+
+  writeToDelta(writer: SceneDeltaWriter): number {
+    if (this.activeSlotCount === 0) return 0;
+    let total = 0;
+    const useBulkSlab = typeof writer.setTransformSlab === 'function';
+    for (let i = 0; i < this.chunks.length; i++) {
+      const chunk = this.chunks[i] as TransformSlabChunk;
+      const hw = chunk.highWater;
+      if (hw > 0 && chunk.usedCount > 0) {
+        if (useBulkSlab) {
+          writer.setTransformSlab(chunk.objectIds, chunk.matrices, hw);
+        } else {
+          writer.setTransforms(chunk.objectIds, chunk.matrices, hw);
+        }
+        total += hw;
+      }
+    }
+    return total;
+  }
+
+  clear(): void {
+    this.chunks.length = 0;
+    this.activeSlotCount = 0;
+  }
+}
+
 type SceneObjectRecord = {
   -readonly [K in Exclude<
     keyof Required<UpsertObjectInput>,

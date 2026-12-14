@@ -34,7 +34,7 @@ pub const SURFACE_SWAPCHAIN_HANDLE: u32 = 0x7FFF_FFFF;
 pub const SURFACE_DEPTH_SWAPCHAIN_HANDLE: u32 = 0x7FFF_FFFE;
 
 /// Canonical View UBO sizing from `packages/render/src/record/view-ubo.ts`.
-pub const VIEW_UNIFORM_BYTES: u32 = 1920;
+pub const VIEW_UNIFORM_BYTES: u32 = 2048;
 pub const VIEW_UNIFORM_SLOT_STRIDE: u32 = 2048;
 
 /// Pass tag constants (8-bit).
@@ -134,6 +134,12 @@ impl PsoKey {
     #[inline]
     pub const fn shader_program_id(words: [u32; 4]) -> u32 {
         words[1]
+    }
+
+    /// The 8-bit projected `vertex_layout_id` (`0..=255`) unpacked from key words `[w0, w1, w2, w3]`.
+    #[inline]
+    pub const fn vertex_layout_id(words: [u32; 4]) -> u8 {
+        ((words[0] >> 24) & 0xFF) as u8
     }
 
     /// The 32-bit `render_state_bits` field unpacked from key words `[w0, w1, w2, w3]`.
@@ -271,6 +277,150 @@ impl PsoTable {
     }
 }
 
+/// Canonical pre-seeded 8-bit `vertex_layout_id` values (`1..=9`) for Wave E 5-Stream & legacy layouts.
+pub const VERTEX_LAYOUT_ID_LEGACY_STATIC_48: u8 = 1;
+pub const VERTEX_LAYOUT_ID_LEGACY_SKINNED_80: u8 = 2;
+pub const VERTEX_LAYOUT_ID_STATIC_PACKED_24: u8 = 3;
+pub const VERTEX_LAYOUT_ID_STATIC_PACKED_COLOR_40: u8 = 4;
+pub const VERTEX_LAYOUT_ID_SKINNED_PACKED_36: u8 = 5;
+pub const VERTEX_LAYOUT_ID_SKINNED_PACKED_U16_40: u8 = 6;
+pub const VERTEX_LAYOUT_ID_DEPTH_POS_12: u8 = 7;
+pub const VERTEX_LAYOUT_ID_DEPTH_MASKED_20: u8 = 8;
+pub const VERTEX_LAYOUT_ID_SKINNED_DEPTH_24: u8 = 9;
+pub const VERTEX_LAYOUT_ID_DYNAMIC_FIRST: u8 = 10;
+
+pub const CANONICAL_VERTEX_LAYOUT_SIGNATURES: &[(u8, &str)] = &[
+    (
+        VERTEX_LAYOUT_ID_LEGACY_STATIC_48,
+        "legacy-static-48:48:0@0:float32x3,1@12:float32x3,2@24:float32x2,3@32:float32x4",
+    ),
+    (
+        VERTEX_LAYOUT_ID_LEGACY_SKINNED_80,
+        "legacy-skinned-80:80:0@0:float32x3,1@12:float32x3,2@24:float32x2,3@32:float32x4,4@48:float32x4,5@64:float32x4",
+    ),
+    (
+        VERTEX_LAYOUT_ID_STATIC_PACKED_24,
+        "static-packed-24:12:0@0:float32x3|8:2@0:float32x2|4:14@0:uint32",
+    ),
+    (
+        VERTEX_LAYOUT_ID_STATIC_PACKED_COLOR_40,
+        "static-packed-color-40:12:0@0:float32x3|8:2@0:float32x2|4:14@0:uint32|16:13@0:float32x4",
+    ),
+    (
+        VERTEX_LAYOUT_ID_SKINNED_PACKED_36,
+        "skinned-packed-36:24:0@0:float32x3,4@12:uint16x4,5@20:unorm8x4|8:2@0:float32x2|4:14@0:uint32",
+    ),
+    (
+        VERTEX_LAYOUT_ID_SKINNED_PACKED_U16_40,
+        "skinned-packed-u16-40:28:0@0:float32x3,4@12:uint16x4,5@20:unorm16x4|8:2@0:float32x2|4:14@0:uint32",
+    ),
+    (VERTEX_LAYOUT_ID_DEPTH_POS_12, "depth-pos-12:12:0@0:float32x3"),
+    (
+        VERTEX_LAYOUT_ID_DEPTH_MASKED_20,
+        "depth-masked-20:12:0@0:float32x3|8:2@0:float32x2",
+    ),
+    (
+        VERTEX_LAYOUT_ID_SKINNED_DEPTH_24,
+        "skinned-depth-24:24:0@0:float32x3,4@12:uint16x4,5@20:unorm8x4",
+    ),
+];
+
+/// Deterministic 64-bit FNV-1a digest for canonical vertex layout signature strings.
+#[inline]
+pub fn hash_vertex_layout_signature(signature: &str) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in signature.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+/// Projects arbitrary multi-stream vertex layout descriptors into the 8-bit `vertex_layout_id`
+/// (`1..=255`) field of `PsoKey`. Pre-seeds canonical IDs `1..=9` and assigns `10..=255` on demand.
+#[derive(Clone)]
+pub struct VertexLayoutProjectionTable {
+    by_signature: HashMap<String, u8>,
+    by_digest: HashMap<u64, u8>,
+    signatures_by_id: Vec<Option<String>>,
+    next_dynamic_id: u16,
+}
+
+impl Default for VertexLayoutProjectionTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VertexLayoutProjectionTable {
+    pub fn new() -> Self {
+        let mut table = Self {
+            by_signature: HashMap::with_capacity(32),
+            by_digest: HashMap::with_capacity(32),
+            signatures_by_id: vec![None; 256],
+            next_dynamic_id: VERTEX_LAYOUT_ID_DYNAMIC_FIRST as u16,
+        };
+        for &(id, sig) in CANONICAL_VERTEX_LAYOUT_SIGNATURES {
+            let owned = sig.to_owned();
+            table.by_digest.insert(hash_vertex_layout_signature(sig), id);
+            table.by_signature.insert(owned.clone(), id);
+            table.signatures_by_id[id as usize] = Some(owned);
+        }
+        table
+    }
+
+    /// Returns the existing 8-bit `vertex_layout_id` for `signature` or allocates the next free ID
+    /// in `10..=255` (`None` only when all 255 non-zero slots are exhausted).
+    pub fn project_or_register(&mut self, signature: &str) -> Option<u8> {
+        let trimmed = signature.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(&id) = self.by_signature.get(trimmed) {
+            return Some(id);
+        }
+        if self.next_dynamic_id > u8::MAX as u16 {
+            return None;
+        }
+        let id = self.next_dynamic_id as u8;
+        self.next_dynamic_id += 1;
+        let owned = trimmed.to_owned();
+        self.by_digest
+            .entry(hash_vertex_layout_signature(trimmed))
+            .or_insert(id);
+        self.by_signature.insert(owned.clone(), id);
+        self.signatures_by_id[id as usize] = Some(owned);
+        Some(id)
+    }
+
+    #[inline]
+    pub fn id_for_signature(&self, signature: &str) -> Option<u8> {
+        self.by_signature.get(signature.trim()).copied()
+    }
+
+    #[inline]
+    pub fn id_for_digest(&self, digest: u64) -> Option<u8> {
+        self.by_digest.get(&digest).copied()
+    }
+
+    #[inline]
+    pub fn signature_for_id(&self, id: u8) -> Option<&str> {
+        self.signatures_by_id
+            .get(id as usize)
+            .and_then(|entry| entry.as_deref())
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.by_signature.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.by_signature.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,7 +459,34 @@ mod tests {
         let key = PsoKey::pack(42, 3, 7, PASS_TAG_FORWARD_OPAQUE, LAYOUT_FAMILY_SCENE_4BGL, bits, 5);
         let words = key.to_u32x4();
         assert_eq!(PsoKey::shader_program_id(words), 42);
+        assert_eq!(PsoKey::vertex_layout_id(words), 3);
         assert_eq!(PsoKey::render_state_bits(words), bits);
         assert_eq!(PsoKey::from_u32x4(words), key);
+    }
+
+    #[test]
+    fn vertex_layout_projection_table_preseeds_canonical_and_allocates_up_to_255() {
+        assert_eq!(VIEW_UNIFORM_BYTES, 2048);
+        assert_eq!(VIEW_UNIFORM_SLOT_STRIDE, 2048);
+        let mut table = VertexLayoutProjectionTable::new();
+        assert_eq!(table.len(), 9);
+        assert_eq!(
+            table.id_for_signature("static-packed-24:12:0@0:float32x3|8:2@0:float32x2|4:14@0:uint32"),
+            Some(VERTEX_LAYOUT_ID_STATIC_PACKED_24)
+        );
+        assert_eq!(
+            table.id_for_signature("skinned-packed-36:24:0@0:float32x3,4@12:uint16x4,5@20:unorm8x4|8:2@0:float32x2|4:14@0:uint32"),
+            Some(VERTEX_LAYOUT_ID_SKINNED_PACKED_36)
+        );
+        for idx in 10u16..=255u16 {
+            let sig = format!("custom-layout-{idx}");
+            let assigned = table.project_or_register(&sig);
+            assert_eq!(assigned, Some(idx as u8));
+            assert_eq!(table.project_or_register(&sig), Some(idx as u8));
+            assert_eq!(table.signature_for_id(idx as u8), Some(sig.as_str()));
+            let key = PsoKey::pack(99, idx, 1, PASS_TAG_GBUFFER, LAYOUT_FAMILY_SCENE_4BGL, 0, 0);
+            assert_eq!(PsoKey::vertex_layout_id(key.to_u32x4()), idx as u8);
+        }
+        assert_eq!(table.project_or_register("overflow-256"), None);
     }
 }

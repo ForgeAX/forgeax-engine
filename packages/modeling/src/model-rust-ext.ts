@@ -35,30 +35,11 @@ import {
   rustExtTriangulateReport,
   rustExtTwistReport,
   rustExtWeldReport,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { CREASE_INFINITE, CREASE_STEPS, flagSharpness } from './crease';
 import { pathFrames, samplePath } from './curve';
-import type { CutPlane, PlaneCutOptions } from './cut';
-import {
-  type BendOptions,
-  type CurveDeformOptions,
-  type LatticeOptions,
-  type SmoothOptions,
-  smoothSettings,
-  type TaperOptions,
-  type TwistOptions,
-} from './deform';
-import type {
-  ArapHandle,
-  ArapOptions,
-  DeformSolverOptions,
-  ImplicitSmoothOptions,
-  PinRule,
-} from './deform-solve';
 import { cos, sin } from './dmath';
-import type { ApplyDraftOptions } from './draft';
 import { type ModelingError, modelingError } from './errors';
-import { checkFalloff } from './falloff';
 import {
   type Axis,
   length,
@@ -69,12 +50,35 @@ import {
   triangulateLoop,
 } from './geom';
 import { type EditMesh, NONE } from './mesh';
-import type { EditMeshSoaViews } from './mesh-store';
+import type { EditMeshSoaViews } from './mesh-store-rust';
 import {
   kernelErrorToModelingError,
   type RustEditMeshStore,
   resolveAuthorSelector,
 } from './mesh-store-rust';
+import type {
+  ArapHandle,
+  ArapOptions,
+  CutPlane,
+  DeformSolverOptions,
+  ImplicitSmoothOptions,
+  PinRule,
+  PlaneCutOptions,
+  SpherizeOptions,
+} from './model-op-types';
+import {
+  type BendOptions,
+  type CurveDeformOptions,
+  checkFalloff,
+  checkTransform,
+  type LatticeOptions,
+  type SmoothOptions,
+  type SoftOptions,
+  smoothSettings,
+  type TaperOptions,
+  type TwistOptions,
+  type WeightedTransform,
+} from './model-op-types';
 import { internRoles, resolveRustFaces } from './model-rust';
 import {
   type Attribution,
@@ -87,9 +91,7 @@ import {
 import { convexPartition } from './polygon2d';
 import { type ExtrudePolygonOptions, type PolygonOptions, readExtrusionDomain } from './primitives';
 import { type FaceSelector, Selector } from './selectors';
-import type { ShrinkwrapOptions } from './shrinkwrap';
-import { checkTransform, type SoftOptions, type WeightedTransform } from './soft';
-import type { SpherizeOptions } from './spherize';
+import type { ApplyDraftOptions, ShrinkwrapOptions } from './shell';
 import type { Tube } from './sweep';
 
 const ALIVE = 0x80000000;

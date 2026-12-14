@@ -161,7 +161,7 @@ impl FontMetricsProvider for BlitzFontMetricsProvider {
             ch: char,
             font_size: Size,
             variations: &[FontVariation],
-        ) -> Option<(f32, Option<f32>, Option<f32>)> {
+        ) -> Option<(f32, Option<f32>, Option<f32>, Option<f32>)> {
             let font = find_font_for(query, ch)?;
             let font_ref = skrifa::FontRef::from_index(font.blob.as_ref(), font.index).ok()?;
             let location = font_ref.axes().location(
@@ -173,19 +173,25 @@ impl FontMetricsProvider for BlitzFontMetricsProvider {
             );
             let location_ref = LocationRef::from(&location);
             let metrics = Metrics::new(&font_ref, font_size, location_ref);
-            Some((metrics.ascent, metrics.x_height, metrics.cap_height))
+            // Skrifa reports `descent` as negative below the baseline (matching OpenType
+            // hhea/OS/2 typo metrics), so `ascent - descent + leading` yields the font's
+            // natural `line-height: normal` metric used by Parley and CSS `lh`/`rlh` units.
+            let natural_lh = metrics.ascent - metrics.descent + metrics.leading;
+            let line_height = (natural_lh.is_finite() && natural_lh > 0.0).then_some(natural_lh);
+            Some((metrics.ascent, metrics.x_height, metrics.cap_height, line_height))
         }
 
         let zero_advance =
             advance_of(&mut query, '0', font_size.px(), &variations).map(|metrics| metrics.0);
         let ic_advance = advance_of(&mut query, '\u{6C34}', font_size.px(), &variations)
             .map(|metrics| metrics.0);
-        let (ascent, x_height, cap_height) =
+        let (ascent, x_height, cap_height, line_height) =
             metrics_of(&mut query, ' ', Size::new(font_size.px()), &variations)
-                .unwrap_or((0.0, None, None));
+                .unwrap_or((0.0, None, None, None));
 
         FontMetrics {
             ascent: CSSPixelLength::new(ascent),
+            line_height: line_height.map(CSSPixelLength::new),
             x_height: x_height.filter(|xh| *xh != 0.0).map(CSSPixelLength::new),
             cap_height: cap_height.map(CSSPixelLength::new),
             zero_advance_measure: zero_advance.map(CSSPixelLength::new),

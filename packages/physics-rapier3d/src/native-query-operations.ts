@@ -23,6 +23,7 @@ import {
   type SphereSweepHit,
   unitPhysicsQuaternion,
 } from '@forgeax/engine-physics';
+import { rapierQueryFilter } from '@forgeax/engine-physics/rapier';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type {
   Ball,
@@ -425,6 +426,60 @@ export abstract class RapierNativeQueries {
     );
   }
 
+  raycastBatch(
+    queries: readonly {
+      readonly origin: Vec3;
+      readonly direction: Vec3;
+      readonly maxDist: number;
+      readonly filterMask?: number;
+    }[],
+  ): readonly (RaycastHit | undefined)[] {
+    this.assertCommittedReadable('raycast');
+    if (this.recoveryBlocked()) throw DerivedPhysicsError.from('derived-recovery-invalid');
+    const fxp1Raw = this.raw as unknown as {
+      castRaysAndGetNormalBatch?: (
+        rays: readonly {
+          origin: { x: number; y: number; z: number };
+          dir: { x: number; y: number; z: number };
+          maxToi: number;
+          solid: boolean;
+          filterGroups?: number;
+        }[],
+      ) => Array<{
+        collider: { parent(): { userData: number } | null };
+        timeOfImpact: number;
+        normal: { x: number; y: number; z: number };
+      } | null>;
+    };
+    if (typeof fxp1Raw.castRaysAndGetNormalBatch !== 'function') {
+      return queries.map((q) => this.raycast(q.origin, q.direction, q.maxDist, q.filterMask));
+    }
+    const specs = queries.map((q) => ({
+      origin: toRapierVec3(q.origin),
+      dir: toRapierVec3(q.direction),
+      maxToi: q.maxDist,
+      solid: true,
+      ...(q.filterMask !== undefined ? { filterGroups: q.filterMask } : {}),
+    }));
+    const hits = fxp1Raw.castRaysAndGetNormalBatch(specs);
+    return hits.map((hit, i) => {
+      if (!hit) return undefined;
+      const q = queries[i];
+      if (!q) return undefined;
+      const t = hit.timeOfImpact;
+      return {
+        entity: hit.collider.parent()?.userData ?? 0,
+        point: vec3.create(
+          (q.origin[0] ?? 0) + (q.direction[0] ?? 0) * t,
+          (q.origin[1] ?? 0) + (q.direction[1] ?? 0) * t,
+          (q.origin[2] ?? 0) + (q.direction[2] ?? 0) * t,
+        ),
+        normal: vec3.create(hit.normal.x, hit.normal.y, hit.normal.z),
+        timeOfImpact: t,
+      };
+    });
+  }
+
   private queryState(): PhysicsQueryResult<never> | undefined {
     if (
       this.disposed ||
@@ -439,30 +494,6 @@ export abstract class RapierNativeQueries {
         detail: { field: 'physicsState' },
       });
     return undefined;
-  }
-
-  /** Validates a filter and returns its native form, or the invalid field. */
-  private queryFilter(filter: QueryFilter | undefined):
-    | {
-        readonly flags: number;
-        readonly groups: number | undefined;
-        readonly predicate: ((collider: RapierCollider) => boolean) | undefined;
-      }
-    | string {
-    if (filter?.groups !== undefined && !isValidU32Mask(filter.groups)) return 'filter.groups';
-    const excluded = filter?.excludeEntities;
-    if (excluded !== undefined && !Array.isArray(excluded)) return 'filter.excludeEntities';
-    const set = excluded !== undefined && excluded.length > 0 ? new Set(excluded) : undefined;
-    return {
-      // QueryFilterFlags.EXCLUDE_SENSORS
-      flags: filter?.includeSensors === true ? 0 : 8,
-      groups: filter?.groups,
-      // Colliders without an owning entity (internal or retired) are never reported.
-      predicate: (collider) => {
-        const owner = collider.parent()?.userData;
-        return typeof owner === 'number' && set?.has(owner) !== true;
-      },
-    };
   }
 
   private queryShape(shape: QueryShape): RapierWorld | string {
@@ -515,7 +546,7 @@ export abstract class RapierNativeQueries {
     if (unit === undefined) return invalidQuery('direction', direction);
     if (!(Number.isFinite(maxDistance) && maxDistance > 0))
       return invalidQuery('maxDistance', maxDistance);
-    const native = this.queryFilter(filter);
+    const native = rapierQueryFilter<RapierCollider>(filter);
     if (typeof native === 'string') return invalidQuery(native);
     const blocked = this.queryState();
     if (blocked) return blocked;
@@ -564,7 +595,7 @@ export abstract class RapierNativeQueries {
     if (unit === undefined) return invalidQuery('direction', direction);
     if (!(Number.isFinite(maxDistance) && maxDistance > 0))
       return invalidQuery('maxDistance', maxDistance);
-    const native = this.queryFilter(filter);
+    const native = rapierQueryFilter<RapierCollider>(filter);
     if (typeof native === 'string') return invalidQuery(native);
     const blocked = this.queryState();
     if (blocked) return blocked;
@@ -597,6 +628,97 @@ export abstract class RapierNativeQueries {
     });
   }
 
+  castShapeBatch(
+    shape: QueryShape,
+    queries: readonly {
+      readonly pose: QueryPose;
+      readonly direction: QueryVector;
+      readonly maxDistance: number;
+    }[],
+    filter?: QueryFilter,
+  ): PhysicsQueryResult<readonly (QueryHit | undefined)[]> {
+    const nativeShape = this.queryShape(shape);
+    if (typeof nativeShape === 'string') return invalidQuery(nativeShape);
+    const native = rapierQueryFilter<RapierCollider>(filter);
+    if (typeof native === 'string') return invalidQuery(native);
+    const blocked = this.queryState();
+    if (blocked) return blocked;
+    const fxp1Raw = this.raw as unknown as {
+      castShapesBatch?: (
+        sh: unknown,
+        casts: readonly {
+          pos: { x: number; y: number; z: number };
+          rot: { x: number; y: number; z: number; w: number };
+          vel: { x: number; y: number; z: number };
+          maxToi: number;
+          stopAtPenetration: boolean;
+        }[],
+        flags?: number,
+        groups?: number,
+        exCol?: undefined,
+        exBody?: undefined,
+        pred?: (c: RapierCollider) => boolean,
+      ) => Array<{
+        collider: RapierCollider;
+        time_of_impact: number;
+        witness1: { x: number; y: number; z: number };
+        normal1: { x: number; y: number; z: number };
+      } | null>;
+    };
+    if (typeof fxp1Raw.castShapesBatch !== 'function') {
+      const out: Array<QueryHit | undefined> = [];
+      for (const q of queries) {
+        const res = this.castShape(shape, q.pose, q.direction, q.maxDistance, filter);
+        if (!res.ok) return res;
+        out.push(res.value);
+      }
+      return ok(out);
+    }
+    const specs: Array<{
+      pos: { x: number; y: number; z: number };
+      rot: { x: number; y: number; z: number; w: number };
+      vel: { x: number; y: number; z: number };
+      maxToi: number;
+      stopAtPenetration: boolean;
+    }> = [];
+    for (const q of queries) {
+      const nativePose = this.queryPose(q.pose);
+      if (typeof nativePose === 'string') return invalidQuery(nativePose);
+      const unit = unitDirection(q.direction);
+      if (unit === undefined) return invalidQuery('direction', q.direction);
+      if (!(Number.isFinite(q.maxDistance) && q.maxDistance > 0))
+        return invalidQuery('maxDistance', q.maxDistance);
+      specs.push({
+        pos: nativePose.position,
+        rot: nativePose.rotation,
+        vel: unit,
+        maxToi: q.maxDistance,
+        stopAtPenetration: true,
+      });
+    }
+    const hits = fxp1Raw.castShapesBatch(
+      nativeShape,
+      specs,
+      native.flags,
+      native.groups,
+      undefined,
+      undefined,
+      native.predicate,
+    );
+    return ok(
+      hits.map((hit) =>
+        hit === null
+          ? undefined
+          : {
+              entity: hit.collider.parent()?.userData as number,
+              point: vec3.create(hit.witness1.x, hit.witness1.y, hit.witness1.z),
+              normal: vec3.create(hit.normal1.x, hit.normal1.y, hit.normal1.z),
+              distance: hit.time_of_impact,
+            },
+      ),
+    );
+  }
+
   overlapShape(
     shape: QueryShape,
     pose: QueryPose,
@@ -606,7 +728,7 @@ export abstract class RapierNativeQueries {
     if (typeof nativeShape === 'string') return invalidQuery(nativeShape);
     const nativePose = this.queryPose(pose);
     if (typeof nativePose === 'string') return invalidQuery(nativePose);
-    const native = this.queryFilter(filter);
+    const native = rapierQueryFilter<RapierCollider>(filter);
     if (typeof native === 'string') return invalidQuery(native);
     const blocked = this.queryState();
     if (blocked) return blocked;
@@ -636,7 +758,7 @@ export abstract class RapierNativeQueries {
     if (!finiteTriple(point)) return invalidQuery('point', point);
     if (!(Number.isFinite(maxDistance) && maxDistance >= 0))
       return invalidQuery('maxDistance', maxDistance);
-    const native = this.queryFilter(filter);
+    const native = rapierQueryFilter<RapierCollider>(filter);
     if (typeof native === 'string') return invalidQuery(native);
     const blocked = this.queryState();
     if (blocked) return blocked;
@@ -1066,7 +1188,11 @@ export abstract class RapierNativeQueries {
     );
   }
 
-  protected bodiesShareCollision(entityA: number, entityB: number): boolean {
+  protected bodiesShareCollision(
+    entityA: number,
+    entityB: number,
+    stoppedPair?: readonly [number, number],
+  ): boolean {
     const bodyA = this.bodyForEntity(entityA);
     const bodyB = this.bodyForEntity(entityB);
     if (bodyA === undefined || bodyB === undefined) return false;
@@ -1074,6 +1200,16 @@ export abstract class RapierNativeQueries {
     // Symmetric contact existence only needs the smaller collider roster.
     const countA = bodyA.numColliders();
     const countB = bodyB.numColliders();
+    if (stoppedPair !== undefined && countA === 1 && countB === 1) {
+      const hA = bodyA.collider(0)?.handle;
+      const hB = bodyB.collider(0)?.handle;
+      if (
+        (hA === stoppedPair[0] && hB === stoppedPair[1]) ||
+        (hA === stoppedPair[1] && hB === stoppedPair[0])
+      ) {
+        return false;
+      }
+    }
     const smaller = countA <= countB ? bodyA : bodyB;
     const otherEntity = smaller === bodyA ? entityB : entityA;
     const count = Math.min(countA, countB);

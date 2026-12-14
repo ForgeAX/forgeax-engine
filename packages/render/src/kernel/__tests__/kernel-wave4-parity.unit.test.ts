@@ -1,12 +1,12 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   createNativeRenderKernel,
   isNativeRenderKernelAvailable,
 } from '@forgeax/engine-render-kernel/native';
 import { Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import type { EquirectAsset, MeshAsset, SkeletonAsset } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import { Camera, perspective, TONEMAP_NONE } from '../../components/camera';

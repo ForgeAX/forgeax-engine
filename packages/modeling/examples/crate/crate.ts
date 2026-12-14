@@ -1,5 +1,5 @@
 import type { MeshAsset } from '@forgeax/engine-types';
-import { type Model, model, sel } from '@forgeax/engine-modeling';
+import { type Model, model, sel } from '@forgeax/engine-modeling/poly';
 import type { SessionFactory } from '../case/record.ts';
 
 /**

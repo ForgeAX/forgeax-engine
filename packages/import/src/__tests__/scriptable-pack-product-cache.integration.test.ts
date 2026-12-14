@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deserialize, Serializer, serialize } from 'node:v8';
 import { brotliDecompressSync } from 'node:zlib';
-import { DdcEntryStore, ddcOutputDigest } from '@forgeax/engine-ddc';
+import { DdcEntryStore, ddcOutputDigest } from '@forgeax/engine-pack/ddc';
 import {
   AssetGuid,
   definePack,

@@ -48,14 +48,28 @@ describe('Lumen HWRT feature topology on the standard kernel graph', () => {
     const info = compiledRes.value.inspect();
     const passNames = info.passes.map((p) => p.name);
     expect(passNames).toContain('lumen-hwrt.hzb');
-    expect(passNames).toContain('lumen-hwrt.rc-update');
-    expect(passNames).toContain('lumen-hwrt.rc-sh');
+    expect(passNames).toContain('lumen-hwrt.short-ao');
+    expect(passNames).toContain('lumen-hwrt.short-ao-temporal');
+    expect(passNames).toContain('lumen-hwrt.rc-mark-used');
+    expect(passNames).toContain('lumen-hwrt.rc-probe-offset');
+    expect(passNames).toContain('lumen-hwrt.rc-trace');
+    expect(passNames).toContain('lumen-hwrt.rc-filter');
+    expect(passNames).toContain('lumen-hwrt.rc-finalize');
+    expect(passNames).toContain('lumen-hwrt.sp-place');
+    expect(passNames).toContain('lumen-hwrt.sp-adaptive');
     expect(passNames).toContain('lumen-hwrt.sp-gather');
+    expect(passNames).toContain('lumen-hwrt.sp-setup-indirect');
+    expect(passNames).toContain('lumen-hwrt.sp-trace-hwrt');
+    expect(passNames).toContain('lumen-hwrt.sp-composite');
+    expect(passNames).toContain('lumen-hwrt.sp-oct-mip');
     expect(passNames).toContain('lumen-hwrt.sp-project');
-    expect(passNames).toContain('lumen-hwrt.sp-filter');
     expect(passNames).toContain('lumen-hwrt.gi-resolve');
     expect(passNames).toContain('lumen-hwrt.refl-trace');
+    expect(passNames).toContain('lumen-hwrt.refl-setup-indirect');
+    expect(passNames).toContain('lumen-hwrt.refl-trace-hwrt');
+    expect(passNames).toContain('lumen-hwrt.refl-resolve');
     expect(passNames).toContain('lumen-hwrt.refl-denoise');
+    expect(passNames).toContain('lumen-hwrt.refl-spatial');
     expect(passNames).toContain('lumen-hwrt.composite');
 
     const hasProbeRadianceDependency = (from: string, to: string, texture: string) =>
@@ -66,13 +80,17 @@ describe('Lumen HWRT feature topology on the standard kernel graph', () => {
           dependency.fromPass === `lumen-hwrt.${from}` &&
           dependency.toPass === `lumen-hwrt.${to}`,
       );
-    expect(hasProbeRadianceDependency('sp-gather', 'sp-filter-oct0', 'sp-oct')).toBe(true);
+    expect(hasProbeRadianceDependency('sp-composite', 'sp-filter-oct0', 'sp-oct')).toBe(true);
     expect(hasProbeRadianceDependency('sp-filter-oct0', 'sp-filter-oct1', 'sp-oct-filt')).toBe(
       true,
     );
     expect(hasProbeRadianceDependency('sp-filter-oct1', 'sp-filter-oct2', 'sp-oct')).toBe(true);
-    expect(hasProbeRadianceDependency('sp-filter-oct2', 'sp-project', 'sp-oct-filt')).toBe(true);
-    expect(hasProbeRadianceDependency('sp-filter-oct2', 'refl-trace', 'sp-oct-filt')).toBe(true);
+    expect(hasProbeRadianceDependency('sp-filter-oct2', 'sp-project', 'sp-oct-hist-write')).toBe(
+      true,
+    );
+    expect(hasProbeRadianceDependency('sp-filter-oct2', 'sp-oct-mip', 'sp-oct-hist-write')).toBe(
+      true,
+    );
 
     // Verify runtime parameter updates & history reset work cleanly without recompiling graph.
     lumenRes.value.setParams({

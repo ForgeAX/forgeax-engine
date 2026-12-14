@@ -2,7 +2,6 @@ import type {
   DerivedPhysicsMotion,
   DerivedPhysicsPublication,
   DerivedShapeInput,
-  JointDrive,
   ManagedJointInput,
   PhysicsVector,
 } from '@forgeax/engine-physics';
@@ -229,23 +228,4 @@ export function createManagedJointData(
     case 'spring':
       return rapier.JointData.spring(input.restLength, input.stiffness, input.damping, a, b);
   }
-}
-
-/** Apply or remove the motor of a hinge or slider. */
-export function applyJointDrive(
-  joint: {
-    configureMotorPosition(target: number, stiffness: number, damping: number): void;
-    configureMotorVelocity(target: number, factor: number): void;
-    setMotorMaxForce?(maxForce: number): void;
-  },
-  drive: JointDrive | undefined,
-): void {
-  if (drive === undefined) {
-    joint.configureMotorVelocity(0, 0);
-    return;
-  }
-  joint.setMotorMaxForce?.(drive.maxForce ?? Number.MAX_VALUE);
-  if (drive.mode === 'position')
-    joint.configureMotorPosition(drive.target, drive.stiffness, drive.damping);
-  else joint.configureMotorVelocity(drive.target, drive.damping);
 }

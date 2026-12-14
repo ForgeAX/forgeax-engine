@@ -219,6 +219,7 @@ describe('standard ScriptablePack output producers', () => {
       'water-zone': 'water-runtime/2',
       'water-wave-set': 'water-runtime/2',
       'water-simulation-recipe': 'water-runtime/2',
+      world: 'ordinary-pod/1',
     });
   });
 

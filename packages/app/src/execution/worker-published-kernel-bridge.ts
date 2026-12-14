@@ -2,21 +2,14 @@
 // and closed-level row preparation onto unified `KernelRenderHost` via a
 // worker-local replica `World` of the render components, bound to the renderer's assets.
 
-import {
-  type AssetRegistry,
-  defineAssetKind,
-  type MaterialRenderProjection,
-} from '@forgeax/engine-assets-runtime';
+import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { Disabled, type EntityHandle, World } from '@forgeax/engine-ecs';
-import { createWorldReplica } from '@forgeax/engine-ecs/replica';
 import { meshAttributeWindow } from '@forgeax/engine-geometry';
 import {
-  Camera,
-  CubeCamera,
   DynamicGeometryError,
   type FrameReceipt,
   MeshFilter,
-  PlanarReflection,
+  MeshRenderer,
   type PreparedPublishedMeshResidency,
   type PublishedMeshPreparation,
   type PublishedMeshPreparationOptions,
@@ -26,7 +19,6 @@ import {
   type Renderer,
   type RenderFeature,
   type RenderFrameInput,
-  type RenderInspection,
   RenderPublicationError,
   type RenderPublicationIdentity,
   type RenderSceneBounds,
@@ -34,37 +26,36 @@ import {
   type RenderTargetDescriptor,
   type RenderTargetTextureSource,
   type RenderWorldLease,
-  setLightFunctionAtlasSettings,
   type ViewportHitRequest,
 } from '@forgeax/engine-render';
-import { TransparentSort } from '@forgeax/engine-render/authoring';
 import {
-  applyReceivedActiveCamera,
-  applyReceivedAssetPatch,
+  applyReceivedScene,
+  bindReceivedCameraTargets,
   type ClosedLevelAssetHold,
   type ClosedLevelAssetPublication,
+  clearReceivedCameraTargets,
+  createReceivedAssetTable,
+  createReceivedCameraTargets,
+  createReceivedReplica,
   decodeRenderPublication,
   installPublicationPrograms,
   type PublishedLevelMeshInput,
   type PublishedLevelPreparation,
-  RENDER_WORLD_COMPONENTS,
   type RenderPublication,
   receivedAssetRank,
-  remapReceivedAsset,
   StagedMeshSourceError,
-  samplesReceivedTarget,
 } from '@forgeax/engine-render/internal';
-import { installWaterRenderWorld } from '@forgeax/engine-runtime/internal/water-render-world';
 import { GlobalTransform } from '@forgeax/engine-scene';
 import {
   type Asset,
   type AssetHandle,
   err,
-  isBuiltinAssetKind,
   type MeshAsset,
   ok,
   type Result,
 } from '@forgeax/engine-types';
+import { PREPARED_MEMBERS_PER_STEP } from '../levels/candidate-render-source';
+import type { AppWater } from '../types';
 import {
   createWorkerGpuViewportHitController,
   type WorkerGpuHitMeshEntry,
@@ -91,6 +82,8 @@ export interface KernelPublishedRendererAdapterParams {
   readonly dynamicGeometryMeshBudgetBytes?: number | undefined;
   readonly gpuDevice?: GPUDevice | undefined;
   readonly features?: readonly RenderFeature<unknown>[] | undefined;
+  /** The bootstrap's water; it reconciles water on the received World. */
+  readonly water?: AppWater | undefined;
 }
 
 export interface KernelPublishedRendererAdapter {
@@ -290,17 +283,6 @@ function evaluatePublishedFeatureFeedback(
  * `PublishedRenderFrameInput` draws, mesh residency transfers, entity bounds,
  * and closed-level row staging execute on `KernelRenderHost`.
  */
-/** A registry origin written for a received asset; `received` tells it from a loaded one. */
-interface ReceivedAssetOrigin {
-  readonly guid: string;
-  readonly kind: string;
-  readonly revision: number;
-  readonly source: undefined;
-  readonly publication: undefined;
-  readonly contentKey: undefined;
-  readonly received?: boolean;
-}
-
 export function createKernelPublishedRendererAdapter(
   params: KernelPublishedRendererAdapterParams,
 ): KernelPublishedRendererAdapter {
@@ -313,7 +295,7 @@ export function createKernelPublishedRendererAdapter(
   const replicaWorld = new World();
   replicaWorld.bindAssets(assets);
   // Authored water rows arrive by replication; this World reconciles its own water system.
-  const waterWorld = installWaterRenderWorld(replicaWorld, assets);
+  const waterWorld = params.water?.receivedWorld(replicaWorld, assets);
   const attachRes = baseRenderer.attach(replicaWorld);
   const replicaLease: RenderWorldLease | undefined = attachRes.ok ? attachRes.value : undefined;
 
@@ -324,69 +306,24 @@ export function createKernelPublishedRendererAdapter(
   let reservedBytes = 0;
   let preparedBytes = 0;
 
-  const sourceAssetHandles = new Map<number, AssetHandle>();
-  const sourceAssetValues = new Map<number, Asset>();
-  // A received asset keeps the GUID it has at its source, so an asset that names another by
-  // GUID (a generated texture and its generator) resolves it in this registry.
-  const sourceAssetGuids = new Map<number, string>();
-  const guidToLocalHandle = new Map<string, AssetHandle>();
-  const findByGuidHost = assets as unknown as {
-    findByGuid?: (guid: string) => AssetHandle | undefined;
-  };
-  const prevFindByGuid = findByGuidHost.findByGuid?.bind(assets);
-  findByGuidHost.findByGuid = (guid: string) =>
-    guidToLocalHandle.get(guid.toLowerCase()) ?? prevFindByGuid?.(guid);
-  const runtimeRecord = (
-    globalThis as unknown as Record<
-      symbol,
-      | WeakMap<
-          object,
-          {
-            readonly sources?: Map<string, AssetHandle>;
-            readonly origins?: Map<number, ReceivedAssetOrigin>;
-          }
-        >
-      | undefined
-    >
-  )[Symbol.for('forgeax.assets.runtime-records')]?.get(assets);
-  const runtimeSources = runtimeRecord?.sources;
-  // The other direction of the same identity: a consumer that holds a received handle (the
-  // water reconcile, keyed by asset GUID) reads the GUID the asset has at its source.
-  const runtimeOrigins = runtimeRecord?.origins;
-  /** Published asset versions an editor-assistance frame may still name, by `handle:revision`. */
-  const versionedAssets = new Map<string, Asset>();
   const rawBaseDraw = baseRenderer.draw.bind(baseRenderer);
   const rawBaseDispose = baseRenderer.dispose.bind(baseRenderer);
   const hooks = baseRenderer as unknown as PublishedRendererHooks;
   const sourceAssetAabbs = new Map<number, Float32Array>();
-  const sourceAssetOfLocal = new Map<number, number>();
   // Render targets belong to a renderer: the publisher's are created again here, and what named
   // them at the source (a camera's output, a material's texture source) is bound to these.
   const receivedTargets = new Map<number, ReceivedTarget>();
   const receivedTargetSources = new Map<string, RenderTargetTextureSource>();
-  const cameraTargets = new Map<number, RenderTarget>();
-  const planarReflectionTargets = new Map<number, RenderTarget>();
-  const cubeCameraTargets = new Map<number, RenderTarget>();
-  /** Received materials that sample a target, as published, to bind again when a target changes. */
-  const targetMaterials = new Map<number, Asset>();
+  const cameraTargets = createReceivedCameraTargets();
   const localTargetSource = (key: string): unknown => receivedTargetSources.get(key);
   // The render World: a replica of the source World's render components.
-  const replica = createWorldReplica(replicaWorld, RENDER_WORLD_COMPONENTS, {
-    remapAsset: (handle) => (localAssetOf(handle) as number | undefined) ?? 0,
-    bindLocal: (component, source) => {
-      let target: RenderTarget | undefined;
-      if (component === (Camera as unknown)) target = cameraTargets.get(source);
-      else if (component === (PlanarReflection as unknown)) {
-        target = planarReflectionTargets.get(source);
-      } else if (component === (CubeCamera as unknown)) {
-        target = cubeCameraTargets.get(source);
-      }
-      return target === undefined
-        ? undefined
-        : { target: replicaWorld.internSharedRef('RenderTarget', target) };
-    },
-  });
-  let assetMappingChanged = false;
+  const replica = createReceivedReplica(
+    replicaWorld,
+    cameraTargets,
+    (handle) => localAssetOf(handle) as number | undefined,
+  );
+  /** Set when a closed Level asset arrives after the member rows that name it. */
+  let levelMembersUnresolved = false;
   const preparedMeshes = new Map<string, PreparedMeshRecord>();
   const latestPreparedByHandle = new Map<number, PreparedMeshRecord>();
   const drawnMeshByFrame = new Map<number, ReadonlyMap<number, number>>();
@@ -403,7 +340,7 @@ export function createKernelPublishedRendererAdapter(
   const meshSourceOf = (entity: EntityHandle): number | undefined => {
     if (!replicaWorld.hasComponent(entity, MeshFilter)) return undefined;
     const filter = replicaWorld.get(entity, MeshFilter);
-    return filter.ok ? sourceAssetOfLocal.get(filter.value.assetHandle as number) : undefined;
+    return filter.ok ? received.sourceOf(filter.value.assetHandle as number) : undefined;
   };
 
   const worldMatrixOf = (entity: EntityHandle): Float32Array | undefined => {
@@ -417,7 +354,7 @@ export function createKernelPublishedRendererAdapter(
     replica.forEach((source, entity) => {
       const meshSourceHandle = meshSourceOf(entity);
       if (meshSourceHandle === undefined) return;
-      const asset = sourceAssetValues.get(meshSourceHandle);
+      const asset = received.value(meshSourceHandle);
       const worldMatrix = worldMatrixOf(entity);
       if (worldMatrix === undefined || (asset as { readonly kind?: string })?.kind !== 'mesh')
         return;
@@ -442,173 +379,41 @@ export function createKernelPublishedRendererAdapter(
         }))
       : undefined;
 
-  const forgetSourceGuid = (sourceHandle: number, local: AssetHandle | undefined): void => {
-    const guid = sourceAssetGuids.get(sourceHandle)?.toLowerCase();
-    sourceAssetGuids.delete(sourceHandle);
-    if (guid === undefined || local === undefined) return;
-    if (runtimeSources?.get(guid) === local) runtimeSources.delete(guid);
-    if (runtimeOrigins?.get(local as number)?.received === true)
-      runtimeOrigins.delete(local as number);
-    if (guidToLocalHandle.get(guid) === local) guidToLocalHandle.delete(guid);
-  };
-
-  /** The program contract accepted for each source material; a row that omits it keeps it. */
-  const sourceMaterialProjections = new Map<number, MaterialRenderProjection>();
-  const acceptMaterialProjection = (row: RenderPublication['assets'][number]): void => {
-    const holder = row.materialProjectionSource;
-    const projection =
-      holder === undefined ? row.materialProjection : sourceMaterialProjections.get(holder);
-    if (projection === undefined && holder === undefined) return;
-    if (projection == null) sourceMaterialProjections.delete(row.handle);
-    else sourceMaterialProjections.set(row.handle, projection);
-  };
-
-  /** Rows this registry refused, by source handle; bounded by the live published handles. */
-  const refusedAssets = new Map<
-    number,
-    NonNullable<RenderInspection['receivedAssets']>['refused'][number]
-  >();
-
-  const releaseSourceAsset = (sourceHandle: number): void => {
-    refusedAssets.delete(sourceHandle);
-    sourceMaterialProjections.delete(sourceHandle);
-    gpuHit?.invalidateMesh(sourceHandle);
-    const local = sourceAssetHandles.get(sourceHandle);
-    if (local !== undefined) {
-      assets.release(local);
-      sourceAssetHandles.delete(sourceHandle);
-      sourceAssetOfLocal.delete(local as number);
-    }
-    forgetSourceGuid(sourceHandle, local);
-    targetMaterials.delete(sourceHandle);
-    sourceAssetValues.delete(sourceHandle);
-    waitingMaterials.delete(sourceHandle);
-    sourceAssetAabbs.delete(sourceHandle);
-  };
-
-  /** Create a received value in this registry; a refusal is recorded for inspection. */
-  const createReceivedAsset = (
-    sourceHandle: number,
-    value: Asset,
-    guid: string | undefined,
-  ): AssetHandle | undefined => {
-    // A kind contributed by a decoder is created through its kind token.
-    const kind = (value as { readonly kind?: unknown }).kind;
-    const created =
-      typeof kind === 'string' && !isBuiltinAssetKind(kind)
-        ? assets.create(defineAssetKind(kind), value)
-        : assets.create(value as never);
-    if (created.ok) return created.value;
-    const refusedGuid = guid ?? sourceAssetGuids.get(sourceHandle);
-    refusedAssets.set(sourceHandle, {
-      sourceHandle,
-      kind: String(kind),
-      ...(refusedGuid === undefined ? {} : { guid: refusedGuid }),
-      code: String((created.error as { readonly code?: unknown }).code),
-    });
-    return undefined;
-  };
-
-  /**
-   * Materials admitted while a reference of theirs was not held here, as published, with the
-   * source handles they wait for. One is admitted again when such a handle becomes held.
-   */
-  const waitingMaterials = new Map<
-    number,
-    { readonly raw: Asset; readonly missing: Set<number> }
-  >();
-  const admitWaitingMaterials = (arrived: number): void => {
-    if (waitingMaterials.size === 0) return;
-    for (const [handle, waiting] of [...waitingMaterials])
-      if (waiting.missing.has(arrived) && waitingMaterials.get(handle) === waiting)
-        upsertSourceAsset(handle, waiting.raw);
-  };
-
-  const upsertSourceAsset = (sourceHandle: number, rawValue: Asset, guid?: string): void => {
-    let missing: Set<number> | undefined;
-    const value = remapReceivedAsset(
-      assets,
-      rawValue,
-      sourceAssetHandles,
-      localTargetSource,
-      (absent) => {
-        missing ??= new Set();
-        missing.add(absent);
-      },
-    );
-    if (missing === undefined) waitingMaterials.delete(sourceHandle);
-    else waitingMaterials.set(sourceHandle, { raw: rawValue, missing });
-    if (samplesReceivedTarget(rawValue)) targetMaterials.set(sourceHandle, rawValue);
-    else targetMaterials.delete(sourceHandle);
-    gpuHit?.invalidateMesh(sourceHandle);
-    // The registry reads a material's program contract from the payload it is given.
-    const projection = sourceMaterialProjections.get(sourceHandle);
-    if (projection !== undefined && (value as { readonly kind?: string }).kind === 'material') {
-      assets.bindReceivedMaterialTemplate(projection);
-      assets.materialPayloadProjections.set(value, projection);
-    }
-    const existingLocal = sourceAssetHandles.get(sourceHandle);
-    let local: AssetHandle | undefined;
-    if (existingLocal !== undefined) {
-      // A generated texture keeps the resource this side already baked for it.
-      if ((value as { readonly kind?: string }).kind === 'gpu-texture') local = existingLocal;
-      else if (assets.replace(existingLocal, value as never).ok) local = existingLocal;
-      else releaseSourceAsset(sourceHandle);
-    }
-    if (local === undefined) {
-      local = createReceivedAsset(sourceHandle, value, guid);
-      if (local !== undefined) {
-        sourceAssetHandles.set(sourceHandle, local);
-        sourceAssetOfLocal.set(local as number, sourceHandle);
-        assetMappingChanged = true;
-        admitWaitingMaterials(sourceHandle);
+  const received = createReceivedAssetTable({
+    assets,
+    targetSource: localTargetSource,
+    preparedMesh: (handle, revision, retained) => {
+      const record = preparedMeshes.get(`${handle}:${revision}`);
+      return record === undefined || (record.released && !retained) ? undefined : record.mesh;
+    },
+    onPreparedMeshAdopted: (handle, revision) => retireSupersededPreparedMeshes(handle, revision),
+    localHandle: (sourceHandle) => localAssetOf(sourceHandle),
+    onChanged: (sourceHandle, value) => {
+      gpuHit?.invalidateMesh(sourceHandle);
+      if (value === undefined) sourceAssetAabbs.delete(sourceHandle);
+      else if ((value as { readonly kind?: string }).kind === 'mesh') {
+        const aabb = computeLocalAabbFromMesh(value as MeshAsset);
+        if (aabb !== undefined) sourceAssetAabbs.set(sourceHandle, aabb);
+        else sourceAssetAabbs.delete(sourceHandle);
       }
-    }
-    if (local !== undefined) refusedAssets.delete(sourceHandle);
-    sourceAssetValues.set(sourceHandle, value);
-    const effectiveGuid = guid ?? sourceAssetGuids.get(sourceHandle);
-    if (effectiveGuid !== undefined) {
-      sourceAssetGuids.set(sourceHandle, effectiveGuid);
-      if (local !== undefined) {
-        guidToLocalHandle.set(effectiveGuid.toLowerCase(), local);
-        runtimeSources?.set(effectiveGuid.toLowerCase(), local);
-        const origin = runtimeOrigins?.get(local as number);
-        // A handle this registry loaded itself keeps the origin it was loaded with.
-        if (runtimeOrigins !== undefined && (origin === undefined || origin.received === true))
-          runtimeOrigins.set(local as number, {
-            guid: effectiveGuid.toLowerCase(),
-            kind: (value as { readonly kind: string }).kind,
-            revision: 0,
-            source: undefined,
-            publication: undefined,
-            contentKey: undefined,
-            received: true,
-          });
-      }
-    }
-    let aabb: Float32Array | undefined;
-    if ((value as { readonly kind?: string }).kind === 'mesh') {
-      aabb = computeLocalAabbFromMesh(value as MeshAsset);
-      if (aabb !== undefined) sourceAssetAabbs.set(sourceHandle, aabb);
-      else sourceAssetAabbs.delete(sourceHandle);
-    }
-  };
+    },
+  });
 
   // A closed Level retains its assets before any row references them; register on first use.
   /** A closed Level asset is registered when a member row first names it, dependencies first. */
   const registerLevelAsset = (sourceHandle: number): void => {
     const held = levelAssets.get(sourceHandle);
-    if (held === undefined || held.registered || sourceAssetHandles.has(sourceHandle)) return;
+    if (held === undefined || held.registered || received.handles.has(sourceHandle)) return;
     held.registered = true;
     const rank = receivedAssetRank(held.value);
     for (const [handle, other] of levelAssets) {
       if (receivedAssetRank(other.value) < rank) registerLevelAsset(handle);
     }
-    upsertSourceAsset(sourceHandle, held.value);
+    received.upsert(sourceHandle, held.value);
   };
   const localAssetOf = (sourceHandle: number): AssetHandle | undefined => {
     registerLevelAsset(sourceHandle);
-    return sourceAssetHandles.get(sourceHandle);
+    return received.handles.get(sourceHandle);
   };
   const heldOrLocal = { get: localAssetOf };
 
@@ -626,58 +431,6 @@ export function createKernelPublishedRendererAdapter(
         record.onRetired?.(generation);
       }
     }
-  };
-
-  const syncPacketSourceRows = (packet: RenderPublication): void => {
-    const rows: {
-      readonly handle: number;
-      readonly value: Asset;
-      readonly guid?: string | undefined;
-    }[] = [];
-    for (const row of packet.assets) {
-      acceptMaterialProjection(row);
-      rows.push(row);
-    }
-    for (const versionRow of packet.assetVersions ?? []) {
-      const value =
-        versionRow.value ??
-        (versionRow.preparedRevision === undefined
-          ? undefined
-          : (preparedMeshes.get(`${versionRow.handle}:${versionRow.preparedRevision}`)?.mesh as
-              | Asset
-              | undefined));
-      if (value === undefined) continue;
-      versionedAssets.set(`${versionRow.handle}:${versionRow.revision}`, value);
-      if (!sourceAssetHandles.has(versionRow.handle)) {
-        rows.push({ handle: versionRow.handle, value });
-      }
-    }
-    for (const prepared of packet.preparedAssets ?? []) {
-      const key = `${prepared.handle}:${prepared.revision}`;
-      const record = preparedMeshes.get(key);
-      if (record === undefined || record.released) continue;
-      versionedAssets.set(key, record.mesh as unknown as Asset);
-      rows.push({ handle: prepared.handle, value: record.mesh as unknown as Asset });
-      retireSupersededPreparedMeshes(prepared.handle, prepared.revision);
-    }
-    // Dependencies first; rows of one rank keep their published order.
-    rows.sort((a, b) => receivedAssetRank(a.value) - receivedAssetRank(b.value));
-    for (const row of rows) upsertSourceAsset(row.handle, row.value, row.guid);
-  };
-
-  const resolvePublishedMeshVersion = (
-    handle: number,
-    revision?: number,
-  ): MeshAsset | undefined => {
-    if (revision !== undefined) {
-      const key = `${handle}:${revision}`;
-      const version = versionedAssets.get(key);
-      if (version !== undefined && version.kind === 'mesh') return version;
-      const prepared = preparedMeshes.get(key);
-      if (prepared !== undefined && !prepared.released) return prepared.mesh;
-    }
-    const current = sourceAssetValues.get(handle);
-    return current !== undefined && current.kind === 'mesh' ? current : undefined;
   };
 
   /** Destroy this side's copies of targets the publisher no longer lists. */
@@ -747,37 +500,6 @@ export function createKernelPublishedRendererAdapter(
     return changed;
   };
 
-  /** A camera, planar reflection, or cube camera names its output by the publisher's target. */
-  const bindCameraTargets = (
-    packet: RenderPublication,
-    byToken: ReadonlyMap<RenderTarget, ReceivedTarget>,
-  ): void => {
-    const authoritativeTargets = packet.targets.length > 0 || packet.baseline;
-    if (authoritativeTargets) {
-      cameraTargets.clear();
-      planarReflectionTargets.clear();
-      cubeCameraTargets.clear();
-    }
-    for (const camera of [
-      ...packet.metadata.cameras,
-      ...(packet.metadata.auxiliaryCameras ?? []),
-    ]) {
-      const key = camera.entityKey;
-      if (key === undefined) continue;
-      const targetMap =
-        camera.planarReflection !== undefined ? planarReflectionTargets : cameraTargets;
-      const target = camera.target === undefined ? undefined : byToken.get(camera.target)?.target;
-      if (camera.target === undefined) targetMap.delete(key);
-      else if (target !== undefined) targetMap.set(key, target);
-    }
-    for (const cube of packet.metadata.cubeCameras ?? []) {
-      const key = cube.entityKey;
-      if (key === undefined) continue;
-      const target = byToken.get(cube.target)?.target;
-      if (target !== undefined) cubeCameraTargets.set(key, target);
-    }
-  };
-
   /** Create, resize and retire this side's copies of the published targets. */
   const syncPacketTargets = (packet: RenderPublication): void => {
     if (
@@ -785,20 +507,16 @@ export function createKernelPublishedRendererAdapter(
       packet.targetSources.length === 0 &&
       receivedTargets.size === 0
     ) {
-      cameraTargets.clear();
-      planarReflectionTargets.clear();
-      cubeCameraTargets.clear();
+      clearReceivedCameraTargets(cameraTargets);
       return;
     }
     const byToken = new Map<RenderTarget, ReceivedTarget>();
     const retired = retireReceivedTargets(packet);
     const resized = adoptReceivedTargets(packet, byToken);
     const rebound = adoptReceivedTargetSources(packet, byToken);
-    bindCameraTargets(packet, byToken);
+    bindReceivedCameraTargets(cameraTargets, packet, (published) => byToken.get(published)?.target);
     // Materials that sample a target bind this side's source again when it changed.
-    if (retired || resized || rebound) {
-      for (const [handle, value] of [...targetMaterials]) upsertSourceAsset(handle, value);
-    }
+    if (retired || resized || rebound) received.rebindTargetMaterials();
   };
 
   /**
@@ -812,7 +530,7 @@ export function createKernelPublishedRendererAdapter(
     if (packet.videoFrames.length === 0) return;
     const frames: { readonly clip: number; readonly frame: unknown }[] = [];
     for (const row of packet.videoFrames) {
-      const clip = sourceAssetHandles.get(row.clip);
+      const clip = received.handles.get(row.clip);
       if (clip === undefined) continue;
       const frame = row.frame as { clone?: () => unknown };
       frames.push({
@@ -827,85 +545,18 @@ export function createKernelPublishedRendererAdapter(
     const row = packet.features.find((feature) => feature.identity === 'forgeax.editor-assistance');
     hooks.setPublishedEditorAssistance?.(
       row !== undefined && row.failure === undefined ? row.data : undefined,
-      resolvePublishedMeshVersion,
+      received.mesh,
     );
-  };
-
-  /**
-   * A material admitted again later (a reference it lacked arrives, or a render target it
-   * samples changes) is admitted from the value the source published, in the source's handles.
-   * A patch replaces that value: the patched values on the value this side holds. Without it
-   * the later admission would restore the values the material first arrived with.
-   */
-  const followPatchedMaterial = (
-    patch: RenderPublication['assetPatches'][number],
-    missing: Set<number> | undefined,
-  ): void => {
-    const published = waitingMaterials.get(patch.handle)?.raw ?? targetMaterials.get(patch.handle);
-    const values =
-      (patch.fields as { readonly values?: unknown }).values ??
-      (published as { readonly values?: unknown } | undefined)?.values;
-    const local = sourceAssetHandles.get(patch.handle);
-    const current = local === undefined ? undefined : assets.read(local);
-    if (values === undefined || current === undefined || !current.ok) return;
-    const raw = {
-      ...(current.value as object),
-      values: structuredClone(values),
-    } as unknown as Asset;
-    if (missing === undefined) waitingMaterials.delete(patch.handle);
-    else waitingMaterials.set(patch.handle, { raw, missing });
-    if (samplesReceivedTarget(raw)) targetMaterials.set(patch.handle, raw);
-    else targetMaterials.delete(patch.handle);
-  };
-
-  const syncPacketAssets = (packet: RenderPublication): Result<void, RenderError> => {
-    if (packet.programs.length > 0) installPublicationPrograms(assets, packet.programs);
-    for (const retired of packet.retiredAssets) releaseSourceAsset(retired);
-    for (const retired of packet.retiredAssetVersions ?? []) {
-      versionedAssets.delete(`${retired.handle}:${retired.revision}`);
-    }
-    syncPacketSourceRows(packet);
-    for (const patch of packet.assetPatches) {
-      // A patch can be the first to name an asset a closed Level holds: register it on use,
-      // as a row's reference does.
-      let missing: Set<number> | undefined;
-      const patched = applyReceivedAssetPatch(
-        assets,
-        patch,
-        heldOrLocal,
-        localTargetSource,
-        (absent) => {
-          missing ??= new Set();
-          missing.add(absent);
-        },
-      );
-      if (!patched.ok) return err(patched.error as unknown as RenderError);
-      followPatchedMaterial(patch, missing);
-    }
-    return ok(undefined);
   };
 
   const syncPacketScene = (packet: RenderPublication): Result<void, RenderError> => {
-    if (packet.replica === undefined) {
-      return err(makeKernelPublicationError('shape', 'publication carries no render World delta'));
-    }
-    const applied = replica.apply(packet.replica);
-    if (!applied.ok) return err(makeKernelPublicationError('shape', applied.error.message));
-    if (assetMappingChanged) {
-      assetMappingChanged = false;
-      const resolved = replica.resolveReferences();
-      if (!resolved.ok) return err(makeKernelPublicationError('shape', resolved.error.message));
-    }
-    if (packet.metadata.lightFunctionAtlasSettings !== undefined) {
-      setLightFunctionAtlasSettings(replicaWorld, packet.metadata.lightFunctionAtlasSettings);
-    }
-    if (packet.transparentSort !== undefined) {
-      TransparentSort.configure(replicaWorld, packet.transparentSort);
-    }
-    applyReceivedActiveCamera(replicaWorld, packet.metadata.activeCamera, (source) =>
-      replica.entity(source),
-    );
-    waterWorld.reconcile();
+    const applied = applyReceivedScene(replicaWorld, replica, packet, () => {
+      const changed = received.takeMappingChange() || levelMembersUnresolved;
+      levelMembersUnresolved = false;
+      return changed;
+    });
+    if (!applied.ok) return err(applied.error as unknown as RenderError);
+    waterWorld?.reconcile();
     return ok(undefined);
   };
 
@@ -943,8 +594,10 @@ export function createKernelPublishedRendererAdapter(
     acceptedRevision = packet.revision;
     acceptedMetadata = packet.metadata;
     syncPacketTargets(packet);
-    const assetsSynced = syncPacketAssets(packet);
-    if (!assetsSynced.ok) return assetsSynced;
+    // A patch can be the first to name an asset a closed Level holds: register it on use,
+    // as a row's reference does.
+    const assetsSynced = received.accept(packet, heldOrLocal);
+    if (!assetsSynced.ok) return err(assetsSynced.error as unknown as RenderError);
     if (packet.canvasFrames !== undefined && packet.canvasFrames.length > 0) {
       hooks.syncPublishedCanvasFrames?.(packet.canvasFrames);
     }
@@ -1032,7 +685,7 @@ export function createKernelPublishedRendererAdapter(
           ? asset.value
           : ((held?.revision === asset.revision ? held.value : undefined) ??
             preparedMeshes.get(key)?.mesh ??
-            sourceAssetValues.get(asset.handle));
+            received.value(asset.handle));
       if (value === undefined) {
         return err(
           new RenderPublicationError({
@@ -1043,17 +696,13 @@ export function createKernelPublishedRendererAdapter(
       }
       let entry = held;
       if (entry === undefined || entry.revision !== asset.revision) {
-        if (entry?.registered === true) releaseSourceAsset(asset.handle);
+        if (entry?.registered === true) received.release(asset.handle);
         entry = { value, revision: asset.revision, holds: 0, registered: false };
         levelAssets.set(asset.handle, entry);
         // Only a material that samples it names a texture: register it for one that waits.
-        for (const waiting of waitingMaterials.values())
-          if (waiting.missing.has(asset.handle)) {
-            registerLevelAsset(asset.handle);
-            break;
-          }
+        if (received.awaited(asset.handle)) registerLevelAsset(asset.handle);
         // Member rows that arrived before their assets resolve on the next publication.
-        assetMappingChanged = true;
+        levelMembersUnresolved = true;
       }
       const current = entry;
       current.holds++;
@@ -1067,7 +716,7 @@ export function createKernelPublishedRendererAdapter(
           current.holds--;
           if (current.holds > 0 || levelAssets.get(asset.handle) !== current) return;
           levelAssets.delete(asset.handle);
-          if (current.registered) releaseSourceAsset(asset.handle);
+          if (current.registered) received.release(asset.handle);
         },
       } as unknown as ClosedLevelAssetHold);
     },
@@ -1080,6 +729,7 @@ export function createKernelPublishedRendererAdapter(
       // their group is selected, and their assets arrive through `retainAsset`.
       let retired = false;
       let preparedViews: number | undefined;
+      let cursor = 0;
       const viewsMatch = (): boolean =>
         preparedViews === undefined || preparedViews === currentViewSignature();
       return {
@@ -1090,6 +740,23 @@ export function createKernelPublishedRendererAdapter(
           input.content.matchesCurrent() &&
           viewsMatch(),
         step() {
+          // Upload what the members draw with before they are shown, a bounded batch per step.
+          const { members } = input;
+          for (
+            let prepared = 0;
+            cursor < members.length && prepared < PREPARED_MEMBERS_PER_STEP;
+          ) {
+            const local = replica.entity(members[cursor++] as number);
+            if (
+              local === undefined ||
+              !replicaWorld.hasComponent(local, MeshFilter) ||
+              !replicaWorld.hasComponent(local, MeshRenderer)
+            )
+              continue;
+            baseRenderer.prepareEntityResidency(replicaWorld, local);
+            prepared++;
+          }
+          if (cursor < members.length) return false;
           preparedViews = currentViewSignature();
           return true;
         },
@@ -1275,7 +942,7 @@ export function createKernelPublishedRendererAdapter(
           const snapshot = {
             ...target.inspect(options),
             ...(fields === undefined || fields.includes('receivedAssets')
-              ? { receivedAssets: { refused: [...refusedAssets.values()] } }
+              ? { receivedAssets: { refused: received.refused() } }
               : {}),
           };
           const caps = snapshot.capabilities as
@@ -1298,11 +965,9 @@ export function createKernelPublishedRendererAdapter(
           if (!disposed) {
             disposed = true;
             gpuHit?.dispose();
-            await waterWorld.dispose();
+            await waterWorld?.dispose();
             replicaLease?.dispose();
-            for (const sourceHandle of [...sourceAssetHandles.keys()]) {
-              releaseSourceAsset(sourceHandle);
-            }
+            received.dispose();
             preparedMeshes.clear();
             latestPreparedByHandle.clear();
             drawnMeshByFrame.clear();
@@ -1312,13 +977,7 @@ export function createKernelPublishedRendererAdapter(
             }
             receivedTargets.clear();
             receivedTargetSources.clear();
-            cameraTargets.clear();
-            planarReflectionTargets.clear();
-            cubeCameraTargets.clear();
-            targetMaterials.clear();
-            guidToLocalHandle.clear();
-            sourceAssetGuids.clear();
-            versionedAssets.clear();
+            clearReceivedCameraTargets(cameraTargets);
             replica.clear();
           }
           return rawBaseDispose();

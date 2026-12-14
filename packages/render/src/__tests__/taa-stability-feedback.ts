@@ -1,15 +1,6 @@
-import type {
-  BindGroup,
-  BindGroupLayout,
-  Buffer,
-  RenderPipeline,
-  Sampler,
-  Texture,
-  TextureFormat,
-  TextureView,
-} from '@forgeax/engine-rhi';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import type { TextureFormat } from '@forgeax/engine-types';
 import { expect } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { samplerDescriptor } from '../gpu-resource';
 import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {
@@ -23,6 +14,15 @@ import {
   GPU_BUFFER_USAGE_MAP_READ,
   GPU_BUFFER_USAGE_UNIFORM,
 } from '../gpu-usage';
+import type {
+  BindGroup,
+  BindGroupLayout,
+  Buffer,
+  RenderPipeline,
+  Sampler,
+  Texture,
+  TextureView,
+} from './test-rhi-types.fixture';
 
 type TaaScenario = 'feedback' | 'secondary-motion' | 'clipping-recovery';
 type Device = Awaited<ReturnType<typeof requestTaaDevice>>;

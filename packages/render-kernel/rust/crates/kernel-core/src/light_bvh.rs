@@ -39,7 +39,29 @@ pub struct LightGpuTable {
 }
 
 #[inline]
+fn translate_light_position(l: &LightRecord, pre_view_translation: [f64; 3]) -> [f32; 3] {
+    if pre_view_translation == [0.0, 0.0, 0.0] {
+        return l.position;
+    }
+    let p = l.position;
+    if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+        return p;
+    }
+    [
+        (p[0] as f64 + pre_view_translation[0]) as f32,
+        (p[1] as f64 + pre_view_translation[1]) as f32,
+        (p[2] as f64 + pre_view_translation[2]) as f32,
+    ]
+}
+
+#[cfg(test)]
+#[inline]
 fn local_bounds(l: &LightRecord) -> Option<([f32; 3], [f32; 3])> {
+    local_bounds_at(l, l.position)
+}
+
+#[inline]
+fn local_bounds_at(l: &LightRecord, p: [f32; 3]) -> Option<([f32; 3], [f32; 3])> {
     if l.kind != LIGHT_KIND_POINT && l.kind != LIGHT_KIND_SPOT {
         return None;
     }
@@ -47,7 +69,6 @@ fn local_bounds(l: &LightRecord) -> Option<([f32; 3], [f32; 3])> {
     if !(r > 0.0 && r < LIGHT_RANGE_UNBOUNDED) {
         return None;
     }
-    let p = l.position;
     if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
         return None;
     }
@@ -120,15 +141,25 @@ impl LightGpuTable {
         &self.nodes
     }
 
-    /// Repacks rows and rebuilds the tree for the current light table.
+    /// Repacks rows and rebuilds the tree for the current light table in world space.
     pub fn rebuild(&mut self, lights: &[LightRecord]) {
+        self.rebuild_with_translation(lights, [0.0, 0.0, 0.0]);
+    }
+
+    /// Repacks rows and rebuilds the tree in translated-world space (`position + pre_view_translation` in `f64`).
+    pub fn rebuild_with_translation(
+        &mut self,
+        lights: &[LightRecord],
+        pre_view_translation: [f64; 3],
+    ) {
         self.rows.clear();
         self.rows.reserve(lights.len() * LIGHT_GPU_BYTES);
         for l in lights {
+            let pos = translate_light_position(l, pre_view_translation);
             let floats = [
-                l.position[0],
-                l.position[1],
-                l.position[2],
+                pos[0],
+                pos[1],
+                pos[2],
                 l.range,
                 l.direction[0],
                 l.direction[1],
@@ -164,11 +195,12 @@ impl LightGpuTable {
         let mut cmin = [f32::INFINITY; 3];
         let mut cmax = [f32::NEG_INFINITY; 3];
         for (i, l) in lights.iter().enumerate() {
-            match local_bounds(l) {
+            let pos = translate_light_position(l, pre_view_translation);
+            match local_bounds_at(l, pos) {
                 Some((min, max)) => {
                     for axis in 0..3 {
-                        cmin[axis] = cmin[axis].min(l.position[axis]);
-                        cmax[axis] = cmax[axis].max(l.position[axis]);
+                        cmin[axis] = cmin[axis].min(pos[axis]);
+                        cmax[axis] = cmax[axis].max(pos[axis]);
                     }
                     self.leaves.push(Leaf { key: 0, light: i as u32, min, max });
                 }
@@ -192,7 +224,7 @@ impl LightGpuTable {
                 scale[axis] = if extent > 0.0 { 1023.0 / extent } else { 0.0 };
             }
             for leaf in self.leaves.iter_mut() {
-                let p = lights[leaf.light as usize].position;
+                let p = translate_light_position(&lights[leaf.light as usize], pre_view_translation);
                 let q = |axis: usize| ((p[axis] - cmin[axis]) * scale[axis]) as u32;
                 leaf.key = (spread_bits_10(q(0)) << 2)
                     | (spread_bits_10(q(1)) << 1)
@@ -369,5 +401,23 @@ mod tests {
         table.rebuild(&lights);
         let (hits, _) = walk(table.nodes(), [1.0, 2.0, 3.0]);
         assert_eq!(hits.len(), 65);
+    }
+
+    #[test]
+    fn rebuild_with_translation_shifts_light_rows_and_bvh_in_f64() {
+        let lights = vec![point(1, [65_536.0, -32_768.0, 16_384.0], 4.0)];
+        let mut table = LightGpuTable::new();
+        table.rebuild_with_translation(&lights, [-65_534.5, 32_770.25, -16_384.0]);
+        let row = table.rows();
+        let rx = f32::from_le_bytes(row[0..4].try_into().unwrap());
+        let ry = f32::from_le_bytes(row[4..8].try_into().unwrap());
+        let rz = f32::from_le_bytes(row[8..12].try_into().unwrap());
+        assert!((rx - 1.5).abs() < 1e-5);
+        assert!((ry - 2.25).abs() < 1e-5);
+        assert!((rz - 0.0).abs() < 1e-5);
+        let (hits, _) = walk(table.nodes(), [1.5, 2.25, 0.0]);
+        assert_eq!(hits, vec![0]);
+        let (misses, _) = walk(table.nodes(), [65_536.0, -32_768.0, 16_384.0]);
+        assert!(misses.is_empty());
     }
 }

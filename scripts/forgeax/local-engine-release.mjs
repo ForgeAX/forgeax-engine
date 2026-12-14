@@ -38,8 +38,8 @@ const NATIVE_INPUTS = [
   'packages/physics-rapier2d/pkg',
   'packages/physics-rapier3d/pkg',
   'packages/ui-blitz/pkg',
-  'packages/modeling-kernel-wasm/pkg',
-  'packages/wgpu-wasm/pkg',
+  'packages/modeling-kernel/pkg',
+  'packages/render-wasm/pkg',
   'packages/fbx/pkg',
   'packages/codec/pkg',
 ];
@@ -668,12 +668,6 @@ async function prepareWorktree(run, name) {
   if (`v${sourceNode}` !== process.version)
     throw new Error(`engine-release-source-node-version-mismatch: ${name}`);
   await materializePinnedSource(run, path, 'tools/view', githubRepository('forgeax-view'));
-  await materializePinnedSource(
-    run,
-    path,
-    'packages/modeling',
-    githubRepository('forgeax-modeling'),
-  );
   await preparePinnedNpm(run, path);
   const modulesPath = resolve(path, 'node_modules');
   const pnpmVersion = (await readFile(resolve(path, '.pnpm-version'), 'utf8')).trim();
@@ -921,33 +915,33 @@ async function prepareNativeInputs(run) {
   try {
     await runCommand(
       run,
-      'wgpu-wasm-fetch',
+      'render-wasm-fetch',
       'pnpm',
-      ['-F', '@forgeax/engine-wgpu-wasm', 'fetch-wasm'],
+      ['-F', '@forgeax/engine-render-wasm', 'fetch-wasm'],
       { cwd: native, env, githubAuth: true },
     );
   } catch {}
   try {
     await runCommand(
       run,
-      'wgpu-wasm-verify',
+      'render-wasm-verify',
       process.execPath,
-      ['packages/wgpu-wasm/scripts/verify-current.mjs'],
+      ['packages/render-wasm/scripts/verify-current.mjs'],
       { cwd: native, env },
     );
   } catch {
     await runCommand(
       run,
-      'wgpu-wasm-build',
+      'render-wasm-build',
       'pnpm',
-      ['-F', '@forgeax/engine-wgpu-wasm', 'build:wasm'],
+      ['-F', '@forgeax/engine-render-wasm', 'build:wasm'],
       { cwd: native, env },
     );
     await runCommand(
       run,
-      'wgpu-wasm-verify-final',
+      'render-wasm-verify-final',
       process.execPath,
-      ['packages/wgpu-wasm/scripts/verify-current.mjs'],
+      ['packages/render-wasm/scripts/verify-current.mjs'],
       { cwd: native, env },
     );
   }
@@ -1033,12 +1027,6 @@ async function mountSharedSubmodule(run, sourceLaneName, targetLaneName, relativ
 async function prepareController(run) {
   await ensureGitHubAuth();
   await materializePinnedSource(run, root, 'tools/view', githubRepository('forgeax-view'));
-  await materializePinnedSource(
-    run,
-    root,
-    'packages/modeling',
-    githubRepository('forgeax-modeling'),
-  );
   const controllerPnpm = (await readFile(resolve(root, '.pnpm-version'), 'utf8')).trim();
   await step(run, 'controller-pnpm', () =>
     runCommand(
@@ -1085,7 +1073,7 @@ async function prepareLanes(run, lanes = LANES) {
         const required = [
           'packages/physics-rapier2d/pkg',
           'packages/physics-rapier3d/pkg',
-          'packages/wgpu-wasm/pkg',
+          'packages/render-wasm/pkg',
           'packages/fbx/pkg',
           'packages/codec/pkg',
         ];

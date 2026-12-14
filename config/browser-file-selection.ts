@@ -18,9 +18,7 @@ export function explicitBrowserFiles(rootDir: string): string[] | undefined {
       (file) =>
         !file.startsWith('../') &&
         !/[*?[\]{}!]/.test(file) &&
-        (file.endsWith('.browser.test.ts') ||
-          file ===
-            'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts') &&
+        file.endsWith('.browser.test.ts') &&
         existsSync(resolve(rootDir, file)),
     )
     ? files

@@ -51,7 +51,7 @@ import {
   type ScriptablePackSourceSnapshot,
 } from './scriptable-pack-source-snapshot.js';
 
-// Minimal Result<T, E> — structurally compatible with @forgeax/engine-rhi Result
+// Minimal Result<T, E> — structurally compatible with @forgeax/engine-types Result
 // but defined locally to avoid a heavy runtime dep in this build-time package.
 export type ScanResult<T, E> =
   | { readonly ok: true; readonly value: T }

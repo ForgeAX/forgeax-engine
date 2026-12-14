@@ -1,7 +1,6 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { Disabled, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type { CanvasInputBoundary } from '@forgeax/engine-input';
-import { pickDisplay, pickTriangleDisplay } from '@forgeax/engine-picking';
 import type { Plugin } from '@forgeax/engine-plugin';
 import type {
   RenderInspection,
@@ -14,6 +13,7 @@ import {
   isViewportOutputMode,
   readEditorAssistance,
 } from '@forgeax/engine-render';
+import { pickDisplay, pickTriangleDisplay } from '@forgeax/engine-runtime/picking';
 import { readBrowserFrameSubmitted } from './browser-frame-signal';
 import type { GameProjectionValue, GameReadDef } from './game-context';
 import { projectComponentIntrospection } from './internal/component-introspection';

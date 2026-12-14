@@ -1,4 +1,4 @@
-import type { NativeWgpuInitializer } from '@forgeax/engine-wgpu-wasm/native-host';
+import type { NativeWgpuInitializer } from '@forgeax/engine-render-wasm/native-host';
 import { type BrowserCommands, commands as browserCommands } from 'vitest/browser';
 import { TEXTURE_FORMAT_RGBA8_UNORM } from '../dynamic-texture.js';
 import { type WasmWgpuKernelModule, WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';
@@ -35,7 +35,7 @@ export async function nativeImageFixture(sourceKind: 'html' | 'offscreen') {
 
   const bytes = new Uint8Array(
     await (
-      await fetch(new URL('../../../wgpu-wasm/pkg/wgpu_wasm_bg.wasm', import.meta.url))
+      await fetch(new URL('../../../render-wasm/pkg/render_wasm_bg.wasm', import.meta.url))
     ).arrayBuffer(),
   );
   await native.initializeNativeWgpu({

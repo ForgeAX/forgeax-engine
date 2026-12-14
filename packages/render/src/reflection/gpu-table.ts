@@ -1,4 +1,4 @@
-import type { Buffer, Sampler, TextureFormat, TextureView } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-types';
 
 export interface ReflectionProbeTableRow {
   readonly primitiveKey?: string;
@@ -11,7 +11,7 @@ export interface ReflectionProbeTableRow {
   /** Same accepted PMREM content, addressed as one native array class/layer. */
   readonly pmremArray?: {
     readonly key: string;
-    readonly view: TextureView;
+    readonly view: GPUTextureView;
     readonly layer: number;
     readonly capacity: number;
     readonly generation: number;
@@ -20,11 +20,11 @@ export interface ReflectionProbeTableRow {
   };
   readonly generation: number;
   /** Renderer-owned filtered cube used by the Standard material lane. */
-  readonly filteredView?: TextureView;
+  readonly filteredView?: GPUTextureView;
   /** Renderer-owned sampler paired with filteredView. */
-  readonly sampler?: Sampler;
+  readonly sampler?: GPUSampler;
   /** Per-probe uniform payload; keeps MaterialAsset ABI unchanged. */
-  readonly uniformBuffer?: Buffer;
+  readonly uniformGPUBuffer?: GPUBuffer;
 }
 
 export interface ReflectionProbeTable {

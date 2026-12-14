@@ -337,7 +337,7 @@ try {
         // An explicit provider keeps this fresh replay device outside the
         // live harness's device slot. All reads are actual final post-work
         // bytes, rather than bootstrap seeds or predicted copy outcomes.
-        const { create } = await import('@forgeax/engine-dawn-node');
+        const { create } = await import('upstream-webgpu');
         const replayProvider = create(['backend=metal']);
         const device = (await requestReplayBackend(tape, replayProvider)).unwrap();
         const nativeReplayDevice = device.gpuDevice;

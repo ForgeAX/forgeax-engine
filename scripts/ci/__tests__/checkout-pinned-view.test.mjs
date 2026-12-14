@@ -89,10 +89,7 @@ test('every full CI workspace install resolves and materializes the Engine View 
   assert.match(action, /repository: ForgeAX\/forgeax-view/);
   assert.match(action, /ref: \$\{\{ steps\.view-pin\.outputs\.sha \}\}/);
   assert.match(action, /git -C tools\/view rev-parse HEAD/);
-  assert.match(action, /git rev-parse HEAD:packages\/modeling/);
-  assert.match(action, /repository: ForgeAX\/forgeax-modeling/);
-  assert.match(action, /ref: \$\{\{ steps\.modeling-pin\.outputs\.sha \}\}/);
-  assert.match(action, /git -C packages\/modeling rev-parse HEAD/);
+  assert.doesNotMatch(action, /packages\/modeling|forgeax-modeling|modeling-pin/);
   const workflow = readFileSync(resolve('.github/workflows/ci.yml'), 'utf8');
   const sections = workflow.slice(workflow.indexOf('jobs:\n')).split(/\n(?= {2}[\w-]+:\n)/);
   let installs = 0;
@@ -113,7 +110,7 @@ test('every full CI workspace install resolves and materializes the Engine View 
   assert.ok(installs > 0, 'full maintained workspace install roster must be inspected');
 });
 
-test('every workflow job that installs the workspace materializes the Modeling gitlink first', () => {
+test('every workflow job that installs the workspace materializes the View gitlink first', () => {
   const failures = [];
   for (const file of readdirSync(resolve('.github/workflows')).filter((name) =>
     /\.ya?ml$/.test(name),
@@ -129,30 +126,25 @@ test('every workflow job that installs the workspace materializes the Modeling g
         const before = section.slice(0, match.index);
         if (
           !before.includes('uses: ./.github/actions/prepare-source-checkouts') &&
-          !before.includes('repository: ForgeAX/forgeax-modeling') &&
+          !before.includes('repository: ForgeAX/forgeax-view') &&
           !/submodules: (?:recursive|true)\b/.test(before)
         )
           failures.push(`${file}:${section.trim().split('\n')[0]}`);
       }
     }
   }
-  assert.deepEqual([...new Set(failures)], [], 'jobs installing without packages/modeling');
+  assert.deepEqual([...new Set(failures)], [], 'jobs installing without tools/view');
 });
 
-test('Modeling typecheck and internal lint each have one CI owner that materializes the pin first', () => {
+test('workspace typecheck and internal lint each have one CI owner', () => {
   const workflow = readFileSync(resolve('.github/workflows/ci.yml'), 'utf8');
   const jobs = workflow.slice(workflow.indexOf('jobs:\n')).split(/\n(?= {2}[\w-]+:\n)/);
   for (const command of [
-    /tsc -p packages\/modeling\/tsconfig\.test\.json/,
-    /node --test scripts\/__tests__\/lint-internal\.test\.mjs scripts\/__tests__\/lint-internal-entry\.test\.mjs\s+pnpm lint:internal/,
+    /tsc -b --force/,
+    /run-split-vitest-coverage\.mjs\s+\\\s+--typecheck-only/,
+    /\bpnpm lint:internal\b/,
   ]) {
     const owners = jobs.filter((job) => command.test(job));
     assert.equal(owners.length, 1, `expected one CI owner for ${command}`);
-    assert.ok(
-      owners[0]
-        .slice(0, owners[0].search(command))
-        .includes('uses: ./.github/actions/prepare-source-checkouts'),
-      `the owner of ${command} must materialize the Modeling pin first`,
-    );
   }
 });

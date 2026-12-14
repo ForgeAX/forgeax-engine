@@ -16,6 +16,7 @@ test('source preparation retains ordinary exported directories without a Git rep
   await writeFile(resolve(root, '.forgeax-standalone-repository'), 'standalone\n');
   for (const [path, entry] of [
     ['tools/view', 'package.json'],
+    ['packages/modeling', 'package.json'],
     ['third_party/wgpu', 'Cargo.toml'],
     ['third_party/blitz', 'Cargo.toml'],
     ['forgeax-engine-assets', 'README.md'],
@@ -28,7 +29,7 @@ test('source preparation retains ordinary exported directories without a Git rep
     path: 'forgeax-engine-assets',
     status: 'expanded',
   });
-  for (const path of ['third_party/wgpu', 'third_party/blitz'])
+  for (const path of ['packages/modeling', 'third_party/wgpu', 'third_party/blitz'])
     assert.deepEqual(prepareSourceCheckout(root, path), { path, status: 'expanded' });
   const result = await exec(process.execPath, [resolve('scripts/ci/prepare-view-checkout.mjs')], {
     cwd: root,

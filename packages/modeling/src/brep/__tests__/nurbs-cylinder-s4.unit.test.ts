@@ -1,11 +1,9 @@
 import type { Result } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import type { ModelingError } from '../../errors';
-import { booleanSolids } from '../boolean';
-import { cylinder } from '../build';
+import { cylinder, sweep, transformShape } from '../build';
 import { measure } from '../measure';
-import { sweep } from '../sweep';
-import { transformShape } from '../transform';
+import { booleanSolids } from '../ops';
 import { validate } from '../validate';
 
 const must = <T>(r: Result<T, ModelingError>): T => {

@@ -3,7 +3,6 @@ import { createPlaneGeometry } from '@forgeax/engine-geometry';
 import { halfFloat } from '@forgeax/engine-math';
 import { Camera, Materials, MeshFilter, MeshRenderer, RectAreaLight } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type FrameModel,
@@ -13,12 +12,13 @@ import {
   type V7Tape as Tape,
   type WorkEntry,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { testAssets } from './helpers/runtime-assets';
 import { shaderManifestUrl } from './shader-manifest-url.fixture';

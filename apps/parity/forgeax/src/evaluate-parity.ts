@@ -7,7 +7,7 @@
 //   - ParityEvaluateOptions POD (4 numeric fields; perPixelThreshold opt).
 //   - evaluateParity(leftPixels, rightPixels, opts) -> Result<ParityVerdict, MetricError>
 //
-// Result form A from @forgeax/engine-rhi (.ok / .value / .error +
+// Result form A from @forgeax/engine-types (.ok / .value / .error +
 // .unwrap() / .unwrapOr()) — plan-strategy D-P4 lock; AI users do not
 // learn a second Result shape (charter proposition 5).
 //
@@ -32,9 +32,9 @@
 // + proposition 4 (every error path returns structured MetricError; no
 // silent catch — pixelmatch internal throw is caught + surfaced as
 // 'pixel-parity-capture-failed' detail.stage='diff') + proposition 5
-// (Result form A reuse from @forgeax/engine-rhi).
+// (Result form A reuse from @forgeax/engine-types).
 
-import { err, ok, type Result } from '@forgeax/engine-rhi';
+import { err, ok, type Result } from '@forgeax/engine-types';
 import type {
   MetricError,
   MetricErrorCode,

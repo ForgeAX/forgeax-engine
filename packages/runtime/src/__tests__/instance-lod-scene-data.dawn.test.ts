@@ -11,18 +11,14 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
-import {
-  attachRecorder,
-  buildFrameModel,
-  decodeTape,
-  type WorkEntry,
-} from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { buildFrameModel, decodeTape, type WorkEntry } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { type MaterialAsset, standardSurfaceParameters } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { createMaterialPackCooker } from '../../../shader-compiler/src/material/pack-cooker';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';

@@ -136,7 +136,7 @@ let attachment;
 let noShadowAttachment;
 
 try {
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  const { create, globals } = await import('upstream-webgpu');
   Object.assign(globalThis, globals);
   if (!('navigator' in globalThis) || globalThis.navigator === undefined) {
     Object.defineProperty(globalThis, 'navigator', {

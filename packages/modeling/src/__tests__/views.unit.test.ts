@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { cross } from '../geom';
 import {
   type CurveSpec,
   captureModels,
@@ -20,7 +19,8 @@ import {
   type Segment2,
   sectionSegments,
   toView,
-} from '../index';
+} from '..';
+import { cross } from '../geom';
 
 const circle = (r: number, n: number, cx = 0, cy = 0): [number, number][] =>
   Array.from({ length: n }, (_, i) => [

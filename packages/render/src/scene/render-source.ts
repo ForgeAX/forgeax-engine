@@ -5,6 +5,7 @@ import {
   readRenderArrayView,
   type StateProjectionBatch,
 } from '@forgeax/engine-ecs/projection';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   ChildOf,
   Children,
@@ -14,9 +15,8 @@ import {
   Transform,
   WaterBodyInstance,
 } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
+import { WaterRenderSource } from '@forgeax/engine-scene/internal';
 import { Terrain } from '@forgeax/engine-terrain';
-import { WATER_SYSTEM_RESOURCE, type WaterSystem } from '@forgeax/engine-water';
 import {
   CapsuleShadow,
   Instances,
@@ -53,27 +53,16 @@ interface RenderWaterSource {
 
 function captureRenderWaterSources(world: World): ReadonlyMap<number, RenderWaterSource> {
   const rows = new Map<number, RenderWaterSource>();
-  const water = world.hasResource(WATER_SYSTEM_RESOURCE)
-    ? world.getResource<WaterSystem>(WATER_SYSTEM_RESOURCE)
-    : undefined;
-  for (const body of water?.snapshots() ?? []) {
-    const match = body.instanceEntity === undefined ? /^scene-entity:(\d+)$/.exec(body.guid) : null;
-    const entity = (body.instanceEntity ?? (match === null ? undefined : Number(match[1]))) as
-      | EntityHandle
-      | undefined;
+  if (!world.hasResource(WaterRenderSource)) return rows;
+  world.getResource(WaterRenderSource).forEachBody((key, generation, zoneGuid, zoneGeneration) => {
+    const entity = key as EntityHandle | undefined;
     if (
-      entity === undefined ||
-      !Number.isSafeInteger(entity) ||
-      !world.hasComponent(entity, WaterBodyInstance)
+      entity !== undefined &&
+      Number.isSafeInteger(entity) &&
+      world.hasComponent(entity, WaterBodyInstance)
     )
-      continue;
-    rows.set(entity, {
-      entity,
-      generation: body.sceneGeneration,
-      zoneGuid: body.binding.kind === 'bound' ? body.binding.zoneGuid : undefined,
-      zoneGeneration: body.binding.kind === 'bound' ? body.binding.zoneGeneration : 0,
-    });
-  }
+      rows.set(entity, { entity, generation, zoneGuid, zoneGeneration });
+  });
   return rows;
 }
 

@@ -1,0 +1,18 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "emitDeclarationOnly": false,
+    "types": [
+      "@webgpu/types",
+      "vite/client"
+    ],
+    "allowImportingTsExtensions": true
+  },
+  "include": [
+    "main.ts",
+    "assets/**/*",
+    "src/**/*",
+    "__tests__/**/*"
+  ]
+}

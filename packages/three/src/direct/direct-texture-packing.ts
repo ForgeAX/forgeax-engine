@@ -1,6 +1,8 @@
 // Texture payload extraction, compressed mip packing, sampler mapping, and equirect IBL cubemap baking.
 
 import {
+  computeEnvPmremMipCount,
+  float32ToHalf,
   halfToFloat32,
   type KernelSamplerDesc,
   prefilterEnvironmentCubemapRgb32f,
@@ -59,8 +61,17 @@ export interface DirectTextureEntry {
   /** True when the GPU texture was created by `uploadExternalTexturePixels` and must be destroyed on evict/GC. */
   owned?: boolean | undefined;
   isDepthTexture: boolean;
+  /** True when the bound GPU depth texture uses Reverse-Z (`z_rev = 1.0 - z_std`). */
+  isReverseZDepth?: boolean | undefined;
   mipLevelCount?: number | undefined;
   lastCheckedEpoch: number;
+  /**
+   * Monotonic binding generation: bumped only on GPU textureId recreate, samplerKey change, or flipY
+   * change. Unchanged on in-place `updateTexture` so shared dynamic textures sync once per frame.
+   */
+  gpuGeneration: number;
+  samplerKey?: string | undefined;
+  flipY?: boolean | undefined;
 }
 
 export interface DirectEnvCubemapEntry {
@@ -1242,10 +1253,25 @@ function upsampleCubemapBilinearRgb32f(
   return out;
 }
 
+function packBaseCubeRgb32fToRgba16fBytes(baseRgb: Float32Array, faceSize: number): Uint8Array {
+  const texels = 6 * faceSize * faceSize;
+  const outU16 = new Uint16Array(texels * 4);
+  for (let i = 0; i < texels; i++) {
+    const si = i * 3;
+    const di = i * 4;
+    outU16[di] = float32ToHalf(baseRgb[si] ?? 0);
+    outU16[di + 1] = float32ToHalf(baseRgb[si + 1] ?? 0);
+    outU16[di + 2] = float32ToHalf(baseRgb[si + 2] ?? 0);
+    outU16[di + 3] = 0x3c00;
+  }
+  return new Uint8Array(outU16.buffer, outU16.byteOffset, outU16.byteLength);
+}
+
 export function bakeEquirectCubemapPayload(
   img: { width?: number; height?: number; data?: ArrayBufferView } | null | undefined,
   flipY: boolean,
   isSrgb: boolean,
+  deferPrefilterToNative = false,
 ):
   | {
       readonly faceSize: number;
@@ -1253,6 +1279,7 @@ export function bakeEquirectCubemapPayload(
       readonly format: TextureFormatCode;
       readonly data: Uint8Array;
       readonly prefiltered: boolean;
+      readonly prefilterEnvCubemap?: boolean;
     }
   | undefined {
   if (img == null || img.data === undefined) return undefined;
@@ -1274,6 +1301,17 @@ export function bakeEquirectCubemapPayload(
     );
     const baseRgb =
       sampleSize < 128 ? upsampleCubemapBilinearRgb32f(rawBaseRgb, sampleSize, 128) : rawBaseRgb;
+    if (deferPrefilterToNative) {
+      const layout = computeEnvPmremMipCount(128);
+      return {
+        faceSize: layout.faceSize,
+        mipCount: layout.mipCount,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
+        data: packBaseCubeRgb32fToRgba16fBytes(baseRgb, 128),
+        prefiltered: true,
+        prefilterEnvCubemap: true,
+      };
+    }
     const pmrem = prefilterEnvironmentCubemapRgb32f(baseRgb, 128);
     return {
       faceSize: pmrem.faceSize,
@@ -1292,6 +1330,17 @@ export function bakeEquirectCubemapPayload(
       flipY,
       isSrgb,
     );
+    if (deferPrefilterToNative) {
+      const layout = computeEnvPmremMipCount(64);
+      return {
+        faceSize: layout.faceSize,
+        mipCount: layout.mipCount,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT as TextureFormatCode,
+        data: packBaseCubeRgb32fToRgba16fBytes(baseRgb, 64),
+        prefiltered: true,
+        prefilterEnvCubemap: true,
+      };
+    }
     const pmrem = prefilterEnvironmentCubemapRgb32f(baseRgb, 64);
     return {
       faceSize: pmrem.faceSize,
@@ -1341,4 +1390,93 @@ export function buildDirectTextureUploadInput(
     generateMips: extracted.generateMips,
     label: texture.name || `three.tex.${texture.id}`,
   };
+}
+
+interface ReleasableTexture {
+  readonly isRenderTargetTexture?: boolean;
+  readonly isDepthTexture?: boolean;
+  readonly isVideoTexture?: boolean;
+  readonly isCompressedTexture?: boolean;
+  readonly isCompressedArrayTexture?: boolean;
+  readonly isDataTexture?: boolean;
+  readonly isDataArrayTexture?: boolean;
+  mipmaps?: Array<{ width?: number; height?: number; data?: ArrayBufferView | null }>;
+  image?: {
+    width?: number;
+    height?: number;
+    data?: ArrayBufferView;
+    isConnected?: boolean;
+    getContext?: unknown;
+    close?: () => void;
+  };
+  source?: { data?: unknown };
+}
+
+function releaseConsumedCompressedMips(mipmaps: ReleasableTexture['mipmaps']): boolean {
+  if (!Array.isArray(mipmaps)) return false;
+  let freed = false;
+  for (let i = 0; i < mipmaps.length; i++) {
+    const mip = mipmaps[i];
+    if (mip?.data && mip.data.byteLength > 0) {
+      mipmaps[i] = { ...mip, data: null };
+      freed = true;
+    }
+  }
+  return freed;
+}
+
+function releaseConsumedTextureImage(texAny: ReleasableTexture): boolean {
+  const img = texAny.image;
+  if (!img) return false;
+  if (typeof img.close === 'function') {
+    const w = img.width ?? 0;
+    const h = img.height ?? 0;
+    try {
+      img.close();
+    } catch {
+      // ignore
+    }
+    if (texAny.source) texAny.source.data = { width: w, height: h };
+    return true;
+  }
+  if (
+    typeof img.getContext === 'function' &&
+    img.isConnected !== true &&
+    (img.width ?? 0) >= 256 &&
+    (img.height ?? 0) >= 256
+  ) {
+    img.width = 0;
+    img.height = 0;
+    return true;
+  }
+  if (
+    (img.data instanceof Uint8Array || img.data instanceof Uint8ClampedArray) &&
+    img.data.byteLength >= 32768
+  ) {
+    img.data = new Uint8Array(0);
+    return true;
+  }
+  return false;
+}
+
+export function releaseOneShotUploadedTextureCpu(texture: Texture): void {
+  const ud = texture.userData as Record<string, unknown> | undefined;
+  if (!ud || ud.keepCpu === true || ud._cpuReleased === true) return;
+  const texAny = texture as unknown as ReleasableTexture;
+  if (
+    texAny.isRenderTargetTexture ||
+    texAny.isDepthTexture ||
+    texAny.isVideoTexture ||
+    texAny.isCompressedArrayTexture
+  ) {
+    return;
+  }
+  if (texAny.isCompressedTexture) {
+    if (ud._releaseUploadedCompressed === true && releaseConsumedCompressedMips(texAny.mipmaps)) {
+      ud._cpuReleased = true;
+    }
+    return;
+  }
+  if (ud._oneShotStatic !== true || texAny.isDataTexture || texAny.isDataArrayTexture) return;
+  if (releaseConsumedTextureImage(texAny)) ud._cpuReleased = true;
 }

@@ -138,18 +138,20 @@ impl ElementCx<'_, '_> {
                     &mut self.context.draw_text_context.borrow_mut(),
                 );
             }
-            let center = Point::new(frame.x1 - 7.0 * self.scale, frame.center().y);
-            let mut arrow = BezPath::new();
-            arrow.move_to((center.x - 3.0 * self.scale, center.y - 1.5 * self.scale));
-            arrow.line_to((center.x, center.y + 1.5 * self.scale));
-            arrow.line_to((center.x + 3.0 * self.scale, center.y - 1.5 * self.scale));
-            scene.stroke(
-                &Stroke::new(2.0 * self.scale),
-                self.transform,
-                self.style.clone_color().as_srgb_color(),
-                None,
-                &arrow,
-            );
+            if self.style.clone_appearance() != style::values::specified::Appearance::None {
+                let center = Point::new(frame.x1 - 7.0 * self.scale, frame.center().y);
+                let mut arrow = BezPath::new();
+                arrow.move_to((center.x - 3.0 * self.scale, center.y - 1.5 * self.scale));
+                arrow.line_to((center.x, center.y + 1.5 * self.scale));
+                arrow.line_to((center.x + 3.0 * self.scale, center.y - 1.5 * self.scale));
+                scene.stroke(
+                    &Stroke::new(2.0 * self.scale),
+                    self.transform,
+                    self.style.clone_color().as_srgb_color(),
+                    None,
+                    &arrow,
+                );
+            }
             return;
         }
         if self.node.local_name() != "input" {
@@ -323,6 +325,9 @@ impl ElementCx<'_, '_> {
         let Some(checked) = self.element.checkbox_input_checked() else {
             return;
         };
+        if self.style.clone_appearance() == style::values::specified::Appearance::None {
+            return;
+        }
 
         let type_attr = self.node.attr(local_name!("type"));
         let disabled = self.node.attr(local_name!("disabled")).is_some();

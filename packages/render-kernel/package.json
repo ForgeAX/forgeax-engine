@@ -41,15 +41,14 @@
   },
   "dependencies": {
     "@forgeax/engine-native-runtime": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
+    "@forgeax/engine-render-wasm": "workspace:*",
+    "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
-    "@forgeax/engine-wgpu-wasm": "workspace:*"
+    "@webgpu/types": "^0.1.74"
   },
   "devDependencies": {
-    "@forgeax/engine-dawn-node": "workspace:*",
-    "@forgeax/engine-rhi-debug": "workspace:*",
-    "@webgpu/types": "^0.1.74"
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   },
   "forgeax": {
     "metrics": {

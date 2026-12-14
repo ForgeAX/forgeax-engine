@@ -1,3 +1,4 @@
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 import type { CloudParameter, CloudParameterValue } from '../contracts';
 
 export function cloudRendererParameterNames(
@@ -73,17 +74,19 @@ function formatCloudModuleWrapper(
     const slot = `data[${Math.floor(offset / 4)}]`;
     return width === 4 ? slot : `${slot}.${'xyzw'.slice(offset % 4, (offset % 4) + width)}`;
   });
-  return `struct CloudMediumContext { positionMeters: vec3f, heightFraction: f32, sampleDxMeters: vec3f, sampleDyMeters: vec3f, cameraRelativeMeters: vec3f, windOffsetMeters: vec3f, }
-struct CloudMediumSample { extinctionPerMeter: f32, albedo: vec3f, emissivePerMeter: vec3f, materialAO: f32, }
-struct CloudParameters { ${fields.length ? fields.join(' ') : 'unused: f32,'} }
-${Object.entries(switches)
-  .map(([name, value]) => `const ${name} = ${value};`)
-  .join('\n')}
-${source}
-fn cloud_program_parameters(data: array<vec4f, ${CLOUD_PROGRAM_PARAMETER_VEC4S}>) -> CloudParameters {
-  return CloudParameters(${values.length ? values.join(', ') : '0.0'});
-}
-`;
+  return RENDER_WGSL_ASSETS['cloud__authoring__renderer_program/001']
+    .replaceAll('__FX_RTPL_0__', String(fields.length ? fields.join(' ') : 'unused: f32,'))
+    .replaceAll(
+      '__FX_RTPL_1__',
+      String(
+        Object.entries(switches)
+          .map(([name, value]) => `const ${name} = ${value};`)
+          .join('\n'),
+      ),
+    )
+    .replaceAll('__FX_RTPL_2__', String(source))
+    .replaceAll('__FX_RTPL_3__', String(CLOUD_PROGRAM_PARAMETER_VEC4S))
+    .replaceAll('__FX_RTPL_4__', String(values.length ? values.join(', ') : '0.0'));
 }
 
 /**
@@ -166,10 +169,10 @@ export function adaptCloudProgramModule(
   }
   let body = stripped;
   if (isOneArgEvaluateCloudMedium(body)) {
-    body = `${body.replace(/\bfn\s+evaluateCloudMedium\b/, 'fn _authored_evaluateCloudMedium')}
-fn evaluateCloudMedium(ctx: CloudMediumContext, _params: CloudParameters) -> CloudMediumSample {
-  return _authored_evaluateCloudMedium(ctx);
-}`;
+    body = RENDER_WGSL_ASSETS['cloud__authoring__renderer_program/002'].replaceAll(
+      '__FX_RTPL_0__',
+      String(body.replace(/\bfn\s+evaluateCloudMedium\b/, 'fn _authored_evaluateCloudMedium')),
+    );
   }
   return {
     wgsl: formatCloudModuleWrapper(body, parameters, switches),

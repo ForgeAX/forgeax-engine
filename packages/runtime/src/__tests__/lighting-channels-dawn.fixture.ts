@@ -1,13 +1,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { serializeCookedMaterialRecord, validateCookedMaterialRecord } from '@forgeax/engine-pack';
-import {
-  attachRecorder,
-  buildFrameModel,
-  decodeTape,
-  summarizeFrame,
-} from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { buildFrameModel, decodeTape, summarizeFrame } from '@forgeax/engine-rhi-debug';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createMaterialPackCooker } from '../../../shader-compiler/src/material/pack-cooker';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { luminancePng, offscreenCanvas } from './hdr-evidence.fixture';

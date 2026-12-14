@@ -4,6 +4,7 @@ import {
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
+import { ensureReady } from '@forgeax/engine-render-wasm';
 import {
   attachGpuDeviceRecorder,
   buildFrameModel,
@@ -11,9 +12,8 @@ import {
   openReplay,
   type RecorderAttachment,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-debug/webgpu-adapter';
-import { ensureReady } from '@forgeax/engine-wgpu-wasm';
 import { expect, it } from 'vitest';
+import * as backend from '../../../../scripts/test/webgpu-test-harness';
 import {
   WGSL_KERNEL_DEPTH_RESOLVE_MSAA,
   WGSL_KERNEL_DEPTH_RESOLVE_MSAA_SURFACE,

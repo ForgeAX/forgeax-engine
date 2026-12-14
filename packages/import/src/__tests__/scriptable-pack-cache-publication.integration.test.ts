@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DdcEntryStore, ddcOutputDigest } from '@forgeax/engine-ddc';
+import { DdcEntryStore, ddcOutputDigest } from '@forgeax/engine-pack/ddc';
 import { AssetGuid, definePackageId } from '@forgeax/engine-pack/source';
 import { ok } from '@forgeax/engine-types';
 import { expect, it, onTestFinished, vi } from 'vitest';

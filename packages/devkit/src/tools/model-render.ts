@@ -1,6 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { fitToolPreviewCameraToAabb, workspaceMeshDisplayPlugin } from '@forgeax/engine-app';
+import { fitToolPreviewCameraToAabb } from '@forgeax/engine-app';
+import { workspaceMeshDisplayPlugin } from '@forgeax/engine-app/workspace';
 import { assetsPlugin } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
 import { encodePng } from '@forgeax/engine-image/png';

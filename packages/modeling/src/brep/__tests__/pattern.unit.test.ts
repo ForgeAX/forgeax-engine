@@ -1,17 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { interpolate } from '../../nurbs';
-import { box, cylinder } from '../build';
-import { measure } from '../measure';
 import {
   applyPattern,
+  box,
   circularPattern,
+  cylinder,
   linearPattern,
   mirrorPair,
   type PatternLine,
-} from '../pattern';
-import { sweep } from '../sweep';
+  type Placement,
+  sweep,
+  transformShape,
+} from '../build';
+import { measure } from '../measure';
 import { tessellate } from '../tessellate';
-import { type Placement, transformShape } from '../transform';
 import type { Shape } from '../types';
 import { validate } from '../validate';
 import type { P3 } from '../vec';

@@ -1,5 +1,11 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { createCatalogSource } from '@forgeax/engine-assets-runtime';
+import {
+  createCatalogSource,
+  createVideoFrameEndpoint,
+  installWorkerVideoSourceProvider,
+  VIDEO_SOURCE_PROVIDER_KEY,
+  type VideoFrameEndpoint,
+} from '@forgeax/engine-assets-runtime';
 import { stepRetainedBytes } from '@forgeax/engine-assets-runtime/internal';
 import { type AudioIntent, createAudioIntentBackend } from '@forgeax/engine-audio';
 import {
@@ -8,12 +14,6 @@ import {
   World,
 } from '@forgeax/engine-ecs';
 import type { KernelDispatchResult } from '@forgeax/engine-ecs/shared';
-import {
-  createVideoFrameEndpoint,
-  installWorkerVideoSourceProvider,
-  VIDEO_SOURCE_PROVIDER_KEY,
-  type VideoFrameEndpoint,
-} from '@forgeax/engine-graphics-extras';
 import {
   type CompositeInputLease,
   createGamepadFeedback,
@@ -46,13 +46,7 @@ import {
   RenderPublicationTargetOwner,
   type RenderWorldLease,
 } from '@forgeax/engine-render';
-import {
-  createWaterInfoSourceFeature,
-  createWaterUnderwaterFeature,
-  fullscreenRenderFeatureDeclaration,
-  WATER_INFO_FEATURE_IDENTITY,
-  WATER_UNDERWATER_FEATURE_IDENTITY,
-} from '@forgeax/engine-render/internal';
+import { fullscreenRenderFeatureDeclaration } from '@forgeax/engine-render/internal';
 import type {
   BundlerOptions,
   RendererHostAssembly,
@@ -818,10 +812,12 @@ async function constructRealmRendererHost(
   rendererOptions: RendererOptions,
   bundler: BundlerOptions | undefined,
   gpuDeviceObserver: WorkerRealm['rhiDeviceObserver'],
+  water: PreparedExecutionBootstrap['water'],
 ): Promise<RendererHostAssembly | undefined> {
   if (init.workers.render.enabled) return undefined;
   return constructWorkerRendererHost({
     ...(gpuDeviceObserver === undefined ? {} : { gpuDeviceObserver }),
+    water,
     canvas: init.canvas,
     rendererOptions,
     bundler,
@@ -1029,6 +1025,18 @@ function realmExtensionPlugins(
 }
 
 /** With a render Worker, that Worker steps the fluid simulations this World authors. */
+/** When a render Worker owns the Renderer, this realm publishes the water source features to it. */
+function appendWaterSourceFeatures(
+  init: ExecutionInitMessage,
+  sourceFeatures: RenderFeature<unknown>[],
+  water: PreparedExecutionBootstrap['water'],
+): void {
+  if (!init.workers.render.enabled) return;
+  for (const feature of water?.sourceFeatures() ?? [])
+    if (!sourceFeatures.some((source) => source.identity === feature.identity))
+      sourceFeatures.push(feature);
+}
+
 function waterFluidImpulseRoute(candidate: WorkerRealm): 'publish' | undefined {
   return candidate.init.workers.render.enabled ? 'publish' : undefined;
 }
@@ -1165,19 +1173,7 @@ async function createRealm(
   }
   const prepared: PreparedExecutionBootstrap = preparedResult.value;
   const sourceFeatures = [...(prepared.features ?? [])];
-  const appendRealmSourceFeatures = () => {
-    if (
-      init.workers.render.enabled &&
-      !sourceFeatures.some((feature) => feature.identity === WATER_INFO_FEATURE_IDENTITY)
-    )
-      sourceFeatures.push(createWaterInfoSourceFeature());
-    if (
-      init.workers.render.enabled &&
-      !sourceFeatures.some((feature) => feature.identity === WATER_UNDERWATER_FEATURE_IDENTITY)
-    )
-      sourceFeatures.push(createWaterUnderwaterFeature());
-  };
-  appendRealmSourceFeatures();
+  appendWaterSourceFeatures(init, sourceFeatures, prepared.water);
   const nextWorld = createRealmWorld(init);
   const candidate = createRealmCandidate(init, nextWorld);
   const realmInput = { ...inputBackend, feedback: candidate.feedback };
@@ -1206,6 +1202,7 @@ async function createRealm(
       rendererOptions,
       bundler,
       candidate.rhiDeviceObserver,
+      prepared.water,
     );
     candidateRenderer = host?.renderer;
     if (candidateRenderer !== undefined && init.startup === undefined)
@@ -1246,6 +1243,7 @@ async function createRealm(
       nextWorld,
       engineProfile({
         ...(candidateRenderer === undefined ? {} : { renderer: candidateRenderer }),
+        water: prepared.water,
         waterFluidImpulses: waterFluidImpulseRoute(candidate),
         rendererFeatureHost:
           host === undefined
@@ -1253,6 +1251,7 @@ async function createRealm(
             : createRenderFeatureHost(host.featureHost),
         assets,
         input: realmInput,
+        pointerSurfaceSize: () => candidate.drawingBufferSize,
         audio: audioBackend,
         assetAssembly: candidate.assetAssembly,
         ...bootstrapProgramOptions(candidate, prepared),

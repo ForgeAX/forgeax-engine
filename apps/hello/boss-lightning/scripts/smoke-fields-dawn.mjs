@@ -22,7 +22,7 @@ import {
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { VFX_PARTICLE_CORE_LAYOUT, vfxParticleCoreField } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { teardownDawnInstance } from '../../../../scripts/lib/dawn-teardown.mjs';
 import { createSmokePlatform } from '../../../../scripts/smoke-platform.mjs';
 import { setupGpuShim } from '../../triangle/scripts/smoke-helpers.mjs';

@@ -528,6 +528,42 @@ impl RetainedRenderScene {
         stale
     }
 
+    /// Directly updates an object's 4×4 world transform, recomputes world AABB, and marks the row dirty.
+    /// Returns `false` if `object_id == 0`, the object is absent, or all 16 f32 bits are unchanged.
+    #[inline]
+    pub fn set_object_transform_direct(&mut self, object_id: u32, mat: [f32; 16]) -> bool {
+        if object_id == 0 {
+            return false;
+        }
+        let Some(&row) = self.object_to_row.get(&object_id) else {
+            return false;
+        };
+        let prev = &mut self.transforms[row];
+        let mut changed = false;
+        for i in 0..16 {
+            if prev[i].to_bits() != mat[i].to_bits() {
+                changed = true;
+                break;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        *prev = mat;
+        let (wmin, wmax) = transform_aabb(self.local_aabb_min[row], self.local_aabb_max[row], prev);
+        self.world_aabb_min[row] = wmin;
+        self.world_aabb_max[row] = wmax;
+        self.mark_row_dirty(row);
+        if !self.instance_batches.is_empty() {
+            if let Some(batch) = self.instance_batches.get_mut(&object_id) {
+                if batch.matrices_local {
+                    batch.dirty = true;
+                }
+            }
+        }
+        true
+    }
+
     /// Applies a binary FXK1 `SceneDelta` buffer in-place with zero intermediate object allocation.
     pub fn apply_scene_delta(&mut self, bytes: &[u8]) -> Result<u32, DeltaError> {
         if bytes.len() < SCENE_DELTA_HEADER_BYTES || (bytes.len() & 3) != 0 {
@@ -659,12 +695,27 @@ impl RetainedRenderScene {
                     let has_batches = !self.instance_batches.is_empty();
                     for (i, id) in ids.chunks_exact(4).enumerate() {
                         let object_id = u32::from_le_bytes([id[0], id[1], id[2], id[3]]);
+                        if object_id == 0 {
+                            continue;
+                        }
                         if let Some(&row) = self.object_to_row.get(&object_id) {
                             let src = &mats[i * 64..i * 64 + 64];
-                            let m = &mut self.transforms[row];
-                            for (dst, value) in m.iter_mut().zip(src.chunks_exact(4)) {
+                            let mut next = [0.0f32; 16];
+                            for (dst, value) in next.iter_mut().zip(src.chunks_exact(4)) {
                                 *dst = f32::from_le_bytes([value[0], value[1], value[2], value[3]]);
                             }
+                            let m = &mut self.transforms[row];
+                            let mut changed = false;
+                            for k in 0..16 {
+                                if next[k].to_bits() != m[k].to_bits() {
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                            if !changed {
+                                continue;
+                            }
+                            *m = next;
                             let (wmin, wmax) = transform_aabb(
                                 self.local_aabb_min[row],
                                 self.local_aabb_max[row],

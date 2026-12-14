@@ -1,12 +1,9 @@
-import {
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
 import {
   align4,
   align8,
   requireWasm as requireBundledWasm,
+  requireFullBakeWasm,
   requireLoadedWasm,
   textEncoder,
 } from './ffi-codec';
@@ -20,6 +17,7 @@ import {
   stageInput,
   stageReadOnlyChannels,
 } from './wasm-io';
+import { getModelingKernelWasm, type ModelingKernelWasmExports } from './wasm-state';
 
 export { align4, align8 };
 
@@ -345,7 +343,7 @@ export function resolveBakeCageRust(
   readonly diagonal: number;
   readonly steepFraction: number;
 }> {
-  const wasm = requireLoadedWasm();
+  const wasm = requireFullBakeWasm('mk_bake_resolve_cage');
   if (wasm instanceof KernelError) return err(wasm);
   const bv = options.basePos.length / 3;
   const bt = options.baseIdx.length / 3;
@@ -2431,7 +2429,8 @@ export function rustExtHausdorff(
 }
 
 export function rustExtLiveCorrespondCount(): number {
-  return getModelingKernelWasm()?.mk_live_correspondences() ?? 0;
+  const wasm = getModelingKernelWasm();
+  return typeof wasm?.mk_live_correspondences === 'function' ? wasm.mk_live_correspondences() : 0;
 }
 
 export interface RustLiftAssetReport {

@@ -1,2 +1,3 @@
 pkg/
 .wasm-build/
+.rapier-src/

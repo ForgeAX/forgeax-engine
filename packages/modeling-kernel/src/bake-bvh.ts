@@ -1,5 +1,7 @@
-import { getModelingKernelWasm } from '@forgeax/modeling-kernel-wasm';
+import { requireFullBakeWasm } from './ffi-codec';
+import { err, KernelError, type KernelResult, ok } from './result';
 import { stageReadOnlyChannels } from './wasm-io';
+import { getModelingKernelWasm } from './wasm-state';
 
 export interface GpuBakeBvhInput {
   readonly positions: Float32Array;
@@ -21,13 +23,14 @@ export interface GpuBakeBvhBuffers {
 }
 
 /**
- * Build binned-SAH stackless preorder GPU BVHs for all bake groups in one Rust WASM call.
- * Returns zero-copy views directly into WASM linear memory; call `release()` once copied
- * into WebGPU mapped buffers. Returns `undefined` if WASM is not initialized.
+ * Checked variant of `buildGpuBakeBvhGroups` returning a structured `KernelResult`
+ * (`kernel-capability-unavailable` when only the `runtime-poly` WASM tier is loaded).
  */
-export function buildGpuBakeBvhGroups(input: GpuBakeBvhInput): GpuBakeBvhBuffers | undefined {
-  const wasm = getModelingKernelWasm();
-  if (wasm === undefined) return undefined;
+export function buildGpuBakeBvhGroupsChecked(
+  input: GpuBakeBvhInput,
+): KernelResult<GpuBakeBvhBuffers> {
+  const wasm = requireFullBakeWasm('mk_bake_build_bvh_groups');
+  if (wasm instanceof KernelError) return err(wasm);
 
   const { positions, normals, indices, slots, floater, stray, groupTris, groupRanges } = input;
   const { span, tail: metaPtr } = stageReadOnlyChannels(
@@ -45,17 +48,18 @@ export function buildGpuBakeBvhGroups(input: GpuBakeBvhInput): GpuBakeBvhBuffers
     ...span(groupTris),
     ...span(groupRanges),
   );
-  if (rc !== 0) return undefined;
-
+  if (rc !== 0) {
+    return err(new KernelError('kernel-internal', 'mk_bake_build_bvh_groups', 'BVH build failed'));
+  }
   if (wasm.mk_bake_bvh_meta(metaPtr) !== 0) {
     wasm.mk_bake_bvh_clear();
-    return undefined;
+    return err(new KernelError('kernel-internal', 'mk_bake_bvh_meta', 'BVH metadata read failed'));
   }
   const freshMem = wasm.memory.buffer;
   const meta = new Uint32Array(freshMem, metaPtr, 8);
   const [nodesPtr, nodesLen, trisPtr, trisLen, triNormPtr, triNormLen, rootsPtr, rootsLen] = meta;
 
-  return {
+  return ok({
     nodesU32: new Uint32Array(freshMem, nodesPtr, nodesLen),
     trisU32: new Uint32Array(freshMem, trisPtr, trisLen),
     triNormalsF32: new Float32Array(freshMem, triNormPtr, triNormLen),
@@ -63,5 +67,17 @@ export function buildGpuBakeBvhGroups(input: GpuBakeBvhInput): GpuBakeBvhBuffers
     release: () => {
       wasm.mk_bake_bvh_clear();
     },
-  };
+  });
+}
+
+/**
+ * Build binned-SAH stackless preorder GPU BVHs for all bake groups in one Rust WASM call.
+ * Returns zero-copy views directly into WASM linear memory; call `release()` once copied
+ * into WebGPU mapped buffers. Returns `undefined` if WASM is uninitialized or on the `poly` tier.
+ */
+export function buildGpuBakeBvhGroups(input: GpuBakeBvhInput): GpuBakeBvhBuffers | undefined {
+  const wasm = getModelingKernelWasm();
+  if (wasm === undefined || typeof wasm.mk_bake_build_bvh_groups !== 'function') return undefined;
+  const res = buildGpuBakeBvhGroupsChecked(input);
+  return res.ok ? res.value : undefined;
 }

@@ -59,7 +59,7 @@ export function packRenderStateStencilRef(stencilRef: number): number {
   );
 }
 
-export const VIEW_UNIFORM_BYTES = 1920;
+export const VIEW_UNIFORM_BYTES = 2048;
 export const VIEW_UNIFORM_SLOT_STRIDE = 2048;
 
 export const PASS_TAG_FORWARD_OPAQUE = 0;
@@ -173,5 +173,99 @@ export class IntegerPsoTable {
   clear(): void {
     this.byKey.clear();
     this.nextSlot = 1;
+  }
+}
+
+export const VERTEX_LAYOUT_ID_LEGACY_STATIC_48 = 1;
+export const VERTEX_LAYOUT_ID_LEGACY_SKINNED_80 = 2;
+export const VERTEX_LAYOUT_ID_STATIC_PACKED_24 = 3;
+export const VERTEX_LAYOUT_ID_STATIC_PACKED_COLOR_40 = 4;
+export const VERTEX_LAYOUT_ID_SKINNED_PACKED_36 = 5;
+export const VERTEX_LAYOUT_ID_SKINNED_PACKED_U16_40 = 6;
+export const VERTEX_LAYOUT_ID_DEPTH_POS_12 = 7;
+export const VERTEX_LAYOUT_ID_DEPTH_MASKED_20 = 8;
+export const VERTEX_LAYOUT_ID_SKINNED_DEPTH_24 = 9;
+export const VERTEX_LAYOUT_ID_DYNAMIC_FIRST = 10;
+
+export const CANONICAL_VERTEX_LAYOUT_SIGNATURES: readonly (readonly [number, string])[] = [
+  [
+    VERTEX_LAYOUT_ID_LEGACY_STATIC_48,
+    'legacy-static-48:48:0@0:float32x3,1@12:float32x3,2@24:float32x2,3@32:float32x4',
+  ],
+  [
+    VERTEX_LAYOUT_ID_LEGACY_SKINNED_80,
+    'legacy-skinned-80:80:0@0:float32x3,1@12:float32x3,2@24:float32x2,3@32:float32x4,4@48:float32x4,5@64:float32x4',
+  ],
+  [
+    VERTEX_LAYOUT_ID_STATIC_PACKED_24,
+    'static-packed-24:12:0@0:float32x3|8:2@0:float32x2|4:14@0:uint32',
+  ],
+  [
+    VERTEX_LAYOUT_ID_STATIC_PACKED_COLOR_40,
+    'static-packed-color-40:12:0@0:float32x3|8:2@0:float32x2|4:14@0:uint32|16:13@0:float32x4',
+  ],
+  [
+    VERTEX_LAYOUT_ID_SKINNED_PACKED_36,
+    'skinned-packed-36:24:0@0:float32x3,4@12:uint16x4,5@20:unorm8x4|8:2@0:float32x2|4:14@0:uint32',
+  ],
+  [
+    VERTEX_LAYOUT_ID_SKINNED_PACKED_U16_40,
+    'skinned-packed-u16-40:28:0@0:float32x3,4@12:uint16x4,5@20:unorm16x4|8:2@0:float32x2|4:14@0:uint32',
+  ],
+  [VERTEX_LAYOUT_ID_DEPTH_POS_12, 'depth-pos-12:12:0@0:float32x3'],
+  [VERTEX_LAYOUT_ID_DEPTH_MASKED_20, 'depth-masked-20:12:0@0:float32x3|8:2@0:float32x2'],
+  [
+    VERTEX_LAYOUT_ID_SKINNED_DEPTH_24,
+    'skinned-depth-24:24:0@0:float32x3,4@12:uint16x4,5@20:unorm8x4',
+  ],
+];
+
+export function extractPsoKeyVertexLayoutId(w0: number): number {
+  return (w0 >>> 24) & 0xff;
+}
+
+export function hashVertexLayoutSignature(signature: string): bigint {
+  let h = 0xcbf29ce484222325n;
+  for (let i = 0; i < signature.length; i++) {
+    h ^= BigInt(signature.charCodeAt(i) & 0xff);
+    h = (h * 0x0100_0000_01b3n) & 0xffffffffffffffffn;
+  }
+  return h;
+}
+
+export class VertexLayoutProjectionTable {
+  private readonly bySig = new Map<string, number>();
+  private readonly byId = new Map<number, string>();
+  private nextDynamicId = VERTEX_LAYOUT_ID_DYNAMIC_FIRST;
+
+  constructor() {
+    for (const [id, sig] of CANONICAL_VERTEX_LAYOUT_SIGNATURES) {
+      this.bySig.set(sig, id);
+      this.byId.set(id, sig);
+    }
+  }
+
+  get size(): number {
+    return this.bySig.size;
+  }
+
+  projectOrRegister(signature: string): number | undefined {
+    const trimmed = signature.trim();
+    if (trimmed.length === 0) return undefined;
+    const existing = this.bySig.get(trimmed);
+    if (existing !== undefined) return existing;
+    if (this.nextDynamicId > 255) return undefined;
+    const id = this.nextDynamicId++;
+    this.bySig.set(trimmed, id);
+    this.byId.set(id, trimmed);
+    return id;
+  }
+
+  idForSignature(signature: string): number | undefined {
+    return this.bySig.get(signature.trim());
+  }
+
+  signatureForId(id: number): string | undefined {
+    return this.byId.get(id & 0xff);
   }
 }

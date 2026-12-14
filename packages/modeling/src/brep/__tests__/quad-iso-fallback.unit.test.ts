@@ -3,9 +3,8 @@ import { must } from '../../../examples/brep-heal/damage';
 import { bore } from '../../../examples/brep-pattern/render';
 import { buildLoftShowcase } from '../../../examples/loft/showcase.ts';
 import { buildSweepShowcase } from '../../../examples/sweep/showcase.ts';
-import { extrude } from '../build';
+import { applyPattern, extrude, linearPattern } from '../build';
 import { measure } from '../measure';
-import { applyPattern, linearPattern } from '../pattern';
 import { quadrangulate } from '../quad';
 import type { Shape } from '../types';
 

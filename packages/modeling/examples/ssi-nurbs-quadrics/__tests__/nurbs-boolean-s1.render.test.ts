@@ -2,9 +2,9 @@ import { mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { it } from 'vitest';
-import { loft } from '../../../src/brep/loft.ts';
+import { loft } from '../../../src/brep/build.ts';
 import { makeFrame } from '../../../src/brep/surfaces.ts';
-import { sweep } from '../../../src/brep/sweep.ts';
+import { sweep } from '../../../src/brep/build.ts';
 import { renderShape } from '../../brep-kit/render.ts';
 import { vizOutputDir } from '../../test-output.ts';
 

@@ -1,0 +1,37 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "rootDir": "../..",
+    "types": [
+      "node",
+      "@webgpu/types",
+      "vite/client"
+    ],
+    "paths": {
+      "@forgeax/engine-render": [
+        "../render/src/index.ts"
+      ],
+      "@forgeax/engine-render/authoring": [
+        "../render/src/authoring.ts"
+      ],
+      "@forgeax/engine-render/internal": [
+        "../render/src/internal.ts"
+      ],
+      "@forgeax/engine-render/kernel": [
+        "../render/src/kernel/index.ts"
+      ],
+      "@forgeax/engine-vfx": [
+        "./src/index.ts"
+      ],
+      "@forgeax/engine-vfx/internal": [
+        "./src/internal.ts"
+      ]
+    }
+  },
+  "include": [
+    "src/**/*.ts"
+  ],
+  "exclude": []
+}

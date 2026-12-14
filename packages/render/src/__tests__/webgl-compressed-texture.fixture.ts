@@ -1,5 +1,4 @@
 import { selectTranscodeTarget, transcodeTexturePacked } from '@forgeax/engine-codec';
-import type { RhiDevice, Texture } from '@forgeax/engine-rhi';
 import {
   deriveTextureLayout,
   mipDimension,
@@ -9,6 +8,7 @@ import {
 import * as wgpu from './kernel-webgl2-rhi.fixture';
 import { disposeDevice, uploadPackedKernelTexture } from './kernel-webgl2-rhi.fixture';
 import { readbackTexture } from './ktx2-gpu-readback.fixture';
+import type { RhiDevice, Texture } from './test-rhi-types.fixture';
 import { compressedTextureSources } from './webgl-compressed-texture-data.fixture';
 
 function skipTextureMips(texture: TextureAsset, levels: number): TextureAsset {

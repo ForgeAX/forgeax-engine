@@ -1,5 +1,4 @@
 import { defineResource } from '@forgeax/engine-ecs';
-import { StateSet } from "@forgeax/engine-state";
 import { defineSystem } from "@forgeax/engine-ecs";
 import { createApp } from '@forgeax/engine-app/browser';
 import { FixedUpdate, Update, defineComponent } from '@forgeax/engine-ecs';
@@ -7,7 +6,6 @@ import { INPUT_MAP_KEY, INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-inpu
 
 import { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { ChildOf, Transform } from '@forgeax/engine-scene';
-import { addOnEnter, addOnExit, defineState, despawnOnExit, getState, setNextState } from '@forgeax/engine-state';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 export const M1LiveRootResource = defineResource<unknown>("m1LiveRoot");
@@ -24,13 +22,12 @@ export const M1LiveFixedTicksResource = defineResource<unknown>("m1LiveFixedTick
 
 export const M1LiveFramesResource = defineResource<unknown>("m1LiveFrames");
 
-export const M1LivePhaseResource = defineResource<unknown>("m1LivePhase");
+export const M1LivePhaseResource = defineResource<{ value: 'menu' | 'play' }>('m1LivePhase');
 
 export const M1LivePluginBuiltResource = defineResource<unknown>("m1LivePluginBuilt");
 
 
 
-const Mode = defineState('M1LiveCompositionMode', ['menu', 'play']);
 const Marker = defineComponent('M1LiveCompositionMarker', { value: 'u32' });
 
 const canvas = document.querySelector<HTMLCanvasElement>('#app');
@@ -66,7 +63,7 @@ if (app.assets === undefined) throw new Error('This scene requires the App asset
 const { world } = app;
 const primitiveCube = app.assets.create(createPrimitiveMesh('cube').unwrap()).unwrap();
 
-const liveState = { value: 'boot' };
+const liveState: { value: 'menu' | 'play' } = { value: 'menu' };
 const liveFrames = { value: 0 };
 const liveFixedTicks = { value: 0 };
 const liveErrors = { value: 0, codes: [] as string[] };
@@ -124,23 +121,16 @@ world.insertResource(M1LiveRootResource, root);
 world.spawn({ component: Transform, data: { pos: [0, 0, 5] } }, { component: Camera, data: { fov: Math.PI / 3, aspect: 16 / 9 } }).unwrap();
 world.spawn({ component: DirectionalLight, data: { castShadow: true, direction: [-0.4, -0.7, -1], color: [1, 1, 1], intensity: 1.2 } }).unwrap();
 
-addOnEnter(Mode, 'play', (target) => {
-  const entity = target.spawn({ component: Marker, data: { value: 1 } }).unwrap();
-  despawnOnExit(target, entity, Mode, 'play');
-});
-addOnExit(Mode, 'play', () => {
-  liveState.value = 'menu';
-});
-
 const systemToken1 = defineSystem({
   name: 'm1-live-observe',
-  after: [StateSet],
   before: [FixedUpdate],
   queries: [],
   fn(world) {
     liveFrames.value += 1;
-    const current = getState(world, Mode);
-    if (current.ok) liveState.value = current.value;
+    if (liveState.value === 'menu') {
+      world.spawn({ component: Marker, data: { value: 1 } }).unwrap();
+      liveState.value = 'play';
+    }
     const snapshot = world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY);
     const jump = snapshot.action('jump');
     const liveInput = world.getResource(M1LiveInputResource);
@@ -205,6 +195,4 @@ app.onError((error) => {
   liveErrors.codes.push(error.code);
 });
 
-const transition = setNextState(world, Mode, 'play');
-if (!transition.ok) throw new Error(`initial state transition failed: ${transition.error.code}`);
 app.start().unwrap();

@@ -13,6 +13,7 @@ import type { StandardGiProfile } from '../pipeline/standard-profile';
 import type { KernelDisplayCameraView } from './display-camera-views';
 import type { EcsLumenAutowireConfig } from './ecs-autowire-sync';
 import type { EcsSceneSourceOptions } from './ecs-scene-source';
+import type { CreateKernelWater } from './kernel-water';
 
 export interface KernelRenderHostOptions extends KernelStandardRendererOptions {
   readonly sceneSourceNamespace?: string | undefined;
@@ -25,6 +26,11 @@ export interface KernelRenderHostOptions extends KernelStandardRendererOptions {
   readonly lumenHwrt?: EcsLumenAutowireConfig | undefined;
   /** Unified Global Illumination configuration (`StandardProfile.gi`). Takes precedence over `lumenHwrt`. */
   readonly gi?: StandardGiProfile | undefined;
+  /**
+   * The water this host renders: `kernelWater` of `@forgeax/engine-water/render`. Without it
+   * the host draws no water surface and runs no water simulation feature.
+   */
+  readonly water?: CreateKernelWater | undefined;
 }
 
 export interface KernelRenderHostAttachOptions {
@@ -36,6 +42,11 @@ export interface KernelRenderHostAttachOptions {
   readonly autoSyncEcsFeatures?: boolean | undefined;
   readonly lumenHwrt?: EcsLumenAutowireConfig | undefined;
   readonly gi?: StandardGiProfile | undefined;
+  /**
+   * The water this host renders: `kernelWater` of `@forgeax/engine-water/render`. Without it
+   * the host draws no water surface and runs no water simulation feature.
+   */
+  readonly water?: CreateKernelWater | undefined;
 }
 
 export interface KernelRenderWorldOptions {
@@ -70,6 +81,7 @@ export interface KernelRenderWorldOptions {
   readonly clusterGrid?: KernelClusterGridSize | undefined;
   readonly compositeOnly?: boolean | undefined;
   readonly subsurfaceQuality?: 'low' | 'high' | undefined;
+  readonly surfaceMipBias?: number | undefined;
   readonly visibleSurface?: boolean | undefined;
   readonly forwardPrepass?: boolean | undefined;
   readonly directOutput?: boolean | undefined;

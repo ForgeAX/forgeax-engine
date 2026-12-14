@@ -1,6 +1,11 @@
 import { resolve } from 'node:path';
-import { emit_reflection, parse, parseReflectionWire, validate } from '@forgeax/engine-naga';
 import { readShaderManifestPublication } from '@forgeax/engine-shader';
+import {
+  emit_reflection,
+  parse,
+  parseReflectionWire,
+  validate,
+} from '@forgeax/engine-shader-compiler/naga';
 import {
   derive,
   MATERIAL_SCENE_ADDRESS_UNIT_BYTES,

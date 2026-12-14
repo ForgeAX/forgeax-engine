@@ -5,6 +5,7 @@
 
 use crate::io_vfs;
 use crate::registry::registry;
+#[cfg(all(feature = "render", any(test, feature = "napi-binding")))]
 use serde::Deserialize;
 #[cfg(feature = "codec")]
 use serde::Serialize;
@@ -59,12 +60,14 @@ pub fn runtime_configure(config_json: &str) -> Result<(), String> {
 pub fn runtime_features_json() -> Result<String, String> {
     let features = json!({
         "render": cfg!(feature = "render"),
+        "rhiDebug": cfg!(feature = "rhi-debug"),
         "ui": cfg!(feature = "ui"),
         "canvas2d": cfg!(feature = "canvas2d"),
         "codec": cfg!(feature = "codec"),
         "video": cfg!(feature = "video"),
         "window": cfg!(feature = "window"),
         "io": cfg!(feature = "io"),
+        "physics": cfg!(feature = "physics"),
         "napiBinding": cfg!(feature = "napi-binding"),
     });
     Ok(features.to_string())
@@ -74,7 +77,7 @@ pub fn runtime_features_json() -> Result<String, String> {
 // Render Kernel
 // ============================================================================
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "render", any(test, feature = "napi-binding")))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CullItemJson {
@@ -88,7 +91,7 @@ struct CullItemJson {
     lod_bias: f32,
 }
 
-#[cfg(feature = "render")]
+#[cfg(all(feature = "render", any(test, feature = "napi-binding")))]
 fn default_mask() -> u32 {
     0xFFFF_FFFF
 }
@@ -950,6 +953,8 @@ pub fn kernel_submit_frame_sync_json(
         "submittedPassCount": r.submitted_pass_count,
         "mergedPassCount": r.merged_pass_count,
         "submittedDrawCount": r.submitted_draw_count,
+        "submittedSceneDrawCount": r.submitted_scene_draw_count,
+        "submittedTriangleCount": r.submitted_triangle_count,
         "submittedIndirectCount": r.submitted_indirect_count,
         "pendingPipelineCount": r.pending_pipeline_count,
         "firstMissingObjectId": r.first_missing_object_id,
@@ -972,25 +977,15 @@ pub fn kernel_submit_frame_sync_json(_: u64, _: &[u8], _: &[u8]) -> Result<Strin
 }
 
 #[cfg(feature = "render")]
-pub fn kernel_submit_pipelined_frame_async(
-    kernel: u64,
-    frame_id: u64,
-    width: u32,
-    height: u32,
-    delta_bytes: &[u8],
-    culls_json: &str,
-    cmd_bytes: &[u8],
-    uniform_bytes: &[u8],
-) -> Result<u64, String> {
-    #[cfg(feature = "canvas2d")]
-    canvas2d_worker().sync_barrier();
-    #[cfg(feature = "ui")]
-    ui_raster_worker().sync_barrier();
-    let js_culls: Vec<CullItemJson> = if culls_json.is_empty() || culls_json == "[]" {
-        Vec::new()
-    } else {
-        serde_json::from_str(culls_json).map_err(|e| format!("invalid culls json: {e}"))?
-    };
+pub(crate) const CULL_RECORD_BYTES: usize = 88; // 16 f32 viewProj + 3 f32 cameraPos + u32 layerMask + u32 flags + f32 lodBias
+
+#[cfg(all(feature = "render", any(test, feature = "napi-binding")))]
+pub(crate) fn decode_culls_json(json: &str) -> Result<Vec<NativeCullRequest>, String> {
+    if json.is_empty() || json == "[]" {
+        return Ok(Vec::new());
+    }
+    let js_culls: Vec<CullItemJson> =
+        serde_json::from_str(json).map_err(|e| format!("invalid culls json: {e}"))?;
     let mut culls = Vec::with_capacity(js_culls.len());
     for c in js_culls {
         if c.view_proj.len() < 16 {
@@ -1006,6 +1001,61 @@ pub fn kernel_submit_pipelined_frame_async(
             lod_bias: c.lod_bias,
         });
     }
+    Ok(culls)
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn decode_culls_binary(bytes: &[u8]) -> Result<Vec<NativeCullRequest>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if bytes.len() % CULL_RECORD_BYTES != 0 {
+        return Err(format!(
+            "invalid binary culls length {} (must be multiple of {})",
+            bytes.len(),
+            CULL_RECORD_BYTES
+        ));
+    }
+    let count = bytes.len() / CULL_RECORD_BYTES;
+    let mut culls = Vec::with_capacity(count);
+    for rec in bytes.chunks_exact(CULL_RECORD_BYTES) {
+        let read_f32 = |off: usize| -> f32 {
+            f32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]])
+        };
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([rec[off], rec[off + 1], rec[off + 2], rec[off + 3]])
+        };
+        let mut view_proj = [0.0f32; 16];
+        for (i, dst) in view_proj.iter_mut().enumerate() {
+            *dst = read_f32(i * 4);
+        }
+        culls.push(NativeCullRequest {
+            view_proj,
+            camera_pos: [read_f32(64), read_f32(68), read_f32(72)],
+            layer_mask: read_u32(76),
+            flags: read_u32(80),
+            lod_bias: read_f32(84),
+        });
+    }
+    Ok(culls)
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_submit_pipelined_frame_async(
+    kernel: u64,
+    frame_id: u64,
+    width: u32,
+    height: u32,
+    delta_bytes: &[u8],
+    culls_bytes: &[u8],
+    cmd_bytes: &[u8],
+    uniform_bytes: &[u8],
+) -> Result<u64, String> {
+    #[cfg(feature = "canvas2d")]
+    canvas2d_worker().sync_barrier();
+    #[cfg(feature = "ui")]
+    ui_raster_worker().sync_barrier();
+    let culls = decode_culls_binary(culls_bytes)?;
     let cmds = bytes_to_u32_vec(cmd_bytes)?;
     let delta = if delta_bytes.is_empty() {
         None
@@ -1036,7 +1086,7 @@ pub fn kernel_submit_pipelined_frame_async(
     _: u32,
     _: u32,
     _: &[u8],
-    _: &str,
+    _: &[u8],
     _: &[u8],
     _: &[u8],
 ) -> Result<u64, String> {
@@ -1174,6 +1224,149 @@ pub fn kernel_stats_json(kernel: u64) -> Result<String, String> {
 
 #[cfg(not(feature = "render"))]
 pub fn kernel_stats_json(_: u64) -> Result<String, String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_arm_rhi_capture(kernel: u64, options_json: &str) -> Result<u64, String> {
+    registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .arm_rhi_capture(options_json.to_owned())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_arm_rhi_capture(_: u64, _: &str) -> Result<u64, String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_take_rhi_capture(kernel: u64, capture_id: u64) -> Result<Vec<u8>, String> {
+    let taken = registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .take_rhi_capture(capture_id)
+        .map_err(|e| e.to_string())?;
+    Ok(taken.unwrap_or_default())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_take_rhi_capture(_: u64, _: u64) -> Result<Vec<u8>, String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "rhi-debug")]
+pub fn rhi_replay_open(tape_bytes: &[u8]) -> Result<u64, String> {
+    forgeax_rhi_tape_replayer::open_session(tape_bytes).map_err(|e| e.to_wire_string())
+}
+
+#[cfg(not(feature = "rhi-debug"))]
+pub fn rhi_replay_open(_: &[u8]) -> Result<u64, String> {
+    Err("rhi-debug feature disabled".to_owned())
+}
+
+#[cfg(feature = "rhi-debug")]
+pub fn rhi_replay_info_json(session: u64) -> Result<String, String> {
+    forgeax_rhi_tape_replayer::session_info_json(session).map_err(|e| e.to_wire_string())
+}
+
+#[cfg(not(feature = "rhi-debug"))]
+pub fn rhi_replay_info_json(_: u64) -> Result<String, String> {
+    Err("rhi-debug feature disabled".to_owned())
+}
+
+#[cfg(feature = "rhi-debug")]
+pub fn rhi_replay_read_resources(session: u64, request_json: &str) -> Result<Vec<u8>, String> {
+    forgeax_rhi_tape_replayer::read_resources_batch(session, request_json)
+        .map_err(|e| e.to_wire_string())
+}
+
+#[cfg(not(feature = "rhi-debug"))]
+pub fn rhi_replay_read_resources(_: u64, _: &str) -> Result<Vec<u8>, String> {
+    Err("rhi-debug feature disabled".to_owned())
+}
+
+#[cfg(feature = "rhi-debug")]
+pub fn rhi_replay_time_frame(session: u64, options_json: &str) -> Result<Vec<u8>, String> {
+    forgeax_rhi_tape_replayer::time_frame(session, options_json).map_err(|e| e.to_wire_string())
+}
+
+#[cfg(not(feature = "rhi-debug"))]
+pub fn rhi_replay_time_frame(_: u64, _: &str) -> Result<Vec<u8>, String> {
+    Err("rhi-debug feature disabled".to_owned())
+}
+
+#[cfg(feature = "rhi-debug")]
+pub fn rhi_replay_close(session: u64) -> Result<(), String> {
+    let _ = forgeax_rhi_tape_replayer::close_session(session);
+    Ok(())
+}
+
+#[cfg(not(feature = "rhi-debug"))]
+pub fn rhi_replay_close(_: u64) -> Result<(), String> {
+    Ok(())
+}
+
+
+#[cfg(feature = "render")]
+pub fn kernel_set_pass_labels(kernel: u64, labels_json: &str) -> Result<(), String> {
+    let labels: Vec<String> = if labels_json.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(labels_json).map_err(|e| format!("invalid pass labels json: {e}"))?
+    };
+    registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .set_pass_labels(labels)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_set_pass_labels(_: u64, _: &str) -> Result<(), String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_enable_pass_timing(
+    kernel: u64,
+    max_passes: u32,
+    max_frames: u32,
+) -> Result<bool, String> {
+    registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .enable_pass_timing(max_passes, max_frames)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_enable_pass_timing(_: u64, _: u32, _: u32) -> Result<bool, String> {
+    Err("render feature disabled".to_owned())
+}
+
+#[cfg(feature = "render")]
+pub fn kernel_take_pass_timing_json(kernel: u64) -> Result<String, String> {
+    registry()
+        .kernels
+        .get(kernel)?
+        .lock()
+        .rt()?
+        .take_pass_timing_json()
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(not(feature = "render"))]
+pub fn kernel_take_pass_timing_json(_: u64) -> Result<String, String> {
     Err("render feature disabled".to_owned())
 }
 
@@ -1428,24 +1621,30 @@ fn deliver_ui_resource_response_owned(
 ) -> Result<(), String> {
     #[cfg(any(feature = "canvas2d", feature = "codec"))]
     if is_ui_raster_image_payload(&bytes) {
-        let (max_dim, is_cancelled, complete_fn) = {
+        let async_claim = {
             let mut guard = arc.lock();
             let doc_mut = guard.doc_mut()?;
             let _ = doc_mut.poll_async_resources();
-            let max_dim = doc_mut
-                .viewport_width()
-                .max(doc_mut.viewport_height())
-                .max(2048);
-            let (_url, is_cancelled, complete_fn) = doc_mut.begin_async_raster_response(id)?;
-            (max_dim, is_cancelled, complete_fn)
+            if doc_mut.pending_accepts_async_raster(id) {
+                let max_dim = doc_mut
+                    .viewport_width()
+                    .max(doc_mut.viewport_height())
+                    .max(2048);
+                let (_url, is_cancelled, complete_fn) = doc_mut.begin_async_raster_response(id)?;
+                Some((max_dim, is_cancelled, complete_fn))
+            } else {
+                None
+            }
         };
-        ui_image_decode_pool().enqueue(
-            std::sync::Arc::<[u8]>::from(bytes),
-            max_dim,
-            is_cancelled,
-            complete_fn,
-        );
-        return Ok(());
+        if let Some((max_dim, is_cancelled, complete_fn)) = async_claim {
+            ui_image_decode_pool().enqueue(
+                std::sync::Arc::<[u8]>::from(bytes),
+                max_dim,
+                is_cancelled,
+                complete_fn,
+            );
+            return Ok(());
+        }
     }
     let mut guard = arc.lock();
     let doc_mut = guard.doc_mut()?;
@@ -1458,20 +1657,26 @@ pub fn ui_resource_response(doc: u64, id: u32, bytes: &[u8]) -> Result<(), Strin
     let arc = registry().ui_docs.get(doc)?;
     #[cfg(any(feature = "canvas2d", feature = "codec"))]
     if is_ui_raster_image_payload(bytes) {
-        let (max_dim, is_cancelled, complete_fn) = {
+        let async_claim = {
             let mut guard = arc.lock();
             let doc_mut = guard.doc_mut()?;
             let _ = doc_mut.poll_async_resources();
-            let max_dim = doc_mut
-                .viewport_width()
-                .max(doc_mut.viewport_height())
-                .max(2048);
-            let (_url, is_cancelled, complete_fn) = doc_mut.begin_async_raster_response(id)?;
-            (max_dim, is_cancelled, complete_fn)
+            if doc_mut.pending_accepts_async_raster(id) {
+                let max_dim = doc_mut
+                    .viewport_width()
+                    .max(doc_mut.viewport_height())
+                    .max(2048);
+                let (_url, is_cancelled, complete_fn) = doc_mut.begin_async_raster_response(id)?;
+                Some((max_dim, is_cancelled, complete_fn))
+            } else {
+                None
+            }
         };
-        let shared_raw = std::sync::Arc::<[u8]>::from(bytes);
-        ui_image_decode_pool().enqueue(shared_raw, max_dim, is_cancelled, complete_fn);
-        return Ok(());
+        if let Some((max_dim, is_cancelled, complete_fn)) = async_claim {
+            let shared_raw = std::sync::Arc::<[u8]>::from(bytes);
+            ui_image_decode_pool().enqueue(shared_raw, max_dim, is_cancelled, complete_fn);
+            return Ok(());
+        }
     }
     let mut guard = arc.lock();
     let doc_mut = guard.doc_mut()?;
@@ -2429,13 +2634,107 @@ pub fn ui_reset_gpu_image_cache(_: u64) -> Result<(), String> {
 // Codec & Video
 // ============================================================================
 
+#[cfg(all(feature = "codec", target_os = "ios"))]
+#[inline]
+fn codec_srgb_u8_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut tbl = [0.0f32; 256];
+        for i in 0..256 {
+            let s = (i as f32) / 255.0;
+            tbl[i] = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        tbl
+    })
+}
+
+#[cfg(all(feature = "codec", target_os = "ios"))]
+#[inline]
+fn codec_linear_f32_to_srgb_u8(v: f32) -> u8 {
+    let clamped = v.clamp(0.0, 1.0);
+    let s = if clamped <= 0.0031308 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5) as u8
+}
+
+#[cfg(all(feature = "codec", target_os = "ios"))]
+fn downsample_rgba8_halve_to_max(
+    mut width: u32,
+    mut height: u32,
+    mut raw: Vec<u8>,
+    max_dim: u32,
+) -> (u32, u32, Vec<u8>) {
+    if max_dim == 0
+        || (width <= max_dim && height <= max_dim)
+        || (width <= max_dim && height >= width.saturating_mul(4))
+        || width < 2
+        || height < 2
+    {
+        return (width, height, raw);
+    }
+    let lut = codec_srgb_u8_to_linear_lut();
+    while (width > max_dim || height > max_dim) && width >= 2 && height >= 2 {
+        let w = width as usize;
+        let h = height as usize;
+        let nw = (w >> 1).max(1);
+        let nh = (h >> 1).max(1);
+        let mut next = vec![0u8; nw * nh * 4];
+        for y in 0..nh {
+            let sy0 = y * 2;
+            let sy1 = (sy0 + 1).min(h - 1);
+            for x in 0..nw {
+                let sx0 = x * 2;
+                let sx1 = (sx0 + 1).min(w - 1);
+                let i00 = (sy0 * w + sx0) * 4;
+                let i10 = (sy0 * w + sx1) * 4;
+                let i01 = (sy1 * w + sx0) * 4;
+                let i11 = (sy1 * w + sx1) * 4;
+                let di = (y * nw + x) * 4;
+                for c in 0..3 {
+                    let avg = 0.25
+                        * (lut[raw[i00 + c] as usize]
+                            + lut[raw[i10 + c] as usize]
+                            + lut[raw[i01 + c] as usize]
+                            + lut[raw[i11 + c] as usize]);
+                    next[di + c] = codec_linear_f32_to_srgb_u8(avg);
+                }
+                let a_sum = u16::from(raw[i00 + 3])
+                    + u16::from(raw[i10 + 3])
+                    + u16::from(raw[i01 + 3])
+                    + u16::from(raw[i11 + 3]);
+                next[di + 3] = ((a_sum + 2) >> 2) as u8;
+            }
+        }
+        width = nw as u32;
+        height = nh as u32;
+        raw = next;
+    }
+    (width, height, raw)
+}
+
 #[cfg(feature = "codec")]
 pub fn codec_decode_image_rgba(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("codec_decode_image_rgba failed: {e}"))?;
     let rgba = img.to_rgba8();
-    let (width, height) = rgba.dimensions();
+    drop(img);
+    let (raw_w, raw_h) = rgba.dimensions();
     let raw = rgba.into_raw();
+    // On constrained unified-memory iOS devices, cap decoded RGBA8 bitmaps at 2048px before
+    // crossing FFI into V8 external memory (aligned with `create-native-web-host.ts` and
+    // `mobile_sampled_texture_max_dim`; GPU upload further caps heavy 3D scenes to 512px and
+    // immediately evicts lazy CPU pixel buffers after upload).
+    #[cfg(target_os = "ios")]
+    let (width, height, raw) = downsample_rgba8_halve_to_max(raw_w, raw_h, raw, 2048);
+    #[cfg(not(target_os = "ios"))]
+    let (width, height, raw) = (raw_w, raw_h, raw);
     let mut out = Vec::with_capacity(8 + raw.len());
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
@@ -3390,5 +3689,94 @@ mod kernel_stats_wire_tests {
         assert_eq!(v["frameBgCacheLen"], 8);
         assert_eq!(v["surfaceFormat"], "bgra8unorm");
         assert_eq!(v["rtTriangleCount"], 99);
+    }
+}
+
+
+// ============================================================================
+// Physics (FXP1 3D + 2D)
+// ============================================================================
+
+pub fn physics_create_world(dim: u32, config_json: &str) -> Result<u64, String> {
+    #[cfg(feature = "physics")]
+    {
+        crate::physics::create_world(dim, config_json)
+    }
+    #[cfg(not(feature = "physics"))]
+    {
+        let _ = (dim, config_json);
+        Err("physics feature is not compiled in forgeax-native-runtime".to_owned())
+    }
+}
+
+pub fn physics_dispose_world(world: u64) -> Result<(), String> {
+    #[cfg(feature = "physics")]
+    {
+        crate::physics::dispose_world(world)
+    }
+    #[cfg(not(feature = "physics"))]
+    {
+        let _ = world;
+        Err("physics feature is not compiled in forgeax-native-runtime".to_owned())
+    }
+}
+
+pub fn physics_exec_batch_fxp1(world: u64, cmd_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "physics")]
+    {
+        crate::physics::exec_batch_fxp1(world, cmd_bytes)
+    }
+    #[cfg(not(feature = "physics"))]
+    {
+        let _ = (world, cmd_bytes);
+        Err("physics feature is not compiled in forgeax-native-runtime".to_owned())
+    }
+}
+
+pub fn physics_query_fxp1(world: u64, query_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "physics")]
+    {
+        crate::physics::query_fxp1(world, query_bytes)
+    }
+    #[cfg(not(feature = "physics"))]
+    {
+        let _ = (world, query_bytes);
+        Err("physics feature is not compiled in forgeax-native-runtime".to_owned())
+    }
+}
+
+pub fn physics_snapshot(world: u64) -> Result<Vec<u8>, String> {
+    #[cfg(feature = "physics")]
+    {
+        crate::physics::snapshot(world)
+    }
+    #[cfg(not(feature = "physics"))]
+    {
+        let _ = world;
+        Err("physics feature is not compiled in forgeax-native-runtime".to_owned())
+    }
+}
+
+pub fn physics_restore(world: u64, bytes: &[u8]) -> Result<bool, String> {
+    #[cfg(feature = "physics")]
+    {
+        crate::physics::restore(world, bytes)
+    }
+    #[cfg(not(feature = "physics"))]
+    {
+        let _ = (world, bytes);
+        Err("physics feature is not compiled in forgeax-native-runtime".to_owned())
+    }
+}
+
+pub fn physics_capabilities_json(world: u64) -> Result<String, String> {
+    #[cfg(feature = "physics")]
+    {
+        crate::physics::capabilities_json(world)
+    }
+    #[cfg(not(feature = "physics"))]
+    {
+        let _ = world;
+        Err("physics feature is not compiled in forgeax-native-runtime".to_owned())
     }
 }

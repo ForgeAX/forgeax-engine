@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Camera-reprojection + moving-object velocity Motion Blur pass on KernelRenderGraph.
 // Executes in linear HDR immediately after TAA/TSR resolve and before post-scene-color-half / Bloom / Tonemap,
 // using per-frame uniform ring writes so steady-state frames allocate zero GPU resources.
@@ -44,123 +45,16 @@ export interface MotionBlurCapabilityOptions {
   readonly rg16floatRenderable?: boolean | undefined;
 }
 
-const MOTION_BLUR_UNIFORM_HEADER_WGSL = /* wgsl */ `
-struct MotionBlurUniform {
-  inv_curr_vp: mat4x4<f32>,
-  prev_vp: mat4x4<f32>,
-  // x: velocityScale, y: maxRadiusPx, z: sampleCount, w: cameraMoving (0.0 or 1.0)
-  params: vec4<f32>,
-  // xy: size, zw: invSize
-  screen: vec4<f32>,
-  // (minU, minV, maxU, maxV) in [0..1] screen UV
-  obj_bounds: array<vec4<f32>, ${MOTION_BLUR_MAX_OBJECTS}>,
-  // (velU, velV, depthMin, depthMax)
-  obj_vel_depth: array<vec4<f32>, ${MOTION_BLUR_MAX_OBJECTS}>,
-  // 16x16 screen tile classification bitmasks (1 bit per dynamic object, 64 x vec4<u32> = 256 tiles)
-  tile_masks: array<vec4<u32>, ${MOTION_BLUR_TILE_COUNT / 4}>,
-  // Perspective Reverse-Z (finite & infinite): x = p14, y = p10, z = 0.0
-  // Orthographic Reverse-Z: x = near, y = far, z = 1.0
-  depth_params: vec4<f32>,
-};
-
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return VsOut(vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0), vec2<f32>(p.x, 1.0 - p.y));
-}
-`;
+const MOTION_BLUR_UNIFORM_HEADER_WGSL = PIPELINE_WGSL_ASSETS['motion_blur/001']
+  .replaceAll('__FX_TPL_0__', String(MOTION_BLUR_MAX_OBJECTS))
+  .replaceAll('__FX_TPL_1__', String(MOTION_BLUR_MAX_OBJECTS))
+  .replaceAll('__FX_TPL_2__', String(MOTION_BLUR_TILE_COUNT / 4));
 
 function buildMotionBlurHelpersWgsl(): string {
-  return /* wgsl */ `
-fn read_tile_mask(uv: vec2<f32>) -> u32 {
-  let tile_xy = clamp(
-    vec2<u32>(uv * ${MOTION_BLUR_TILE_GRID_DIM}.0),
-    vec2<u32>(0u),
-    vec2<u32>(${MOTION_BLUR_TILE_GRID_DIM - 1}u),
-  );
-  let tile_idx = tile_xy.y * ${MOTION_BLUR_TILE_GRID_DIM}u + tile_xy.x;
-  let packed = u_mb.tile_masks[tile_idx >> 2u];
-  let lane = tile_idx & 3u;
-  return select(select(packed.x, packed.y, lane == 1u), select(packed.z, packed.w, lane == 3u), lane >= 2u);
-}
-
-// Portable u32 trailing-zero count: WGSL countTrailingZeros lowers to GLSL ES 3.10 findLSB,
-// which is unavailable on WebGL2 (GLSL ES 3.00).
-fn ctz_u32(v: u32) -> u32 {
-  var x = v;
-  var n = 0u;
-  if ((x & 0x0000ffffu) == 0u) { n = n + 16u; x = x >> 16u; }
-  if ((x & 0x000000ffu) == 0u) { n = n + 8u; x = x >> 8u; }
-  if ((x & 0x0000000fu) == 0u) { n = n + 4u; x = x >> 4u; }
-  if ((x & 0x00000003u) == 0u) { n = n + 2u; x = x >> 2u; }
-  if ((x & 0x00000001u) == 0u) { n = n + 1u; }
-  return n;
-}
-
-// Universal Reverse-Z depth linearization supporting finite Reverse-Z, infinite Reverse-Z
-// (p10 == 0, p14 == near -> linear = near / device_z), and orthographic Reverse-Z.
-fn linearize_reverse_z(device_z: f32) -> f32 {
-  if (device_z <= 0.0) {
-    return 1e6;
-  }
-  if (u_mb.depth_params.z > 0.5) {
-    return mix(u_mb.depth_params.y, u_mb.depth_params.x, clamp(device_z, 0.0, 1.0));
-  }
-  return u_mb.depth_params.x / max(device_z + u_mb.depth_params.y, 1e-6);
-}
-
-fn load_depth(uv: vec2<f32>, d_dims: vec2<i32>) -> f32 {
-  let dp = clamp(vec2<i32>(uv * vec2<f32>(d_dims)), vec2<i32>(0), d_dims - vec2<i32>(1));
-  return textureLoad(t_depth, dp, 0);
-}
-
-fn compute_pixel_velocity(
-  uv: vec2<f32>,
-  center_depth: f32,
-  center_lin: f32,
-  camera_moving: bool,
-  initial_mask: u32,
-) -> vec2<f32> {
-  var vel_uv = vec2<f32>(0.0);
-  if (camera_moving && center_depth > 0.0) {
-    let ndc_curr = vec4<f32>(uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, center_depth, 1.0);
-    let wp_h = u_mb.inv_curr_vp * ndc_curr;
-    let wp = wp_h.xyz / max(abs(wp_h.w), 1e-5);
-    let prev_clip = u_mb.prev_vp * vec4<f32>(wp, 1.0);
-    let prev_ndc = prev_clip.xy / max(abs(prev_clip.w), 1e-5);
-    let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-    vel_uv = uv - prev_uv;
-  }
-  var best_speed = length(vel_uv * u_mb.screen.xy);
-  var tile_mask = initial_mask;
-  while (tile_mask != 0u) {
-    let i = ctz_u32(tile_mask);
-    tile_mask = tile_mask & (tile_mask - 1u);
-    let b = u_mb.obj_bounds[i];
-    if (uv.x >= b.x && uv.x <= b.z && uv.y >= b.y && uv.y <= b.w) {
-      let vd = u_mb.obj_vel_depth[i];
-      // Accept pixels on the moving surface or farther background in its swept wake;
-      // reject strictly closer foreground occluders using linearized Reverse-Z depth.
-      let obj_near_lin = linearize_reverse_z(vd.w);
-      let occ_tol = max(0.05, obj_near_lin * 0.05);
-      if (center_lin >= obj_near_lin - occ_tol) {
-        let obj_vel = vd.xy;
-        let spd = length(obj_vel * u_mb.screen.xy);
-        if (spd > best_speed) {
-          best_speed = spd;
-          vel_uv = obj_vel;
-        }
-      }
-    }
-  }
-  return vel_uv;
-}
-`;
+  return PIPELINE_WGSL_ASSETS['motion_blur/002']
+    .replaceAll('__FX_TPL_0__', String(MOTION_BLUR_TILE_GRID_DIM))
+    .replaceAll('__FX_TPL_1__', String(MOTION_BLUR_TILE_GRID_DIM - 1))
+    .replaceAll('__FX_TPL_2__', String(MOTION_BLUR_TILE_GRID_DIM));
 }
 
 function buildMotionBlurTileMaxWgsl(msaaDepth: boolean): string {
@@ -168,85 +62,18 @@ function buildMotionBlurTileMaxWgsl(msaaDepth: boolean): string {
   const depthDims = msaaDepth
     ? 'vec2<i32>(textureDimensions(t_depth))'
     : 'vec2<i32>(textureDimensions(t_depth, 0))';
-  return /* wgsl */ `
-${MOTION_BLUR_UNIFORM_HEADER_WGSL}
-@group(0) @binding(0) var<uniform> u_mb: MotionBlurUniform;
-@group(0) @binding(1) var t_depth: ${depthType};
-${buildMotionBlurHelpersWgsl()}
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let camera_moving = u_mb.params.w > 0.5;
-  let span_uv = vec2<f32>(16.0) * u_mb.screen.zw;
-  let half_span = span_uv * 0.5;
-  let uv_min = clamp(in.uv - half_span, vec2<f32>(0.0), vec2<f32>(1.0));
-  let uv_max = clamp(in.uv + half_span, vec2<f32>(0.0), vec2<f32>(1.0));
-  let corner_mask =
-    read_tile_mask(uv_min) |
-    read_tile_mask(vec2<f32>(uv_max.x, uv_min.y)) |
-    read_tile_mask(vec2<f32>(uv_min.x, uv_max.y)) |
-    read_tile_mask(uv_max);
-  if (corner_mask == 0u && !camera_moving) {
-    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-  }
-  let d_dims = ${depthDims};
-  var best_vel = vec2<f32>(0.0);
-  var best_speed = 0.0;
-  let step_uv = span_uv * 0.25;
-  let origin_uv = in.uv - half_span + step_uv * 0.5;
-  for (var sy: i32 = 0; sy < 4; sy = sy + 1) {
-    for (var sx: i32 = 0; sx < 4; sx = sx + 1) {
-      let suv = clamp(
-        origin_uv + vec2<f32>(f32(sx), f32(sy)) * step_uv,
-        vec2<f32>(0.0),
-        vec2<f32>(1.0),
-      );
-      let s_mask = read_tile_mask(suv);
-      if (s_mask == 0u && !camera_moving) {
-        continue;
-      }
-      let s_depth = load_depth(suv, d_dims);
-      let s_lin = linearize_reverse_z(s_depth);
-      let v = compute_pixel_velocity(suv, s_depth, s_lin, camera_moving, s_mask);
-      let spd = length(v * u_mb.screen.xy);
-      if (spd > best_speed) {
-        best_speed = spd;
-        best_vel = v;
-      }
-    }
-  }
-  return vec4<f32>(best_vel.x, best_vel.y, 0.0, 1.0);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['motion_blur/003']
+    .replaceAll('__FX_TPL_0__', String(MOTION_BLUR_UNIFORM_HEADER_WGSL))
+    .replaceAll('__FX_TPL_1__', String(depthType))
+    .replaceAll('__FX_TPL_2__', String(buildMotionBlurHelpersWgsl()))
+    .replaceAll('__FX_TPL_3__', String(depthDims));
 }
 
 function buildMotionBlurNeighborMaxWgsl(): string {
-  return /* wgsl */ `
-${MOTION_BLUR_UNIFORM_HEADER_WGSL}
-@group(0) @binding(0) var<uniform> u_mb: MotionBlurUniform;
-@group(0) @binding(1) var t_tile_max: texture_2d<f32>;
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let dims = vec2<i32>(textureDimensions(t_tile_max, 0));
-  let max_coord = max(dims - vec2<i32>(1), vec2<i32>(0));
-  let tile_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), max_coord);
-  var best_vel = vec2<f32>(0.0);
-  var best_speed = 0.0;
-  for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
-    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
-      let np = clamp(tile_px + vec2<i32>(dx, dy), vec2<i32>(0), max_coord);
-      let v = textureLoad(t_tile_max, np, 0).xy;
-      let spd = length(v * u_mb.screen.xy);
-      if (spd > best_speed) {
-        best_speed = spd;
-        best_vel = v;
-      }
-    }
-  }
-  return vec4<f32>(best_vel.x, best_vel.y, 0.0, 1.0);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['motion_blur/004'].replaceAll(
+    '__FX_TPL_0__',
+    String(MOTION_BLUR_UNIFORM_HEADER_WGSL),
+  );
 }
 
 function buildMotionBlurGatherWgsl(msaaDepth: boolean): string {
@@ -254,68 +81,11 @@ function buildMotionBlurGatherWgsl(msaaDepth: boolean): string {
   const depthDims = msaaDepth
     ? 'vec2<i32>(textureDimensions(t_depth))'
     : 'vec2<i32>(textureDimensions(t_depth, 0))';
-  return /* wgsl */ `
-${MOTION_BLUR_UNIFORM_HEADER_WGSL}
-@group(0) @binding(0) var<uniform> u_mb: MotionBlurUniform;
-@group(0) @binding(1) var t_color: texture_2d<f32>;
-@group(0) @binding(2) var t_depth: ${depthType};
-@group(0) @binding(3) var s_lin: sampler;
-@group(0) @binding(4) var t_neighbor_max: texture_2d<f32>;
-${buildMotionBlurHelpersWgsl()}
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let dims = vec2<i32>(textureDimensions(t_color, 0));
-  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
-  let center = textureLoad(t_color, px, 0);
-
-  let tile_dims = vec2<i32>(textureDimensions(t_neighbor_max, 0));
-  let tile_px = clamp(vec2<i32>(in.uv * vec2<f32>(tile_dims)), vec2<i32>(0), max(tile_dims - vec2<i32>(1), vec2<i32>(0)));
-  let neighbor_vel = textureLoad(t_neighbor_max, tile_px, 0).xy;
-  let neighbor_speed = length(neighbor_vel * u_mb.screen.xy);
-
-  let tile_mask = read_tile_mask(in.uv);
-  let camera_moving = u_mb.params.w > 0.5;
-  if (neighbor_speed < 1e-4 && tile_mask == 0u && !camera_moving) {
-    return center;
-  }
-
-  let d_dims = ${depthDims};
-  let center_depth = load_depth(in.uv, d_dims);
-  let center_lin = linearize_reverse_z(center_depth);
-  let own_vel = compute_pixel_velocity(in.uv, center_depth, center_lin, camera_moving, tile_mask);
-  let own_speed = length(own_vel * u_mb.screen.xy);
-  let vel_uv = select(own_vel, neighbor_vel, neighbor_speed > own_speed);
-
-  let scaled_uv = vel_uv * u_mb.params.x;
-  let scaled_px = scaled_uv * u_mb.screen.xy;
-  let speed_px = length(scaled_px);
-  if (speed_px < 1e-4) {
-    return center;
-  }
-  let max_px = max(u_mb.params.y, 1.0);
-  let effective_px = min(speed_px + 0.75, max_px);
-  let clamped_uv = scaled_uv * (effective_px / speed_px);
-
-  let taps = clamp(i32(u_mb.params.z + 0.5), 4, 16);
-  let half_taps = max(f32(taps - 1), 1.0);
-  let fg_tol = max(0.01, center_lin * 0.05);
-  let bg_weight = select(0.15, 0.45, own_speed > 0.5);
-  var accum = center.rgb;
-  var weight_sum = 1.0;
-  for (var s: i32 = 0; s < taps; s = s + 1) {
-    let t = (f32(s) / half_taps) - 0.5;
-    let suv = clamp(in.uv + clamped_uv * t, vec2<f32>(0.0), vec2<f32>(1.0));
-    let s_depth = load_depth(suv, d_dims);
-    let sample_lin = linearize_reverse_z(s_depth);
-    let same_or_fg = sample_lin <= center_lin + fg_tol;
-    let w = select(bg_weight, 1.0, same_or_fg);
-    accum = accum + textureSampleLevel(t_color, s_lin, suv, 0.0).rgb * w;
-    weight_sum = weight_sum + w;
-  }
-  return vec4<f32>(accum / max(weight_sum, 1e-4), center.a);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['motion_blur/005']
+    .replaceAll('__FX_TPL_0__', String(MOTION_BLUR_UNIFORM_HEADER_WGSL))
+    .replaceAll('__FX_TPL_1__', String(depthType))
+    .replaceAll('__FX_TPL_2__', String(buildMotionBlurHelpersWgsl()))
+    .replaceAll('__FX_TPL_3__', String(depthDims));
 }
 
 export interface MotionBlurFrameHandles {

@@ -172,7 +172,7 @@ interface CueState {
  *   - pickup:   score went up -> one-shot.
  *   - guardian: health went down -> one-shot.
  *   - bgm:      start the looping track on the first frame it runs.
- * Guarded against a missing GameProgress (before OnEnter inserts it).
+ * Guarded against a missing GameProgress (before the run starts).
  */
 export function createAudioCueSystem(
   cues: AudioCueEntities,

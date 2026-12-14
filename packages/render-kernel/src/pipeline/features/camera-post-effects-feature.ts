@@ -100,6 +100,7 @@ export function createCameraPostEffectsKernelFeature(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: prefix,
     stage: options.stage ?? 'after-motion-blur',
+    after: ['kernel.ssgi'],
     before: ['kernel.post-scene-color-half', 'kernel.auto-exposure'],
     enabled: options.enabled ?? true,
     install(builder, targets) {

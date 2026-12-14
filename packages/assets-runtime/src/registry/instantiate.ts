@@ -6,15 +6,15 @@
 // (D-1); w9 wires PostSpawnHook into the AssetRegistry constructor.
 
 import type { EcsError, EntityHandle, World } from '@forgeax/engine-ecs';
+import type { SkinError } from '@forgeax/engine-geometry/skinning';
 import type { PackError } from '@forgeax/engine-pack/errors';
-import { err, ok, type Result } from '@forgeax/engine-rhi';
 import {
   worldDespawnScene,
   worldInstantiateScene,
   worldInstantiateSceneFlat,
 } from '@forgeax/engine-scene';
-import type { SkinError } from '@forgeax/engine-skinning';
 import type { Asset, AssetError, AssetHandle, SceneAsset, SkinAsset } from '@forgeax/engine-types';
+import { err, ok, type Result } from '@forgeax/engine-types';
 import type { AssetRegistry } from '../asset-registry';
 import {
   runtimeAssetReference,
@@ -174,7 +174,7 @@ function prepareSceneInstantiation(
   if (!bound.ok) return bound;
   const valid = registry.validate(handle, 'scene');
   if (!valid.ok) return valid;
-  const scene = registry.read(handle);
+  const scene = runtimeAssets(registry).borrow<SceneAsset>(handle);
   if (!scene.ok) return scene;
   const guid = runtimeAssetSource(registry, handle);
   const nested = validateKeyedScenePublication(registry, scene.value, guid);

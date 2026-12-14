@@ -6,8 +6,8 @@ import type {
   RenderInspection,
   RenderInspectionOptions,
 } from '@forgeax/engine-render';
-import type { RhiCaps } from '@forgeax/engine-rhi';
 import type { Result, RuntimeAssetBinding } from '@forgeax/engine-types';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import type { AppError } from '../errors';
 import type { ExecutionBootstrapEntry } from './bootstrap-entry';
 
@@ -279,7 +279,7 @@ export interface ExecutionHdrFrameObservation {
   readonly width: number;
   readonly height: number;
   readonly bytesPerRow: number;
-  readonly format: import('@forgeax/engine-rhi').TextureFormat;
+  readonly format: import('@forgeax/engine-types').TextureFormat;
   readonly bytes: Uint8Array;
   readonly barrelDistortion?: import('@forgeax/engine-render').BarrelDistortionMapping;
 }

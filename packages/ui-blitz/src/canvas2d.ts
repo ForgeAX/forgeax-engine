@@ -13,6 +13,7 @@ export interface NativeCanvas2DHandle {
   readonly height: number;
   revision(): number;
   resize(width: number, height: number): void;
+  dispose?(): void;
   save(): void;
   restore(): void;
   setTransform(a: number, b: number, c: number, d: number, e: number, f: number): void;
@@ -255,10 +256,61 @@ export function bumpCanvasMeasureTextFontEpoch(): void {
   canvasMeasureTextFontEpoch++;
 }
 
-const decodedImageCanvasCache = new WeakMap<
-  object,
-  { data: Uint8Array | Uint8ClampedArray; w: number; h: number; handle: NativeCanvas2DHandle }
->();
+interface DecodedImageCanvasCacheEntry {
+  dataRef: WeakRef<Uint8Array | Uint8ClampedArray>;
+  w: number;
+  h: number;
+  handle: NativeCanvas2DHandle | undefined;
+  bytes: number;
+}
+
+const MAX_DECODED_IMAGE_CANVAS_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_DECODED_IMAGE_CANVAS_CACHE_ENTRIES = 64;
+
+const decodedImageCanvasCache = new WeakMap<object, DecodedImageCanvasCacheEntry>();
+const decodedImageCanvasLru = new Set<DecodedImageCanvasCacheEntry>();
+let decodedImageCanvasLruBytes = 0;
+
+function releaseDecodedImageCanvasBacking(entry: DecodedImageCanvasCacheEntry): void {
+  if (entry.handle !== undefined) {
+    decodedImageCanvasLru.delete(entry);
+    decodedImageCanvasLruBytes = Math.max(0, decodedImageCanvasLruBytes - entry.bytes);
+    const h = entry.handle;
+    entry.handle = undefined;
+    entry.bytes = 0;
+    try {
+      h.dispose?.();
+    } catch {
+      // Best-effort cleanup during eviction.
+    }
+  }
+}
+
+function touchDecodedImageCanvasLru(entry: DecodedImageCanvasCacheEntry): void {
+  if (entry.handle === undefined) return;
+  if (decodedImageCanvasLru.delete(entry)) {
+    decodedImageCanvasLru.add(entry);
+  }
+}
+
+function evictDecodedImageCanvasLruIfNeeded(incomingBytes: number): void {
+  while (
+    decodedImageCanvasLru.size > 0 &&
+    (decodedImageCanvasLru.size >= MAX_DECODED_IMAGE_CANVAS_CACHE_ENTRIES ||
+      decodedImageCanvasLruBytes + incomingBytes > MAX_DECODED_IMAGE_CANVAS_CACHE_BYTES)
+  ) {
+    const oldest = decodedImageCanvasLru.values().next().value;
+    if (oldest === undefined) break;
+    releaseDecodedImageCanvasBacking(oldest);
+  }
+}
+
+/** Releases all cached Rust Canvas2D image-draw backings (used in tests and memory pressure trims). */
+export function clearDecodedImageCanvasCache(): void {
+  for (const entry of decodedImageCanvasLru) {
+    releaseDecodedImageCanvasBacking(entry);
+  }
+}
 
 export class NativeCanvasRenderingContext2D {
   readonly canvas: unknown;
@@ -788,15 +840,38 @@ export class NativeCanvasRenderingContext2D {
         ? rawData
         : new Uint8Array(rawData.buffer, rawData.byteOffset, rawData.byteLength);
     if (isImmutableImage && this.nativeCtor) {
-      let cached = decodedImageCanvasCache.get(image);
-      if (!cached || cached.data !== rawData || cached.w !== imgW || cached.h !== imgH) {
-        const backing = new this.nativeCtor(imgW, imgH);
-        backing.putImageData(bytes, imgW, imgH, 0, 0);
-        cached = { data: rawData, w: imgW, h: imgH, handle: backing };
-        decodedImageCanvasCache.set(image, cached);
+      const cached = decodedImageCanvasCache.get(image);
+      if (
+        cached === undefined ||
+        cached.dataRef.deref() !== rawData ||
+        cached.w !== imgW ||
+        cached.h !== imgH
+      ) {
+        if (cached !== undefined) releaseDecodedImageCanvasBacking(cached);
+        decodedImageCanvasCache.set(image, {
+          dataRef: new WeakRef(rawData),
+          w: imgW,
+          h: imgH,
+          handle: undefined,
+          bytes: 0,
+        });
+      } else {
+        const backingBytes = imgW * imgH * 4;
+        if (cached.handle === undefined && backingBytes <= MAX_DECODED_IMAGE_CANVAS_CACHE_BYTES) {
+          evictDecodedImageCanvasLruIfNeeded(backingBytes);
+          const backing = new this.nativeCtor(imgW, imgH);
+          backing.putImageData(bytes, imgW, imgH, 0, 0);
+          cached.handle = backing;
+          cached.bytes = backingBytes;
+          decodedImageCanvasLru.add(cached);
+          decodedImageCanvasLruBytes += backingBytes;
+        }
+        if (cached.handle !== undefined) {
+          touchDecodedImageCanvasLru(cached);
+          this.h.drawImageCanvas(cached.handle, sx, sy, sw, sh, dx, dy, dw, dh);
+          return;
+        }
       }
-      this.h.drawImageCanvas(cached.handle, sx, sy, sw, sh, dx, dy, dw, dh);
-      return;
     }
     this.h.drawImageRgba(bytes, imgW, imgH, sx, sy, sw, sh, dx, dy, dw, dh);
   }

@@ -1,4 +1,4 @@
-import type { RhiCaps } from '@forgeax/engine-rhi';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 
 /** Closed prepared-resource kinds owned by the RenderFeature vocabulary. */
 export type PreparedKind = 'pipeline' | 'bindings' | 'vertex-data' | 'index-data' | 'attachment';

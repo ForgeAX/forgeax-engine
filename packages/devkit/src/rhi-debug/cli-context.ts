@@ -4,6 +4,10 @@ import { loadavg } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  isNativeRenderKernelAvailable,
+  openNativeRhiReplaySession,
+} from '@forgeax/engine-render-kernel/native';
+import {
   createRhiDebugError,
   requestReplayBackend,
   tapeDigest,
@@ -13,14 +17,17 @@ import {
 import { err } from '@forgeax/engine-types';
 import { nodeGpu } from '../node-gpu.js';
 import type { CommandResult } from '../types.js';
-import { failCommand } from '../types.js';
+import { completeCommand, failCommand, rejectCommand } from '../types.js';
 import { tapeFromKernelJournal } from './kernel-journal.js';
 import {
   type ArtifactRef,
+  coreError,
+  type OpenedReplayLease,
   type RhiDebugOperationContext,
   type RhiDebugOperationInput,
   type RhiDebugOperationName,
   type RhiDebugOperationOutput,
+  type RhiDiffInput,
   type RhiInspectInput,
   type RhiReadInput,
   type RhiTimingInput,
@@ -33,25 +40,80 @@ import type {
   TimestampQuantization,
 } from './timing-environment.js';
 
+export const RHI_REPLAY_PROVIDER_ENV = 'FORGEAX_RHI_REPLAY_PROVIDER';
+
 type ProviderResult = CommandResult<GPU>;
 
+function requestedReplayProvider(): 'auto' | 'native' | 'dawn' {
+  const raw = process.env[RHI_REPLAY_PROVIDER_ENV]?.trim().toLowerCase();
+  if (raw === 'native') return 'native';
+  if (raw === 'dawn') return 'dawn';
+  return 'auto';
+}
+
 /**
- * The replay `GPU` from the shared Node provider. Dawn has no acceleration
- * structures, so a tape that builds them names the native route instead of
- * failing later at device admission.
+ * The replay `GPU` from the shared Node Dawn provider. Dawn has no acceleration
+ * structures, so when Dawn is forced or the native runtime addon is absent on a
+ * tape that builds them, fail at provider admission with an actionable hint.
  */
 async function replayGpu(tape: V7Tape): Promise<ProviderResult> {
-  const native = process.env.FORGEAX_WEBGPU_NODE === 'wgpu-native';
   const unavailable = (expected: string, hint: string, cause: string): ProviderResult =>
     failCommand('replay-backend-unavailable', expected, hint, { stage: 'provider', cause });
-  if (!native && usesAccelerationStructures(tape))
+  if (usesAccelerationStructures(tape)) {
     return unavailable(
       'a replay provider with hardware Ray Query for a tape that builds acceleration structures',
-      'Dawn has no acceleration structures; rerun with FORGEAX_WEBGPU_NODE=wgpu-native from an Engine contributor checkout with the native addon built.',
-      'tape builds acceleration structures; the default Dawn provider cannot replay them',
+      'Dawn has no acceleration structures; build @forgeax/engine-native-runtime (`pnpm --filter @forgeax/engine-native-runtime build:native`) or unset FORGEAX_RHI_REPLAY_PROVIDER=dawn so native wgpu replay is used.',
+      'tape builds acceleration structures; the Dawn provider cannot replay them',
     );
+  }
   const gpu = await nodeGpu();
   return gpu.ok ? gpu : unavailable(gpu.error.expected, gpu.error.hint, gpu.error.cause);
+}
+
+function openNativeReplayLease(
+  tapeBytes: Uint8Array,
+  tape: V7Tape,
+): CommandResult<OpenedReplayLease> {
+  if (!isNativeRenderKernelAvailable()) {
+    return failCommand(
+      'replay-backend-unavailable',
+      'a loadable @forgeax/engine-native-runtime addon for native .rhitape v7 replay',
+      'Build @forgeax/engine-native-runtime (`pnpm --filter @forgeax/engine-native-runtime build:native`) or point FORGEAX_NATIVE_ADDON_PATH at forgeax-native.<platform>-<arch>.node.',
+      {
+        stage: 'provider',
+        cause: 'native runtime addon is unavailable for native RHI tape replay',
+      },
+    );
+  }
+  const opened = openNativeRhiReplaySession(tapeBytes, { decodedTape: tape });
+  if (!opened.ok) {
+    if (opened.error.code === 'replay-capability-mismatch') {
+      return failCommand(
+        'replay-backend-unavailable',
+        'a native replay wgpu device satisfying the recorded tape capabilities',
+        opened.error.detail.cause,
+        { stage: 'device', cause: opened.error.detail.cause },
+      );
+    }
+    return rejectCommand(coreError(opened.error));
+  }
+  const { session, info } = opened.value;
+  const adapterInfo: ReplayAdapterInfo = {
+    vendor: info.adapterVendor,
+    architecture: info.adapterBackend,
+    device: info.adapterDevice,
+    description: `${info.adapterName} (${info.adapterBackend}, ${info.adapterType})`,
+  };
+  const timestampQuantization: TimestampQuantization = 'disabled';
+  return completeCommand({
+    session,
+    byteLength: tapeBytes.byteLength,
+    adapterInfo,
+    timestampQuantization,
+    async close() {
+      await session.dispose();
+    },
+  });
 }
 
 function run(command: string, args: readonly string[], timeout = 3000): Promise<string | null> {
@@ -75,11 +137,6 @@ async function gpuUtilizationPercent(): Promise<number | null> {
 const LOAD_SAMPLES = 4;
 const LOAD_SAMPLE_INTERVAL_MS = 500;
 
-/**
- * `before`: the busiest of a few samples over about 1.5 s, so a single idle
- * tick between frames of another app does not pass. `after`: the quietest of
- * them, since utilization trails our own just-finished replays.
- */
 export async function sampleHostLoad(phase: HostLoadPhase): Promise<HostLoadSample> {
   const samples: (number | null)[] = [];
   for (let i = 0; i < LOAD_SAMPLES; i += 1) {
@@ -100,10 +157,11 @@ export async function buildIdentity(): Promise<Record<string, string | number | 
   const here = dirname(fileURLToPath(import.meta.url));
   const revision = (await run('git', ['-C', here, 'rev-parse', 'HEAD']))?.trim();
   const status = await run('git', ['-C', here, 'status', '--porcelain', '--untracked-files=no']);
+  const mode = requestedReplayProvider();
   return {
     ...(revision === undefined || revision === '' ? {} : { revision }),
     ...(status === null ? {} : { dirty: status.trim() !== '' }),
-    provider: process.env.FORGEAX_WEBGPU_NODE === 'wgpu-native' ? 'wgpu-native' : 'dawn',
+    provider: mode === 'native' ? 'native-wgpu' : 'dawn',
     node: process.version,
     platform: `${process.platform}-${process.arch}`,
   };
@@ -177,6 +235,14 @@ export function createCliRhiDebugOperationContext(): RhiDebugOperationContext {
         );
       }
     },
+    async openReplaySession(tapeBytes: Uint8Array, tape: V7Tape) {
+      const mode = requestedReplayProvider();
+      if (mode === 'dawn') return undefined;
+      if (mode === 'native' || usesAccelerationStructures(tape)) {
+        return openNativeReplayLease(tapeBytes, tape);
+      }
+      return undefined;
+    },
     async createReplayBackend(tape: V7Tape) {
       const provider = await replayGpu(tape);
       if (!provider.ok) return provider;
@@ -188,14 +254,11 @@ export function createCliRhiDebugOperationContext(): RhiDebugOperationContext {
           return selected;
         },
       });
-      // The provider reports an adapter before a device is requested from it.
       if (!backend.ok) {
         return replayBackendFailure(info === undefined ? 'adapter' : 'device', backend.error.hint);
       }
       const adapterInfo = adapterInfoOf(info);
-      // nodeGpu() creates Dawn without timestamp quantization; wgpu-native does not declare it.
-      const timestampQuantization: TimestampQuantization =
-        process.env.FORGEAX_WEBGPU_NODE === 'wgpu-native' ? 'unknown' : 'disabled';
+      const timestampQuantization: TimestampQuantization = 'disabled';
       return {
         ok: true as const,
         value: {
@@ -217,11 +280,12 @@ export async function runCliRhiDebugOperation<
   name: N,
   input: Omit<RhiInspectInput, 'artifact' | 'workIndex'> &
     Partial<Omit<RhiReadInput, 'artifact'>> &
-    Partial<Omit<RhiTimingInput, 'artifact' | 'compare'>> & {
+    Partial<Omit<RhiTimingInput, 'artifact' | 'compare'>> &
+    Partial<Omit<RhiDiffInput, 'artifact' | 'compare'>> & {
       readonly artifact: string;
       readonly digest?: string;
       readonly workIndex?: number;
-      /** `rhi timing` baseline tape path. */
+      /** `rhi timing` / `rhi diff` baseline tape path. */
       readonly compare?: string;
     },
 ): Promise<CommandResult<RhiDebugOperationOutput<N>>> {
@@ -249,7 +313,6 @@ export async function runCliRhiDebugOperation<
   };
   return runRhiDebugOperation(name, resolved as RhiDebugOperationInput<N>, {
     ...context,
-    // Each path is read once; replay keeps decoding the bytes whose digest was taken.
     readArtifact: async (ref) =>
       (ref.path === undefined ? undefined : files.get(ref.path)) ?? context.readArtifact(ref),
   });

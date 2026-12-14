@@ -6,7 +6,10 @@ import type {
   ToolPreviewResourceRequest,
   ToolPreviewRunResult,
 } from '@forgeax/engine-app';
-import { createResourcePreviewReport, type ResourcePreviewReport } from '@forgeax/engine-preview';
+import {
+  createResourcePreviewReport,
+  type ResourcePreviewReport,
+} from '@forgeax/engine-devkit/preview';
 import {
   type ArtifactRef,
   createArtifactRef,

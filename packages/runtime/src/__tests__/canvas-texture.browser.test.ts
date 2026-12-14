@@ -19,11 +19,11 @@ import {
   type WorkEntry,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { scenePlugin, Transform } from '@forgeax/engine-scene';
 import { expect, it, onTestFailed } from 'vitest';
 import { commands, page } from 'vitest/browser';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { compactTape } from './compact-tape.fixture';
 import { recordKernelDevice } from './helpers/kernel-device-recording';

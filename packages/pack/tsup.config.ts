@@ -5,6 +5,10 @@ export default defineConfig({
   ...baseTsupConfig,
   noExternal: [/^ajv(?:\/|$)/],
   entry: {
+      'ddc/index': 'src/ddc/index.ts',
+      'ddc/key': 'src/ddc/key.ts',
+      'ddc/entry-store': 'src/ddc/entry-store.ts',
+      'ddc/errors': 'src/ddc/errors.ts',
     index: 'src/index.ts',
     build: 'src/build.ts',
     schema: 'src/schema-compiled.ts',

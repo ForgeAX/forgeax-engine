@@ -22,6 +22,7 @@ function mockWorkerHost() {
       featureHost: {},
       debugDrawHost: undefined,
       initialization: Promise.resolve({ ok: true, value: undefined }),
+      kernelRenderer: { ownedGpuDevice: undefined },
     },
   };
 }

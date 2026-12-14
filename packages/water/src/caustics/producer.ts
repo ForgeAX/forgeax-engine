@@ -1,13 +1,13 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { selectMaterialPassProgram } from '@forgeax/engine-assets-runtime';
-import type { RenderFeatureExtractContext } from '@forgeax/engine-render';
-import {
-  type RenderFeature,
-  type RenderFeatureWork,
-  waterGerstnerSurfaceBindings,
+import type {
+  RenderFeature,
+  RenderFeatureExtractContext,
+  RenderFeatureWork,
 } from '@forgeax/engine-render';
 import { type AssetHandle, ok } from '@forgeax/engine-types';
 import type { WaterBodySnapshot, WaterSystem } from '@forgeax/engine-water';
+import { waterGerstnerSurfaceBindings } from '../render/surface-source.js';
 import { WATER_SYSTEM_RESOURCE } from '../runtime-resources.js';
 import { type WaterGerstnerSurfaceSource, waterGerstnerSurfaceSource } from '../surface-source.js';
 import {

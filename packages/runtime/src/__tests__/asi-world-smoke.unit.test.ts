@@ -8,7 +8,7 @@
 //     branch (upstream tweak-20260624 not landed per m0-probe.json). The
 //     new smoke script cannot be authored against a non-existent demo
 //     workspace.
-//   - R-4: even with the demo, the wgpu_wasm import-binding gate
+//   - R-4: even with the demo, the render_wasm import-binding gate
 //     (documented across M1-M4 milestone-completed events' gatesDeferred
 //     entries) blocks dawn-node init -> baseline PNG export (w16
 //     deferred) -> ε≤0.05 pixel-diff path -> falls back per plan-strategy
@@ -69,7 +69,7 @@ const SMOKE_CONTRACT: AsiWorldSmokeContract = {
   readbackFrameIndex: 120,
   pixelDiffEpsilonCap: 0.05,
   // R-4 fallback engaged on this commit: baseline PNG cannot be exported
-  // until wgpu_wasm gate clears + upstream demo lands. Follow-up commit
+  // until render_wasm gate clears + upstream demo lands. Follow-up commit
   // flips this back to 'baseline-vs-readback' alongside the baseline PNG
   // landing under w16.
   pixelDiffMode: 'structural-only',
@@ -164,7 +164,7 @@ describe('asi-world smoke 300-frame contract (w18, R-NEW-1 + R-4 fallback)', () 
 
 describe('w18 R-NEW-1 + R-4 fallback documentation', () => {
   it('declares the active fallback (structural-only mode this commit; baseline-vs-readback after w16 clears)', () => {
-    // When upstream feat-20260622 + tweak-20260624 land AND wgpu_wasm
+    // When upstream feat-20260622 + tweak-20260624 land AND render_wasm
     // import-binding gate clears, a follow-up commit:
     //   1. Writes apps/hello/asi-world/scripts/smoke-dawn.mjs end-to-end.
     //   2. Runs w16 export-baseline.mjs against the feat-20260624

@@ -35,7 +35,7 @@ import {
 import { invokeModelingRpc, prependU32 } from './protocol';
 import { type KernelResult, ok } from './result';
 
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/freeform_blend.rs) ----
+// ---- Wire Constants (matched with packages/modeling-kernel/rust/crates/kernel-wasm/src/freeform_blend.rs) ----
 
 const DOMAIN_REGION_KIND_UV = 0;
 const DOMAIN_REGION_KIND_VIEW = 1;

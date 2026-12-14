@@ -6,13 +6,9 @@ import { pathToFileURL } from 'node:url';
 const root = resolve(process.argv[2] ?? process.cwd()),
   directory = resolve(process.argv[3] ?? 'artifacts/screen-probe/dawn');
 const debug = await import(pathToFileURL(resolve(root, 'packages/rhi-debug/dist/index.mjs')));
-const native = await import(
-  pathToFileURL(resolve(root, 'packages/rhi-wgpu-native/dist/index.mjs'))
+const { openNativeRhiReplaySession } = await import(
+  pathToFileURL(resolve(root, 'packages/render-kernel/dist/desktop/index.mjs'))
 );
-const gpu = await import(
-  pathToFileURL(resolve(root, 'packages/rhi-debug/dist/webgpu-adapter/index.mjs'))
-);
-native.installNavigatorGpu().unwrap();
 const output = resolve(directory, 'motion-replay');
 await mkdir(output, { recursive: true });
 const sha = (b) => createHash('sha256').update(b).digest('hex');
@@ -65,28 +61,21 @@ for (const mode of ['before', 'first', 'after7', 'converged']) {
       }
     }
   }
-  const adapter = (await gpu.rhi.requestAdapter()).unwrap(),
-    device = (
-      await adapter.requestDevice(debug.replayDeviceRequest(tape, adapter.features, adapter.limits))
-    ).unwrap();
-  const raw = gpu._internal_getRawDevice(device),
-    errors = [];
-  raw.addEventListener('uncapturederror', (e) => errors.push(e.error.message));
+  const errors = [];
   let session;
   const frame = {
     mode,
     tapeSha256: sha(bytes),
     tapeBytes: bytes.length,
-    adapterInfo: raw.adapterInfo ?? null,
+    adapterInfo: null,
     reads: [],
     stageWorkCounts,
     errors,
   };
   report.frames.push(frame);
   try {
-    session = (
-      await debug.openReplay(tape, { device, createShaderModule: gpu.createShaderModule })
-    ).unwrap();
+    session = (await openNativeRhiReplaySession({ tapeBytes: bytes, tape })).unwrap();
+    frame.adapterInfo = session.adapterInfo ?? null;
     const batch = await session.readAtWorks(selected.map((s) => s.request));
     if (!batch.ok) {
       frame.failure = batch.error;
@@ -114,7 +103,6 @@ for (const mode of ['before', 'first', 'after7', 'converged']) {
     frame.failure = { message: String(error), stack: error.stack };
   } finally {
     if (session) (await session.dispose()).unwrap();
-    raw.destroy();
     await writeFile(resolve(output, 'report.json'), `${JSON.stringify(report, null, 2)}\n`);
   }
   console.log(

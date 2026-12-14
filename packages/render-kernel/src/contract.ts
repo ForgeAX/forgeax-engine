@@ -78,6 +78,10 @@ export interface KernelTextureDesc {
   readonly textureBindingViewDimension?: 'cube';
   /** Optional existing TextureId to update in-place via writeTexture when dimensions/format match. */
   readonly updateTextureId?: TextureId;
+  /** When true on a 6-layer RGBA16F cubemap, run native GGX PMREM + irradiance prefiltering. */
+  readonly prefilterEnvCubemap?: boolean;
+  /** Optional Gaussian pre-blur sigma applied before PMREM prefiltering (radians). */
+  readonly prefilterBlurSigma?: number;
   readonly label?: string;
 }
 
@@ -96,6 +100,8 @@ export interface KernelSamplerDesc {
   readonly addressModeW?: GPUAddressMode;
   readonly compare?: GPUCompareFunction;
   readonly maxAnisotropy?: number;
+  readonly lodMinClamp?: number;
+  readonly lodMaxClamp?: number;
   readonly label?: string;
 }
 
@@ -343,6 +349,8 @@ export interface FrameSubmitReceipt {
   readonly mergedPassCount: number;
   readonly executedPasses?: number | undefined;
   readonly submittedDrawCount: number;
+  readonly submittedSceneDrawCount?: number | undefined;
+  readonly submittedTriangleCount?: number | undefined;
   readonly submittedIndirectCount: number;
   readonly pendingPipelineCount: number;
   readonly firstMissingObjectId: RenderObjectId | 0;
@@ -377,6 +385,8 @@ export interface KernelOwnedAssetApi {
   ): Result<void, KernelError>;
   destroyMesh(id: MeshId): Result<void, KernelError>;
 
+  /** True when the backend executes `prefilterEnvCubemap` natively off the JS thread. */
+  readonly nativeEnvPrefilter?: boolean;
   createTexture(desc: KernelTextureDesc, initialBytes?: Uint8Array): Result<TextureId, KernelError>;
   uploadTextureExternalImage?(
     id: TextureId,
@@ -736,6 +746,10 @@ export interface RenderKernelExecutionTarget {
    * frame capture shows graph pass names.
    */
   setPassLabels?(labels: readonly string[]): void;
+  /** Enables or disables native GPU timestamp pass timing (opt-in; zero overhead when off). */
+  enablePassTiming?(maxPasses?: number, maxFrames?: number): boolean;
+  /** Returns latest resolved GPU pass timing JSON (schema 1.0), or `''` if unavailable. */
+  takePassTimingJson?(): string;
   preparePipelinedRecorder?(
     frameId: number,
     surfaceWidth: number,

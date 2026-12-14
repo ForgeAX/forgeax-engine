@@ -1,4 +1,4 @@
-import type { EngineWorkspaceCameraInput, EngineWorkspacePresentation } from '@forgeax/engine/app';
+import type { EngineWorkspaceCameraInput, EngineWorkspacePresentation } from '@forgeax/engine/app/workspace';
 import type { ViewWorkspaceClient } from './client.ts';
 import type { WorkspaceTarget } from './contract.ts';
 import { VIEW_WORKSPACE_TAB_ID, workspaceError } from './contract.ts';

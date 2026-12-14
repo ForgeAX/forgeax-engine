@@ -38,6 +38,7 @@ import { BundleStore } from './bundle-store.js';
 import type { DecoderRegistry } from './decoder-registry.js';
 import { PackReader, type VerifiedPack } from './pack-reader.js';
 import { bytesOf, readPackage } from './package-read.js';
+import { PermitPool } from './permit-pool.js';
 import {
   validatePublicationReferenceRoots,
   validatePublicationReferences,
@@ -113,6 +114,8 @@ export interface AdoptedAssetSource {
   readonly publication: (AssetPublicationTuple & AssetPublicationEnvelope) | undefined;
   readonly contentKey: string | undefined;
   readonly decoderIdentity?: symbol | undefined;
+  /** Set on the identity a publication receiver gave a handle it did not load. */
+  readonly received?: true | undefined;
 }
 
 export type MeshArtifactStorage = 'publication' | 'retained-bytes';
@@ -291,27 +294,38 @@ function invalidGuid(guid: string): AssetLoadError {
 
 export function createAssetSource(options: AssetSourceOptions): AssetSource {
   const session = new CatalogReplica(options.catalog, options);
-  const admit = async (
-    guid: string,
-    seen = new Set<string>(),
-    refresh = false,
-  ): Promise<Result<RuntimeCatalogRow, AssetLoadError>> => {
+  type Admission = Promise<Result<RuntimeCatalogRow, AssetLoadError>>;
+  /**
+   * One admission of a closure. `rows` holds each row's own admission, so a
+   * second path to a row shares its result, including an on-demand production
+   * that has not finished, and a cycle cannot wait on itself. `permits` bounds
+   * the productions this walk has in flight. It belongs to the walk because a
+   * production may load through this source again: that load is another walk
+   * and must never wait for a permit its caller holds.
+   */
+  interface AdmissionWalk {
+    readonly rows: Map<string, Admission>;
+    readonly permits: PermitPool;
+  }
+  const admissionWalk = (): AdmissionWalk => ({
+    rows: new Map(),
+    permits: new PermitPool(options.maxConcurrentReads),
+  });
+  /** Admit a closure with sibling rows in flight together; the first failure in reference order is reported. */
+  const admit = async (guid: string, walk: AdmissionWalk, refresh = false): Admission => {
     const key = guid.toLowerCase();
-    if (seen.has(key)) {
-      const row = session.get(key);
-      return row === undefined ? err(missing(key)) : validateRuntimeRow(row);
-    }
-    seen.add(key);
-    const admitted = await session.require(guid, refresh);
+    const shared = walk.rows.get(key);
+    if (shared !== undefined) return shared;
+    const own = walk.permits.run(() => session.require(guid, refresh));
+    walk.rows.set(key, own);
+    const admitted = await own;
     if (!admitted.ok || decoders.referencePolicy(admitted.value.kind) === 'deferred')
       return admitted;
-    for (const ref of admitted.value.publication.outputs.find(
-      (output) => output.guid.toLowerCase() === guid.toLowerCase(),
-    )?.refs ?? []) {
-      const dependency = await admit(ref, seen, refresh);
-      if (!dependency.ok) return dependency;
-    }
-    return admitted;
+    const refs =
+      admitted.value.publication.outputs.find((output) => output.guid.toLowerCase() === key)
+        ?.refs ?? [];
+    const dependencies = await Promise.all(refs.map((ref) => admit(ref, walk, refresh)));
+    return dependencies.find((dependency) => !dependency.ok) ?? admitted;
   };
   const reader = new PackReader(options.fetcher === undefined ? {} : { fetcher: options.fetcher });
   // Resident Bundle entries share the realm's budget; other reads only coalesce.
@@ -853,13 +867,17 @@ export function createAssetSource(options: AssetSourceOptions): AssetSource {
         const declared = session.get(guid);
         if (declared !== undefined && declared.kind !== expectedKind)
           return err(mismatch(guid, expectedKind, declared.kind));
-        const parallelSceneClosure = expectedKind === 'scene' && loadOptions.usage === 'render';
         let scope = loadOptions.readScope;
-        if (parallelSceneClosure && !loadOptions.refresh && !loadOptions.signal?.aborted) {
+        if (
+          expectedKind === 'scene' &&
+          loadOptions.usage === 'render' &&
+          !loadOptions.refresh &&
+          !loadOptions.signal?.aborted
+        ) {
           scope ??= new Map();
           startKnownScenePacks(guid, scope, loadOptions.signal);
         }
-        const admitted = await admit(guid, new Set(), loadOptions.refresh);
+        const admitted = await admit(guid, admissionWalk(), loadOptions.refresh);
         if (!admitted.ok) return admitted;
         const row = admitted.value;
         if (row.kind !== expectedKind) return err(mismatch(guid, expectedKind, row.kind));
@@ -869,7 +887,7 @@ export function createAssetSource(options: AssetSourceOptions): AssetSource {
           return before;
         }
         invalidateRetiredDecoders(guid);
-        const result = await graph.load(guid, loadOptions.signal, scope, parallelSceneClosure);
+        const result = await graph.load(guid, loadOptions.signal, scope);
         if (!result.ok) return result;
         if (invalidateRetiredDecoders(guid))
           return err({

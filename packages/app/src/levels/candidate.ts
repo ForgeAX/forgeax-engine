@@ -131,6 +131,8 @@ export interface LevelCandidate {
   /** Scheduling state without asking the domain owners to requalify readiness. */
   workStatus(): LevelCandidateWorkStatus;
   viewsCurrent(): boolean;
+  /** The source is still valid and only its View preparation is behind the current Views. */
+  viewsStale(): boolean;
   inspect(): LevelCandidateStatus;
 }
 
@@ -157,6 +159,8 @@ export function createLevelCandidate(options: {
   let proof: SceneContentPublicationGuard | undefined;
   let phase: LevelCandidatePhase = 'capture-begin';
   let activeWork: Generator<void, PreparedSource | undefined> | undefined;
+  /** View preparation of an active Level, refreshed without leaving `active`. */
+  let viewRefresh: Generator<void> | undefined;
   let participation: SceneRosterParticipation | undefined;
   let sourceTask: CandidateRenderSource | undefined;
   let domains: CandidateDomains | undefined;
@@ -438,6 +442,7 @@ export function createLevelCandidate(options: {
     },
     workStatus,
     viewsCurrent: () => domains?.viewsCurrent() === true,
+    viewsStale: () => domains !== undefined && !domains.viewsCurrent() && domains.canReprepare(),
     inspect,
     visualChange(active) {
       const prepared = domains;
@@ -475,6 +480,7 @@ export function createLevelCandidate(options: {
       )
         return err(new LevelCandidateError({ reason: 'closed', phase }));
       busy = true;
+      viewRefresh = undefined;
       try {
         const accepted = domains.accept(active, !stopped && !reverting);
         const completed = active ? 'active' : 'prepared';
@@ -519,10 +525,27 @@ export function createLevelCandidate(options: {
       if (retirementStarted) return err(new LevelCandidateError({ reason: 'closed', phase }));
       if (
         selection !== undefined ||
-        phase === 'active' ||
-        (phase === 'prepared' && domains?.isCurrent() === true)
+        ((phase === 'active' || phase === 'prepared') && domains?.isCurrent() === true)
       )
         return ok(inspect());
+      if (phase === 'active') {
+        // Participation stays as requested: only the View preparation is brought up to date.
+        // A source that can no longer be prepared is retired by its requester.
+        if (domains?.canReprepare() !== true) return ok(inspect());
+        busy = true;
+        try {
+          viewRefresh ??= domains.reprepare();
+          if (viewRefresh.next().done) viewRefresh = undefined;
+          return ok(inspect());
+        } catch (cause) {
+          viewRefresh = undefined;
+          failure = error(cause);
+          phase = 'failed';
+          return err(failure);
+        } finally {
+          busy = false;
+        }
+      }
       if (phase === 'prepared') {
         phase = 'native';
         activeWork = refreshNative();

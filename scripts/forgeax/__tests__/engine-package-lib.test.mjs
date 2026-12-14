@@ -37,7 +37,6 @@ describe('consumer skill and capability filtering', () => {
       'forgeax-engine-debug',
       'forgeax-engine-evolve',
       'forgeax-engine-performance',
-      'forgeax-engine-rhi',
       'forgeax-scriptable-pack-review',
     ])
       expect(CONSUMER_EXCLUDED_SKILLS.has(id), id).toBe(true);
@@ -328,7 +327,7 @@ describe('canonical kit output override', () => {
   it('keeps the package-owned receipt unchanged when an Engine pack uses a staging output', async () => {
     const root = await mkdtemp(join(tmpdir(), 'forgeax-engine-canonical-kit-test-'));
     tempRoots.push(root);
-    const packageKit = join(repositoryRoot, 'packages/preview/assets/canonical-kit');
+    const packageKit = join(repositoryRoot, 'packages/devkit/assets/canonical-kit');
     const receipt = join(packageKit, 'cook-receipt.json');
     const before = await readFile(receipt, 'utf8');
     const source = join(root, 'sky.hdr');
@@ -339,7 +338,7 @@ describe('canonical kit output override', () => {
 
     await execFileAsync(
       process.execPath,
-      [join(repositoryRoot, 'packages/preview/scripts/build-canonical-kit.mjs'), source, meta],
+      [join(repositoryRoot, 'packages/devkit/scripts/build-canonical-kit.mjs'), source, meta],
       {
         cwd: repositoryRoot,
         env: { ...process.env, FORGEAX_CANONICAL_KIT_OUTPUT: output },
@@ -348,7 +347,7 @@ describe('canonical kit output override', () => {
 
     await expect(readFile(receipt, 'utf8')).resolves.toBe(before);
     await expect(readFile(join(output, 'cook-receipt.json'), 'utf8')).resolves.toContain(
-      'packages/preview/scripts/build-canonical-kit.mjs',
+      'packages/devkit/scripts/build-canonical-kit.mjs',
     );
   });
 
@@ -356,13 +355,13 @@ describe('canonical kit output override', () => {
     const root = await mkdtemp(join(tmpdir(), 'forgeax-engine-public-canonical-kit-test-'));
     tempRoots.push(root);
     const checkout = join(root, 'checkout');
-    const previewRoot = join(checkout, 'packages/preview');
+    const previewRoot = join(checkout, 'packages/devkit');
     const script = join(previewRoot, 'scripts/build-canonical-kit.mjs');
     const packageKit = join(previewRoot, 'assets/canonical-kit');
     const output = join(root, 'public-output');
     await mkdir(dirname(script), { recursive: true });
-    await cp(join(repositoryRoot, 'packages/preview/scripts/build-canonical-kit.mjs'), script);
-    await cp(join(repositoryRoot, 'packages/preview/assets/canonical-kit'), packageKit, {
+    await cp(join(repositoryRoot, 'packages/devkit/scripts/build-canonical-kit.mjs'), script);
+    await cp(join(repositoryRoot, 'packages/devkit/assets/canonical-kit'), packageKit, {
       recursive: true,
     });
     await rm(join(packageKit, 'sky.hdr'), { force: true });

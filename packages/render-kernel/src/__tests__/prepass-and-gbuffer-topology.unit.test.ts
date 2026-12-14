@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CMD_DRAW_FULLSCREEN, FrameRecorder } from '../command-stream.js';
+import { CMD_DRAW_FULLSCREEN, DRAW_FLAG_SEEDED_DEPTH, FrameRecorder } from '../command-stream.js';
 import type { KernelOwnedAssetApi } from '../contract.js';
 import { textureFormatBytesPerPixel } from '../dynamic-texture.js';
 import { ok } from '../errors.js';
@@ -12,7 +12,11 @@ import type {
 import type { BufferId, SamplerId, ShaderProgramId, TextureId } from '../handles.js';
 import { createSceneVelocityKernelFeature } from '../pipeline/features/scene-velocity-feature.js';
 import { createKernelStandardPipeline } from '../pipeline/standard-graph.js';
-import type { KernelStandardGraphTopology } from '../pipeline/standard-graph-passes.js';
+import {
+  addGBufferPass,
+  type KernelStandardGraphTopology,
+} from '../pipeline/standard-graph-passes.js';
+import { KernelStandardSceneRenderer } from '../pipeline/standard-renderer.js';
 import { buildStandardTopologyKey } from '../pipeline/standard-renderer-helpers.js';
 import type { KernelStandardFrameInput, KernelStandardPipelineFrame } from '../pipeline/types.js';
 
@@ -693,5 +697,336 @@ describe('Unified 4-state Forward Prepass & 24 B/px Compact Deferred GBuffer top
       'rg32uint',
     );
     expect(sumPassColorBytesPerPixel(fullDef, 'standard-gbuffer')).toBe(36);
+  });
+
+  it('allocates distinct queues when materials share a customShadowShaderKey with different customGBufferShaderKey overrides', () => {
+    let nextShaderId = 100;
+    const assets = {
+      createSampler: () => ok(1),
+      destroySampler: () => {},
+      createTexture: () => ok(1),
+      destroyTexture: () => {},
+      createDynamicTexture: () => ok(1),
+      destroyDynamicTexture: () => {},
+      createBuffer: () => ok(1),
+      destroyBuffer: () => {},
+      registerShaderProgram: () => ok(nextShaderId++),
+      destroyShaderProgram: () => {},
+    };
+    const kernel = {
+      backendKind: 'webgpu',
+      supportsScene4Bgl: () => true,
+      supportsDepth32FloatStencil8: () => true,
+      supportsRg11b10ufloatRenderable: () => true,
+      assets,
+    } as unknown as Parameters<typeof KernelStandardSceneRenderer.create>[0];
+
+    const renderer = KernelStandardSceneRenderer.create(kernel, {
+      outputFormat: 'bgra8unorm',
+    }).unwrap();
+    try {
+      const shadowId = renderer.registerCustomShader('cull-front-shadow', '/* shadow */').unwrap();
+      const gbufA = renderer.registerCustomShader('tsl-gbuf-a', '/* gbuf a */').unwrap();
+      const gbufB = renderer.registerCustomShader('tsl-gbuf-b', '/* gbuf b */').unwrap();
+
+      const internal = renderer as unknown as {
+        resolveEffectiveMaterialInput(input: Record<string, unknown>): { queue?: number };
+        customShadowQueueList: readonly { queue: number; shaderId: number }[];
+        customGBufferQueueList: readonly { queue: number; shaderId: number }[];
+      };
+
+      // Standard PBR FrontSide (shared shadow shader, NO custom G-Buffer)
+      const qStd = internal.resolveEffectiveMaterialInput({
+        customShadowShaderKey: 'cull-front-shadow',
+      }).queue;
+      // TSL Material A (same shared shadow shader + custom G-Buffer A)
+      const qA = internal.resolveEffectiveMaterialInput({
+        customShadowShaderKey: 'cull-front-shadow',
+        customGBufferShaderKey: 'tsl-gbuf-a',
+      }).queue;
+      // TSL Material B (same shared shadow shader + custom G-Buffer B)
+      const qB = internal.resolveEffectiveMaterialInput({
+        customShadowShaderKey: 'cull-front-shadow',
+        customGBufferShaderKey: 'tsl-gbuf-b',
+      }).queue;
+      // Identical tuple reuses qA
+      const qA2 = internal.resolveEffectiveMaterialInput({
+        customShadowShaderKey: 'cull-front-shadow',
+        customGBufferShaderKey: 'tsl-gbuf-a',
+      }).queue;
+
+      expect(qStd).toBeDefined();
+      expect(qA).toBeDefined();
+      expect(qB).toBeDefined();
+      expect(qA).not.toBe(qStd);
+      expect(qB).not.toBe(qStd);
+      expect(qB).not.toBe(qA);
+      expect(qA2).toBe(qA);
+
+      // Standard PBR queue must NOT appear in customGBufferQueueList; A and B must both survive.
+      expect(internal.customGBufferQueueList).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ queue: qA, shaderId: gbufA }),
+          expect.objectContaining({ queue: qB, shaderId: gbufB }),
+        ]),
+      );
+      expect(internal.customGBufferQueueList.some((e) => e.queue === qStd)).toBe(false);
+      expect(internal.customShadowQueueList).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ queue: qStd, shaderId: shadowId }),
+          expect.objectContaining({ queue: qA, shaderId: shadowId }),
+          expect.objectContaining({ queue: qB, shaderId: shadowId }),
+        ]),
+      );
+
+      // Removing gbufA purges only qA without disturbing qStd or qB.
+      renderer.removeCustomShader('tsl-gbuf-a');
+      expect(internal.customGBufferQueueList.some((e) => e.queue === qA)).toBe(false);
+      expect(internal.customShadowQueueList.some((e) => e.queue === qA)).toBe(false);
+      expect(internal.customGBufferQueueList.some((e) => e.queue === qB)).toBe(true);
+      expect(internal.customShadowQueueList.some((e) => e.queue === qStd)).toBe(true);
+    } finally {
+      renderer.dispose();
+    }
+  });
+
+  it('emits DRAW_FLAG_SEEDED_DEPTH in forward-mrt standard-gbuffer when forward opaque already seeded mainDepth', () => {
+    const collectDrawFlags = (depthAlreadySeeded: boolean, frameSeededDepth: boolean): number[] => {
+      const captured: number[] = [];
+      let encodeFn: ((pass: unknown, frame: KernelStandardPipelineFrame) => void) | undefined;
+      const builder = {
+        addRasterPass: (_name: string, desc: { encode?: typeof encodeFn }) => {
+          encodeFn = desc.encode;
+          return ok(undefined);
+        },
+      };
+      const tex = {
+        id: 1,
+        name: 't',
+        format: 'rgba16float',
+      } as unknown as KernelGraphTextureHandle;
+      const depthTex = {
+        id: 2,
+        name: 'd',
+        format: 'depth32float',
+      } as unknown as KernelGraphTextureHandle;
+      const res = addGBufferPass(
+        builder as unknown as Parameters<typeof addGBufferPass>[0],
+        {
+          normal: tex,
+          diffuse: tex,
+          metalRough: tex,
+          roughness: tex,
+          depth: depthTex,
+        },
+        false,
+        depthAlreadySeeded,
+      );
+      expect(res.ok).toBe(true);
+      const fakePass = {
+        setViewport: () => {},
+        setScissorRect: () => {},
+        drawRenderers: (desc: { drawFlags: number }) => {
+          captured.push(desc.drawFlags);
+        },
+      };
+      const fakeFrame = {
+        supportsScene4Bgl: true,
+        skipScene4BglDraw: false,
+        width: 1280,
+        height: 720,
+        camera: { cullMask: 0xffff_ffff },
+        shaders: { gbuffer: 1, gbufferSkinned: 2, gbufferCompact: 3, gbufferCompactSkinned: 4 },
+        seededDepth: frameSeededDepth,
+        mainCullId: 1,
+        viewUniformOffset: 0,
+        viewUniformLength: 64,
+        skinnedObjectCount: 1,
+        customGBufferQueues: [],
+      } as unknown as KernelStandardPipelineFrame;
+      encodeFn?.(fakePass, fakeFrame);
+      return captured;
+    };
+
+    const seededAfterOpaque = collectDrawFlags(true, false);
+    expect(seededAfterOpaque.length).toBeGreaterThan(0);
+    expect(seededAfterOpaque.every((f) => (f & DRAW_FLAG_SEEDED_DEPTH) !== 0)).toBe(true);
+
+    const unseededSplitFog = collectDrawFlags(false, false);
+    expect(unseededSplitFog.length).toBeGreaterThan(0);
+    expect(unseededSplitFog.every((f) => (f & DRAW_FLAG_SEEDED_DEPTH) === 0)).toBe(true);
+  });
+
+  it('single-sample Forward with forwardPrepass: false + opaque depth snapshot omits standard-scene-surface-data and copies mainDepth before transparent', () => {
+    const { topology } = buildStandardTopologyKey(
+      makeFrameInput({
+        forwardPrepass: false,
+        needOpaqueDepthSnapshot: true,
+        camera: {
+          view: IDENT_MAT4,
+          proj: IDENT_MAT4,
+          viewProj: IDENT_MAT4,
+          position: [0, 1, 5],
+          sampleCount: 1,
+        },
+      }),
+      makeKeyBase({ hasTransparent: true, hasOpaqueDepthSnapshot: true }),
+      [],
+    );
+    expect(topology.prepassMode).toBe('none');
+    expect(topology.hasOpaqueDepthSnapshot).toBe(true);
+
+    const info = compileKernelRenderPipeline(createKernelStandardPipeline(topology), [], {
+      surfaceSize: { width: 256, height: 144 },
+    })
+      .unwrap()
+      .inspect();
+    const names = info.passes.map((p) => p.name);
+    expect(names).not.toContain('standard-scene-surface-data');
+    expect(names).not.toContain('standard-depth-prepass');
+    expect(names).toContain('standard-forward-opaque');
+    expect(names).toContain('standard-opaque-depth-snapshot');
+    expect(names).toContain('standard-forward-transparent');
+    expect(names.indexOf('standard-forward-opaque')).toBeLessThan(
+      names.indexOf('standard-opaque-depth-snapshot'),
+    );
+    expect(names.indexOf('standard-opaque-depth-snapshot')).toBeLessThan(
+      names.indexOf('standard-forward-transparent'),
+    );
+  });
+
+  it('skips un-prepassed custom masked queues (e.g. foliage cutout queue 2364) in depth prepass and clears DRAW_FLAG_SEEDED_DEPTH in opaque color pass', async () => {
+    const { addUnifiedDepthPrepass, addOpaqueScenePass } = await import(
+      '../pipeline/standard-graph-passes.js'
+    );
+    const { DRAW_FLAG_SEEDED_DEPTH } = await import('../command-stream.js');
+
+    const fakeFrame = {
+      supportsScene4Bgl: true,
+      skipScene4BglDraw: false,
+      compositeOnly: false,
+      width: 1280,
+      height: 720,
+      camera: { cullMask: 0xffff_ffff },
+      overrideShaderId: 0,
+      forwardScreenRoute: 'none',
+      forwardSunShadowActive: false,
+      seededDepth: true,
+      seededMaskedPrepass: false,
+      hasMaterialClipping: false,
+      hasAlphaToCoverage: false,
+      occlusionCandidates: false,
+      geometryLane: 'direct',
+      mainCullId: 1,
+      viewUniformOffset: 0,
+      viewUniformLength: 64,
+      skinnedObjectCount: 0,
+      customOpaqueDraws: [],
+      customTransparentDraws: [],
+      customShadowQueues: [
+        { queue: 2364, shaderId: 40, masked: true },
+        { queue: 2365, shaderId: 41, depthPrepassShaderId: 42, masked: true },
+      ],
+      customGBufferQueues: [],
+      shaders: {
+        depthPositionOnly: 10,
+        depthPrepass: 11,
+        depthPrepassMasked: 12,
+        depthPrepassSkinned: 13,
+        depthPrepassMaskedSkinned: 14,
+        pbrOpaque: 15,
+      },
+    } as unknown as KernelStandardPipelineFrame;
+
+    // 1. Depth prepass must NEVER draw queue 2364 (masked without depthPrepassShaderId),
+    //    while queue 2365 (with dedicated depthPrepassShaderId=42) IS drawn with shader 42.
+    let prepassEncode: ((pass: unknown, frame: KernelStandardPipelineFrame) => void) | undefined;
+    const prepassBuilder = {
+      addRasterPass: (
+        _name: string,
+        desc: { encode?: (pass: unknown, frame: KernelStandardPipelineFrame) => void },
+      ) => {
+        prepassEncode = desc.encode;
+        return { ok: true as const, value: undefined };
+      },
+    } as unknown as Parameters<typeof addUnifiedDepthPrepass>[0];
+    const depthTex = {
+      id: 1,
+      name: 'mainDepth',
+      format: 'depth32float',
+    } as unknown as Parameters<typeof addUnifiedDepthPrepass>[2];
+    expect(
+      addUnifiedDepthPrepass(prepassBuilder, 'standard-scene-surface-data', depthTex, true).ok,
+    ).toBe(true);
+    const prepassDraws: { queueMin: number; queueMax: number; overrideShader?: number }[] = [];
+    prepassEncode?.(
+      {
+        setViewport: () => {},
+        setScissorRect: () => {},
+        drawRenderers: (d: { queueMin: number; queueMax: number; overrideShader?: number }) => {
+          prepassDraws.push(d);
+        },
+      },
+      fakeFrame,
+    );
+    const covers2364 = prepassDraws.filter((d) => d.queueMin <= 2364 && d.queueMax >= 2364);
+    expect(covers2364).toEqual([]);
+    const covers2365 = prepassDraws.filter((d) => d.queueMin <= 2365 && d.queueMax >= 2365);
+    expect(covers2365).toEqual([
+      expect.objectContaining({ queueMin: 2365, queueMax: 2365, overrideShader: 42 }),
+    ]);
+
+    // 2. Opaque color pass with seededDepth=true must clear DRAW_FLAG_SEEDED_DEPTH on queue 2364
+    //    while preserving DRAW_FLAG_SEEDED_DEPTH on prepassed ranges (including queue 2365).
+    let opaqueEncode: ((pass: unknown, frame: KernelStandardPipelineFrame) => void) | undefined;
+    const opaqueBuilder = {
+      addRasterPass: (
+        _name: string,
+        desc: { encode?: (pass: unknown, frame: KernelStandardPipelineFrame) => void },
+      ) => {
+        opaqueEncode = desc.encode;
+        return { ok: true as const, value: undefined };
+      },
+    } as unknown as Parameters<typeof addOpaqueScenePass>[0];
+    const colorTex = {
+      id: 2,
+      name: 'hdrColor',
+      format: 'rgba16float',
+    } as unknown as Parameters<typeof addOpaqueScenePass>[1][number];
+    expect(
+      addOpaqueScenePass(
+        opaqueBuilder,
+        [colorTex],
+        undefined,
+        false,
+        depthTex,
+        undefined,
+        false,
+        false,
+        false,
+        false,
+        false,
+        undefined,
+        undefined,
+        true,
+      ).ok,
+    ).toBe(true);
+    const opaqueDraws: { queueMin: number; queueMax: number; drawFlags: number }[] = [];
+    opaqueEncode?.(
+      {
+        setViewport: () => {},
+        setScissorRect: () => {},
+        drawRenderers: (d: { queueMin: number; queueMax: number; drawFlags: number }) => {
+          opaqueDraws.push(d);
+        },
+      },
+      fakeFrame,
+    );
+    const draw2364 = opaqueDraws.filter((d) => d.queueMin <= 2364 && d.queueMax >= 2364);
+    expect(draw2364.length).toBe(1);
+    expect(((draw2364[0]?.drawFlags ?? 0) & DRAW_FLAG_SEEDED_DEPTH) === 0).toBe(true);
+    const draw2365 = opaqueDraws.filter((d) => d.queueMin <= 2365 && d.queueMax >= 2365);
+    expect(draw2365.length).toBe(1);
+    expect(((draw2365[0]?.drawFlags ?? 0) & DRAW_FLAG_SEEDED_DEPTH) !== 0).toBe(true);
   });
 });

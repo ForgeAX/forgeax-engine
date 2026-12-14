@@ -59,7 +59,7 @@ async function ensureDawnWebGpu(): Promise<boolean> {
   if (SKIP_DAWN) return false;
   if (typeof navigator !== 'undefined' && 'gpu' in navigator && navigator.gpu) return true;
   try {
-    const dawn = await import('@forgeax/engine-dawn-node');
+    const dawn = await import('upstream-webgpu');
     Object.defineProperty(globalThis, 'navigator', {
       value: { gpu: dawn.create([]) },
       configurable: true,

@@ -1,4 +1,4 @@
-import { ensureReady } from '@forgeax/engine-wgpu-wasm';
+import { ensureReady } from '@forgeax/engine-render-wasm';
 import { expect, it } from 'vitest';
 import { TEXTURE_FORMAT_RGBA8_UNORM } from '../dynamic-texture.js';
 import { type WasmWgpuKernelModule, WasmWgpuRenderKernel } from '../wasm-wgpu-kernel.js';

@@ -1,8 +1,8 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../../naga/src/index';
+import { createShaderModuleImmediate, rhi } from '../../../../../scripts/test/webgpu-test-harness';
+import { composeShader } from '../../../../shader-compiler/src/naga/index';
 
 it('keeps production directional receiver bias finite at signed and tiny positive cosines', async () => {
   const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();

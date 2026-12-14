@@ -70,7 +70,7 @@ const exactHead = execFileSync('git', ['rev-parse', 'HEAD'], {
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (cause) {
   console.error(`[physical-material] dawn-node import failed: ${cause instanceof Error ? cause.message : String(cause)}`);
   process.exit(1);
@@ -164,7 +164,7 @@ const { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer, perspecti
   await import('@forgeax/engine-render');
 const { Transform } = await import('@forgeax/engine-scene');
 const { resolveMaterialAsset } = await import('@forgeax/engine-types');
-const { Skin } = await import('@forgeax/engine-skinning');
+const { Skin } = await import('@forgeax/engine-geometry/skinning');
 const productManifestBytes = readShaderManifestText(manifestPath);
 const productManifest = await readCookedShaderManifestPublication(JSON.parse(productManifestBytes));
 const shaderManifest = structuredClone(productManifest);

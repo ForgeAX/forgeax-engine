@@ -304,7 +304,7 @@ export interface ExecutionInitMessage {
   readonly bootstrapPort?: MessagePort;
   /**
    * Worker end of the page video bridge. The page keeps the other end and
-   * serves `<video>` frames for VideoAsset materials (graphics-extras
+   * serves `<video>` frames for VideoAsset materials (assets-runtime
    * `createVideoFrameHost` / `installWorkerVideoSourceProvider`).
    */
   readonly videoPort?: MessagePort;
@@ -512,7 +512,7 @@ export interface RenderWorkerDiagnostics {
   readonly state?: import('@forgeax/engine-render').RendererState;
   readonly frameId?: number;
   readonly capabilities?: Pick<
-    import('@forgeax/engine-rhi').RhiCaps,
+    import('@forgeax/engine-types/internal/rhi').RhiCaps,
     'backendKind' | 'compute' | 'storageBuffer'
   >;
   readonly limits?: Readonly<Record<string, number>>;

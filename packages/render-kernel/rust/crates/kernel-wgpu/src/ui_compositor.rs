@@ -499,7 +499,7 @@ struct VsOut {
   @location(3) radii: vec4<f32>,
   @location(4) clip_box: vec4<f32>,
   @location(5) clip_radii: vec4<f32>,
-  @location(6) params: vec2<f32>,
+  @location(6) params: vec3<f32>,
 };
 
 fn sd_rounded_box_4(p_center: vec2<f32>, half_ext: vec2<f32>, radii_tl_tr_br_bl: vec4<f32>) -> f32 {
@@ -545,7 +545,7 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: InstanceIn) -> VsOut {
   o.radii = inst.radii;
   o.clip_box = inst.clip_box;
   o.clip_radii = inst.clip_radii;
-  o.params = inst.params.xy;
+  o.params = inst.params.xyz;
   return o;
 }
 
@@ -578,6 +578,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
   }
 
   let texel = textureSample(t_src, s_src, in.uv);
+  if (in.params.z > 0.5) {
+    return vec4<f32>(texel.rgb, 1.0);
+  }
   let is_straight = in.params.y > 0.5;
   let premul_rgb = select(texel.rgb, texel.rgb * texel.a, is_straight);
   let out_a = texel.a * eff;
@@ -1268,6 +1271,7 @@ impl UiCompositorHost {
         mut deferred_textures: Option<&mut Vec<wgpu::Texture>>,
         output_tex_id: u32,
         source_target: Option<&wgpu::Texture>,
+        bg_scene_view: Option<&wgpu::TextureView>,
     ) -> Result<(bool, u64), NativeKernelError> {
         let mut matching = Vec::new();
         let mut remaining = VecDeque::new();
@@ -1329,9 +1333,17 @@ impl UiCompositorHost {
         }
 
         let Some((retained_id, ref plan)) = self.retained_plan else {
+            if let (Some(src), Some(bg_view)) = (source_target, bg_scene_view) {
+                self.encode_background_only(device, queue, encoder, src, bg_view);
+                return Ok((true, vello_rasters));
+            }
             return Ok((vello_rasters > 0, vello_rasters));
         };
         if retained_id != output_tex_id {
+            if let (Some(src), Some(bg_view)) = (source_target, bg_scene_view) {
+                self.encode_background_only(device, queue, encoder, src, bg_view);
+                return Ok((true, vello_rasters));
+            }
             return Ok((vello_rasters > 0, vello_rasters));
         }
         let plan_snapshot = plan.clone();
@@ -1341,8 +1353,15 @@ impl UiCompositorHost {
 
         // Choose composite destination: `source_target` (3D framebuffer / swapchain) when provided,
         // or standalone `dynamic_textures[output_tex_id]` when `source_target` is `None`.
-        let (target_tex, clear_first) = if let Some(src) = source_target {
-            (src, false)
+        // When `bg_scene_view` is supplied (Plan A TBDR on-chip fusion), we clear the swapchain
+        // (`LoadOp::Clear(BLACK)` -> zero full-res swapchain DRAM Load!) and emit the stretched 3D
+        // scene as Draw #0 inside the very same swapchain RenderPass before all Vello UI quads.
+        let (target_tex, clear_first, clear_color) = if let Some(src) = source_target {
+            if bg_scene_view.is_some() {
+                (src, true, wgpu::Color::BLACK)
+            } else {
+                (src, false, wgpu::Color::TRANSPARENT)
+            }
         } else {
             if self.retained_standalone_composite_epoch == Some(plan_snapshot.compositor_epoch)
                 && vello_rasters == 0
@@ -1352,7 +1371,7 @@ impl UiCompositorHost {
             let Some(standalone) = dynamic_textures.get(&output_tex_id) else {
                 return Ok((vello_rasters > 0, vello_rasters));
             };
-            (&standalone.texture, true)
+            (&standalone.texture, true, wgpu::Color::TRANSPARENT)
         };
 
         let target_w = target_tex.width().max(1);
@@ -1394,6 +1413,42 @@ impl UiCompositorHost {
                 }
             }
         };
+
+        // Prepend fused 3D scene upscale as Draw #0 inside the swapchain RenderPass.
+        if let Some(bg_view) = bg_scene_view {
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("kernel.ui-compositor.scene-bg"),
+                layout: bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(bg_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(linear_smp),
+                    },
+                ],
+            });
+            let tw = target_w as f32;
+            let th = target_h as f32;
+            push_quad_draw(
+                &mut stages,
+                &mut self.instance_scratch,
+                &mut instance_count,
+                bg,
+                CompositorQuadInstance {
+                    affine_row0: [1.0, 0.0, 0.0, inv_target_w_x2],
+                    affine_row1: [0.0, 1.0, 0.0, inv_target_h_x2],
+                    local_rect: [0.0, 0.0, tw, th],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    radii: [0.0; 4],
+                    clip_box: [0.0, 0.0, tw, th],
+                    clip_radii: [0.0; 4],
+                    params: [1.0, 0.0, 1.0, 0.0],
+                },
+            );
+        }
 
         // Pre-index active tiles by `slice_id` in deterministic `(ty, tx)` order.
         let mut tiles_by_slice: HashMap<u32, Vec<UiActiveTile>> = HashMap::new();
@@ -1837,7 +1892,7 @@ impl UiCompositorHost {
                     };
                     let load = if clear_first && !cleared_standalone {
                         cleared_standalone = true;
-                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                        wgpu::LoadOp::Clear(clear_color)
                     } else {
                         wgpu::LoadOp::Load
                     };
@@ -1901,5 +1956,91 @@ impl UiCompositorHost {
         }
 
         Ok((did_composite_work, vello_rasters))
+    }
+
+    /// Fallback single-quad blit used when a fused 3D background is supplied before any
+    /// `UiCompositorPlan` has been uploaded (e.g. frame 0 before UI mounts).
+    pub fn encode_background_only(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_tex: &wgpu::Texture,
+        bg_scene_view: &wgpu::TextureView,
+    ) {
+        let target_w = target_tex.width().max(1);
+        let target_h = target_tex.height().max(1);
+        let target_fmt = target_tex.format();
+        self.ensure_pipeline(device, target_fmt);
+        let bgl = self.bgl.as_ref().unwrap();
+        let linear_smp = self.linear_sampler.as_ref().unwrap();
+        let Some(pso) = self.pipelines.get(&target_fmt) else {
+            return;
+        };
+        let tw = target_w as f32;
+        let th = target_h as f32;
+        self.instance_scratch.clear();
+        CompositorQuadInstance {
+            affine_row0: [1.0, 0.0, 0.0, 2.0 / tw],
+            affine_row1: [0.0, 1.0, 0.0, 2.0 / th],
+            local_rect: [0.0, 0.0, tw, th],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            radii: [0.0; 4],
+            clip_box: [0.0, 0.0, tw, th],
+            clip_radii: [0.0; 4],
+            params: [1.0, 0.0, 1.0, 0.0],
+        }
+        .write_le_bytes(&mut self.instance_scratch);
+        let needed_bytes = self.instance_scratch.len() as u64;
+        if self.instance_buf.is_none() || self.instance_cap_bytes < needed_bytes {
+            if let Some(old) = self.instance_buf.take() {
+                old.destroy();
+            }
+            let cap = needed_bytes.next_power_of_two().max(1024);
+            self.instance_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kernel.ui-compositor.instances"),
+                size: cap,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+            self.instance_cap_bytes = cap;
+        }
+        queue.write_buffer(
+            self.instance_buf.as_ref().unwrap(),
+            0,
+            &self.instance_scratch,
+        );
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kernel.ui-compositor.scene-bg-only"),
+            layout: bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(bg_scene_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(linear_smp),
+                },
+            ],
+        });
+        let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("kernel.ui-compositor.scene-bg-only"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        rp.set_pipeline(pso);
+        rp.set_vertex_buffer(0, self.instance_buf.as_ref().unwrap().slice(0..needed_bytes));
+        rp.set_bind_group(0, &bg, &[]);
+        rp.draw(0..6, 0..1);
     }
 }

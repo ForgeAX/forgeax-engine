@@ -12,38 +12,36 @@ import {
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
-import {
-  type BindGroup,
-  type BindGroupDescriptor,
-  type BindGroupEntry,
-  type BindGroupLayout,
-  type BindGroupLayoutDescriptor,
-  type Buffer,
-  type BufferDescriptor,
-  type CommandBuffer,
-  type CommandEncoderDescriptor,
-  type PipelineLayout,
-  type PipelineLayoutDescriptor,
-  type RenderPassDescriptor,
-  type RenderPipeline,
-  type RenderPipelineDescriptor,
-  type Result,
-  type RhiAdapter,
-  type RhiCaps,
-  type RhiCommandEncoder,
-  type RhiDevice,
-  RhiError,
-  type RhiRenderPassEncoder,
-  type Sampler,
-  type SamplerDescriptor,
-  type ShaderModule,
-  type Texture,
-  type TextureDescriptor,
-  type TextureView,
-  type TextureViewDescriptor,
-} from '@forgeax/engine-rhi';
-import { err, ok, type TextureAsset } from '@forgeax/engine-types';
-import { ensureReady as ensureWgpuWasmReady } from '@forgeax/engine-wgpu-wasm';
+import { ensureReady as ensureWgpuWasmReady } from '@forgeax/engine-render-wasm';
+import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
+import { type RhiCaps, RhiError } from '@forgeax/engine-types/internal/rhi';
+import type {
+  BindGroup,
+  BindGroupDescriptor,
+  BindGroupEntry,
+  BindGroupLayout,
+  BindGroupLayoutDescriptor,
+  Buffer,
+  BufferDescriptor,
+  CommandBuffer,
+  CommandEncoderDescriptor,
+  PipelineLayout,
+  PipelineLayoutDescriptor,
+  RenderPassDescriptor,
+  RenderPipeline,
+  RenderPipelineDescriptor,
+  RhiAdapter,
+  RhiCommandEncoder,
+  RhiDevice,
+  RhiRenderPassEncoder,
+  Sampler,
+  SamplerDescriptor,
+  ShaderModule,
+  Texture,
+  TextureDescriptor,
+  TextureView,
+  TextureViewDescriptor,
+} from './test-rhi-types.fixture';
 
 const GPU_BUF_MAP_READ = 0x0001;
 
@@ -1009,3 +1007,226 @@ export async function requestAdapter(
 export const rhi = {
   requestAdapter,
 };
+
+const VIEW_HANDLE_SYM = Symbol('webgl2.gpuView');
+const SAMPLER_HANDLE_SYM = Symbol('webgl2.gpuSampler');
+const BUFFER_HANDLE_SYM = Symbol('webgl2.gpuBuffer');
+
+export function asGpuDevice(rhiDevice: RhiDevice): GPUDevice {
+  const wrapTexture = (tex: Texture): GPUTexture =>
+    ({
+      format: (tex as unknown as { format?: GPUTextureFormat }).format ?? 'rgba8unorm',
+      width: (tex as unknown as { width?: number }).width ?? 1,
+      height: (tex as unknown as { height?: number }).height ?? 1,
+      depthOrArrayLayers: (tex as unknown as { arrayLayerCount?: number }).arrayLayerCount ?? 1,
+      mipLevelCount: (tex as unknown as { mipLevelCount?: number }).mipLevelCount ?? 1,
+      sampleCount: 1,
+      __rawTex: tex,
+      createView(desc?: GPUTextureViewDescriptor) {
+        const view = rhiDevice.createTextureView(tex, desc as TextureViewDescriptor).unwrap();
+        return Object.assign(view as object, {
+          [VIEW_HANDLE_SYM]: view,
+        }) as unknown as GPUTextureView;
+      },
+      destroy() {
+        rhiDevice.destroyTexture(tex).unwrap();
+      },
+    }) as unknown as GPUTexture;
+
+  const unwrapTex = (t: GPUTexture): Texture =>
+    (t as unknown as { __rawTex?: Texture }).__rawTex ?? (t as unknown as Texture);
+
+  const wrapBuffer = (buf: Buffer): GPUBuffer => {
+    let mappedHandle:
+      | {
+          getMappedRange(offset?: number, size?: number): Result<ArrayBuffer, RhiError>;
+          unmap(): void;
+        }
+      | undefined;
+    return {
+      [BUFFER_HANDLE_SYM]: buf,
+      __rawBuf: buf,
+      async mapAsync(mode: number, offset?: number, size?: number) {
+        mappedHandle = (await buf.mapAsync(mode, offset, size)).unwrap();
+      },
+      getMappedRange(offset?: number, size?: number): ArrayBuffer {
+        if (!mappedHandle) throw new Error('Buffer is not mapped');
+        return mappedHandle.getMappedRange(offset, size).unwrap();
+      },
+      unmap() {
+        mappedHandle?.unmap();
+        mappedHandle = undefined;
+      },
+      destroy() {
+        rhiDevice.destroyBuffer(buf).unwrap();
+      },
+    } as unknown as GPUBuffer;
+  };
+
+  const unwrapBuf = (b: GPUBuffer): Buffer =>
+    (b as unknown as { __rawBuf?: Buffer }).__rawBuf ?? (b as unknown as Buffer);
+
+  return {
+    limits: rhiDevice.limits as unknown as GPUSupportedLimits,
+    features: rhiDevice.features as unknown as GPUSupportedFeatures,
+    createShaderModule(desc: GPUShaderModuleDescriptor): GPUShaderModule {
+      return createShaderModuleImmediate(rhiDevice, {
+        code: desc.code,
+        ...(desc.label === undefined ? {} : { label: desc.label }),
+      }).unwrap() as unknown as GPUShaderModule;
+    },
+    createTexture(desc: GPUTextureDescriptor): GPUTexture {
+      return wrapTexture(rhiDevice.createTexture(desc as unknown as TextureDescriptor).unwrap());
+    },
+    createBuffer(desc: GPUBufferDescriptor): GPUBuffer {
+      return wrapBuffer(rhiDevice.createBuffer(desc as unknown as BufferDescriptor).unwrap());
+    },
+    createSampler(desc?: GPUSamplerDescriptor): GPUSampler {
+      const s = rhiDevice.createSampler(desc as unknown as SamplerDescriptor).unwrap();
+      return Object.assign(s as object, { [SAMPLER_HANDLE_SYM]: s }) as unknown as GPUSampler;
+    },
+    createBindGroupLayout(desc: GPUBindGroupLayoutDescriptor): GPUBindGroupLayout {
+      return rhiDevice
+        .createBindGroupLayout(desc as unknown as BindGroupLayoutDescriptor)
+        .unwrap() as unknown as GPUBindGroupLayout;
+    },
+    createPipelineLayout(desc: GPUPipelineLayoutDescriptor): GPUPipelineLayout {
+      return rhiDevice
+        .createPipelineLayout(desc as unknown as PipelineLayoutDescriptor)
+        .unwrap() as unknown as GPUPipelineLayout;
+    },
+    createBindGroup(desc: GPUBindGroupDescriptor): GPUBindGroup {
+      const entries: BindGroupEntry[] = Array.from(desc.entries, (e) => {
+        const res = e.resource as unknown as Record<symbol | string, unknown>;
+        if (VIEW_HANDLE_SYM in res) {
+          return {
+            binding: e.binding,
+            resource: { kind: 'textureView', value: res[VIEW_HANDLE_SYM] as TextureView },
+          };
+        }
+        if (SAMPLER_HANDLE_SYM in res) {
+          return {
+            binding: e.binding,
+            resource: { kind: 'sampler', value: res[SAMPLER_HANDLE_SYM] as Sampler },
+          };
+        }
+        const bufBinding = e.resource as GPUBufferBinding;
+        return {
+          binding: e.binding,
+          resource: {
+            kind: 'buffer',
+            value: {
+              buffer: unwrapBuf(bufBinding.buffer),
+              ...(bufBinding.offset === undefined ? {} : { offset: bufBinding.offset }),
+              ...(bufBinding.size === undefined ? {} : { size: bufBinding.size }),
+            },
+          },
+        };
+      });
+      return rhiDevice
+        .createBindGroup({
+          ...(desc.label === undefined ? {} : { label: desc.label }),
+          layout: desc.layout as unknown as BindGroupLayout,
+          entries,
+        })
+        .unwrap() as unknown as GPUBindGroup;
+    },
+    createRenderPipeline(desc: GPURenderPipelineDescriptor): GPURenderPipeline {
+      return rhiDevice
+        .createRenderPipeline(desc as unknown as RenderPipelineDescriptor)
+        .unwrap() as unknown as GPURenderPipeline;
+    },
+    createCommandEncoder(desc?: GPUCommandEncoderDescriptor): GPUCommandEncoder {
+      const enc = rhiDevice.createCommandEncoder(desc as CommandEncoderDescriptor).unwrap();
+      return {
+        beginRenderPass(rpDesc: GPURenderPassDescriptor): GPURenderPassEncoder {
+          const pass = enc.beginRenderPass(rpDesc as unknown as RenderPassDescriptor);
+          return {
+            setPipeline(p: GPURenderPipeline) {
+              pass.setPipeline(p as unknown as RenderPipeline);
+            },
+            setBindGroup(slot: number, bg: GPUBindGroup, offsets?: Iterable<number>) {
+              pass.setBindGroup(
+                slot,
+                bg as unknown as BindGroup,
+                offsets === undefined ? undefined : [...offsets],
+              );
+            },
+            setVertexBuffer(slot: number, b: GPUBuffer, offset?: number, size?: number) {
+              pass.setVertexBuffer(slot, unwrapBuf(b), offset, size);
+            },
+            setIndexBuffer(b: GPUBuffer, fmt: GPUIndexFormat, offset?: number, size?: number) {
+              pass.setIndexBuffer(unwrapBuf(b), fmt, offset, size);
+            },
+            draw(vc: number, ic?: number, fv?: number, fi?: number) {
+              pass.draw(vc, ic, fv, fi);
+            },
+            end() {
+              pass.end();
+            },
+          } as unknown as GPURenderPassEncoder;
+        },
+        copyTextureToBuffer(
+          src: GPUTexelCopyTextureInfo,
+          dst: GPUTexelCopyBufferInfo,
+          copySize: GPUExtent3DStrict,
+        ) {
+          enc.copyTextureToBuffer(
+            { ...src, texture: unwrapTex(src.texture) } as never,
+            { ...dst, buffer: unwrapBuf(dst.buffer) } as never,
+            copySize as never,
+          );
+        },
+        finish(cbDesc?: GPUCommandBufferDescriptor): GPUCommandBuffer {
+          return enc.finish(cbDesc).unwrap() as unknown as GPUCommandBuffer;
+        },
+      } as unknown as GPUCommandEncoder;
+    },
+    queue: {
+      writeBuffer(
+        b: GPUBuffer,
+        offset: number,
+        data: BufferSource,
+        dataOffset?: number,
+        size?: number,
+      ) {
+        let bytes: Uint8Array;
+        if (ArrayBuffer.isView(data)) {
+          const base = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+          const elemBytes =
+            (data as unknown as { BYTES_PER_ELEMENT?: number }).BYTES_PER_ELEMENT ?? 1;
+          const start = (dataOffset ?? 0) * elemBytes;
+          const len = size === undefined ? base.byteLength - start : size * elemBytes;
+          bytes = base.subarray(start, start + len);
+        } else {
+          const base = new Uint8Array(data);
+          const start = dataOffset ?? 0;
+          const len = size === undefined ? base.byteLength - start : size;
+          bytes = base.subarray(start, start + len);
+        }
+        rhiDevice.queue.writeBuffer(unwrapBuf(b), offset, bytes).unwrap();
+      },
+      writeTexture(
+        dst: GPUTexelCopyTextureInfo,
+        data: BufferSource,
+        layout: GPUTexelCopyBufferLayout,
+        size: GPUExtent3DStrict,
+      ) {
+        rhiDevice.queue
+          .writeTexture(
+            { ...dst, texture: unwrapTex(dst.texture) } as never,
+            data as ArrayBufferView,
+            layout,
+            size,
+          )
+          .unwrap();
+      },
+      submit(cbs: Iterable<GPUCommandBuffer>) {
+        rhiDevice.queue.submit([...cbs] as unknown as CommandBuffer[]).unwrap();
+      },
+      onSubmittedWorkDone() {
+        return rhiDevice.queue.onSubmittedWorkDone();
+      },
+    },
+  } as unknown as GPUDevice;
+}

@@ -16,7 +16,7 @@ import type {
   FlatUniformValueKind,
 } from './direct-node-surface';
 
-export const TSL_TEMPLATE_DISK_CACHE_VERSION = 17;
+export const TSL_TEMPLATE_DISK_CACHE_VERSION = 21;
 const MAX_PERSISTED_TSL_TEMPLATES = 512;
 const MAX_PERSISTED_PAYLOAD_CHARS = 16 * 1024 * 1024;
 const FLUSH_DEBOUNCE_MS = 2000;
@@ -111,6 +111,14 @@ export interface PersistedTslPlanTemplate {
   readonly shadowHasFragment?: boolean | undefined;
   readonly gbufferShaderKey?: string | undefined;
   readonly gbufferWgsl?: string | undefined;
+  readonly deferredGbufferShaderKey?: string | undefined;
+  readonly deferredGbufferWgsl?: string | undefined;
+  readonly screenShadowShaderKey?: string | undefined;
+  readonly screenShadowWgsl?: string | undefined;
+  readonly depthPrepassShaderKey?: string | undefined;
+  readonly depthPrepassWgsl?: string | undefined;
+  readonly forwardOnlyInDeferred?: boolean | undefined;
+  readonly hasNodeTransmission?: boolean | undefined;
   readonly extraVec4Count: number;
   readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
   readonly maxTextureSlot: number;
@@ -455,6 +463,14 @@ export function serializePersistableTslTemplate(
     readonly shadowHasFragment?: boolean | undefined;
     readonly gbufferShaderKey?: string | undefined;
     readonly gbufferWgsl?: string | undefined;
+    readonly deferredGbufferShaderKey?: string | undefined;
+    readonly deferredGbufferWgsl?: string | undefined;
+    readonly screenShadowShaderKey?: string | undefined;
+    readonly screenShadowWgsl?: string | undefined;
+    readonly depthPrepassShaderKey?: string | undefined;
+    readonly depthPrepassWgsl?: string | undefined;
+    readonly forwardOnlyInDeferred?: boolean | undefined;
+    readonly hasNodeTransmission?: boolean | undefined;
     readonly extraVec4Count: number;
     readonly customMaterialLayout?: readonly KernelCustomMaterialLayoutEntry[] | undefined;
     readonly maxTextureSlot: number;
@@ -491,6 +507,7 @@ export function serializePersistableTslTemplate(
         | { readonly kind: 'builtin-uniform'; readonly builtin: PersistedBuiltinUniformKind }
         | { readonly kind: 'texture-matrix'; readonly tbIndex: number }
         | { readonly kind: 'texture-flipy'; readonly tbIndex: number }
+        | { readonly kind: 'shared-uniform-node'; readonly nodeRef: WeakRef<object> }
         | {
             readonly kind: 'static';
             readonly source: { readonly kind: string; readonly explicitMaterial?: unknown };
@@ -499,7 +516,7 @@ export function serializePersistableTslTemplate(
     readonly updateNodeSpecs?:
       | readonly (
           | PersistedUpdateNodeSpec
-          | { readonly kind: 'shared-update-node'; readonly node: object }
+          | { readonly kind: 'shared-update-node'; readonly nodeRef: WeakRef<object> }
         )[]
       | undefined;
   },
@@ -541,18 +558,29 @@ export function serializePersistableTslTemplate(
     storageSpecs,
     readerSpecs,
   };
+  const shaderSlotPrefixes = [
+    'shadow',
+    'gbuffer',
+    'deferredGbuffer',
+    'screenShadow',
+    'depthPrepass',
+  ] as const;
   const optionalFields: readonly (keyof typeof tmpl)[] = [
-    'shadowShaderKey',
+    ...shaderSlotPrefixes.map((p) => `${p}ShaderKey` as keyof typeof tmpl),
     'shadowWgsl',
     'shadowHasFragment',
-    'gbufferShaderKey',
     'gbufferWgsl',
+    'deferredGbufferWgsl',
+    'screenShadowWgsl',
+    'forwardOnlyInDeferred',
+    'hasNodeTransmission',
     'customMaterialLayout',
     'primarySamplerSlot',
     'extraSamplerBindings',
     'customInstAttrBinding',
     'customVertAttrBinding',
     'objectRefProp',
+    'depthPrepassWgsl',
   ];
   for (let i = 0; i < optionalFields.length; i++) {
     const field = optionalFields[i] as keyof typeof tmpl;
@@ -609,6 +637,7 @@ function mapPersistableReaderSpecs(
       | { readonly kind: 'builtin-uniform'; readonly builtin: PersistedBuiltinUniformKind }
       | { readonly kind: 'texture-matrix'; readonly tbIndex: number }
       | { readonly kind: 'texture-flipy'; readonly tbIndex: number }
+      | { readonly kind: 'shared-uniform-node'; readonly nodeRef: WeakRef<object> }
       | {
           readonly kind: 'static';
           readonly source: { readonly kind: string; readonly explicitMaterial?: unknown };
@@ -619,6 +648,7 @@ function mapPersistableReaderSpecs(
   for (let i = 0; i < specs.length; i++) {
     const r = specs[i];
     if (!r) return undefined;
+    if (r.source.kind === 'shared-uniform-node') return undefined;
     if (r.source.kind === 'static') {
       const k = r.source.source.kind;
       if (k !== 'frame-time' && k !== 'camera-matrix' && k !== 'material-ref') return undefined;

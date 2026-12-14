@@ -1,4 +1,3 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
 import { reviveNumber, textDecoder, textEncoder } from './ffi-codec';
 import {
@@ -13,6 +12,7 @@ import {
 } from './ops-ext';
 import { invokeModelingRpc, invokeModelingRpcRaw, WireEncoder } from './protocol';
 import { err, type KernelResult, ok, readKernelError } from './result';
+import type { ModelingKernelWasmExports } from './wasm-state';
 
 const DEFORM_REPORT_F64_COUNT = 204;
 const DEFORM_REPORT_I32_COUNT = 139;

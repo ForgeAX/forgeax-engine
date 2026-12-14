@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { revolveProfile } from '../build';
 import { measure } from '../measure';
-import { revolveProfile } from '../revolve-profile';
 import { tessellate } from '../tessellate';
 import type { Shape } from '../types';
 import { validate } from '../validate';

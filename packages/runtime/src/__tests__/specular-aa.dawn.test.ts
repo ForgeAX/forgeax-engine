@@ -1,9 +1,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import type { Renderer, RendererOptions } from '@forgeax/engine-render';
 import { kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { luminancePng, offscreenCanvas } from './hdr-evidence.fixture';
 import { rewriteShaderTemplateSources, shaderManifestUrl } from './shader-manifest-url.fixture';

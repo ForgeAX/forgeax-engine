@@ -2,11 +2,10 @@ import { GameInputActionsOrder } from "../../../src/system-order";
 import { defineSystem } from "@forgeax/engine-ecs";
 import { Time, Update, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type { InputSnapshot } from '@forgeax/engine-input';
-import { inState } from '@forgeax/engine-state';
 import type { ViewMode } from '../hud';
 import { zoomPerspectiveFov } from '../camera-zoom';
 import { CameraRig, GameplayInput } from '../components/gameplay';
-import { GameState } from '../gameplay-state';
+import { isPlaying } from '../gameplay-state';
 import { GAME_DEFAULT_GAMEPLAY_CONFIG } from '../resources/gameplay';
 
 export type CameraInputSystemContext = {
@@ -22,7 +21,7 @@ export type CameraInputSystemContext = {
 export function installCameraInputSystem(ctx: CameraInputSystemContext): void {
   const systemToken1 = defineSystem({
     name: 'game-camera-input',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     after: [GameInputActionsOrder],
     queries: [],
     fn: () => {

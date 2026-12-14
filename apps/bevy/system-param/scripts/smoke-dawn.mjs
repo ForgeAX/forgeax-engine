@@ -10,7 +10,7 @@ const FRAMES = Math.max(Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10
 // Keep the original 2.88-second lifecycle horizon while reducing GPU submissions.
 const DELTA_SECONDS = 2.88 / FRAMES;
 
-const { create, globals } = await import('@forgeax/engine-dawn-node');
+const { create, globals } = await import('upstream-webgpu');
 Object.assign(globalThis, globals);
 const gpu = create([]);
 Object.defineProperty(globalThis, 'navigator', { value: { gpu }, configurable: true });

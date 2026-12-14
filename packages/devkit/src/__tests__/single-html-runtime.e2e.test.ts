@@ -30,7 +30,7 @@ function browserExecutable(): string | undefined {
 async function writeCompilerFixture(dist: string, enabled: boolean) {
   if (!enabled) return undefined;
   const bytes = await readFile(
-    resolve(import.meta.dirname, '../../../wgpu-wasm/pkg/wgpu_wasm_bg.wasm'),
+    resolve(import.meta.dirname, '../../../render-wasm/pkg/render_wasm_bg.wasm'),
   );
   await writeFile(resolve(dist, 'compiler.wasm'), bytes);
   return { byteLength: bytes.byteLength, sha256: createHash('sha256').update(bytes).digest('hex') };

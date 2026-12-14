@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { createToolApi, createToolRuntime } from '@forgeax/engine-tool-runtime';
-import { createHostTransport } from '@forgeax/engine-host/transport';
+import { createHostTransport } from '@forgeax/engine-devkit/host/transport';
 import { mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';

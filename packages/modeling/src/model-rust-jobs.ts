@@ -8,7 +8,7 @@ import {
   rustMeshEncodeFxem,
   rustMeshRemeshJob,
   rustMeshVoxelJob,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { fullOpErrorToModelingError } from './bevel';
 import {
   type BooleanContext,
@@ -45,7 +45,7 @@ import {
 import { checkSnapshotOperand } from './fxem';
 import { cross, dot, length, newell, sub, type Tuple3 } from './geom';
 import { type EditMesh, NONE } from './mesh';
-import type { EditMeshSoaViews } from './mesh-store';
+import type { EditMeshSoaViews } from './mesh-store-rust';
 import {
   adoptRustMesh,
   decodeFxemToRustStore,
@@ -55,6 +55,12 @@ import {
   syncTsToRust,
 } from './mesh-store-rust';
 import { decodeOperand, type OpReport, pickDefined, poisonedOperand } from './model-helpers';
+import type {
+  PreserveOptions,
+  RemeshOptions,
+  SimplifyOptions,
+  TilingOptions,
+} from './model-op-types';
 import {
   type Attribution,
   type OpDiagnostic,
@@ -63,7 +69,6 @@ import {
   requirePositive,
   requireSegments,
 } from './ops';
-import type { PreserveOptions, RemeshOptions, SimplifyOptions, TilingOptions } from './remesh';
 import { type FaceSelector, Selector } from './selectors';
 import { perspectiveFrame } from './views';
 import {
@@ -2326,20 +2331,6 @@ function booleanCacheKeyForStores(
     { kind: 'boolean', inputs: [fpA, fpB], params: { operation, tolerance } } as never,
     TS_BACKEND_IDENTITY,
   );
-}
-
-/** True when a boolean can run directly on live Rust handles without an injected JS native backend. */
-export function canRunBooleanOnRust(
-  _targetStore: RustEditMeshStore,
-  _operandStore: RustEditMeshStore | undefined,
-  _operation: BooleanOperation,
-  options: BooleanOptions,
-  context: BooleanContext,
-): boolean {
-  const effectivePolicy = options.compute ?? context.policy;
-  if (effectivePolicy === 'native') return false;
-  if (context.native !== undefined && effectivePolicy !== 'ts') return false;
-  return true;
 }
 
 /**

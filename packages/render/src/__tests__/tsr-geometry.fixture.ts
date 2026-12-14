@@ -1,5 +1,5 @@
-import type { RhiDevice, Texture } from '@forgeax/engine-rhi';
 import { expect } from 'vitest';
+import type { RhiDevice, Texture } from './test-rhi-types.fixture';
 import { half, unhalf } from './tsr-feedback';
 import {
   createTsrProgram,

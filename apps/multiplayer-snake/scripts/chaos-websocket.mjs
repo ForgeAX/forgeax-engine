@@ -1,4 +1,4 @@
-import { HOST_ACTIVATION_REPORT_SERVICE } from '@forgeax/engine-host/transport';
+import { HOST_ACTIVATION_REPORT_SERVICE } from '@forgeax/engine-devkit/host/transport';
 import WebSocket, { WebSocketServer } from 'ws';
 import { DEFAULT_REPLICATION_LIMITS, decodeReplicationPacket } from '@forgeax/engine-net';
 

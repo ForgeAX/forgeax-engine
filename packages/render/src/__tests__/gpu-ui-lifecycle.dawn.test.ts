@@ -1,7 +1,5 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import type { Texture } from '@forgeax/engine-rhi';
-import { createShaderModule, requestAdapterFrom } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect, it } from 'vitest';
 import { required } from '../../../ui-blitz/src/__tests__/fixture.js';
 import { compareUiRaster } from '../../../ui-blitz/src/__tests__/gpu-parity-fixture.js';
@@ -115,21 +113,8 @@ it('retires actual GPU UI buffers and textures after completion across ten mount
     instantiate: (imports) => WebAssembly.instantiate(bytes, imports as WebAssembly.Imports),
   };
   const adapter = required(await navigator.gpu.requestAdapter());
-  let nativeDevice: GPUDevice | undefined;
-  const rhiAdapter = (
-    await requestAdapterFrom({
-      requestAdapter: async () => ({
-        features: adapter.features,
-        limits: adapter.limits,
-        async requestDevice(descriptor) {
-          nativeDevice = await adapter.requestDevice(descriptor);
-          return nativeDevice;
-        },
-      }),
-    })
-  ).unwrap();
-  const device = (await rhiAdapter.requestDevice()).unwrap();
-  const native = required(nativeDevice);
+  const native = await adapter.requestDevice();
+  const device = native;
   const resources = observeNativeResources(native);
   const errors: unknown[] = [];
   native.addEventListener('uncapturederror', (event) => errors.push(event.error.message));
@@ -172,10 +157,9 @@ it('retires actual GPU UI buffers and textures after completion across ten mount
           },
         },
         retire: (owner, release) => void owner.queue.onSubmittedWorkDone().then(release, release),
-        createShaderModule: async (owner, code) =>
-          (await createShaderModule(owner, { code })).unwrap(),
+        createShaderModule: async (owner, code) => owner.createShaderModule({ code }),
       });
-      let surface: Texture | undefined;
+      let surface: GPUTexture | undefined;
       let size = 0;
       let expected: Uint8Array | undefined;
       const stages: unknown[] = [];
@@ -196,18 +180,16 @@ it('retires actual GPU UI buffers and textures after completion across ten mount
               required(owner.document.querySelector('main')).style.opacity = '.5';
           }
           if (stage.size !== size) {
-            if (surface !== undefined) device.destroyTexture(surface).unwrap();
+            surface?.destroy();
             if (size !== 0)
               for (const owner of [ui, reference]) owner.resize(stage.size, stage.size);
             size = stage.size;
-            surface = device
-              .createTexture({
-                label: 'lifecycle-caller-surface',
-                size: { width: size, height: size },
-                format: 'rgba8unorm',
-                usage: 0x10 | 0x01,
-              })
-              .unwrap();
+            surface = device.createTexture({
+              label: 'lifecycle-caller-surface',
+              size: { width: size, height: size },
+              format: 'rgba8unorm',
+              usage: 0x10 | 0x01,
+            });
           }
           const oracle = reference.paint(0);
           expect(oracle !== null, stage.name).toBe(stage.changed);
@@ -221,15 +203,13 @@ it('retires actual GPU UI buffers and textures after completion across ten mount
           compositor.prepare(frame, 0, size, size, 'srgb', stage.capture);
           expect(transfers - beforeTransfers, stage.name).toBe(stage.changed ? 1 : 0);
           const bytesPerRow = Math.ceil((size * 4) / 256) * 256;
-          const staging = device
-            .createBuffer({
-              label: 'lifecycle-caller-readback',
-              size: bytesPerRow * size,
-              usage: 0x01 | 0x08,
-            })
-            .unwrap();
+          const staging = device.createBuffer({
+            label: 'lifecycle-caller-readback',
+            size: bytesPerRow * size,
+            usage: 0x01 | 0x08,
+          });
           try {
-            const encoder = device.createCommandEncoder().unwrap();
+            const encoder = device.createCommandEncoder();
             const begin = encoder.beginRenderPass;
             const passes: string[] = [];
             encoder.beginRenderPass = (descriptor) => {
@@ -251,7 +231,7 @@ it('retires actual GPU UI buffers and textures after completion across ten mount
               { buffer: staging, bytesPerRow, rowsPerImage: size },
               { width: size, height: size, depthOrArrayLayers: 1 },
             );
-            device.queue.submit([encoder.finish().unwrap()]).unwrap();
+            device.queue.submit([encoder.finish()]);
             const sequence = ++submitted;
             const completion = device.queue.onSubmittedWorkDone().then(() => {
               completed++;
@@ -269,17 +249,17 @@ it('retires actual GPU UI buffers and textures after completion across ten mount
             }
             const afterDispose = resources.snapshot();
             await completion;
-            const mapped = (await staging.mapAsync(1)).unwrap();
+            await staging.mapAsync(1);
             const actual = new Uint8Array(size * size * 4);
             try {
-              const view = new Uint8Array(mapped.getMappedRange().unwrap());
+              const view = new Uint8Array(staging.getMappedRange());
               for (let y = 0; y < size; y++)
                 actual.set(
                   view.subarray(y * bytesPerRow, y * bytesPerRow + size * 4),
                   y * size * 4,
                 );
             } finally {
-              mapped.unmap();
+              staging.unmap();
             }
             const comparison = compareUiRaster(required(expected), actual);
             expect(comparison.channelsOutsideEpsilon, `${cycle}/${stage.name}`).toBe(0);
@@ -300,14 +280,14 @@ it('retires actual GPU UI buffers and textures after completion across ten mount
               resources: resources.snapshot(),
             });
           } finally {
-            device.destroyBuffer(staging).unwrap();
+            staging.destroy();
           }
         }
       } finally {
         compositor.dispose();
         ui.dispose();
         reference.dispose();
-        if (surface !== undefined) device.destroyTexture(surface).unwrap();
+        surface?.destroy();
         await native.queue.onSubmittedWorkDone();
       }
       const after = resources.snapshot();

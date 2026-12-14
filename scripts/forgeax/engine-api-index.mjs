@@ -200,7 +200,10 @@ const DOMAINS = [
         'input',
         ['INPUT_SNAPSHOT_RESOURCE_KEY', 'InputSnapshot: keyboard mouse', '+getAxis getVector'],
       ],
-      ['picking', ['viewportToWorld', 'pick', 'PickHit: *', '+pickTriangle pickVertex pickTile']],
+      [
+        'runtime/picking',
+        ['viewportToWorld', 'pick', 'PickHit: *', '+pickTriangle pickVertex pickTile'],
+      ],
       [
         'physics',
         [
@@ -227,7 +230,6 @@ const DOMAINS = [
       ],
       ['vfx', ['ParticleEffectPlayer: effect playing seed timeScale']],
       ['ui', ['mountUi', 'mountUi(options): root layer onAction', 'UiInstance: host dispose']],
-      ['state', ['defineState', 'setNextState', '+getState addOnEnter addOnExit inState']],
       [
         'navigation',
         [
@@ -630,6 +632,9 @@ class ApiIndexBuilder {
 
 /** Domain file path relative to the directory file. */
 export const apiDomainFile = (id) => `api/${id}.md`;
+
+/** Every file of the reference, relative to its directory. */
+export const API_REFERENCE_FILES = [API_INDEX_FILE, ...DOMAINS.map(({ id }) => apiDomainFile(id))];
 
 /**
  * Renders the API reference as `{ [relativePath]: markdown }`: the directory

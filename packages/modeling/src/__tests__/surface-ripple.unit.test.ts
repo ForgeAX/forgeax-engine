@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { type NurbsSurface, nurbs } from '../nurbs';
-import { checkSurfaceQuality, curveFairness, isoparm } from '../surface-quality';
+import { checkSurfaceQuality, curveFairness, isoparm } from '../surface-analysis';
 
 const S = (n: number) => Array.from({ length: n + 1 }, (_, i) => i / n);
 

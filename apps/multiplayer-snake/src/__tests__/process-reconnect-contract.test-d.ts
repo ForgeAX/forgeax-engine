@@ -6,7 +6,7 @@ import type {
   SessionId,
 } from '@forgeax/engine-net';
 import { netPlugin } from '@forgeax/engine-net';
-import { createWebSocketConnector } from '@forgeax/engine-net-websocket/node';
+import { createWebSocketConnector } from '@forgeax/engine-net/websocket/node';
 import { expectTypeOf } from 'vitest';
 
 const connector = createWebSocketConnector('ws://127.0.0.1:8787');

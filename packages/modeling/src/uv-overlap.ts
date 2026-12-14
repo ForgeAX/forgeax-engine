@@ -1,4 +1,4 @@
-import { rustMeshUvOverlapPairs } from '@forgeax/modeling-kernel';
+import { rustMeshUvOverlapPairs } from '@forgeax/modeling-kernel/poly';
 import type { CornerChannelName, EditMesh } from './mesh';
 import {
   kernelErrorToModelingError,

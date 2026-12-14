@@ -166,12 +166,9 @@ function measureDepthAttachment(
         stencilStoreOp?: string;
       }
     | undefined,
-  viewId: string | undefined,
-  resolveTexture: (viewId: string | undefined) => TapeTextureInfo | undefined,
+  dTex: TapeTextureInfo | undefined,
 ) {
-  if (!ds) return 0;
-  const dTex = resolveTexture(viewId);
-  if (!dTex) return 0;
+  if (!ds || !dTex) return 0;
   const sizeBytes = dTex.width * dTex.height * bytesPerSample(dTex.format) * dTex.sampleCount;
   return (
     (ds.depthLoadOp === 'load' ? sizeBytes : 0) + (ds.depthStoreOp === 'store' ? sizeBytes : 0)
@@ -186,6 +183,7 @@ function summarizeTapeBandwidth(tape: Tape) {
     label: string;
     colorStoreOps: string[];
     hasResolve: boolean;
+    depthFormat: string | undefined;
     depthStoreOp: string | undefined;
     stencilStoreOp: string | undefined;
   }[] = [];
@@ -209,17 +207,14 @@ function summarizeTapeBandwidth(tape: Tape) {
       (event.colorAttachmentResolveTargetHandleIds as readonly (string | undefined)[]) ?? [],
       resolveTexture,
     );
+    const depthTexture = resolveTexture(event.depthStencilViewHandleId as string | undefined);
     logicalAttachmentBytes +=
-      color.bytes +
-      measureDepthAttachment(
-        desc.depthStencilAttachment,
-        event.depthStencilAttachmentViewHandleId as string | undefined,
-        resolveTexture,
-      );
+      color.bytes + measureDepthAttachment(desc.depthStencilAttachment, depthTexture);
     passDetails.push({
       label: desc.label ?? '',
       colorStoreOps: color.colorStoreOps,
       hasResolve: color.hasResolve,
+      depthFormat: depthTexture?.format,
       depthStoreOp: desc.depthStencilAttachment?.depthStoreOp,
       stencilStoreOp: desc.depthStencilAttachment?.stencilStoreOp,
     });
@@ -570,8 +565,14 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
 
     // Topology & bandwidth proof on real display frames (no observation readback)
     expect(direct1x.bandwidth.rasterPasses).toBe(1);
-    expect(direct1x.bandwidth.passDetails[0]?.depthStoreOp).toBe('discard');
-    expect(direct1x.bandwidth.passDetails[0]?.stencilStoreOp).toBe('discard');
+    for (const direct of [direct1x, direct4x]) {
+      const pass = direct.bandwidth.passDetails[0];
+      expect(pass?.depthFormat).toMatch(/^depth/);
+      expect(pass?.depthStoreOp).toBe('discard');
+      expect(pass?.stencilStoreOp).toBe(
+        pass?.depthFormat?.endsWith('-stencil8') ? 'discard' : undefined,
+      );
+    }
     expect(direct1x.bandwidth.logicalAttachmentBytes).toBeLessThan(
       hdrNoPrepass.bandwidth.logicalAttachmentBytes,
     );
@@ -582,8 +583,6 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
     expect(direct4x.bandwidth.rasterPasses).toBe(1);
     expect(direct4x.bandwidth.passDetails[0]?.colorStoreOps).toEqual(['discard']);
     expect(direct4x.bandwidth.passDetails[0]?.hasResolve).toBe(true);
-    expect(direct4x.bandwidth.passDetails[0]?.depthStoreOp).toBe('discard');
-    expect(direct4x.bandwidth.passDetails[0]?.stencilStoreOp).toBe('discard');
     // 4x MSAA discard+resolve writes only the 1x swapchain!
     expect(direct4x.bandwidth.logicalAttachmentBytes).toBe(
       direct1x.bandwidth.logicalAttachmentBytes,
@@ -731,9 +730,14 @@ describe('Forward directOutput real browser verification (WebGL2 & WebGPU)', () 
           for (let i = 0; i < 2; i++) {
             world.update(1 / 60).unwrap();
             propagateTransforms(world).unwrap();
-            const coldOptions = coldFrame ? { preparationCompleted: initialization } : undefined;
+            // A mode's first frame is the first use of that profile's pipelines; on a
+            // software adapter they compile inside its GPU completion (CI #6069).
+            const firstOfMode = i === 0 ? { stageTimeoutMs: 45_000 } : undefined;
+            const options = coldFrame
+              ? { ...firstOfMode, preparationCompleted: initialization }
+              : firstOfMode;
             coldFrame = false;
-            await drawReadyFrame(renderer, { source: lease }, undefined, coldOptions);
+            await drawReadyFrame(renderer, { source: lease }, undefined, options);
           }
           world.update(1 / 60).unwrap();
           propagateTransforms(world).unwrap();

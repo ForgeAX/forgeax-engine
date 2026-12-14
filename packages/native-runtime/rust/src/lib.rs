@@ -17,6 +17,8 @@ pub mod events;
 pub mod ext_registry;
 pub mod handle_table;
 pub mod io_vfs;
+#[cfg(feature = "physics")]
+pub mod physics;
 pub mod registry;
 pub mod audio_aaudio;
 pub mod audio_spatial;

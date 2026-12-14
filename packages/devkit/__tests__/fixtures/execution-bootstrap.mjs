@@ -7,7 +7,7 @@ import {
   definePackageId,
   projectScriptablePackSceneComponents,
 } from '@forgeax/engine/pack/source';
-import { pick, pickTriangle } from '@forgeax/engine/picking';
+import { pick, pickTriangle } from '@forgeax/engine/runtime/picking';
 import { createToolApiPlugin, inspectPluginFiber, startPluginAsset } from '@forgeax/engine/plugin';
 import {
   ANTIALIAS_NONE,

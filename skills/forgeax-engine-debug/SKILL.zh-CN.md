@@ -309,7 +309,7 @@ sharedshader134OOM 比 parentheap/stepshaderlimit，variant/worker 前看 shared
 
 nativefixture 先 actualdevicerequest/replaysubmission，sharedRenderer/device 但 World/asset 独立、constrained/publication/falsifier 保，redundantwork 负 control。registry 不绑多 World；AlphaHash 冷 livehost 保仅 batchreplay、aggregate 每 texel；Furnaceready 属当前 receipt，multiviewGI staging 复用每 frame/ownreadback 保。Dawnpassgroup 但 jobcancel 分 cleanup，completeemittedroster child 可成本、job 仍 fail，4lanecleanupheadroom 不能延 job。newfile 最大 fallback 可能 strand、onlycompletecost、skip overhead/缺 resultforecast 保。serialDawn Mesa8worker 按 heavy、Browser 并发各4，singleVitest/admission 保。nightlysharedshader 单独4GiBheap（2GiB 装 fullreflection 可爆），不是 Dawnshard。BevySkyboxDawn 过无 Chrome 修 fleet 共 install，realWebGL2保。guideformscrollwidth 先 nativeclient/outerrect，保留 ancestorextent/externalgeometry/fullinput，[UI](../../packages/ui-blitz/README.md#ownership-and-observable-behavior)。
 
-Linuxsoftware pnpm ci:graphics setup/[isolated](../../scripts/ci/README.md)。RustGPUcrash 保留 failedprocess，用 workflowserialentry 同 upstream/fulltarget/rayquery，SIGSEGV 非 transport/pass。官方 pinnedarchive 镜像移动后保留 bytes/hasherror，不绕。基础 init/ordinary 不需 Dawn，pnpmtest 仍 DevKitbrowser，Dawnoptin。冻结安装提供 `pnpm test:dawn` 使用的上游预编译 Dawn。游戏中的 Node GPU 工具按[提供者契约](../../packages/dawn-node/README.md)安装。缺少 GPU 证据要保留失败，Ray Query 仍由 native wgpu 验证。
+Linuxsoftware pnpm ci:graphics setup/[isolated](../../scripts/ci/README.md)。RustGPUcrash 保留 failedprocess，用 workflowserialentry 同 upstream/fulltarget/rayquery，SIGSEGV 非 transport/pass。官方 pinnedarchive 镜像移动后保留 bytes/hasherror，不绕。基础 init/ordinary 不需 Dawn，pnpmtest 仍 DevKitbrowser，Dawnoptin。冻结安装提供 `pnpm test:dawn` 使用的上游预编译 Dawn。游戏中的 Node GPU 工具直接安装可选开发依赖 `upstream-webgpu@npm:webgpu@0.6.2`（见 [`packages/rhi-debug/README.md`](../../packages/rhi-debug/README.md)）。缺少 GPU 证据要保留失败，Ray Query 仍由 native wgpu 验证。
 
 WindowsBrowser/Dawn 走 Nodesuite，full roster/deadline/directenv，无 POSIXassignment/managerupgrade。smokeroster 或 exit0无 receipt 看[Windows shell](../../scripts/ci/README.md)，canonicalframe/assert 保，zero 非 qual。multiprojectexcludeglob forwardslash 传 resolvedproject，run-vitest-projects Node 真实 regression 普通需 run/排除必须不 run，DevKitleasednative 保。WindowsNightly CMakegenerator（VisualStudio182026）非 MSVCcompilepass，DXCLLVMcoldlimit 先 workercap；coldbudget/contentkeyoutputcache 归 guide，不 cacheCMaketree。
 
@@ -343,7 +343,7 @@ declared-standard-material.integration.test.ts 的 clearcoat publication timeout
 
 配对 View 安装缺少 `@forgeax/engine-modeling` 时，先准备 Engine 固定的 `packages/modeling`，再执行 pnpm install，保留准备过程的 checkout 凭据。GPU 纹理预览缺少稳定版 Chrome 时，首次启动和冷重开都采用维护的浏览器 channel 或显式 executable，保留沙箱、像素及生命周期检查。
 
-配对发布先验收并合并 View，再更新 Engine gitlink；Engine 要求维护分支祖先关系。完整成功的 View cohort 可保留原 build 和四个 Browser 执行；部分完成的 cohort 需要新 artifacts。晋升 main 必须使用与验收完全相同的 PR tree。合并后查询不到 PR 时，追查 source、branch 和 commit 关联，不能用旧绿灯掩盖更新的失败或未完成验收。
+配对发布先验收并合并 View，再更新 Engine gitlink；Engine 要求维护分支祖先关系。完整成功的 View cohort 可保留原 build 和四个 Browser 执行；部分完成的 cohort 需要新 artifacts。晋升 main 必须使用与验收完全相同的 PR tree。管理员合并前运行 `pnpm ci:merge-candidate check --pr <number>`，仅在 `exact` 时合并；`drifted` 表示 main 已前移，先把 main 合入分支并让 CI 验收新 head；合并后用 `verify --pr <number>` 确认 `verified`，见[merge candidate](../../scripts/ci/README.md#merge-candidate)。合并后查询不到 PR 时，追查 source、branch 和 commit 关联，不能用旧绿灯掩盖更新的失败或未完成验收。
 
 ## CI 诊断与迭代
 
@@ -526,7 +526,7 @@ compact manifest failure 查 v4 source fragment/resolved receipt fact；相同 n
 ## 症状索引
 | 症状 | 可能原因 | 参考 |
 |:--|:--|:--|
-| Linux/CI 无可用 GPU，需要 CPU profiling；requestAdapter() 为 null 或只有 software adapter | 没有可用 GPU；software WebGPU 会把 CPU 测量消耗在模拟上。 | [WebGPU stub](../forgeax-engine-rhi/SKILL.zh-CN.md#webgpu-stub-cpu-diagnostics-without-gpu-work) |
+| Linux/CI 无可用 GPU，需要 CPU profiling；requestAdapter() 为 null 或只有 software adapter | 没有可用 GPU；software WebGPU 会把 CPU 测量消耗在模拟上。 | [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
 | 纹理 demo 为白方块，缺纹理/光照渐变 | texture paramValues 保留 unresolved GUID string，未转换 Handle。 | White textures |
 | spawn-data-unknown-field 或实体不可见/灰色 | data 字段拼错或已过期，例如 MeshRenderer.material 应为 materials。 | Spawn fields |
 | 注册 MaterialAsset 报 shader not registered | pack.json shader identifier 过期。 | Shader identifiers |

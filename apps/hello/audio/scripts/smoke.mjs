@@ -43,7 +43,7 @@ console.error = (...args) => {
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   originalConsoleError(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
@@ -136,7 +136,7 @@ const { Transform } = await import('@forgeax/engine-scene');
 
 const audioPkg = await import('@forgeax/engine-audio');
 const { AUDIO_ENGINE_RESOURCE_KEY, audioPlugin } = audioPkg;
-const { webAudioPlugin } = await import('@forgeax/engine-audio-webaudio');
+const { webAudioPlugin } = await import('@forgeax/engine-audio/webaudio');
 
 const here = dirname(fileURLToPath(import.meta.url));
 const MANIFEST_PATH = resolve(here, '..', 'dist', 'shaders', 'manifest.json');

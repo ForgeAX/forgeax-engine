@@ -1,5 +1,5 @@
 import type { MeshAsset, Result } from '@forgeax/engine-types';
-import { rustMeshEdgeKinds } from '@forgeax/modeling-kernel';
+import { rustMeshEdgeKinds } from '@forgeax/modeling-kernel/poly';
 import { flagSharpness } from './crease';
 import { cos } from './dmath';
 import type { ModelingError } from './errors';

@@ -4,7 +4,7 @@ import {
   type RustFxemRemeshFlow,
   type RustFxemRemeshParams,
   rustFxemRemeshJob,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { fullOpErrorToModelingError } from '../bevel';
 import type { ModelingError } from '../errors';
 import type { Tuple3 } from '../geom';

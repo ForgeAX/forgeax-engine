@@ -36,6 +36,7 @@ import {
 import {
   encodeFallbackDepthDraws,
   FALLBACK_DEPTH_UBO_FLOATS,
+  forEachUnexcludedQueueRange,
   type KernelStandardGraphTopology,
   type PreparedFallbackDepthBatch,
   prepareFallbackDepthDraws,
@@ -681,6 +682,38 @@ function emitShadowCasterRange(
   });
 }
 
+function emitShadowCasterRangeExcludingCustom(
+  pass: KernelGraphRasterEncoder,
+  frame: KernelStandardPipelineFrame,
+  cullId: CullId,
+  rangeMin: number,
+  rangeMax: number,
+  viewOffset: number,
+  viewLength: number,
+  overrideShader: ShaderProgramId,
+  extraDrawFlags = 0,
+): void {
+  if (overrideShader === 0 || rangeMin > rangeMax) return;
+  forEachUnexcludedQueueRange(
+    rangeMin,
+    rangeMax,
+    frame.customShadowQueues,
+    (entry) => (entry as KernelStandardPipelineFrame['customShadowQueues'][number]).shaderId !== 0,
+    (qMin, qMax) => {
+      emitShadowCasterRange(
+        pass,
+        cullId,
+        qMin,
+        qMax,
+        viewOffset,
+        viewLength,
+        overrideShader,
+        extraDrawFlags,
+      );
+    },
+  );
+}
+
 function encode4BglSkinnedShadowCasters(
   pass: KernelGraphRasterEncoder,
   frame: KernelStandardPipelineFrame,
@@ -698,13 +731,58 @@ function encode4BglSkinnedShadowCasters(
     : (frame.shaders.skinnedShadowOpaque ?? skinMasked);
   const skinOpaque = frame.hasShadowClipping ? skinMasked : skinOpaqueBase;
   if (frame.unfoggedOpaque === true) {
-    emitShadowCasterRange(pass, cullId, 2451, 2467, viewOffset, viewLength, skinOpaque);
-    emitShadowCasterRange(pass, cullId, 2468, 2468, viewOffset, viewLength, skinMasked);
-    emitShadowCasterRange(pass, cullId, 2469, 2488, viewOffset, viewLength, skinOpaque);
+    emitShadowCasterRangeExcludingCustom(
+      pass,
+      frame,
+      cullId,
+      2451,
+      2467,
+      viewOffset,
+      viewLength,
+      skinOpaque,
+    );
+    emitShadowCasterRangeExcludingCustom(
+      pass,
+      frame,
+      cullId,
+      2468,
+      2468,
+      viewOffset,
+      viewLength,
+      skinMasked,
+    );
+    emitShadowCasterRangeExcludingCustom(
+      pass,
+      frame,
+      cullId,
+      2469,
+      2488,
+      viewOffset,
+      viewLength,
+      skinOpaque,
+    );
   } else {
-    emitShadowCasterRange(pass, cullId, 2451, 2488, viewOffset, viewLength, skinOpaque);
+    emitShadowCasterRangeExcludingCustom(
+      pass,
+      frame,
+      cullId,
+      2451,
+      2488,
+      viewOffset,
+      viewLength,
+      skinOpaque,
+    );
   }
-  emitShadowCasterRange(pass, cullId, 2489, 2490, viewOffset, viewLength, skinMasked);
+  emitShadowCasterRangeExcludingCustom(
+    pass,
+    frame,
+    cullId,
+    2489,
+    2490,
+    viewOffset,
+    viewLength,
+    skinMasked,
+  );
 }
 
 function encode4BglCustomShadowCasters(
@@ -757,8 +835,9 @@ function encode4BglLayerShadowCasters(
   // Preserve Wave A masked shadow queues `2346..2347`, `2450`, and `2489..2490`,
   // plus unfogged masked queues (`2344` rigid, `2468` skinned) when `unfoggedOpaque` is active.
   if (frame.unfoggedOpaque === true) {
-    emitShadowCasterRange(
+    emitShadowCasterRangeExcludingCustom(
       pass,
+      frame,
       cullId,
       0,
       2343,
@@ -767,8 +846,9 @@ function encode4BglLayerShadowCasters(
       opaqueShader,
       extraDrawFlags,
     );
-    emitShadowCasterRange(
+    emitShadowCasterRangeExcludingCustom(
       pass,
+      frame,
       cullId,
       2344,
       2344,
@@ -777,8 +857,9 @@ function encode4BglLayerShadowCasters(
       maskedShader,
       extraDrawFlags,
     );
-    emitShadowCasterRange(
+    emitShadowCasterRangeExcludingCustom(
       pass,
+      frame,
       cullId,
       2345,
       2345,
@@ -788,8 +869,9 @@ function encode4BglLayerShadowCasters(
       extraDrawFlags,
     );
   } else {
-    emitShadowCasterRange(
+    emitShadowCasterRangeExcludingCustom(
       pass,
+      frame,
       cullId,
       0,
       2345,
@@ -799,8 +881,9 @@ function encode4BglLayerShadowCasters(
       extraDrawFlags,
     );
   }
-  emitShadowCasterRange(
+  emitShadowCasterRangeExcludingCustom(
     pass,
+    frame,
     cullId,
     2346,
     2347,
@@ -809,8 +892,9 @@ function encode4BglLayerShadowCasters(
     maskedShader,
     extraDrawFlags,
   );
-  emitShadowCasterRange(
+  emitShadowCasterRangeExcludingCustom(
     pass,
+    frame,
     cullId,
     2348,
     2449,
@@ -819,8 +903,9 @@ function encode4BglLayerShadowCasters(
     opaqueShader,
     extraDrawFlags,
   );
-  emitShadowCasterRange(
+  emitShadowCasterRangeExcludingCustom(
     pass,
+    frame,
     cullId,
     2450,
     2450,

@@ -54,7 +54,7 @@ const FLOOR_QUAT_W = Math.cos(-Math.PI / 4);
 
 /**
  * Spawn the level geometry and return all created entities so main.ts can mark
- * them state-scoped (despawnOnExit). The first entity is the visible ground; the
+ * them owned by the current Play run. The first entity is the visible ground; the
  * rest are the four invisible boundary walls.
  */
 export function spawnLevel(world: World): EntityHandle[] {

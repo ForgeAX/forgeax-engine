@@ -119,9 +119,8 @@ export interface MeshMaterialBindingResidency {
 
 /** Public read-only observation of the bindings used by the last frame. */
 export interface MeshMaterialBindingObservation {
-  /** Stable source lifetime identity for inspection and asynchronous feedback. */
   readonly waterFoamInputs?: readonly (
-    | import('./water/foam-inspection').WaterFoamDrawInspection
+    | { readonly inputs: { readonly sourceGeneration: number } }
     | undefined
   )[];
   readonly worldId: number;
@@ -204,9 +203,6 @@ export function projectMeshMaterialBindingObservation(
     return capturedResidencies.has(value) ? value : captureResidency(value, false);
   });
   return {
-    ...(input.waterFoamInputs === undefined
-      ? {}
-      : { waterFoamInputs: Object.freeze([...input.waterFoamInputs]) }),
     worldId: input.worldId,
     ...(input.worldIdentity === undefined ? {} : { worldIdentity: input.worldIdentity }),
     entityKey: input.entityKey,

@@ -1,6 +1,9 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
+import { Camera, MeshFilter, MeshRenderer, TONEMAP_NONE } from '@forgeax/engine-render';
+import { Transform } from '@forgeax/engine-scene';
+import type { AssetHandle, TextureGeneratorAsset } from '@forgeax/engine-types';
 import {
   createTextureViewMaterial,
   describeTextureView,
@@ -8,10 +11,7 @@ import {
   type TextureViewOptions,
   textureViewSource,
   validateTextureViewOptions,
-} from '@forgeax/engine-preview';
-import { Camera, MeshFilter, MeshRenderer, TONEMAP_NONE } from '@forgeax/engine-render';
-import { Transform } from '@forgeax/engine-scene';
-import type { AssetHandle, TextureGeneratorAsset } from '@forgeax/engine-types';
+} from './texture-view.js';
 
 function required<T>(value: T | undefined, expected: string): T {
   if (value === undefined) throw new Error(expected);

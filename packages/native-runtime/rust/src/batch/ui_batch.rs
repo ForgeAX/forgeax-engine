@@ -157,9 +157,7 @@ where
             UI_OP_SET_CANVAS_LAYER_PROMOTED => {
                 let id = cur.read_u64()?;
                 let promoted = cur.read_bool()?;
-                if promoted {
-                    canvas_revisions.remove(&id);
-                }
+                canvas_revisions.remove(&id);
                 doc.set_canvas_layer_promoted(id, promoted)?;
             }
             UI_OP_SET_CANVAS_TEXTURE => {

@@ -1,7 +1,7 @@
-import { RhiError } from '@forgeax/engine-rhi';
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { commands } from 'vitest/browser';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { verifyMultiCamera } from './multi-camera.fixture';
 import { gbufferReplayIdentity, renderValue } from './standard-gbuffer-replay.fixture';

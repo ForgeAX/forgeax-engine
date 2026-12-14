@@ -11,6 +11,7 @@ export class MaterialUseIndex {
   private readonly byEntity = new Map<EntityHandle, number[]>();
   private readonly useCounts = new Map<number, number>();
   private readonly firstSlotUsers = new Map<number, Set<EntityHandle>>();
+  private readonly anySlotUsers = new Map<number, Set<EntityHandle>>();
 
   /** Record the material slots of a rendered entity. Unchanged slots allocate nothing. */
   set(entity: EntityHandle, materials: ArrayLike<unknown>): void {
@@ -23,7 +24,15 @@ export class MaterialUseIndex {
     for (let i = 0; i < materials.length; i++) {
       const key = slotKey(materials[i]);
       slots[i] = key;
-      if (key > 0) this.useCounts.set(key, (this.useCounts.get(key) ?? 0) + 1);
+      if (key > 0) {
+        this.useCounts.set(key, (this.useCounts.get(key) ?? 0) + 1);
+        let anyUsers = this.anySlotUsers.get(key);
+        if (anyUsers === undefined) {
+          anyUsers = new Set();
+          this.anySlotUsers.set(key, anyUsers);
+        }
+        anyUsers.add(entity);
+      }
     }
     const first = slots[0];
     if (first !== undefined && first > 0) {
@@ -49,6 +58,7 @@ export class MaterialUseIndex {
     this.byEntity.clear();
     this.useCounts.clear();
     this.firstSlotUsers.clear();
+    this.anySlotUsers.clear();
   }
 
   /** Distinct materials used by at least one rendered entity, in order of first use. */
@@ -65,6 +75,11 @@ export class MaterialUseIndex {
     return this.firstSlotUsers.get(material) ?? NO_ENTITIES;
   }
 
+  /** Rendered entities using `material` in any slot (O(1) lookup for O(K) asset replacement). */
+  usersOfAnySlot(material: number): ReadonlySet<EntityHandle> {
+    return this.anySlotUsers.get(material) ?? NO_ENTITIES;
+  }
+
   /** Every entity with recorded slots. */
   entities(): IterableIterator<EntityHandle> {
     return this.byEntity.keys();
@@ -76,6 +91,11 @@ export class MaterialUseIndex {
       const count = (this.useCounts.get(key) ?? 0) - 1;
       if (count > 0) this.useCounts.set(key, count);
       else this.useCounts.delete(key);
+      const anyUsers = this.anySlotUsers.get(key);
+      if (anyUsers !== undefined) {
+        anyUsers.delete(entity);
+        if (anyUsers.size === 0) this.anySlotUsers.delete(key);
+      }
     }
     const first = slots[0];
     if (first === undefined || first <= 0) return;

@@ -59,10 +59,10 @@ const STATIC_FORBIDDEN_PATTERNS = [
   'RenderFeatureGraphBufferRegistry',
   'RenderFeatureGpuWorkResolver',
   'format: string',
-  '@forgeax/engine-audio-webaudio',
+  '@forgeax/engine-audio/webaudio',
   '@forgeax/engine-input',
   '@forgeax/engine-plugin',
-  '@forgeax/engine-debug-draw',
+  '@forgeax/engine-render/debug-draw',
   '@forgeax/engine-rhi-debug/webgpu-adapter',
   '@forgeax/engine-rhi-debug/null-adapter',
   'expect(true).toBe(true)',
@@ -71,8 +71,8 @@ const STATIC_FORBIDDEN_PATTERNS = [
 ];
 
 const HOST_BACKEND_PACKAGES = new Set([
-  '@forgeax/engine-audio-webaudio',
-  '@forgeax/engine-debug-draw',
+  '@forgeax/engine-audio/webaudio',
+  '@forgeax/engine-render/debug-draw',
   '@forgeax/engine-input',
   '@forgeax/engine-plugin',
   '@forgeax/engine-rhi-debug/null-adapter',

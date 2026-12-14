@@ -1,8 +1,8 @@
 // biome-ignore-all lint/style/noNonNullAssertion: fixed-size fixtures indexed under noUncheckedIndexedAccess
 import { describe, expect, it } from 'vitest';
 import { branchPCurvePoint, intersectSurfaces } from '../../intersect';
+import type { SsiFace, SsiResult } from '../../ssi';
 import { intersectFaces } from '../../ssi';
-import type { SsiFace, SsiResult } from '../../ssi/types';
 import { surfacePoint } from '../../surfaces';
 import type { Surface } from '../../types';
 import { tube } from './freeform';

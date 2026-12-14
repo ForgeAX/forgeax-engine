@@ -428,4 +428,63 @@ describe('BlitzDocument.collect gating', () => {
     compositorActive = false;
     expect(ui.isCompositorActive?.()).toBe(false);
   });
+
+  it('caches paint_backend and is_compositor_active across steady syncPromotedCanvases frames and refreshes on setCompositorEnabled', async () => {
+    const ui = await create('<canvas id="zc2" width="64" height="64"></canvas>');
+    const dom = realmOf(ui.document);
+    const canvas = required(ui.document.getElementById('zc2')) as unknown as UiElement;
+
+    let compositorActive = true;
+    const paintBackendSpy = vi.fn(() => 'vello_gpu');
+    const compositorActiveSpy = vi.fn(() => compositorActive);
+    const setCompositorEnabledSpy = vi.fn((enabled: boolean) => {
+      compositorActive = enabled;
+    });
+    const rectSpy = vi.fn(() => new Float64Array([0, 0, 64, 64, 0, 320, 240]));
+    const coreAny = dom.core as unknown as {
+      paint_backend?: () => string;
+      is_compositor_active?: () => boolean;
+      set_compositor_enabled?: (enabled: boolean) => void;
+      set_canvas_layer_promoted?: (id: bigint, promoted: boolean) => void;
+      set_canvas_texture?: (id: bigint, texture: number, width: number, height: number) => void;
+      element_layer_rect?: (id: bigint) => Float64Array;
+      batch_geometry?: ((ids: BigUint64Array) => Float64Array) | undefined;
+    };
+    coreAny.batch_geometry = undefined;
+    coreAny.paint_backend = paintBackendSpy;
+    coreAny.is_compositor_active = compositorActiveSpy;
+    coreAny.set_compositor_enabled = setCompositorEnabledSpy;
+    coreAny.set_canvas_layer_promoted = vi.fn();
+    coreAny.set_canvas_texture = vi.fn();
+    coreAny.element_layer_rect = rectSpy;
+
+    const uploadToKernel = vi.fn(() => 1);
+    Object.defineProperty(canvas, 'nativeCanvasHandle', {
+      configurable: true,
+      get: () => ({ width: 64, height: 64, uploadToKernel }),
+    });
+    dom.registerCanvas(canvas);
+
+    const alloc = vi.fn(() => 7);
+    const destroy = vi.fn();
+
+    // First sync populates capability cache (1 call each, not 2+).
+    expect(ui.syncPromotedCanvases({}, alloc, destroy)[0]?.compositedInNativeUi).toBe(true);
+    expect(paintBackendSpy).toHaveBeenCalledTimes(1);
+    expect(compositorActiveSpy).toHaveBeenCalledTimes(1);
+
+    // 10 steady frames perform ZERO additional paint_backend / is_compositor_active / rect queries.
+    for (let f = 0; f < 10; f++) {
+      expect(ui.syncPromotedCanvases({}, alloc, destroy)[0]?.compositedInNativeUi).toBe(true);
+    }
+    expect(paintBackendSpy).toHaveBeenCalledTimes(1);
+    expect(compositorActiveSpy).toHaveBeenCalledTimes(1);
+    expect(rectSpy).toHaveBeenCalledTimes(1);
+
+    // Toggling compositor invalidates the capability cache so the next sync observes the change.
+    ui.setCompositorEnabled?.(false);
+    expect(ui.syncPromotedCanvases({}, alloc, destroy)[0]?.compositedInNativeUi).toBeUndefined();
+    expect(paintBackendSpy).toHaveBeenCalledTimes(1);
+    expect(compositorActiveSpy).toHaveBeenCalledTimes(2);
+  });
 });

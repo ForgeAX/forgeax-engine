@@ -156,7 +156,7 @@ register(launch);`,
     name: 'forgeax:wechat-package',
     enforce: 'pre',
     resolveId(id, importer) {
-      if (id === '@forgeax/engine-wgpu-wasm') return WECHAT_WGPU_MODULE;
+      if (id === '@forgeax/engine-render-wasm') return WECHAT_WGPU_MODULE;
       if (importer?.startsWith(native) && id.startsWith('@noble/hashes/'))
         return wgpuRequire?.resolve(id) ?? null;
       return null;
@@ -186,7 +186,9 @@ export async function ensureReady() { await bindings.nativeWgpuReady(); return b
         resolve(facts.root, 'package.json'),
       );
       // Engine native owners may be nested dependencies of the selected umbrella.
-      const wgpuRoot = dirname(await packageManifest('@forgeax/engine-wgpu-wasm', engineManifest));
+      const wgpuRoot = dirname(
+        await packageManifest('@forgeax/engine-render-wasm', engineManifest),
+      );
       const payloads = await Promise.all(
         nativeWasmPackages(physics).map(async (part) => ({
           ...part,
@@ -329,26 +331,40 @@ function observeProgress(event) {
   ]);
 }
 
-/** Count deployed bytes, including the completed distribution manifest. */
+/**
+ * Count deployed bytes, including the completed distribution manifest. A package over
+ * a limit names its largest directories, two levels deep, so the owner of the excess
+ * is visible without unpacking the build.
+ */
 export async function verifyWechatPackageBudget(outDir: string): Promise<void> {
   let total = 0;
   let main = 0;
+  const groups = new Map<string, number>();
   async function count(directory: string): Promise<void> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const path = resolve(directory, entry.name);
       if (entry.isDirectory()) await count(path);
       else {
         const bytes = (await stat(path)).size;
+        const segments = relative(outDir, path).split(sep);
         total += bytes;
-        if (relative(outDir, path).split(sep)[0] !== 'payload') main += bytes;
+        if (segments[0] !== 'payload') main += bytes;
+        const group = segments.slice(0, Math.min(2, segments.length - 1)).join('/') || '.';
+        groups.set(group, (groups.get(group) ?? 0) + bytes);
       }
     }
   }
   await count(outDir);
-  if (main > 4 * 1024 * 1024 || total > 20 * 1024 * 1024)
+  if (main > 4 * 1024 * 1024 || total > 20 * 1024 * 1024) {
+    const largest = [...groups]
+      .sort((left, right) => right[1] - left[1])
+      .slice(0, 4)
+      .map(([group, bytes]) => `${group} ${bytes}`)
+      .join(', ');
     throw new Error(
-      `WeChat package exceeds deployment limits: main ${main}/4194304 bytes, total ${total}/20971520 bytes`,
+      `WeChat package exceeds deployment limits: main ${main}/4194304 bytes, total ${total}/20971520 bytes; largest: ${largest}`,
     );
+  }
 }
 
 export function wechatHostSource(
@@ -544,7 +560,7 @@ async function boot(identity, reload) {
     value(await graphics.initialization); if (closed || generation !== identity) return;
     advance('scene');
     const module = await import('./wechat-game.ts'); if (closed || generation !== identity) return;
-    gameLoading = module.activate({ app, graphics, ui, canvas, gameProjection, saves, files, generation: identity, signal: lifetime.signal, active: () => !closed && generation === identity });
+    gameLoading = module.activate({ app, graphics, ui, canvas, virtualControls: gameInput.virtualControls, gameProjection, saves, files, generation: identity, signal: lifetime.signal, active: () => !closed && generation === identity });
     game = await gameLoading;
     if (closed || generation !== identity) { await game.dispose(); return; }
     if (appStartupErrors.length > 0) throw appStartupErrors[0];

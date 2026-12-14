@@ -1,3 +1,4 @@
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Automatic synchronization of ECS `Terrain` heightfield entities onto `KernelSceneSource`
 // using GPU-baked `rgba16float` `2d-array` layer textures (`KernelTerrainLayerBaker`) aligned
 // with `@forgeax/engine-shader` `terrain-surface.wgsl`, `terrain-detail-surface.wgsl`, and
@@ -63,36 +64,9 @@ const DEFAULT_LAYER_PALETTE: readonly (readonly [number, number, number])[] = [
   [0.72, 0.72, 0.74],
 ];
 
-const TERRAIN_BAKED_BINDINGS_WGSL = /* wgsl */ `@group(1) @binding(7) var terrainColorLayers: texture_2d_array<f32>;
-@group(1) @binding(8) var terrainNormalHeightLayers: texture_2d_array<f32>;
-@group(1) @binding(9) var terrainOrmLayers: texture_2d_array<f32>;
-@group(1) @binding(10) var terrainEmissionLayers: texture_2d_array<f32>;
-@group(1) @binding(11) var terrainLayerSampler: sampler;`;
+const TERRAIN_BAKED_BINDINGS_WGSL = RENDER_WGSL_ASSETS['kernel__ecs_terrain_sync/001'];
 
-const TERRAIN_LAYER_SAMPLING_WGSL = /* wgsl */ `
-struct TerrainLayerSample {
-  color: vec4<f32>,
-  normalHeight: vec4<f32>,
-  orm: vec3<f32>,
-  emission: vec3<f32>,
-};
-
-fn _trn_layer(index: i32, uv: vec2<f32>, ddx: vec2<f32>, ddy: vec2<f32>) -> TerrainLayerSample {
-  let layer = max(0, index + 1);
-  return TerrainLayerSample(
-    textureSampleGrad(terrainColorLayers, terrainLayerSampler, uv, layer, ddx, ddy),
-    textureSampleGrad(terrainNormalHeightLayers, terrainLayerSampler, uv, layer, ddx, ddy),
-    textureSampleGrad(terrainOrmLayers, terrainLayerSampler, uv, layer, ddx, ddy).xyz,
-    textureSampleGrad(terrainEmissionLayers, terrainLayerSampler, uv, layer, ddx, ddy).xyz,
-  );
-}
-
-fn _trn_authored_weights(uv: vec2<f32>) -> vec4<f32> {
-  let control_size = vec2<f32>(textureDimensions(t_albedo, 0));
-  let control_uv = (clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * (control_size - vec2<f32>(1.0)) + vec2<f32>(0.5)) / max(control_size, vec2<f32>(1.0));
-  return textureSampleLevel(t_albedo, s_albedo, control_uv, 0.0);
-}
-`;
+const TERRAIN_LAYER_SAMPLING_WGSL = RENDER_WGSL_ASSETS['kernel__ecs_terrain_sync/002'];
 
 /**
  * Builds the 4-BGL GPU-baked Terrain weights (+ optional detail map) shader aligned with

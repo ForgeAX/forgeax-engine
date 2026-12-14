@@ -14,16 +14,6 @@ import {
   VisibilityStateValue,
 } from '@forgeax/engine-render';
 import type { ViewportHitCapture } from '@forgeax/engine-render/internal';
-import type {
-  BindGroup,
-  BindGroupLayout,
-  Buffer,
-  PipelineLayout,
-  RenderPipeline,
-  RenderPipelineDescriptor,
-  RhiDevice,
-  ShaderModule,
-} from '@forgeax/engine-rhi';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import type {
   AssetHandle,
@@ -56,8 +46,8 @@ struct DrawUniform {
 
 interface CachedMeshGpuBuffers {
   readonly revision: number;
-  readonly vertexBuffer: Buffer;
-  readonly indexBuffer: Buffer | null;
+  readonly vertexBuffer: GPUBuffer;
+  readonly indexBuffer: GPUBuffer | null;
   readonly indexFormat: 'uint16' | 'uint32';
   readonly drawCount: number;
 }
@@ -181,46 +171,39 @@ export interface KernelGpuHitProxyFeeder {
   dispose(): void;
 }
 
-export function createKernelGpuHitProxyFeeder(
-  gpuDevice: GPUDevice,
-  rhiDevice: RhiDevice,
-): KernelGpuHitProxyFeeder {
-  let bgl: BindGroupLayout | undefined;
-  let pipelineLayout: PipelineLayout | undefined;
-  let basePipeline: RenderPipeline | undefined;
-  let basePipelineDescriptor: RenderPipelineDescriptor | undefined;
-  let uniformBuffer: Buffer | undefined;
-  let uniformBindGroup: BindGroup | undefined;
+export function createKernelGpuHitProxyFeeder(gpuDevice: GPUDevice): KernelGpuHitProxyFeeder {
+  let bgl: GPUBindGroupLayout | undefined;
+  let pipelineLayout: GPUPipelineLayout | undefined;
+  let basePipeline: GPURenderPipeline | undefined;
+  let basePipelineDescriptor: GPURenderPipelineDescriptor | undefined;
+  let uniformBuffer: GPUBuffer | undefined;
+  let uniformBindGroup: GPUBindGroup | undefined;
   let uniformCapacity = 0;
   const meshCache = new Map<number, CachedMeshGpuBuffers>();
   const viewProjScratch = new Float32Array(16);
   const modelScratch = new Float32Array(16);
 
-  function ensureBasePipeline(): RenderPipeline {
+  function ensureBasePipeline(): GPURenderPipeline {
     if (basePipeline !== undefined) return basePipeline;
     const module = gpuDevice.createShaderModule({
       label: 'forgeax::kernel-hit-proxy-vs',
       code: HIT_PROXY_VERTEX_WGSL,
-    }) as unknown as ShaderModule;
-    bgl = rhiDevice
-      .createBindGroupLayout({
-        label: 'forgeax::kernel-hit-proxy-bgl',
-        entries: [
-          {
-            binding: 0,
-            visibility: GPU_STAGE_VERTEX,
-            buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 },
-          },
-        ],
-      })
-      .unwrap();
-    pipelineLayout = rhiDevice
-      .createPipelineLayout({
-        label: 'forgeax::kernel-hit-proxy-layout',
-        bindGroupLayouts: [bgl],
-      })
-      .unwrap();
-    const descriptor: RenderPipelineDescriptor = {
+    });
+    bgl = gpuDevice.createBindGroupLayout({
+      label: 'forgeax::kernel-hit-proxy-bgl',
+      entries: [
+        {
+          binding: 0,
+          visibility: GPU_STAGE_VERTEX,
+          buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 },
+        },
+      ],
+    });
+    pipelineLayout = gpuDevice.createPipelineLayout({
+      label: 'forgeax::kernel-hit-proxy-layout',
+      bindGroupLayouts: [bgl],
+    });
+    const descriptor: GPURenderPipelineDescriptor = {
       label: 'forgeax::kernel-hit-proxy-source',
       layout: pipelineLayout,
       vertex: {
@@ -246,14 +229,14 @@ export function createKernelGpuHitProxyFeeder(
         depthCompare: 'greater',
       },
     };
-    basePipeline = rhiDevice.createRenderPipeline(descriptor).unwrap();
+    basePipeline = gpuDevice.createRenderPipeline(descriptor);
     basePipelineDescriptor = descriptor;
     return basePipeline;
   }
 
   function ensureUniformCapacity(drawCount: number): {
-    readonly buffer: Buffer;
-    readonly bindGroup: BindGroup;
+    readonly buffer: GPUBuffer;
+    readonly bindGroup: GPUBindGroup;
   } {
     const needed = Math.max(16, drawCount);
     if (
@@ -264,31 +247,27 @@ export function createKernelGpuHitProxyFeeder(
       return { buffer: uniformBuffer, bindGroup: uniformBindGroup };
     }
     if (uniformBuffer !== undefined) {
-      rhiDevice.destroyBuffer(uniformBuffer);
+      uniformBuffer.destroy();
     }
     let nextCap = Math.max(16, uniformCapacity * 2);
     while (nextCap < needed) nextCap *= 2;
     uniformCapacity = nextCap;
-    uniformBuffer = rhiDevice
-      .createBuffer({
-        label: 'forgeax::kernel-hit-proxy-uniforms',
-        size: uniformCapacity * UNIFORM_STRIDE_BYTES,
-        usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST,
-      })
-      .unwrap();
+    uniformBuffer = gpuDevice.createBuffer({
+      label: 'forgeax::kernel-hit-proxy-uniforms',
+      size: uniformCapacity * UNIFORM_STRIDE_BYTES,
+      usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST,
+    });
     if (bgl === undefined) ensureBasePipeline();
-    uniformBindGroup = rhiDevice
-      .createBindGroup({
-        label: 'forgeax::kernel-hit-proxy-bg',
-        layout: bgl as BindGroupLayout,
-        entries: [
-          {
-            binding: 0,
-            resource: { kind: 'buffer', value: { buffer: uniformBuffer, offset: 0, size: 64 } },
-          },
-        ],
-      })
-      .unwrap();
+    uniformBindGroup = gpuDevice.createBindGroup({
+      label: 'forgeax::kernel-hit-proxy-bg',
+      layout: bgl as GPUBindGroupLayout,
+      entries: [
+        {
+          binding: 0,
+          resource: { buffer: uniformBuffer, offset: 0, size: 64 },
+        },
+      ],
+    });
     return { buffer: uniformBuffer, bindGroup: uniformBindGroup };
   }
 
@@ -302,8 +281,8 @@ export function createKernelGpuHitProxyFeeder(
     const cached = meshCache.get(key);
     if (cached !== undefined && cached.revision === resolved.revision) return cached;
     if (cached !== undefined) {
-      rhiDevice.destroyBuffer(cached.vertexBuffer);
-      if (cached.indexBuffer !== null) rhiDevice.destroyBuffer(cached.indexBuffer);
+      cached.vertexBuffer.destroy();
+      if (cached.indexBuffer !== null) cached.indexBuffer.destroy();
       meshCache.delete(key);
     }
     const positions = resolved.mesh.attributes?.position;
@@ -324,16 +303,14 @@ export function createKernelGpuHitProxyFeeder(
     if (posFloats === undefined || posFloats.length < 3) return undefined;
     const posBytes = new Uint8Array(posFloats.buffer, posFloats.byteOffset, posFloats.byteLength);
     const alignedVertexBytes = Math.max(16, Math.ceil(posBytes.byteLength / 4) * 4);
-    const vertexBuffer = rhiDevice
-      .createBuffer({
-        label: `forgeax::kernel-hit-proxy-vb:${key}`,
-        size: alignedVertexBytes,
-        usage: GPU_BUF_VERTEX | GPU_BUF_COPY_DST,
-      })
-      .unwrap();
-    rhiDevice.queue.writeBuffer(vertexBuffer, 0, posBytes).unwrap();
+    const vertexBuffer = gpuDevice.createBuffer({
+      label: `forgeax::kernel-hit-proxy-vb:${key}`,
+      size: alignedVertexBytes,
+      usage: GPU_BUF_VERTEX | GPU_BUF_COPY_DST,
+    });
+    gpuDevice.queue.writeBuffer(vertexBuffer, 0, posBytes);
 
-    let indexBuffer: Buffer | null = null;
+    let indexBuffer: GPUBuffer | null = null;
     let indexFormat: 'uint16' | 'uint32' = 'uint16';
     let drawCount = Math.floor(posFloats.length / 3);
     const indices = resolved.mesh.indices;
@@ -349,14 +326,12 @@ export function createKernelGpuHitProxyFeeder(
               copy.set(idxRaw);
               return copy;
             })();
-      indexBuffer = rhiDevice
-        .createBuffer({
-          label: `forgeax::kernel-hit-proxy-ib:${key}`,
-          size: alignedIdxBytes,
-          usage: GPU_BUF_INDEX | GPU_BUF_COPY_DST,
-        })
-        .unwrap();
-      rhiDevice.queue.writeBuffer(indexBuffer, 0, paddedIdx).unwrap();
+      indexBuffer = gpuDevice.createBuffer({
+        label: `forgeax::kernel-hit-proxy-ib:${key}`,
+        size: alignedIdxBytes,
+        usage: GPU_BUF_INDEX | GPU_BUF_COPY_DST,
+      });
+      gpuDevice.queue.writeBuffer(indexBuffer, 0, paddedIdx);
       drawCount = indices.length;
     }
 
@@ -455,18 +430,18 @@ export function createKernelGpuHitProxyFeeder(
           });
         }
       }
-      rhiDevice.queue.writeBuffer(buffer, 0, staged).unwrap();
+      gpuDevice.queue.writeBuffer(buffer, 0, staged);
     },
     dispose() {
       if (uniformBuffer !== undefined) {
-        rhiDevice.destroyBuffer(uniformBuffer);
+        uniformBuffer.destroy();
         uniformBuffer = undefined;
       }
       uniformBindGroup = undefined;
       uniformCapacity = 0;
       for (const cached of meshCache.values()) {
-        rhiDevice.destroyBuffer(cached.vertexBuffer);
-        if (cached.indexBuffer !== null) rhiDevice.destroyBuffer(cached.indexBuffer);
+        cached.vertexBuffer.destroy();
+        if (cached.indexBuffer !== null) cached.indexBuffer.destroy();
       }
       meshCache.clear();
       bgl = undefined;

@@ -149,7 +149,7 @@ async function installDawnNavigatorGpu() {
   let create;
   let globals;
   try {
-    ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+    ({ create, globals } = await import('upstream-webgpu'));
   } catch (err) {
     fail(`dawn.node import failed: ${errorMessage(err)}`);
   }

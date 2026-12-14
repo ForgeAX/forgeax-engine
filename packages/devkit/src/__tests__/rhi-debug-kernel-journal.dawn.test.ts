@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { World } from '@forgeax/engine-ecs';
 import { Camera, perspective } from '@forgeax/engine-render';
 import { isKernelJournal } from '@forgeax/engine-render-kernel';
+import { createRawTapeProvider, RHITAPE_MIME } from '@forgeax/engine-rhi-debug/vite';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
@@ -59,12 +60,34 @@ describe.skipIf(SKIP_DAWN)('forgeax rhi on a kernel journal', () => {
       expect(isKernelJournal(journal.bytes)).toBe(true);
       lease.dispose();
 
-      const path = join(dir, 'frame.fxkj');
-      await writeFile(path, journal.bytes);
-      const summary = await runCliRhiDebugOperation('rhi.summary', { artifact: path });
+      const provider = createRawTapeProvider({ rootDir: dir });
+      const truncated = await provider.accept({
+        runId: 'truncated-journal',
+        contentType: RHITAPE_MIME,
+        bytes: journal.bytes.subarray(0, journal.bytes.byteLength - 5),
+      });
+      expect(truncated).toMatchObject({ ok: false, error: { code: 'capture-tape-invalid' } });
+
+      const uploaded = await provider.accept({
+        runId: 'webgl2-journal',
+        contentType: RHITAPE_MIME,
+        bytes: journal.bytes,
+      });
+      expect(uploaded.ok, uploaded.ok ? undefined : JSON.stringify(uploaded.error)).toBe(true);
+      if (!uploaded.ok) return;
+
+      const summary = await runCliRhiDebugOperation('rhi.summary', {
+        artifact: uploaded.value.path,
+        digest: uploaded.value.digest,
+      });
       expect(summary.ok, summary.ok ? undefined : JSON.stringify(summary.error)).toBe(true);
       if (!summary.ok) return;
       expect(JSON.stringify(summary.value)).toContain('pass');
+
+      const directPath = join(dir, 'frame.fxkj');
+      await writeFile(directPath, journal.bytes);
+      const directSummary = await runCliRhiDebugOperation('rhi.summary', { artifact: directPath });
+      expect(directSummary.ok).toBe(true);
     } finally {
       await host.renderer.dispose();
       URL.revokeObjectURL(manifestUrl);

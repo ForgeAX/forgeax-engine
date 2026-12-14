@@ -1,5 +1,10 @@
 import { defineSystem } from '@forgeax/engine/ecs';
-import { WATER_SYSTEM_RESOURCE } from '@forgeax/engine/runtime';
+import {
+  WATER_SYSTEM_RESOURCE,
+  type WaterFluidImpulse,
+  WaterQueryFlags,
+  type WaterSystem,
+} from '@forgeax/engine/water';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import {
   configureRuntimeAssetCatalog,
@@ -21,7 +26,7 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine/render';
-import { waterSceneSnapshot } from '@forgeax/engine/runtime';
+import { waterSceneSnapshot } from '@forgeax/engine/water/scene';
 import {
   sceneEntity,
   Transform,
@@ -29,7 +34,6 @@ import {
   worldResolveSceneEntity,
 } from '@forgeax/engine/scene';
 import { err, ok } from '@forgeax/engine/types';
-import { type WaterFluidImpulse, WaterQueryFlags, type WaterSystem } from '@forgeax/engine/water';
 import { createWaterCameraControls } from '../../camera-controls';
 import { dressWaterMuseum } from '../../museum-presentation';
 import { dressWaterStage, stageRuntimePanel } from '../../presentation';
@@ -37,6 +41,7 @@ import { requireDemoValue } from '../../runtime-input';
 import { arrangeWaterSettings, waterQualityControl } from '../../settings-panel';
 import { waterStageNavigation } from '../../stage-catalog';
 import { BASIN_CENTERS, BASINS, type Basin, fluidRecipe, WATER_R6_PACKAGE } from './identity';
+import { appWater } from '@forgeax/engine/water/app';
 import './style.css';
 import '../../settings-panel.css';
 
@@ -65,6 +70,7 @@ async function main() {
     await createApp(
       canvas,
       {
+        water: appWater,
         plugins: [physics3d],
         uiRoot: node('controls-panel'),
         pointerLockAllowed: () => false,

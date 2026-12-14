@@ -13,16 +13,12 @@ import {
   renderGraphCompileCount,
   renderOrderedViewBindCount,
 } from '@forgeax/engine-render/internal';
-import {
-  attachRecorder,
-  buildFrameModel,
-  decodeTape,
-  summarizeFrame,
-} from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { buildFrameModel, decodeTape, summarizeFrame } from '@forgeax/engine-rhi-debug';
 import { Transform } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import { testAssets } from './helpers/runtime-assets';

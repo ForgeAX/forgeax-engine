@@ -3,7 +3,6 @@ import { runtimeAssets } from '@forgeax/engine-assets-runtime/internal';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry } from '@forgeax/engine-geometry';
 import type { KernelSceneSource } from '@forgeax/engine-render-kernel';
-import { RhiError } from '@forgeax/engine-rhi';
 import { GlobalTransform, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import {
@@ -15,6 +14,7 @@ import {
   type MeshAsset,
   ok,
 } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { describe, expect, it, vi } from 'vitest';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import {

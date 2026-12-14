@@ -1,4 +1,3 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
 import {
   ATTRIBUTE_FORMATS,
   type AttributeFormat,
@@ -14,6 +13,7 @@ import {
   type VertexLayoutDeclaration,
 } from './layout';
 import { err, type KernelResult, ok, readKernelError } from './result';
+import type { ModelingKernelWasmExports } from './wasm-state';
 
 type ScratchInput = Int32Array | Uint8Array;
 type NumericView = ArrayBufferView & ArrayLike<number>;

@@ -658,6 +658,240 @@ describe('VTX-P0-1 item 7: EcsSceneVelocitySync split-stream Stream 0 reuse with
     expect(lastDraws.map((d) => d.renderLayers)).toEqual([0b01, 0b100]);
     velSync.dispose();
   });
+
+  it('slices mixed multi-submesh meshes using MeshAsset materialSlots defaults and never emits unmasked draws for alpha-cutout or transparent submeshes', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const baseBox = createBoxGeometry(1, 1, 1).unwrap();
+    const opaqueMat = assets.create(Materials.standard({ baseColor: [0.8, 0.8, 0.8, 1] })).unwrap();
+    const maskedTexHandle = assets
+      .create({
+        kind: 'texture',
+        shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        mips: { kind: 'none' },
+        data: new Uint8Array(16).fill(255),
+      })
+      .unwrap();
+    const maskedMat = assets
+      .create(
+        Materials.standard({
+          baseColor: [0.3, 0.6, 0.2, 1],
+          alphaCutoff: 0.5,
+          baseColorTexture: maskedTexHandle,
+        }),
+      )
+      .unwrap();
+    const transparentMat = assets
+      .create(Materials.standard({ baseColor: [1, 1, 1, 0.5], queue: 3000 }))
+      .unwrap();
+
+    const mixedMeshHandle = assets
+      .create({
+        ...baseBox,
+        submeshes: [
+          {
+            indexOffset: 0,
+            indexCount: 12,
+            vertexCount: 24,
+            topology: 'triangle-list',
+            materialSlot: 0,
+          },
+          {
+            indexOffset: 12,
+            indexCount: 12,
+            vertexCount: 24,
+            topology: 'triangle-list',
+            materialSlot: 1,
+          },
+          {
+            indexOffset: 24,
+            indexCount: 12,
+            vertexCount: 24,
+            topology: 'triangle-list',
+            materialSlot: 2,
+          },
+        ],
+        materialSlots: [
+          { slotName: 'stone', defaultMaterial: opaqueMat },
+          { slotName: 'foliage', defaultMaterial: maskedMat },
+          { slotName: 'glass', defaultMaterial: transparentMat },
+        ],
+      })
+      .unwrap();
+    const allOpaqueMeshHandle = assets
+      .create({
+        ...baseBox,
+        submeshes: [
+          {
+            indexOffset: 0,
+            indexCount: 18,
+            vertexCount: 24,
+            topology: 'triangle-list',
+            materialSlot: 0,
+          },
+          {
+            indexOffset: 18,
+            indexCount: 18,
+            vertexCount: 24,
+            topology: 'triangle-list',
+            materialSlot: 1,
+          },
+        ],
+        materialSlots: [
+          { slotName: 'stoneA', defaultMaterial: opaqueMat },
+          { slotName: 'stoneB', defaultMaterial: opaqueMat },
+        ],
+      })
+      .unwrap();
+
+    // Sponza-like entity: MeshRenderer.materials is empty, relying on MeshAsset.materialSlots defaults.
+    world
+      .spawn(
+        { component: Transform, data: { pos: new Float32Array([0, 0, 0]) } },
+        { component: MeshFilter, data: { assetHandle: mixedMeshHandle } },
+        { component: MeshRenderer, data: { materials: [] } },
+      )
+      .unwrap();
+    world
+      .spawn(
+        { component: Transform, data: { pos: new Float32Array([2, 0, 0]) } },
+        { component: MeshFilter, data: { assetHandle: allOpaqueMeshHandle } },
+        { component: MeshRenderer, data: { materials: [] } },
+      )
+      .unwrap();
+
+    let lastDraws: readonly SceneVelocityDrawItem[] = [];
+    const feature = {
+      setDraws: vi.fn((draws: readonly SceneVelocityDrawItem[]) => {
+        lastDraws = draws;
+      }),
+    } as unknown as SceneVelocityKernelFeatureHandle;
+
+    // Case 1: alpha texture not resolved -> masked submesh is omitted (never falls back to unmasked).
+    const mockAssets1 = createMockKernelAssets();
+    const velSyncNoTex = new EcsSceneVelocitySync(mockAssets1.assets);
+    velSyncNoTex.sync(world, feature);
+    expect(lastDraws).toHaveLength(2);
+    expect(lastDraws[0]).toMatchObject({ firstIndex: 0, indexCount: 12 });
+    expect(lastDraws[0]?.alphaCutoff).toBeUndefined();
+    expect(lastDraws[1]).toMatchObject({ indexCount: 36 });
+    expect(lastDraws[1]?.firstIndex).toBeUndefined();
+    velSyncNoTex.dispose();
+
+    // Case 2: alpha texture resolved -> masked submesh emits alphaCutoff + exact submesh index slice.
+    const mockAssets2 = createMockKernelAssets();
+    const velSyncWithTex = new EcsSceneVelocitySync(mockAssets2.assets, undefined, {
+      lookupTextureId: (h) => (h === maskedTexHandle ? (77 as TextureId) : undefined),
+    });
+    velSyncWithTex.sync(world, feature);
+    expect(lastDraws).toHaveLength(3);
+    expect(lastDraws[0]).toMatchObject({ firstIndex: 0, indexCount: 12 });
+    expect(lastDraws[1]).toMatchObject({
+      firstIndex: 12,
+      indexCount: 12,
+      alphaCutoff: 0.5,
+      alphaTextureId: 77,
+      baseColorAlpha: 1,
+      cullMode: 'back',
+    });
+    expect(lastDraws[2]).toMatchObject({ indexCount: 36 });
+    velSyncWithTex.dispose();
+  });
+
+  it('propagates UV transform, flipY, baseColorAlpha, alphaTexture/alphaChannel, and cullMode on masked velocity draws', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const meshHandle = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+    const makeTex = () =>
+      assets
+        .create({
+          kind: 'texture',
+          shape: { viewDimension: '2d', extent: { width: 2, height: 2 } },
+          format: 'rgba8unorm',
+          colorSpace: 'linear',
+          mips: { kind: 'none' },
+          data: new Uint8Array(16).fill(255),
+        })
+        .unwrap();
+    const albedoTex = makeTex();
+    const alphaMaskTex = makeTex();
+
+    const foliageMatAsset: MaterialAsset = {
+      kind: 'material',
+      colorSpace: 'linear',
+      values: {
+        baseColor: [0.4, 0.7, 0.2, 0.85],
+        alphaCutoff: 0.35,
+        flipY: 1,
+        baseColorTexture: {
+          texture: albedoTex,
+          coordinates: {
+            transform: {
+              scale: [2, 3],
+              offset: [0.25, 0.5],
+              rotation: 0,
+            },
+          },
+        } as unknown as AssetHandle,
+        alphaTexture: alphaMaskTex,
+        alphaChannel: 1,
+      },
+      passes: [
+        {
+          name: 'forward',
+          program: { module: 'forgeax::standard-pbr' },
+          renderState: { cullMode: 'none' },
+        },
+      ],
+    };
+    const foliageMat = assets.create(foliageMatAsset).unwrap();
+
+    world
+      .spawn(
+        { component: Transform, data: { pos: new Float32Array([0, 0, 0]) } },
+        { component: MeshFilter, data: { assetHandle: meshHandle } },
+        { component: MeshRenderer, data: { materials: [foliageMat] } },
+      )
+      .unwrap();
+
+    let lastDraws: readonly SceneVelocityDrawItem[] = [];
+    const feature = {
+      setDraws: vi.fn((draws: readonly SceneVelocityDrawItem[]) => {
+        lastDraws = draws;
+      }),
+    } as unknown as SceneVelocityKernelFeatureHandle;
+
+    // Missing alphaMaskTex lookup omits the masked draw instead of drawing unmasked.
+    const mockAssetsPartial = createMockKernelAssets();
+    const velPartial = new EcsSceneVelocitySync(mockAssetsPartial.assets, undefined, {
+      lookupTextureId: (h) => (h === albedoTex ? (81 as TextureId) : undefined),
+    });
+    velPartial.sync(world, feature);
+    expect(lastDraws).toHaveLength(0);
+    velPartial.dispose();
+
+    // Both textures resolved -> exact forward-opaque parity fields emitted.
+    const mockAssetsFull = createMockKernelAssets();
+    const velFull = new EcsSceneVelocitySync(mockAssetsFull.assets, undefined, {
+      lookupTextureId: (h) =>
+        h === albedoTex ? (81 as TextureId) : h === alphaMaskTex ? (82 as TextureId) : undefined,
+    });
+    velFull.sync(world, feature);
+    expect(lastDraws).toHaveLength(1);
+    expect(lastDraws[0]).toMatchObject({
+      alphaCutoff: 0.35,
+      alphaTextureId: 81,
+      alphaMaskTextureId: 82,
+      alphaTextureChannel: 1,
+      baseColorAlpha: 0.85,
+      uvTransform: [2, 0, 0, 3, 0.25, 0.5],
+      flipY: true,
+      cullMode: 'none',
+    });
+    velFull.dispose();
+  });
 });
 
 describe('CAP-P0-8: createCloudKernelFeature lazy MSAA depth shader registration', () => {

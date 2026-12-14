@@ -10,7 +10,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (error) {
   console.error(`[smoke] FAIL - dawn.node import: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(1);

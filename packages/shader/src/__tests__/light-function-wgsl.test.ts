@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
 import {
   composeShader,
   emit_reflection,
   parse,
   parseReflectionWire,
   validate,
-} from '../../../naga/src/index';
-import { projectShaderConditionals } from '../../../shader-compiler/src/conditionals';
+} from '../../../shader-compiler/src/naga/index';
 import commonSource from '../common.wgsl?raw';
 import {
   isEngineMaterial,

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect, it } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { GPU_SHADER_STAGE_COMPUTE } from '../gpu-stage';
 import {
   GPU_TEXTURE_USAGE_COPY_DST,

@@ -668,6 +668,7 @@ describe('Three.js COLOR_0.a, sRGB color metadata, split vertex streams, morph t
       expect(eNull?.customShadowShaderKey).not.toBe(eMirrored?.customShadowShaderKey);
 
       dynTsl.shadowSide = FrontSide;
+      dynTsl.needsUpdate = true;
       cache.beginFrameEpoch();
       const eExplicitFront = cache.ensureMaterial(dynTsl, false, 'triangle-list', geo, false);
       expect(h.registeredShaders.get(eExplicitFront?.customShadowShaderKey ?? '')?.cullMode).toBe(

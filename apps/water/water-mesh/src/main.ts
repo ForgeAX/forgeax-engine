@@ -35,7 +35,17 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine/render';
-import { WATER_SYSTEM_RESOURCE, waterSceneMeshView } from '@forgeax/engine/runtime';
+import {
+  cookGerstnerWaveSet,
+  cookWaterAsset,
+  evaluateGerstnerWavesCpuFull,
+  evaluateGerstnerWavesCpuSimple,
+  WATER_SYSTEM_RESOURCE,
+  WATER_WAVE_LWC_TILE_LENGTH_M,
+  WaterQueryFlags,
+  type WaterSystem,
+} from '@forgeax/engine/water';
+import { waterSceneMeshView } from '@forgeax/engine/water/scene';
 import {
   Transform,
   WaterBodyInstance,
@@ -47,15 +57,6 @@ import {
 } from '@forgeax/engine/scene';
 import { Terrain } from '@forgeax/engine/terrain';
 import type { WaterBodyAsset } from '@forgeax/engine/types';
-import {
-  cookGerstnerWaveSet,
-  cookWaterAsset,
-  evaluateGerstnerWavesCpuFull,
-  evaluateGerstnerWavesCpuSimple,
-  WATER_WAVE_LWC_TILE_LENGTH_M,
-  WaterQueryFlags,
-  type WaterSystem,
-} from '@forgeax/engine/water';
 import { waterBodyEditor } from '../../body-editor';
 import { demoWaveSetSource } from '../../demo-wave-set';
 import { stageRuntimePanel } from '../../presentation';
@@ -71,6 +72,7 @@ import { WATER_MESH_DEMO_PACKAGE } from './identity';
 import { mountWatershedScenery } from './scenery';
 import { createSeaControls } from './sea-controls';
 import { WORLD_ORIGIN } from './watershed';
+import { appWater } from '@forgeax/engine/water/app';
 import './style.css';
 import '../../settings-panel.css';
 const node = <T extends HTMLElement = HTMLElement>(id: string) => {
@@ -96,6 +98,7 @@ async function main() {
     await createApp(
       canvas,
       {
+        water: appWater,
         plugins: [physics3d],
         pointerLockAllowed: () => false,
         uiRoot: node('controls-panel'),

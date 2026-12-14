@@ -65,7 +65,7 @@ const FOX_META_PATH = resolve(repoRoot, 'forgeax-engine-assets/khronos-gltf-samp
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(
     `[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -236,7 +236,7 @@ const {
 } = await import('@forgeax/engine-animation');
 const { Camera, DirectionalLight, renderComponentsPlugin } = await import('@forgeax/engine-render');
 const { ChildOf, scenePlugin, Transform } = await import('@forgeax/engine-scene');
-const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
+const { Skin, skinningPlugin } = await import('@forgeax/engine-geometry/skinning');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
 const { gltfDocToSceneAsset, meshIrToMeshAsset, parseGlb, toMaterialAsset } = await import(
   '@forgeax/engine-gltf'

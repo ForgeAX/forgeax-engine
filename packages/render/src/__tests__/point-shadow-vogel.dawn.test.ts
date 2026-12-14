@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 
 it('Point PCF uses the Three five-sample spherical footprint across cube faces and widths', async () => {
   const adapter = await navigator.gpu.requestAdapter();

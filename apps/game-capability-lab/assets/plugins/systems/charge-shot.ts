@@ -2,10 +2,9 @@ import { GameProjectileSimulationOrder, GameChargeShotOrder } from "../../../src
 import { defineSystem } from "@forgeax/engine-ecs";
 import { FixedTime, FixedUpdate, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import type { InputSnapshot } from '@forgeax/engine-input';
-import { inState } from '@forgeax/engine-state';
 import type { HudHandle } from '../hud';
 import { ChargeShot } from '../components/gameplay';
-import { GameState } from '../gameplay-state';
+import { isPlaying } from '../gameplay-state';
 
 const MAX_CHARGE_SECONDS = 0.9;
 const MAX_POWER = 2.5;
@@ -25,7 +24,7 @@ function powerFor(seconds: number): number {
 export function installChargeShotSystem(ctx: ChargeShotSystemContext): void {
   const systemToken1 = defineSystem({ sets: [GameChargeShotOrder],
     name: 'game-charge-shot',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     before: [GameProjectileSimulationOrder],
     queries: [],
     fn: () => {

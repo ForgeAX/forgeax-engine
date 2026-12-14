@@ -858,6 +858,7 @@ export function createAutoExposureKernelFeature(
     stage,
     after: [
       'kernel.gtao',
+      'kernel.ssgi',
       'kernel.taa',
       'kernel.tsr',
       'kernel.camera-post-effects',

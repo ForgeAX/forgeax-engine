@@ -16,7 +16,7 @@ const dt = 1 / 60;
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (error) {
   console.error(`[smoke] FAIL - webgpu import: ${error instanceof Error ? error.message : String(error)}`);
   process.exit(1);

@@ -55,10 +55,14 @@ import {
   Skylight,
 } from '@forgeax/engine-render';
 import { extractWorldViewToKernel, type KernelRenderHost } from '@forgeax/engine-render/kernel';
-import type { RhiCanvasTarget } from '@forgeax/engine-rhi';
-import { GlobalTransform, Transform, WaterBodyInstance } from '@forgeax/engine-scene';
+import {
+  GlobalTransform,
+  Transform,
+  WaterBodyInstance,
+  WaterInfoOutputGenerations,
+} from '@forgeax/engine-scene';
 import { type AssetHandle, err, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
-import { waterSceneSnapshot } from './water-scene-plugin';
+import type { RhiCanvasTarget } from '@forgeax/engine-types/internal/rhi';
 
 const GPU_TEXTURE_BINDING_USAGE = 0x04;
 
@@ -1876,6 +1880,13 @@ export function collectActiveWaterBodyEntities(world: World | undefined): readon
   return ids;
 }
 
+/** Reads each body's accepted WaterInfo output generation from the World's water install. */
+function waterInfoOutputGenerationOf(world: World | undefined): (bodyEntity: number) => number {
+  if (world === undefined || !world.hasResource(WaterInfoOutputGenerations)) return () => 0;
+  const read = world.getResource(WaterInfoOutputGenerations);
+  return (bodyEntity) => read(bodyEntity) ?? 0;
+}
+
 export function buildCompatWaterGraphInspection(params: {
   readonly world: World | undefined;
   readonly frameId: number;
@@ -2023,14 +2034,12 @@ export function buildCompatWaterGraphInspection(params: {
     }
   }
 
-  const rows = entities.map((entity) => {
-    const snap = waterSceneSnapshot(params.world as World, entity);
-    return {
-      bodyGuid: `scene-entity:${entity}`,
-      frameGeneration: params.frameId,
-      outputGeneration: snap?.outputGenerations.waterInfo ?? 0,
-    };
-  });
+  const outputGeneration = waterInfoOutputGenerationOf(params.world);
+  const rows = entities.map((entity) => ({
+    bodyGuid: `scene-entity:${entity}`,
+    frameGeneration: params.frameId,
+    outputGeneration: outputGeneration(entity),
+  }));
 
   return {
     generation: params.graphGeneration,
@@ -2242,4 +2251,76 @@ export function buildCompatRenderGraphAllocation(
     failedAllocationRollbacks: 0,
     failedAllocationRollbackBytes: 0,
   });
+}
+
+const GPU_BUF_MAP_READ = 0x0001;
+const GPU_BUF_COPY_DST = 0x0008;
+
+export interface NativeSurfaceReadbackCapture {
+  readonly width: number;
+  readonly height: number;
+  readonly format: GPUTextureFormat;
+  readonly bytesPerRow: number;
+  readPixels(): Promise<Uint8Array>;
+  dispose(): void;
+}
+
+/**
+ * Encodes a 2D texture-to-buffer copy into an existing `GPUCommandEncoder` so a
+ * caller can read back the exact post-composited presentation surface pixels.
+ */
+export function encodeNativeTextureReadback(
+  gpuDevice: GPUDevice,
+  encoder: GPUCommandEncoder,
+  texture: GPUTexture,
+  width: number,
+  height: number,
+  format: GPUTextureFormat,
+): NativeSurfaceReadbackCapture {
+  const bytesPerPixel = 4;
+  const bytesPerRow = Math.ceil((width * bytesPerPixel) / 256) * 256;
+  const byteLength = bytesPerRow * height;
+  const staging = gpuDevice.createBuffer({
+    label: 'forgeax::ui-surface-readback',
+    size: byteLength,
+    usage: GPU_BUF_MAP_READ | GPU_BUF_COPY_DST,
+  });
+  encoder.copyTextureToBuffer(
+    { texture, mipLevel: 0, origin: { x: 0, y: 0, z: 0 } },
+    { buffer: staging, bytesPerRow, rowsPerImage: height },
+    { width, height, depthOrArrayLayers: 1 },
+  );
+  let destroyed = false;
+  let cached: Promise<Uint8Array> | undefined;
+  return {
+    width,
+    height,
+    format,
+    bytesPerRow,
+    readPixels() {
+      if (cached !== undefined) return cached;
+      cached = (async () => {
+        try {
+          await staging.mapAsync(GPU_BUF_MAP_READ);
+          const mapped = staging.getMappedRange(0, byteLength);
+          const copy = new Uint8Array(byteLength);
+          copy.set(new Uint8Array(mapped));
+          staging.unmap();
+          return copy;
+        } finally {
+          if (!destroyed) {
+            destroyed = true;
+            staging.destroy();
+          }
+        }
+      })();
+      return cached;
+    },
+    dispose() {
+      if (!destroyed) {
+        destroyed = true;
+        staging.destroy();
+      }
+    },
+  };
 }

@@ -4,7 +4,6 @@ import {
   type RustBrepDomainOutcome,
   rustBrepQuadrangulate,
   rustBrepQuadrangulateToMesh,
-  rustBrepRelaxOwned,
 } from '@forgeax/modeling-kernel';
 import { type ModelingError, type ModelingErrorCode, modelingError } from '../errors';
 import { decodeSnapshot } from '../fxem';
@@ -202,14 +201,3 @@ export function quadrangulate(
     toRustStore?: typeof quadrangulateToRustStore;
   }
 ).toRustStore = quadrangulateToRustStore;
-
-/** Fail-closed Laplacian relaxation of interior vertices owned by a single source face, delegated to Rust/WASM. */
-export function relaxOwned(
-  quads: readonly (readonly [number, number, number, number])[],
-  owned: readonly number[],
-  position: (id: number) => P3,
-): Map<number, P3> {
-  if (quads.length === 0 || owned.length === 0) return new Map();
-  const res = rustBrepRelaxOwned(quads, owned, position);
-  return res.ok ? res.value : new Map();
-}

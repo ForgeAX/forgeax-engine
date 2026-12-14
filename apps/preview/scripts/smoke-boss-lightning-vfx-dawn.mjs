@@ -19,7 +19,7 @@ const { Camera } = await import('../../../packages/render/dist/index.mjs');
 const { Transform, scenePlugin } = await import('../../../packages/scene/dist/index.mjs');
 const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
 const { loadVfxGpuEffect, ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } = await import('../../../packages/vfx/dist/index.mjs');
-const { createVfxRuntimeHost } = await import('../../../packages/vfx-render/dist/index.mjs');
+const { createVfxRuntimeHost } = await import('../../../packages/vfx/dist/render/index.mjs');
 
 let cameraEntity;
 const camera = { read(currentWorld) { const transform = currentWorld.get(cameraEntity, Transform); const value = currentWorld.get(cameraEntity, Camera); if (!transform.ok || !value.ok) return undefined; return { position: new Float32Array(transform.value.pos), right: new Float32Array([1, 0, 0]), up: new Float32Array([0, 1, 0]), viewProjection: mat4.multiply(mat4.create(), mat4.perspectiveReverseZ(mat4.create(), value.value.fov, value.value.aspect, value.value.near, value.value.far), mat4.lookAt(mat4.create(), transform.value.pos, [0, 0, 0], [0, 1, 0])) }; } };

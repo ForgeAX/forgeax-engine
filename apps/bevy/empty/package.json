@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Reproduce Bevy's `empty` example: minimal createApp with a camera \u2014 the thinnest valid forgeax app.",
+  "description": "Reproduce Bevy's `empty` example: minimal createApp with a camera — the thinnest valid forgeax app.",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
@@ -56,6 +56,6 @@
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

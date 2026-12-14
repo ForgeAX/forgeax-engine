@@ -1,4 +1,4 @@
-import type { RhiError } from '@forgeax/engine-rhi';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 
 export { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '@forgeax/engine-render-kernel';
 

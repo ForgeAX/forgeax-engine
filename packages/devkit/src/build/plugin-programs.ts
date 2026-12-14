@@ -3,7 +3,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { cp, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { isBuiltin } from 'node:module';
 import { dirname, isAbsolute, posix, relative, resolve } from 'node:path';
-import type { HostRootDescriptor } from '@forgeax/engine-host/protocol';
+import type { HostRootDescriptor } from '@forgeax/engine-devkit/host/protocol';
 import { resolvePluginProgram } from '@forgeax/engine-import';
 import { lowerPluginToolContract } from '@forgeax/engine-pack/source';
 import {
@@ -71,9 +71,18 @@ export function assertPlayerModule(id: string, filename: string, desktopAdapter?
     throw new TypeError(`${filename}: Node dependency ${id} leaked into the player`);
   const path = id.split('?')[0]?.replaceAll('\\', '/') ?? id;
   const portableProgram =
-    /\/packages\/shader-compiler\/dist\/program\.mjs$/.test(path) ||
-    /(?:^|\/)@forgeax\/engine-shader-compiler\/(?:program|dist\/program\.mjs)$/.test(path);
-  if (portableProgram) return;
+    /\/packages\/shader-compiler\/dist\/(?:program|naga\/index)\.mjs$/.test(path) ||
+    /(?:^|\/)@forgeax\/engine-shader-compiler\/(?:program|naga|dist\/(?:program|naga\/index)\.mjs)$/.test(
+      path,
+    ) ||
+    /(?:^|\/)@forgeax\/engine\/shader-compiler\/(?:program|naga)$/.test(path);
+  // Only the neutral Host build owns these shared chunks. Node/CLI chunks
+  // are emitted in the DevKit root and remain forbidden even when hashed.
+  const playerHost =
+    /(?:^|\/)(?:packages\/devkit|@forgeax\/engine-devkit)\/dist\/host\/(?:frontend|platform|protocol|transport|chunk-[A-Z0-9]{8})\.mjs$/.test(
+      path,
+    ) || /^@forgeax\/engine-devkit\/host\/(?:frontend|platform|protocol|transport)$/.test(path);
+  if (portableProgram || playerHost) return;
   // Naga is a portable runtime compiler. Its initialized WASM service has no
   // filesystem/process adapter; the compiler's package root still does.
   if (

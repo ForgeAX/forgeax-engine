@@ -1,8 +1,15 @@
 //! SVG image data and CSS intrinsic sizing for SVG.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use blitz_traits::node_id::NodeId;
 use usvg::roxmltree;
+
+/// Internal prefix used when tagging unnamed inline `<svg>` DOM elements with
+/// synthetic `id`s during `usvg` parsing so rendered shapes map back to their
+/// originating DOM [`NodeId`] without mutating author `id` attributes.
+pub const SYNTHETIC_SVG_NODE_ID_PREFIX: &str = "__blitz_nid_";
 
 /// Dimensions declared on the root `<svg>` element, before any resolution.
 ///
@@ -72,6 +79,11 @@ pub struct SvgImageData {
     pub tree: Arc<usvg::Tree>,
     /// The dimensions declared on the root `<svg>` element.
     pub intrinsic_dimensions: SvgIntrinsicDimensions,
+    /// Mapping from author `id` attributes inside an inline `<svg>` subtree to
+    /// their originating DOM [`NodeId`]. Unnamed elements use the synthetic
+    /// [`SYNTHETIC_SVG_NODE_ID_PREFIX`] encoding and resolve in O(1) without
+    /// populating this table. Empty for external `<img>` / CSS image SVGs.
+    pub node_id_map: Arc<HashMap<String, NodeId>>,
 }
 
 impl SvgImageData {
@@ -102,7 +114,26 @@ impl SvgImageData {
         Ok(Self {
             tree: Arc::new(tree),
             intrinsic_dimensions: SvgIntrinsicDimensions::from_xmltree(&doc),
+            node_id_map: Arc::new(HashMap::new()),
         })
+    }
+
+    /// Attach an author-id -> DOM `NodeId` lookup table collected during inline
+    /// `<svg>` serialization.
+    pub fn with_node_id_map(mut self, map: HashMap<String, NodeId>) -> Self {
+        self.node_id_map = Arc::new(map);
+        self
+    }
+
+    /// Resolve a `usvg` node's `id` back to its originating inline DOM [`NodeId`].
+    pub fn resolve_dom_node(&self, usvg_id: &str) -> Option<NodeId> {
+        if usvg_id.is_empty() {
+            return None;
+        }
+        if let Some(raw) = usvg_id.strip_prefix(SYNTHETIC_SVG_NODE_ID_PREFIX) {
+            return raw.parse::<u64>().ok().map(NodeId::from_u64);
+        }
+        self.node_id_map.get(usvg_id).copied()
     }
 
     /// The intrinsic width in CSS px, present only when the root `<svg>`

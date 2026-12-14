@@ -1,14 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import { curvePoint, domain, type NurbsCurve } from '../../nurbs';
-import { booleanSolids } from '../boolean';
-import { box } from '../build';
+import {
+  box,
+  circularPattern,
+  IDENTITY_PLACEMENT,
+  nurbsSegment,
+  type ProfileSegment,
+  revolveProfile,
+  transformShape,
+} from '../build';
 import { measure } from '../measure';
-import { circularPattern } from '../pattern';
+import { booleanSolids } from '../ops';
 import { quadrangulate } from '../quad';
-import { sectionByPlane } from '../query/section';
-import { nurbsSegment, type ProfileSegment, revolveProfile } from '../revolve-profile';
+import { sectionByPlane } from '../query';
 import { tessellate } from '../tessellate';
-import { IDENTITY_PLACEMENT, transformShape } from '../transform';
 import type { Shape } from '../types';
 import { validate } from '../validate';
 import { boundaryEdges } from './support';

@@ -1,4 +1,4 @@
-import type { RhiCaps } from '@forgeax/engine-rhi';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import type { CloudParameterValue } from './contracts';
 
 type CloudShadowFormat = 'rg11b10ufloat' | 'rgba16float' | 'rgba32float';

@@ -1,6 +1,7 @@
 // Standard Web/DOM global shims for Zero-Node V8 Host + Blitz UI runtimes.
 import {
   type BlitzUi,
+  UiComment,
   UiElement,
   UiNode,
   UiNodeFilter,
@@ -280,6 +281,7 @@ export function installWebDomShims(options: InstallWebDomShimsOptions): void {
   target.NodeFilter = UiNodeFilter;
   target.ShadowRoot = UiShadowRoot;
   target.Node = UiNode;
+  target.Comment = UiComment;
   target.Element = UiElement;
   target.HTMLElement = UiElement;
   target.SVGElement = UiElement;

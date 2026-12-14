@@ -1851,6 +1851,7 @@ impl<'doc> DocumentMutator<'doc> {
         }
         #[cfg(feature = "file-input")]
         if let ("input", Some("file")) = (data.name.local.as_ref(), type_attr) {
+            use crate::qual_name;
             let button_id = self.create_element(
                 qual_name!("button", html),
                 vec![

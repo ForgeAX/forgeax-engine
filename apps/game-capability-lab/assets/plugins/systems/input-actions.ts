@@ -2,10 +2,9 @@ import { GameInputActionsOrder } from "../../../src/system-order";
 import { defineSystem } from "@forgeax/engine-ecs";
 import { Update } from '@forgeax/engine-ecs';
 import type { InputSnapshot } from '@forgeax/engine-input';
-import { inState } from '@forgeax/engine-state';
 import type { GameplayAudio } from '../gameplay-audio';
 import type { CustomProjectileMesh } from '../custom-projectile-mesh';
-import { GameState } from '../gameplay-state';
+import { isPlaying } from '../gameplay-state';
 import { applyAssetLabAction, type AssetLabActionContext, type AssetLabActionResult } from '../asset-lab-actions';
 import type { LightingModeHandle } from '../lighting-mode';
 
@@ -22,7 +21,7 @@ export type InputActionsSystemContext = AssetLabActionContext & {
 export function installInputActionsSystem(ctx: InputActionsSystemContext): void {
   const systemToken1 = defineSystem({ sets: [GameInputActionsOrder],
     name: 'game-input-actions',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     queries: [],
     fn: () => {
       const snap = ctx.readInput();

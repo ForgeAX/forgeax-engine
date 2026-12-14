@@ -8,7 +8,6 @@ import {
   PointLight,
   Skylight,
 } from '@forgeax/engine-render';
-import type { RhiDevice } from '@forgeax/engine-rhi';
 import {
   buildFrameModel,
   decodeTape,
@@ -46,6 +45,7 @@ import {
 } from './helpers/forward-gtao-failure';
 import { createForwardGtaoScene, FORWARD_GTAO_FIXTURE } from './helpers/forward-gtao-scene';
 import { recordKernelDevice } from './helpers/kernel-device-recording';
+import type { RhiDevice } from './test-rhi-types.fixture';
 
 const GPU_TEXTURE_USAGE_COPY_SRC = 0x01;
 const GPU_BUFFER_USAGE_MAP_READ = 0x01;

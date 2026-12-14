@@ -14,7 +14,7 @@ export const PLAYER_RECEIPT_SCHEMA = 'forgeax-player-receipt/1';
 export type DesktopAddonPlatform = 'win32' | 'darwin' | 'linux';
 
 export function desktopRenderAddonFile(platform: string, arch: string): string {
-  return `forgeax-rhi-wgpu-native.${platform}-${arch}.node`;
+  return `forgeax-native.${platform}-${arch}.node`;
 }
 
 export const DESKTOP_AUDIO_PACKAGE = 'node-web-audio-api';

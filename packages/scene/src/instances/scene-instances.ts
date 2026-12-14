@@ -200,7 +200,7 @@ function requireSceneInstanceToken(world: World): Result<Component, EcsError> {
 function synchronousSceneContext(world: World): SceneInstantiationContext {
   return {
     incremental: false,
-    resolveAsset: (handle) => worldResolveSceneAsset(world, handle),
+    resolveAsset: (handle) => instantiationSceneAsset(world, handle),
     resolveSource: (source, parent) => worldResolveMountSource(world, source, parent),
     materialize: (components) => world.spawn(...components),
     retainSource: (asset) => retainSceneSourceReferences(world, asset),
@@ -213,9 +213,21 @@ export type SceneAssetResolver = (
   parent: AssetHandle<'scene'>,
 ) => Result<AssetHandle<'scene'>, unknown>;
 
+/**
+ * Lends the asset owner's committed, immutable Scene content to one synchronous
+ * instantiation. Without it every instance pays a detached copy of the whole Scene.
+ */
+export type SceneContentLender = (handle: AssetHandle<'scene'>) => Result<SceneAsset, unknown>;
+
 /** @internal */
-export function worldSetSceneAssetResolver(world: World, resolver: SceneAssetResolver): void {
-  sceneWorldState(world).resolver = resolver;
+export function worldSetSceneAssetResolver(
+  world: World,
+  resolver: SceneAssetResolver,
+  content?: SceneContentLender,
+): void {
+  const state = sceneWorldState(world);
+  state.resolver = resolver;
+  state.content = content ?? null;
 }
 
 /** @internal */
@@ -259,7 +271,7 @@ export function worldInstantiateSceneFlat(
 ): Result<SceneInstantiateFlatOk, EcsError> {
   const stack = new Set<number>();
   const handleKey = handle as number;
-  const resolved = worldResolveSceneAsset(world, handle);
+  const resolved = instantiationSceneAsset(world, handle);
   if (!resolved.ok) return resolved;
   stack.add(handleKey);
   try {
@@ -347,6 +359,17 @@ export function worldResolveSceneAsset(
   }
   const result = owner.read(handle);
   return result.ok ? ok(result.value) : err(result.error as EcsError);
+}
+
+/** Synchronous instantiation reads the lent content; nothing here outlives the call. */
+function instantiationSceneAsset(
+  world: World,
+  handle: AssetHandle<'scene'>,
+): Result<SceneAsset, EcsError> {
+  const lend = sceneWorldState(world).content as SceneContentLender | null;
+  if (lend === null) return worldResolveSceneAsset(world, handle);
+  const lent = lend(handle);
+  return lent.ok ? ok(lent.value) : err(lent.error as EcsError);
 }
 
 interface SceneMemberWork extends SceneMembersSpawn {

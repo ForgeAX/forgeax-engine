@@ -19,7 +19,7 @@ async function write(path: string, source: string): Promise<void> {
 async function nativePackages(root: string, selected: string, nested = false): Promise<void> {
   for (const name of [
     'engine',
-    'wgpu-wasm',
+    'render-wasm',
     'ui-blitz',
     'codec',
     'physics-rapier2d',
@@ -61,7 +61,7 @@ async function nativePackages(root: string, selected: string, nested = false): P
           ? ['pkg/rapier.wasm', 'pkg/provenance.json', 'pkg/LICENSE']
           : [])
       await write(resolve(path, file), `${selected}:${name}:${file}`);
-    if (name === 'wgpu-wasm') {
+    if (name === 'render-wasm') {
       await write(
         resolve(path, 'scripts/native-build.mjs'),
         `
@@ -70,8 +70,8 @@ async function nativePackages(root: string, selected: string, nested = false): P
         export async function buildNativeWgpu({ out }) {
           await mkdir(out, { recursive: true });
           await writeFile(resolve(out, 'wgpu-native.mjs'), ${JSON.stringify(`export { owner } from '@noble/hashes/fixture';`)});
-          await writeFile(resolve(out, 'wgpu.wasm'), '${selected}:wgpu-wasm:wgpu.wasm');
-          await writeFile(resolve(out, 'provenance.json'), '${selected}:wgpu-wasm:provenance.json');
+          await writeFile(resolve(out, 'wgpu.wasm'), '${selected}:render-wasm:wgpu.wasm');
+          await writeFile(resolve(out, 'provenance.json'), '${selected}:render-wasm:provenance.json');
         }
       `,
       );
@@ -85,7 +85,7 @@ async function nativePackages(root: string, selected: string, nested = false): P
       );
       await write(
         resolve(path, 'node_modules/@noble/hashes/fixture.mjs'),
-        `export const owner = '${selected}:wgpu-wasm';`,
+        `export const owner = '${selected}:render-wasm';`,
       );
     }
   }
@@ -183,7 +183,7 @@ it.each([
     const exports = {};
     runInNewContext(chunk.code, { exports });
     expect({ ...exports }).toEqual({
-      wgpu: `${selected}:wgpu-wasm`,
+      wgpu: `${selected}:render-wasm`,
       ui: `${selected}:ui-blitz`,
       codec: `${selected}:codec`,
       rapier2d: `${selected}:physics-rapier2d`,

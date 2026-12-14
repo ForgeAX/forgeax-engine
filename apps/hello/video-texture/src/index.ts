@@ -28,8 +28,8 @@ import type { EntityHandle } from '@forgeax/engine-ecs';
 
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 
-import { VideoPlayer, VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-graphics-extras';
-import type { VideoSourceProvider } from '@forgeax/engine-graphics-extras';
+import { VideoPlayer, VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-assets-runtime';
+import type { VideoSourceProvider } from '@forgeax/engine-assets-runtime';
 import { Transform } from '@forgeax/engine-scene';
 
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer } from '@forgeax/engine-render';

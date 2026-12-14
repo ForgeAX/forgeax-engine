@@ -1,4 +1,4 @@
-import { ok, type ShaderModule } from '@forgeax/engine-rhi';
+import { ok } from '@forgeax/engine-types';
 import { beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import {
   findVariantByKey,
@@ -6,6 +6,7 @@ import {
   ShaderRegistry,
   type ShaderRegistryDevice,
 } from '../index.js';
+import type { ShaderModule } from '../ShaderRegistry.js';
 import { loadEngineTemplateRegistry } from './standard-template-registry.fixture.js';
 
 function dataUrl(payload: unknown): string {

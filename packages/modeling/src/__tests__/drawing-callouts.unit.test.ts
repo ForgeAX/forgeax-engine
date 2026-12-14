@@ -11,7 +11,6 @@ import {
   type DtsRow,
   drawingDxf,
   drawingSvg,
-  drawingTable,
   type JointSpec,
   lookFrame,
   model,
@@ -20,7 +19,8 @@ import {
   sel,
   TABLE_CELL_LIMIT,
   toView,
-} from '../index';
+} from '..';
+import { drawingTable } from './helpers/drawing-table';
 
 function resolved(d: Drawing) {
   const r = resolveDrawing(d);
@@ -544,7 +544,7 @@ describe('sheet output', () => {
   it('has no clock, locale or random in the new sources', () => {
     for (const f of [
       'drawing.ts',
-      'drawing-table.ts',
+      '__tests__/helpers/drawing-table.ts',
       'drawing-export.ts',
       'drawing-check.ts',
       'views.ts',

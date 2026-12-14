@@ -22,17 +22,15 @@ function run(label, args, extraEnv = {}) {
 }
 
 try {
-  run('null/runtime lifecycle + injected renderer recovery', [
-    '--filter',
-    '@forgeax/engine-runtime',
+  run('runtime lifecycle + injected renderer recovery', [
     'exec',
     'vitest',
     'run',
-    'src/__tests__/rhi-null-renderer-lifecycle.unit.test.ts',
-    'src/__tests__/rhi-null-command-flow.unit.test.ts',
-    'src/__tests__/rhi-null-noop-behavior.unit.test.ts',
-    'src/__tests__/renderer-health.unit.test.ts',
-    'src/__tests__/renderer-recover.unit.test.ts',
+    '--project',
+    'dawn',
+    'packages/runtime/src/__tests__/renderer-lifecycle.dawn.test.ts',
+    'packages/runtime/src/__tests__/renderer-command-flow.dawn.test.ts',
+    'packages/runtime/src/__tests__/renderer-recover.dawn.test.ts',
   ]);
 
   run('browser/driver device-loss recovery', [

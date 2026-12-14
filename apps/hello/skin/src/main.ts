@@ -39,7 +39,7 @@ import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
 import { createApp } from '@forgeax/engine-app/browser';
 import { ENTITY_NULL_RAW, type EntityHandle, World } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { Skin, skinningPlugin } from '@forgeax/engine-skinning';
+import { Skin, skinningPlugin } from '@forgeax/engine-geometry/skinning';
 
 import {
   AnimationPlayer,

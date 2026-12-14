@@ -12,6 +12,8 @@ mod serialize;
 mod stylo_data;
 #[cfg(feature = "svg")]
 mod svg;
+#[cfg(feature = "svg")]
+pub(crate) mod svg_hit;
 mod text;
 
 pub use attributes::{Attribute, Attributes};

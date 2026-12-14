@@ -1,6 +1,6 @@
-import type { ShaderModule } from '@forgeax/engine-rhi';
 import { describe, expect, it, vi } from 'vitest';
 import { type ManifestEntry, ShaderRegistry, type ShaderRegistryDevice } from '../index.js';
+import type { ShaderModule } from '../ShaderRegistry.js';
 
 const FIRST_ENTRY: ManifestEntry = {
   hash: 'first123',

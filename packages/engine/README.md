@@ -58,10 +58,20 @@ Compiled TypeScript examples for consumer skills live under `examples/` (shipped
 | Tier | Meaning |
 |:--|:--|
 | `game` | Core game API: the API index, templates and training examples use it |
-| `addon` | Optional game features installed as plugins |
+| `addon` | Optional game features installed as plugins. A `game` package depends on one only through an edge recorded under `addonDependencies` |
 | `compat` | The Three.js facade: supported, but not used in training examples |
 | `tools` | CLI, editor, importer and build steps |
 | `internal` | Engine implementation reached by generated host code, not by games |
+
+`addonDependencies` lists every `game` package that has an `addon` package in its
+`dependencies` or `peerDependencies`. The facade build and `pnpm check:public-api` fail on an
+unrecorded edge (`engine-api-tier-addon-dependency`) and on a recorded edge the manifest no
+longer has (`engine-api-tier-addon-dependency-stale`), so adding one is a reviewed edit of
+`api-tiers.json` and removing one cannot regress.
+An edge can be load-bearing without an import: DevKit scans third-party dependencies for
+the dependency closure of the App manifest, so `assets-runtime -> ui` and
+`app -> physics-rapier2d` keep those packages in that scan. Run the DevKit browser suites
+before removing a recorded edge.
 
 `pnpm check:public-api` records the exports of every `game`, `addon` and
 `compat` facade entry in `config/public-api-baseline.json`. A new export needs

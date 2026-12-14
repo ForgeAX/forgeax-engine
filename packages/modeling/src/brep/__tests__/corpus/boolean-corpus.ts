@@ -1,8 +1,17 @@
 import { ok, type Result } from '@forgeax/engine-types';
 import type { ModelingError } from '../../../errors';
-import { type BooleanOp, booleanSolids } from '../../boolean';
-import { box, cone, cylinder, extrude, sphere, torus } from '../../build';
-import { applyPattern, circularPattern, linearPattern } from '../../pattern';
+import {
+  applyPattern,
+  box,
+  circularPattern,
+  cone,
+  cylinder,
+  extrude,
+  linearPattern,
+  sphere,
+  torus,
+} from '../../build';
+import { type BooleanOp, booleanSolids } from '../../ops';
 import { makeFrame } from '../../surfaces';
 import type { Shape } from '../../types';
 

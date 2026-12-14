@@ -21,8 +21,26 @@ export type {
   AnimationDiagnosticListener,
 } from './animation-diagnostic';
 export { subscribeAnimationDiagnostics } from './animation-diagnostic';
+export {
+  ANIMATION_TIER_HIDDEN,
+  ANIMATION_TIER_SHADOW,
+  AnimationLod,
+  type AnimationLodStats,
+  animationLodStats,
+  requestAnimationLodRefresh,
+} from './animation-lod';
 export { defineAnimationMask } from './animation-mask';
 export { AnimationPlayer } from './animation-player';
+export {
+  type AnimationStateCondition,
+  type AnimationStateDefinition,
+  type AnimationStateInputs,
+  type AnimationStates,
+  type AnimationStatesDefinition,
+  type AnimationStatesError,
+  type AnimationStateTransition,
+  defineAnimationStates,
+} from './animation-states';
 /** Stable target identity, explicit ownership, and atomic batch binding. */
 export {
   AnimatedBy,
@@ -52,10 +70,12 @@ export {
 } from './graph/define-animation-graph';
 export { describeAnimationGraph } from './graph/describe-animation-graph';
 export { serializeAnimationGraph } from './graph/serialize-animation-graph';
+export { physicsGroundQuery } from './ground-query';
 export { createIKSolver, type IKOptions, type IKResult, type IKSolver } from './ik';
 export type { IKJointLimit } from './ik-limits';
 export type { AnimationPlaybackOptions } from './plugin';
 export { animationPlugin } from './plugin';
+export type { Pose } from './pose';
 export { bindComponentProperty, bindObjectProperty } from './property-binding';
 export {
   type AnimationAssetErrorCode,
@@ -65,6 +85,23 @@ export {
 export { createSkeletonRetargeter, type SkeletonRetargeter } from './retarget';
 export { retargetAnimationClip } from './retarget-clip';
 export type { SkeletonRetargetOptions } from './retarget-core';
+export {
+  bindRig,
+  getRig,
+  type Rig,
+  type RigDefinition,
+  type RigFootDefinition,
+  type RigFootPlacement,
+  type RigLayerDefinition,
+  type RigLimbDefinition,
+  type RigLimbTarget,
+  type RigLookAtDefinition,
+  type RigLookAtTarget,
+  type RigSocketDefinition,
+} from './rig';
+export type { RigPlayOptions, RigStopOptions } from './rig-control';
+export type { RigGroundQuery } from './rig-feet';
+export type { RigGroupDefinition } from './rig-groups';
 export { AnimationRootMotion } from './root-motion';
 export * from './system-order';
 export * from './systems/advance-animation-player';

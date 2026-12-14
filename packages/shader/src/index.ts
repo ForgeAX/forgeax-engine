@@ -4,9 +4,9 @@
 // - instance-per-engine — exposed through the lazy `engine.shader:
 //   ShaderRegistry` property; module-level singletons / static methods are
 //   forbidden (aligned with `Engine.create({ rhi })`'s instance-based style).
-// - Physical isolation — this package's deps only contain `@forgeax/engine-rhi` +
-//   `@forgeax/engine-types`; importing `@forgeax/engine-shader-compiler` / `@forgeax/engine-naga`
-//   / `@forgeax/engine-wgpu-wasm` directly or transitively is **forbidden**
+// - Physical isolation — this package's deps only contain `@forgeax/engine-types`;
+//   importing `@forgeax/engine-shader-compiler` / `@forgeax/engine-shader-compiler/naga`
+//   / `@forgeax/engine-render-wasm` directly or transitively is **forbidden**
 //   (guarded by the AC-06 triple-grep gate; feat-20260511-naga-rhi-wgpu-merge
 //   M4 replaced the legacy single-shim ban with the merged ban triple above).
 // - Result model — expected failures go through
@@ -325,6 +325,29 @@ export function createBuiltinMaterialAsset(kind: BuiltinMaterialKind): MaterialA
  */
 export const TONEMAP_LUMINANCE_EPSILON = 1e-5;
 
+// --- Wave E Authoritative Material & Surface WGSL ---
+export {
+  BRDF_SUN_DISC_WGSL,
+  buildSurfaceV1PreambleWgsl,
+  CLIPPING_WGSL,
+  EYE_SHADING_WGSL,
+  HAIR_SHADING_WGSL,
+  PHYSICAL_ANISOTROPY_WGSL,
+  PHYSICAL_CLEARCOAT_WGSL,
+  PHYSICAL_CLOTH_WGSL,
+  PHYSICAL_IRIDESCENCE_WGSL,
+  PHYSICAL_SHEEN_WGSL,
+  PREINTEGRATED_SKIN_WGSL,
+  STANDARD_ENV_BRDF_LUT_WGSL,
+  STANDARD_GBUFFER_OUTPUT_WGSL,
+  SUBSURFACE_SHADING_WGSL,
+  type SurfaceV1PreambleSwitches,
+  TANGENT_FRAME32_WGSL,
+  TBN_FULL_WGSL,
+  TEXTURE_COORDINATES_WGSL,
+  THIN_TRANSLUCENT_WGSL,
+} from './embedded-wgsl.js';
+export { PIPELINE_WGSL_ASSETS } from './kernel/pipeline-wgsl-assets.js';
 export { manifestShaderSource } from './manifest-publication';
 export { materialShaderSource } from './manifest-publication.js';
 export {
@@ -375,6 +398,7 @@ export {
   type ShaderTemplateManifest,
   shaderTemplateVariantEntry,
 } from './program-template-manifest.js';
+export { RENDER_WGSL_ASSETS } from './render-wgsl-assets.js';
 export * from './scene-velocity-source';
 export {
   SDF_SURFACE_BOUNDS_WGSL,
@@ -382,6 +406,7 @@ export {
   SDF_SURFACE_TRACE_WGSL,
   SDF_SURFACE_TRACE_WITH_BOUNDS_WGSL,
 } from './sdf-surface-trace-wgsl';
+export * from './skin-dual-quaternion';
 export { STANDARD_OUTPUT_V2_PARAMS_LAYOUT } from './standard-output.js';
 export {
   buildStandardOutputKernelWgsl,
@@ -393,6 +418,7 @@ export {
   SUBSURFACE_DIFFUSION_COMPACT_WGSL,
   SUBSURFACE_DIFFUSION_WGSL,
 } from './subsurface-source.js';
+export { SURFACE_HOST_WGSL } from './surface-host-source.js';
 export * from './texture-generator-source.js';
 export { TONEMAP_PARAMS_LAYOUT, TONEMAP_SHADER_MODE } from './tonemap.js';
 /** Renderer-owned TSR analysis and reconstruction programs. */

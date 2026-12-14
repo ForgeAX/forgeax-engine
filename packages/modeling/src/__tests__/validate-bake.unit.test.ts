@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
+import type { ValidationCode } from '../model-validation';
 import type { Issue } from '../report';
 import { sel } from '../selectors';
-import type { ValidationCode } from '../validate';
 
 /** A 1 m plane of 4 x 4 quads with one continuous planar uv0. */
 function plane() {

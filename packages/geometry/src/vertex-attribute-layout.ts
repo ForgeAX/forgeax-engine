@@ -4,7 +4,7 @@ import {
   type AttributeKey,
   CANONICAL_ATTRIBUTE_KEYS,
   defaultFormatForKey,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/geometry';
 // @forgeax/engine-runtime - Vertex attribute layout SSOT (14-key closed set
 // to GPUVertexBufferLayout derived function).
 //

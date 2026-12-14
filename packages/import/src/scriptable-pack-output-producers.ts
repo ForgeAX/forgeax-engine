@@ -44,6 +44,7 @@ import type {
   TextureAsset,
   TilesetAsset,
   VideoAsset,
+  WorldAsset,
 } from '@forgeax/engine-types';
 import {
   builtinAssetKinds,
@@ -58,8 +59,8 @@ import {
   sha256,
   validateTextureGenerator,
 } from '@forgeax/engine-types';
-import { BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS } from './builtin-scene-components.js';
 import { encodeMeshDistanceFieldProduct } from './distance-field-cooker.js';
+import { BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS } from './generated/builtin-scene-components.js';
 import { defined, errorMessage, isRecord, mergeUniqueRefs, parseAssetGuid } from './pack-value.js';
 import {
   type AssetOutputInput,
@@ -725,7 +726,10 @@ function ordinaryPodProduct(input: AssetOutputInput): AssetOutputProduct {
         | SkeletonAsset
         | RenderPipelineAsset
         | SubsurfaceProfileAsset
-        | NavigationMeshAsset;
+        | NavigationMeshAsset
+        // A world names its cell Scenes as data, not as references: loading the manifest must
+        // not load the cells.
+        | WorldAsset;
       return jsonProduct(pod);
     }
   }
@@ -790,7 +794,7 @@ export const textureAssetOutputProducer = createSafeProducer(
   textureProduct,
 );
 
-export { BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS } from './builtin-scene-components.js';
+export { BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS } from './generated/builtin-scene-components.js';
 
 export function createSceneAssetOutputProducer(
   sceneComponents: readonly ScriptablePackSceneComponent[] = [],

@@ -201,7 +201,7 @@ serveTaskWorker(parentPort, runtimePackTaskKinds);
       name: 'forgeax:desktop-player',
       enforce: 'pre',
       resolveId(id) {
-        return id === '@forgeax/engine-rhi-wgpu-native' ? addon.module : null;
+        return id === '@forgeax/engine-native-runtime' ? addon.module : null;
       },
       async buildStart() {
         this.emitFile({
@@ -226,7 +226,7 @@ serveTaskWorker(parentPort, runtimePackTaskKinds);
         for (const {
           module: pkg,
           wasm: [path, fileName],
-        } of nativeWasmPackages(dimensions)) {
+        } of nativeWasmPackages(dimensions, 'desktop')) {
           const selected = await this.resolve(`${pkg}/package.json`, engine.id);
           if (selected === null || selected.external)
             this.error(`The Desktop player requires ${pkg}`);
@@ -257,11 +257,29 @@ function desktopSource(
   const desktopHeight = options.desktop?.height ?? 720;
   const desktopFullscreen = options.desktop?.fullscreen === true;
   const desktopPresentMode = options.desktop?.presentMode;
-  const windowBootstrap = `const window = value(createNativeWindow({ width: ${desktopWidth}, height: ${desktopHeight}, title: ${JSON.stringify(facts.name)},${desktopFullscreen ? ' fullscreen: true,' : ''}${desktopPresentMode === undefined ? '' : ` presentMode: ${JSON.stringify(desktopPresentMode)},`}
+  const windowOptions = JSON.stringify({
+    width: desktopWidth,
+    height: desktopHeight,
+    title: facts.name,
+    ...(desktopFullscreen ? { fullscreen: true } : {}),
+    ...(desktopPresentMode === undefined ? {} : { presentMode: desktopPresentMode }),
+  });
+  const windowBootstrap = `const kernel = value(createNativeRenderKernel({
     addonPath: fileURLToPath(new URL(${JSON.stringify(`native/${nativeFile}`)}, base)),
+    window: ${windowOptions},
   }));
-  releases.push(() => value(window.close()));
-  value(installNavigatorGpu(window.gpu));`;
+  releases.push(() => kernel.dispose());
+  const canvas = { width: ${desktopWidth}, height: ${desktopHeight} };
+  const window = {
+    canvas,
+    facts: () => kernel.getWindowFacts(),
+    pollEvents: () => kernel.pollWindowEvents(),
+    requestRedraw: () => kernel.requestRedraw(),
+    setFullscreen: next => kernel.setFullscreen(next),
+    setPointerLock: locked => kernel.setPointerLock(locked),
+    setImeArea: area => kernel.setImeArea(area),
+    gamepads: () => ok(null),
+  };`;
   return `import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -269,9 +287,9 @@ import { join } from 'node:path';
 import { env } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { audioPlugin } from '@forgeax/engine/audio';
-import { WebAudioEngine, webAudioPlugin } from '@forgeax/engine/audio-webaudio';
+import { WebAudioEngine, webAudioPlugin } from '@forgeax/engine/audio/webaudio';
 import { decodeDocumentText } from '@forgeax/engine/codec';
-import { createNativeWindow, installNavigatorGpu } from '@forgeax/engine-rhi-wgpu-native';
+import { createNativeRenderKernel } from '@forgeax/engine/render-kernel/native';
 import { createDesktopCaseCapture, createDesktopFileStore, createDesktopGameSaves, createDesktopInput, createDesktopPackageFetcher, createDesktopPlatform, createDesktopPreferenceStorage, createDesktopRuntimePackCache, createDesktopRuntimePackTasks, desktopDeviceFacts, desktopPackageUrl, validateDesktopStartup } from ${JSON.stringify(adapter)};
 import taskWorkerUrl from ${JSON.stringify(staticPackTaskUrlSpecifier(taskWorker))};
 import { activate } from './desktop-game.ts';
@@ -309,6 +327,7 @@ try {
   const platform = createDesktopPlatform(window, () => void close().catch(fail), fail, (event, pixelRatio) => input?.accept(event, pixelRatio));
   releases.push(() => platform.dispose());
   const display = value(platform.display());
+  canvas.width = display.drawingWidth; canvas.height = display.drawingHeight;
   const ui = await createBlitzUi({ wasm: wasm('ui'), html: ${JSON.stringify(nativeStartupDocument(facts.name))}, font: await readFile(new URL('ui-fonts/files/noto-sans-sc-latin-wght-normal.woff2', base)), fontFamily: 'Noto Sans SC Variable', width: display.drawingWidth, height: display.drawingHeight, pixelRatio: display.pixelRatio, resources: { baseUrl: desktopPackageUrl, read: async (url, signal) => { const response = await fetcher(url, { signal }); if (!response.ok) throw new Error('Cannot read UI resource: ' + url); return new Uint8Array(await response.arrayBuffer()); } } });
   if (lifetime.signal.aborted) { ui.dispose(); throw lifetime.signal.reason; }
   releases.push(() => ui.dispose());
@@ -330,10 +349,10 @@ try {
   releases.push(() => input.detach());
   releases.push(value(platform.subscribe(event => {
     if (event.kind === 'surface-lost') void close().catch(fail);
-    if (event.kind === 'display') { ui.resize(event.display.drawingWidth, event.display.drawingHeight, event.display.pixelRatio); input.refreshImeArea(); }
+    if (event.kind === 'display') { canvas.width = event.display.drawingWidth; canvas.height = event.display.drawingHeight; ui.resize(event.display.drawingWidth, event.display.drawingHeight, event.display.pixelRatio); input.refreshImeArea(); }
     if (event.kind === 'visibility') { if (!event.visible) input.clear(); startup.visibilityChanged(); }
   })));
-  const canvas = window.canvas;
+  const outputFormat = value(kernel.getThreadStats()).surfaceFormat ?? 'rgba8unorm';
   ${assembly.graphics}
   if (lifetime.signal.aborted) { graphics.renderer.dispose(); throw lifetime.signal.reason; }
   releases.push(() => graphics.renderer.dispose());
@@ -382,7 +401,7 @@ try {
     ? { read: () => Boolean(window.facts().unwrap().fullscreen), set: next => value(window.setFullscreen(Boolean(next))) }
     : undefined;
   const caseCapture = createDesktopCaseCapture({ casesDirectory: join(homedir(), 'Desktop', 'ForgeaX-Cases') });
-  activation = activate({ app, graphics, canvas, ui, input, wasm, audio, gameProjection, saves: gameSaves.saves, files, fullscreen, caseCapture, generation: 1, signal: lifetime.signal, active: () => !lifetime.signal.aborted });
+  activation = activate({ app, graphics, canvas, ui, input, virtualControls: gameInput.virtualControls, wasm, audio, gameProjection, saves: gameSaves.saves, files, fullscreen, caseCapture, generation: 1, signal: lifetime.signal, active: () => !lifetime.signal.aborted });
   await activation; lifetime.signal.throwIfAborted();
   ready = true; trace('project-roots-active'); startup.prepare();
   if (env.FORGEAX_DESKTOP_TRACE === '1') {

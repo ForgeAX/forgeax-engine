@@ -1,7 +1,7 @@
 import { SkeletalMotionPrepare } from '@forgeax/engine/animation';
 import { PhysicsStepSimulation } from "@forgeax/engine-physics-rapier3d";
 import { defineSystem } from "@forgeax/engine/ecs";
-import { createBrowserPlatform } from '@forgeax/engine/platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine/platform/browser';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createPrograms } from 'virtual:forgeax/plugin-programs/engine';
 import {
@@ -24,7 +24,7 @@ import {
 } from '@forgeax/engine/rhi-debug';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { scenePlugin, Transform } from '@forgeax/engine/scene';
-import { skinningPlugin } from '@forgeax/engine/skinning';
+import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { loadSkeletalMotionScene } from './skeletal-motion-scene';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#app');

@@ -11,9 +11,8 @@ import {
 } from '../../../examples/trimmed-faces/models.ts';
 import { cone, sphere, torus } from '../build.ts';
 import { measure } from '../measure.ts';
-import { BREP_JSON_VERSION, deserializeShape, serializeShape } from '../serialize.ts';
 import type { Shape } from '../types.ts';
-import { validate } from '../validate.ts';
+import { BREP_JSON_VERSION, deserializeShape, serializeShape, validate } from '../validate.ts';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 16);
 

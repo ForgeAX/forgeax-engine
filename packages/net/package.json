@@ -11,6 +11,15 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./websocket": {
+      "types": "./dist/websocket/browser.d.ts",
+      "import": "./dist/websocket/browser.mjs"
+    },
+    "./websocket/node": {
+      "types": "./dist/websocket/node.d.ts",
+      "node": "./dist/websocket/node.mjs",
+      "default": null
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",
@@ -55,5 +64,11 @@
         "reason": "not a spike package"
       }
     }
+  },
+  "optionalDependencies": {
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.5.10"
   }
 }

@@ -176,13 +176,13 @@ describe('SSR built-in shader artifacts', () => {
       readFileSync(resolve(import.meta.dirname, '../../package.json'), 'utf8'),
     ) as { dependencies?: Record<string, string> };
     expect(registrySource).not.toMatch(
-      /^\s*(?:import|export).*@forgeax\/engine-(?:shader-compiler|naga|wgpu-wasm)/mu,
+      /^\s*(?:import|export).*@forgeax\/engine-(?:shader-compiler|naga|render-wasm)/mu,
     );
     expect(Object.keys(packageJson.dependencies ?? {})).not.toEqual(
       expect.arrayContaining([
         '@forgeax/engine-shader-compiler',
         '@forgeax/engine-naga',
-        '@forgeax/engine-wgpu-wasm',
+        '@forgeax/engine-render-wasm',
       ]),
     );
   });

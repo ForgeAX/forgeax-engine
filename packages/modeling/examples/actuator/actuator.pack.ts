@@ -3,7 +3,7 @@ import { bakeSources } from '@forgeax/engine-modeling';
 import { AssetGuid, definePack, definePackageId } from '@forgeax/engine-pack/source';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { ChildOf, Name, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { ok } from '@forgeax/engine-types';
 import { ACTUATOR_DEFAULTS, actuatorBake, actuatorPath, actuatorRig, buildActuatorDetail, buildActuatorShell, SHELL_NORMALS } from './actuator.ts';
 

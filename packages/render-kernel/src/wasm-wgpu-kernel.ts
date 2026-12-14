@@ -1,4 +1,4 @@
-// In-WASM RenderKernel backed by `WasmWgpuRenderKernel` inside `@forgeax/engine-wgpu-wasm`.
+// In-WASM RenderKernel backed by `WasmWgpuRenderKernel` inside `@forgeax/engine-render-wasm`.
 // Executes SceneDelta, Cull, and PHYS_* replay in a single WASM crossing without bouncing back through TS RHI.
 
 import type { FrameRecorder } from './command-stream.js';
@@ -276,6 +276,8 @@ export interface RawWasmWgpuKernel {
   resolved_cmds_ptr(): number;
   resolved_cmds_len(): number;
   receipt_ptr(): number;
+  submitted_scene_draw_count?(): number;
+  submitted_triangle_count?(): number;
   submitted_bitmap_ptr(): number;
   submitted_bitmap_len(): number;
   object_count(): number;
@@ -436,6 +438,27 @@ export class WasmWgpuRenderKernel
    * wgpu formats them. A device reports them after the submit that caused them; the kernel
    * reads them once per submitted frame. Returns the unsubscribe.
    */
+  setPreViewTranslation(tx: number, ty: number, tz: number): void {
+    const raw = this.raw as unknown as {
+      set_pre_view_translation?: (x: number, y: number, z: number) => void;
+    };
+    raw.set_pre_view_translation?.(tx, ty, tz);
+  }
+
+  setObjectWorldOriginF64(objectId: number, ox: number, oy: number, oz: number): void {
+    const raw = this.raw as unknown as {
+      set_object_world_origin_f64?: (id: number, x: number, y: number, z: number) => void;
+    };
+    raw.set_object_world_origin_f64?.(objectId >>> 0, ox, oy, oz);
+  }
+
+  removeObjectWorldOriginF64(objectId: number): void {
+    const raw = this.raw as unknown as {
+      remove_object_world_origin_f64?: (id: number) => void;
+    };
+    raw.remove_object_world_origin_f64?.(objectId >>> 0);
+  }
+
   onDeviceError(listener: (message: string) => void): () => void {
     this.deviceErrorListeners.add(listener);
     return () => {
@@ -536,7 +559,7 @@ export class WasmWgpuRenderKernel
     },
   ): Promise<WasmWgpuRenderKernel> {
     if (mod.createWasmWgpuKernelForCanvas === undefined) {
-      throw new Error('this wgpu-wasm payload cannot create a device-owning kernel');
+      throw new Error('this render-wasm payload cannot create a device-owning kernel');
     }
     // Disposal destroys the device; that is not a loss to report.
     let disposed = false;
@@ -1589,7 +1612,7 @@ export class WasmWgpuRenderKernel
             'kernel-capability-unsupported',
             'WasmWgpuRenderKernel.uploadDynamicTexture',
             'byte-backed DynamicTextureUploadSource',
-            'canvas/image sources are not directly uploadable inside wgpu-wasm',
+            'canvas/image sources are not directly uploadable inside render-wasm',
             id,
           );
         }
@@ -1959,6 +1982,8 @@ export class WasmWgpuRenderKernel
       physLen > 0
         ? new Uint32Array(new Uint32Array(this.mem(), this.raw.resolved_cmds_ptr(), physLen))
         : new Uint32Array(0);
+    const submittedSceneDrawCount = this.raw.submitted_scene_draw_count?.();
+    const submittedTriangleCount = this.raw.submitted_triangle_count?.();
 
     return ok({
       frameId,
@@ -1967,6 +1992,8 @@ export class WasmWgpuRenderKernel
       submittedPassCount: r[0] as number,
       mergedPassCount: r[1] as number,
       submittedDrawCount: r[2] as number,
+      submittedSceneDrawCount,
+      submittedTriangleCount,
       submittedIndirectCount: r[3] as number,
       pendingPipelineCount: r[4] as number,
       firstMissingObjectId: r[5] as number as RenderObjectId | 0,

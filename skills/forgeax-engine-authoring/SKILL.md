@@ -112,7 +112,7 @@ Available capabilities are enabled only when your `forge.json`, plugins, compone
 
 | Need | Skill |
 |:--|:--|
-| Frame loop, execution tier, input, plugin assembly | `forgeax-engine-app`, `forgeax-engine-ecs`, `forgeax-engine-state` |
+| Frame loop, execution tier, input, plugin assembly | `forgeax-engine-app`, `forgeax-engine-ecs` |
 | Scenes, imports (glTF/FBX/textures/audio/fonts), Packs, GUID loading | `forgeax-engine-assets` |
 | Procedural or editable hard-surface meshes in `.pack.ts` | `forgeax-engine-modeling` |
 | PBR materials, textures, custom WGSL shaders | `forgeax-engine-material`, `forgeax-engine-shader` |

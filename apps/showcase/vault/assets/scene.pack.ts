@@ -2,6 +2,7 @@ import { quat } from '@forgeax/engine/math';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import {
   CharacterController,
+  CharacterMotor,
   Collider,
   ColliderShapeValue,
   RigidBody,
@@ -26,7 +27,7 @@ import {
   VolumetricFogSamplingValue,
 } from '@forgeax/engine/render';
 import { ChildOf, Name, Transform } from '@forgeax/engine/scene';
-import { Skin } from '@forgeax/engine/skinning';
+import { Skin } from '@forgeax/engine/geometry/skinning';
 import { ParticleEffectPlayer } from '@forgeax/engine/vfx';
 import type { AssetGuid, SceneAsset, SceneEntity } from '@forgeax/engine/types';
 import { ok } from '@forgeax/engine/types';
@@ -592,6 +593,7 @@ function showcaseScene(): SceneAsset {
             autoStepMinWidth: 0.15,
             snapToGroundDist: 0.24,
           },
+          CharacterMotor: { gravity: 17, jumpSpeed: 6.25 },
         },
       }),
       meshEntity('player-body', 'Player Body', assetGuid(PACKAGE_IDS.character, 'mesh/player'), [0, 0, 0], [1, 1, 1], [0, 0, 0, 1], {
@@ -617,6 +619,7 @@ export default definePack({
   sceneComponents: [
     Camera,
     CharacterController,
+    CharacterMotor,
     ChildOf,
     Collider,
     MeshFilter,

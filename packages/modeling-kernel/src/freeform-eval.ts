@@ -16,7 +16,7 @@ import {
 import { invokeModelingRpc, prependU32 } from './protocol';
 import { type KernelResult, ok } from './result';
 
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/freeform_eval.rs) ----
+// ---- Wire Constants (matched with packages/modeling-kernel/rust/crates/kernel-wasm/src/freeform_eval.rs) ----
 
 const FIELD_FLAG_HAS_NORMALS = 1 << 0;
 const FIELD_FLAG_HAS_DOMAIN_UV = 1 << 1;

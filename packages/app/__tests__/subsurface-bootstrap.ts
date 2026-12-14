@@ -2,7 +2,7 @@ import type { ExecutionBootstrapEntry } from '@forgeax/engine-app';
 import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
 import { Camera, DirectionalLight, Materials, MeshFilter, MeshRenderer, type RenderFeature } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { ok, type MaterialAsset, type TextureAsset } from '@forgeax/engine-types';
 import testQuality from '../../../scripts/test/render-quality.json' with { type: 'json' };
 

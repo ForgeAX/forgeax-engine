@@ -16,7 +16,9 @@
   "forgeax": {
     "smokeInvocation": "pnpm --filter @forgeax/app-learn-render-5-advanced-lighting-6-hdr smoke",
     "rhiDebug": {
-      "riskFamilies": ["screen-space-post"]
+      "riskFamilies": [
+        "screen-space-post"
+      ]
     },
     "metrics": {
       "bundle-size": {
@@ -57,7 +59,6 @@
     "@forgeax/apps-shared": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "playwright": "^1.50.0",

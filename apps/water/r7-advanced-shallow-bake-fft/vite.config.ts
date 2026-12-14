@@ -5,7 +5,7 @@ import { assetLibrarySourceIdentity, readProjectFacts } from '@forgeax/engine-de
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import { createMaterialPackCooker, createTextureGeneratorPackCooker } from '@forgeax/engine-shader-compiler';
 import { pluginPack } from '@forgeax/engine-vite-plugin-pack';
-import { vitePluginRhiDebug } from '@forgeax/engine-vite-plugin-rhi-debug';
+import { vitePluginRhiDebug } from '@forgeax/engine-rhi-debug/vite';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
 import { defineConfig } from 'vite';
 import { WATER_R7_SCOPE } from './src/identity';

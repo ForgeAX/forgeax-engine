@@ -57,6 +57,7 @@ describe('Asset union covers all engine-known kinds', () => {
       | 'water-zone'
       | 'water-wave-set'
       | 'water-simulation-recipe'
+      | 'world'
     >();
   });
 });

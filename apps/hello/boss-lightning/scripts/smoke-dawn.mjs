@@ -101,7 +101,7 @@ const {
   createVfxRuntimeHost,
   observeStagePlan,
   validatedStagePlan,
-} = await import('@forgeax/engine-vfx-render');
+} = await import('@forgeax/engine-vfx/render');
 
 let playerEntity = 0;
 let cameraEntity = 0;

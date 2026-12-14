@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Portable Windows x64 PE import audit and artifact packer for forgeax-render-kernel.win32-x64.node.
-// Mirrors packages/rhi-wgpu-native/scripts/windows-artifact.mjs: guarantees zero unbundled private
+// Portable PE import verifier: guarantees zero unbundled private
 // DLL dependencies when built with static CRT + static-dxc.
 
 import { spawnSync } from 'node:child_process';

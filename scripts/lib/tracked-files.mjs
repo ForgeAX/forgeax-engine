@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
  * `git ls-files` scan their tracked files too. Vendored third-party and asset
  * submodules stay outside this list.
  */
-export const REQUIRED_SOURCE_SUBMODULES = ['packages/modeling'];
+export const REQUIRED_SOURCE_SUBMODULES = [];
 
 const MAX_BUFFER = 64 * 1024 * 1024;
 

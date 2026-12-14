@@ -22,6 +22,7 @@ import type { UiWasmHost } from './wasm-host.js';
 export * from './canvas2d.js';
 export { escapeCssIdentifier } from './css.js';
 export {
+  UiComment,
   UiDomError,
   UiElement,
   UiEvent,
@@ -179,11 +180,66 @@ interface PromotedCanvasCoreOps {
   batch_geometry?: (ids: BigUint64Array) => Float64Array;
 }
 
-function isNativeZOrderCanvasSupported(coreAny: PromotedCanvasCoreOps): boolean {
-  if (typeof coreAny.set_canvas_texture !== 'function') return false;
-  const backend = typeof coreAny.paint_backend === 'function' ? coreAny.paint_backend() : 'wasm';
-  if (backend !== 'vello_gpu') return false;
-  return typeof coreAny.is_compositor_active === 'function' ? coreAny.is_compositor_active() : true;
+interface NativeZOrderCache {
+  paintBackendFn: PromotedCanvasCoreOps['paint_backend'];
+  paintBackend: string | undefined;
+  compositorFn: PromotedCanvasCoreOps['is_compositor_active'];
+  setCanvasTexFn: PromotedCanvasCoreOps['set_canvas_texture'];
+  compositorDirty: boolean;
+  supported: boolean | undefined;
+}
+
+function createNativeZOrderCache(): NativeZOrderCache {
+  return {
+    paintBackendFn: undefined,
+    paintBackend: undefined,
+    compositorFn: undefined,
+    setCanvasTexFn: undefined,
+    compositorDirty: true,
+    supported: undefined,
+  };
+}
+
+function getCachedPaintBackend(coreAny: PromotedCanvasCoreOps, cache: NativeZOrderCache): string {
+  const fn = coreAny.paint_backend;
+  if (cache.paintBackend !== undefined && cache.paintBackendFn === fn) {
+    return cache.paintBackend;
+  }
+  cache.paintBackendFn = fn;
+  cache.paintBackend = typeof fn === 'function' ? fn.call(coreAny) : 'wasm';
+  return cache.paintBackend;
+}
+
+function isNativeZOrderCanvasSupported(
+  coreAny: PromotedCanvasCoreOps,
+  cache: NativeZOrderCache,
+): boolean {
+  const setTexFn = coreAny.set_canvas_texture;
+  const backendFn = coreAny.paint_backend;
+  const compFn = coreAny.is_compositor_active;
+  if (
+    !cache.compositorDirty &&
+    cache.supported !== undefined &&
+    cache.setCanvasTexFn === setTexFn &&
+    cache.paintBackendFn === backendFn &&
+    cache.compositorFn === compFn
+  ) {
+    return cache.supported;
+  }
+  cache.setCanvasTexFn = setTexFn;
+  cache.compositorFn = compFn;
+  cache.compositorDirty = false;
+  if (typeof setTexFn !== 'function') {
+    cache.supported = false;
+    return false;
+  }
+  const backend = getCachedPaintBackend(coreAny, cache);
+  if (backend !== 'vello_gpu') {
+    cache.supported = false;
+    return false;
+  }
+  cache.supported = typeof compFn === 'function' ? compFn.call(coreAny) : true;
+  return cache.supported;
 }
 
 function retireDetachedPromotedCanvases(
@@ -247,6 +303,13 @@ function ensurePromotedCanvasState(
   }
   return st;
 }
+
+/**
+ * Wire-format `borderRadius` sentinel emitted by `element_layer_rect` / `batch_geometry`
+ * when a `<canvas>` is visible (`CanvasPromotionState::Inline`) but must demote to inline
+ * UI painting because CSS effects or an opaque ancestor background prevent promotion.
+ */
+const CANVAS_LAYER_INLINE_BORDER_RADIUS = -1;
 
 function ensureCanvasMarkedPromoted(
   dom: BlitzDocument,
@@ -342,6 +405,7 @@ function syncSinglePromotedCanvas(
   batchedRects: Map<bigint, Float64Array> | undefined,
   layoutEpoch: number,
   el: UiElement,
+  nativeZOrderCanvas: boolean,
   targetKernel: unknown,
   allocateTexture: (width: number, height: number) => number,
   destroyTexture: (texId: number) => void,
@@ -349,8 +413,6 @@ function syncSinglePromotedCanvas(
 ): BlitzCanvasLayer | undefined {
   const handle = el.nativeCanvasHandle;
   if (!handle || typeof handle.uploadToKernel !== 'function') return undefined;
-  const nativeZOrderCanvas = isNativeZOrderCanvasSupported(coreAny);
-  if (!ensureCanvasMarkedPromoted(dom, coreAny, el, nativeZOrderCanvas)) return undefined;
 
   const existing = promotedState.get(el);
   if (existing === undefined && hiddenLayoutEpochs.get(el) === layoutEpoch) return undefined;
@@ -359,6 +421,15 @@ function syncSinglePromotedCanvas(
   const [x = 0, y = 0, width = 0, height = 0, borderRadius = 0, viewportWidth, viewportHeight] =
     rect;
   if (width <= 0.5 || height <= 0.5) {
+    if (borderRadius <= CANVAS_LAYER_INLINE_BORDER_RADIUS && dom.promotedCanvases.has(el)) {
+      dom.promotedCanvases.delete(el);
+      try {
+        coreAny.set_canvas_layer_promoted?.(el.coreId, false);
+        onCoreMutate?.();
+      } catch {
+        // Ignore stale node errors during demotion.
+      }
+    }
     handleZeroSizedPromotedCanvas(
       coreAny,
       existing,
@@ -370,6 +441,7 @@ function syncSinglePromotedCanvas(
     );
     return undefined;
   }
+  if (!ensureCanvasMarkedPromoted(dom, coreAny, el, nativeZOrderCanvas)) return undefined;
   hiddenLayoutEpochs.delete(el);
   if (!viewportWidth || !viewportHeight) {
     throw new Error('Promoted canvas geometry requires the native UI viewport dimensions');
@@ -429,9 +501,9 @@ function collectStalePromotedCanvasIds(
   hiddenCanvasEpochs: WeakMap<UiElement, number>,
   activeCanvases: readonly UiElement[],
   layoutEpoch: number,
-): bigint[] {
-  const nativeZOrder = isNativeZOrderCanvasSupported(coreAny);
-  const staleIds: bigint[] = [];
+  nativeZOrder: boolean,
+): bigint[] | undefined {
+  let staleIds: bigint[] | undefined;
   for (let i = 0; i < activeCanvases.length; i++) {
     const el = activeCanvases[i] as UiElement;
     const handle = el.nativeCanvasHandle;
@@ -442,6 +514,7 @@ function collectStalePromotedCanvasIds(
     if (existing?.lastLayoutEpoch === layoutEpoch && existing.lastLayerRect !== undefined) {
       continue;
     }
+    if (staleIds === undefined) staleIds = [];
     staleIds.push(el.coreId);
   }
   return staleIds;
@@ -454,6 +527,7 @@ function batchStalePromotedCanvasRects(
   hiddenCanvasEpochs: WeakMap<UiElement, number>,
   activeCanvases: readonly UiElement[],
   layoutEpoch: number,
+  nativeZOrder: boolean,
   deviceScale: number,
   resizeObservers: { collectTargetIds(out: Set<bigint>): void },
 ): Map<bigint, Float64Array> | undefined {
@@ -465,8 +539,9 @@ function batchStalePromotedCanvasRects(
     hiddenCanvasEpochs,
     activeCanvases,
     layoutEpoch,
+    nativeZOrder,
   );
-  if (staleIds.length === 0) return undefined;
+  if (staleIds === undefined) return undefined;
   try {
     const batchIdSet = new Set<bigint>(staleIds);
     resizeObservers.collectTargetIds(batchIdSet);
@@ -728,6 +803,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
   const resizeObservers = createResizeObservers(dom, () => deviceScale);
   const promotedState = new Map<UiElement, PromotedCanvasState>();
   const hiddenCanvasEpochs = new WeakMap<UiElement, number>();
+  const nativeZOrderCache = createNativeZOrderCache();
   const activeLayers: BlitzCanvasLayer[] = [];
   let disposed = false;
   const dispose = () => {
@@ -823,6 +899,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       const bytes = dom.read('paint', (kernel) => kernel.paint());
       clockGate.afterPaint();
       if (bytes.length > 0) {
+        nativeZOrderCache.compositorDirty = true;
         dom.bumpVisualStyleEpoch();
         resources.start(options.onError);
       }
@@ -859,6 +936,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       });
       clockGate.afterPaint();
       if (painted) {
+        nativeZOrderCache.compositorDirty = true;
         dom.markPainted();
         resources.start(options.onError);
       }
@@ -885,7 +963,12 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
 
       const markDirty = () => clockGate.markDirty();
       retireDetachedPromotedCanvases(dom, coreAny, promotedState, activeCanvases, markDirty);
-      const layoutEpoch = dom.rectMutationEpoch;
+      if (activeCanvases.length === 0) return activeLayers;
+      const nativeZOrder = isNativeZOrderCanvasSupported(coreAny, nativeZOrderCache);
+      const coreVersion = dom.getCoreLayoutVersion();
+      // A DOM mutation can dirty geometry before the native layout advances.
+      const layoutEpoch =
+        coreVersion >= 0 ? coreVersion + dom.layoutMutationEpoch : dom.rectMutationEpoch;
       const batchedRects = batchStalePromotedCanvasRects(
         dom,
         coreAny,
@@ -893,6 +976,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
         hiddenCanvasEpochs,
         activeCanvases,
         layoutEpoch,
+        nativeZOrder,
         deviceScale,
         resizeObservers,
       );
@@ -906,6 +990,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
           batchedRects,
           layoutEpoch,
           el,
+          nativeZOrder,
           targetKernel,
           allocateTexture,
           destroyTexture,
@@ -916,21 +1001,27 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       return activeLayers;
     },
     paintBackend(): string {
-      return dom.read('paintBackend', (kernel) => {
-        const k = kernel as unknown as { paint_backend?: () => string };
-        return typeof k.paint_backend === 'function' ? k.paint_backend() : 'wasm';
-      });
+      return dom.read('paintBackend', (kernel) =>
+        getCachedPaintBackend(kernel as unknown as PromotedCanvasCoreOps, nativeZOrderCache),
+      );
     },
     isCompositorActive(): boolean {
       return dom.read('isCompositorActive', (kernel) => {
         const k = kernel as unknown as PromotedCanvasCoreOps;
-        const backend = typeof k.paint_backend === 'function' ? k.paint_backend() : 'wasm';
+        const backend = getCachedPaintBackend(k, nativeZOrderCache);
         if (backend !== 'vello_gpu') return false;
-        return typeof k.is_compositor_active === 'function' ? k.is_compositor_active() : true;
+        const active =
+          typeof k.is_compositor_active === 'function' ? k.is_compositor_active() : true;
+        nativeZOrderCache.compositorFn = k.is_compositor_active;
+        nativeZOrderCache.setCanvasTexFn = k.set_canvas_texture;
+        nativeZOrderCache.compositorDirty = false;
+        nativeZOrderCache.supported = typeof k.set_canvas_texture === 'function' && active;
+        return active;
       });
     },
     setCompositorEnabled(enabled: boolean): void {
       clockGate.markDirty();
+      nativeZOrderCache.compositorDirty = true;
       dom.read('setCompositorEnabled', (kernel) => {
         const k = kernel as unknown as PromotedCanvasCoreOps;
         k.set_compositor_enabled?.(enabled);
@@ -963,6 +1054,7 @@ export async function createBlitzUi(options: BlitzUiOptions): Promise<BlitzUi> {
       const frame = dom.read('paintGpu', (kernel) => kernel.paint_gpu()) as UiGpuFrame | null;
       clockGate.afterPaint();
       if (frame !== null) {
+        nativeZOrderCache.compositorDirty = true;
         dom.bumpVisualStyleEpoch();
         resources.start(options.onError);
       }

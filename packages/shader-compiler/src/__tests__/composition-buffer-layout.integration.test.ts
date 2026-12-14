@@ -1,3 +1,5 @@
+import { describe, expect, it } from 'vitest';
+import { compileShader } from '../compile.js';
 import {
   composeShader,
   emit_reflection,
@@ -5,9 +7,7 @@ import {
   parseReflectionWire,
   specializeComputeEntries,
   validate,
-} from '@forgeax/engine-naga';
-import { describe, expect, it } from 'vitest';
-import { compileShader } from '../compile.js';
+} from '../naga/index.js';
 
 const ALIGNED_BUFFER = `\
 struct Data {

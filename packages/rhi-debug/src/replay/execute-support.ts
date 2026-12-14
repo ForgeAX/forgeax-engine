@@ -1,15 +1,91 @@
 // @forgeax/engine-rhi-debug/src/replay/execute-support -- replay event helpers.
 
-import type { RhiCommandEncoder } from '@forgeax/engine-rhi';
-import { ok, type Result } from '@forgeax/engine-types';
+/// <reference types="@webgpu/types" />
+
+import { err, ok, type Result } from '@forgeax/engine-types';
 import { debugFailure, type RhiDebugError } from '../errors';
 import type { InitialDataSlice, RhiCallEvent, Tape, TapeBlob } from '../protocol/types';
+import {
+  RAY_QUERY_WGSL_ENABLE,
+  type RecordableGPUCommandEncoder,
+  webgpuRayQueryCaps,
+  wgslEnablesRayQuery,
+} from '../ray-query';
 import type { ReplayExecutionContext } from './execute';
 import type { ReplayResourceValues } from './resources';
+
+export type ReplayShaderCompilerError =
+  | Error
+  | string
+  | { readonly code?: string; readonly hint?: string; readonly message?: string };
+
+export type ReplayShaderCompiler = (
+  device: GPUDevice,
+  desc: { readonly code: string; readonly label?: string | undefined },
+) => Promise<Result<GPUShaderModule, ReplayShaderCompilerError>>;
+
+export async function compileReplayShaderModule(
+  device: GPUDevice,
+  desc: { readonly code: string; readonly label?: string | undefined },
+): Promise<Result<GPUShaderModule, ReplayShaderCompilerError>> {
+  if (wgslEnablesRayQuery(desc.code)) {
+    const rayCaps = webgpuRayQueryCaps(device);
+    if (!rayCaps.supported) {
+      return err(
+        new Error(
+          `shader module with '${RAY_QUERY_WGSL_ENABLE}' requires hardware Ray Query (${rayCaps.reason})`,
+        ),
+      );
+    }
+  }
+  let module: GPUShaderModule;
+  try {
+    module = device.createShaderModule(
+      desc.label === undefined ? { code: desc.code } : { code: desc.code, label: desc.label },
+    );
+  } catch (cause) {
+    return err(cause instanceof Error ? cause : new Error(String(cause)));
+  }
+  if (typeof module.getCompilationInfo !== 'function') return ok(module);
+  let info: GPUCompilationInfo;
+  try {
+    info = await module.getCompilationInfo();
+  } catch {
+    return ok(module);
+  }
+  const errors = info.messages.filter((m) => m.type === 'error');
+  if (errors.length > 0) {
+    return err(new Error(errors.map((m) => m.message).join('; ')));
+  }
+  return ok(module);
+}
 
 /** Decoded tape events are immutable replay input, so entries borrow them uncopied. */
 export function eventRecord(event: RhiCallEvent): Record<string, unknown> {
   return event as unknown as Record<string, unknown>;
+}
+
+function formatCause(cause: unknown): string {
+  if (cause instanceof Error) return cause.message;
+  if (typeof cause === 'string') return cause;
+  if (cause !== null && typeof cause === 'object') {
+    const record = cause as {
+      code?: unknown;
+      hint?: unknown;
+      message?: unknown;
+      detail?: { cause?: unknown } | undefined;
+    };
+    if (typeof record.detail?.cause === 'string' && record.detail.cause.length > 0) {
+      return record.detail.cause;
+    }
+    if (typeof record.message === 'string' && record.message.length > 0) return record.message;
+    if (typeof record.code === 'string' && typeof record.hint === 'string') {
+      return `${record.code}: ${record.hint}`;
+    }
+    if (typeof record.hint === 'string') return record.hint;
+    if (typeof record.code === 'string') return record.code;
+  }
+  return String(cause);
 }
 
 export function eventFailure(
@@ -22,7 +98,7 @@ export function eventFailure(
     eventIndex,
     kind: event.kind,
     stage,
-    cause: cause instanceof Error ? cause.message : String(cause),
+    cause: formatCause(cause),
   });
 }
 
@@ -85,15 +161,19 @@ export function clearBuffer(
   const buffer = context.table.require(event.handleId, 'buffer', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
   if (!buffer.ok) return buffer;
-  encoder.value.clearBuffer(buffer.value, event.offset, event.size);
-  return ok(undefined);
+  try {
+    encoder.value.clearBuffer(buffer.value, event.offset, event.size);
+    return ok(undefined);
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'encode', cause);
+  }
 }
 
 export function commandEncoderCall(
   context: ReplayExecutionContext,
   event: Extract<RhiCallEvent, { kind: 'pushDebugGroup' | 'popDebugGroup' | 'insertDebugMarker' }>,
   eventIndex: number,
-  call: (encoder: RhiCommandEncoder) => void,
+  call: (encoder: RecordableGPUCommandEncoder) => void,
 ): Result<void, RhiDebugError> {
   const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
@@ -108,11 +188,15 @@ export function finish(
 ): Result<void, RhiDebugError> {
   const encoder = context.table.require(event.cmdHandleId, 'command', eventIndex, event.kind);
   if (!encoder.ok) return encoder;
-  const result = encoder.value.finish();
-  if (!result.ok) return eventFailure(eventIndex, event, 'finish', result.error);
+  let commandBuffer: GPUCommandBuffer;
+  try {
+    commandBuffer = encoder.value.finish();
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'finish', cause);
+  }
   return context.table.set(
     event.cmdHandleId,
-    { kind: 'command-buffer', value: result.value },
+    { kind: 'command-buffer', value: commandBuffer },
     eventRecord(event),
   );
 }
@@ -139,8 +223,12 @@ export function seedInitialData(
   const bytes = blob(context.tape, event.dataHash, event, eventIndex);
   if (!bytes.ok) return bytes;
   if (entry?.resource.kind === 'buffer') {
-    const result = context.queue.writeBuffer(entry.resource.value, 0, bytes.value);
-    return result.ok ? ok(undefined) : eventFailure(eventIndex, event, 'write', result.error);
+    try {
+      context.queue.writeBuffer(entry.resource.value, 0, bytes.value as Uint8Array<ArrayBuffer>);
+      return ok(undefined);
+    } catch (cause) {
+      return eventFailure(eventIndex, event, 'write', cause);
+    }
   }
   return eventFailure(
     eventIndex,
@@ -160,8 +248,9 @@ export function passCall<K extends 'render-pass' | 'compute-pass' | 'pass'>(
   ) => Result<void, RhiDebugError>,
 ): Result<void, RhiDebugError> {
   const passId = 'passHandleId' in event ? event.passHandleId : undefined;
-  if (passId === undefined)
+  if (passId === undefined) {
     return eventFailure(eventIndex, event, 'lookup', 'pass handle is missing');
+  }
   const resource = context.table.get(passId)?.resource;
   if (
     resource === undefined ||
@@ -186,15 +275,6 @@ export function voidPassCall<K extends 'render-pass' | 'compute-pass' | 'pass'>(
     call(pass);
     return ok(undefined);
   });
-}
-
-export function checkResult(
-  result: Result<unknown, unknown>,
-  eventIndex: number,
-  event: RhiCallEvent,
-  stage: 'lookup' | 'create' | 'write' | 'encode' | 'finish' | 'submit',
-): Result<void, RhiDebugError> {
-  return result.ok ? ok(undefined) : eventFailure(eventIndex, event, stage, result.error);
 }
 
 export function missingResource(

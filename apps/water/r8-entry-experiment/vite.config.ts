@@ -7,7 +7,7 @@ import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine/types';
 import { createParticleCodeNativeCookerFromRoots } from '@forgeax/engine/vfx-compiler';
 import { createMaterialPackCooker, createTextureGeneratorPackCooker } from '@forgeax/engine-shader-compiler';
 import { pluginPack } from '@forgeax/engine-vite-plugin-pack';
-import { vitePluginRhiDebug } from '@forgeax/engine-vite-plugin-rhi-debug';
+import { vitePluginRhiDebug } from '@forgeax/engine-rhi-debug/vite';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
 import { defineConfig } from 'vite';
 import { WATER_ENTRY_SPLASH_MATERIAL_PARTICLE_INPUTS } from '../r8-integration-acceptance/assets/vfx/water-entry-splash-material-inputs';

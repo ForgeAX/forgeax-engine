@@ -31,7 +31,7 @@ export const PortalState = defineComponent('CollectathonPortalState', {
 
 /**
  * Guardian per-entity AI state (per-entity component mode, NOT a global
- * defineState -- the global state machine is GameState Title/Play/Win/Lose).
+ * the game phase -- the game lifecycle is GameState Title/Play/Win/Lose).
  * Each Guardian carries its own `mode` so guardian-ai switches on it per entity:
  *   0 = patrol  (walk the waypoint loop)
  *   1 = chase   (move toward the player)

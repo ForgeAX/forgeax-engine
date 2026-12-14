@@ -45,7 +45,7 @@ const probes = vi.hoisted(() => {
   };
 });
 
-vi.mock('@forgeax/engine-platform-browser', async () => {
+vi.mock('@forgeax/engine-platform/browser', async () => {
   const { ok } = await import('@forgeax/engine-types');
   return {
     createBrowserPlatform: vi.fn(() =>
@@ -121,7 +121,7 @@ vi.mock('@forgeax/engine-input', async (original) => ({
   ),
 }));
 
-vi.mock('@forgeax/engine-audio-webaudio', () => ({
+vi.mock('@forgeax/engine-audio/webaudio', () => ({
   createHostAudioConsumer: vi.fn(() => ({
     consume: vi.fn(),
     dispose: probes.audioDispose,

@@ -20,7 +20,7 @@ import { invokeModelingRpc, prependU64 } from './protocol';
 import type { RustFxemNames } from './query-export';
 import { err, KernelError, type KernelResult, ok } from './result';
 
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/freeform_tess.rs) ----
+// ---- Wire Constants (matched with packages/modeling-kernel/rust/crates/kernel-wasm/src/freeform_tess.rs) ----
 
 const DOMAIN_REGION_KIND_UV = 0;
 const DOMAIN_REGION_KIND_VIEW = 1;

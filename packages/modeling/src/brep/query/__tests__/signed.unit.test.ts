@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { box, cone, cylinder, sphere, torus } from '../../build';
+import { signedDistance } from '../../query';
 import { len3 } from '../../vec';
-import { signedDistance } from '../distance';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

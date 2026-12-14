@@ -30,7 +30,7 @@ without an output parameter remain explicit allocation sites. `ray.create` and
 ## 30-second self-introduction
 
 - **ABI**: Seven `Float32Array & { readonly __<dim>: void }` types (`Vec2 / Vec3 / Vec4 / Quat / Mat3 / Mat4 / Color`) plus plain-object `Euler`. Brands prevent dimension mixing at compile time; TypedArrays upload directly to the GPU at runtime.
-- **Surface**: 20 namespaces and 217 functions (vec2:20 / vec3:21 / vec4:18 / mat3:10 / mat4:35 / quat:23 / euler:6 / color:12 / curve3:4 / easing:4 / noise:1 / frustum:4 / ray:9 / ray2:11 / box2:13 / box3:7 / circle2:10 / sphere:5 / f32-to-f16-bytes:3 / rng:1), through one entry: `import { Vec3, vec3, ... } from '@forgeax/engine-math'`.
+- **Surface**: 20 namespaces and 227 functions (vec2:20 / vec3:21 / vec4:18 / mat3:10 / mat4:35 / quat:23 / euler:6 / color:12 / curve3:4 / easing:14 / noise:1 / frustum:4 / ray:9 / ray2:11 / box2:13 / box3:7 / circle2:10 / sphere:5 / f32-to-f16-bytes:3 / rng:1), through one entry: `import { Vec3, vec3, ... } from '@forgeax/engine-math'`.
 - **Style**: Pure-function namespaces in the gl-matrix / wgpu-matrix style, with mandatory first-position output parameters (`func(out, ...args)`), zero allocation and safe aliasing (`add(v, v, v)` is valid).
 - **Errors**: Silent fallback throughout: no throws, `null`, `Result` or `console.warn`. Degenerate behavior is documented by JSDoc `@degrade`, this README's fallback table and `*.test-d.ts`.
 
@@ -72,7 +72,7 @@ Within each namespace, functions roughly follow construction, comparison, arithm
 | **`euler`** (6) | `create / clone / set / toQuat / fromQuat / fromRotationMatrix` |
 | **`color`** (12) | `create / clone / srgbToLinear / linearToSrgb / rgbToXyzMatrix / rgbGamutMatrix / linearSrgbToLinearDisplayP3 / linearDisplayP3ToLinearSrgb / displayP3ToLinear / fromHex / fromCss / toHex` |
 | **`curve3`** (4) | `catmullRom / catmullRomTangent / arcLengths / parameterAtDistance` |
-| **`easing`** (4) | `cubicInOut / smoothstep / smootherstep / elasticInOut` — scalar time-remaps (clamp t to [0,1]; Bevy `EaseFunction`; slow-in/slow-out with elastic overshoot). Growable home for further ease variants |
+| **`easing`** (14) | `linear / quadIn / quadOut / quadInOut / cubicIn / cubicOut / cubicInOut / sineInOut / expoOut / backOut / bounceOut / smoothstep / smootherstep / elasticInOut` — scalar time-remaps (clamp t to [0,1]; Bevy `EaseFunction`). Scene `Tween.ease` selects them by name |
 | **`noise`** (1) | `perlin1d` — 1D Perlin noise returning [-1,1]. Deterministic, smooth (nearby inputs → nearby outputs); canonical permutation table matching Bevy's `2d_screen_shake`. Growable home for 2D/3D/Simplex variants |
 | **`rng`** (1) | `create` — seeded sfc32 stream `Rng { seed, next, int, range, pick, fork }` for deterministic procedural content; see [rng](#rng-seeded-procedural-streams) |
 | **`frustum`** (4) | `create / fromViewProjection / intersectsBox / intersectsSphere` |

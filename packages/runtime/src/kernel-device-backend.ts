@@ -59,7 +59,7 @@ export function mayRetryKernelOnWebGl2(
 }
 
 /**
- * The initialized wgpu-wasm module that contains the device-owning kernel, or why this host
+ * The initialized render-wasm module that contains the device-owning kernel, or why this host
  * could not load it.
  */
 export async function loadKernelWasmModule(): Promise<
@@ -76,7 +76,7 @@ export async function loadKernelWasmModule(): Promise<
     ) {
       return { ok: true, module: ns };
     }
-    return { ok: false, reason: 'the wgpu-wasm payload has no device-owning kernel' };
+    return { ok: false, reason: 'the render-wasm payload has no device-owning kernel' };
   } catch (cause) {
     return { ok: false, reason: cause instanceof Error ? cause.message : String(cause) };
   }

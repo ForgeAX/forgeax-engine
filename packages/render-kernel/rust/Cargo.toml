@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/kernel-core",
     "crates/kernel-wgpu",
+    "crates/rhi-tape-recorder",
+    "crates/rhi-tape-replayer",
+    "crates/wgpu-ray-query",
 ]
 
 [profile.release]

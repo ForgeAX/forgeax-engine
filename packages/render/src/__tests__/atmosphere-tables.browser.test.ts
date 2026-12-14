@@ -9,10 +9,10 @@ import {
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
-import { ensureReady } from '@forgeax/engine-wgpu-wasm';
+import { ensureReady } from '@forgeax/engine-render-wasm';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { earthAtmosphere } from './atmosphere-fixture';
 import { runAtmosphereTables } from './atmosphere-tables-gpu';
 import { VIEW_UNIFORM_BYTES, writeAtmosphereUniform } from './atmosphere-view-ubo.fixture';

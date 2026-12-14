@@ -6,7 +6,7 @@ import { imageImporter } from '@forgeax/engine-image/image-importer';
 import { createMaterialPackCooker } from '@forgeax/engine-shader-compiler';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { pluginPack, reloadAssetHost } from '@forgeax/engine-vite-plugin-pack';
-import vitePluginRhiDebug from '@forgeax/engine-vite-plugin-rhi-debug';
+import vitePluginRhiDebug from '@forgeax/engine-rhi-debug/vite';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
 import { defineConfig } from 'vite';
 

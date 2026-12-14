@@ -1,5 +1,8 @@
-import { AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
-import { videoContribution } from '@forgeax/engine-graphics-extras';
+import {
+  AssetRegistry,
+  createCatalogSource,
+  videoContribution,
+} from '@forgeax/engine-assets-runtime';
 import { createRuntimePackPublication } from '@forgeax/engine-pack/runtime';
 import { expect, expectTypeOf, it } from 'vitest';
 

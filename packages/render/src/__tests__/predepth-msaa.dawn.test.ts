@@ -1,13 +1,9 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import {
-  attachRecorder,
-  buildFrameModel,
-  decodeTape,
-  readbackTexturePixels,
-} from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { buildFrameModel, decodeTape, readbackTexturePixels } from '@forgeax/engine-rhi-debug';
 import type { MaterialRenderState } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
+import * as backend from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { materialDepthStencil, seededDepthRenderState } from '../material-render-state';
 
 it('preserves every masked MSAA edge sample when base shading reuses read-only primary depth', async () => {

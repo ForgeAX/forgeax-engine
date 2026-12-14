@@ -45,7 +45,7 @@ const HEIGHT = 150;
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(
     `[writeback] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -114,7 +114,7 @@ const { renderComponentsPlugin } = await import('@forgeax/engine-render');
 const { ChildOf, scenePlugin, Transform } = await import('@forgeax/engine-scene');
 const { createKernelCompatRenderer, rootsToSceneAsset, serializeSceneAssetToPack } = await import('@forgeax/engine-runtime');
 const { SceneInstance } = await import('@forgeax/engine-render');
-const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
+const { Skin, skinningPlugin } = await import('@forgeax/engine-geometry/skinning');
 const { AssetGuid } = await import('@forgeax/engine-pack/guid');
 // Fox scene nodes carry AnimationTargetId; importing the animation entrypoint
 // registers that component before SceneAsset instantiation resolves its names.

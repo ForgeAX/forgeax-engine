@@ -6,7 +6,7 @@ import { type EditMesh, type Model, model, sel } from '@forgeax/engine-modeling'
 import { sphere, tessellate, torus } from '@forgeax/engine-modeling/brep';
 import type { Result } from '@forgeax/engine-types';
 import { lumpySphere } from '../../scripts/quad-eval/cases';
-import type { TriMesh } from '../../src/quad/trimesh';
+import type { TriMesh } from '../../src/quad/__tests__/helpers/trimesh';
 import { buildFeatureBracket } from '../feature-bracket/body';
 
 function must<T, E>(r: Result<T, E>): T {

@@ -74,6 +74,7 @@ export interface KernelSceneSourceIncrementalInput {
 export interface KernelSceneSourceHost {
   readonly supportsScene4Bgl: boolean;
   readonly supportsForwardExtras?: boolean | undefined;
+  readonly supportsSplitVertexStreams?: boolean | undefined;
   allocateRenderObjectId(): RenderObjectId;
   allocateSkinRange(jointCount: number): number;
   releaseSkinRange(offset: number, jointCount: number): void;
@@ -143,6 +144,7 @@ export interface KernelSceneSourceHost {
     input: KernelStandardMaterialInput,
     params: Float32Array,
   ): Result<MaterialId, KernelError>;
+  updateMaterialExtraParams?(key: KernelResourceKey, extraParams: Float32Array): boolean;
   registerCustomShader(
     key: KernelResourceKey,
     code: string,
@@ -235,6 +237,10 @@ export class KernelSceneSource {
 
   get fallbackDraws(): readonly KernelUniformFallbackDraw[] {
     return this.currentFallbackDraws;
+  }
+
+  get supportsSplitVertexStreams(): boolean {
+    return this.host.supportsSplitVertexStreams === true;
   }
 
   get sceneRevision(): number {
@@ -378,6 +384,11 @@ export class KernelSceneSource {
     const res = this.host.ensureMaterialWithParams(this.scopeMaterialInput(input, scoped), params);
     if (res.ok) this.ownedMaterialKeys.add(scoped);
     return res;
+  }
+
+  updateMaterialExtraParams(key: KernelResourceKey, extraParams: Float32Array): boolean {
+    if (this.isDisposed || !this.host.updateMaterialExtraParams) return false;
+    return this.host.updateMaterialExtraParams(this.scopeKey(key), extraParams);
   }
 
   registerCustomShader(
@@ -584,9 +595,42 @@ export class KernelSceneSource {
             }
             return b;
           });
+    const scopedTextureKeyProps: Record<string, KernelResourceKey | undefined> = {};
+    for (const [prop, val] of Object.entries(input)) {
+      if (
+        val !== undefined &&
+        (prop.endsWith('TextureKey') || prop === 'gradientMapKey' || prop === 'albedoTextureKey')
+      ) {
+        scopedTextureKeyProps[prop] = resolveTex(val as KernelResourceKey);
+      }
+    }
+    const scopedExtendedMaps =
+      input.extendedMaps === undefined
+        ? undefined
+        : Object.fromEntries(
+            Object.entries(input.extendedMaps).map(([slotName, entry]) => {
+              if (entry === undefined || entry === null || typeof entry !== 'object') {
+                return [slotName, entry];
+              }
+              return [
+                slotName,
+                {
+                  ...entry,
+                  ...(entry.textureKey !== undefined
+                    ? { textureKey: resolveTex(entry.textureKey) }
+                    : {}),
+                  ...(entry.samplerKey !== undefined
+                    ? { samplerKey: resolveSampler(entry.samplerKey) }
+                    : {}),
+                },
+              ];
+            }),
+          );
     return {
       ...input,
+      ...scopedTextureKeyProps,
       key: scopedKey,
+      ...(scopedExtendedMaps === undefined ? {} : { extendedMaps: scopedExtendedMaps }),
       ...(scopedCustomBindings === undefined ? {} : { customBindings: scopedCustomBindings }),
       ...(input.customShaderKey === undefined
         ? {}

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { type NurbsSurface, surfaceDerivatives, surfacePoint } from '../nurbs';
-import { surfaceDeviation } from '../surface-deviation';
+import { surfaceDeviation } from './helpers/surface-deviation';
 
 const plane: NurbsSurface = {
   degreeU: 1,

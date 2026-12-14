@@ -122,6 +122,23 @@ export interface VirtualAxisSample {
   readonly y: number;
 }
 
+/**
+ * Writer for on-screen controls. The presentation realm (DOM or native UI) calls
+ * it; the values reach every realm inside the ordinary input sample, where
+ * `virtualAxis` / `virtualButton` action bindings and `snap.virtualAxis` read them.
+ * Empty names and non-finite values are ignored.
+ */
+export interface VirtualControls {
+  /** Hold a stick at `(x, y)`; each component is clamped to [-1, 1]. `(0, 0)` releases it. */
+  setAxis(name: string, x: number, y: number): void;
+  /** Add a drag delta; the sum is delivered by the next sample and then cleared. */
+  addAxis(name: string, dx: number, dy: number): void;
+  /** Hold or release a button. A press is kept until the next sample, so a tap shorter than a frame still fires once. */
+  setButton(name: string, held: boolean): void;
+  /** Release every virtual control, for example when the UI loses its contacts. */
+  reset(): void;
+}
+
 export type XrInputHand = 'left' | 'right';
 
 export interface XrPoseSnapshot {
@@ -410,6 +427,8 @@ export interface InputSnapshot {
  */
 export interface InputBackend {
   readonly feedback?: GamepadFeedback;
+  /** On-screen control writer; present on hosts that merge virtual controls into the sample. */
+  readonly virtualControls?: VirtualControls;
   dispatchFeedback?(intents: readonly GamepadFeedbackIntent[]): void;
   /**
    * Produce one frame's worth of input data and reset the per-frame
@@ -502,6 +521,8 @@ export interface InputBackendSample {
   readonly pointerEvents?: readonly PointerPhaseEvent[];
   /** M3+ virtual joystick axis outputs (optional — absent when no virtual joysticks configured). */
   readonly virtualAxes?: readonly VirtualAxisSample[];
+  /** Held or tapped on-screen buttons (absent when none is active). */
+  readonly virtualButtons?: ReadonlySet<string>;
   /** M5+ continuous gesture values (optional — absent when no gesture is active). */
   readonly gestures?: GestureState;
   /** M5+ per-frame gesture event queue (optional — absent when no gesture activity occurred). */

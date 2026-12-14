@@ -18,28 +18,10 @@ use forgeax_render_kernel_wgpu::{
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use serde::Deserialize;
 use crate::window::{JsWindowEvent, JsWindowFacts, KernelNativeWindow, NativeWindowOptions};
 
 fn map_err(err: NativeKernelError) -> Error {
     Error::from_reason(err.to_string())
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct JsCullItem {
-    view_proj: Vec<f32>,
-    camera_pos: [f32; 3],
-    #[serde(default = "default_mask")]
-    layer_mask: u32,
-    #[serde(default)]
-    flags: u32,
-    #[serde(default)]
-    lod_bias: f32,
-}
-
-fn default_mask() -> u32 {
-    0xFFFF_FFFF
 }
 
 #[napi(object)]
@@ -71,6 +53,8 @@ pub struct JsFrameReceipt {
     pub submitted_pass_count: u32,
     pub merged_pass_count: u32,
     pub submitted_draw_count: u32,
+    pub submitted_scene_draw_count: u32,
+    pub submitted_triangle_count: f64,
     pub submitted_indirect_count: u32,
     pub pending_pipeline_count: u32,
     pub first_missing_object_id: u32,
@@ -631,6 +615,11 @@ impl NativeRenderKernelHandle {
     }
 
     #[napi(catch_unwind)]
+    pub fn supports_split_vertex_streams(&self) -> bool {
+        true
+    }
+
+    #[napi(catch_unwind)]
     pub fn commit_scene_delta(&self, bytes: Uint8Array) -> Result<u32> {
         self.rt()?
             .commit_scene_delta(bytes.as_ref().to_vec())
@@ -712,6 +701,8 @@ impl NativeRenderKernelHandle {
             submitted_pass_count: r.submitted_pass_count,
             merged_pass_count: r.merged_pass_count,
             submitted_draw_count: r.submitted_draw_count,
+            submitted_scene_draw_count: r.submitted_scene_draw_count,
+            submitted_triangle_count: r.submitted_triangle_count as f64,
             submitted_indirect_count: r.submitted_indirect_count,
             pending_pipeline_count: r.pending_pipeline_count,
             first_missing_object_id: r.first_missing_object_id,
@@ -737,31 +728,15 @@ impl NativeRenderKernelHandle {
         width: u32,
         height: u32,
         delta_bytes: Option<Uint8Array>,
-        culls_json: String,
+        culls_payload: Either<Uint8Array, String>,
         input_cmds: Uint32Array,
         uniform_bytes: Uint8Array,
     ) -> Result<f64> {
-        let js_culls: Vec<JsCullItem> = if culls_json.is_empty() || culls_json == "[]" {
-            Vec::new()
-        } else {
-            serde_json::from_str(&culls_json)
-                .map_err(|e| Error::from_reason(format!("invalid culls json: {e}")))?
-        };
-        let mut culls = Vec::with_capacity(js_culls.len());
-        for c in js_culls {
-            if c.view_proj.len() < 16 {
-                return Err(Error::from_reason("cull item viewProj must have 16 floats"));
-            }
-            let mut vp = [0.0f32; 16];
-            vp.copy_from_slice(&c.view_proj[..16]);
-            culls.push(NativeCullRequest {
-                view_proj: vp,
-                camera_pos: c.camera_pos,
-                layer_mask: c.layer_mask,
-                flags: c.flags,
-                lod_bias: c.lod_bias,
-            });
+        let culls = match &culls_payload {
+            Either::A(bytes) => crate::abi_impl::decode_culls_binary(bytes.as_ref()),
+            Either::B(json) => crate::abi_impl::decode_culls_json(json),
         }
+        .map_err(Error::from_reason)?;
         let seq = self
             .rt()?
             .submit_pipelined_frame_async(
@@ -863,6 +838,29 @@ impl NativeRenderKernelHandle {
         })
     }
 
+
+    #[napi(catch_unwind)]
+    pub fn arm_rhi_capture(&self, options_json: Option<String>) -> Result<f64> {
+        let rt = self
+            .thread
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("NativeRenderKernelHandle has been disposed"))?;
+        let id = rt
+            .arm_rhi_capture(options_json.unwrap_or_default())
+            .map_err(map_err)?;
+        Ok(id as f64)
+    }
+
+    #[napi(catch_unwind)]
+    pub fn take_rhi_capture(&self, capture_id: f64) -> Result<Buffer> {
+        let rt = self
+            .thread
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("NativeRenderKernelHandle has been disposed"))?;
+        let taken = rt.take_rhi_capture(capture_id as u64).map_err(map_err)?;
+        Ok(Buffer::from(taken.unwrap_or_default()))
+    }
+
     #[napi(catch_unwind)]
     pub fn dispose(&mut self) {
         if let (Some(_), Some(rt)) = (&self.window, &self.thread) {
@@ -953,5 +951,94 @@ pub fn io_gzip_compress(bytes: Uint8Array) -> Result<Buffer> {
 pub fn io_gzip_decompress(bytes: Uint8Array) -> Result<Buffer> {
     crate::io_vfs::gzip_decompress(bytes.as_ref())
         .map(Buffer::from)
+        .map_err(Error::from_reason)
+}
+
+
+#[napi(catch_unwind)]
+pub fn rhi_replay_open(tape_bytes: Uint8Array) -> Result<f64> {
+    crate::abi_impl::rhi_replay_open(tape_bytes.as_ref())
+        .map(|id| id as f64)
+        .map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn rhi_replay_info_json(session: f64) -> Result<String> {
+    crate::abi_impl::rhi_replay_info_json(session as u64).map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn rhi_replay_read_resources(session: f64, request_json: String) -> Result<Buffer> {
+    crate::abi_impl::rhi_replay_read_resources(session as u64, &request_json)
+        .map(Buffer::from)
+        .map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn rhi_replay_time_frame(session: f64, options_json: Option<String>) -> Result<Buffer> {
+    crate::abi_impl::rhi_replay_time_frame(
+        session as u64,
+        options_json.as_deref().unwrap_or("{}"),
+    )
+    .map(Buffer::from)
+    .map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn rhi_replay_close(session: f64) -> Result<()> {
+    crate::abi_impl::rhi_replay_close(session as u64).map_err(Error::from_reason)
+}
+
+
+fn parse_world_handle(world: Either<BigInt, f64>) -> u64 {
+    match world {
+        Either::A(bi) => bi.get_u64().1,
+        Either::B(n) => if n >= 0.0 { n as u64 } else { 0 },
+    }
+}
+
+#[napi(catch_unwind)]
+pub fn physics_create_world(dim: u32, config_json: Option<String>) -> Result<BigInt> {
+    crate::abi_impl::physics_create_world(dim, config_json.as_deref().unwrap_or("{}"))
+        .map(BigInt::from)
+        .map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn physics_dispose_world(world: Either<BigInt, f64>) -> Result<()> {
+    crate::abi_impl::physics_dispose_world(parse_world_handle(world))
+        .map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn physics_exec_batch_fxp1(world: Either<BigInt, f64>, cmd_bytes: Uint8Array) -> Result<Uint8Array> {
+    crate::abi_impl::physics_exec_batch_fxp1(parse_world_handle(world), cmd_bytes.as_ref())
+        .map(Uint8Array::from)
+        .map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn physics_query_fxp1(world: Either<BigInt, f64>, query_bytes: Uint8Array) -> Result<Uint8Array> {
+    crate::abi_impl::physics_query_fxp1(parse_world_handle(world), query_bytes.as_ref())
+        .map(Uint8Array::from)
+        .map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn physics_snapshot(world: Either<BigInt, f64>) -> Result<Uint8Array> {
+    crate::abi_impl::physics_snapshot(parse_world_handle(world))
+        .map(Uint8Array::from)
+        .map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn physics_restore(world: Either<BigInt, f64>, bytes: Uint8Array) -> Result<bool> {
+    crate::abi_impl::physics_restore(parse_world_handle(world), bytes.as_ref())
+        .map_err(Error::from_reason)
+}
+
+#[napi(catch_unwind)]
+pub fn physics_capabilities_json(world: Either<BigInt, f64>) -> Result<String> {
+    crate::abi_impl::physics_capabilities_json(parse_world_handle(world))
         .map_err(Error::from_reason)
 }

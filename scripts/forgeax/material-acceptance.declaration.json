@@ -1605,7 +1605,7 @@
       "shaderCompilerPackageVersion": "0.0.0"
     },
     "deviceBackend": {
-      "dawn": "dawn-node via @forgeax/engine-rhi-wgpu-native; exact device receipt remains carrier evidence",
+      "dawn": "dawn-node via upstream-webgpu; exact device receipt remains carrier evidence",
       "browser": "Chromium WebGPU via Xvfb; exact device receipt remains carrier evidence"
     },
     "camera": {

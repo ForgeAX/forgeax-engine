@@ -46,8 +46,8 @@ try {
     ['--filter', '@forgeax/hello-debug-draw', 'smoke'],
     'zero foreground pixels',
   );
-  run('picking contracts', ['--filter', '@forgeax/engine-picking', 'test']);
-  run('debug-draw contracts', ['--filter', '@forgeax/engine-debug-draw', 'test']);
+  run('picking contracts', ['--filter', '@forgeax/engine-runtime/picking', 'test']);
+  run('debug-draw contracts', ['--filter', '@forgeax/engine-render/debug-draw', 'test']);
   run('text Dawn front door', ['--filter', '@forgeax/hello-text', 'smoke']);
   run('tilemap Dawn front door', ['--filter', '@forgeax/hello-tilemap', 'smoke']);
   run('video texture browser front door', ['--filter', '@forgeax/video-texture', 'smoke:browser']);

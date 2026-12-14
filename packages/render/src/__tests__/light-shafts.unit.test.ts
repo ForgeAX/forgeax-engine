@@ -8,24 +8,24 @@ import {
   type KernelOwnedAssetApi,
   type KernelRenderFeature,
   type KernelStandardPipelineFrame,
+  LIGHT_SHAFTS_PARAMS_BYTES,
+  LIGHT_SHAFTS_PASS_NAMES,
+  type LightShaftsFrameInput,
+  lightShaftsMaskSize,
   ok,
+  packLightShaftsParams,
+  projectLightShaftSun,
 } from '@forgeax/engine-render-kernel';
 import { Transform } from '@forgeax/engine-scene';
-import { describe, expect, it } from 'vitest';
-import { Camera } from '../components';
-import { LIGHT_SHAFTS_BOUNDS, LightShafts, resolveLightShafts } from '../components/light-shafts';
 import {
   LIGHT_SHAFTS_BLUR_WGSL,
   LIGHT_SHAFTS_COMPOSITE_WGSL,
   LIGHT_SHAFTS_MASK_MSAA_WGSL,
   LIGHT_SHAFTS_MASK_WGSL,
-  LIGHT_SHAFTS_PARAMS_BYTES,
-  LIGHT_SHAFTS_PASS_NAMES,
-  type LightShaftsFrameInput,
-  lightShaftsMaskSize,
-  packLightShaftsParams,
-  projectLightShaftSun,
-} from '../features/light-shafts';
+} from '@forgeax/engine-shader';
+import { describe, expect, it } from 'vitest';
+import { Camera } from '../components';
+import { LIGHT_SHAFTS_BOUNDS, LightShafts, resolveLightShafts } from '../components/light-shafts';
 import { extractCameraSnapshots } from '../render-system-extract';
 import { setActiveCamera } from '../systems/active-camera';
 

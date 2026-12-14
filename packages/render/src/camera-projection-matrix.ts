@@ -1,5 +1,4 @@
 import { type Mat4, mat4 } from '@forgeax/engine-math';
-import { requireWaterValue } from '@forgeax/engine-water/internal';
 import { cameraLensProjection } from './camera-projection';
 import type { CameraSnapshot } from './render-contract';
 
@@ -24,24 +23,24 @@ export function computeViewProjectionMatrix(camera: CameraSnapshot, out: Mat4): 
   return mat4.multiply(out, projection, view);
 }
 
-/** Water's near-corner tolerance uses view XY after reverse-Z near unprojection. */
+/** The view-space distance from the view axis to a near-plane corner, in metres. */
 export function cameraNearPlaneCornerDistanceM(camera: CameraSnapshot): number {
   const inverse = computeProjectionMatrix(camera, mat4.create());
   mat4.invert(inverse, inverse);
   const x =
-    requireWaterValue(inverse[0]) +
-    requireWaterValue(inverse[4]) +
-    requireWaterValue(inverse[8]) +
-    requireWaterValue(inverse[12]);
+    (inverse[0] as number) +
+    (inverse[4] as number) +
+    (inverse[8] as number) +
+    (inverse[12] as number);
   const y =
-    requireWaterValue(inverse[1]) +
-    requireWaterValue(inverse[5]) +
-    requireWaterValue(inverse[9]) +
-    requireWaterValue(inverse[13]);
+    (inverse[1] as number) +
+    (inverse[5] as number) +
+    (inverse[9] as number) +
+    (inverse[13] as number);
   const w =
-    requireWaterValue(inverse[3]) +
-    requireWaterValue(inverse[7]) +
-    requireWaterValue(inverse[11]) +
-    requireWaterValue(inverse[15]);
+    (inverse[3] as number) +
+    (inverse[7] as number) +
+    (inverse[11] as number) +
+    (inverse[15] as number);
   return Math.hypot(x / w, y / w);
 }

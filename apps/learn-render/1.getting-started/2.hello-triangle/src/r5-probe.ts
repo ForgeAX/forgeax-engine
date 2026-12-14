@@ -166,7 +166,7 @@ async function main(): Promise<void> {
     // holds its renderer reachable via an infinite recursive rAF closure;
     // this probe runs finite loops and lets main() return, so without a
     // persistent reference the renderer wrapper becomes GC-eligible. On the
-    // Channel-3 (wgpu-wasm WebGL2) WebKit path, wasm-bindgen finalization
+    // Channel-3 (render-wasm WebGL2) WebKit path, wasm-bindgen finalization
     // then drops the Rust-side Surface and the next present/lookup panics
     // with `Surface[Id(0,2)] does not exist`. Pinning to window keeps the
     // Surface alive for the page lifetime (the lifetime contract index.ts

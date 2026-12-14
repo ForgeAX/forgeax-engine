@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import {
   buildCanonicalKit,
   publishCanonicalKit,
-} from '../packages/preview/scripts/build-canonical-kit.mjs';
+} from '../packages/devkit/scripts/build-canonical-kit.mjs';
 import { readPnpmVersion } from './forgeax/pnpm-version.mjs';
 import { runnerResources, shaderProducerHeapSize } from './lib/runner-resources.mjs';
 
@@ -36,12 +36,11 @@ if (process.argv.includes('--compiled-shaders'))
   throw new Error(
     'Use node scripts/forgeax/prepare-shader-release-inputs.mjs --build for an explicit compiled publication',
   );
-// A missing required source submodule otherwise surfaces as module-resolution noise
+// A missing required workspace package otherwise surfaces as module-resolution noise
 // deep inside the package stage.
 if (!existsSync(join(root, 'packages/modeling/package.json'))) {
   console.error(
-    '[build] build-source-module-missing: modeling submodule missing: run bun fx setup ' +
-      '(or git submodule update --init packages/modeling)',
+    '[build] build-source-module-missing: packages/modeling/package.json missing in workspace checkout',
   );
   process.exit(1);
 }
@@ -52,7 +51,7 @@ const packageFactsPath = join(root, 'node_modules/.cache/forgeax-build/package-f
 const canonicalKitOutput =
   process.env.FORGEAX_CANONICAL_KIT_OUTPUT ??
   resolve(root, 'node_modules/.cache/forgeax-build/canonical-kit');
-const canonicalKitPackageRoot = resolve(root, 'packages/preview/assets/canonical-kit');
+const canonicalKitPackageRoot = resolve(root, 'packages/devkit/assets/canonical-kit');
 mkdirSync(resolve(summaryPath, '..'), { recursive: true });
 
 const summary = {

@@ -25,7 +25,7 @@
 // Grid: {x,y,z} each in [1, 64] integers (validated at install time).
 
 import { type Mat4, type Vec3, vec3 } from '@forgeax/engine-math';
-import { ok, type Result } from '@forgeax/engine-rhi';
+import { ok, type Result } from '@forgeax/engine-types';
 
 // ── types ──────────────────────────────────────────────────────────────────
 

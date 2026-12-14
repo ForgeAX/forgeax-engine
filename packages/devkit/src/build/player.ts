@@ -101,7 +101,7 @@ export async function preparePlayerBuild(
         for (const {
           module: pkg,
           wasm: [path, fileName],
-        } of nativeWasmPackages(dimensions)) {
+        } of nativeWasmPackages(dimensions, 'player')) {
           const selected = await this.resolve(`${pkg}/package.json`, engine.id);
           if (selected === null || selected.external) this.error(`The Player requires ${pkg}`);
           this.emitFile({
@@ -229,7 +229,7 @@ try {
   value(app.start()); value(await graphics.initialization);
   lifetime.signal.throwIfAborted();
   const fullscreen = canFullscreen ? { read: () => Boolean(windowFacts().fullscreen), set: next => value(kernel.setFullscreen(Boolean(next))) } : undefined;
-  activation = activate({ app, graphics, canvas, ui, input, wasm, gameProjection, saves, files, fullscreen, generation: 1, signal: lifetime.signal, active: () => !lifetime.signal.aborted });
+  activation = activate({ app, graphics, canvas, ui, input, virtualControls: gameInput.virtualControls, wasm, gameProjection, saves, files, fullscreen, generation: 1, signal: lifetime.signal, active: () => !lifetime.signal.aborted });
   await activation; lifetime.signal.throwIfAborted();
   ready = true; startup.prepare();
 } catch (error) { if (!lifetime.signal.aborted) fail(error); }

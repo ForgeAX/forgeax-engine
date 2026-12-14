@@ -26,7 +26,7 @@ import {
   perspective,
 } from '@forgeax/engine/render';
 import { ChildOf, GlobalTransform, Name, Transform } from '@forgeax/engine/scene';
-import { Skin } from '@forgeax/engine/skinning';
+import { Skin } from '@forgeax/engine/geometry/skinning';
 import { motionGuid } from './skeletal-motion-guids';
 import type {} from './skeletal-motion-program';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';

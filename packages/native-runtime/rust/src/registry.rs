@@ -8,6 +8,8 @@
 use crate::abi_generated::HANDLE_TAG_CANVAS2D;
 #[cfg(feature = "render")]
 use crate::abi_generated::HANDLE_TAG_KERNEL;
+#[cfg(feature = "physics")]
+use crate::abi_generated::HANDLE_TAG_PHYSICSWORLD;
 #[cfg(feature = "ui")]
 use crate::abi_generated::HANDLE_TAG_UIDOC;
 #[cfg(feature = "video")]
@@ -206,6 +208,9 @@ pub struct VideoEntry {
     pub stream: Option<VideoStream>,
 }
 
+#[cfg(feature = "physics")]
+use crate::physics::PhysicsWorldEntry;
+
 pub struct NativeRuntimeRegistry {
     #[cfg(feature = "render")]
     pub kernels: HandleTable<KernelEntry>,
@@ -215,6 +220,8 @@ pub struct NativeRuntimeRegistry {
     pub canvases: HandleTable<CanvasEntry>,
     #[cfg(feature = "video")]
     pub videos: HandleTable<VideoEntry>,
+    #[cfg(feature = "physics")]
+    pub physics_worlds: HandleTable<PhysicsWorldEntry>,
 }
 
 impl NativeRuntimeRegistry {
@@ -228,6 +235,8 @@ impl NativeRuntimeRegistry {
             canvases: HandleTable::new(HANDLE_TAG_CANVAS2D),
             #[cfg(feature = "video")]
             videos: HandleTable::new(HANDLE_TAG_VIDEO),
+            #[cfg(feature = "physics")]
+            physics_worlds: HandleTable::new(HANDLE_TAG_PHYSICSWORLD),
         }
     }
 }

@@ -1,21 +1,22 @@
 {
-  "contentKey": "03bdb225a53ea8e19a05df551cdc6cd185fea5f42af14cefecfcc760a2e669db",
+  "contentKey": "bb6e20f3f3c1d2f399dda7cb25e27e320d71253aec72dd35fee3e006294acf47",
   "inputHashes": {
     "package.json": "0679c83cfa573475e56f85a3bd07b71b7cbadc3247d5f05894a39e2c997605c6",
     "scripts/source.json": "128ccf7fd6c51b59cf8337955ea86fc4cb2d8d2a556a8ffc004966c08b35efff",
-    "scripts/build-wasm.mjs": "c944aafda66beac353ed23948fb101b3e81a9860f08efe86dbd9b92280b5ae4b",
+    "scripts/build-wasm.mjs": "0026e3a40a1cdf095c5929e0e2d819b383537e6a569852f398917c8303fc326d",
+    "scripts/prepare-rapier-source.mjs": "bc21032163405647ec5432048856bfb89a7f1f18cb799023323a3eda81ed74c7",
     "scripts/native-init.js": "4b48c2123433d6fe079607b7527a12b5b3791be653fd76779ab4c5c814d6c732",
     "scripts/build-declarations.mjs": "12d720d5b612558e670259f51a9c62d0f722b9d28f5040da87779323050fd10c",
     "scripts/build-simd-payload.mjs": "886dfd41654a45f90c11ad7628a724ea42a6aec5cc570de5ec6e768f4c30422d",
-    "scripts/native-tests.Cargo.toml": "8559bc7db872eacad675b4799675a929923815f5d71d13eddd22ed440611df17",
-    "scripts/native-tests.Cargo.lock": "5b071a20157ce1187d18b5d053a3bb204227eff0e1638124141f79ad78203d61",
-    "src/__tests__/contact-point-velocity.native.rs": "9d7c8d07ff530cb0009d905749cec67de2312ed04360d45ac9e96338c0bfdb72",
+    "scripts/native-tests.Cargo.toml": "f8d74ad9d57a7bf997d483569036d83f919a81935a5af2c33c6409f9a0b9ce3a",
+    "scripts/native-tests.Cargo.lock": "50db2486bc3393e27617d248456cfe396605880c253990f7a59853c94ce93582",
+    "src/__tests__/contact-point-velocity.native.rs": "295079ce299dfc45645371e12c890f254e793ee4487ee57faa2669db58e32ac5",
     "scripts/bindings.Cargo.toml": "d2543b94b070be992521b92859f6a9ea414471ac3c9baca94990e47fb63fea3e",
     "scripts/Cargo.lock": "9f84b8c4947c1e42a0f686deb43a18c8d3c53e08244473428fcd949b4d992982",
     "../../scripts/lib/rust-build-paths.mjs": "59fc4ccebbfb37947a44a6617073eebd411f3cd80e2aaf736f57d9552de3eb3a",
     "../../scripts/lib/git-http-environment.mjs": "4d0ab9df35c176c16a8aa669c027026f17414ca27f1ff503994eeb5166cea768",
-    "patches/parry.patch": "187488033cd865fc770a666826b6ae173c7979ad7121cda29cf700ceebd53372",
-    "patches/rapier.patch": "a4583e3067868c17cd4a74f75d1fc8d7ff829e9f49a303dcd9616a3fc24860d0"
+    "patches/parry.patch": "1a11cc85840b6e1b74edb0bd01935cad01362e1fcc870c951d1c0b4917dbebff",
+    "patches/rapier.patch": "483a84185258eb31225698bfe2799c9ff6428df0d445b61d4bdfcc550a3e8238"
   },
   "source": {
     "rapier": {
@@ -38,11 +39,11 @@
   "artifacts": {
     "LICENSE": "4c05555705e3efde601fb1252ae48f1d63992af8a8fb8947745b7fa834e8f519",
     "rapier-native.d.mts": "24af2f779a154d792bb1f0a7fb90d4f495b3e63b046d9a476f068e398806c3de",
-    "rapier-native.mjs": "fef675103e75d7f855940b08c036eb9bfb381517244f9f35d89cd507d9f2cf99",
+    "rapier-native.mjs": "5917517031db8f6d2b708e22e33501828eefbe65bf6d5bb75d8cfc193e43c67b",
     "rapier-simd.d.mts": "39c971b29a1204ea466e1d0f27de2ef26f2e12f25ffc4e09db8ab2428d817348",
-    "rapier-simd.mjs": "811a6326c37bdc0ccae09bafd240d4eb41f072bfbefdf85c2d8dc920b595c98a",
+    "rapier-simd.mjs": "f334f3673181ba32a20f4bccadec8a344874f60b4d72e56d8ccebfceaf00d052",
     "rapier.d.mts": "0d7a9a475395a957b059163f0cdeb0d704d427465670fa19f9b85c66da2d78c9",
     "rapier.mjs": "01044687fb7236fdf22d5318530f4b8bb87bb717d3d9d3a430faf2bdd0e9e3bc",
-    "rapier.wasm": "5b9461f2d969e86908355d7be340318a88c59972f9c3a391660d61375b0970ef"
+    "rapier.wasm": "69d6beca0b276be87f6912b31332b992ab50ba815e5a65ed2a67dc834798de22"
   }
 }

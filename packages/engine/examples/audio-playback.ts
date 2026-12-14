@@ -5,7 +5,7 @@ import {
   AudioSource,
   audioPlugin,
 } from '@forgeax/engine/audio';
-import { createHostAudioConsumer } from '@forgeax/engine/audio-webaudio';
+import { createHostAudioConsumer } from '@forgeax/engine/audio/webaudio';
 import { Transform } from '@forgeax/engine/scene';
 import type { AssetGuid } from '@forgeax/engine/types';
 

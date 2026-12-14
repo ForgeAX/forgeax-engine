@@ -1036,6 +1036,10 @@ function applyOptionalStandardValues(
     const value = opts[key];
     if (value !== undefined) values[key] = linearColorFromInput(value, 3);
   }
+  const rawEmissiveAlias = (opts as { readonly emissiveColor?: MaterialColorInput3 }).emissiveColor;
+  if (values.emissive === undefined && rawEmissiveAlias !== undefined) {
+    values.emissive = linearColorFromInput(rawEmissiveAlias, 3);
+  }
   if (opts.normalScale !== undefined) values.normalScale = [...opts.normalScale];
   if (opts.normalMapSpace === 'object') values.normalMapSpace = 1;
   if (opts.triplanar !== undefined) {

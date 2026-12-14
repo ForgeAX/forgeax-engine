@@ -3,5 +3,6 @@ import { baseTsupConfig } from '../../config/tsup.base';
 
 export default defineConfig({
   ...baseTsupConfig,
-  entry: ['src/index.ts'],
+  splitting: true,
+  entry: ['src/index.ts', 'src/skinning/index.ts'],
 });

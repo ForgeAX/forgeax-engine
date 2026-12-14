@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { tyre, tyreSize, type WheelRimOptions, wheelRim } from '../recipes/wheel';
 import { sel } from '../selectors';
+import { tyre, tyreSize, type WheelRimOptions, wheelRim } from './helpers/recipe-wheel';
 import { expectClean } from './recipe-contract';
 
 const close = (actual: number, expected: number, tolerance = 1e-12) =>

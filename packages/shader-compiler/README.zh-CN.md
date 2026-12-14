@@ -50,4 +50,4 @@ Naga 不透明句柄按所属生命周期释放。编译快照复制调用方容
 
 错误使用 `Result.err(ShaderError)` 与可判别 `detail`，不通过提示文本正则分支。见[闭合错误码](README.md#7-member-shadererrorcode)及[detail 示例](README.md#3-new-detail-variants--json-sample)。先修复 WGSL、参数 schema 或生产配置，再重建清单和 Cook 产物。
 
-相关包：[Naga](../naga/README.zh-CN.md)、[Shader](../shader/README.zh-CN.md)、[Vite 插件](../vite-plugin-shader/README.zh-CN.md)。
+相关包：[Shader](../shader/README.zh-CN.md)、[Vite 插件](../vite-plugin-shader/README.zh-CN.md)（Naga 跨端绑定由本包 `./naga` 子入口提供）。

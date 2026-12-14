@@ -43,7 +43,7 @@ Only `model.validate` validates: the exact self-intersection check dominates lar
 assemblies, so other operations never run it, and `diagnostics().validation` and
 `.snapshot` are computed on first read. Every report carries `timing` (milliseconds for
 `load`, `build`, `summarize`, `validate`, `target` and `total`); on a 5-stage hard-surface chassis
-`model.inspect` went from 40.9 s to 4.9 s (`reports/capture-timing-s5.json`).
+`model.inspect` went from 40.9 s to 4.9 s (`baselines/capture-timing-s5.json`).
 `--timing-runs` (`CaptureRequest.timingRuns`, `{ local?: { <parameter>: <value> } }`) adds `cold` (= `buildMs`), `hot` (an identical rebuild in the warm Worker), and with `local` a rebuild with that parameter edit and `final` (original values again), plus `env: { distDigest, kernelSha }`: the digest of the built package's runtime files and `TS_KERNEL_DIGEST`, so a timing names the build that produced it.
 
 Without `--session`, select, overlay and render use the only session, else (when the build succeeded) the
@@ -112,8 +112,7 @@ A flag whose value is a boolean or an object (`surfaceQuality`, `edgeFlow`, `bak
 - `model.*` re-runs the build in a capture Worker on every call, so results always match the
   current source. Add `m.checkpoint('<name>')` (no-op outside a capture, max 8) after steps you
   want to render or select on.
-- `model render` uses Dawn in Node (Linux prebuild; macOS/Windows need
-  `pnpm --filter @forgeax/engine-dawn-node build:native`). A missing device is
+- `model render` uses Dawn in Node via `upstream-webgpu`. A missing device is
   `model-render-backend-unavailable`; device or validation errors fail as `model-render-gpu-error`.
   On a Linux host without a GPU, `model-render-backend-unavailable` usually means the Vulkan
   loader (`libvulkan.so.1`) or a software driver is missing: install the loader and Mesa
@@ -146,7 +145,7 @@ A flag whose value is a boolean or an object (`surfaceQuality`, `edgeFlow`, `bak
 | Dynamic `obj[key]` under isolation | A non-numeric computed key throws at run time; use static field names or arrays |
 | Ambient state | No `Date`, `Math.random`, `process`, `fetch`; derive randomness from a seed in the build |
 | Build time | A Pack build has a **15 s** timeout; keep segment counts and repeated operations bounded. Move voxel / remesh / simplify work that nears it into a `MeshJob` (`{ name, build(params) -> Model, export }`) and return `meshJobSources(job, { key, params })`: a `modeling-mesh-job` cook source the `createMeshJobCooker([job])` NativeCooker (register it in the build plugin) runs outside the timeout and declares a 10 min cook bound (`createMeshJobCooker(jobs, { timeoutMs })`) that DevKit build roots use instead of their 60 s per-operation deadline; `model.*` captures still run it in place |
-| Runtime adjustment | A part regenerated when parameters change at run time should rebuild (parameters to `finish`) within **100 ms p90** in a Worker; keep it to tens of operations on small meshes. Gear/hinge-sized recipes fit (about 30-60 ms); booleans, subdivide and bevel are the costly steps. Tier budgets and measured cases: `packages/modeling/reports/perf-tiers.md` |
+| Runtime adjustment | A part regenerated when parameters change at run time should rebuild (parameters to `finish`) within **100 ms p90** in a Worker; keep it to tens of operations on small meshes. Gear/hinge-sized recipes fit (about 30-60 ms); booleans, subdivide and bevel are the costly steps. Tier budgets and measured cases: `packages/modeling/baselines/perf-tiers.md` |
 | Tool time | Each `model.*` rebuild has a **60 s** budget (`model-work-budget`); for a large assembly on a busy host pass `--timeout-ms` (up to 600000); a Worker heap exhaustion (`model-work-budget`, `detail.heapMb`) takes `--heap-mb` (default a quarter of RAM, 1024-8192; up to 16384). `model render`/`replay` accept both |
 
 Final-state renders preserve the successful mesh or rig export normal policy. Checkpoints

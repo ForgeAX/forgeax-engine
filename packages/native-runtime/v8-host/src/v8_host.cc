@@ -113,6 +113,105 @@ void V8_GetPumpTraceSummary(const v8::FunctionCallbackInfo<v8::Value>& args) {
           .ToLocalChecked());
 }
 
+void V8_StartCpuProfile(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  V8Host* host = V8Host::FromIsolate(isolate);
+  if (!host) {
+    args.GetReturnValue().Set(false);
+    return;
+  }
+  std::string title = "default";
+  if (args.Length() >= 1 && !args[0]->IsNullOrUndefined()) {
+    title = ToUtf8(isolate, args[0]);
+  }
+  int interval_us = 1000;
+  if (args.Length() >= 2 && args[1]->IsNumber()) {
+    interval_us = static_cast<int>(args[1]->NumberValue(ctx).FromMaybe(1000.0));
+  }
+  args.GetReturnValue().Set(
+      host->profiler_bridge().StartCpuProfile(isolate, title, interval_us));
+}
+
+void V8_StopCpuProfile(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  V8Host* host = V8Host::FromIsolate(isolate);
+  if (!host) {
+    args.GetReturnValue().SetEmptyString();
+    return;
+  }
+  std::string title = "default";
+  if (args.Length() >= 1 && !args[0]->IsNullOrUndefined()) {
+    title = ToUtf8(isolate, args[0]);
+  }
+  const std::string json = host->profiler_bridge().StopCpuProfileJson(isolate, title);
+  args.GetReturnValue().Set(
+      v8::String::NewFromUtf8(isolate,
+                              json.data(),
+                              v8::NewStringType::kNormal,
+                              static_cast<int>(json.size()))
+          .ToLocalChecked());
+}
+
+void V8_StartHeapProfile(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  V8Host* host = V8Host::FromIsolate(isolate);
+  if (!host) {
+    args.GetReturnValue().Set(false);
+    return;
+  }
+  uint64_t interval_bytes = 32768;
+  if (args.Length() >= 1 && args[0]->IsNumber()) {
+    const double raw = args[0]->NumberValue(ctx).FromMaybe(32768.0);
+    if (std::isfinite(raw) && raw > 0.0) interval_bytes = static_cast<uint64_t>(raw);
+  }
+  int stack_depth = 32;
+  if (args.Length() >= 2 && args[1]->IsNumber()) {
+    stack_depth = static_cast<int>(args[1]->NumberValue(ctx).FromMaybe(32.0));
+  }
+  uint32_t flags = 0;
+  if (args.Length() >= 3 && args[2]->IsNumber()) {
+    flags = args[2]->Uint32Value(ctx).FromMaybe(0u);
+  }
+  args.GetReturnValue().Set(
+      host->profiler_bridge().StartHeapProfile(isolate, interval_bytes, stack_depth, flags));
+}
+
+void V8_StopHeapProfile(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  V8Host* host = V8Host::FromIsolate(isolate);
+  if (!host) {
+    args.GetReturnValue().SetEmptyString();
+    return;
+  }
+  const std::string json = host->profiler_bridge().StopHeapProfileJson(isolate);
+  args.GetReturnValue().Set(
+      v8::String::NewFromUtf8(isolate,
+                              json.data(),
+                              v8::NewStringType::kNormal,
+                              static_cast<int>(json.size()))
+          .ToLocalChecked());
+}
+
+void V8_GetHeapStatistics(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  if (V8Host* host = V8Host::FromIsolate(isolate)) {
+    host->DrainExternalMemoryAdjustments();
+  }
+  args.GetReturnValue().Set(V8ProfilerBridge::BuildHeapStatisticsObject(isolate, ctx));
+}
+
+void V8_GetMemoryStats(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  if (V8Host* host = V8Host::FromIsolate(isolate)) {
+    host->DrainExternalMemoryAdjustments();
+  }
+  args.GetReturnValue().Set(V8ProfilerBridge::BuildMemoryStatsObject(isolate, ctx));
+}
+
 // Process-wide bounded OS worker threadpool for stateless native codec tasks
 // (Basis, Zstd KTX2, Meshopt, Draco). Runs completely off the V8 Isolate thread
 // and works even when V8 Web Workers are disabled (`--max-workers 0` on iOS).
@@ -439,6 +538,113 @@ void V8_CodecDecodeImageRgbaAsync(const v8::FunctionCallbackInfo<v8::Value>& arg
     if (rc != 0) *err = ReadNativeLastError("codecDecodeImageRgbaAsync");
     return rc;
   });
+}
+
+void V8_CodecResizeRgbaSync(const v8::FunctionCallbackInfo<v8::Value>& args) {
+  v8::Isolate* isolate = args.GetIsolate();
+  v8::HandleScope scope(isolate);
+  v8::Local<v8::Context> ctx = isolate->GetCurrentContext();
+  if (args.Length() < 5 || !args[0]->IsArrayBufferView()) {
+    isolate->ThrowException(v8::Exception::TypeError(v8::String::NewFromUtf8Literal(
+        isolate, "codecResizeRgbaSync expects (rgbaUint8Array, sw, sh, dw, dh)")));
+    return;
+  }
+  const int32_t sw = args[1]->Int32Value(ctx).FromMaybe(0);
+  const int32_t sh = args[2]->Int32Value(ctx).FromMaybe(0);
+  const int32_t dw = args[3]->Int32Value(ctx).FromMaybe(0);
+  const int32_t dh = args[4]->Int32Value(ctx).FromMaybe(0);
+  if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) {
+    isolate->ThrowException(v8::Exception::RangeError(
+        v8::String::NewFromUtf8Literal(isolate, "codecResizeRgbaSync: dimensions must be positive")));
+    return;
+  }
+  const uint64_t src_needed = static_cast<uint64_t>(sw) * static_cast<uint64_t>(sh) * 4ULL;
+  const uint64_t dst_needed = static_cast<uint64_t>(dw) * static_cast<uint64_t>(dh) * 4ULL;
+  if (dst_needed > 256ULL * 1024ULL * 1024ULL) {
+    isolate->ThrowException(v8::Exception::RangeError(
+        v8::String::NewFromUtf8Literal(isolate, "codecResizeRgbaSync: target bitmap exceeds 256 MiB")));
+    return;
+  }
+  auto view = args[0].As<v8::ArrayBufferView>();
+  if (view->ByteLength() < src_needed) {
+    isolate->ThrowException(v8::Exception::RangeError(
+        v8::String::NewFromUtf8Literal(isolate, "codecResizeRgbaSync: source buffer shorter than sw*sh*4")));
+    return;
+  }
+  const auto* src = static_cast<const uint8_t*>(view->Buffer()->Data()) + view->ByteOffset();
+  auto out_ab = v8::ArrayBuffer::New(isolate, static_cast<size_t>(dst_needed));
+  auto* dst = static_cast<uint8_t*>(out_ab->Data());
+
+  if (sw == dw && sh == dh) {
+    std::memcpy(dst, src, static_cast<size_t>(dst_needed));
+  } else if (sw % dw == 0 && sh % dh == 0) {
+    const int32_t rx = sw / dw;
+    const int32_t ry = sh / dh;
+    const uint32_t area = static_cast<uint32_t>(rx) * static_cast<uint32_t>(ry);
+    const uint32_t half_area = area >> 1;
+    const size_t src_stride = static_cast<size_t>(sw) * 4;
+    for (int32_t y = 0; y < dh; ++y) {
+      const size_t sy0 = static_cast<size_t>(y) * static_cast<size_t>(ry);
+      uint8_t* dst_row = dst + static_cast<size_t>(y) * static_cast<size_t>(dw) * 4;
+      for (int32_t x = 0; x < dw; ++x) {
+        const size_t sx0 = static_cast<size_t>(x) * static_cast<size_t>(rx) * 4;
+        uint32_t r = 0, g = 0, b = 0, a = 0;
+        for (int32_t ky = 0; ky < ry; ++ky) {
+          const uint8_t* p = src + (sy0 + static_cast<size_t>(ky)) * src_stride + sx0;
+          for (int32_t kx = 0; kx < rx; ++kx, p += 4) {
+            r += p[0];
+            g += p[1];
+            b += p[2];
+            a += p[3];
+          }
+        }
+        uint8_t* d = dst_row + static_cast<size_t>(x) * 4;
+        d[0] = static_cast<uint8_t>((r + half_area) / area);
+        d[1] = static_cast<uint8_t>((g + half_area) / area);
+        d[2] = static_cast<uint8_t>((b + half_area) / area);
+        d[3] = static_cast<uint8_t>((a + half_area) / area);
+      }
+    }
+  } else {
+    const float scale_x = static_cast<float>(sw) / static_cast<float>(dw);
+    const float scale_y = static_cast<float>(sh) / static_cast<float>(dh);
+    const size_t src_stride = static_cast<size_t>(sw) * 4;
+    for (int32_t y = 0; y < dh; ++y) {
+      float fy = (static_cast<float>(y) + 0.5f) * scale_y - 0.5f;
+      if (fy < 0.0f) fy = 0.0f;
+      if (fy > static_cast<float>(sh - 1)) fy = static_cast<float>(sh - 1);
+      const int32_t y0 = static_cast<int32_t>(fy);
+      const int32_t y1 = (y0 + 1 < sh) ? (y0 + 1) : (sh - 1);
+      const float ty = fy - static_cast<float>(y0);
+      const uint8_t* row0 = src + static_cast<size_t>(y0) * src_stride;
+      const uint8_t* row1 = src + static_cast<size_t>(y1) * src_stride;
+      uint8_t* dst_row = dst + static_cast<size_t>(y) * static_cast<size_t>(dw) * 4;
+      for (int32_t x = 0; x < dw; ++x) {
+        float fx = (static_cast<float>(x) + 0.5f) * scale_x - 0.5f;
+        if (fx < 0.0f) fx = 0.0f;
+        if (fx > static_cast<float>(sw - 1)) fx = static_cast<float>(sw - 1);
+        const int32_t x0 = static_cast<int32_t>(fx);
+        const int32_t x1 = (x0 + 1 < sw) ? (x0 + 1) : (sw - 1);
+        const float tx = fx - static_cast<float>(x0);
+        const float w00 = (1.0f - tx) * (1.0f - ty);
+        const float w10 = tx * (1.0f - ty);
+        const float w01 = (1.0f - tx) * ty;
+        const float w11 = tx * ty;
+        const uint8_t* p00 = row0 + static_cast<size_t>(x0) * 4;
+        const uint8_t* p10 = row0 + static_cast<size_t>(x1) * 4;
+        const uint8_t* p01 = row1 + static_cast<size_t>(x0) * 4;
+        const uint8_t* p11 = row1 + static_cast<size_t>(x1) * 4;
+        uint8_t* d = dst_row + static_cast<size_t>(x) * 4;
+        for (int c = 0; c < 4; ++c) {
+          float v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11 + 0.5f;
+          if (v < 0.0f) v = 0.0f;
+          if (v > 255.0f) v = 255.0f;
+          d[c] = static_cast<uint8_t>(v);
+        }
+      }
+    }
+  }
+  args.GetReturnValue().Set(v8::Uint8Array::New(out_ab, 0, static_cast<size_t>(dst_needed)));
 }
 
 void V8_CodecDecodeDracoAsync(const v8::FunctionCallbackInfo<v8::Value>& args) {
@@ -1401,11 +1607,28 @@ R"JS((() => {
         const m = raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/);
 )JS",
 R"JS(        this.protocol = m ? m[1].toLowerCase() : '';
-        this.host = m && m[2] ? m[2] : '';
-        const colon = this.host.lastIndexOf(':');
-        this.hostname = colon >= 0 ? this.host.slice(0, colon) : this.host;
-        this.port = colon >= 0 ? this.host.slice(colon + 1) : '';
-        const rawPath = m && m[3] ? m[3] : raw;
+        const rawAuthority = m && m[2] ? m[2] : '';
+        const atIdx = rawAuthority.lastIndexOf('@');
+        const userInfo = atIdx >= 0 ? rawAuthority.slice(0, atIdx) : '';
+        const userColon = userInfo.indexOf(':');
+        this.username = userColon >= 0 ? userInfo.slice(0, userColon) : userInfo;
+        this.password = userColon >= 0 ? userInfo.slice(userColon + 1) : '';
+        this.host = atIdx >= 0 ? rawAuthority.slice(atIdx + 1) : rawAuthority;
+        if (this.host.startsWith('[')) {
+          const closeBracket = this.host.indexOf(']');
+          if (closeBracket >= 0 && this.host[closeBracket + 1] === ':') {
+            this.hostname = this.host.slice(0, closeBracket + 1);
+            this.port = this.host.slice(closeBracket + 2);
+          } else {
+            this.hostname = this.host;
+            this.port = '';
+          }
+        } else {
+          const colon = this.host.lastIndexOf(':');
+          this.hostname = colon >= 0 ? this.host.slice(0, colon) : this.host;
+          this.port = colon >= 0 ? this.host.slice(colon + 1) : '';
+        }
+        const rawPath = m ? (m[3] || (m[2] ? '/' : '')) : raw;
         if (rawPath.includes('/.') || rawPath.startsWith('./') || rawPath.startsWith('../')) {
           const segs = rawPath.split('/');
           const out = [];
@@ -1760,9 +1983,10 @@ R"JS(        this.headers = new globalThis.Headers(init.headers);
       get body() {
         if (this._stream) return this._stream;
         const bytes = this._bytes || new Uint8Array(0);
+        this._bytes = null;
         this._stream = new globalThis.ReadableStream({
           start(controller) {
-            if (bytes.byteLength > 0) controller.enqueue(bytes.slice());
+            if (bytes.byteLength > 0) controller.enqueue(bytes);
             controller.close();
           },
         });
@@ -1770,8 +1994,15 @@ R"JS(        this.headers = new globalThis.Headers(init.headers);
       }
       async _consumeBytes() {
         this.bodyUsed = true;
-        if (this._bytes !== null) return this._bytes.slice();
-        const reader = this._stream.getReader();
+        if (this._bytes !== null) {
+          const out = this._bytes;
+          this._bytes = null;
+          return out;
+        }
+        const stream = this._stream;
+        this._stream = null;
+        if (!stream) return new Uint8Array(0);
+        const reader = stream.getReader();
         const chunks = [];
         let total = 0;
         while (true) {
@@ -1784,17 +2015,30 @@ R"JS(        this.headers = new globalThis.Headers(init.headers);
               : value instanceof ArrayBuffer
                 ? new Uint8Array(value)
                 : enc.encode(String(value));
-          chunks.push(u8);
-          total += u8.byteLength;
+          if (u8.byteLength > 0) {
+            chunks.push(u8);
+            total += u8.byteLength;
+          }
         }
         reader.releaseLock();
+        if (chunks.length === 0) return new Uint8Array(0);
+        if (chunks.length === 1) {
+          const only = chunks[0];
+          return only.byteOffset === 0 && only.byteLength === only.buffer.byteLength
+            ? only
+            : only.slice();
+        }
         const merged = new Uint8Array(total);
         let off = 0;
         for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
-        this._bytes = merged;
-        return merged.slice();
+        return merged;
       }
-      async arrayBuffer() { return (await this._consumeBytes()).buffer; }
+      async arrayBuffer() {
+        const u8 = await this._consumeBytes();
+        return u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength
+          ? u8.buffer
+          : u8.slice().buffer;
+      }
       async bytes() { return await this._consumeBytes(); }
       async text() { return dec.decode(await this._consumeBytes()); }
       async json() { return JSON.parse(await this.text()); }
@@ -2398,6 +2642,7 @@ V8Host::~V8Host() {
         isolate_->RemoveGCEpilogueCallback(&V8Host::OnGcEpilogue);
         gc_callbacks_installed_ = false;
       }
+      profiler_bridge_.Dispose(isolate_);
       if (inspector_ && !context_.IsEmpty()) {
         inspector_->ContextDestroyed(context_.Get(isolate_));
       }
@@ -2460,9 +2705,13 @@ bool V8Host::Initialize(std::string* out_error) {
   allocator_ = g_array_buffer_allocator;
   v8::Isolate::CreateParams params;
   params.array_buffer_allocator = allocator_;
-#if defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+#if defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+  // Pace V8's GC against a 1.5 GiB iOS budget (4 GB iPhones have ~2.05 GiB Jetsam limits)
+  // so dead external ArrayBuffers from scene loads are reclaimed promptly before Jetsam.
+  params.constraints.ConfigureDefaults(1536ULL * 1024 * 1024, 0);
+#elif defined(__ANDROID__)
   // Pace V8's GC against a 3 GiB mobile footprint budget so dead external ArrayBuffers
-  // from scene loads are reclaimed promptly instead of accumulating toward Jetsam limits.
+  // from scene loads are reclaimed promptly instead of accumulating toward OS LMK limits.
   params.constraints.ConfigureDefaults(3ULL * 1024 * 1024 * 1024, 0);
 #endif
   isolate_ = v8::Isolate::New(params);
@@ -2545,6 +2794,7 @@ void V8Host::InstallAsyncCodecBindings(v8::Local<v8::Context> ctx,
   set_fn("codecZstdDecompressAsync", V8_CodecZstdDecompressAsync);
   set_fn("codecDecodeMeshoptAsync", V8_CodecDecodeMeshoptAsync);
   set_fn("codecDecodeImageRgbaAsync", V8_CodecDecodeImageRgbaAsync);
+  set_fn("codecResizeRgbaSync", V8_CodecResizeRgbaSync);
   set_fn("codecDecodeDracoAsync", V8_CodecDecodeDracoAsync);
   set_fn("ioReadAssetCandidatesAsync", V8_IoReadAssetCandidatesAsync);
 }
@@ -2672,6 +2922,12 @@ bool V8Host::InstallHostObject(v8::Local<v8::Context> ctx) {
   set_fn("nowMs", V8_PerformanceNow);
   set_fn("getRandomValues", V8_GetRandomValues);
   set_fn("requestExit", V8_RequestExit);
+  set_fn("startCpuProfile", V8_StartCpuProfile);
+  set_fn("stopCpuProfile", V8_StopCpuProfile);
+  set_fn("startHeapProfile", V8_StartHeapProfile);
+  set_fn("stopHeapProfile", V8_StopHeapProfile);
+  set_fn("getHeapStatistics", V8_GetHeapStatistics);
+  set_fn("getMemoryStats", V8_GetMemoryStats);
   if (!config_.is_worker) {
     set_fn("spawnWorker", V8_SpawnWorker);
     set_fn("bridgeHasPlugin", V8_BridgeHasPlugin);

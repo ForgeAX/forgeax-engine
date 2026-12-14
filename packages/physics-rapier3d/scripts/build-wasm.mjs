@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build, version as esbuildVersion } from 'esbuild';
 import { assertPortableRustArtifact, portableRustFlags } from '../../../scripts/lib/rust-build-paths.mjs';
-import { gitHttpEnvironment } from '../../../scripts/lib/git-http-environment.mjs';
+import { prepareRapierSource } from './prepare-rapier-source.mjs';
 import { bundleRapierDeclarations } from './build-declarations.mjs';
 import { buildSimdPayload } from './build-simd-payload.mjs';
 
@@ -21,6 +21,7 @@ const inputs = [
   'package.json',
   'scripts/source.json',
   'scripts/build-wasm.mjs',
+  'scripts/prepare-rapier-source.mjs',
   'scripts/native-init.js',
   'scripts/build-declarations.mjs',
   'scripts/build-simd-payload.mjs',
@@ -88,27 +89,37 @@ function run(command, args, cwd, extraEnv = {}) {
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`${command} exited with ${result.status}`);
 }
-// Anonymous GitHub fetches can transiently answer 401/5xx under load; retry a
-// bounded number of times and never fall back to an interactive prompt.
-function fetchPinned(checkout, commit, environment) {
-  const args = ['-c', 'core.longpaths=true', 'fetch', '--depth=1', 'origin', commit];
-  for (let attempt = 1; ; attempt += 1) {
-    const result = spawnSync('git', args, {
-      cwd: checkout,
-      env: { ...environment, GIT_TERMINAL_PROMPT: '0' },
-      stdio: 'inherit',
-    });
-    if (result.error) throw result.error;
-    if (result.status === 0) return;
-    if (attempt === 4) throw new Error(`git fetch ${commit} failed after ${attempt} attempts`);
-    process.stdout.write(`git fetch ${commit} failed (attempt ${attempt}/4); retrying\n`);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, attempt * 15_000);
-  }
-}
 function output(command, args) {
   const result = spawnSync(command, args, { encoding: 'utf8' });
   if (result.status !== 0) throw new Error(`${command} unavailable`);
   return result.stdout.trim();
+}
+const cache = join(root, '.wasm-build');
+const work = join(cache, contentKey);
+await rm(work, { recursive: true, force: true });
+await mkdir(work, { recursive: true });
+const { rapierDir: rapier } = await prepareRapierSource({
+  root,
+  targetDir: work,
+  patched: dimension === '3d',
+  force: true,
+});
+if (process.argv.includes('--test-native')) {
+  if (dimension !== '3d') throw new Error('shared geometry native tests are 3D');
+  const tests = join(work, 'native-tests');
+  await mkdir(tests, { recursive: true });
+  await cp(join(root, 'scripts/native-tests.Cargo.toml'), join(tests, 'Cargo.toml'));
+  await cp(join(root, 'scripts/native-tests.Cargo.lock'), join(tests, 'Cargo.lock'));
+  await cp(join(root, 'src/__tests__/contact-point-velocity.native.rs'), join(tests, 'contact-point-velocity.rs'));
+  const testEnv = {
+    CARGO_TARGET_DIR: join(cache, 'native-test-target'),
+    CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS ?? '4',
+  };
+  // 1. Single-thread native SIMD + scalar soft-constraint parity tests
+  run('cargo', ['test', '--locked', '--manifest-path', join(tests, 'Cargo.toml')], root, testEnv);
+  // 2. Multi-thread Rayon parallel solver & BVH tests
+  run('cargo', ['test', '--locked', '--features', 'parallel', '--manifest-path', join(tests, 'Cargo.toml')], root, testEnv);
+  process.exit(0);
 }
 // An installed toolchain alias is allowed only when its actual version matches the pin.
 process.env.RUSTUP_TOOLCHAIN ??= source.rust;
@@ -121,36 +132,6 @@ if (
   throw new Error(
     `Install Rust ${source.rust} with wasm32-unknown-unknown and wasm-pack ${source.wasmPack}; got ${rustVersion}, ${wasmPackVersion}`,
   );
-const cache = join(root, '.wasm-build');
-const work = join(cache, contentKey);
-await rm(work, { recursive: true, force: true });
-await mkdir(work, { recursive: true });
-for (const name of ['rapier', 'parry']) {
-  const checkout = join(work, name);
-  run('git', ['init', checkout], root);
-  run('git', ['remote', 'add', 'origin', source[name].url], checkout);
-  fetchPinned(checkout, source[name].commit, gitHttpEnvironment(root, source[name].url));
-  run('git', ['checkout', '--detach', source[name].commit], checkout);
-  // Preserve 2D's upstream behavior; the maintained solver patches belong to 3D.
-  if (dimension === '3d') {
-    run('git', ['apply', '--check', join(root, `patches/${name}.patch`)], checkout);
-    run('git', ['apply', join(root, `patches/${name}.patch`)], checkout);
-  }
-}
-const rapier = join(work, 'rapier');
-if (process.argv.includes('--test-native')) {
-  if (dimension !== '3d') throw new Error('shared geometry native tests are 3D');
-  const tests = join(work, 'native-tests');
-  await mkdir(tests, { recursive: true });
-  await cp(join(root, 'scripts/native-tests.Cargo.toml'), join(tests, 'Cargo.toml'));
-  await cp(join(root, 'scripts/native-tests.Cargo.lock'), join(tests, 'Cargo.lock'));
-  await cp(join(root, 'src/__tests__/contact-point-velocity.native.rs'), join(tests, 'contact-point-velocity.rs'));
-  run('cargo', ['test', '--locked', '--manifest-path', join(tests, 'Cargo.toml')], root, {
-    CARGO_TARGET_DIR: join(cache, 'native-test-target'),
-    CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS ?? '4',
-  });
-  process.exit(0);
-}
 const bindings = join(rapier, 'bindings/typescript');
 await writeFile(
   join(bindings, 'Cargo.toml'),

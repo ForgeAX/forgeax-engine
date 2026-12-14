@@ -1,4 +1,4 @@
-import { createHostAudioConsumer, type HostAudioConsumer } from '@forgeax/engine-audio-webaudio';
+import { createHostAudioConsumer, type HostAudioConsumer } from '@forgeax/engine-audio/webaudio';
 import type { ConfiguredAppOptions } from './configuration-core';
 import { EngineConfigurationError } from './configuration-core';
 import type { AppHostAdapter, CreateAppOptions } from './types';

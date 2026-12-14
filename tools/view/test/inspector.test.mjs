@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import { WebSocket as NodeWebSocket } from 'ws';
 import { Context } from '@forgeax/engine-plugin';
 
-import { createHostWebSocketClient } from '@forgeax/engine-host/transport';
+import { createHostWebSocketClient } from '@forgeax/engine-devkit/host/transport';
 
 import {
   VIEW_INSPECTOR_TOPIC,

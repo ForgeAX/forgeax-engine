@@ -29,7 +29,7 @@
 //       effective and the system does not suffer 1-frame lag).
 
 import { AudioListener as AudioListenerComponent, audioPlugin } from '@forgeax/engine-audio';
-import { webAudioPlugin } from '@forgeax/engine-audio-webaudio';
+import { webAudioPlugin } from '@forgeax/engine-audio/webaudio';
 import { Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
@@ -396,4 +396,4 @@ describe('feat-20260619 M7: listener sync real consumption path (canvas form)', 
   });
 });
 
-vi.mock('@forgeax/engine-platform-browser', () => import('./platform-fixture'));
+vi.mock('@forgeax/engine-platform/browser', () => import('./platform-fixture'));

@@ -3,7 +3,7 @@ import {
   type RustBevelFullReport,
   type RustFullOpError,
   rustExtBevelFull,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { maxOf } from './arrays';
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
 import {

@@ -1,11 +1,11 @@
 import type { Context } from '@forgeax/engine-plugin';
-import type { BackendHost } from '@forgeax/engine-host/backend';
-import type { FrontendHost } from '@forgeax/engine-host/frontend';
+import type { BackendHost } from '@forgeax/engine-devkit/host/backend';
+import type { FrontendHost } from '@forgeax/engine-devkit/host/frontend';
 import type { ViewBackendOptions } from './plugins/backend.ts';
 export type ViewStartOptions = Omit<ViewBackendOptions, 'engineHost'> & {
  backendHost?: BackendHost; frontendHost?: FrontendHost; frontend?: boolean; frontendContext?: Context;
 };
-import { createFrontendHost } from '@forgeax/engine-host';
+import { createFrontendHost } from '@forgeax/engine-devkit/host';
 
 import { createViewBackend } from './plugins/backend.ts';
 

@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "Reproduce Bevy's `states` example: defineState, setNextState, OnEnter/OnExit callbacks.",
+  "description": "Reproduce Bevy's `states` example: a typed World resource drives entry and exit behavior.",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
@@ -47,7 +47,6 @@
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
-    "@forgeax/engine-state": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-scene": "workspace:*"
   },
@@ -55,6 +54,6 @@
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

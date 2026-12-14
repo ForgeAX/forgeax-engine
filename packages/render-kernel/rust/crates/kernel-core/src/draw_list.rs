@@ -186,10 +186,22 @@ pub struct DrawRenderersArgs {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DrawListStats {
     pub submitted_draws: u32,
+    pub submitted_scene_draws: u32,
+    pub submitted_triangles: u64,
     pub submitted_indirect: u32,
     pub pending_pipelines: u32,
     pub first_missing_object_id: u32,
     pub first_missing_submesh: u32,
+}
+
+#[inline]
+pub(crate) fn draw_primitive_triangles(topology: u8, elem_count: u32, instance_count: u32) -> u64 {
+    let tris_per_instance = match topology {
+        0 => (elem_count / 3) as u64,
+        3 => elem_count.saturating_sub(2) as u64,
+        _ => 0,
+    };
+    tris_per_instance.saturating_mul(instance_count as u64)
 }
 
 #[derive(Clone, Copy)]
@@ -206,6 +218,7 @@ pub(crate) struct DrawItem {
     layout_family_id: u16,
     /// Per-material stencil reference (`0..=255`), or `u16::MAX` to inherit pass stencil ref.
     stencil_ref: u16,
+    mesh_topology: u8,
     first_index: u32,
     index_count: u32,
     base_vertex: i32,
@@ -355,6 +368,7 @@ pub(crate) fn emit_draw_renderers(
     let mut cached_pso_ready = false;
     let mut cached_layout_family = 0u16;
     let mut cached_stencil_ref = u16::MAX;
+    let mut cached_topology = 0u8;
     let mut cached_submesh = (0u32, 0u32, 0i32, 0u32, 0u32, false);
 
     let has_batches = !scene.instance_batches.is_empty();
@@ -398,6 +412,7 @@ pub(crate) fn emit_draw_renderers(
             pso_key,
             layout_family_id,
             stencil_ref,
+            mesh_topology,
             first_index,
             index_count,
             base_vertex,
@@ -422,6 +437,7 @@ pub(crate) fn emit_draw_renderers(
                 cached_pso_key,
                 cached_layout_family,
                 cached_stencil_ref,
+                cached_topology,
                 cached_submesh.0,
                 cached_submesh.1,
                 cached_submesh.2,
@@ -485,6 +501,7 @@ pub(crate) fn emit_draw_renderers(
             cached_pso_ready = pso.status == PsoStatus::Ready;
             cached_layout_family = mat.layout_family_id;
             cached_stencil_ref = stencil_ref;
+            cached_topology = mesh.topology;
             cached_submesh = (fi, ic, bv, fv, vc, mesh.is_uint32_index);
 
             if !cached_pso_ready {
@@ -500,6 +517,7 @@ pub(crate) fn emit_draw_renderers(
                 pso_key,
                 mat.layout_family_id,
                 stencil_ref,
+                mesh.topology,
                 fi,
                 ic,
                 bv,
@@ -591,6 +609,7 @@ pub(crate) fn emit_draw_renderers(
             material_id,
             layout_family_id,
             stencil_ref,
+            mesh_topology,
             first_index,
             index_count,
             base_vertex,
@@ -763,14 +782,25 @@ pub(crate) fn emit_draw_renderers(
             out_phys_cmds.push(item.first_index);
             out_phys_cmds.push(item.base_vertex as u32);
             out_phys_cmds.push(first_instance);
+            stats.submitted_triangles += draw_primitive_triangles(
+                item.mesh_topology,
+                item.index_count,
+                instance_count,
+            );
         } else {
             out_phys_cmds.push(cmd_header(PHYS_DRAW, 5));
             out_phys_cmds.push(item.vertex_count);
             out_phys_cmds.push(instance_count);
             out_phys_cmds.push(item.first_vertex);
             out_phys_cmds.push(first_instance);
+            stats.submitted_triangles += draw_primitive_triangles(
+                item.mesh_topology,
+                item.vertex_count,
+                instance_count,
+            );
         }
         stats.submitted_draws += 1;
+        stats.submitted_scene_draws += 1;
         i += items_consumed;
     }
     if let Some(occlusion) = occlusion {

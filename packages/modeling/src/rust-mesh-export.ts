@@ -12,7 +12,7 @@ import {
   type RustExportPacket,
   type RustMeshExportWithSurfaceOptions,
   rustMeshExportWithSurface,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import {
   degenerateGeometry,
   MODELING_ERROR_HINTS,

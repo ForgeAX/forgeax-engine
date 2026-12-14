@@ -2,7 +2,7 @@
 // because booleans do not yet produce holed curved faces. Space-curve edges (a bore meeting a cylinder or torus) are
 // cubic interpolants through exact surface points, with pcurves fitted through the same parameters.
 import { ok, type Result } from '@forgeax/engine-types';
-import { type LoopEdge, ShapeAssembler } from '../../src/brep/assembler.ts';
+import { type LoopEdge, ShapeAssembler } from '../../src/brep/__tests__/helpers/assembler';
 import { surfaceInverse } from '../../src/brep/surfaces.ts';
 import type { Curve, Frame, PCurve, Shape, Surface } from '../../src/brep/types.ts';
 import { dist3, type P2, type P3, TWO_PI } from '../../src/brep/vec.ts';

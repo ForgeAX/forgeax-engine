@@ -46,7 +46,7 @@ describe('generated realm bundle closure', () => {
       expect(generated).toContain('await frontendHost.activate');
 
       const platformEntry = resolve(root, 'platform-entry.ts');
-      await writeFile(platformEntry, "export * from '@forgeax/engine/host/platform';\n");
+      await writeFile(platformEntry, "export * from '@forgeax/engine/devkit/host/platform';\n");
       const output = await viteBuild({
         configFile: false,
         root,

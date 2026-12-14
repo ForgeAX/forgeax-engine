@@ -4,8 +4,8 @@ import { describe, expect, it } from 'vitest';
 import { closeSoup } from '../compute/boolean-ts';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
-import { loopWidth } from '../repair';
 import { sel } from '../selectors';
+import { loopWidth } from './helpers/loop-width';
 
 function fixture(name: string): Uint8Array {
   return new Uint8Array(gunzipSync(readFileSync(new URL(`./fixtures/${name}`, import.meta.url))));

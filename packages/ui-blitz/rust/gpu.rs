@@ -255,15 +255,65 @@ impl PaintScene for GpuPainter {
     }
 }
 
-// Vello's filter pass accepts one primitive. A sequence of diagonal attenuation
-// matrices can be collapsed without losing the per-operation clamp: every
-// channel stays in [0, 1], including alpha, throughout the sequence.
+// Vello's filter pass accepts one primitive. A sequence of 4x5 affine color
+// matrices can be collapsed into a single ColorMatrix without losing per-step
+// clamping whenever every intermediate result stays within [0, 1] for all inputs
+// in [0, 1]^4 (e.g. `grayscale(1) brightness(0.58)`, `invert(1) opacity(0.8)`).
+fn color_matrix_stays_in_unit_cube(matrix: &[f32; 20]) -> bool {
+    const EPS: f32 = 1e-4;
+    for row in 0..4 {
+        let base = row * 5;
+        let bias = matrix[base + 4];
+        let mut min_val = bias;
+        let mut max_val = bias;
+        for col in 0..4 {
+            let v = matrix[base + col];
+            if !v.is_finite() {
+                return false;
+            }
+            if v < 0.0 {
+                min_val += v;
+            } else {
+                max_val += v;
+            }
+        }
+        if !min_val.is_finite() || !max_val.is_finite() || min_val < -EPS || max_val > 1.0 + EPS {
+            return false;
+        }
+    }
+    true
+}
+
+fn compose_color_matrices(next: &[f32; 20], acc: &[f32; 20]) -> [f32; 20] {
+    let mut out = [0.0f32; 20];
+    for row in 0..4 {
+        let r = row * 5;
+        for col in 0..4 {
+            out[r + col] = next[r] * acc[col]
+                + next[r + 1] * acc[5 + col]
+                + next[r + 2] * acc[10 + col]
+                + next[r + 3] * acc[15 + col];
+        }
+        out[r + 4] = next[r + 4]
+            + next[r] * acc[4]
+            + next[r + 1] * acc[9]
+            + next[r + 2] * acc[14]
+            + next[r + 3] * acc[19];
+    }
+    out
+}
+
 fn combine_attenuation_filters(filter: &Filter) -> Option<FilterPrimitive> {
     let nodes = filter.nodes();
-    if usize::from(filter.output().0) + 1 != nodes.len() {
+    if nodes.is_empty() || usize::from(filter.output().0) + 1 != nodes.len() {
         return None;
     }
-    let mut combined = [1.0; 4];
+    let mut acc = [
+        1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ];
     for (index, node) in nodes.iter().enumerate() {
         let previous = index.checked_sub(1).map(|i| FilterInput::Result(FilterId(i as u16)));
         if node.inputs.primary != previous || node.inputs.secondary.is_some() {
@@ -272,25 +322,15 @@ fn combine_attenuation_filters(filter: &Filter) -> Option<FilterPrimitive> {
         let FilterEffect::ColorMatrix(matrix) = &node.effect else {
             return None;
         };
-        for (row, factor) in combined.iter_mut().enumerate() {
-            for column in 0..5 {
-                let value = matrix.0[row * 5 + column];
-                if row == column {
-                    if !(0.0..=1.0).contains(&value) {
-                        return None;
-                    }
-                    *factor *= value;
-                } else if value != 0.0 {
-                    return None;
-                }
-            }
+        // Every step except the final output is followed by a CSS [0, 1] clamp;
+        // folding it into a single matrix is exact iff the accumulated matrix cannot
+        // exceed [0, 1] for any input in [0, 1]^4.
+        acc = compose_color_matrices(&matrix.0, &acc);
+        if index + 1 < nodes.len() && !color_matrix_stays_in_unit_cube(&acc) {
+            return None;
         }
     }
-    let mut matrix = [0.0; 20];
-    for (row, factor) in combined.into_iter().enumerate() {
-        matrix[row * 6] = factor;
-    }
-    Some(FilterPrimitive::ColorMatrix { matrix })
+    Some(FilterPrimitive::ColorMatrix { matrix: acc })
 }
 
 pub(crate) fn convert_filter(filter: &Filter) -> Result<Option<VelloFilter>, String> {
@@ -1140,6 +1180,10 @@ impl PaintScene for DirectGpuPainter<'_> {
     ) {
         let blend: BlendMode = blend.into();
         fp_mix(&mut self.fingerprint, 0x01);
+        fp_mix(
+            &mut self.fingerprint,
+            ((blend.mix as u64) << 8) | (blend.compose as u64),
+        );
         fp_mix(&mut self.fingerprint, u64::from(alpha.to_bits()));
         fp_affine(&mut self.fingerprint, transform);
         fp_rect(&mut self.fingerprint, clip.bounding_box());
@@ -1160,7 +1204,7 @@ impl PaintScene for DirectGpuPainter<'_> {
                 self.path_scratch.extend(clip.path_elements(0.1));
                 self.scene.push_clip_path(&self.path_scratch);
             }
-            if alpha < 1.0 {
+            if alpha < 1.0 || blend != BlendMode::default() {
                 self.scene.push_layer(None, Some(blend), Some(alpha), None, None);
                 self.layers.push(LayerKind::Layer);
             } else {
@@ -2511,6 +2555,10 @@ impl PaintScene for DisplayListRecorder<'_> {
         let fp_before = self.fingerprint;
         let blend: BlendMode = blend.into();
         fp_mix(&mut self.fingerprint, 0x01);
+        fp_mix(
+            &mut self.fingerprint,
+            ((blend.mix as u64) << 8) | (blend.compose as u64),
+        );
         fp_mix(&mut self.fingerprint, u64::from(alpha.to_bits()));
         fp_affine(&mut self.fingerprint, transform);
         fp_rect(&mut self.fingerprint, clip.bounding_box());
@@ -2801,6 +2849,20 @@ mod tests {
             FilterEffect::brightness(0.5),
         ].into_iter());
         assert!(combine_attenuation_filters(&clamped_chain).is_none());
+
+        // `filter: grayscale(1) brightness(0.58)` (used on tactical maps) stays inside [0, 1]^4
+        // after grayscale, so it composes into a single exact 4x5 ColorMatrix.
+        let map_chain = Filter::linear_list([
+            FilterEffect::grayscale(1.0),
+            FilterEffect::brightness(0.58),
+        ].into_iter());
+        let Some(FilterPrimitive::ColorMatrix { matrix: m }) = combine_attenuation_filters(&map_chain) else {
+            panic!("expected grayscale(1) brightness(0.58) to combine into a single ColorMatrix");
+        };
+        assert!((m[0] - 0.2126 * 0.58).abs() < 1e-3, "r0={}", m[0]);
+        assert!((m[1] - 0.7152 * 0.58).abs() < 1e-3, "g0={}", m[1]);
+        assert!((m[2] - 0.0722 * 0.58).abs() < 1e-3, "b0={}", m[2]);
+        assert!((m[18] - 1.0).abs() < 1e-4, "a={}", m[18]);
     }
 
     #[test]

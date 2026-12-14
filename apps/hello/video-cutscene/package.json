@@ -52,7 +52,7 @@
   "devDependencies": {
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*",
-    "@webgpu/types": "^0.1.74"
+    "@webgpu/types": "^0.1.74",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

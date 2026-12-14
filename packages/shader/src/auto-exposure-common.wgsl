@@ -188,27 +188,50 @@ fn adaptExposureHistogram(counts: array<u32, 256>, sampleTotal: u32, previous: v
     let measuredExposure = exp2(-averageLog) * 0.18;
     let gainEv = log2(max(measuredExposure, 1e-6));
     let legacyTarget = exp2(clamp(gainEv + parameters.compensationEv, parameters.rangeMinEv, parameters.rangeMaxEv));
-    let ueGainEv = clamp(log2(0.18) - averageLog, parameters.rangeMinEv, parameters.rangeMaxEv);
-    let ueTarget = min(10000.0, exp2(ueGainEv)) * exp2(parameters.compensationEv);
+    // UE 5.8.1 PostProcessEyeAdaptation.usf:179-195:
+    // Adapt uncompensated scene exposure temporally and store it in `.w`; apply
+    // `compensationEv` immediately to the published output `.x` so manual EV bias
+    // changes take effect without lagging through SpeedUp / SpeedDown.
+    if (ue) {
+      let ueGainEv = clamp(log2(0.18) - averageLog, parameters.rangeMinEv, parameters.rangeMaxEv);
+      let ueUncompTarget = min(10000.0, exp2(ueGainEv));
+      let compScale = select(1.0, exp2(parameters.compensationEv), validParameters);
+      let hasUePrevious =
+        validParameters &&
+        previous.y > 0.5 &&
+        previous.z == safeGeneration &&
+        finite(previous.w) &&
+        previous.w > 0.0;
+      let hasTarget =
+        validParameters &&
+        clippedTotal > 0.0 &&
+        finite(measuredExposure) &&
+        finite(ueUncompTarget) &&
+        ueUncompTarget > 0.0;
+      if (!hasTarget) {
+        if (!hasUePrevious) {
+          return vec4<f32>(safeFallback, 0.0, safeGeneration, safeFallback);
+        }
+        let held = previous.w * compScale;
+        let exposure = select(safeFallback, held, finite(held) && held > 0.0);
+        return vec4<f32>(exposure, 1.0, safeGeneration, previous.w);
+      }
+      var uncompensated = ueUncompTarget;
+      if (hasUePrevious) {
+        let adapted = ueAdaptExposure(previous.w, ueUncompTarget, parameters);
+        uncompensated = select(previous.w, adapted, finite(adapted) && adapted > 0.0);
+      }
+      let compensated = uncompensated * compScale;
+      let exposure = select(safeFallback, compensated, finite(compensated) && compensated > 0.0);
+      return vec4<f32>(exposure, 1.0, safeGeneration, uncompensated);
+    }
     let targetExposure = select(
       safeFallback,
-      select(legacyTarget, ueTarget, ue),
+      legacyTarget,
       validParameters && clippedTotal > 0.0 && finite(measuredExposure),
     );
     let hasPrevious = validParameters && previous.y > 0.5 && previous.z == safeGeneration && previous.w == safeFallback && finite(previous.x) && previous.x > 0.0;
     let current = select(safeFallback, previous.x, hasPrevious);
-    if (ue) {
-      let hasTarget = validParameters && clippedTotal > 0.0 && finite(targetExposure) && targetExposure > 0.0;
-      if (!hasTarget) {
-        return vec4<f32>(current, select(0.0, 1.0, hasPrevious), safeGeneration, safeFallback);
-      }
-      if (!hasPrevious) {
-        return vec4<f32>(targetExposure, 1.0, safeGeneration, safeFallback);
-      }
-      let adapted = ueAdaptExposure(current, targetExposure, parameters);
-      let exposure = select(current, adapted, finite(adapted) && adapted > 0.0);
-      return vec4<f32>(exposure, 1.0, safeGeneration, safeFallback);
-    }
     let rate = select(parameters.downRate, parameters.upRate, targetExposure > current);
     let safeRate = select(0.0, rate, finite(rate) && rate >= 0.0);
     let dt = select(0.0, parameters.deltaTime, finite(parameters.deltaTime) && parameters.deltaTime >= 0.0);

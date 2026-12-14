@@ -1,6 +1,6 @@
 import type { Fiber, Plugin } from '@forgeax/engine-plugin';
-import type { BackendHost, BackendHostOptions } from '@forgeax/engine-host/backend';
-import type { HostAssembly } from '@forgeax/engine-host/protocol';
+import type { BackendHost, BackendHostOptions } from '@forgeax/engine-devkit/host/backend';
+import type { HostAssembly } from '@forgeax/engine-devkit/host/protocol';
 import type { DevKitWorkspacePluginOptions } from '@forgeax/engine/devkit';
 import type { ViewBackendProductConfig } from '@forgeax/view-viewer/catalog/shared';
 import type { ViewFrontendConfig } from '@forgeax/view-viewer/config';
@@ -17,8 +17,8 @@ export type ViewBackendOptions = ViewBackendProductConfig & {
 };
 import { randomUUID } from 'node:crypto';
 import { startNativePlugin } from '@forgeax/engine-plugin';
-import { createBackendHost } from '@forgeax/engine-host/backend';
-import { createHostAssembly } from '@forgeax/engine-host/protocol';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
+import { createHostAssembly } from '@forgeax/engine-devkit/host/protocol';
 import { createViewProductPlan, viewFrontendRoot, VIEW_FRONTEND_MODULE } from '@forgeax/view-viewer/catalog/shared';
 import { listPackSources } from '@forgeax/engine-pack/build';
 import { VIEW_PRODUCT_BACKEND_CATALOG } from '@forgeax/view-viewer/catalog/backend';

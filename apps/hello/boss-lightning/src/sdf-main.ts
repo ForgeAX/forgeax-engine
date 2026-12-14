@@ -7,7 +7,7 @@ import { Camera, MeshFilter, MeshRenderer, type FrameReceipt } from '@forgeax/en
 import { GlobalTransform, Transform, propagateTransforms, scenePlugin } from '@forgeax/engine-scene';
 
 import { loadVfxGpuEffect, ParticleEffectPlayer, createParticleEffectInstance, createVfxEffectContract, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { sdfGuid } from './sdf-guids';
 import cases from './sdf-cases.json';

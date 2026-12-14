@@ -3,7 +3,6 @@ import { runtimeAssetRegistry, runtimeAssets } from '@forgeax/engine-assets-runt
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
 import { readRenderArrayView, routeWorldError } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
-import { RhiError } from '@forgeax/engine-rhi';
 import {
   type AssetHandle,
   LIGHT_FUNCTION_ATLAS_FORMATS,
@@ -11,6 +10,7 @@ import {
   lightFunctionBakePassName,
   type MaterialAsset,
 } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { LightFunction, sanitizeLightFunctionFields } from '../components/light-function';
 import { MaterialDomainMismatchError } from '../errors/render';
 import type { LightFunctionSnapshot } from '../prepare/light-function-atlas/types';

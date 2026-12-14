@@ -9,7 +9,7 @@ test('Windows debug collector drains descendants before a subsequent collection'
 }, () => {
   const script = fileURLToPath(
     new URL(
-      '../../packages/rhi-wgpu-native/scripts/test-debug-output-collector.ps1',
+      '../../packages/render-kernel/scripts/ray-query/test-debug-output-collector.ps1',
       import.meta.url,
     ),
   );

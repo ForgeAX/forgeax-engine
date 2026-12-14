@@ -37,7 +37,6 @@
   },
   "dependencies": {
     "@forgeax/engine-codec": "workspace:*",
-    "@forgeax/engine-ddc": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
     "@forgeax/engine-math": "workspace:*",

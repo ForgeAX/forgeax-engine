@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Shared per-view conservative HZB Depth Pyramid (`r32float` mip chain) on KernelRenderGraph.
 // Consumes the single-authority WGSL from `@forgeax/engine-shader` (`depth-pyramid-{sample,seed,reduce}.wgsl`),
 // aliases transient pyramid storage via `KernelRenderGraph`'s `TransientTexturePool`, supports
@@ -64,7 +65,10 @@ export { SHARED_VIEW_HZB_CLOSEST_PLAN_EXTRA_SLOT as SHARED_VIEW_HZB_CLOSEST_PLAN
 
 const DEPTH_PYRAMID_SEED_MSAA_BINDING3_WGSL = DEPTH_PYRAMID_SEED_MSAA_COMPUTE_WGSL.replace(
   '@group(0) @binding(0) var sourceDepthMultisampled : texture_depth_multisampled_2d;',
-  `@group(0) @binding(${DEPTH_PYRAMID_SEED_MSAA_BINDING}) var sourceDepthMultisampled : texture_depth_multisampled_2d;`,
+  PIPELINE_WGSL_ASSETS['depth_pyramid/001'].replaceAll(
+    '__FX_TPL_0__',
+    String(DEPTH_PYRAMID_SEED_MSAA_BINDING),
+  ),
 );
 
 export type KernelDepthPyramidReduction = 'furthest' | 'closest';

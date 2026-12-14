@@ -18,6 +18,10 @@
       "types": "./dist/program.d.ts",
       "import": "./dist/program.mjs"
     },
+    "./naga": {
+      "types": "./dist/naga/index.d.ts",
+      "import": "./dist/naga/index.mjs"
+    },
     "./package.json": "./package.json"
   },
   "main": "./dist/index.mjs",
@@ -35,9 +39,9 @@
   },
   "dependencies": {
     "@forgeax/engine-pack": "workspace:*",
-    "@forgeax/engine-naga": "workspace:*",
     "@forgeax/engine-shader": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
+    "@forgeax/engine-render-wasm": "workspace:*",
     "@noble/hashes": "^2.2.0",
     "@webgpu/types": "^0.1.74"
   },
@@ -48,7 +52,7 @@
     "metrics": {
       "bundle-size": {
         "enabled": false,
-        "reason": "build-time tool; physical wasm size measured via @forgeax/engine-naga → @forgeax/engine-wgpu-wasm workspace baseline (D-P9). JS dist bundle size is not enforced here."
+        "reason": "build-time tool; physical wasm size measured via @forgeax/engine-shader-compiler/naga → @forgeax/engine-render-wasm workspace baseline (D-P9). JS dist bundle size is not enforced here."
       },
       "fps": {
         "enabled": false,

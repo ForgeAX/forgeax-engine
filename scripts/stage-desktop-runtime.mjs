@@ -8,7 +8,7 @@ import jiti from 'jiti';
 const ENGINE_ROOT = resolve(import.meta.dirname, '..');
 // Use the runtime's forge.json contract without requiring an engine-project build.
 const { loadGameProjectSync } = jiti(import.meta.url, { esmResolve: true })(
-  '../packages/project/src/loader.ts',
+  '../packages/devkit/src/project/loader.ts',
 );
 const EXCLUDES = new Set([
   '.git',
@@ -21,9 +21,9 @@ const EXCLUDES = new Set([
 ]);
 const WASM_ARTIFACTS = [
   {
-    packageName: '@forgeax/engine-wgpu-wasm',
-    directory: 'wgpu-wasm',
-    files: ['wgpu_wasm.js', 'wgpu_wasm_bg.wasm'],
+    packageName: '@forgeax/engine-render-wasm',
+    directory: 'render-wasm',
+    files: ['render_wasm.js', 'render_wasm_bg.wasm'],
   },
   {
     packageName: '@forgeax/engine-fbx',

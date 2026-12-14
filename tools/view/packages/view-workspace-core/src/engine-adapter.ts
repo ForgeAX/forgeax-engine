@@ -1,4 +1,4 @@
-import type { EngineWorkspaceProvider, EngineWorkspaceCameraInput, EngineWorkspacePreview } from '@forgeax/engine/app';
+import type { EngineWorkspaceProvider, EngineWorkspaceCameraInput, EngineWorkspacePreview } from '@forgeax/engine/app/workspace';
 import type { WorkspaceAsset, WorkspaceProject } from './contract.ts';
 import { workspaceDiagnosticRecord } from './command-error.ts';
 type EngineAssetEntry = Partial<WorkspaceAsset> & { lifecycle?: string; state?: string; receiptUrl?: string };

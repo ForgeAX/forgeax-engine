@@ -27,6 +27,18 @@
     "./configuration": {
       "types": "./dist/configuration.d.ts",
       "import": "./dist/configuration.mjs"
+    },
+    "./workspace": {
+      "types": "./dist/workspace-entry.d.ts",
+      "import": "./dist/workspace-entry.mjs"
+    },
+    "./texture-view": {
+      "types": "./dist/texture-view.d.ts",
+      "import": "./dist/texture-view.mjs"
+    },
+    "./world-cook": {
+      "types": "./dist/world-cook.d.ts",
+      "import": "./dist/world-cook.mjs"
     }
   },
   "main": "./dist/index.mjs",
@@ -48,11 +60,8 @@
     "@forgeax/engine-animation": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-audio": "workspace:*",
-    "@forgeax/engine-audio-webaudio": "workspace:*",
-    "@forgeax/engine-debug-draw": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
-    "@forgeax/engine-graphics-extras": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
@@ -60,26 +69,21 @@
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-physics-rapier2d": "workspace:*",
     "@forgeax/engine-physics-rapier3d": "workspace:*",
-    "@forgeax/engine-picking": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
-    "@forgeax/engine-platform-browser": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-profiler": "workspace:*",
     "@forgeax/engine-remote": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
-    "@forgeax/engine-state": "workspace:*",
     "@forgeax/engine-tool-runtime": "workspace:*",
-    "@forgeax/engine-types": "workspace:*",
-    "@forgeax/engine-preview": "workspace:*"
+    "@forgeax/engine-types": "workspace:*"
   },
   "devDependencies": {
-    "@forgeax/engine-skinning": "workspace:*",
-    "@webgpu/types": "^0.1.74",
+    "@forgeax/engine-water": "workspace:*",
     "@types/ws": "^8.5.10",
+    "@webgpu/types": "^0.1.74",
     "ws": "^8.23.1"
   },
   "forgeax": {

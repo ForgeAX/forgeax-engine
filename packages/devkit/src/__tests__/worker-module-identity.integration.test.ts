@@ -1,7 +1,6 @@
 // @perf-budget-skip: real Vite build/dev graphs and Chromium Worker module identity.
 import { existsSync } from 'node:fs';
 import {
-  cp,
   mkdir,
   mkdtemp,
   readdir,
@@ -35,13 +34,6 @@ it('shares installed Engine component, schedule and resource identity across dev
     const guard = await softwareGraphicsGuard();
     await mkdir(resolve(scope, 'engine'), { recursive: true });
     await mkdir(resolve(scope, 'worker-host'));
-    await cp(resolve(packages, 'skinning/dist'), resolve(scope, 'engine-skinning'), {
-      recursive: true,
-    });
-    await writeFile(
-      resolve(scope, 'engine-skinning/package.json'),
-      JSON.stringify({ name: '@forgeax/engine-skinning', type: 'module', exports: './index.mjs' }),
-    );
     for (const name of ['ecs', 'types', 'geometry']) {
       await symlink(resolve(packages, name), resolve(scope, `engine-${name}`));
     }
@@ -50,18 +42,18 @@ it('shares installed Engine component, schedule and resource identity across dev
       JSON.stringify({
         name: '@forgeax/engine',
         type: 'module',
-        exports: { './skinning': './skinning.js', './package.json': './package.json' },
-        dependencies: { '@forgeax/engine-skinning': '0.0.0' },
+        exports: { './geometry/skinning': './skinning.js', './package.json': './package.json' },
+        dependencies: { '@forgeax/engine-geometry': '0.0.0' },
       }),
     );
     await writeFile(
       resolve(scope, 'engine/skinning.js'),
-      "export { Skin } from '@forgeax/engine-skinning';",
+      "export { Skin } from '@forgeax/engine-geometry/skinning';",
     );
     await writeFile(resolve(root, 'index.html'), '<script type="module" src="/main.js"></script>');
     await writeFile(
       resolve(root, 'main.js'),
-      `import { Skin } from '@forgeax/engine/skinning';
+      `import { Skin } from '@forgeax/engine/geometry/skinning';
        globalThis.__skinLoaded = !!Skin;
        const worker = new Worker(new URL('./node_modules/@forgeax/worker-host/engine-worker-runtime.mjs', import.meta.url), { type: 'module' });
        worker.onerror = event => { globalThis.__workerError = event.message; };
@@ -70,13 +62,13 @@ it('shares installed Engine component, schedule and resource identity across dev
     );
     await writeFile(
       resolve(root, 'bootstrap.js'),
-      "export { Skin } from '@forgeax/engine/skinning'; export { Update, FixedUpdate, Time, FixedTime, SHARED_KERNEL_EXECUTOR_RESOURCE_KEY } from '@forgeax/engine-ecs';",
+      "export { Skin } from '@forgeax/engine/geometry/skinning'; export { Update, FixedUpdate, Time, FixedTime, SHARED_KERNEL_EXECUTOR_RESOURCE_KEY } from '@forgeax/engine-ecs';",
     );
     await writeFile(resolve(scope, 'worker-host/graphics-guard.mjs'), guard);
     await writeFile(
       resolve(scope, 'worker-host/engine-worker-runtime.mjs'),
       `import './graphics-guard.mjs';
-       import { Skin } from '@forgeax/engine-skinning';
+       import { Skin } from '@forgeax/engine-geometry/skinning';
        import { Update, FixedUpdate, Time, FixedTime, SHARED_KERNEL_EXECUTOR_RESOURCE_KEY } from '@forgeax/engine-ecs';
        self.addEventListener('unhandledrejection', event => self.postMessage({ failure: String(event.reason) }));
        self.onmessage = async event => {
@@ -325,10 +317,10 @@ it('serves snapshotted App Worker entries without exposing sibling inputs', asyn
 
 it('shares component identity and admits lazy imports in emitted Worker runtimes', async () => {
   const root = await realpath(await mkdtemp(resolve(tmpdir(), 'forgeax-worker-identity-')));
-  const skinning = resolve(import.meta.dirname, '../../../skinning/dist/index.mjs').replaceAll(
-    '\\',
-    '/',
-  );
+  const skinning = resolve(
+    import.meta.dirname,
+    '../../../geometry/dist/skinning/index.mjs',
+  ).replaceAll('\\', '/');
   try {
     await symlink(
       resolve(import.meta.dirname, '../../../../node_modules'),

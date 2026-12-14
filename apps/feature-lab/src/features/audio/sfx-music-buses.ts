@@ -1,5 +1,5 @@
 import { createAudioIntentBackend } from '@forgeax/engine/audio';
-import { createHostAudioConsumer, WebAudioEngine } from '@forgeax/engine/audio-webaudio';
+import { createHostAudioConsumer, WebAudioEngine } from '@forgeax/engine/audio/webaudio';
 import { CheckList, defineFeature } from '../../lab/feature';
 import { spawnCamera } from '../../lab/stage';
 import {

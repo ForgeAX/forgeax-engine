@@ -3,8 +3,10 @@ import { baseTsupConfig } from '../../config/tsup.base';
 
 export default defineConfig({
   ...baseTsupConfig,
+  splitting: true,
   entry: {
     index: 'src/index.ts',
+    'poly/index': 'src/poly/index.ts',
     'brep/index': 'src/brep/index.ts',
     'quad/index': 'src/quad/index.ts',
     'tools/index': 'src/tools/index.ts',
@@ -14,7 +16,7 @@ export default defineConfig({
     'tools/mesh-job-worker': 'src/tools/mesh-job-worker.ts',
   },
   // The capture Worker must share the modeling module instance the captured Pack imports.
-  external: ['@forgeax/engine-modeling'],
+  external: ['@forgeax/engine-modeling', '@forgeax/engine-modeling/poly'],
   // The published package ships src/, which the maps reference; embedding it again as
   // sourcesContent doubled the package and pushed the bundled Engine past its budget.
   esbuildOptions(options) {

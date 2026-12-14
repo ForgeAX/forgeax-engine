@@ -15,3 +15,4 @@ export {
   createPresentationMatrixReader,
   type PresentationSpan,
 } from './presentation';
+export * from './water-render-source';

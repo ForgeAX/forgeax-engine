@@ -1,5 +1,5 @@
-import * as naga from '@forgeax/engine-naga';
 import { compileShader } from '@forgeax/engine-shader-compiler';
+import * as naga from '@forgeax/engine-shader-compiler/naga';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   compileMaterialSources,

@@ -1,0 +1,8 @@
+dist/
+node_modules/
+.forgeax/
+.forgeax-debug/
+.assetlib/
+artifacts/
+*.tsbuildinfo
+/release/

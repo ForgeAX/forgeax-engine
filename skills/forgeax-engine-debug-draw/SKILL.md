@@ -16,7 +16,7 @@ description: >-
 - Shape calls (`line` / `sphere` / `aabb` / `frustum` / `arrow` / `axes`) stage vertices in a CPU-only `DebugDrawSource`.
 - The renderer takes the staged batch once per frame, draws it over the scene after tone mapping, and the source starts the next frame empty.
 - Nothing persists: omit a shape call and it is gone from the next frame.
-- The package depends only on `@forgeax/engine/math`. The renderer owns every GPU object; there is no device-level entry and no manual flush.
+- Consolidated into `packages/render/src/debug-draw` (`@forgeax/engine/render/debug-draw` / `@forgeax/engine-render`): `DebugDrawSource` stages CPU-only vertices using `@forgeax/engine/math`, and the renderer owns every GPU object with no device-level entry and no manual flush.
 
 ## Use
 
@@ -48,4 +48,4 @@ description: >-
 
 ## Further reading
 
-- Contract and ownership: [`packages/debug-draw/README.md`](../../packages/debug-draw/README.md).
+- Contract and ownership: [`packages/render/src/debug-draw/README.md`](../../packages/render/src/debug-draw/README.md).

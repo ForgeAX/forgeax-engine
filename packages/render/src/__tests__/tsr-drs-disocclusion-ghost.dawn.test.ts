@@ -1,5 +1,5 @@
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { describe, expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { half, unhalf } from './tsr-feedback';
 import {
   createTsrProgram,

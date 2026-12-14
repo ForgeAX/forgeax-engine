@@ -1,28 +1,22 @@
 import { Console } from 'node:console';
 import { createHash } from 'node:crypto';
-import type { EventEmitter } from 'node:events';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createRequire, isBuiltin } from 'node:module';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, relative, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { fileURLToPath } from 'node:url';
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
-import type { AuthoredRuntimePack, EngineWorkspaceProjectPreparation } from '@forgeax/engine-app';
-import { defaultBuildCacheRoot } from '@forgeax/engine-ddc';
-import { createHostStartup, type HostStartup } from '@forgeax/engine-host';
-import { createBackendHost } from '@forgeax/engine-host/backend';
-import {
-  createHostAssembly,
-  type HostAssembly,
-  HostAssemblyError,
-} from '@forgeax/engine-host/protocol';
-import { attachHostWebSocketServer, createHostTransport } from '@forgeax/engine-host/transport';
+import type { AuthoredRuntimePack } from '@forgeax/engine-app';
+import type { EngineWorkspaceProjectPreparation } from '@forgeax/engine-app/workspace';
+import { createHostStartup, type HostStartup } from '@forgeax/engine-devkit/host';
+import { createHostAssembly, type HostAssembly } from '@forgeax/engine-devkit/host/protocol';
+import { validateCanonicalKitReceipt } from '@forgeax/engine-devkit/preview';
 import {
   createScriptablePackProductCache,
   createStandardAssetOutputProducerRegistry,
 } from '@forgeax/engine-import';
 import { encodeCatalogWire } from '@forgeax/engine-pack';
+import { defaultBuildCacheRoot } from '@forgeax/engine-pack/ddc';
 import type { PackError } from '@forgeax/engine-pack/errors';
 import { declaredPackAssets, type ScanInventory } from '@forgeax/engine-pack/scanner';
 import { projectScriptablePackSceneComponents } from '@forgeax/engine-pack/source';
@@ -30,8 +24,8 @@ import {
   createScriptablePackSourceSnapshot,
   type ScriptablePackMetadataCache,
 } from '@forgeax/engine-pack/source-node';
-import { validateCanonicalKitReceipt } from '@forgeax/engine-preview';
 import type { SsrAdmissionIdentity } from '@forgeax/engine-render';
+import { vitePluginRhiDebug } from '@forgeax/engine-rhi-debug/vite';
 import {
   captureMaterialSourceSnapshot,
   createMaterialPackCooker,
@@ -57,13 +51,13 @@ import {
   identityAllowed,
   varyEncoding,
 } from '@forgeax/engine-vite-plugin-pack/http-artifact';
-import { vitePluginRhiDebug } from '@forgeax/engine-vite-plugin-rhi-debug';
 import { forgeaxShader, type ShaderPreparationProgress } from '@forgeax/engine-vite-plugin-shader';
 import {
   createLogger,
   type Environment,
   type HotUpdateOptions,
   type InlineConfig,
+  type ModuleNode,
   type Plugin,
   type PreviewServer,
   type ResolvedConfig,
@@ -71,7 +65,6 @@ import {
   build as viteBuild,
   preview as vitePreview,
 } from 'vite';
-import { type WebSocket, WebSocketServer } from 'ws';
 import { animationPlayback, environmentAnimationPlayback } from './animation-playback.js';
 import { assetLibrarySourceIdentity, findEngineWorkspaceRoot } from './asset-libraries.js';
 import {
@@ -81,11 +74,7 @@ import {
 } from './build/authored-runtime-packs.js';
 import { loadProjectCookers } from './build/cookers.js';
 import { prepareDesktopBuild } from './build/desktop.js';
-import {
-  browserDependencyScanEntries,
-  executionBootstrapEntry,
-  executionWorkerEntries,
-} from './build/execution-workers.js';
+import { executionBootstrapEntry, executionWorkerEntries } from './build/execution-workers.js';
 import { preparePlayerBuild } from './build/player.js';
 import {
   assertPluginSourceInputs,
@@ -117,19 +106,20 @@ import {
 } from './dist.js';
 import { readEngineBuildCache } from './engine-authoring.js';
 import {
-  type EngineWorkspacePackage,
-  enginePackageManifests,
+  createEngineWorkspaceResolverForProject,
+  engineDedupe,
   enginePackageRuntimeIdentity,
-  inspectedEnginePackages,
   localEnginePackageRoot,
-  readEngineBinding,
-  selectEnginePackageExport,
+  projectEngineWorkspace,
+  resolveConsumerEngineAliases,
 } from './engine-binding.js';
 import { environmentExecutionWorkers } from './execution-workers.js';
 import { filesystemPathRelative, isFilesystemPathWithin } from './filesystem-path.js';
 import { gameVfxSource } from './game-vfx-source.js';
-import { engineConfigurationForAppOptions } from './host/engine-configuration';
-import { materialBuildCapabilityGuard } from './host/engine-configuration.js';
+import {
+  engineConfigurationForAppOptions,
+  materialBuildCapabilityGuard,
+} from './host/engine-configuration.js';
 import { gameProjectionSource } from './host/game-projection-source.js';
 import { openProjectViteServer, type ProjectViteServerHandle } from './host/project-server.js';
 import {
@@ -138,9 +128,10 @@ import {
 } from './host/render-feature-contributions.js';
 import {
   previewBatchEntrySource,
-  previewVfxBoundsSource,
+  previewOwnerFactsSource,
+  previewRhiWindowFragments,
   resourcePresentationSource,
-  vfxCameraReadSource,
+  toolPreviewHostSource,
   workspacePreviewSource,
 } from './host/resource-presentation-source.js';
 import { startupCacheHttp } from './host/startup-cache-http.js';
@@ -148,17 +139,20 @@ import { browserStartupDocument } from './host/startup-source.js';
 import { hostVersions } from './host/versions.js';
 import {
   adoptProjectConfig,
-  composeBoundHostAssembly,
+  assertHostBindingAdmission,
   type DevKitHostBinding,
-  type DevKitWorkspacePage,
+  devKitHostBridge,
   hostBindingError,
+  hostFrontendModuleAlias,
   isWorkspacePreview,
+  notifyAuthoringSourceChange,
   preparedProjectSession,
-  validateHostBinding,
+  servedHostAssembly,
+  sharedGameBinding,
+  sharedProjectPages,
 } from './host-binding.js';
 import { createSessionImporters, DEFAULT_IMPORTERS } from './importers.js';
 import { GPU_PASS_TIMING_PARAM, LIVE_BRIDGE_OWNER_PARAM } from './live-bridge-url.js';
-import { createPlayClock } from './play-clock.js';
 import type { DevKitAppOptions } from './plugin-build.js';
 import { commandError, readProjectFacts, readProjectStartupTimeoutMs } from './project.js';
 import { projectSourceRoots, scanProjectSources } from './project-source-scan.js';
@@ -176,6 +170,12 @@ import type {
 } from './types.js';
 import { completeCommand, failCommand, resolveProjectPort } from './types.js';
 import { workspacePackCookPlugin } from './workspace-pack-cook.js';
+
+export { createEngineWorkspaceResolverForProject, DEFAULT_IMPORTERS, devKitHostBridge };
+
+const hostRequire = createRequire(import.meta.url);
+const activeDevKitHosts = new Set<HostStartup>();
+const projectRebuilds = new WeakMap<ViteDevServer, { tail: Promise<void>; generation: number }>();
 
 /** Prepare only verified BIN representations; the dist files remain the authority. */
 export async function preparePreviewHttpArtifacts(
@@ -203,7 +203,6 @@ export async function preparePreviewHttpArtifacts(
         if (body === undefined) return next();
         for (const [name, value] of Object.entries(server.config.preview.headers ?? {}))
           if (value !== undefined) response.setHeader(name, value);
-        // Keep Vite's complete static HEAD/Range/conditional response contract.
         varyEncoding(response);
         if (
           request.method !== 'GET' ||
@@ -244,38 +243,10 @@ function viewportDebugViewSourceFragments(devMode: boolean, viewportDebugView: b
   };
 }
 
-const activeDevKitHosts = new Set<HostStartup>();
-
-async function notifyAuthoringSourceChange(
-  host: DevKitHostBinding | undefined,
-  context: HotUpdateOptions,
-  resolvedPath: string,
-): Promise<boolean | undefined> {
-  const notify = host?.authoringSourceChanged;
-  if (notify === undefined) return undefined;
-  if (context.type !== 'delete') {
-    try {
-      await context.read();
-    } catch (cause) {
-      let missing = false;
-      if (typeof cause === 'object' && cause !== null) {
-        try {
-          missing = Reflect.get(cause, 'code') === 'ENOENT';
-        } catch {
-          // Preserve the original read failure if its code cannot be read.
-        }
-      }
-      if (!missing) throw cause;
-    }
-  }
-  return notify.call(host, resolvedPath);
-}
-
 export async function disposeDevKitHosts(): Promise<void> {
   const hosts = [...activeDevKitHosts];
   activeDevKitHosts.clear();
   const failures: unknown[] = [];
-  // Nested project directories unwind in reverse. One failed close cannot strand later servers.
   for (const host of hosts.reverse()) {
     try {
       await host.dispose();
@@ -287,11 +258,8 @@ export async function disposeDevKitHosts(): Promise<void> {
   if (failures.length) throw new AggregateError(failures, 'DevKit server cleanup failed');
 }
 
-export { DEFAULT_IMPORTERS } from './importers.js';
-
 export function ignoreDevKitCatalogPath(path: string): boolean {
-  const normalized = path.replace(/\\/g, '/');
-  return normalized.split('/').includes('shaders');
+  return path.replace(/\\/g, '/').split('/').includes('shaders');
 }
 
 export function devKitDdcRoots(projectRoot: string): {
@@ -306,7 +274,6 @@ export function devKitDdcRoots(projectRoot: string): {
   };
 }
 
-/** Bind cached images to the actual transitive Engine implementation, once per server. */
 async function previewProducerIdentity(): Promise<string> {
   const visited = new Set<string>();
   const identities: [string, string][] = [];
@@ -326,11 +293,7 @@ async function previewProducerIdentity(): Promise<string> {
         .map((name) => visit(resolver.resolve(`${name}/package.json`))),
     );
   };
-  await Promise.all(
-    ['app', 'preview'].map((name) =>
-      visit(hostRequire.resolve(`@forgeax/engine-${name}/package.json`)),
-    ),
-  );
+  await visit(hostRequire.resolve('@forgeax/engine-devkit/package.json'));
   return createHash('sha256')
     .update(JSON.stringify(identities.sort(([a], [b]) => a.localeCompare(b))))
     .update(previewBatchEntrySource())
@@ -342,7 +305,6 @@ interface CanonicalKitLocation {
   readonly guid: string;
 }
 
-/** Return authored single-material packs to the shader compiler's static graph. */
 async function discoverMaterialPackages(
   inventory: Pick<ScanInventory, 'declarations'> | undefined,
 ): Promise<readonly string[]> {
@@ -361,307 +323,20 @@ async function discoverMaterialPackages(
   return paths.sort();
 }
 
-const hostRequire = createRequire(import.meta.url);
-
-type PackageExportValue = string | null | { readonly [key: string]: PackageExportValue };
-
-function findInstalledEnginePackageRoot(start: string): string | undefined {
-  let cursor = resolve(start);
-  for (;;) {
-    if (dirname(cursor) !== cursor && cursor.endsWith(`${sep}node_modules${sep}@forgeax`))
-      return cursor;
-    const parent = dirname(cursor);
-    if (parent === cursor) return undefined;
-    cursor = parent;
-  }
-}
-
-async function engineWorkspacePackages(): Promise<ReadonlyMap<string, EngineWorkspacePackage>> {
-  const sourceWorkspaceRoot = findEngineWorkspaceRoot();
-  const packageRoot =
-    sourceWorkspaceRoot !== undefined
-      ? resolve(sourceWorkspaceRoot, 'packages')
-      : findInstalledEnginePackageRoot(dirname(fileURLToPath(import.meta.url)));
-  if (packageRoot === undefined) return new Map<string, EngineWorkspacePackage>();
-  // A generated game is a pnpm workspace too, but it does not own a local
-  // `packages/` tree. Its installed Engine packages are resolved by Node;
-  // the workspace resolver is only a local source-checkout fallback. A packaged
-  // desktop DevKit has no pnpm workspace, so its staged node_modules/@forgeax
-  // dependency closure is the equivalent immutable package root.
-  if (!existsSync(packageRoot)) return new Map<string, EngineWorkspacePackage>();
-  const packages = new Map<string, EngineWorkspacePackage>();
-  for await (const { name, root, manifest } of enginePackageManifests(packageRoot))
-    packages.set(name, { root, manifest });
-  return packages;
-}
-
-function packageExportTarget(
-  manifest: Readonly<Record<string, unknown>>,
-  subpath: string,
-  conditions: readonly string[] = ['browser', 'import', 'node', 'default'],
-): string | undefined {
-  const exportsValue = manifest.exports as PackageExportValue | undefined;
-  if (exportsValue === undefined) {
-    if (subpath.length > 0) return undefined;
-    const main = manifest.module ?? manifest.main;
-    return typeof main === 'string' ? main : undefined;
-  }
-  if (typeof exportsValue === 'string' || exportsValue === null)
-    return subpath.length === 0 ? selectEnginePackageExport(exportsValue, conditions) : undefined;
-  const keys = Object.keys(exportsValue);
-  const subpathMap = keys.some((key) => key === '.' || key.startsWith('./'));
-  if (!subpathMap)
-    return subpath.length === 0 ? selectEnginePackageExport(exportsValue, conditions) : undefined;
-  const requested = subpath.length === 0 ? '.' : `./${subpath}`;
-  const exact = exportsValue[requested];
-  if (exact !== undefined) return selectEnginePackageExport(exact, conditions);
-  for (const key of keys) {
-    const marker = key.indexOf('*');
-    if (marker < 0) continue;
-    const prefix = key.slice(0, marker);
-    const suffix = key.slice(marker + 1);
-    if (!requested.startsWith(prefix) || !requested.endsWith(suffix)) continue;
-    const replacement = requested.slice(prefix.length, requested.length - suffix.length);
-    const exportTarget = exportsValue[key];
-    if (exportTarget === undefined) continue;
-    const selected = selectEnginePackageExport(exportTarget, conditions);
-    return selected?.replaceAll('*', replacement);
-  }
-  return undefined;
-}
-
-function engineWorkspaceImport(
-  source: string,
-  packages: ReadonlyMap<string, EngineWorkspacePackage>,
-  conditions?: readonly string[],
-): string | undefined {
-  if (!source.startsWith('@forgeax/engine')) return undefined;
-  const separator = source.indexOf('/', '@forgeax/engine'.length);
-  const packageName = separator < 0 ? source : source.slice(0, separator);
-  const subpath = separator < 0 ? '' : source.slice(separator + 1);
-  const packageInfo = packages.get(packageName);
-  if (packageInfo === undefined) return undefined;
-  return enginePackageImport(packageInfo, subpath, conditions);
-}
-
-function enginePackageImport(
-  packageInfo: EngineWorkspacePackage,
-  subpath: string,
-  conditions?: readonly string[],
-): string | undefined {
-  const target = packageExportTarget(packageInfo.manifest, subpath, conditions);
-  if (target === undefined) return undefined;
-  const absolute = resolve(packageInfo.root, target);
-  if (!isFilesystemPathWithin(packageInfo.root, absolute, false)) return undefined;
-  return absolute;
-}
-
-export async function createEngineWorkspaceResolverForProject(
-  projectRoot: string,
-): Promise<Plugin | undefined> {
-  return (await projectEngineWorkspace(projectRoot)).plugins()[0];
-}
-
-async function projectEngineWorkspace(projectRoot: string) {
-  const binding = await readEngineBinding(projectRoot);
-  if (!binding.ok) throw new Error(`${binding.error.code}: ${binding.error.hint}`);
-  const localRoot = binding.value?.path;
-  const packages =
-    localRoot === undefined
-      ? await engineWorkspacePackages()
-      : await inspectedEnginePackages(localRoot);
-  return {
-    localRoot,
-    packages,
-    plugins: (): Plugin[] =>
-      packages.size ? [engineWorkspaceResolver(projectRoot, localRoot, packages)] : [],
-  };
-}
-
-function engineWorkspaceResolver(
-  projectRoot: string,
-  localRoot: string | undefined,
-  packages: ReadonlyMap<string, EngineWorkspacePackage>,
-): Plugin {
-  let conditions: readonly string[] | undefined;
-  return {
-    name: 'forgeax:devkit-engine-workspace-resolver',
-    enforce: 'pre',
-    async config(_config, environment) {
-      if (environment.command !== 'serve') return;
-      if (localRoot === undefined) {
-        try {
-          createRequire(resolve(projectRoot, 'package.json')).resolve(
-            '@forgeax/engine/package.json',
-          );
-          return;
-        } catch (cause) {
-          const code = (cause as NodeJS.ErrnoException).code;
-          // Hidden metadata still proves a project-owned package is installed.
-          if (code === 'ERR_PACKAGE_PATH_NOT_EXPORTED') return;
-          if (code !== 'MODULE_NOT_FOUND') throw cause;
-        }
-      }
-      const app = packages.get('@forgeax/engine-app');
-      if (app === undefined) return;
-      // The workspace resolver supplies Engine to projects without an install.
-      // Its same App closure must seed dependency discovery before the first page.
-      return {
-        optimizeDeps: {
-          entries: await browserDependencyScanEntries(resolve(app.root, 'package.json')),
-        },
-      };
-    },
-    configResolved(config) {
-      conditions = [...config.resolve.conditions, 'import', 'default'];
-    },
-    async resolveId(source, importer) {
-      const bareSource = source.split('?', 1)[0] ?? source;
-      if (!bareSource.startsWith('@forgeax/engine')) return null;
-      if (localRoot !== undefined) return engineWorkspaceImport(bareSource, packages, conditions);
-      try {
-        const resolved = await this.resolve(source, importer, { skipSelf: true });
-        if (resolved !== null) return resolved;
-      } catch {
-        // Fall through to the Engine workspace only when the external project
-        // has no installed copy of this package.
-      }
-      return engineWorkspaceImport(bareSource, packages, conditions);
-    },
-  };
-}
-
-async function consumerEngineAliases(
-  projectRoot: string,
-): Promise<readonly { readonly find: string; readonly replacement: string }[]> {
-  const root = resolve(projectRoot, 'node_modules', '.pnpm', 'node_modules', '@forgeax');
-  try {
-    const entries = await readdir(root, { withFileTypes: true });
-    return entries
-      .filter((entry) => entry.isDirectory() && entry.name.startsWith('engine-'))
-      .map((entry) => ({
-        find: `@forgeax/${entry.name}`,
-        replacement: resolve(root, entry.name),
-      }))
-      .sort((a, b) => a.find.localeCompare(b.find));
-  } catch {
-    return [];
-  }
-}
-
-async function resolveConsumerEngineAliases(
-  projectRoot: string,
-  binding: DevKitHostBinding | undefined,
-  workspace: Awaited<ReturnType<typeof projectEngineWorkspace>>,
-) {
-  const hostRoot = binding?.backend.context.get('devkitBackend')?.hostPackageRoot;
-  if (hostRoot === undefined) return consumerEngineAliases(projectRoot);
-  const hostManifest = JSON.parse(await readFile(resolve(hostRoot, 'package.json'), 'utf8'));
-  // An Engine-aware presentation borrows the executing source Host's vocabulary.
-  // Its installed dependency supplies the default when no source workspace runs.
-  if (hostManifest.dependencies?.['@forgeax/engine'] === undefined)
-    return consumerEngineAliases(projectRoot);
-  const presentationRequire = createRequire(resolve(hostRoot, 'package.json'));
-  const sourcePackages =
-    workspace.localRoot === undefined || workspace.localRoot === findEngineWorkspaceRoot()
-      ? workspace.packages
-      : await engineWorkspacePackages();
-  const umbrella = sourcePackages.get('@forgeax/engine');
-  const engineRoot =
-    umbrella?.root ?? dirname(presentationRequire.resolve('@forgeax/engine/package.json'));
-  const manifest =
-    umbrella?.manifest ?? JSON.parse(await readFile(resolve(engineRoot, 'package.json'), 'utf8'));
-  const engineRequire = createRequire(resolve(engineRoot, 'package.json'));
-  const projectRequire = createRequire(resolve(projectRoot, 'package.json'));
-  const projectEngineRequire =
-    workspace.localRoot !== undefined
-      ? undefined
-      : createRequire(projectRequire.resolve('@forgeax/engine/package.json'));
-  const aliases = [];
-  for (const name of [
-    '@forgeax/engine',
-    ...Object.keys(manifest.dependencies ?? {}).filter((name) =>
-      name.startsWith('@forgeax/engine-'),
-    ),
-  ]) {
-    const selected = await realpath(dirname(engineRequire.resolve(`${name}/package.json`)));
-    const target =
-      (workspace.localRoot === undefined ? undefined : workspace.packages.get(name)?.root) ??
-      dirname(
-        projectEngineRequire?.resolve(`${name}/package.json`) ??
-          projectRequire.resolve(`${name}/package.json`),
-      );
-    const actual = await realpath(target);
-    if (
-      actual !== selected &&
-      (await enginePackageRuntimeIdentity(actual)) !==
-        (await enginePackageRuntimeIdentity(selected))
-    )
-      throw new HostAssemblyError(
-        'host-assembly-invalid',
-        'the project and View Host to use the same Engine build',
-        "Start View from the project's own Engine installation, or explicitly bind the project to this source Engine for source development.",
-        {
-          reason: `frontend Engine source conflict for ${name}: host=${selected}; project=${actual}. Select the same Engine build before opening this target.`,
-        },
-      );
-    const fromSource = sourcePackages.get(name);
-    const selectedPackage =
-      fromSource?.root === selected
-        ? fromSource
-        : {
-            root: selected,
-            manifest: JSON.parse(await readFile(resolve(selected, 'package.json'), 'utf8')),
-          };
-    aliases.push({
-      find: name,
-      replacement: name,
-      customResolver: (id: string) =>
-        id === name || id.startsWith(`${name}/`)
-          ? (enginePackageImport(selectedPackage, id.slice(name.length + 1)) ?? null)
-          : null,
-    });
-  }
-  return aliases.sort((a, b) => b.find.length - a.find.length);
-}
-
-async function hostFrontendModuleAlias(
-  binding: DevKitHostBinding | undefined,
-): Promise<{ readonly find: string; readonly replacement: string } | undefined> {
-  const specifier = binding?.frontendModule?.specifier;
-  const packageRoot = binding?.backend.context.get('devkitBackend')?.hostPackageRoot;
-  if (
-    specifier === undefined ||
-    packageRoot === undefined ||
-    specifier.startsWith('.') ||
-    isAbsolute(specifier) ||
-    specifier.includes(':')
-  )
-    return undefined;
-  try {
-    return {
-      find: specifier,
-      replacement: await realpath(
-        createRequire(resolve(packageRoot, 'package.json')).resolve(specifier),
-      ),
-    };
-  } catch (cause) {
-    hostBindingError(
-      `host package cannot resolve frontend module ${specifier} from ${packageRoot}: ${cause instanceof Error ? cause.message : String(cause)}`,
-    );
-  }
-}
-
 async function resolveCanonicalKit(
   bootstrapRoot: string,
   workspacePreview: boolean,
 ): Promise<CanonicalKitLocation | undefined> {
   if (bootstrapRoot !== 'resource-bootstrap' && !workspacePreview) return undefined;
-  const packageJson = hostRequire.resolve('@forgeax/engine-preview/package.json');
-  const root = resolve(packageJson, '..', 'assets/canonical-kit');
+  const root = resolve(
+    hostRequire.resolve('@forgeax/engine-devkit/package.json'),
+    '..',
+    'assets/canonical-kit',
+  );
   if (!existsSync(root)) throw new Error(`canonical preview kit root is missing: ${root}`);
-  const receiptPath = resolve(root, 'cook-receipt.json');
-  const receipt = validateCanonicalKitReceipt(JSON.parse(await readFile(receiptPath, 'utf8')));
+  const receipt = validateCanonicalKitReceipt(
+    JSON.parse(await readFile(resolve(root, 'cook-receipt.json'), 'utf8')),
+  );
   if (!receipt.ok) throw new Error(`${receipt.error.code}: ${receipt.error.detail.field}`);
   const sourcePath = resolve(root, receipt.value.transport.source);
   const metaPath = resolve(root, receipt.value.transport.meta);
@@ -684,162 +359,6 @@ async function resolveCanonicalKit(
   return { root, guid: receipt.value.source.guid };
 }
 
-export function devKitHostBridge(
-  binding?: DevKitHostBinding,
-  assemblyInput?: HostAssembly | (() => Promise<HostAssembly>),
-): Plugin & { releaseForRestart(): Promise<void> } {
-  let dispose: ((restore?: boolean) => Promise<void>) | undefined;
-  return {
-    async releaseForRestart() {
-      await dispose?.(false);
-    },
-    name: 'forgeax:devkit-backend-host',
-    async configureServer(server) {
-      const assembly =
-        typeof assemblyInput === 'function'
-          ? await assemblyInput()
-          : (assemblyInput ??
-            (binding
-              ? composeBoundHostAssembly(binding, createHostAssembly())
-              : createHostAssembly()));
-      if (binding) validateHostBinding(binding);
-      const http = server.httpServer;
-      if (!http) return;
-      const httpEvents: EventEmitter = http;
-      const projected =
-        binding?.frontendAssembly !== undefined || binding?.workspace?.execution === 'game';
-      const previous = binding?.backend.assembly.current;
-      const transport = binding?.backend.transport ?? createHostTransport();
-      const backend = binding?.backend ?? (await createBackendHost({ assembly, transport }));
-      if (binding && previous && !projected)
-        await backend.update(assembly, { expectedRevision: previous.revision });
-      const published = backend.assembly.current.revision;
-      const sockets = new Set<() => void>();
-      const socketServer = new WebSocketServer({ noServer: true });
-      const workspaceSockets = new Map<string, WebSocket>();
-      let admitting: HostAssembly | undefined;
-      const projections = new Map<string, () => void>();
-      const removeConnect = transport.onClientConnect((caller) => {
-        if (admitting)
-          projections.set(
-            caller.connectionId,
-            backend.bindProjection(caller, { assembly: admitting }),
-          );
-      });
-      const removeDisconnect = transport.onClientDisconnect((caller) => {
-        projections.get(caller.connectionId)?.();
-        projections.delete(caller.connectionId);
-      });
-      const removeRevoke = binding?.pages?.onRevoke((page) => {
-        workspaceSockets.get(page.sessionId)?.close();
-        workspaceSockets.delete(page.sessionId);
-      });
-      const resolveWorkspace = (url: URL): DevKitWorkspacePage | undefined =>
-        binding?.pages
-          ? binding.pages.resolve(url.searchParams.get('forgeaxWorkspaceSession'))
-          : binding?.workspace;
-      socketServer.on(
-        'connection',
-        (socket: WebSocket, request: import('node:http').IncomingMessage) => {
-          const workspace = resolveWorkspace(new URL(request.url ?? '/', 'http://localhost'));
-          if (workspace) {
-            workspaceSockets.get(workspace.sessionId)?.close();
-            workspaceSockets.set(workspace.sessionId, socket);
-            socket.once('close', () => {
-              if (workspaceSockets.get(workspace.sessionId) === socket)
-                workspaceSockets.delete(workspace.sessionId);
-            });
-          }
-          admitting = workspace?.assembly ?? (projected ? assembly : undefined);
-          let release: () => void;
-          try {
-            release = attachHostWebSocketServer(
-              socket,
-              transport,
-              workspace
-                ? {
-                    kind: 'frontend',
-                    sourceId: `forgeax-workspace:${workspace.sessionId}:${workspace.targetId}`,
-                  }
-                : {},
-            );
-          } finally {
-            admitting = undefined;
-          }
-          sockets.add(release);
-          socket.once('close', () => sockets.delete(release));
-        },
-      );
-      const upgrade = (
-        request: import('node:http').IncomingMessage,
-        socket: import('node:stream').Duplex,
-        head: Buffer,
-      ) => {
-        const url = new URL(request.url ?? '/', 'http://localhost');
-        if (url.pathname !== '/__forgeax/host') return;
-        const workspace = resolveWorkspace(url);
-        if (
-          (binding?.pages && !workspace) ||
-          (workspace &&
-            (url.searchParams.get('forgeaxWorkspaceSession') !== workspace.sessionId ||
-              url.searchParams.get('forgeaxWorkspaceTarget') !== workspace.targetId ||
-              url.searchParams.get('forgeaxWorkspaceToken') !== workspace.admissionToken))
-        ) {
-          socket.destroy();
-          return;
-        }
-        socketServer.handleUpgrade(request, socket, head, (client) =>
-          socketServer.emit('connection', client, request),
-        );
-      };
-      httpEvents.on('upgrade', upgrade);
-      const marker =
-        binding && !projected
-          ? backend.context.plugin({
-              apply(ctx) {
-                ctx.provide('devkitHostBinding', binding);
-              },
-            }).ctx.fiber
-          : undefined;
-      let disposed = false;
-      const removeBackendDispose = binding?.backend.subscribeDispose(() => dispose?.(false));
-      dispose = async (restore = true) => {
-        if (disposed) return;
-        disposed = true;
-        httpEvents.off('upgrade', upgrade);
-        removeBackendDispose?.();
-        removeRevoke?.();
-        removeConnect();
-        removeDisconnect();
-        for (const release of projections.values()) release();
-        projections.clear();
-        for (const release of sockets) release();
-        sockets.clear();
-        socketServer.close();
-        await marker?.dispose();
-        if (!binding) await backend.dispose();
-        else if (
-          !projected &&
-          restore &&
-          previous &&
-          backend.assembly.current.revision === published
-        )
-          await backend.update(
-            { ...previous, sessionGeneration: backend.assembly.current.sessionGeneration + 1 },
-            { expectedRevision: published },
-          );
-      };
-      httpEvents.once('close', () => {
-        void dispose?.();
-      });
-    },
-    async closeBundle() {
-      await dispose?.();
-    },
-  };
-}
-
-/** The existing input fence identifies this generation, not a Git commit or final bundle. */
 function projectSsrIdentity(
   facts: ProjectFacts,
   inventory: PluginSourceInventory,
@@ -912,6 +431,15 @@ function hostStorageSource(target: BuildOptions['target'], projectId: string, ch
   };
 }
 
+/** The project's `devkitAppOptions.water` decides whether generated Apps load the water package. */
+function appWaterImport(appOptions: DevKitAppOptions): string {
+  return appOptions.water === true ? "import { appWater } from '@forgeax/engine/water/app';\n" : '';
+}
+
+function appWaterOption(appOptions: DevKitAppOptions): string {
+  return appOptions.water === true ? 'water: appWater, ' : '';
+}
+
 function executionBootstrapSource(
   bootstrapRoot: BootstrapRoot,
   sessionGeneration: number,
@@ -923,18 +451,19 @@ function executionBootstrapSource(
   programNamespace?: string,
 ): string {
   const storage = hostStorageSource(target, projectId, 'data?.storageChannel');
+  const isProject = bootstrapRoot === 'project-bootstrap';
   return `import { audioPlugin } from '@forgeax/engine/audio';
-import { ${storage.appImport}, type GameHost } from '@forgeax/engine/app';
-import { ${storage.platformImports} } from '@forgeax/engine/platform-browser';
-import { skinningPlugin } from '@forgeax/engine/skinning';
+${appWaterImport(appOptions)}import { ${storage.appImport}, type GameHost } from '@forgeax/engine/app';
+import { ${storage.platformImports} } from '@forgeax/engine/platform/browser';
+import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { root, createPrograms } from '${pluginProgramModule('engine', programNamespace)}';
 import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
 import { createRuntimePackOptions${staticPrograms ? '' : ', createRuntimePackDeliveryClient'} } from './runtime-packs';
 import { createGameVfx } from './game-vfx';
 import { createGameRenderFeatures } from './game-render-features';
 export default async function executionBootstrap(data) {
-  const gameFeatures = ${JSON.stringify(bootstrapRoot === 'project-bootstrap')} ? createGameRenderFeatures() : { features: [], plugins: [], vfxProviders: [], vfxProvidersForWorld: undefined };
-  const vfx = createGameVfx({ isolateViewGraph: data?.isolateVfxViewGraph === true, instanceArenas: data?.vfxInstanceArenas !== false, nativePlanning: data?.vfxNativePlanning !== false, retainedResources: data?.vfxRetainedResources !== false, dependencies: ${JSON.stringify(bootstrapRoot === 'project-bootstrap' ? (appOptions.vfxDependencies ?? []) : [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
+  const gameFeatures = ${JSON.stringify(isProject)} ? createGameRenderFeatures() : { features: [], plugins: [], vfxProviders: [], vfxProvidersForWorld: undefined };
+  const vfx = createGameVfx({ isolateViewGraph: data?.isolateVfxViewGraph === true, instanceArenas: data?.vfxInstanceArenas !== false, nativePlanning: data?.vfxNativePlanning !== false, retainedResources: data?.vfxRetainedResources !== false, dependencies: ${JSON.stringify(isProject ? (appOptions.vfxDependencies ?? []) : [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
   ${staticPrograms ? '' : `let prepareDelivery: ReturnType<typeof createRuntimePackDeliveryClient> = async () => ({ error: 'Runtime Pack page bridge is not ready' });`}
   const bridge = {
     name: 'forgeax:worker-game-host', inject: ['world', 'assets', 'executionBootstrapHost'],
@@ -950,175 +479,292 @@ export default async function executionBootstrap(data) {
   const runtimePacks = ${storage.options(`await createRuntimePackOptions(runtimeBinding.scopeId${staticPrograms ? '' : ', () => prepareDelivery()'})`)};
   const pluginPrograms = createPrograms(crypto.randomUUID(), 'engine-worker', ${sessionGeneration}, runtimePacks.programHost);
   return {
-    ssrIdentity: ${JSON.stringify(ssrIdentity)},
+    ${appWaterOption(appOptions)}ssrIdentity: ${JSON.stringify(ssrIdentity)},
     runtimePacks: { ...runtimePacks, programHost: pluginPrograms.programHost ?? runtimePacks.programHost }, features: [vfx.feature, ...gameFeatures.features], plugins: [audioPlugin(), skinningPlugin(), vfx.plugin, ...gameFeatures.plugins, bridge], pluginPrograms, ...(root === null || ${JSON.stringify(bootstrapRoot === 'resource-bootstrap')} ? {} : { root: { guid: root } }),
   };
 }
 `;
 }
 
-/** Generated startup-cover binding to the Engine load progress model (see App README). */
 function startupProgressSource(appOptions: DevKitAppOptions): string {
-  return `// The startup cover renders the Engine load progress model from navigation start.
-const startupCover = bootstrapRoot === 'project-bootstrap' && recipeValue === null ? globalThis.__forgeaxStartup : undefined;
+  return `const startupCover = bootstrapRoot === 'project-bootstrap' && recipeValue === null ? globalThis.__forgeaxStartup : undefined;
 let finishStartupFrame;
 if (startupCover?.progress !== undefined) {
   beginLoadSession('startup', ENGINE_STARTUP_PHASES, { startedAt: 0 });
   addLoadWork('engine-code', { total: 1, done: 1 });
   const loadingLabels = resolveLoadProgressLabels(${JSON.stringify(appOptions.loadingLabels ?? null)} ?? undefined);
   const stopStartupProgress = subscribeLoadProgress((snapshot) => startupCover.progress(describeLoadProgress(snapshot, loadingLabels)));
-  startupCover.onEntered?.(() => {
-    finishStartupFrame?.();
-    stopStartupProgress();
-    endLoadSession('startup');
-  });
+  startupCover.onEntered?.(() => { finishStartupFrame?.(); stopStartupProgress(); endLoadSession('startup'); });
 }
 `;
 }
 
-function renderTaskYieldSource(value: DevKitAppOptions['renderTaskYield']): string {
-  return JSON.stringify(value ?? 'none');
+interface HostPreviewFragments {
+  readonly numMipImport: string;
+  readonly extraImports: string;
+  readonly resourceExpr: string;
+  readonly ownerFactsBlock: string;
+  readonly prepareProjectBlock: string;
+  readonly workspaceLocals: string;
+  readonly snapshotLocals: string;
+  readonly notifyLostExpr: string;
+  readonly workspacePluginsExpr: string;
+  readonly appFeaturesExpr: string;
+  readonly workspaceActivationBlock: string;
+  readonly startupPluginsTail: string;
+  readonly workspaceModeBoot: string;
+  readonly postStartBranch: string;
 }
 
-function gameVfxDependencies(options: DevKitAppOptions): readonly string[] {
-  return options.vfxDependencies ?? [];
-}
-
-function previewRhiWindowFragments(enabled: boolean): {
-  readonly imports: string;
-  readonly helper: string;
-  readonly create: string;
-  readonly options: string;
-  readonly arm: string;
-} {
-  if (!enabled) return { imports: '', helper: '', create: '', options: '', arm: '' };
+function buildHostPreviewFragments(
+  enabled: boolean,
+  facts: ProjectFacts,
+  previewSource: ReturnType<typeof workspacePreviewSource>,
+  vpDebug: ReturnType<typeof viewportDebugViewSourceFragments>,
+  rhiWindow: ReturnType<typeof previewRhiWindowFragments>,
+  pluginsExpr: string,
+  waterOption: string,
+): HostPreviewFragments {
+  if (!enabled)
+    return {
+      numMipImport: '',
+      extraImports: '',
+      resourceExpr: 'null, resource = undefined',
+      ownerFactsBlock: '',
+      prepareProjectBlock:
+        'async function prepareProject(app) { await prepareAssetRegistry(app.assets); }',
+      workspaceLocals:
+        'const workspaceTarget = false, workspaceGame = false, workspaceMode = false, workspaceTargetId = "", workspaceResultService = undefined;\nconst recipeValue = null;',
+      snapshotLocals: '',
+      notifyLostExpr: 'undefined',
+      workspacePluginsExpr: '',
+      appFeaturesExpr:
+        '...(gameVfx === undefined ? {} : { features: [gameVfx.feature, ...gameFeatures.features] }),',
+      workspaceActivationBlock: '',
+      startupPluginsTail: 'appBootstrapPlugin',
+      workspaceModeBoot: '',
+      postStartBranch: '  if (!workspaceMode) {',
+    };
   return {
-    imports: `import { attachGpuDeviceRecorder, createKernelJournalRecorder } from '@forgeax/engine/rhi-debug';
-import { uploadTape } from '@forgeax/engine/rhi-debug/browser';
-import { subscribeBrowserFrameSubmitted } from '@forgeax/engine/app';`,
-    helper: `async function previewRhiDiagnostic(context, canvas, targetId) {
-  // The App's kernel reports the WebGPU device it draws with (its own, or its twin's on WebGL2)
-  // and the recorder attaches there. On a host without WebGPU the window is the kernel's call
-  // journal, which forgeax rhi re-executes into the tape of its last frame.
-  const controller = new AbortController();
-  let attachment, disposed = false, worldIdentity;
-  const observation = { targetId, seed: 'omitted', evidence: 'commands-and-bindings', status: 'attached', mapping: 'partial', frames: [] };
-  const publish = () => { if (!disposed) { try { canvas.dataset.forgeaxPreviewRhiWindow = JSON.stringify(observation); } catch {} } };
-  const remove = subscribeBrowserFrameSubmitted(canvas, (submitted) => {
-    if (observation.frames.length >= 4) return;
-    const receipt = submitted.receipt, previous = observation.frames.at(-1);
-    const valid = receipt !== undefined && worldIdentity !== undefined && submitted.worldIdentity === worldIdentity && receipt.frameId === submitted.frameId && receipt.deviceGeneration === submitted.deviceGeneration && (previous === undefined ? submitted.frameId === 1 : (submitted.frameId === previous.frameId + 1 && submitted.deviceGeneration === previous.deviceGeneration));
-    const row = { tapeFrameIndex: observation.frames.length, frameId: submitted.frameId, deviceGeneration: submitted.deviceGeneration, worldIdentity: submitted.worldIdentity, presentation: receipt?.presentation, identityValid: valid, completion: receipt === undefined ? 'unavailable' : 'pending' };
-    observation.frames.push(row); observation.mapping = observation.frames.length === 4 && observation.frames.every((f) => f.identityValid) ? 'complete' : 'partial'; publish();
-    if (receipt !== undefined) void receipt.completed.then((r) => { row.completion = r.ok ? 'fulfilled' : 'error'; publish(); }, () => { row.completion = 'rejected'; publish(); });
-  });
-  context.effect(() => async () => { disposed = true; controller.abort(); remove(); const r = await attachment?.dispose(); if (r !== undefined && !r.ok) throw r.error; }, 'devkit/preview-rhi-window'); publish();
-  return {
-    options: { gpuDeviceObserver: {
-      async deviceCreated(device) {
-        const previous = attachment;
-        if (previous !== undefined) { observation.mapping = 'partial'; previous.deviceLost(); void previous.dispose(); publish(); }
-        const surface = canvas.getContext('webgpu') ?? undefined, attached = await attachGpuDeviceRecorder(device, surface === undefined ? {} : { surface });
-        if (!attached.ok) throw attached.error;
-        attachment = attached.value;
-      },
-      frameSubmitted() { void attachment?.frameBoundary(); },
-      journalBudgetBytes: 64 * 1024 * 1024,
-      journalCreated(read) { attachment = createKernelJournalRecorder(read); },
-    } },
-    async arm(world) {
-      if (attachment === undefined) throw new Error('The preview kernel reported neither a WebGPU device nor a call journal');
-      worldIdentity = world; observation.worldIdentity = world; observation.status = 'seeding'; publish();
-      void attachment.captureFrames(4, { seed: { maxResourceBytes: 0 }, signal: controller.signal }).then(async (result) => {
-        if (!result.ok) { observation.status = 'capture-error'; observation.error = result.error; publish(); return; }
-        observation.status = 'uploading'; publish();
-        const uploaded = await uploadTape(result.value, { signal: controller.signal });
-        observation.status = uploaded.ok ? 'uploaded' : 'upload-error'; if (uploaded.ok) observation.artifact = uploaded.value; else observation.error = uploaded.error; publish();
-      }).catch((cause) => { observation.status = 'capture-error'; observation.error = String(cause); publish(); });
-      const seeded = await attachment.frameBoundary(); if (!seeded.ok) throw seeded.error;
-      if (observation.status === 'seeding' && !controller.signal.aborted) observation.status = 'recording'; publish();
-    },
-  };
+    numMipImport: ', numMipLevels',
+    extraImports: `import { HOST_ASSEMBLY_SERVICE, HOST_ASSEMBLY_CHANGED_TOPIC } from '@forgeax/engine/devkit/host/transport';
+import { physicsComponentsPlugin } from '@forgeax/engine/physics';
+${previewSource.imports}
+${rhiWindow.imports}`,
+    resourceExpr:
+      "query.get('forgeax-resource-preview'), resource = resourceValue === null ? undefined : JSON.parse(resourceValue)",
+    ownerFactsBlock: previewOwnerFactsSource(rhiWindow.helper),
+    prepareProjectBlock: `let preparedResourceOwner;
+${resourcePresentationSource}
+${previewSource.lighting}
+async function prepareProject(app) { await prepareAssetRegistry(app.assets); if (resource === undefined) return; preparedResourceOwner = await prepareResourcePreview(app, resource); return preparedResourceOwner.facts; }`,
+    workspaceLocals: `const workspaceTarget = query.has('forgeaxWorkspace') && !workerExecution && bootstrapRoot === 'project-bootstrap', workspaceGame = workspaceTarget && query.get('forgeaxWorkspace') === 'game', workspaceMode = workspaceTarget && !workspaceGame;
+const workspaceTargetId = query.get('forgeaxWorkspaceTarget') ?? 'forgeax-workspace-target', workspaceResultService = workspaceTarget ? (await import('@forgeax/engine/app/workspace')).engineWorkspaceResultService(workspaceTargetId) : undefined;
+const recipeValue = query.get('forgeax-tool-recipe');`,
+    snapshotLocals:
+      "const snapshotValue = query.get('forgeax-tool-snapshot'), runIdValue = query.get('forgeax-tool-run-id');",
+    notifyLostExpr:
+      "workspaceResultService !== undefined ? () => { if (hostTransport === undefined) return; const sessionId = query.get('forgeaxWorkspaceSession') ?? 'forgeax-workspace-session'; void hostTransport.request(workspaceResultService, { kind: 'lost', id: 'page-lost:' + sessionId, sessionId, targetId: workspaceTargetId }).catch(() => {}); } : undefined",
+    workspacePluginsExpr: '...(workspaceMode ? [physicsComponentsPlugin()] : []), ',
+    appFeaturesExpr:
+      '...(workspaceMode ? { features: [(await ensureVfxRuntimeHost()).feature] } : gameVfx === undefined ? {} : { features: [gameVfx.feature, ...gameFeatures.features] }),',
+    workspaceActivationBlock: `    if (workspaceTarget) {
+      activateWorkspace = async () => {
+        if (hostTransport === undefined || workerExecution) throw new Error('Workspace requires its main-realm Host transport');
+        const extent = (name, fallback) => { const value = Number(query.get(name)); return Number.isSafeInteger(value) && value > 0 ? value : fallback; };
+        const { engineWorkspaceBrowserPlugin } = await import('@forgeax/engine/app/workspace');
+        const fiber = await ctx.plugin(engineWorkspaceBrowserPlugin, {
+          app, canvas, surface: engineWorkspaceSurface, transport: hostTransport,
+          ...(workspaceMode ? { createPreviewApp: async ({ context, canvas: previewCanvas, asset, targetId }) => {
+            const vfx = asset.kind === 'vfx' ? await makeVfxRuntimeHost() : undefined;
+            ${rhiWindow.create}
+            const created = await createApp(previewCanvas, {
+              context, assetCatalog: app.pluginContext.get('runtimePacks')?.catalog ?? assetCatalog, plugins: [physicsComponentsPlugin()], ${waterOption}
+              ${previewSource.childAppOptions} ${rhiWindow.options}
+              ...(asset.kind === 'scene' ? { viewportHitWarmup: true } : {}), ${vpDebug.previewOption} ...(vfx ? { features: [vfx.feature] } : {}),
+              ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}), pointerLockAllowed: () => false,
+            }, bundler);
+            if (!created.ok) throw created.error;
+            ${rhiWindow.arm}
+            if (vfx) previewVfxHosts.set(created.value, vfx);
+            return created.value;
+          } } : {}),
+          ...(workspaceGame ? { input: ctx.engineWorkspaceInput, gameReads: function* () { if (pageHidden || appState.current !== app) return; for (const entry of gameProjectionDefinitions.values()) if (entry.kind === 'read' && entry.definition.workspace) yield entry.definition; } } : {}),
+          project: { id: ${JSON.stringify(facts.id)}, root: ${JSON.stringify(facts.root)}, name: ${JSON.stringify(facts.name)}, assetRoots: ${JSON.stringify(facts.assetRoots)}, assetLibraries: ${JSON.stringify(facts.assetLibraries.map((library) => library.specifier))} },
+          target: { sessionId: query.get('forgeaxWorkspaceSession'), targetId: query.get('forgeaxWorkspaceTarget'), worldId: app.world.identity, headed: query.get('forgeaxWorkspaceHeaded') !== '0', width: extent('forgeaxWorkspaceWidth', 1280), height: extent('forgeaxWorkspaceHeight', 720), url: (() => { const value = new URL(location.href); value.searchParams.delete(${JSON.stringify(LIVE_BRIDGE_OWNER_PARAM)}); return value.href; })() },
+          openResourcePreview: async ({ app: previewApp, asset, canvas: previewCanvas }) => {
+            const owner = await prepareResourcePreview(previewApp, { kind: asset.kind, guid: asset.guid }, previewCanvas);
+            return { close: owner.close, refreshContent: owner.refreshContent, assetBinding: owner.assetBinding, ...(owner.material === undefined ? {} : { material: owner.material }), ...(owner.texture === undefined ? {} : { texture: owner.texture }), ...(owner.display === undefined ? {} : { display: owner.display }) };
+          },
+          ${previewSource.sceneOption}
+        });
+        await fiber.await();
+      };
+    }`,
+    startupPluginsTail:
+      "...(workspaceGame ? [{ name: 'forgeax:workspace-input-bootstrap', async apply(ctx) { const { engineWorkspaceInputPlugin } = await import('@forgeax/engine/app/workspace'); const fiber = ctx.plugin(engineWorkspaceInputPlugin, { canvas }); await fiber.await(); } }] : []), ...(workspaceMode ? [] : [appBootstrapPlugin])",
+    workspaceModeBoot: `if (workspaceMode) {
+  await frontendHost.activate();
+  const appFiber = hostContext.plugin(appBootstrapPlugin);
+  try { await appFiber.await(); } catch (error) {
+    await appFiber.dispose(); globalThis.__forgeaxStartup?.fail?.(error);
+    if (workspaceResultService !== undefined)
+      await hostTransport?.request(workspaceResultService, { kind: 'failed', id: 'workspace-bootstrap-failed', sessionId: query.get('forgeaxWorkspaceSession'), targetId: workspaceTargetId, error: { code: error?.code ?? 'engine-workspace-bootstrap-failed', expected: error?.expected ?? 'the workspace renderer to initialize', hint: error?.hint ?? String(error), detail: error?.detail ?? {} } });
+  }
 }
 `,
-    create:
-      "const diagnostic = ['mesh', 'texture', 'equirect'].includes(asset.kind) ? await previewRhiDiagnostic(context, previewCanvas, targetId) : undefined;",
-    options: '...diagnostic?.options,',
-    arm: 'if (diagnostic !== undefined) await diagnostic.arm(created.value.world.identity);',
+    postStartBranch: `  if (workspaceMode && hostTransport !== undefined) {
+    let queue = Promise.resolve();
+    const applyWorkspaceAssembly = (assembly) => (queue = queue.then(async () => { if (assembly.revision !== frontendHost.assembly.current.revision) await frontendHost.update(assembly); }).catch((error) => hostTransport.close(error)));
+    removeWorkspaceAssemblySubscription = hostTransport.subscribe(HOST_ASSEMBLY_CHANGED_TOPIC, applyWorkspaceAssembly);
+    await applyWorkspaceAssembly(await hostTransport.request(HOST_ASSEMBLY_SERVICE, undefined));
+  }
+${toolPreviewHostSource(pluginsExpr)}if (!workspaceMode) {`,
   };
 }
 
-function hostSource(
-  facts: ProjectFacts,
-  bootstrapRoot: BootstrapRoot,
-  canonicalEnvironmentGuid?: string,
-  binding?: DevKitHostBinding,
-  rhiCaptureEnabled = false,
-  devMode = false,
-  initialAssembly: HostAssembly = createHostAssembly(),
-  ssrIdentity?: SsrAdmissionIdentity,
-  previewRhiWindow = false,
-  animation: AnimationPlaybackOptions = {},
-  target: BuildOptions['target'] = 'browser',
-  appOptions: DevKitAppOptions = {},
-  materialProfile?: BuildOptions['materialProfile'],
-  staticPrograms = target === 'tauri',
-  programNamespace?: string,
-  viewportDebugView = false,
-): string {
-  const previewSource = workspacePreviewSource(binding, appOptions.canvasPixelRatio);
-  const vpDebug = viewportDebugViewSourceFragments(devMode, viewportDebugView);
-  const storage = hostStorageSource(target, facts.id);
-  const rhiWindow = previewRhiWindowFragments(previewRhiWindow && !rhiCaptureEnabled);
-  const runtimePackOptions = storage.options(
-    `await createRuntimePackOptions(runtimeScopeBinding.scopeId${staticPrograms ? '' : ", undefined, ctx.get('frontendPlatform', false)?.createPackProgramHost"})`,
-  );
-  const deliverySource = nativeProgramSource(staticPrograms, appOptions, programNamespace);
+function boundRootActivationSource(
+  binding: DevKitHostBinding | undefined,
+  startupTimeout: string,
+): { readonly preActivate: string; readonly activateBranch: string } {
   const boundRoot =
     binding?.workspace?.execution === 'game'
       ? undefined
       : (binding?.frontendAssembly ?? binding?.backend.assembly.current)?.root;
-  const plugins =
-    bootstrapRoot === 'resource-bootstrap' ? [] : [`audioPlugin()`, `skinningPlugin()`];
-  const startupTimeout =
-    facts.startupTimeoutMs === undefined ? 'null' : JSON.stringify(facts.startupTimeoutMs);
+  const prep = binding?.frontendModule?.prepare;
+  const spec = binding?.frontendModule?.specifier;
+  const preActivate = prep
+    ? `const preparedFrontendModule = await import(${JSON.stringify(spec)}); const preparedFrontend = await startNativePlugin(hostContext, preparedFrontendModule[${JSON.stringify(prep)}], initialAssembly.root?.config, { timeoutMs: ${startupTimeout} }); if (!preparedFrontend.ok) throw preparedFrontend.error;`
+    : '';
+  if (!boundRoot) return { preActivate, activateBranch: '' };
+  const reusePrepared = prep
+    ? `if (plugin === preparedFrontendModule[${JSON.stringify(prep)}]) return { fiber: preparedFrontend.value, dispose: () => preparedFrontend.value.dispose() };`
+    : '';
+  return {
+    preActivate,
+    activateBranch: `if (canonicalHostJson(descriptor) === canonicalHostJson(${JSON.stringify(boundRoot)})) {
+      const module = await import(${JSON.stringify(spec)});
+      const plugin = module[${JSON.stringify(binding?.frontendModule?.export ?? 'default')}];
+      ${reusePrepared}
+      if (!ctx.registry.resolve(plugin)) throw new Error('external frontend module is missing its selected native plugin export');
+      const started = await startNativePlugin(ctx, plugin, descriptor.config, { signal, timeoutMs: startupTimeoutMs });
+      if (!started.ok) throw started.error;
+      return { fiber: started.value, dispose: () => started.value.dispose() };
+    }`,
+  };
+}
+
+interface HostSourceInput {
+  readonly facts: ProjectFacts;
+  readonly bootstrapRoot: BootstrapRoot;
+  readonly canonicalEnvironmentGuid?: string | undefined;
+  readonly binding?: DevKitHostBinding | undefined;
+  readonly rhiCaptureEnabled: boolean;
+  readonly devMode: boolean;
+  readonly initialAssembly: HostAssembly;
+  readonly ssrIdentity: SsrAdmissionIdentity;
+  readonly previewRhiWindow: boolean;
+  readonly animation: AnimationPlaybackOptions;
+  readonly target: BuildOptions['target'];
+  readonly appOptions: DevKitAppOptions;
+  readonly materialProfile: BuildOptions['materialProfile'];
+  readonly staticPrograms: boolean;
+  readonly programNamespace?: string | undefined;
+  readonly viewportDebugView: boolean;
+}
+
+function hostSource(input: HostSourceInput): string {
+  const {
+    facts,
+    bootstrapRoot,
+    canonicalEnvironmentGuid,
+    binding,
+    rhiCaptureEnabled,
+    devMode,
+    initialAssembly,
+    ssrIdentity,
+    previewRhiWindow,
+    animation,
+    target,
+    appOptions,
+    materialProfile,
+    staticPrograms,
+    programNamespace,
+    viewportDebugView,
+  } = input;
+  const includePreviewRuntime =
+    devMode || bootstrapRoot === 'resource-bootstrap' || binding !== undefined;
+  const previewSource = workspacePreviewSource(binding, appOptions.canvasPixelRatio);
+  const vpDebug = viewportDebugViewSourceFragments(devMode, viewportDebugView);
+  const storage = hostStorageSource(target, facts.id);
+  const rhiWindow = previewRhiWindowFragments(
+    includePreviewRuntime && previewRhiWindow && !rhiCaptureEnabled,
+  );
+  const packHostArg = staticPrograms
+    ? ''
+    : ", undefined, ctx.get('frontendPlatform', false)?.createPackProgramHost";
+  const runtimePackOptions = storage.options(
+    `await createRuntimePackOptions(runtimeScopeBinding.scopeId${packHostArg})`,
+  );
+  const deliverySource = nativeProgramSource(staticPrograms, appOptions, programNamespace);
+  const isResourceRoot = bootstrapRoot === 'resource-bootstrap';
+  const plugins = isResourceRoot ? [] : [`audioPlugin()`, `skinningPlugin()`];
+  const pluginsPrefix = plugins.length > 0 ? `${plugins.join(', ')}, ` : '';
+  const startupTimeout = JSON.stringify(facts.startupTimeoutMs ?? null);
+  const frameTimeout =
+    facts.frameTimeoutMs === undefined ? 'undefined' : JSON.stringify(facts.frameTimeoutMs);
+  const bound = boundRootActivationSource(binding, startupTimeout);
+  const pv = buildHostPreviewFragments(
+    includePreviewRuntime,
+    facts,
+    previewSource,
+    vpDebug,
+    rhiWindow,
+    plugins.join(', '),
+    appWaterOption(appOptions),
+  );
+  const isTauri = JSON.stringify(target === 'tauri');
+  const executionWorkersJson = JSON.stringify(
+    isResourceRoot || binding !== undefined
+      ? null
+      : environmentExecutionWorkers(appOptions.execution?.workers),
+  );
+  const deliveryChannelSetup = staticPrograms
+    ? ''
+    : `const programDeliveryChannel = workerExecution ? crypto.randomUUID() : undefined; if (programDeliveryChannel !== undefined) ctx.effect(() => serveRuntimePackDelivery(programDeliveryChannel), 'devkit/runtime-pack-delivery');`;
+  const disposePreparedFrontend = binding?.frontendModule?.prepare
+    ? 'await preparedFrontend.value.dispose();'
+    : '';
   const appOptionSource = `configuration,
             uiRoot: document.querySelector('#game-ui') ?? document.body,`;
   const appDeviceSource = `...(pointerLockAllowed === undefined ? {} : { pointerLockAllowed }),
             ...(gpuStub === undefined ? {} : { gpuStub }),`;
+
   return `import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createProfiler } from '@forgeax/engine/profiler';
-import type { App } from '@forgeax/engine/app';
-import { addLoadWork, beginLoadSession, beginLoadWork, describeLoadProgress, endLoadSession, ENGINE_STARTUP_PHASES, resolveLoadProgressLabels, subscribeLoadProgress } from '@forgeax/engine/types';
+${appWaterImport(appOptions)}import type { App } from '@forgeax/engine/app';
+import { addLoadWork, beginLoadSession, beginLoadWork, describeLoadProgress, endLoadSession, ENGINE_STARTUP_PHASES, resolveLoadProgressLabels, subscribeLoadProgress${pv.numMipImport} } from '@forgeax/engine/types';
 import { activateExecutionRoot, assembleAssetRuntime, assembleRuntimePacks, createApp, createBrowserConfigurationHost, createRendererInspectionError, EngineConfigurationError, gameHostPlugin, ${storage.appImport}, syncCanvasDrawingBuffer, withEngineSettings } from '@forgeax/engine/app/browser';
 import { Context, startNativePlugin } from '@forgeax/engine/plugin';
 import { ShaderRegistry } from '@forgeax/engine/shader';
 import { createRuntimePackOptions${deliverySource.importMember} } from './runtime-packs';
-import { ${storage.platformImports} } from '@forgeax/engine/platform-browser';
+import { ${storage.platformImports} } from '@forgeax/engine/platform/browser';
 ${deliverySource.importBootstrap}
 import { root as engineRoot, createPrograms as enginePrograms } from '${pluginProgramModule('engine', programNamespace)}';
 import { root as hostRoot, rootDescriptor as hostDescriptor, createPrograms as hostPrograms } from '${pluginProgramModule('frontend', programNamespace)}';
-import { AssetGuid } from '@forgeax/engine/pack/guid';
 import { AssetRegistry, createCatalogSource, createCatalogHotSubscription } from '@forgeax/engine/assets-runtime';
-import {
-  createRuntimeAssetImportTransport,
-  runtimeBinding,
-} from 'virtual:forgeax/pack-runtime';
-import { createFrontendHost } from '@forgeax/engine/host/frontend';
-import { createBrowserFrontendPlatform, createFrontendPlatformPlugin } from '@forgeax/engine/host/platform';
-import { createHostAssembly, canonicalHostJson } from '@forgeax/engine/host/protocol';
-import { HOST_ASSEMBLY_SERVICE, HOST_ASSEMBLY_CHANGED_TOPIC } from '@forgeax/engine/host/transport';
+import { createRuntimeAssetImportTransport, runtimeBinding } from 'virtual:forgeax/pack-runtime';
+import { createFrontendHost } from '@forgeax/engine/devkit/host/frontend';
+import { createBrowserFrontendPlatform, createFrontendPlatformPlugin } from '@forgeax/engine/devkit/host/platform';
+import { createHostAssembly, canonicalHostJson } from '@forgeax/engine/devkit/host/protocol';
+${pv.extraImports}
 import { audioPlugin } from '@forgeax/engine/audio';
-import { createHostAudioConsumer } from '@forgeax/engine/audio-webaudio';
-import { physicsComponentsPlugin } from '@forgeax/engine/physics';
-import { skinningPlugin } from '@forgeax/engine/skinning';
-import { numMipLevels, type SceneAsset } from '@forgeax/engine/types';
-${previewSource.imports}
-${rhiWindow.imports}
+import { createHostAudioConsumer } from '@forgeax/engine/audio/webaudio';
+import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 
 const initialAssembly = createHostAssembly({ ...${JSON.stringify(initialAssembly)}, ...(hostDescriptor === null ? {} : { root: hostDescriptor }) });
 const hostContext = new Context();
-${binding?.frontendModule?.prepare ? `const preparedFrontendModule = await import(${JSON.stringify(binding.frontendModule.specifier)}); const preparedFrontend = await startNativePlugin(hostContext, preparedFrontendModule[${JSON.stringify(binding.frontendModule.prepare)}], initialAssembly.root?.config, { timeoutMs: ${startupTimeout} }); if (!preparedFrontend.ok) throw preparedFrontend.error;` : ''}
+${bound.preActivate}
 const preparedPlatform = hostContext.get('frontendPlatform', false), frontendPlatform = preparedPlatform ?? createBrowserFrontendPlatform(), location = frontendPlatform.window.location;
 const bootstrapRoot = ${JSON.stringify(bootstrapRoot)}, canonicalEnvironmentGuid = ${JSON.stringify(canonicalEnvironmentGuid ?? null)};
 const query = new URLSearchParams(location.search);
@@ -1126,34 +772,12 @@ const isolateVfxViewGraph = query.get('forgeax-vfx-view-graph') !== 'monolithic'
 const vfxInstanceArenas = query.get('forgeax-vfx-instance-arena') !== 'individual';
 const vfxNativePlanning = query.get('forgeax-vfx-planning') !== 'raw';
 const vfxRetainedResources = query.get('forgeax-vfx-resources') !== 'declarations';
-const resourceValue = query.get('forgeax-resource-preview'), resource = resourceValue === null ? undefined : JSON.parse(resourceValue);
-const executionWorkers = ${JSON.stringify(bootstrapRoot === 'resource-bootstrap' || binding !== undefined ? null : environmentExecutionWorkers(appOptions.execution?.workers))};
+const resourceValue = ${pv.resourceExpr};
+const executionWorkers = ${executionWorkersJson};
 const workerExecution = executionWorkers !== null;
 const animation = ${JSON.stringify(animation)};
-const previewCameraEntities = new WeakMap(), previewCameraTargets = new WeakMap();
-${vfxCameraReadSource}
-let vfxRuntimeHost;
-const ensureVfxRuntimeHost = () => (vfxRuntimeHost ??= makeVfxRuntimeHost());
-async function makeVfxRuntimeHost() {
-  const [{ createVfxRuntimeHost }, { Camera }, { Transform }, { mat4 }] = await Promise.all([import('@forgeax/engine/vfx-render'), import('@forgeax/engine/render'), import('@forgeax/engine/scene'), import('@forgeax/engine/math')]);
-  return createVfxRuntimeHost({ instanceArenas: vfxInstanceArenas, nativePlanning: vfxNativePlanning, retainedResources: vfxRetainedResources, ...(isolateVfxViewGraph ? { isolateViewGraph: true } : {}), camera: { read: (world) => readPreviewVfxCamera(world, Camera, Transform, mat4) } });
-}
-${rhiWindow.helper}
-const previewVfxHosts = new WeakMap();
-if (resource?.kind === 'vfx') await ensureVfxRuntimeHost();
-${previewVfxBoundsSource}
 const canvas = document.querySelector('#app');
 if (!(canvas instanceof HTMLCanvasElement)) throw new Error('forgeax: missing canvas');
-let latestFrameSubmission, latestTextureObservation;
-canvas.addEventListener('forgeax:frame-submitted', (event) => {
-  const d = event instanceof CustomEvent ? event.detail : undefined;
-  if (d !== null && typeof d === 'object' && Number.isSafeInteger(d.frameId) && Number.isSafeInteger(d.deviceGeneration)) {
-    const frame = { frameId: d.frameId, deviceGeneration: d.deviceGeneration };
-    latestFrameSubmission = { ...frame, ...(d.receipt?.completed === undefined ? {} : { completed: d.receipt.completed }) };
-    const currentApp = preparedResourceOwner?.app ?? appState.current;
-    latestTextureObservation = typeof currentApp?.renderer?.inspect !== 'function' ? undefined : textureRendererObservation(preparedResourceOwner?.binding === undefined ? undefined : currentApp.renderer.inspect({ fields: ['frame', 'meshMaterialBindings'] }), preparedResourceOwner?.binding, frame);
-  }
-});
 const engineWorkspaceSurface = canvas.parentElement ?? canvas, resizeCanvas = () => syncCanvasDrawingBuffer(canvas), resizeObserver = new ResizeObserver(resizeCanvas);
 if (!workerExecution) { resizeObserver.observe(canvas); resizeCanvas(); }
 const runtimeScopeBinding = runtimeBinding;
@@ -1166,87 +790,11 @@ function prepareAssetRegistry(assets) {
   if (pending === undefined) assetPreparation.set(assets, (pending = (async () => { const catalog = await assets.enumerateCatalog(); if (!catalog.ok) throw catalog.error; })()));
   return pending;
 }
-function previewStable(value) {
-  if (value instanceof ArrayBuffer) return 'ArrayBuffer:[' + new Uint8Array(value).join(',') + ']';
-  if (ArrayBuffer.isView(value)) return value.constructor.name + ':[' + new Uint8Array(value.buffer, value.byteOffset, value.byteLength).join(',') + ']';
-  if (Array.isArray(value)) return '[' + value.map(previewStable).join(',') + ']';
-  if (value !== null && typeof value === 'object') return '{' + Object.keys(value).sort().map((k) => JSON.stringify(k) + ':' + previewStable(value[k])).join(',') + '}';
-  return JSON.stringify(value) ?? 'null';
-}
-async function previewDigest(value) { return 'sha256:' + Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(previewStable(value)))), (b) => b.toString(16).padStart(2, '0')).join(''); }
-function textureDimensions(payload) { const { width, height } = payload?.shape?.extent ?? {}; if (!Number.isSafeInteger(width) || width <= 0 || !Number.isSafeInteger(height) || height <= 0) throw new Error('TextureAsset shape.extent must provide positive width and height'); return [width, height]; }
-function textureMipCount(payload) {
-  const mips = payload?.mips;
-  if (mips?.kind === 'packed') { if (!Number.isSafeInteger(mips.levelCount) || mips.levelCount <= 0) throw new Error('TextureAsset packed mips must provide a positive levelCount'); return mips.levelCount; }
-  if (mips?.kind !== 'generate') return 1;
-  const [width, height] = textureDimensions(payload), depth = payload?.shape?.viewDimension === '3d' ? payload.shape.extent.depth : 1;
-  return numMipLevels({ width, height }, Number.isSafeInteger(depth) && depth > 0 ? depth : 1);
-}
-function texturePayloadClass(payload) {
-  const bytes = payload?.data;
-  if (!(bytes instanceof Uint8Array || bytes instanceof Uint8ClampedArray || (Array.isArray(bytes) && bytes.every((v) => typeof v === 'number'))) || bytes.length === 0) return undefined;
-  if (bytes.every((v) => v === 0)) return 'black';
-  const format = String(payload?.format ?? '').toLowerCase();
-  if (format.startsWith('r') && !format.startsWith('rg')) return 'single-channel';
-  if (format.startsWith('rgba') || format.startsWith('bgra')) {
-    let hasAlpha = false;
-    for (let i = 3; i < bytes.length; i += 4) { if (!(i in bytes)) continue; if (bytes[i] !== 0) return 'color'; hasAlpha = true; }
-    if (hasAlpha) return 'transparent';
-  }
-  return 'color';
-}
-function selectedMaterialPass(payload) {
-  const passes = Array.isArray(payload?.passes) ? payload.passes : [];
-  return passes.find((p) => !/shadow|depth/i.test(String(p?.renderState?.tags?.LightMode ?? p?.name))) ?? passes[0];
-}
-function textureRendererObservation(inspection, expected, frame) {
-  const f = inspection?.frame;
-  if (frame === undefined || f?.frameId !== frame.frameId || f?.deviceGeneration !== frame.deviceGeneration) return { rendererTextureResident: false, textureHandleCount: 0 };
-  const bindings = Array.isArray(inspection?.meshMaterialBindings) ? inspection.meshMaterialBindings : [];
-  const selected = expected === undefined ? undefined : bindings.find((b) => b.entityKey === expected.entityKey && (expected.worldIdentity === undefined || b.worldIdentity === expected.worldIdentity));
-  const idx = selected === undefined || expected?.materialHandle === undefined ? -1 : selected.bindings.findIndex((b) => b.handle === expected.materialHandle);
-  const res = idx >= 0 ? selected?.residency[idx] : undefined;
-  const resident = res !== undefined && (res.readiness === 'ready' || res.readiness === 'last-known-good') && expected?.textureHandle !== undefined && res.textures.some((t) => t.handle === expected.textureHandle);
-  return { rendererTextureResident: resident, textureHandleCount: res?.textures.length ?? 0 };
-}
-async function previewOwnerFacts(assets, resource, payload, textureBudget) {
-  if (resource.kind === 'material') {
-    const primaryPass = selectedMaterialPass(payload);
-    const program = primaryPass?.program?.module, pass = primaryPass?.name;
-    return { ...(textureBudget === undefined ? {} : { sampledTextureLimit: textureBudget.limit, sampledTextureRequired: textureBudget.required, sampledTextureTransmission: textureBudget.transmission, sampledTextureConflicts: textureBudget.conflicts.join(','), sampledTextureParallax: textureBudget.parallax }), subjectDigest: await previewDigest(payload), bindingsDigest: await previewDigest(payload.passes), closureDigest: await previewDigest(payload.values ?? payload.passes), ...(typeof program === 'string' ? { program } : {}), ...(typeof pass === 'string' ? { pass } : {}) };
-  }
-  if (resource.kind === 'mesh') return { subjectDigest: await previewDigest(payload), vertexDigest: await previewDigest(payload.vertices), indexDigest: await previewDigest(payload.indices ?? []), submeshDigest: await previewDigest(payload.submeshes), aabbDigest: await previewDigest(payload.aabb) };
-  if (resource.kind === 'texture') {
-    const [width, height] = textureDimensions(payload), mipCount = textureMipCount(payload), filter = 'linear', payloadClass = texturePayloadClass(payload);
-    return { subjectDigest: await previewDigest(payload), boundDigest: await previewDigest({ width, height, format: payload.format }), uvDigest: await previewDigest({ offset: [0, 0], scale: [1, 1], rotation: 0 }), bindingDigest: await previewDigest({ format: payload.format, colorSpace: payload.colorSpace, filter, mipCount }), format: payload.format, colorSpace: payload.colorSpace, filter, mipCount, dimensions: [width, height], ...(payloadClass === undefined ? {} : { payloadClass }) };
-  }
-  return undefined;
-}
+${pv.ownerFactsBlock}
 ${gameProjectionSource}
-const yieldMacrotask = () => new Promise((resolve) => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); resolve(); }; c.port2.postMessage(0); });
-async function advanceGameTime(app, { seconds, stepSeconds, timeoutMs, render = false }) {
-  if (!import.meta.env.DEV) return { ok: false, frames: 0, error: 'advance runs only on a development host' };
-  const frames = Math.ceil(seconds / stepSeconds - 1e-9), deadline = performance.now() + timeoutMs, clock = playClock?.status().running === true ? playClock : undefined, releaseClock = clock?.suspend(), paused = app.pause().ok && clock === undefined;
-  let stepped = 0, steppedSeconds = 0;
-  try {
-    while (stepped < frames) {
-      const delta = Math.min(stepSeconds, seconds - stepped * stepSeconds), result = app.stepFrame(delta, { render: render || stepped === frames - 1 });
-      if (result.ok) { stepped += 1; steppedSeconds += delta; continue; }
-      if (result.error.detail?.reason !== 'credit' || performance.now() > deadline) return { ok: false, frames: stepped, error: result.error.code + ' ' + JSON.stringify(result.error.detail) };
-      await yieldMacrotask();
-    }
-    return { ok: true, frames: stepped };
-  } finally { if (paused) app.resume(); releaseClock?.(steppedSeconds); }
-}
-${createPlayClock.toString()}
-let playClock;
-function clockGameTime(app, request) {
-  if (!import.meta.env.DEV) return { running: false, error: 'the time scale runs only on a development host' };
-  if (request?.action === 'start') { playClock?.stop(); playClock = createPlayClock(app, request.scale, request.stepSeconds, { now: () => performance.now(), delay: (ms) => new Promise((r) => setTimeout(r, ms)), idle: yieldMacrotask }); return playClock.status(); }
-  if (request?.action === 'step') return playClock?.step(request.frames) ?? { running: false, error: 'the play clock is not started' };
-  if (request?.action === 'stop') { const status = playClock?.stop(); playClock = undefined; return status ?? { running: false }; }
-  return playClock?.status() ?? { running: false };
-}
+const gameTime = import.meta.env.DEV ? (await import('@forgeax/engine/devkit/host/game-time')).createGameTimeControl({ now: () => performance.now(), delay: (ms) => new Promise((r) => setTimeout(r, ms)), idle: () => new Promise((resolve) => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); resolve(); }; c.port2.postMessage(0); }) }) : undefined;
+const advanceGameTime = async (app, request) => gameTime?.advance(app, request) ?? { ok: false, frames: 0, error: 'advance runs only on a development host' };
+const clockGameTime = (app, request) => gameTime?.clock(app, request) ?? { running: false, error: 'the time scale runs only on a development host' };
 const loadUiInspection = () => import('@forgeax/engine/ui').then((m) => m.inspectUi);
 async function inspectGameRenderer(app, isCurrent) {
   const failure = (reason, cause) => { const e = createRendererInspectionError(reason, typeof cause === 'string' ? cause : undefined); return { ok: false, error: { code: e.code, expected: e.expected, hint: e.hint, detail: e.detail } }; };
@@ -1271,7 +819,12 @@ function exposeGameInspection(app, inspectUi, isLive = () => true) {
   const rendererErrors = trackRendererErrors(app, import.meta.env.DEV);
   globalThis.__forgeaxGameInspection = createGameInspection(app, { list: () => listGameProjection(), read: (id) => readGameProjection(id) }, { isLive, inspectUi, renderer() { const i = app.renderer.inspect(); return { state: i.state, frameId: i.frame.frameId, frame: i.frame, capabilities: i.capabilities, limits: i.limits, execution: app.execution.report(), configuration: app.configuration?.inspect(), lastError: app.lastError, rendererError: rendererErrors.read() }; } });
 }
-function rendererErrorSource(error) { let source; for (let entry = error, depth = 0; entry !== null && typeof entry === 'object' && depth < 8; entry = entry.detail?.cause, depth += 1) if (typeof entry.code === 'string' && !entry.code.startsWith('app-')) source = entry; return source; }
+function rendererErrorSource(error) {
+  let source;
+  for (let entry = error, depth = 0; entry !== null && typeof entry === 'object' && depth < 8; entry = entry.detail?.cause, depth += 1)
+    if (typeof entry.code === 'string' && !entry.code.startsWith('app-')) source = entry;
+  return source;
+}
 function trackRendererErrors(app, log) {
   let latest = null, count = 0; const logged = new Set(), completed = () => app.execution.report().frame.completed;
   const unsubscribe = app.onError((error) => {
@@ -1282,10 +835,7 @@ function trackRendererErrors(app, log) {
   });
   return { read: () => (latest === null ? null : { ...latest, framesAgo: Math.max(0, completed() - latest.frame), count }), unsubscribe };
 }
-let preparedResourceOwner;
-${resourcePresentationSource}
-${previewSource.lighting}
-async function prepareProject(app) { await prepareAssetRegistry(app.assets); if (resource === undefined) return; preparedResourceOwner = await prepareResourcePreview(app, resource); return preparedResourceOwner.facts; }
+${pv.prepareProjectBlock}
 const gpuPassTiming = query.get(${JSON.stringify(GPU_PASS_TIMING_PARAM)}) === '1' ? {} : undefined, renderAblation = query.get('forgeax-render-ablation') ?? undefined, shadowWorkload = query.get('forgeax-shadow-workload') === '1' ? true : undefined, geometryLane = query.get('forgeax-geometry-lane') === 'direct' ? 'direct' : undefined;
 const featureReadOnlyDepthBatchDiagnostic = (() => {
   const v = query.getAll('forgeax-feature-read-only-depth-batch'); if (v.length === 0) return undefined; if (v.length !== 1 || (v[0] !== '0' && v[0] !== '1')) throw new Error('Read-only depth batching diagnostic requires exactly one 0 or 1'); return v[0] === '1';
@@ -1293,7 +843,7 @@ const featureReadOnlyDepthBatchDiagnostic = (() => {
 const gbufferBatchOrderDiagnostic = (() => {
   const order = query.get('forgeax-gbuffer-order'), encoded = query.get('forgeax-gbuffer-program-digests'); if (order === null && encoded === null) return undefined; if ((order !== 'near' && order !== 'far') || encoded === null) throw new Error('GBuffer ordering diagnostic requires near/far order and audited program digests'); const programDigests = JSON.parse(encoded); if (!Array.isArray(programDigests) || programDigests.length > 128 || !programDigests.every((d) => typeof d === 'string' && /^sha256:[0-9a-f]{64}$/.test(d))) throw new Error('GBuffer ordering diagnostic program digests must be SHA-256 values'); return { order, programDigests };
 })();
-const renderTaskYield = ['features', 'completion', 'none'].includes(query.get('forgeax-render-task-yield') ?? '') ? query.get('forgeax-render-task-yield') : ${renderTaskYieldSource(appOptions.renderTaskYield)};
+const renderTaskYield = ['features', 'completion', 'none'].includes(query.get('forgeax-render-task-yield') ?? '') ? query.get('forgeax-render-task-yield') : ${JSON.stringify(appOptions.renderTaskYield ?? 'none')};
 const renderPipelineCapacity = ({ '2': 2, '3': 3, '4': 4 })[query.get('forgeax-render-pipeline-capacity') ?? ''] ?? ${JSON.stringify(appOptions.renderPipelineCapacity ?? 3)};
 const dynamicGeometryMeshBudgetBytes = query.has('forgeax-dynamic-mesh-budget-bytes') ? Number(query.get('forgeax-dynamic-mesh-budget-bytes')) : ${JSON.stringify(appOptions.dynamicGeometryMeshBudgetBytes)};
 const textureMipSkip = query.has('forgeax-texture-mip-skip') ? Number(query.get('forgeax-texture-mip-skip')) : ${JSON.stringify(appOptions.textureMipSkip)};
@@ -1308,13 +858,11 @@ const configuration = withEngineSettings(${JSON.stringify(engineConfigurationFor
   execution: { ...(query.has('forgeax-render-pipeline-capacity') ? { renderPipelineCapacity } : {}), ...(executionWorkers === null || Object.keys(executionWorkers).length === 0 ? {} : { workers: executionWorkers }) },
 });
 const profiler = ${JSON.stringify(devMode)} || cpuProfileRequested ? createProfiler() : undefined;
-const workspaceTarget = query.has('forgeaxWorkspace') && !workerExecution && bootstrapRoot === 'project-bootstrap', workspaceGame = workspaceTarget && query.get('forgeaxWorkspace') === 'game', workspaceMode = workspaceTarget && !workspaceGame;
-const workspaceTargetId = query.get('forgeaxWorkspaceTarget') ?? 'forgeax-workspace-target', workspaceResultService = workspaceTarget ? (await import('@forgeax/engine/app')).engineWorkspaceResultService(workspaceTargetId) : undefined;
-const recipeValue = query.get('forgeax-tool-recipe');
-${startupProgressSource(appOptions)}const snapshotValue = query.get('forgeax-tool-snapshot'), runIdValue = query.get('forgeax-tool-run-id');
+${pv.workspaceLocals}
+${startupProgressSource(appOptions)}${pv.snapshotLocals}
 const appState: { current?: App | import('@forgeax/engine/app').ExecutionApp } = {};
 let disposeFrontendHost, activateGameHost: (() => Promise<void>) | undefined, removeStartupErrorListener, removeStartupInputBinding, activateWorkspace;
-const notifyWorkspacePageLost = workspaceResultService !== undefined ? () => { if (hostTransport === undefined) return; const sessionId = query.get('forgeaxWorkspaceSession') ?? 'forgeax-workspace-session'; void hostTransport.request(workspaceResultService, { kind: 'lost', id: 'page-lost:' + sessionId, sessionId, targetId: workspaceTargetId }).catch(() => {}); } : undefined;
+const notifyWorkspacePageLost = ${pv.notifyLostExpr};
 const appBootstrapPlugin = {
   name: 'forgeax:generated-app-bootstrap',
   inject: workspaceGame ? ['engineWorkspaceInput'] : [],
@@ -1346,7 +894,7 @@ const appBootstrapPlugin = {
       return () => { document.removeEventListener('pointerdown', pointer, { capture: true }); document.removeEventListener('pointerlockchange', notify); controlModeListeners.clear(); };
     }, 'devkit/game-control-mode');
     if (profiler !== undefined) ctx.provide('profiler', profiler);
-    ${staticPrograms ? '' : `const programDeliveryChannel = workerExecution ? crypto.randomUUID() : undefined; if (programDeliveryChannel !== undefined) ctx.effect(() => serveRuntimePackDelivery(programDeliveryChannel), 'devkit/runtime-pack-delivery');`}
+    ${deliveryChannelSetup}
     ${storage.service}
     const gameChannel = workerExecution || (bootstrapRoot === 'project-bootstrap' && !workspaceMode) ? new MessageChannel() : undefined;
     if (gameChannel !== undefined) ctx.effect(() => () => { gameChannel.port1.close(); gameChannel.port2.close(); }, 'devkit/game-channel');
@@ -1355,7 +903,7 @@ const appBootstrapPlugin = {
     const hasGameFeatures = !workerExecution && bootstrapRoot === 'project-bootstrap' && !workspaceMode && resource === undefined && recipeValue === null;
     const localGameModules = hasGameFeatures ? await Promise.all([import('./game-render-features'), import('./game-vfx')]) : undefined;
     const gameFeatures = localGameModules?.[0].createGameRenderFeatures() ?? { features: [], plugins: [], vfxProviders: [], vfxProvidersForWorld: undefined };
-    const gameVfx = localGameModules?.[1].createGameVfx({ isolateViewGraph: isolateVfxViewGraph, instanceArenas: vfxInstanceArenas, nativePlanning: vfxNativePlanning, retainedResources: vfxRetainedResources, dependencies: ${JSON.stringify(gameVfxDependencies(appOptions))}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
+    const gameVfx = localGameModules?.[1].createGameVfx({ isolateViewGraph: isolateVfxViewGraph, instanceArenas: vfxInstanceArenas, nativePlanning: vfxNativePlanning, retainedResources: vfxRetainedResources, dependencies: ${JSON.stringify(appOptions.vfxDependencies ?? [])}, providers: gameFeatures.vfxProviders, providersForWorld: gameFeatures.vfxProvidersForWorld });
     let hostAudio: ReturnType<typeof createHostAudioConsumer> | undefined;
     ${vpDebug.setup}
     const result = await createApp(
@@ -1366,7 +914,7 @@ const appBootstrapPlugin = {
           workers: executionWorkers, ${deliverySource.bootstrapOption}
           bootstrapData: ${storage.bootstrapData(deliverySource.bootstrapData)},
           ...(gameChannel === undefined ? {} : { bootstrapPort: gameChannel.port2 }),
-          frameTimeoutMs: ${facts.frameTimeoutMs === undefined ? 'undefined' : JSON.stringify(facts.frameTimeoutMs)},
+          frameTimeoutMs: ${frameTimeout},
           startupTimeoutMs: ${startupTimeout}, bootstrap: ${deliverySource.bootstrapUrl},
           assetCatalog: { url: import.meta.env.DEV ? runtimeScopeBinding.catalogUrl : new URL('pack-index.json', document.baseURI).href, ...(import.meta.env.DEV ? { expectedScope: runtimeScopeBinding, runtimeBinding: runtimeScopeBinding } : {}) },
           diagnostics: {
@@ -1380,13 +928,13 @@ const appBootstrapPlugin = {
         ${appDeviceSource}
       } : {
         ${appOptionSource}
-        context: ctx.root,
+        ${appWaterOption(appOptions)}context: ctx.root,
         ${ssrIdentity === undefined ? '' : `ssrIdentity: ${JSON.stringify(ssrIdentity)},`}
         assetCatalog, pluginPrograms, runtimePacks: { ...runtimePacks, programHost: pluginPrograms.programHost ?? runtimePacks.programHost },
         gpuPassTiming, ...(renderAblation === undefined ? {} : { renderAblation }), ...(shadowWorkload === undefined ? {} : { shadowWorkload }),
         profiler, ...(workspaceTarget ? { viewportHitWarmup: true } : {}), ${vpDebug.appOption} ...(workspaceGame ? { input: ctx.engineWorkspaceInput.game } : {}),
-        plugins: [${plugins.join(', ')}${plugins.length > 0 ? ', ' : ''}...(workspaceMode ? [physicsComponentsPlugin()] : []), ...(gameVfx === undefined ? [] : [gameVfx.plugin]), ...gameFeatures.plugins],
-        ...(workspaceMode ? { features: [(await ensureVfxRuntimeHost()).feature] } : gameVfx === undefined ? {} : { features: [gameVfx.feature, ...gameFeatures.features] }),
+        plugins: [${pluginsPrefix}${pv.workspacePluginsExpr}...(gameVfx === undefined ? [] : [gameVfx.plugin]), ...gameFeatures.plugins],
+        ${pv.appFeaturesExpr}
         ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}),
         ${appDeviceSource}
       },
@@ -1428,12 +976,13 @@ const appBootstrapPlugin = {
         ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}),
         ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: (options: Parameters<NonNullable<typeof app.execution.inspectRenderer>>[0]) => app.execution.inspectRenderer!(options) } : {}),
         setPointerLockAllowed: (allowed: boolean) => app.input?.setPointerLockAllowed?.(allowed),
+        ...(app.input?.virtualControls === undefined ? {} : { virtualControls: app.input.virtualControls }),
         gameProjection,
       } satisfies import('@forgeax/engine/app').GameHost;
       ctx.provide('gameHost', host);
       ctx.effect(() => () => assembly.value.dispose(), 'devkit/host-assets');
       const localInspection = globalThis.__forgeaxGameInspection;
-      const diagnostics = import.meta.env.DEV || cpuProfileRequested || ${JSON.stringify(target === 'tauri')};
+      const diagnostics = import.meta.env.DEV || cpuProfileRequested || ${isTauri};
       const sourceRead = (method: 'list' | 'read', id?: string) => app.remoteEval === undefined ? localInspection?.[method](id) : app.remoteEval('globalThis.__forgeaxGameInspection.' + method + '(' + (id === undefined ? '' : JSON.stringify(id)) + ')');
       const diagnosticReads = diagnostics ? { inspectUi: await loadUiInspection(), rendererErrors: trackRendererErrors(app, import.meta.env.DEV) } : undefined;
       const inspection = createGameInspection(app, {
@@ -1449,39 +998,7 @@ const appBootstrapPlugin = {
       globalThis.__forgeaxGameInspection = inspection;
       ctx.effect(() => () => { diagnosticReads?.rendererErrors.unsubscribe(); if (globalThis.__forgeaxGameInspection === inspection) delete globalThis.__forgeaxGameInspection; gameProjectionDefinitions.clear(); }, diagnostics ? 'devkit/host-inspection' : 'devkit/host-release-inspection');
     }
-    if (workspaceTarget) {
-      activateWorkspace = async () => {
-        if (hostTransport === undefined || workerExecution) throw new Error('Workspace requires its main-realm Host transport');
-        const extent = (name, fallback) => { const value = Number(query.get(name)); return Number.isSafeInteger(value) && value > 0 ? value : fallback; };
-        const { engineWorkspaceBrowserPlugin } = await import('@forgeax/engine/app');
-        const fiber = await ctx.plugin(engineWorkspaceBrowserPlugin, {
-          app, canvas, surface: engineWorkspaceSurface, transport: hostTransport,
-          ...(workspaceMode ? { createPreviewApp: async ({ context, canvas: previewCanvas, asset, targetId }) => {
-            const vfx = asset.kind === 'vfx' ? await makeVfxRuntimeHost() : undefined;
-            ${rhiWindow.create}
-            const created = await createApp(previewCanvas, {
-              context, assetCatalog: app.pluginContext.get('runtimePacks')?.catalog ?? assetCatalog, plugins: [physicsComponentsPlugin()],
-              ${previewSource.childAppOptions} ${rhiWindow.options}
-              ...(asset.kind === 'scene' ? { viewportHitWarmup: true } : {}), ${vpDebug.previewOption} ...(vfx ? { features: [vfx.feature] } : {}),
-              ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}), pointerLockAllowed: () => false,
-            }, bundler);
-            if (!created.ok) throw created.error;
-            ${rhiWindow.arm}
-            if (vfx) previewVfxHosts.set(created.value, vfx);
-            return created.value;
-          } } : {}),
-          ...(workspaceGame ? { input: ctx.engineWorkspaceInput, gameReads: function* () { if (pageHidden || appState.current !== app) return; for (const entry of gameProjectionDefinitions.values()) if (entry.kind === 'read' && entry.definition.workspace) yield entry.definition; } } : {}),
-          project: { id: ${JSON.stringify(facts.id)}, root: ${JSON.stringify(facts.root)}, name: ${JSON.stringify(facts.name)}, assetRoots: ${JSON.stringify(facts.assetRoots)}, assetLibraries: ${JSON.stringify(facts.assetLibraries.map((library) => library.specifier))} },
-          target: { sessionId: query.get('forgeaxWorkspaceSession'), targetId: query.get('forgeaxWorkspaceTarget'), worldId: app.world.identity, headed: query.get('forgeaxWorkspaceHeaded') !== '0', width: extent('forgeaxWorkspaceWidth', 1280), height: extent('forgeaxWorkspaceHeight', 720), url: (() => { const value = new URL(location.href); value.searchParams.delete(${JSON.stringify(LIVE_BRIDGE_OWNER_PARAM)}); return value.href; })() },
-          openResourcePreview: async ({ app: previewApp, asset, canvas: previewCanvas }) => {
-            const owner = await prepareResourcePreview(previewApp, { kind: asset.kind, guid: asset.guid }, previewCanvas);
-            return { close: owner.close, refreshContent: owner.refreshContent, assetBinding: owner.assetBinding, ...(owner.material === undefined ? {} : { material: owner.material }), ...(owner.texture === undefined ? {} : { texture: owner.texture }), ...(owner.display === undefined ? {} : { display: owner.display }) };
-          },
-          ${previewSource.sceneOption}
-        });
-        await fiber.await();
-      };
-    }
+${pv.workspaceActivationBlock}
     if (bootstrapRoot === 'project-bootstrap' && recipeValue === null && (!workspaceTarget || workspaceGame)) {
       const startup = globalThis.__forgeaxStartup;
       startup?.bindSession?.(app.execution.report().world.identity);
@@ -1494,7 +1011,7 @@ const appBootstrapPlugin = {
       });
     }
     if (workspaceMode) await activateWorkspace?.();
-    if ((import.meta.env.DEV || cpuProfileRequested || ${JSON.stringify(target === 'tauri')}) && !workerExecution) exposeGameInspection(app as App, await loadUiInspection(), () => !pageHidden);
+    if ((import.meta.env.DEV || cpuProfileRequested || ${isTauri}) && !workerExecution) exposeGameInspection(app as App, await loadUiInspection(), () => !pageHidden);
     let gameHostFiber, engineRootFiber;
     ctx.effect(() => async () => { resizeObserver.disconnect(); gameProjectionDefinitions.clear(); await engineRootFiber?.dispose(); await gameHostFiber?.dispose(); removeStartupErrorListener?.(); removeStartupErrorListener = undefined; removeStartupInputBinding?.(); removeStartupInputBinding = undefined; }, 'devkit/generated-app');
     if (bootstrapRoot !== 'resource-bootstrap' && !workerExecution && !workspaceMode) {
@@ -1510,9 +1027,9 @@ const appBootstrapPlugin = {
           ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}),
           ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: (options) => app.execution.inspectRenderer!(options) } : {}),
           uiRoot: uiRoot instanceof HTMLElement ? uiRoot : document.body, controlMode,
-          setPointerLockAllowed: (allowed) => app.input?.setPointerLockAllowed?.(allowed), startupTimeoutMs: ${startupTimeout}, gameProjection,
+          setPointerLockAllowed: (allowed) => app.input?.setPointerLockAllowed?.(allowed), ...(app.input?.virtualControls === undefined ? {} : { virtualControls: app.input.virtualControls }), startupTimeoutMs: ${startupTimeout}, gameProjection,
         }));
-        if (engineRoot !== null) { const mounted = await activateExecutionRoot(ctx, { guid: engineRoot, }, { timeoutMs: ${startupTimeout} }); engineRootFiber = mounted.fiber; }
+        if (engineRoot !== null) { const mounted = await activateExecutionRoot(ctx, { guid: engineRoot }, { timeoutMs: ${startupTimeout} }); engineRootFiber = mounted.fiber; }
       };
     }
   },
@@ -1524,8 +1041,8 @@ const hostLifecyclePlugin = {
     ctx.effect(() => async () => {
       removeWorkspaceAssemblySubscription?.();
       await hostTransport?.close('generated frontend host disposed');
-      if (${JSON.stringify(target === 'tauri')} && globalThis.__forgeaxTauriDispose === disposeFrontendHost) delete globalThis.__forgeaxTauriDispose;
-      ${binding?.frontendModule?.prepare ? 'await preparedFrontend.value.dispose();' : ''}
+      if (${isTauri} && globalThis.__forgeaxTauriDispose === disposeFrontendHost) delete globalThis.__forgeaxTauriDispose;
+      ${disposePreparedFrontend}
     }, 'devkit/generated-host-lifecycle');
   },
 };
@@ -1536,22 +1053,10 @@ const hostTransport = import.meta.env.DEV ? await frontendPlatform.connectHost((
 })()) : undefined;
 const frontendHost = await createFrontendHost({
   context: hostContext, startupTimeoutMs: ${startupTimeout},
-  startupPlugins: [...(preparedPlatform ? [] : [createFrontendPlatformPlugin(frontendPlatform)]), hostLifecyclePlugin, ...(workspaceGame ? [{ name: 'forgeax:workspace-input-bootstrap', async apply(ctx) { const { engineWorkspaceInputPlugin } = await import('@forgeax/engine/app'); const fiber = ctx.plugin(engineWorkspaceInputPlugin, { canvas }); await fiber.await(); } }] : []), ...(workspaceMode ? [] : [appBootstrapPlugin])],
+  startupPlugins: [...(preparedPlatform ? [] : [createFrontendPlatformPlugin(frontendPlatform)]), hostLifecyclePlugin, ${pv.startupPluginsTail}],
   assembly: initialAssembly,
   activateRoot: async (ctx, descriptor, signal, startupTimeoutMs) => {
-    ${
-      boundRoot
-        ? `if (canonicalHostJson(descriptor) === canonicalHostJson(${JSON.stringify(boundRoot)})) {
-      const module = await import(${JSON.stringify(binding?.frontendModule?.specifier)});
-      const plugin = module[${JSON.stringify(binding?.frontendModule?.export ?? 'default')}];
-      ${binding?.frontendModule?.prepare ? `if (plugin === preparedFrontendModule[${JSON.stringify(binding.frontendModule.prepare)}]) return { fiber: preparedFrontend.value, dispose: () => preparedFrontend.value.dispose() };` : ''}
-      if (!ctx.registry.resolve(plugin)) throw new Error('external frontend module is missing its selected native plugin export');
-      const started = await startNativePlugin(ctx, plugin, descriptor.config, { signal, timeoutMs: startupTimeoutMs });
-      if (!started.ok) throw started.error;
-      return { fiber: started.value, dispose: () => started.value.dispose() };
-    }`
-        : ''
-    }
+    ${bound.activateBranch}
     if (hostRoot === null || canonicalHostJson(descriptor) !== canonicalHostJson(hostDescriptor)) throw new Error('host root/program snapshot mismatch');
     const scope = ctx.isolate('assets').isolate('pluginPrograms').isolate('runtimePacks');
     const provider = scope.plugin({ provide: ['assets', 'pluginPrograms', 'runtimePacks'], async apply(ctx) {
@@ -1571,17 +1076,8 @@ const frontendHost = await createFrontendHost({
   ...(hostTransport === undefined ? {} : { transport: hostTransport }), autoActivate: false,
 });
 disposeFrontendHost = () => frontendHost.dispose();
-if (${JSON.stringify(target === 'tauri')}) globalThis.__forgeaxTauriDispose = disposeFrontendHost;
-if (workspaceMode) {
-  await frontendHost.activate();
-  const appFiber = hostContext.plugin(appBootstrapPlugin);
-  try { await appFiber.await(); } catch (error) {
-    await appFiber.dispose(); globalThis.__forgeaxStartup?.fail?.(error);
-    if (workspaceResultService !== undefined)
-      await hostTransport?.request(workspaceResultService, { kind: 'failed', id: 'workspace-bootstrap-failed', sessionId: query.get('forgeaxWorkspaceSession'), targetId: workspaceTargetId, error: { code: error?.code ?? 'engine-workspace-bootstrap-failed', expected: error?.expected ?? 'the workspace renderer to initialize', hint: error?.hint ?? String(error), detail: error?.detail ?? {} } });
-  }
-}
-const app = appState.current;
+if (${isTauri}) globalThis.__forgeaxTauriDispose = disposeFrontendHost;
+${pv.workspaceModeBoot}const app = appState.current;
 let appStarted = false;
 if (app !== undefined) {
   try {
@@ -1590,41 +1086,7 @@ if (app !== undefined) {
     const pluginProjectionBridge = globalThis.__forgeaxPluginProjection;
     if (pluginProjectionBridge !== undefined) pluginProjectionBridge.current = { inspect() { const live = frontendHost.assembly.inspection; return { desired: initialAssembly.root ? [initialAssembly.root] : [], live, entries: live, liveState: 'attached' }; } };
   } catch (error) { if (appStarted) app.stop(); await frontendHost.dispose().catch(() => {}); throw error; }
-  if (workspaceMode && hostTransport !== undefined) {
-    let queue = Promise.resolve();
-    const applyWorkspaceAssembly = (assembly) => (queue = queue.then(async () => { if (assembly.revision !== frontendHost.assembly.current.revision) await frontendHost.update(assembly); }).catch((error) => hostTransport.close(error)));
-    removeWorkspaceAssemblySubscription = hostTransport.subscribe(HOST_ASSEMBLY_CHANGED_TOPIC, applyWorkspaceAssembly);
-    await applyWorkspaceAssembly(await hostTransport.request(HOST_ASSEMBLY_SERVICE, undefined));
-  }
-  if (query.has('forgeax-tool-replay')) {
-    globalThis.__forgeaxToolReplayHost = { ready: true, async run(capture) { const { replayToolPreviewCapture } = await import('@forgeax/engine/app'); const r = await replayToolPreviewCapture(capture); return r.ok ? { ok: true, result: r.value } : { ok: false, error: r.error }; } };
-  } else if (recipeValue !== null) {
-    const { createToolPreviewRecipe, createToolPreviewHost } = await import('@forgeax/engine/app');
-    const previewRecipe = createToolPreviewRecipe(JSON.parse(recipeValue)), previewVfx = await vfxRuntimeHost;
-    const host = await createToolPreviewHost({
-      ...(runIdValue === null ? {} : { runId: runIdValue }), recipe: previewRecipe, snapshot: JSON.parse(snapshotValue ?? 'null'), ...(resource === undefined ? {} : { resource }), canvas, bundler, prepare: prepareProject,
-      app: { plugins: [${plugins.join(', ')}], ...(import.meta.env.DEV ? { assetRuntimeBinding: runtimeScopeBinding } : {}), ...(previewVfx === undefined ? {} : { features: [previewVfx.feature] }) },
-      async collectResourceFacts(app, current) {
-        if (current === undefined) return current;
-        if (resource?.kind === 'mesh') { const { aabb, submeshes, materialSlots } = current.asset ?? {}; return !Array.isArray(aabb) || aabb.length !== 6 || !Array.isArray(submeshes) || !Array.isArray(materialSlots) ? current : { ...current, observation: { ...current.ownerFacts, aabb, submeshCount: submeshes.length, materialSlotCount: materialSlots.length } }; }
-        if (resource?.kind === 'texture' || resource?.kind === 'texture-generator' || resource?.kind === 'gpu-texture') {
-          const empty = { rendererTextureResident: false, textureHandleCount: 0 }, completion = latestFrameSubmission?.completed;
-          let obs = latestTextureObservation ?? empty;
-          if (completion === undefined) obs = empty; else { try { if ((await completion)?.ok !== true) obs = empty; } catch { obs = empty; } }
-          return { ...current, observation: { ...current.ownerFacts, ...obs } };
-        }
-        if (resource?.kind === 'material') return { ...current, observation: current.ownerFacts };
-        if (resource?.kind !== 'vfx' || previewVfx === undefined) return current;
-        const player = previewVfx.inspect(app.world)?.players.find((c) => c.assetGuid.toLowerCase() === resource.guid.toLowerCase()), obs = previewVfx.feature.inspect(), bounds = previewVfxBounds(current.asset);
-        if (player === undefined || obs.frameNumber < 0 || bounds === undefined) return current;
-        return { ...current, observation: { subjectDigest: current.asset.programFingerprint, programFingerprint: player.programFingerprint, emitterDigest: JSON.stringify(player.emitters.map(({ id, module, capacity }) => ({ id, module, capacity }))), sampleDigest: JSON.stringify(player.emitters.map(({ id, schedule }) => ({ id, schedule }))), boundsDigest: JSON.stringify(player.emitters.map(({ id, bounds: b }) => ({ id, bounds: b }))), computeDigest: player.programFingerprint, indirectDigest: JSON.stringify(player.emitters.map(({ id, renderers }) => ({ id, renderers: renderers.map(({ kind, enabled }) => ({ kind, enabled })) }))), authoredBounds: bounds.aabb, seed: player.seed, delta: player.delta, timelineFrames: previewRecipe.frames, dispatches: obs.dispatches, indirectDraws: obs.indirectDraws, subjectOutputs: obs.subjectOutputs } };
-      },
-      onDispose: async () => { const owner = preparedResourceOwner; preparedResourceOwner = undefined; await owner?.close?.(); },
-      executeAction: (action) => !globalThis.dispatchEvent(new CustomEvent('forgeax-tool-action', { detail: action, cancelable: true })),
-    });
-    if (!host.ok) { globalThis.__forgeaxStartup?.fail?.(host.error); globalThis.__forgeaxToolHost = { ready: true, capture: async () => ({ ok: false, error: host.error }), run: async () => ({ ok: false, error: host.error }), dispose: async () => undefined }; }
-    else { const unwrapTool = (r) => (r.ok ? { ok: true, result: r.value } : { ok: false, error: r.error }); globalThis.__forgeaxToolHost = { ready: true, capture: async () => unwrapTool(await host.value.capture()), run: async () => unwrapTool(await host.value.run()), dispose: () => host.value.dispose() }; window.addEventListener('pagehide', () => void host.value.dispose(), { once: true }); }
-  } else if (!workspaceMode) {
+${pv.postStartBranch}
     if (bootstrapRoot === 'project-bootstrap' && recipeValue === null) { (globalThis as typeof globalThis & { __forgeaxStartup?: { readonly prepare?: () => void } }).__forgeaxStartup?.prepare?.(); finishStartupFrame = beginLoadWork('first-frame'); }
     if (workspaceGame) await activateWorkspace?.();
     if (!appStarted) app.start().unwrap();
@@ -1633,7 +1095,6 @@ if (app !== undefined) {
 }
 `;
 }
-
 async function readBuildHtmlHead(
   facts: ProjectFacts,
   target: BuildOptions['target'],
@@ -1645,7 +1106,7 @@ async function readBuildHtmlHead(
       code: 'build-html-unsupported',
       expected: 'an HTML presentation target',
       hint: 'Use browser or tauri for an HTML head fragment.',
-      detail: { target: target },
+      detail: { target },
     };
   return readFile(resolve(facts.root, htmlHead), 'utf8');
 }
@@ -1701,7 +1162,6 @@ function projectBuildViteOptions(
   };
 }
 
-/** Await one build command; producer plugins retain their own lifecycle owners. */
 export async function buildProject(
   options: BuildOptions = {},
   initialSources?: PluginSourceInventory,
@@ -1717,8 +1177,6 @@ export async function buildProject(
       options.base ?? (options.target === 'tauri' || options.target === 'native' ? './' : '/');
     const outDir = resolve(facts.value.root, options.outDir ?? 'dist');
     process.chdir(facts.value.root);
-    // Cooking is command work, not readiness of a persistent Host service.
-    // Await the actual operation and its producer cleanup before returning.
     await viteBuild(
       await createViteConfig(
         facts.value,
@@ -1788,7 +1246,6 @@ export function firstPackCatalogUrl(serverUrl: string, scopeId: string): URL {
   return new URL(createStandaloneRuntimeAssetBinding(scopeId).catalogUrl, serverUrl);
 }
 
-/** HTTP fallback for callers that admit only a URL or need its producer diagnostics. */
 export async function probePackCatalog(
   catalogUrl: URL,
   timeoutMs: number,
@@ -1832,15 +1289,8 @@ export async function probePackCatalog(
   return detail;
 }
 
-/** The standalone Host plugin owns Vite until shutdown. The Vite bridge owns its backend. */
 export async function startDevProjectWithHost(
   options: ProjectCommandOptions & {
-    /**
-     * A stable serving root and Vite dependency cache for an owner that runs one
-     * server at a time (the live dev owner's sequential project children). The
-     * unchanged dependency hash keeps optimized module URLs, and so a retained
-     * browser's HTTP cache, valid across replacements.
-     */
     readonly reuse?: { readonly generatedRoot: string; readonly viteCacheDir: string };
   } = {},
   observeInputs?: (paths: readonly string[]) => void,
@@ -1873,7 +1323,6 @@ export async function startDevProjectWithHost(
               viteCacheDir: options.reuse.viteCacheDir,
             }),
         ...(options.viewportDebugView === true ? { viewportDebugView: true } : {}),
-        // Complete initial Pack publication before the live browser is admitted.
         beforeListen: (server) =>
           traceDevStartup('live-pack-ready', async () => {
             await servingPackPlugin(server)?.ready?.();
@@ -1906,21 +1355,15 @@ export async function startDevProjectWithHost(
   });
 }
 
-/**
- * The static HTTP server of a verified browser distribution, with the isolation headers
- * a release page needs; `project preview` and `project play --release` share it.
- * `none` sends no isolation headers, like a plain static host.
- */
 export async function serveBrowserDist(
   root: string,
   distRoot: string,
   manifest: DistManifest,
   port: { readonly port: number; readonly strictPort: boolean },
-  /** `private` binds loopback only and stays silent, for a server play owns. */
   scope: 'preview' | 'private' = 'preview',
   headers: 'isolated' | 'none' = 'isolated',
 ): Promise<PreviewServer> {
-  return await vitePreview({
+  return vitePreview({
     root,
     configFile: false,
     ...(scope === 'private' ? { logLevel: 'silent' as const } : {}),
@@ -1944,7 +1387,6 @@ export async function serveBrowserDist(
   });
 }
 
-/** Start static dist preview under one DevKit plugin and verify its manifest first. */
 export async function startPreviewProjectWithHost(
   options: PreviewOptions = {},
 ): Promise<CommandResult<unknown>> {
@@ -1990,7 +1432,6 @@ export async function startPreviewProjectWithHost(
   });
 }
 
-/** Stage timing for Play, build progress or opted-in workspace diagnostics; silent otherwise. */
 function createViteConfigTiming(
   facts: ProjectFacts,
   command: 'serve' | 'build',
@@ -2030,49 +1471,15 @@ function addWorkspaceTimingPlugins(
     return;
   plugins.unshift({
     name: 'forgeax:workspace-vite-timing-start',
-    configResolved() {
-      timing('vite-config-resolved');
-    },
-    configureServer() {
-      timing('vite-configure-server-start');
-    },
+    configResolved: () => timing('vite-config-resolved'),
+    configureServer: () => timing('vite-configure-server-start'),
   });
   plugins.push({
     name: 'forgeax:workspace-vite-timing-end',
-    configureServer() {
-      timing('vite-configure-server-end');
-    },
+    configureServer: () => timing('vite-configure-server-end'),
   });
 }
 
-// The CI browser profile keeps the normal producer and catalog contracts,
-// but may defer materialization until the first real GUID request. This
-// shortens cold smoke startup without changing build mode or local defaults.
-// Plugin roots must be materialized before their program modules activate.
-// Deferring the owning pack can create a cycle between program import and
-// the first plugin-definition read. Asset-only projects keep the cheaper
-// on-demand path used by browser CI.
-function devPackReadinessOptions(facts: ProjectFacts): {
-  readonly producerReadiness?: 'on-demand';
-} {
-  const hasPluginRoots = facts.roots.engine !== undefined || facts.roots.frontend !== undefined;
-  return process.env.FORGEAX_DEV_PACK_READINESS === 'on-demand' && !hasPluginRoots
-    ? { producerReadiness: 'on-demand' }
-    : {};
-}
-
-function assertMaterialProfileTarget(
-  materialProfile: BuildOptions['materialProfile'] | undefined,
-  target: BuildOptions['target'] | undefined,
-): void {
-  if (materialProfile !== undefined && target === 'wechat')
-    throw new Error('webgpu-storage validation builds require a desktop WebGPU target');
-}
-
-/**
- * The generated entry root: each serving host owns a fresh one unless its caller
- * names a stable one; build never overwrites a live page.
- */
 async function createGeneratedRoot(
   projectRoot: string,
   serving: boolean,
@@ -2081,8 +1488,7 @@ async function createGeneratedRoot(
   const generatedBase = resolve(projectRoot, '.forgeax', 'generated');
   await mkdir(generatedBase, { recursive: true });
   if (!serving) return generatedBase;
-  if (stable === undefined) return await mkdtemp(resolve(generatedBase, 'serve-'));
-  // A previous holder that crashed may have left files; the root starts empty.
+  if (stable === undefined) return mkdtemp(resolve(generatedBase, 'serve-'));
   await rm(stable, { recursive: true, force: true });
   await mkdir(stable, { recursive: true });
   return stable;
@@ -2125,35 +1531,6 @@ function createHostCookers(
   };
 }
 
-/** Observes and digests the project's material sources so the snapshot captures them. */
-async function digestMaterialSources(
-  sourceSnapshot: PluginSourceInventory['sourceSnapshot'],
-  projectRoot: string,
-  projectRoots: readonly string[],
-): Promise<void> {
-  const shaderPaths = await sourceSnapshot.observePaths(projectRoot, () =>
-    listMaterialSourcePaths(projectRoots),
-  );
-  for (const path of shaderPaths) await sourceSnapshot.digest(path);
-}
-
-async function assertHostBindingAdmission(
-  facts: ProjectFacts,
-  command: 'serve' | 'build',
-  bootstrapRoot: BootstrapRoot,
-  host: DevKitHostBinding | undefined,
-): Promise<void> {
-  if (host === undefined) return;
-  if (command !== 'serve' || bootstrapRoot !== 'project-bootstrap')
-    hostBindingError('host binding requires a main-thread project development server');
-  validateHostBinding(host);
-  const externalRoot = (host.frontendAssembly ?? host.backend.assembly.current).root;
-  // Only a binding outside any workspace composes its frontend with the project's own root.
-  if (host.workspace === undefined && externalRoot && facts.roots.frontend)
-    hostBindingError('compose external and project frontend roots explicitly before binding');
-  await host.backend.context.get('devkitBackend')?.assertCurrent();
-}
-
 async function admitInitialSourceSnapshot(
   facts: ProjectFacts,
   initialSources: PluginSourceInventory | undefined,
@@ -2164,67 +1541,19 @@ async function admitInitialSourceSnapshot(
   return initialSources.sourceSnapshot;
 }
 
-function previewSourceFailureOptions(
-  reportFailures: boolean,
-  failedSources: Set<string>,
-): { readonly onSourceFailure?: (path: string, error: PackError) => void } {
-  if (!reportFailures) return {};
-  return {
-    onSourceFailure: (path: string, error: PackError) => {
-      failedSources.add(path);
-      process.stderr.write(`[pack-source] ${JSON.stringify({ path, error })}\n`);
-    },
-  };
-}
-
-/** Canonical-kit texture-view material packs, served only to resource previews. */
 function textureViewMaterialPackages(
   canonicalKit: CanonicalKitLocation | undefined,
   resourcePreview: boolean,
 ): string[] {
   if (canonicalKit === undefined || !resourcePreview) return [];
   const textureViewRoot = resolve(canonicalKit.root, '..', '..', 'dist', 'texture-view');
-  return ['2d', '2d-array', '3d'].map((dimension) =>
-    resolve(textureViewRoot, `${dimension}.pack.json`),
-  );
-}
-
-function packRoots(
-  sourceRoots: readonly string[],
-  canonicalKit: CanonicalKitLocation | undefined,
-): string[] {
-  return [...sourceRoots, ...(canonicalKit === undefined ? [] : [canonicalKit.root])];
-}
-
-/** A bound non-Play host composes the project assembly into its own; otherwise the project's serves. */
-function servedHostAssembly(
-  host: DevKitHostBinding | undefined,
-  sessionGeneration = 1,
-): HostAssembly {
-  const projectAssembly = createHostAssembly({ sessionGeneration });
-  return host && host.workspace?.execution !== 'game'
-    ? composeBoundHostAssembly(host, projectAssembly)
-    : projectAssembly;
-}
-
-function engineDedupe(aliases: readonly { readonly find: string }[]): string[] {
-  return aliases.length ? aliases.map((alias) => alias.find) : ['@forgeax/engine'];
-}
-
-function writePreviewBatchEntry(generated: string): Promise<void>[] {
-  return [
-    writeFile(
-      resolve(generated, 'preview-batch.html'),
-      '<!doctype html><html><body><canvas></canvas><script type="module" src="./preview-batch.ts"></script></body></html>',
-    ),
-    writeFile(resolve(generated, 'preview-batch.ts'), previewBatchEntrySource()),
-  ];
+  return ['2d', '2d-array', '3d'].map((dim) => resolve(textureViewRoot, `${dim}.pack.json`));
 }
 
 function assertNoBuiltinImporterOverride(importers: readonly Importer[]): void {
-  const builtinImporterKeys = new Set(DEFAULT_IMPORTERS.map((importer) => importer.key));
+  const builtinKeys = new Set(DEFAULT_IMPORTERS.map((importer) => importer.key));
   for (const importer of importers)
-    if (builtinImporterKeys.has(importer.key))
+    if (builtinKeys.has(importer.key))
       throw new TypeError(`duplicate builtin/project importer ${importer.key}`);
 }
 
@@ -2240,10 +1569,7 @@ function previewInputsPlugin(pack: ReturnType<typeof pluginPack>): Plugin {
             response.setHeader('Content-Type', 'application/json');
             response.setHeader('Cache-Control', 'no-store');
             response.end(
-              JSON.stringify({
-                producer,
-                catalog: encodeCatalogWire(pack.catalogSnapshot()),
-              }),
+              JSON.stringify({ producer, catalog: encodeCatalogWire(pack.catalogSnapshot()) }),
             );
           },
           (cause) => {
@@ -2257,44 +1583,36 @@ function previewInputsPlugin(pack: ReturnType<typeof pluginPack>): Plugin {
 }
 
 function projectSourceWatchPlugin(projectWatchPaths: readonly string[]): Plugin {
-  let injectedWatchDependencies: string[] = [];
+  let injected: string[] = [];
   return {
     name: 'forgeax:project-source-watch',
     enforce: 'pre' as const,
     configResolved(config: ResolvedConfig) {
       const existing = new Set(config.configFileDependencies);
-      injectedWatchDependencies = projectWatchPaths.filter((path) => !existing.has(path));
-      config.configFileDependencies.push(...injectedWatchDependencies);
+      injected = projectWatchPaths.filter((path) => !existing.has(path));
+      config.configFileDependencies.push(...injected);
     },
     configureServer(server: ViteDevServer) {
-      // Vite constructs its watcher from configFileDependencies before configureServer.
-      // Keep project sources out of Vite's later config-restart classification so their
-      // edits reach the project-session HMR owner below.
-      const temporary = new Set(injectedWatchDependencies);
-      const dependencies = server.config.configFileDependencies;
-      for (let index = dependencies.length - 1; index >= 0; index--)
-        if (temporary.has(dependencies[index] ?? '')) dependencies.splice(index, 1);
-      injectedWatchDependencies = [];
+      const temporary = new Set(injected);
+      const deps = server.config.configFileDependencies;
+      for (let i = deps.length - 1; i >= 0; i--)
+        if (temporary.has(deps[i] ?? '')) deps.splice(i, 1);
+      injected = [];
     },
   };
 }
 
 function generatedHostOwnerPlugin(generated: string): Plugin {
-  // Vite creates the replacement server before closing the old one during restart.
   let generatedServers = 0;
   return {
     name: 'forgeax:generated-host-owner',
     configureServer() {
       generatedServers += 1;
     },
-    // Every closing dev environment runs this on both close and restart. Vite's
-    // native resolver can retain closed environments; release their payloads.
-    // Worker sub-builds run the hook without an environment.
     closeBundle() {
       const environment = this.environment as Environment | undefined;
       if (environment?.mode === 'dev') environment.moduleGraph.invalidateAll();
     },
-    // Runs once per retiring server, after its environments are torn down.
     async closeServer() {
       generatedServers -= 1;
       if (generatedServers === 0) await rm(generated, { recursive: true, force: true });
@@ -2347,7 +1665,6 @@ function viteServerOptions(
 ): NonNullable<InlineConfig['server']> {
   return {
     ...port,
-    // FSEventStreamStop can block the macOS event loop during backend disposal.
     ...(process.platform === 'darwin' ? { watch: { useFsEvents: false } } : {}),
     headers: {
       'Cross-Origin-Opener-Policy': 'same-origin',
@@ -2364,7 +1681,6 @@ function viteServerOptions(
   };
 }
 
-/** Releases what a failed preparation already owns, then rethrows its cause. */
 async function failProjectPreparation(
   cause: unknown,
   disposePreparation: (() => Promise<void>) | undefined,
@@ -2389,51 +1705,208 @@ async function failProjectPreparation(
     : new AggregateError(failures, 'Project preparation and cleanup failed');
 }
 
-const projectRebuilds = new WeakMap<ViteDevServer, { tail: Promise<void>; generation: number }>();
-
-/** Shader build options a project's facts select; point shadows are an explicit opt-in. */
-export function projectShaderOptions(
-  facts: Pick<ProjectFacts, 'pointShadows' | 'shaderPublication'>,
-  materialPackages: readonly string[],
-  workspaceRoot?: string,
-  resourcePreview = false,
-): Parameters<typeof forgeaxShader>[0] {
-  return {
-    publication: facts.shaderPublication ?? 'source',
-    publishAuthoredMaterialShaders: resourcePreview || facts.shaderPublication === 'compiled',
-    materialPackages,
-    ...(workspaceRoot === undefined ? {} : { workspaceRoot }),
-    ...(facts.pointShadows === true ? { engineEntries: { pointShadows: true } } : {}),
-  };
+function moduleBelongsToDefinitions(
+  mod: ModuleNode,
+  definitions: ReadonlySet<string>,
+  visited = new Set<ModuleNode>(),
+): boolean {
+  if (visited.has(mod)) return false;
+  visited.add(mod);
+  return (
+    Boolean(mod.file && definitions.has(mod.file)) ||
+    [...mod.importers].some((m) => moduleBelongsToDefinitions(m, definitions, visited))
+  );
 }
 
-function executionBootstrapFilename(namespace?: string): string {
-  return `${namespace ? 'game-' : ''}execution-bootstrap.ts`;
+async function hasCapturedRevisionChanged(
+  file: string,
+  capturedRevision: string,
+): Promise<boolean> {
+  try {
+    return `sha256:${sha256(await readFile(file))}` !== capturedRevision;
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    throw cause;
+  }
 }
 
-function sharedGameBinding(
+interface HotUpdateInputs {
+  readonly context: HotUpdateOptions;
+  readonly host: DevKitHostBinding | undefined;
+  readonly generated: string;
+  readonly projectRoot: string;
+  readonly roots: readonly string[];
+  readonly projectInputPaths: ReadonlySet<string>;
+  readonly definitions: ReadonlySet<string>;
+  readonly declarations: ReadonlyMap<string, unknown>;
+  readonly sourceInputs: ReadonlyMap<string, string>;
+}
+
+function isAssetDeclarationUpdate(
+  sourcePath: string,
+  underRoot: boolean,
+  input: HotUpdateInputs,
+): boolean {
+  if (!underRoot || input.definitions.has(sourcePath)) return false;
+  return (
+    sourcePath.endsWith('.wgsl') ||
+    input.declarations.has(sourcePath) ||
+    !input.sourceInputs.has(sourcePath)
+  );
+}
+
+function isSessionSourceUpdate(
+  sourcePath: string,
+  isAsset: boolean,
+  changedModules: ReadonlySet<ModuleNode> | undefined,
+  input: HotUpdateInputs,
+): boolean {
+  return (
+    input.projectInputPaths.has(sourcePath) ||
+    (!isAsset && input.sourceInputs.has(sourcePath)) ||
+    input.definitions.has(sourcePath) ||
+    [...(changedModules ?? [])].some((mod) => moduleBelongsToDefinitions(mod, input.definitions))
+  );
+}
+
+function assertImmutableFrontendUnchanged(
+  sourcePath: string,
+  authoringSource: boolean | undefined,
+  isAsset: boolean,
+  sessionSource: boolean,
+  changedCount: number,
   host: DevKitHostBinding | undefined,
-  shared: boolean,
-): DevKitHostBinding | undefined {
-  if (!shared || !host) return undefined;
-  return {
-    backend: host.backend,
-    workspace: {
-      execution: 'game',
-      sessionId: 'generated-game',
-      targetId: 'generated-game',
-      admissionToken: 'generated-game',
+): void {
+  if (!host?.frontendModule || authoringSource || isAsset) return;
+  if (sessionSource || changedCount > 0)
+    hostBindingError(
+      `external frontend modules are immutable; source changed: ${sourcePath}; supply a new revision/binding and replace the page`,
+    );
+}
+
+async function classifyProjectHotUpdate(input: HotUpdateInputs): Promise<{
+  readonly action: 'swallow' | 'pass-through' | 'catalog-in-place' | 'replace-session';
+  readonly sourcePath: string;
+}> {
+  const sourcePath = resolve(input.context.file);
+  const authoringSource = await notifyAuthoringSourceChange(input.host, input.context, sourcePath);
+  if (
+    sourcePath.startsWith(`${input.generated}${sep}`) ||
+    relative(input.projectRoot, sourcePath).split(sep).includes('.forgeax')
+  )
+    return { action: 'swallow', sourcePath };
+  const underRoot = input.roots.some((root) => sourcePath.startsWith(`${root}${sep}`));
+  const isAsset = isAssetDeclarationUpdate(sourcePath, underRoot, input);
+  const captured = isAsset || authoringSource ? undefined : input.sourceInputs.get(sourcePath);
+  if (captured !== undefined && !(await hasCapturedRevisionChanged(input.context.file, captured)))
+    return { action: 'swallow', sourcePath };
+  const changedModules = input.context.server.moduleGraph.getModulesByFile(input.context.file);
+  const sessionSource = isSessionSourceUpdate(sourcePath, isAsset, changedModules, input);
+  assertImmutableFrontendUnchanged(
+    sourcePath,
+    authoringSource,
+    isAsset,
+    sessionSource,
+    changedModules?.size ?? 0,
+    input.host,
+  );
+  if (!authoringSource && !sessionSource && !underRoot)
+    return { action: 'pass-through', sourcePath };
+  return authoringSource || (!sessionSource && underRoot)
+    ? { action: 'catalog-in-place', sourcePath }
+    : { action: 'replace-session', sourcePath };
+}
+
+function isConcurrentPluginCompileError(cause: unknown): boolean {
+  const error = commandError(cause, 'project-rebuild-failed');
+  const sourceCause = error.detail.cause;
+  return (
+    error.code === 'plugin-bootstrap-failed' &&
+    sourceCause !== null &&
+    typeof sourceCause === 'object' &&
+    'reason' in sourceCause &&
+    sourceCause.reason === 'source changed during plugin compilation'
+  );
+}
+
+async function prepareCandidateViteConfig(
+  realProjectRoot: string,
+  base: string,
+  options: Parameters<typeof createViteConfig>[3],
+  generation: number,
+  isClosed: () => boolean,
+): Promise<InlineConfig | undefined> {
+  const buildOnce = async (): Promise<InlineConfig | undefined> => {
+    const facts = await readProjectFacts(realProjectRoot);
+    if (!facts.ok) throw facts.error;
+    await options?.host?.backend.context.get('devkitBackend')?.assertCurrent();
+    const validated = await discoverPluginAssets(facts.value);
+    const candidate = await createViteConfig(facts.value, 'build', base, {
+      initialSources: validated,
+      sessionGeneration: generation,
+    });
+    await viteBuild({ ...candidate, build: { ...candidate.build, write: false } });
+    if (isClosed()) return undefined;
+    await assertPluginSourceInputs(validated, facts.value.root);
+    const { generatedRoot: _servedRoot, ...replacement } = options ?? {};
+    const config = await createViteConfig(facts.value, 'serve', base, {
+      ...replacement,
+      sessionGeneration: generation,
+    });
+    return adoptProjectConfig(config, async () => {
+      if (isClosed()) throw new Error('project session closed during candidate preparation');
+      await assertPluginSourceInputs(validated, facts.value.root);
+      return config;
+    });
+  };
+  try {
+    return await buildOnce();
+  } catch (cause) {
+    if (!isConcurrentPluginCompileError(cause)) throw cause;
+    return isClosed() ? undefined : buildOnce();
+  }
+}
+
+async function applyServerReplacement(
+  server: ViteDevServer,
+  replacement: InlineConfig,
+  realProjectRoot: string,
+): Promise<void> {
+  const bridge = server.config.plugins.find(
+    (plugin) => plugin.name === 'forgeax:devkit-backend-host',
+  ) as (Plugin & { releaseForRestart(): Promise<void> }) | undefined;
+  const targetRoot = resolve(replacement.root ?? realProjectRoot);
+  const adopted = () => resolve(server.config.root) === targetRoot;
+  await adoptProjectConfig(
+    replacement,
+    async () => {
+      await bridge?.releaseForRestart();
+      const inline = server.config.inlineConfig;
+      const previous = { ...inline };
+      Object.assign(inline, {
+        ...replacement,
+        server: { ...previous.server, ...replacement.server },
+      });
+      try {
+        await server.restart();
+        if (!adopted()) throw new Error('project session replacement failed; start a fresh server');
+      } finally {
+        if (!adopted()) {
+          for (const key of Object.keys(replacement))
+            if (!Object.hasOwn(previous, key)) Reflect.deleteProperty(inline, key);
+          Object.assign(inline, previous);
+        }
+      }
     },
-    ...(host.frontendModule?.prepare ? { frontendModule: host.frontendModule } : {}),
-  };
+    adopted,
+  );
 }
 
-function sharedProjectPages(
-  host: DevKitHostBinding | undefined,
-  serving: boolean,
-  preview: boolean,
-) {
-  return serving && preview ? host?.pages : undefined;
+function packRoots(
+  sourceRoots: readonly string[],
+  canonicalKit: CanonicalKitLocation | undefined,
+): string[] {
+  return [...sourceRoots, ...(canonicalKit === undefined ? [] : [canonicalKit.root])];
 }
 
 function createProjectPackProductCache(
@@ -2446,8 +1919,122 @@ function createProjectPackProductCache(
   });
 }
 
+function projectProgramDelivery(
+  requested: 'native' | undefined,
+  nonBrowser: boolean,
+): 'browser' | 'native' {
+  return requested ?? (nonBrowser ? 'native' : 'browser');
+}
+
 function servesPlugin<T extends Plugin>(serving: boolean, create: () => T): T[] {
   return serving ? [create()] : [];
+}
+
+function assertMaterialProfileTarget(
+  materialProfile: BuildOptions['materialProfile'] | undefined,
+  target: BuildOptions['target'] | undefined,
+): void {
+  if (materialProfile !== undefined && target === 'wechat')
+    throw new Error('webgpu-storage validation builds require a desktop WebGPU target');
+}
+
+function previewSourceFailureOptions(
+  reportFailures: boolean,
+  failedSources: Set<string>,
+): { readonly onSourceFailure?: (path: string, error: PackError) => void } {
+  if (!reportFailures) return {};
+  return {
+    onSourceFailure: (path: string, error: PackError) => {
+      failedSources.add(path);
+      process.stderr.write(`[pack-source] ${JSON.stringify({ path, error })}\n`);
+    },
+  };
+}
+
+function devPackReadinessOptions(facts: ProjectFacts): {
+  readonly producerReadiness?: 'on-demand';
+} {
+  const hasPluginRoots = facts.roots.engine !== undefined || facts.roots.frontend !== undefined;
+  return process.env.FORGEAX_DEV_PACK_READINESS === 'on-demand' && !hasPluginRoots
+    ? { producerReadiness: 'on-demand' }
+    : {};
+}
+
+function buildShaderPlugin(
+  facts: ProjectFacts,
+  materialPackages: readonly string[],
+  engineWorkspaceRoot: string | undefined,
+  resourcePreview: boolean,
+  sourceIdentityFor: (sourcePath: string) => string,
+  onShaderProgress: ((event: ShaderPreparationProgress) => void) | undefined,
+): Plugin {
+  return forgeaxShader({
+    publication: facts.shaderPublication ?? 'source',
+    publishAuthoredMaterialShaders: resourcePreview || facts.shaderPublication === 'compiled',
+    materialPackages,
+    ...(engineWorkspaceRoot === undefined ? {} : { workspaceRoot: engineWorkspaceRoot }),
+    ...(facts.pointShadows === true ? { engineEntries: { pointShadows: true } } : {}),
+    onProgress: (event: ShaderPreparationProgress) =>
+      onShaderProgress?.(
+        event.phase === 'inputs'
+          ? event
+          : { ...event, sourcePath: sourceIdentityFor(event.sourcePath) },
+      ),
+  }) as Plugin;
+}
+
+function createPrepareGameAction(input: {
+  readonly gamePrograms: ReturnType<typeof pluginProgramsBuild> | undefined;
+  readonly host: DevKitHostBinding | undefined;
+  readonly sourceInventory: PluginSourceInventory;
+  readonly facts: ProjectFacts;
+  readonly sourceRoots: readonly string[];
+  readonly scriptablePackMetadata: ScriptablePackMetadataCache | undefined;
+  readonly pack: ReturnType<typeof pluginPack>;
+  readonly inventory: () => Promise<Awaited<ReturnType<typeof publishedPluginInventory>>>;
+  readonly scopeId: string;
+  readonly gameAssembly: HostAssembly;
+}): (() => Promise<HostAssembly>) | undefined {
+  const { gamePrograms } = input;
+  if (!gamePrograms) return undefined;
+  return async () => {
+    await input.host?.backend.context.get('devkitBackend')?.assertCurrent();
+    await assertPluginSourceInputs(input.sourceInventory, input.facts.root);
+    const freshFacts = await readProjectFacts(input.facts.root);
+    if (!freshFacts.ok) throw freshFacts.error;
+    if (JSON.stringify(freshFacts.value) !== JSON.stringify(input.facts))
+      hostBindingError('project inputs changed; reopen the project before Play');
+    const strictScan = await scanProjectSources(input.facts, input.sourceRoots, {
+      sourceSnapshot: createScriptablePackSourceSnapshot({
+        metadataCache: input.scriptablePackMetadata,
+      }),
+    });
+    if (!strictScan.ok) throw strictScan.error;
+    await input.pack.ready();
+    const published = await input.inventory();
+    const root = input.facts.roots.frontend
+      ? published.assets.get(input.facts.roots.frontend)
+      : undefined;
+    if (input.facts.roots.frontend && !root)
+      hostBindingError('game frontend root has no published definition');
+    const publication = root
+      ? input.pack.catalogSnapshot().find((row) => row.guid === root.definition.guid)?.publication
+      : undefined;
+    if (root && !publication) hostBindingError('game frontend root has no publication evidence');
+    const nextAssembly = createHostAssembly({
+      ...input.gameAssembly,
+      ...(root && publication
+        ? {
+            root: pluginRootDescriptor({
+              ...root.definition,
+              evidence: pluginPublicationEvidence(input.scopeId, root.definition, publication),
+            }),
+          }
+        : {}),
+    });
+    await gamePrograms.prepare();
+    return nextAssembly;
+  };
 }
 
 export async function createViteConfig(
@@ -2456,7 +2043,6 @@ export async function createViteConfig(
   base = '/',
   options: {
     readonly initialSources?: PluginSourceInventory;
-    /** Immutable carriers compile programs into the same native module graph. */
     readonly programDelivery?: 'native';
     readonly materialProfile?: BuildOptions['materialProfile'];
     readonly bootstrapRoot?: BootstrapRoot;
@@ -2476,14 +2062,7 @@ export async function createViteConfig(
     readonly platform?: BuildOptions['platform'];
     readonly arch?: BuildOptions['arch'];
     readonly target?: BuildOptions['target'];
-    /**
-     * A serving root reused across sessions by one owner at a time (project play
-     * holds its lock). Vite's dependency-cache hash includes the root, so a fresh
-     * `serve-*` root re-optimizes dependencies on every start.
-     */
     readonly generatedRoot?: string;
-
-    /** Owner-lifetime reuse keyed by each new snapshot's freshly digested closure. */
     readonly scriptablePackMetadata?: ScriptablePackMetadataCache;
   } = {},
 ): Promise<InlineConfig> {
@@ -2492,9 +2071,7 @@ export async function createViteConfig(
   ): void => {
     try {
       options.onPreparation?.(operation);
-    } catch {
-      /* Observations cannot fail host preparation. */
-    }
+    } catch {}
   };
   preparation('project-config');
   assertMaterialProfileTarget(options.materialProfile, options.target);
@@ -2530,8 +2107,6 @@ export async function createViteConfig(
       options.initialSources,
       options.scriptablePackMetadata,
     );
-    // The project server owns one captured revision. Each Play validates current
-    // inputs before borrowing it; changed code requires project replacement.
     timing('project-inventory-start');
     const [scanned, workspace] = await Promise.all([
       scanProjectSources(facts, sourceRoots, {
@@ -2545,7 +2120,6 @@ export async function createViteConfig(
     const inventory = {
       declarations: new Map([...scanned.value.declarations].filter(([path]) => !ignorePath(path))),
     };
-    // Resource and workspace previews inspect assets; only Play and builds activate authored roots.
     const activatesProjectRoots = bootstrapRoot !== 'resource-bootstrap' && !workspacePreview;
     const materialPackages = [
       ...(await discoverMaterialPackages(inventory)),
@@ -2580,13 +2154,15 @@ export async function createViteConfig(
       outputVersions,
       cookers: [...builtinCookers, ...defaultCookers],
     });
-    // Plugin discovery reuses the validated Pack declarations from the material scan.
     timing('plugin-assets-start');
     preparation('plugin-programs');
     const sourceInventory =
       options.initialSources ??
       (await discoverPluginAssets(facts, scanned.value, sourceSnapshot, productCache));
-    await digestMaterialSources(sourceSnapshot, facts.root, projectRoots);
+    for (const path of await sourceSnapshot.observePaths(facts.root, () =>
+      listMaterialSourcePaths(projectRoots),
+    ))
+      await sourceSnapshot.digest(path);
     timing('plugin-assets');
     const projectTools = await readProjectToolContracts(facts.root, sourceInventory);
     timing('tool-projection');
@@ -2656,6 +2232,7 @@ export async function createViteConfig(
       }) => {
         const game = page.namespace === 'game';
         const main = game ? 'game-main.ts' : 'main.ts';
+        const bootstrapEntry = `${page.namespace ? 'game-' : ''}execution-bootstrap.ts`;
         return [
           writeFile(
             resolve(generated, game ? 'game.html' : 'index.html'),
@@ -2673,27 +2250,27 @@ export async function createViteConfig(
           ),
           writeFile(
             resolve(generated, main),
-            hostSource(
+            hostSource({
               facts,
               bootstrapRoot,
-              game ? undefined : canonicalKit?.guid,
-              page.binding,
-              rhiCapture,
-              serving,
-              page.assembly,
+              canonicalEnvironmentGuid: game ? undefined : canonicalKit?.guid,
+              binding: page.binding,
+              rhiCaptureEnabled: rhiCapture,
+              devMode: serving,
+              initialAssembly: page.assembly,
               ssrIdentity,
-              !game && serving && process.env.FORGEAX_PREVIEW_RHI_WINDOW === '1',
+              previewRhiWindow: !game && serving && process.env.FORGEAX_PREVIEW_RHI_WINDOW === '1',
               animation,
-              options.target,
+              target: options.target ?? 'browser',
               appOptions,
-              options.materialProfile,
+              materialProfile: options.materialProfile,
               staticPrograms,
-              page.namespace,
-              options.viewportDebugView === true,
-            ),
+              programNamespace: page.namespace,
+              viewportDebugView: options.viewportDebugView === true,
+            }),
           ),
           writeFile(
-            resolve(generated, executionBootstrapFilename(page.namespace)),
+            resolve(generated, bootstrapEntry),
             executionBootstrapSource(
               bootstrapRoot,
               page.assembly.sessionGeneration,
@@ -2717,7 +2294,15 @@ export async function createViteConfig(
         realGeneratedRoot,
       );
       await Promise.all([
-        ...(serving ? writePreviewBatchEntry(generated) : []),
+        ...(serving
+          ? [
+              writeFile(
+                resolve(generated, 'preview-batch.html'),
+                '<!doctype html><html><body><canvas></canvas><script type="module" src="./preview-batch.ts"></script></body></html>',
+              ),
+              writeFile(resolve(generated, 'preview-batch.ts'), previewBatchEntrySource()),
+            ]
+          : []),
         ...writePage({ assembly, binding: options.host }),
         ...(gameBinding
           ? writePage({ assembly: gameAssembly, binding: gameBinding, namespace: 'game' })
@@ -2745,8 +2330,6 @@ export async function createViteConfig(
         (file) => resolve(realProjectRoot, file),
       ),
     );
-    // Generated files already sit under Vite's root; re-adding them after its initial scan
-    // makes Chokidar report setup as edits and can restart the live host during Catalog loads.
     const projectWatchPaths = [
       ...new Set([...roots, ...sourceInventory.sourceInputs.keys(), ...projectInputPaths]),
     ].filter((path) => existsSync(path) && !isFilesystemPathWithin(generated, path));
@@ -2754,20 +2337,12 @@ export async function createViteConfig(
     const runtimeBinding = createStandaloneRuntimeAssetBinding(facts.id);
     let sessionClosed = false;
     let programDefinitions: Set<string> | undefined;
-    function getProgramDefinitions() {
-      programDefinitions ??= new Set([
-        ...[...sourceInventory.assets.values()].flatMap((record) => [
-          record.sourcePath,
-          record.module,
-        ]),
+    const getProgramDefinitions = () =>
+      (programDefinitions ??= new Set([
+        ...[...sourceInventory.assets.values()].flatMap((r) => [r.sourcePath, r.module]),
         ...cookerSession.watchFiles,
-        ...projectTools.flatMap((tool) => [
-          tool.moduleName,
-          ...(tool.executor ? [tool.executor] : []),
-        ]),
-      ]);
-      return programDefinitions;
-    }
+        ...projectTools.flatMap((t) => [t.moduleName, ...(t.executor ? [t.executor] : [])]),
+      ]));
     assertNoBuiltinImporterOverride(cookerSession.importers);
     let initialSourceSnapshot: typeof sourceSnapshot | undefined = sourceSnapshot;
     const sourceIdentityFor = (sourcePath: string) =>
@@ -2778,7 +2353,7 @@ export async function createViteConfig(
       onProgress:
         options.onPackProgress === undefined
           ? undefined
-          : (event) => {
+          : (event) =>
               options.onPackProgress?.(
                 event.kind === 'stage'
                   ? event
@@ -2789,8 +2364,7 @@ export async function createViteConfig(
                         sourcePath: sourceIdentityFor(event.source.sourcePath),
                       },
                     },
-              );
-            },
+              ),
       roots,
       enginePackageRoot: await localEnginePackageRoot(facts.root),
       takeInitialSourceSnapshot: () => {
@@ -2799,11 +2373,6 @@ export async function createViteConfig(
         return taken;
       },
       runtimeBinding,
-      // The catalog is consumed by project tools and editors, regardless of
-      // where this DevKit package or Vite's generated entry lives. Keep
-      // project assets rooted in the authored project and mounted libraries
-      // under their forge.json specifier; other external dependencies retain
-      // their physical identity and the Pack fallback policy.
       sourceIdentityFor,
       ...devPackReadinessOptions(facts),
       ddc: { ...ddc, buildCacheSeedRoot },
@@ -2833,51 +2402,35 @@ export async function createViteConfig(
           deferPreparation: true,
         })
       : undefined;
-    const prepareGame = gamePrograms
-      ? async () => {
-          await options.host?.backend.context.get('devkitBackend')?.assertCurrent();
-          await assertPluginSourceInputs(sourceInventory, facts.root);
-          const freshFacts = await readProjectFacts(facts.root);
-          if (!freshFacts.ok) throw freshFacts.error;
-          if (JSON.stringify(freshFacts.value) !== JSON.stringify(facts))
-            hostBindingError('project inputs changed; reopen the project before Play');
-          const strictScan = await scanProjectSources(facts, sourceRoots, {
-            sourceSnapshot: createScriptablePackSourceSnapshot({
-              metadataCache: options.scriptablePackMetadata,
-            }),
-          });
-          if (!strictScan.ok) throw strictScan.error;
-          await pack.ready();
-          const published = await programInputs.inventory();
-          const root = facts.roots.frontend
-            ? published.assets.get(facts.roots.frontend)
-            : undefined;
-          if (facts.roots.frontend && !root)
-            hostBindingError('game frontend root has no published definition');
-          const publication = root
-            ? pack.catalogSnapshot().find((row) => row.guid === root.definition.guid)?.publication
-            : undefined;
-          if (root && !publication)
-            hostBindingError('game frontend root has no publication evidence');
-          const assembly = createHostAssembly({
-            ...gameAssembly,
-            ...(root && publication
-              ? {
-                  root: pluginRootDescriptor({
-                    ...root.definition,
-                    evidence: pluginPublicationEvidence(
-                      runtimeBinding.scopeId,
-                      root.definition,
-                      publication,
-                    ),
-                  }),
-                }
-              : {}),
-          });
-          await gamePrograms.prepare();
-          return assembly;
-        }
-      : undefined;
+    const prepareGame = createPrepareGameAction({
+      gamePrograms,
+      host: options.host,
+      sourceInventory,
+      facts,
+      sourceRoots,
+      scriptablePackMetadata: options.scriptablePackMetadata,
+      pack,
+      inventory: programInputs.inventory,
+      scopeId: runtimeBinding.scopeId,
+      gameAssembly,
+    });
+    const createBridgePlugin = () =>
+      devKitHostBridge(options.host, async () => {
+        await pack.ready();
+        timing('pack-ready');
+        const published = await programInputs.inventory();
+        timing('published-plugin-inventory');
+        const root =
+          !activatesProjectRoots || !facts.roots.frontend
+            ? undefined
+            : published.assets.get(facts.roots.frontend);
+        if (facts.roots.frontend && activatesProjectRoots && !root)
+          throw new Error(`host root ${facts.roots.frontend} has no published definition`);
+        return createHostAssembly({
+          ...assembly,
+          ...(root ? { root: pluginRootDescriptor(root.definition) } : {}),
+        });
+      });
     const plugins: Plugin[] = [
       startupCacheHttp(),
       ...servesPlugin(serving, () => previewInputsPlugin(pack)),
@@ -2893,44 +2446,18 @@ export async function createViteConfig(
       executionBootstrapEntry(realGeneratedRoot),
       ...servesPlugin(serving, () => generatedHostOwnerPlugin(generated)),
       ...workspace.plugins(),
-
       ...(serving ? rhiDebugPlugins(facts.root) : []),
-      forgeaxShader({
-        ...projectShaderOptions(
-          facts,
-          materialPackages,
-          engineWorkspaceRoot,
-          !activatesProjectRoots,
-        ),
-        onProgress: (event: ShaderPreparationProgress) =>
-          options.onShaderProgress?.(
-            event.phase === 'inputs'
-              ? event
-              : { ...event, sourcePath: sourceIdentityFor(event.sourcePath) },
-          ),
-      }) as Plugin,
+      buildShaderPlugin(
+        facts,
+        materialPackages,
+        engineWorkspaceRoot,
+        !activatesProjectRoots,
+        sourceIdentityFor,
+        options.onShaderProgress,
+      ),
       pack,
       ...servesPlugin(serving, () => workspacePackCookPlugin(cookerSession.cookers)),
-      ...(serving
-        ? [
-            devKitHostBridge(options.host, async () => {
-              await pack.ready();
-              timing('pack-ready');
-              const inventory = await programInputs.inventory();
-              timing('published-plugin-inventory');
-              const root =
-                !activatesProjectRoots || !facts.roots.frontend
-                  ? undefined
-                  : inventory.assets.get(facts.roots.frontend);
-              if (facts.roots.frontend && activatesProjectRoots && !root)
-                throw new Error(`host root ${facts.roots.frontend} has no published definition`);
-              return createHostAssembly({
-                ...assembly,
-                ...(root ? { root: pluginRootDescriptor(root.definition) } : {}),
-              });
-            }),
-          ]
-        : []),
+      ...servesPlugin(serving, createBridgePlugin),
       pluginRuntimeProjection(facts.root, sourceInventory.sourceInputs),
       pluginProgramsBuild({
         ...programInputs,
@@ -2990,76 +2517,32 @@ export async function createViteConfig(
         async hotUpdate(context) {
           const environment = this.environment;
           if (environment.name !== 'client') return [];
-          // Vite presents slash-normalized paths; inventories use native paths.
-          const sourcePath = resolve(context.file);
-          const authoringSource = await notifyAuthoringSourceChange(
-            options.host,
+          const decision = await classifyProjectHotUpdate({
             context,
-            sourcePath,
-          );
-          if (sourcePath.startsWith(`${generated}${sep}`)) return [];
-          // Sibling Play files cannot invalidate this immutable frontend.
-          if (relative(facts.root, sourcePath).split(sep).includes('.forgeax')) return [];
-          const definitions = getProgramDefinitions();
-          const underRoot = roots.some((root) => sourcePath.startsWith(`${root}${sep}`));
-          // A captured asset declaration is publication data, not frontend program identity.
-          const assetSource =
-            underRoot &&
-            !definitions.has(sourcePath) &&
-            // Shader text is cooked asset content even when a source snapshot retains it.
-            isCookedAssetSource(sourcePath, inventory.declarations, sourceInventory.sourceInputs);
-          const capturedRevision =
-            assetSource || authoringSource
-              ? undefined
-              : sourceInventory.sourceInputs.get(sourcePath);
-          if (capturedRevision !== undefined) {
-            try {
-              const currentRevision = `sha256:${sha256(await readFile(context.file))}`;
-              // Dynamically adding an already-existing project root to Vite's watcher can emit
-              // initial change events. They are not edits and must not replace the live host.
-              if (currentRevision === capturedRevision) return [];
-            } catch (cause) {
-              if ((cause as NodeJS.ErrnoException).code !== 'ENOENT') throw cause;
-            }
-          }
-          const visited = new Set<import('vite').ModuleNode>();
-          const belongsToPlugin = (module: import('vite').ModuleNode): boolean => {
-            if (visited.has(module)) return false;
-            visited.add(module);
-            if (module.file && definitions.has(module.file)) return true;
-            return [...module.importers].some(belongsToPlugin);
-          };
-          const changedModules = context.server.moduleGraph.getModulesByFile(context.file);
-          const projectInput = projectInputPaths.has(sourcePath);
-          const sessionSource =
-            projectInput ||
-            (!assetSource && sourceInventory.sourceInputs.has(sourcePath)) ||
-            definitions.has(sourcePath) ||
-            [...(changedModules ?? [])].some(belongsToPlugin);
-          if (
-            options.host?.frontendModule &&
-            !authoringSource &&
-            !assetSource &&
-            (sessionSource || (changedModules?.size ?? 0) > 0)
-          )
-            hostBindingError(
-              `external frontend modules are immutable; source changed: ${sourcePath}; supply a new revision/binding and replace the page`,
-            );
-          if (!authoringSource && !sessionSource && !underRoot) return;
-          if (authoringSource || (!sessionSource && underRoot)) {
+            host: options.host,
+            generated,
+            projectRoot: facts.root,
+            roots,
+            projectInputPaths,
+            definitions: getProgramDefinitions(),
+            declarations: inventory.declarations,
+            sourceInputs: sourceInventory.sourceInputs,
+          });
+          if (decision.action === 'swallow') return [];
+          if (decision.action === 'pass-through') return;
+          if (decision.action === 'catalog-in-place') {
             void pack
-              .rebuildCatalogInPlace([sourcePath])
+              .rebuildCatalogInPlace([decision.sourcePath])
               .then((published) => {
-                if (!published) return;
-                try {
-                  options.host?.backend.context.get('engineWorkspaceCatalog')?.notePublished();
-                } catch {
-                  // A game host has no workspace catalog publisher.
-                }
+                if (published)
+                  try {
+                    options.host?.backend.context.get('engineWorkspaceCatalog')?.notePublished();
+                  } catch {}
               })
               .catch((cause) => {
-                const error = cause instanceof Error ? cause : new Error(String(cause));
-                context.server.config.logger.error(error.message);
+                context.server.config.logger.error(
+                  cause instanceof Error ? cause.message : String(cause),
+                );
               });
             return [];
           }
@@ -3073,96 +2556,24 @@ export async function createViteConfig(
           const next = owner.tail
             .catch(() => {})
             .then(async () => {
-              // Finish Vite's per-environment dispatch before replacing its environment objects.
-              await new Promise<void>((resolve) => setTimeout(resolve, 0));
+              await new Promise<void>((r) => setTimeout(r, 0));
               if (sessionClosed) return;
               const generation = owner.generation + 1;
-              const prepareReplacement = async (): Promise<InlineConfig | undefined> => {
-                const facts = await readProjectFacts(realProjectRoot);
-                if (!facts.ok) throw facts.error;
-                await options.host?.backend.context.get('devkitBackend')?.assertCurrent();
-                const validated = await discoverPluginAssets(facts.value);
-                const candidate = await createViteConfig(facts.value, 'build', base, {
-                  initialSources: validated,
-                  sessionGeneration: generation,
-                });
-                await viteBuild({ ...candidate, build: { ...candidate.build, write: false } });
-                if (sessionClosed) return undefined;
-                await assertPluginSourceInputs(validated, facts.value.root);
-                // Vite creates the replacement before closing this server, so it
-                // cannot share a stable root that this server still serves.
-                const { generatedRoot: _servedRoot, ...replacement } = options;
-                const config = await createViteConfig(facts.value, 'serve', base, {
-                  ...replacement,
-                  sessionGeneration: generation,
-                });
-                return adoptProjectConfig(config, async () => {
-                  if (sessionClosed)
-                    throw new Error('project session closed during candidate preparation');
-                  await assertPluginSourceInputs(validated, facts.value.root);
-                  return config;
-                });
-              };
-              let config: InlineConfig | undefined;
-              try {
-                config = await prepareReplacement();
-              } catch (cause) {
-                const error = commandError(cause, 'project-rebuild-failed');
-                const sourceCause = error.detail.cause;
-                if (
-                  error.code !== 'plugin-bootstrap-failed' ||
-                  sourceCause === null ||
-                  typeof sourceCause !== 'object' ||
-                  !('reason' in sourceCause) ||
-                  sourceCause.reason !== 'source changed during plugin compilation'
-                )
-                  throw cause;
-                // A watcher can coalesce the last save while this candidate is
-                // compiling. Reject its old snapshot, then prepare once from
-                // current source without requiring another filesystem event.
-                if (sessionClosed) return;
-                config = await prepareReplacement();
-              }
-              if (config === undefined) return;
+              const candidate = await prepareCandidateViteConfig(
+                realProjectRoot,
+                base,
+                options,
+                generation,
+                () => sessionClosed,
+              );
+              if (candidate === undefined) return;
               if (sessionClosed) {
-                await preparedProjectSession(config)?.disposeUnadopted();
+                await preparedProjectSession(candidate)?.disposeUnadopted();
                 return;
               }
-              const bridge = context.server.config.plugins.find(
-                (plugin) => plugin.name === 'forgeax:devkit-backend-host',
-              ) as (Plugin & { releaseForRestart(): Promise<void> }) | undefined;
               replacementStarted = true;
-              const replacement = config;
-              const server = context.server;
-              const targetRoot = resolve(replacement.root ?? realProjectRoot);
-              const adopted = () => resolve(server.config.root) === targetRoot;
-              await adoptProjectConfig(
-                replacement,
-                async () => {
-                  await bridge?.releaseForRestart();
-                  const inline = server.config.inlineConfig;
-                  const previous = { ...inline };
-                  Object.assign(inline, {
-                    ...replacement,
-                    server: { ...previous.server, ...replacement.server },
-                  });
-                  try {
-                    await server.restart();
-                    if (!adopted())
-                      throw new Error('project session replacement failed; start a fresh server');
-                  } finally {
-                    // Vite can reject a candidate and continue to use its previous server.
-                    if (!adopted()) {
-                      for (const key of Object.keys(replacement))
-                        if (!Object.hasOwn(previous, key)) Reflect.deleteProperty(inline, key);
-                      Object.assign(inline, previous);
-                    }
-                  }
-                },
-                adopted,
-              );
+              await applyServerReplacement(context.server, candidate, realProjectRoot);
               owner.generation = generation;
-              // Vite's websocket reconnection reloads the page after restart.
             });
           owner.tail = next;
           void next.catch((cause) => {
@@ -3194,10 +2605,7 @@ export async function createViteConfig(
         ? { environments: { client: { keepProcessEnv: true } } }
         : {}),
       plugins,
-      worker: {
-        // Vite builds each nested Worker with a separate plugin graph and conditions.
-        plugins: workspace.plugins,
-      },
+      worker: { plugins: workspace.plugins },
       resolve: viteResolveOptions(platformBuild.kind !== 'browser', frontendAlias, consumerAliases),
       server: viteServerOptions(
         options.server,
@@ -3214,7 +2622,7 @@ export async function createViteConfig(
       ),
     };
   } catch (cause) {
-    return await failProjectPreparation(cause, disposePreparation, serving, generated);
+    return failProjectPreparation(cause, disposePreparation, serving, generated);
   }
 }
 
@@ -3223,14 +2631,15 @@ function usesLocalEngineBootstrap(native: boolean, appOptions: DevKitAppOptions 
 }
 
 function nativeProgramSource(native: boolean, appOptions: DevKitAppOptions, namespace?: string) {
-  const entry = executionBootstrapFilename(namespace);
+  const entry = `${namespace ? 'game-' : ''}execution-bootstrap.ts`;
   const bootstrapUrl = `new URL('./${entry}', import.meta.url)`;
-  const localOnly = usesLocalEngineBootstrap(native, appOptions);
   const flags = 'isolateVfxViewGraph, vfxInstanceArenas, vfxNativePlanning, vfxRetainedResources';
   if (native)
     return {
       importMember: '',
-      bootstrapUrl: localOnly ? 'new URL(import.meta.url)' : bootstrapUrl,
+      bootstrapUrl: usesLocalEngineBootstrap(native, appOptions)
+        ? 'new URL(import.meta.url)'
+        : bootstrapUrl,
       importBootstrap: `import localExecutionBootstrap from './${entry.slice(0, -3)}';`,
       bootstrapOption: 'localBootstrap: localExecutionBootstrap,',
       bootstrapData: `{ ${flags} }`,
@@ -3243,12 +2652,7 @@ function nativeProgramSource(native: boolean, appOptions: DevKitAppOptions, name
     bootstrapData: `{ programDeliveryChannel, ${flags} }`,
   };
 }
-function projectProgramDelivery(
-  requested: 'native' | undefined,
-  wechat: boolean,
-): 'browser' | 'native' {
-  return requested ?? (wechat ? 'native' : 'browser');
-}
+
 function nativeProgramDelivery(options: {
   readonly programDelivery?: 'native';
   readonly target?: BuildOptions['target'];
@@ -3258,14 +2662,6 @@ function nativeProgramDelivery(options: {
     options.target === 'tauri' ||
     options.target === 'native'
   );
-}
-
-function isCookedAssetSource(
-  path: string,
-  declarations: ReadonlyMap<string, unknown>,
-  inputs: ReadonlyMap<string, unknown>,
-): boolean {
-  return path.endsWith('.wgsl') || declarations.has(path) || !inputs.has(path);
 }
 
 type PlatformBuild =
@@ -3313,7 +2709,6 @@ function viteBuildOptions(
   localBootstrap = false,
 ): NonNullable<InlineConfig['build']> {
   const wechat = platform.kind === 'wechat';
-  // The Node desktop route and the Player emit the same ES module layout; only Node keeps builtins.
   const desktop = platform.kind === 'native' || platform.kind === 'player';
   return {
     target: wechat ? 'chrome70' : 'esnext',

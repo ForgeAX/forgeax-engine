@@ -1,0 +1,2005 @@
+{
+  "schema": "forgeax-modeling-perf-tiers/1",
+  "note": "Times are machine- and load-dependent; the gate compares the p90 of gateClock with the absolute tier budget, not with these numbers.",
+  "gateClock": "thread-cpu",
+  "calibrationMs": 39.7,
+  "host": {
+    "cpu": "AMD EPYC 9K65 192-Core Processor",
+    "cores": 32,
+    "node": "v24.22.0",
+    "loadAverage": 13.2
+  },
+  "cases": [
+    {
+      "name": "box",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 0.34,
+      "p90Ms": 0.68,
+      "cpuMedianMs": 0,
+      "cpuP90Ms": 2.92,
+      "finishMedianMs": 0.23,
+      "faces": 6,
+      "triangles": 12,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.05
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.04
+        }
+      ]
+    },
+    {
+      "name": "box inset extrude",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 0.68,
+      "p90Ms": 0.88,
+      "cpuMedianMs": 0,
+      "cpuP90Ms": 4,
+      "finishMedianMs": 0.31,
+      "faces": 14,
+      "triangles": 28,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.04
+        },
+        {
+          "op": "inset",
+          "medianMs": 0.1
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.04
+        }
+      ]
+    },
+    {
+      "name": "box 8x8x8 twist",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 7.37,
+      "p90Ms": 9.59,
+      "cpuMedianMs": 7.99,
+      "cpuP90Ms": 9.4,
+      "finishMedianMs": 3.53,
+      "faces": 384,
+      "triangles": 768,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.45
+        },
+        {
+          "op": "twist",
+          "medianMs": 2.94
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.42
+        }
+      ]
+    },
+    {
+      "name": "box 2x16x2 bend",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 2.75,
+      "p90Ms": 4,
+      "cpuMedianMs": 4,
+      "cpuP90Ms": 4,
+      "finishMedianMs": 0.98,
+      "faces": 136,
+      "triangles": 272,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.2
+        },
+        {
+          "op": "bend",
+          "medianMs": 0.99
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.11
+        }
+      ]
+    },
+    {
+      "name": "cylinder 32 bevel top",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 8.23,
+      "p90Ms": 9.81,
+      "cpuMedianMs": 8,
+      "cpuP90Ms": 11.86,
+      "finishMedianMs": 1.18,
+      "faces": 98,
+      "triangles": 252,
+      "ops": [
+        {
+          "op": "cylinder",
+          "medianMs": 0.24
+        },
+        {
+          "op": "bevel",
+          "medianMs": 6.37
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.17
+        }
+      ]
+    },
+    {
+      "name": "box minus cylinder 24",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 7.27,
+      "p90Ms": 8.57,
+      "cpuMedianMs": 8,
+      "cpuP90Ms": 8,
+      "finishMedianMs": 0.79,
+      "faces": 32,
+      "triangles": 120,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.05
+        },
+        {
+          "op": "difference",
+          "medianMs": 6.11
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.07
+        }
+      ]
+    },
+    {
+      "name": "box 4x4x4 subdivide 1",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 6.99,
+      "p90Ms": 8.43,
+      "cpuMedianMs": 7.99,
+      "cpuP90Ms": 8.29,
+      "finishMedianMs": 2.22,
+      "faces": 384,
+      "triangles": 768,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.15
+        },
+        {
+          "op": "subdivide",
+          "medianMs": 4.28
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.24
+        }
+      ]
+    },
+    {
+      "name": "sweep circle 12 along path",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 1.99,
+      "p90Ms": 2.92,
+      "cpuMedianMs": 2.88,
+      "cpuP90Ms": 4,
+      "finishMedianMs": 1.24,
+      "faces": 194,
+      "triangles": 404,
+      "ops": [
+        {
+          "op": "sweep",
+          "medianMs": 0.56
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.13
+        }
+      ]
+    },
+    {
+      "name": "array radial 12",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 1.28,
+      "p90Ms": 1.73,
+      "cpuMedianMs": 0,
+      "cpuP90Ms": 4,
+      "finishMedianMs": 0.83,
+      "faces": 120,
+      "triangles": 240,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.03
+        },
+        {
+          "op": "inset",
+          "medianMs": 0.06
+        },
+        {
+          "op": "array",
+          "medianMs": 0.23
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.08
+        }
+      ]
+    },
+    {
+      "name": "revolve 48",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 2.19,
+      "p90Ms": 2.65,
+      "cpuMedianMs": 3.61,
+      "cpuP90Ms": 4,
+      "finishMedianMs": 1.63,
+      "faces": 242,
+      "triangles": 572,
+      "ops": [
+        {
+          "op": "revolve",
+          "medianMs": 0.39
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.16
+        }
+      ]
+    },
+    {
+      "name": "recipe hinge",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 67.27,
+      "p90Ms": 92.29,
+      "cpuMedianMs": 67.21,
+      "cpuP90Ms": 87.36,
+      "finishMedianMs": 7.63,
+      "faces": 810,
+      "triangles": 1932,
+      "ops": [
+        {
+          "op": "append",
+          "medianMs": 0.34
+        },
+        {
+          "op": "append",
+          "medianMs": 0.34
+        },
+        {
+          "op": "revolve",
+          "medianMs": 0.19
+        },
+        {
+          "op": "revolve",
+          "medianMs": 0.16
+        },
+        {
+          "op": "revolve",
+          "medianMs": 0.17
+        },
+        {
+          "op": "revolve",
+          "medianMs": 0.19
+        },
+        {
+          "op": "revolve",
+          "medianMs": 0.18
+        },
+        {
+          "op": "revolve",
+          "medianMs": 0.25
+        },
+        {
+          "op": "tag",
+          "medianMs": 0.45
+        },
+        {
+          "op": "assign",
+          "medianMs": 0.12
+        },
+        {
+          "op": "assign",
+          "medianMs": 0.2
+        },
+        {
+          "op": "markSharp",
+          "medianMs": 0.68
+        },
+        {
+          "op": "tag",
+          "medianMs": 0.13
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.48
+        }
+      ]
+    },
+    {
+      "name": "recipe gear 12",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 41.91,
+      "p90Ms": 45.15,
+      "cpuMedianMs": 39.84,
+      "cpuP90Ms": 44.22,
+      "finishMedianMs": 5.35,
+      "faces": 724,
+      "triangles": 1696,
+      "ops": [
+        {
+          "op": "extrudePolygon",
+          "medianMs": 1.63
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.31
+        },
+        {
+          "op": "bevel",
+          "medianMs": 24.81
+        },
+        {
+          "op": "bevel",
+          "medianMs": 6.84
+        },
+        {
+          "op": "assign",
+          "medianMs": 0.15
+        },
+        {
+          "op": "markSharp",
+          "medianMs": 0.55
+        },
+        {
+          "op": "tag",
+          "medianMs": 0.13
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.36
+        }
+      ]
+    },
+    {
+      "name": "recipe coil spring",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 21.14,
+      "p90Ms": 22.16,
+      "cpuMedianMs": 19.91,
+      "cpuP90Ms": 23.92,
+      "finishMedianMs": 4.21,
+      "faces": 642,
+      "triangles": 1292,
+      "ops": [
+        {
+          "op": "polygon",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.01
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.01
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.01
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.03
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.01
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.01
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.01
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.03
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.03
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.05
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.04
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.05
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.02
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.05
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.05
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.05
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.05
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.06
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.03
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.07
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.07
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.04
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.08
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.1
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.09
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.1
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.1
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.06
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.1
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.1
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.06
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.1
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.06
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.05
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.1
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.06
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.06
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.1
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.06
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.06
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.11
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.06
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.06
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.12
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.12
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.12
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.12
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.12
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.12
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.07
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "extrude",
+          "medianMs": 0.13
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "translate",
+          "medianMs": 0.08
+        },
+        {
+          "op": "fillHoles",
+          "medianMs": 0.17
+        },
+        {
+          "op": "assign",
+          "medianMs": 0.09
+        },
+        {
+          "op": "markSharp",
+          "medianMs": 0.38
+        },
+        {
+          "op": "tag",
+          "medianMs": 0.09
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.3
+        }
+      ]
+    },
+    {
+      "name": "shrinkwrap skirt rim onto body 48x24",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 21.36,
+      "p90Ms": 22.23,
+      "cpuMedianMs": 19.96,
+      "cpuP90Ms": 23.92,
+      "finishMedianMs": 8.82,
+      "faces": 1536,
+      "triangles": 2976,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 1.27
+        },
+        {
+          "op": "cylinder",
+          "medianMs": 0.55
+        },
+        {
+          "op": "shrinkwrap",
+          "medianMs": 9.49
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.74
+        }
+      ]
+    },
+    {
+      "name": "layer band of body 48x24",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 48.79,
+      "p90Ms": 58.28,
+      "cpuMedianMs": 47.75,
+      "cpuP90Ms": 59.2,
+      "finishMedianMs": 12.41,
+      "faces": 1920,
+      "triangles": 3744,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 1.38
+        },
+        {
+          "op": "layer",
+          "medianMs": 34.35
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.93
+        }
+      ]
+    },
+    {
+      "name": "soft translate sphere 48x24 connected symmetric",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 11.25,
+      "p90Ms": 13.57,
+      "cpuMedianMs": 12,
+      "cpuP90Ms": 15.84,
+      "finishMedianMs": 6.6,
+      "faces": 1152,
+      "triangles": 2208,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 1.26
+        },
+        {
+          "op": "translate",
+          "medianMs": 2.36
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.59
+        }
+      ]
+    },
+    {
+      "name": "knife project aperture on panel 16x16",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 11.03,
+      "p90Ms": 12.37,
+      "cpuMedianMs": 11.93,
+      "cpuP90Ms": 13.16,
+      "finishMedianMs": 2.79,
+      "faces": 400,
+      "triangles": 836,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.48
+        },
+        {
+          "op": "knife",
+          "medianMs": 7.12
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.27
+        }
+      ]
+    },
+    {
+      "name": "extrude clump along path from sphere region",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 13.01,
+      "p90Ms": 20.29,
+      "cpuMedianMs": 12,
+      "cpuP90Ms": 19.64,
+      "finishMedianMs": 7.28,
+      "faces": 896,
+      "triangles": 1728,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 0.8
+        },
+        {
+          "op": "extrude",
+          "medianMs": 4.58
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.68
+        }
+      ]
+    },
+    {
+      "name": "spherize head cage 8x8x8",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 4.63,
+      "p90Ms": 5.54,
+      "cpuMedianMs": 4,
+      "cpuP90Ms": 7.98,
+      "finishMedianMs": 2.18,
+      "faces": 384,
+      "triangles": 768,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.4
+        },
+        {
+          "op": "spherize",
+          "medianMs": 1.75
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.2
+        }
+      ]
+    },
+    {
+      "name": "strands 48 clumps on a 2.1k-face scalp cap (F2 G4 hair part)",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 43.76,
+      "p90Ms": 52.52,
+      "cpuMedianMs": 43.36,
+      "cpuP90Ms": 50.92,
+      "finishMedianMs": 17.1,
+      "faces": 2673,
+      "triangles": 5246,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 5.07
+        },
+        {
+          "op": "delete",
+          "medianMs": 2.38
+        },
+        {
+          "op": "strands",
+          "medianMs": 17.37
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 1.53
+        }
+      ]
+    },
+    {
+      "name": "strands 24 clumps on a scalp 32x16",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 12.66,
+      "p90Ms": 13.93,
+      "cpuMedianMs": 11.94,
+      "cpuP90Ms": 16,
+      "finishMedianMs": 4.9,
+      "faces": 797,
+      "triangles": 1530,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 0.57
+        },
+        {
+          "op": "strands",
+          "medianMs": 6.47
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.43
+        }
+      ]
+    },
+    {
+      "name": "layer conform band of body 64x32 (F2 size)",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 32.49,
+      "p90Ms": 33.51,
+      "cpuMedianMs": 31.76,
+      "cpuP90Ms": 35.69,
+      "finishMedianMs": 15.89,
+      "faces": 2752,
+      "triangles": 5376,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 1.97
+        },
+        {
+          "op": "layer",
+          "medianMs": 13.08
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 1.38
+        }
+      ]
+    },
+    {
+      "name": "knife project aperture on hull 64x32 (F1 size)",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 39.87,
+      "p90Ms": 52.32,
+      "cpuMedianMs": 39.66,
+      "cpuP90Ms": 51.85,
+      "finishMedianMs": 12.51,
+      "faces": 2076,
+      "triangles": 4064,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 2.03
+        },
+        {
+          "op": "knife",
+          "medianMs": 23.98
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 1.07
+        }
+      ]
+    },
+    {
+      "name": "shell with a return flange on every edge of a creased 12x12 panel",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 37.64,
+      "p90Ms": 38.74,
+      "cpuMedianMs": 37.19,
+      "cpuP90Ms": 39.88,
+      "finishMedianMs": 3.19,
+      "faces": 512,
+      "triangles": 1024,
+      "ops": [
+        {
+          "op": "plane",
+          "medianMs": 0.2
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.13
+        },
+        {
+          "op": "shell",
+          "medianMs": 33.59
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.3
+        }
+      ]
+    },
+    {
+      "name": "shell with a return flange on every edge of a creased 32x32 panel",
+      "tier": "offline",
+      "budgetMs": 7500,
+      "runs": 3,
+      "medianMs": 235.11,
+      "p90Ms": 241.37,
+      "cpuMedianMs": 236.18,
+      "cpuP90Ms": 240.66,
+      "finishMedianMs": 16.42,
+      "faces": 2672,
+      "triangles": 5344,
+      "ops": [
+        {
+          "op": "plane",
+          "medianMs": 0.88
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.68
+        },
+        {
+          "op": "shell",
+          "medianMs": 215.25
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 1.33
+        }
+      ]
+    },
+    {
+      "name": "boolean spike plate-holes",
+      "tier": "offline",
+      "budgetMs": 7500,
+      "runs": 3,
+      "medianMs": 112.56,
+      "p90Ms": 124.92,
+      "cpuMedianMs": 108.62,
+      "cpuP90Ms": 125.94,
+      "finishMedianMs": 6.88,
+      "faces": 414,
+      "triangles": 1724,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.08
+        },
+        {
+          "op": "difference",
+          "medianMs": 103.08
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.42
+        }
+      ]
+    },
+    {
+      "name": "boolean spike radial",
+      "tier": "offline",
+      "budgetMs": 7500,
+      "runs": 3,
+      "medianMs": 73.3,
+      "p90Ms": 74.63,
+      "cpuMedianMs": 71.46,
+      "cpuP90Ms": 75.4,
+      "finishMedianMs": 2.42,
+      "faces": 240,
+      "triangles": 612,
+      "ops": [
+        {
+          "op": "revolve",
+          "medianMs": 0.37
+        },
+        {
+          "op": "difference",
+          "medianMs": 31.39
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.29
+        }
+      ]
+    },
+    {
+      "name": "boolean spike radial-windows",
+      "tier": "offline",
+      "budgetMs": 7500,
+      "runs": 3,
+      "medianMs": 368,
+      "p90Ms": 391.96,
+      "cpuMedianMs": 363.56,
+      "cpuP90Ms": 386.44,
+      "finishMedianMs": 10.31,
+      "faces": 758,
+      "triangles": 2540,
+      "ops": [
+        {
+          "op": "revolve",
+          "medianMs": 0.75
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.45
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.37
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.36
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.35
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.34
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.36
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.33
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.33
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.35
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.38
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.33
+        },
+        {
+          "op": "cleanup.planar",
+          "medianMs": 0.32
+        },
+        {
+          "op": "difference",
+          "medianMs": 165.1
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.74
+        }
+      ]
+    },
+    {
+      "name": "voxel union sphere box",
+      "tier": "offline",
+      "budgetMs": 7500,
+      "runs": 3,
+      "medianMs": 345.15,
+      "p90Ms": 399.73,
+      "cpuMedianMs": 341.72,
+      "cpuP90Ms": 397.02,
+      "finishMedianMs": 27.31,
+      "faces": 4523,
+      "triangles": 8988,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.1
+        },
+        {
+          "op": "sphere",
+          "medianMs": 0.5
+        },
+        {
+          "op": "voxel.union",
+          "medianMs": 315.5
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 2.33
+        }
+      ]
+    },
+    {
+      "name": "remesh sphere",
+      "tier": "offline",
+      "budgetMs": 7500,
+      "runs": 3,
+      "medianMs": 255.75,
+      "p90Ms": 316.14,
+      "cpuMedianMs": 254.04,
+      "cpuP90Ms": 312.52,
+      "finishMedianMs": 8.57,
+      "faces": 2904,
+      "triangles": 2904,
+      "ops": [
+        {
+          "op": "sphere",
+          "medianMs": 2.16
+        },
+        {
+          "op": "remesh",
+          "medianMs": 243.76
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 1.2
+        }
+      ]
+    },
+    {
+      "name": "uv.auto subdivided box",
+      "tier": "offline",
+      "budgetMs": 7500,
+      "runs": 3,
+      "medianMs": 292.88,
+      "p90Ms": 349.34,
+      "cpuMedianMs": 288.72,
+      "cpuP90Ms": 344.42,
+      "finishMedianMs": 9.9,
+      "faces": 1728,
+      "triangles": 3456,
+      "ops": [
+        {
+          "op": "box",
+          "medianMs": 0.26
+        },
+        {
+          "op": "subdivide",
+          "medianMs": 16.95
+        },
+        {
+          "op": "uv.auto",
+          "medianMs": 261.19
+        }
+      ]
+    },
+    {
+      "name": "surface hood and fender with a 4 mm G2 blend, isoparm export",
+      "tier": "offline",
+      "budgetMs": 7500,
+      "runs": 3,
+      "medianMs": 339.54,
+      "p90Ms": 381.62,
+      "cpuMedianMs": 339.38,
+      "cpuP90Ms": 378.82,
+      "finishMedianMs": 3.48,
+      "faces": 348,
+      "triangles": 688,
+      "ops": [
+        {
+          "op": "surface",
+          "medianMs": 335.39
+        }
+      ]
+    },
+    {
+      "name": "support loops along a crease of a 16x16 panel, subdivide 1",
+      "tier": "runtime",
+      "budgetMs": 100,
+      "runs": 20,
+      "medianMs": 22.5,
+      "p90Ms": 23.49,
+      "cpuMedianMs": 23.79,
+      "cpuP90Ms": 24.6,
+      "finishMedianMs": 6.95,
+      "faces": 1280,
+      "triangles": 2560,
+      "ops": [
+        {
+          "op": "plane",
+          "medianMs": 0.31
+        },
+        {
+          "op": "rotate",
+          "medianMs": 0.17
+        },
+        {
+          "op": "supportLoops",
+          "medianMs": 0.51
+        },
+        {
+          "op": "subdivide",
+          "medianMs": 13.62
+        },
+        {
+          "op": "uv.project",
+          "medianMs": 0.6
+        }
+      ]
+    }
+  ]
+}

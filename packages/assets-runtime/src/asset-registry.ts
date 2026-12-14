@@ -7,7 +7,6 @@ import {
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import type { RuntimePackEnvelope } from '@forgeax/engine-pack/runtime';
 import { copyPackData } from '@forgeax/engine-pack/runtime';
-import { err, ok, type Result, type RhiError } from '@forgeax/engine-rhi';
 import { compileKeyedSceneAsset, worldSetSceneAssetResolver } from '@forgeax/engine-scene';
 import { MaterialArtifactRegistry, ShaderError, ShaderRegistry } from '@forgeax/engine-shader';
 import type { PackageFetcher } from '@forgeax/engine-types';
@@ -27,6 +26,7 @@ import {
   beginLoadWork,
   type CatalogEntry,
   type EngineMetrics,
+  err,
   type ImageError,
   type ImportTransport,
   type InspectEntry,
@@ -41,9 +41,11 @@ import {
   type MaterialTable,
   type MaterialValue,
   materialGuidText,
+  ok,
   type ParticleEffectAsset,
   type ParticleEffectInput,
   projectAssetEvidence,
+  type Result,
   type RuntimeAssetBinding,
   type SceneAsset,
   type TranscodeCaps,
@@ -51,6 +53,7 @@ import {
   validateMaterialValues,
   validateTextureGenerator,
 } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { defineAssetKind } from './asset-kind';
 // Sibling helpers are re-exported where runtime-local consumers still import from ./asset-registry.
 import { type CatalogListener, type CatalogSource, createCatalogSource } from './catalog-source.js';
@@ -94,7 +97,11 @@ import {
   projectMaterialTemplate,
   runtimeMaterialProgramProjection,
 } from './material/runtime-shader.js';
-import { copyPreparedAsset, prepareAssetPayload } from './prepare-payload.js';
+import {
+  copyPreparedAsset,
+  ownerValidatesPayload,
+  prepareAssetPayload,
+} from './prepare-payload.js';
 import { readArtifact } from './registry/artifact-io.js';
 import type { CatalogReplicaSnapshot } from './registry/catalog-state.js';
 import {
@@ -367,23 +374,39 @@ export class AssetRegistry implements AssetReferenceOwner {
     return this.#runtime.identity;
   }
 
+  /**
+   * An edit replaces a committed Scene's top-level fields and never rewrites them
+   * in place. Instantiation therefore reads those fields where they are, and the
+   * instance keeps this small record of them as the values it restores overrides to.
+   */
+  readonly #lendScene = (handle: AssetHandle<'scene'>): Result<SceneAsset, AssetError> => {
+    const valid = this.#runtime.validate(handle, 'scene');
+    if (!valid.ok) return valid;
+    const committed = this.#runtime.borrow<SceneAsset>(handle);
+    return committed.ok ? ok({ ...committed.value }) : committed;
+  };
+
   attach(scope: object): Result<void, AssetError> {
     const attached = this.#runtime.attach(scope);
     if (!attached.ok) return attached;
     if (scope instanceof World && this.#world !== scope) {
       this.#world = scope;
-      worldSetSceneAssetResolver(scope, (source) => {
-        const handle =
-          typeof source === 'number' ? source : this.#runtimeByGuid.get(source.toLowerCase());
-        if (handle === undefined)
-          return assetErr(
-            'asset-not-found',
-            `loaded Scene source ${source}`,
-            'load the Scene and its dependencies before instantiating it',
-          );
-        const valid = this.validate(handle, 'scene');
-        return valid.ok ? ok(handle as AssetHandle<'scene'>) : valid;
-      });
+      worldSetSceneAssetResolver(
+        scope,
+        (source) => {
+          const handle =
+            typeof source === 'number' ? source : this.#runtimeByGuid.get(source.toLowerCase());
+          if (handle === undefined)
+            return assetErr(
+              'asset-not-found',
+              `loaded Scene source ${source}`,
+              'load the Scene and its dependencies before instantiating it',
+            );
+          const valid = this.validate(handle, 'scene');
+          return valid.ok ? ok(handle as AssetHandle<'scene'>) : valid;
+        },
+        this.#lendScene,
+      );
     }
     return attached;
   }
@@ -497,6 +520,16 @@ export class AssetRegistry implements AssetReferenceOwner {
     if (handle === undefined) return assetErr(code, expected, hint);
     const valid = reader.validate(handle, kind);
     return valid.ok ? ok(handle as AssetHandle<K>) : valid;
+  }
+
+  /** Runtime preparation of a payload, after its owner's decoder validated it where one must. */
+  private prepareRuntimePayload(
+    input: Asset,
+    source: (guid: string) => Asset | undefined,
+  ): Result<Asset, AssetError | MaterialError> {
+    if (!ownerValidatesPayload(input.kind)) return prepareRuntimeAsset(input, source);
+    const valid = this.#decoders.validate(input.kind, input);
+    return valid.ok ? prepareRuntimeAsset(valid.value as Asset, source) : valid;
   }
 
   private prepareWithDecoder(
@@ -663,7 +696,7 @@ export class AssetRegistry implements AssetReferenceOwner {
     { readonly value: Asset; readonly dependencies?: readonly number[] },
     AssetError | MaterialError
   > {
-    const prepared = prepareRuntimeAsset(owned, options.sourceContent);
+    const prepared = this.prepareRuntimePayload(owned, options.sourceContent);
     if (!prepared.ok) return prepared;
     const asset = prepared.value;
     if (asset.kind === 'terrain')
@@ -885,7 +918,12 @@ export class AssetRegistry implements AssetReferenceOwner {
     projection: MaterialRenderProjection | undefined,
   ): Result<void, AssetError | MaterialError> {
     try {
-      assertMaterialStaticSelection(material.staticSwitches, projection, '<runtime-material>');
+      assertMaterialStaticSelection(
+        material.staticSwitches,
+        projection,
+        '<runtime-material>',
+        material,
+      );
       assertMaterialCookedParameters(material.parameters, projection);
       return ok(undefined);
     } catch (cause) {
@@ -1178,7 +1216,7 @@ export class AssetRegistry implements AssetReferenceOwner {
       if (!mesh.ok) return mesh;
       update = mesh.value as Record<string, unknown>;
     }
-    const prepared = prepareRuntimeAsset({ ...current, ...update } as Asset, (guid) =>
+    const prepared = this.prepareRuntimePayload({ ...current, ...update } as Asset, (guid) =>
       this.preparedSource(guid),
     );
     return prepared.ok ? ok({ asset: prepared.value, patch: update }) : prepared;
@@ -3436,7 +3474,7 @@ export class AssetRegistry implements AssetReferenceOwner {
   /** Runtime content owns its accepted program projection; no source traversal occurs here. */
   getMaterialProjectionForPayload(material: MaterialAsset): MaterialRenderProjection | undefined {
     const projection = this.materialPayloadProjections.get(material);
-    assertMaterialStaticSelection(material.staticSwitches, projection);
+    assertMaterialStaticSelection(material.staticSwitches, projection, undefined, material);
     return projection;
   }
 
@@ -3484,7 +3522,7 @@ export class AssetRegistry implements AssetReferenceOwner {
       current = parent?.kind === 'material' ? parent : undefined;
     }
     for (const content of visited)
-      assertMaterialStaticSelection(content.staticSwitches, projection);
+      assertMaterialStaticSelection(content.staticSwitches, projection, undefined, content);
     return projection;
   }
 
@@ -3741,6 +3779,7 @@ function requiresOwnerPreparation(kind: string): boolean {
     kind === 'render-pipeline' ||
     kind === 'plugin' ||
     kind === 'navigation-mesh' ||
+    kind === 'world' ||
     !isBuiltinAssetKind(kind)
   );
 }

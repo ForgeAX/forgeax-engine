@@ -13,7 +13,7 @@ import {
   type V8HostGlobals,
 } from '../index.js';
 import { createNodeHostSpi } from '../node-host-spi.js';
-import { createNativeV8ZeroNodePlugin } from '../vite.js';
+import { createNativeV8ZeroNodePlugin, DEFAULT_ZERO_WASM_STUBS } from '../vite.js';
 import {
   createNativeIndexedDB,
   createNativeOpfsStorage,
@@ -152,6 +152,13 @@ describe('@forgeax/engine-platform-native Phase 1b contracts', () => {
         },
         ioDeleteData: (p: string) => store.delete(`data:${p}`),
         ioListDataJson: () => '[]',
+        physicsCreateWorld: () => 1n,
+        physicsDisposeWorld: () => {},
+        physicsExecBatchFxp1: () => new Uint8Array(0),
+        physicsQueryFxp1: () => new Uint8Array(0),
+        physicsSnapshot: () => new Uint8Array(0),
+        physicsRestore: () => true,
+        physicsCapabilitiesJson: () => '{}',
         ioGzipCompress: (b: Uint8Array) => new Uint8Array(gzipSync(b)),
         ioGzipDecompress: (b: Uint8Array) => new Uint8Array(gunzipSync(b)),
       },
@@ -291,5 +298,35 @@ describe('@forgeax/engine-platform-native Phase 1b contracts', () => {
     expect(plugin.resolveId?.call(ctx, 'meshoptimizer/meshopt_decoder.mjs')).toBe(expected);
     expect(plugin.resolveId?.call(ctx, 'meshoptimizer/meshopt_decoder.module.js')).toBe(expected);
     expect(plugin.resolveId?.call(ctx, 'meshoptimizer/simplifier')).toBeNull();
+  });
+
+  it('stubs Rapier 3D and 2D WASM loader modules in DEFAULT_ZERO_WASM_STUBS for Zero-WASM V8 Host bundles', () => {
+    const fakeEngineRoot = join(tmpdir(), 'forgeax-engine-root');
+    const plugin = createNativeV8ZeroNodePlugin({ engineRoot: fakeEngineRoot });
+    const ctx = {
+      error(msg: string): never {
+        throw new Error(msg);
+      },
+      emitFile(): string {
+        return '';
+      },
+    };
+    for (const stub of [
+      '../pkg/rapier-native.mjs',
+      '../pkg/rapier.mjs',
+      '../pkg/rapier-simd.mjs',
+    ]) {
+      expect(DEFAULT_ZERO_WASM_STUBS).toContain(stub);
+      const resolved = plugin.resolveId?.call(ctx, stub);
+      expect(resolved).toBe(`\0zero-wasm-stub:${stub}`);
+      const loaded = plugin.load?.(resolved as string);
+      expect(loaded).toContain('WASM fallback disabled in Zero-Node V8 Host');
+    }
+    expect(plugin.resolveId?.call(ctx, '@forgeax/engine-physics-rapier3d/wasm-runtime')).toBe(
+      join(fakeEngineRoot, 'packages/physics-rapier3d/dist/native.mjs'),
+    );
+    expect(plugin.resolveId?.call(ctx, '@forgeax/engine-physics-rapier2d/wasm-runtime')).toBe(
+      join(fakeEngineRoot, 'packages/physics-rapier2d/dist/native.mjs'),
+    );
   });
 });

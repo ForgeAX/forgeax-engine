@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "feat-20260616 M7 state-machine demo -- defineState + setNextState + getState keyboard-driven level switch.",
+  "description": "Keyboard-driven Level activation, visual exchange, and a persistent player.",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
@@ -26,7 +26,7 @@
         "@forgeax/engine-assets-runtime",
         "@forgeax/engine-ecs",
         "@forgeax/engine-runtime",
-        "@forgeax/engine-state"
+        "@forgeax/engine-app"
       ],
       "risks": [
         "baseline",
@@ -55,7 +55,7 @@
         "stdoutIncludes": [
           "[smoke] GATE 2 PASS: playerCount === 1, player survived cross-state",
           "[smoke] GATE 4/5 PASS: falsification check",
-          "[smoke] M29 PASS: partial commit, later-token abort, fresh-World recovery, exact-once callback, cleanup",
+          "[smoke] recovered the same rendered scene after leaving and returning",
           "[smoke] PASS - all gates GREEN: 10 switches perf OK"
         ]
       }
@@ -88,18 +88,20 @@
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
-    "@forgeax/engine-state": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
-    "@forgeax/engine-geometry": "workspace:*"
+    "@forgeax/engine-geometry": "workspace:*",
+    "@forgeax/apps-shared": "workspace:*"
   },
   "devDependencies": {
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*",
-    "@webgpu/types": "^0.1.74"
+    "@webgpu/types": "^0.1.74",
+    "upstream-webgpu": "npm:webgpu@0.6.2",
+    "@forgeax/engine-vite-plugin-pack": "workspace:*",
+    "@forgeax/engine-shader-compiler": "workspace:*"
   }
 }

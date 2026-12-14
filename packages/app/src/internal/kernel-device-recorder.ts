@@ -54,9 +54,6 @@ export function createKernelDeviceRecorder(
     return current;
   };
   const attachment: RecorderAttachment = {
-    get backend() {
-      return live().backend;
-    },
     // Before the kernel reports a device there is no capture: these answer as an idle recorder.
     get captureGeneration() {
       return current?.captureGeneration ?? 0;

@@ -335,6 +335,10 @@ impl LayoutPassState<'_> {
             }
         }
 
+        let appearance_none = node
+            .primary_styles()
+            .is_some_and(|s| s.clone_appearance() == style::values::specified::Appearance::None);
+
         match &mut node.data {
             NodeData::Text(data) => {
                 // With the new "inline context" architecture all text nodes should be wrapped in an "inline layout context"
@@ -465,7 +469,7 @@ impl LayoutPassState<'_> {
                             };
                             return output;
                         }
-                        Some("checkbox" | "radio") => {
+                        Some("checkbox" | "radio") if !appearance_none => {
                             let mut output = compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
@@ -523,7 +527,9 @@ impl LayoutPassState<'_> {
                     }
                 }
 
-                if is_replaced_element(&element_data.name.local) {
+                if is_replaced_element(&element_data.name.local)
+                    || element_data.content_image.is_some()
+                {
                     // Width/height attributes are presentational hints mapped to the CSS
                     // width/height properties by
                     // `synthesize_presentational_hints_for_legacy_attributes`, so they
@@ -539,85 +545,102 @@ impl LayoutPassState<'_> {
                             .and_then(|val| val.parse::<f32>().ok()),
                     };
 
-                    // Get the element's intrinsic dimensions and default object size
-                    let (intrinsic_sizes, default_object_size) = match &element_data.special_data {
-                        SpecialElementData::Image(image_data) => match &**image_data {
-                            ImageData::Raster(image) => {
-                                let (width, height) = (image.width as f32, image.height as f32);
-                                (
-                                    IntrinsicSizes {
-                                        width: Some(width),
-                                        height: Some(height),
-                                        ratio: Some(width / height),
-                                    },
-                                    DEFAULT_OBJECT_SIZE,
-                                )
-                            }
-                            #[cfg(feature = "svg")]
-                            ImageData::Svg(svg) => {
-                                let mut width = svg.intrinsic_width();
-                                let mut height = svg.intrinsic_height();
-                                // An SVG with no declared dimensions and no viewBox has no
-                                // intrinsic dimensions per CSS, but usvg still resolves a
-                                // concrete size; use it in place of the default object size.
-                                if width.is_none()
-                                    && height.is_none()
-                                    && svg.viewbox_aspect_ratio().is_none()
-                                {
-                                    let size = svg.tree.size();
-                                    width = Some(size.width());
-                                    height = Some(size.height());
-                                }
-                                (
-                                    IntrinsicSizes {
-                                        width,
-                                        height,
-                                        ratio: Some(svg.aspect_ratio()),
-                                    },
-                                    DEFAULT_OBJECT_SIZE,
-                                )
-                            }
-                            ImageData::None => (IntrinsicSizes::default(), taffy::Size::ZERO),
-                        },
-                        SpecialElementData::Canvas(_)
-                        | SpecialElementData::SubDocument(_)
-                        | SpecialElementData::None => {
-                            tag_intrinsic_sizes(&element_data.name.local, attr_size)
-                        }
-                        #[cfg(feature = "custom-widget")]
-                        SpecialElementData::CustomWidget(widget_data) => {
-                            let (fallback, default_object_size) =
-                                tag_intrinsic_sizes(&element_data.name.local, attr_size);
-                            // A canvas's content attributes determine its intrinsic size,
-                            // overriding the widget-reported one; the widget-reported size
-                            // in turn overrides the tag's fallback.
-                            let attr_intrinsic =
-                                if *element_data.name.local == local_name!("canvas") {
-                                    attr_size
-                                } else {
-                                    taffy::Size::NONE
-                                };
-                            let attr_ratio = match (attr_intrinsic.width, attr_intrinsic.height) {
-                                (Some(w), Some(h)) => Some(w / h),
-                                _ => None,
-                            };
-                            let widget_sizes = widget_data.widget.intrinsic_sizes();
+                    let image_intrinsic_sizes = |image_data: &ImageData| match image_data {
+                        ImageData::Raster(image) => {
+                            let (width, height) = (image.width as f32, image.height as f32);
                             (
                                 IntrinsicSizes {
-                                    width: attr_intrinsic
-                                        .width
-                                        .or(widget_sizes.width)
-                                        .or(fallback.width),
-                                    height: attr_intrinsic
-                                        .height
-                                        .or(widget_sizes.height)
-                                        .or(fallback.height),
-                                    ratio: attr_ratio.or(widget_sizes.ratio).or(fallback.ratio),
+                                    width: Some(width),
+                                    height: Some(height),
+                                    ratio: Some(width / height),
                                 },
-                                default_object_size,
+                                DEFAULT_OBJECT_SIZE,
                             )
                         }
-                        _ => unreachable!(),
+                        #[cfg(feature = "svg")]
+                        ImageData::Svg(svg) => {
+                            let mut width = svg.intrinsic_width();
+                            let mut height = svg.intrinsic_height();
+                            // An SVG with no declared dimensions and no viewBox has no
+                            // intrinsic dimensions per CSS, but usvg still resolves a
+                            // concrete size; use it in place of the default object size.
+                            if width.is_none()
+                                && height.is_none()
+                                && svg.viewbox_aspect_ratio().is_none()
+                            {
+                                let size = svg.tree.size();
+                                width = Some(size.width());
+                                height = Some(size.height());
+                            }
+                            (
+                                IntrinsicSizes {
+                                    width,
+                                    height,
+                                    ratio: Some(svg.aspect_ratio()),
+                                },
+                                DEFAULT_OBJECT_SIZE,
+                            )
+                        }
+                        ImageData::None => (IntrinsicSizes::default(), taffy::Size::ZERO),
+                    };
+
+                    // Get the element's intrinsic dimensions and default object size
+                    let (intrinsic_sizes, default_object_size) = if let Some(content_image) =
+                        &element_data.content_image
+                    {
+                        if content_image.status == crate::node::Status::Ok {
+                            image_intrinsic_sizes(&content_image.image)
+                        } else {
+                            (IntrinsicSizes::default(), taffy::Size::ZERO)
+                        }
+                    } else {
+                        match &element_data.special_data {
+                            SpecialElementData::Image(image_data) => {
+                                image_intrinsic_sizes(image_data)
+                            }
+                            SpecialElementData::Canvas(_)
+                            | SpecialElementData::SubDocument(_)
+                            | SpecialElementData::None => {
+                                tag_intrinsic_sizes(&element_data.name.local, attr_size)
+                            }
+                            #[cfg(feature = "custom-widget")]
+                            SpecialElementData::CustomWidget(widget_data) => {
+                                let (fallback, default_object_size) =
+                                    tag_intrinsic_sizes(&element_data.name.local, attr_size);
+                                // A canvas's content attributes determine its intrinsic size,
+                                // overriding the widget-reported one; the widget-reported size
+                                // in turn overrides the tag's fallback.
+                                let attr_intrinsic =
+                                    if *element_data.name.local == local_name!("canvas") {
+                                        attr_size
+                                    } else {
+                                        taffy::Size::NONE
+                                    };
+                                let attr_ratio = match (attr_intrinsic.width, attr_intrinsic.height)
+                                {
+                                    (Some(w), Some(h)) => Some(w / h),
+                                    _ => None,
+                                };
+                                let widget_sizes = widget_data.widget.intrinsic_sizes();
+                                (
+                                    IntrinsicSizes {
+                                        width: attr_intrinsic
+                                            .width
+                                            .or(widget_sizes.width)
+                                            .or(fallback.width),
+                                        height: attr_intrinsic
+                                            .height
+                                            .or(widget_sizes.height)
+                                            .or(fallback.height),
+                                        ratio: attr_ratio
+                                            .or(widget_sizes.ratio)
+                                            .or(fallback.ratio),
+                                    },
+                                    default_object_size,
+                                )
+                            }
+                            _ => unreachable!(),
+                        }
                     };
 
                     #[cfg(feature = "writing-mode")]

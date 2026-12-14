@@ -13,7 +13,7 @@ import {
   evaluateBakeMapsWithGpu,
   model,
   sel,
-} from '../index';
+} from '..';
 
 beforeAll(() => {
   initModelingKernelWasmSync(readFileSync(modelingKernelWasmUrl()));

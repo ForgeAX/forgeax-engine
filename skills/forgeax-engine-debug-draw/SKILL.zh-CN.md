@@ -14,7 +14,7 @@ ForgeAX 即时模式调试几何。适用于不创建 ECS 实体就可视化位�
 - 形状调用 `line` / `sphere` / `aabb` / `frustum` / `arrow` / `axes` 在只使用 CPU 的 `DebugDrawSource` 中暂存顶点。
 - 渲染器每帧取走一次暂存批次，在色调映射之后绘制到场景之上；下一帧开始时暂存区为空。
 - 不持久保留任何形状：下一帧不再调用，该形状就不再出现。
-- 包只依赖 `@forgeax/engine/math`。所有 GPU 对象归渲染器所有；没有设备级入口，也不需要手动 flush。
+- 模块已收敛并入 `packages/render/src/debug-draw`（通过 `@forgeax/engine/render/debug-draw` 与 `@forgeax/engine-render` 暴露）：`DebugDrawSource` 仅依赖 `@forgeax/engine/math` 在 CPU 侧暂存顶点，所有 GPU 对象归渲染器所有；没有设备级入口，也不需要手动 flush。
 
 ## 用法
 
@@ -46,4 +46,4 @@ ForgeAX 即时模式调试几何。适用于不创建 ECS 实体就可视化位�
 
 ## 延伸阅读
 
-- 契约与所有权：[`packages/debug-draw/README.md`](../../packages/debug-draw/README.md)。
+- 契约与所有权：[`packages/render/src/debug-draw/README.md`](../../packages/render/src/debug-draw/README.md)。

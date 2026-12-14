@@ -136,6 +136,8 @@ describe('TilesetAsset POD shape (M0 baseline)', () => {
               case 'navigation-mesh':
               case 'terrain':
                 return 'TerrainAsset';
+              case 'world':
+                return 'world';
               case 'particle-effect':
                 return 'particle-effect';
               case 'water-body':

@@ -1,6 +1,7 @@
 import { AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, meshAssetContribution } from '@forgeax/engine-geometry';
+import { SkinJointPathUnresolvedError } from '@forgeax/engine-geometry/skinning';
 import { prepareRuntimePackContent } from '@forgeax/engine-import';
 import { AssetGuid, definePackageId, PackageId } from '@forgeax/engine-pack/source';
 import { MeshFilter, SceneInstance } from '@forgeax/engine-render';
@@ -13,7 +14,6 @@ import {
   worldDespawnScene,
   worldResolveSceneEntity,
 } from '@forgeax/engine-scene';
-import { SkinJointPathUnresolvedError } from '@forgeax/engine-skinning';
 import { expect, it, vi } from 'vitest';
 import { createWorkspaceAssetAuthoring } from '../workspace-asset-authoring';
 

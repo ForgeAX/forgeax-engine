@@ -5,13 +5,12 @@ import {
   BAKE_MAP_KINDS,
   type BakeSettings,
   bakeMaps,
-  decodeSnapshot,
   type ValidationCode,
-  validateMesh,
 } from '@forgeax/engine-modeling';
 import type { JsonValue, ToolContribution } from '@forgeax/engine-tool-runtime';
-import { pushAll } from '../arrays';
+import { checkBake } from '../bake-checks';
 import type { BakeMapKind } from '../compute/job';
+import { decodeSnapshot } from '../fxem';
 import type { Issue } from '../report';
 import { confineToRoot } from './confine';
 import {
@@ -304,12 +303,10 @@ export function modelBakeTool(
       const issues: Issue<ValidationCode>[] = [];
       const mesh = decodeSnapshot(base.snapshot);
       if (mesh.ok) {
-        const checked = validateMesh(mesh.value, 1e-6, {
-          bake: settings.normals === undefined ? true : { normals: settings.normals },
-        });
-        pushAll(
+        checkBake(
+          mesh.value,
+          settings.normals === undefined ? true : { normals: settings.normals },
           issues,
-          checked.issues.filter((i) => i.code === 'bake'),
         );
       }
       // The bake's own checks (V2, V3, V4, V5, V12): one `bake` issue each, `detail.check` the BakeCheck.

@@ -1,4 +1,4 @@
-import { semanticBuildKey } from '@forgeax/engine-ddc';
+import { semanticBuildKey } from '@forgeax/engine-pack/ddc';
 import { describe, expect, it } from 'vitest';
 
 const input = () => ({

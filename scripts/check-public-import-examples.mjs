@@ -51,7 +51,7 @@ const packages = packageRecords();
 const engineDir = path.join(packagesRoot, 'engine');
 const engineManifest = JSON.parse(fs.readFileSync(path.join(engineDir, 'package.json'), 'utf8'));
 const publicSurfaceFiles = new Set([
-  'packages/project/README.md',
+  'packages/devkit/src/project/README.md',
   'packages/plugin/README.md',
   'packages/plugin/src/__tests__/public-api.test-d.ts',
 ]);
@@ -61,7 +61,16 @@ for (const [name, record] of packages) {
   const useDist = fs.existsSync(distIndex);
   record.entry = useDist ? distIndex : record.index;
   paths[name] = [record.entry];
-  paths[`${name}/*`] = [path.join(record.dir, useDist ? 'dist/*' : 'src/*')];
+  // Resolve a public subpath through its declared types even when a private
+  // sibling file has the same stem as its directory (for example project).
+  for (const subpath of record.exports) {
+    if (!subpath.startsWith('./')) continue;
+    const declarations = exportTargets(record, subpath).filter((file) => file.endsWith('.d.ts'));
+    if (!declarations.length) continue;
+    paths[`${name}/${subpath.slice(2)}`] = declarations.map((file) =>
+      useDist ? file : sourcePathFor(file),
+    );
+  }
 }
 paths['@forgeax/engine'] = [path.join(engineDir, 'dist/index.d.ts')];
 paths['@forgeax/engine/*'] = [path.join(engineDir, 'dist/facades/*')];
@@ -100,7 +109,7 @@ const consumerSource = consumerProject.createSourceFile(
   `
 import { Context, mountPluginAsset, startNativePlugin } from '@forgeax/engine/plugin';
 import type { Plugin } from '@forgeax/engine/plugin';
-import { GameProjectSchema } from '@forgeax/engine/project';
+import { GameProjectSchema } from '@forgeax/engine/devkit/project';
 import { beginLoadSession, beginLoadWork, collectLoadTimeline, markLoadTimeline } from '@forgeax/engine-types';
 
 // Load observers remain usable by native consumers with only the ES library.

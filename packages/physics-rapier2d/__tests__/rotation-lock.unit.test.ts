@@ -15,7 +15,9 @@ import {
   registerPhysicsSystems2D,
 } from '../src/rapier-physics-world-2d.js';
 import { loadRapier2D } from '../src/wasm-loader.js';
+import { describeDualBackend } from '../src/__tests__/support/dual-backend.js';
 
+describeDualBackend('rotation-lock', () => {
 test.each([
   false,
   true,
@@ -102,4 +104,6 @@ test.each([
   } finally {
     physics.dispose();
   }
+});
+
 });

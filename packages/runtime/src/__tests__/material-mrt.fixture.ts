@@ -20,11 +20,11 @@ import {
   replayDeviceRequest,
   tapeDigest,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import type { RuntimeAssetBinding } from '@forgeax/engine-types';
 import { expect } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { DEFAULT_MATERIAL_VARIANT_CONTEXT } from '../../../shader-compiler/src/material/variant-context';
 import { createDevImportTransport } from '../dev-import-transport';
 import { compactTape } from './compact-tape.fixture';

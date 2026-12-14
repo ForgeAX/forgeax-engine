@@ -12,29 +12,34 @@ import {
   rustUvPackMeshes,
   rustUvStraightenMesh,
   rustUvUnwrapMesh,
-} from '@forgeax/modeling-kernel';
-import type { ComputeJobReport } from './compute/job';
+} from '@forgeax/modeling-kernel/poly';
+import {
+  type ComputeJobKind,
+  type ComputeJobReport,
+  type ComputePolicy,
+  resolveBackend,
+} from './compute/job';
+import { tsUvBackend } from './compute/uv-backend';
 import {
   MAX_PART_RATIO,
   type PartDensity,
   type PartList,
   partList,
   validParts,
-} from './compute/uv-parts';
+} from './compute/uv-ts';
 import { flagSharpness } from './crease';
 import { cos } from './dmath';
-import { failedPrecondition, invalidArgument, ModelingError, modelingFailure } from './errors';
+import {
+  failedPrecondition,
+  invalidArgument,
+  ModelingError,
+  modelingError,
+  modelingFailure,
+} from './errors';
 import { isRespectSharp, type NormalMode } from './finish';
 import { dot, newell, normalize, type Tuple3, triangulateLoop } from './geom';
-import {
-  type CornerChannelName,
-  EDGE_SEAM,
-  EDGE_SHARP,
-  type EditMesh,
-  FACE_MIRRORED,
-  NONE,
-} from './mesh';
-import type { EditMeshSoaViews } from './mesh-store';
+import { type CornerChannelName, EDGE_SEAM, EDGE_SHARP, FACE_MIRRORED, NONE } from './mesh';
+import type { EditMeshSoaViews } from './mesh-store-rust';
 import {
   kernelErrorToModelingError,
   type RustEditMeshStore,
@@ -50,7 +55,6 @@ import {
 } from './model-helpers';
 import { rustUvProject } from './model-rust';
 import {
-  canRunDirectRustJob,
   effectiveBudget,
   fingerprintRustStore,
   liveFaceIds,
@@ -66,16 +70,19 @@ import { type PlanSeamsOptions, planSeamsOnRustStore } from './seams';
 import type { FaceSelector } from './selectors';
 import {
   type AutoUvOptions,
-  autoUv,
+  type Carrier,
+  type ChannelOptions,
+  channelOpOnRustStore,
   checkWrittenOnRustStore,
+  collectPatchTagIdsOnStore,
+  type FromPatchOptions,
+  type LightmapOptions,
+  lightmapOnRustStore,
   type PackOptions,
-  packUv,
   paddingTexels,
   type SeamSource,
   type StraightenOptions,
   type SwatchUvOptions,
-  seamSelection,
-  straightenUv,
   swatchUvOnRustStore,
   type TrimUvOptions,
   trimUvOnRustStore,
@@ -83,18 +90,8 @@ import {
   type UvChannel,
   type UvContext,
   type UvPadding,
-  unwrapUv,
+  uvFromPatchOnRustStore,
 } from './uv';
-import {
-  type Carrier,
-  type ChannelOptions,
-  channelOpOnRustStore,
-  collectPatchTagIdsOnStore,
-  type LightmapOptions,
-  lightmapOnRustStore,
-  lightmapUv,
-} from './uv-channel';
-import { type FromPatchOptions, uvFromPatchOnRustStore } from './uv-patch';
 
 export interface ModelUvHost {
   getTolerance(): number;
@@ -104,31 +101,12 @@ export interface ModelUvHost {
   setDomainChannel(channel: CornerChannelName): void;
   carrier(): Carrier;
   uvContext(): UvContext;
-  noteCarrierWrite(
-    op: string,
-    mesh: EditMesh,
-    ids: readonly number[],
-    channel: CornerChannelName | undefined,
-    diagnostics: OpDiagnostic[],
-  ): void;
   runRust(
     op: string,
     args: unknown,
     placement: object,
     body: (
       store: RustEditMeshStore,
-      attribution: Attribution,
-      diagnostics: OpDiagnostic[],
-    ) => Result<RoleCounts, ModelingError>,
-  ): OpReport;
-  runBridge(
-    op: string,
-    faces: FaceSelector | undefined,
-    args: object,
-    placement: object,
-    body: (
-      mesh: EditMesh,
-      ids: number[],
       attribution: Attribution,
       diagnostics: OpDiagnostic[],
     ) => Result<RoleCounts, ModelingError>,
@@ -150,6 +128,19 @@ function resolveTargetFaces(
 }
 
 /** Construct the `model.uv` operator facade bound to a `Model` session host. */
+function checkUvBackendPolicy(
+  ctx: ReturnType<ModelUvHost['uvContext']>,
+  compute: ComputePolicy | undefined,
+  kind: ComputeJobKind,
+): Result<void, ModelingError> {
+  if (ctx.signal?.aborted === true) {
+    return err(modelingError('model-cancelled', 'the modeling signal is not aborted', { kind }));
+  }
+  const backend = resolveBackend(kind, compute ?? ctx.policy, tsUvBackend, ctx.native);
+  if (!backend.ok) return backend;
+  return ok(undefined);
+}
+
 export function createModelUvOps(host: ModelUvHost) {
   return {
     project: (options: ProjectOptions & { readonly faces?: FaceSelector }): OpReport => {
@@ -174,31 +165,21 @@ export function createModelUvOps(host: ModelUvHost) {
       const args =
         options.seams === undefined ? options : { ...options, seams: describeSeams(options.seams) };
       const faces = options.faces;
-      if (canRunDirectRustJob(host.uvContext(), options)) {
-        return host.runRust(
-          'uv.unwrap',
-          recordArgs(faces, args),
-          {},
-          (store, _attr, diagnostics) => {
-            const target = resolveTargetFaces(store, faces);
-            if (!target.ok) return target;
-            return unwrapOnRustStore(
-              store,
-              target.value.ids,
-              target.value.subset,
-              options,
-              host.uvContext(),
-              host.carrier(),
-              diagnostics,
-            );
-          },
+      return host.runRust('uv.unwrap', recordArgs(faces, args), {}, (store, _attr, diagnostics) => {
+        const policyOk = checkUvBackendPolicy(host.uvContext(), options.compute, 'uv.unwrap');
+        if (!policyOk.ok) return policyOk;
+
+        const target = resolveTargetFaces(store, faces);
+        if (!target.ok) return target;
+        return unwrapOnRustStore(
+          store,
+          target.value.ids,
+          target.value.subset,
+          options,
+          host.uvContext(),
+          host.carrier(),
+          diagnostics,
         );
-      }
-      return host.runBridge('uv.unwrap', faces, args, {}, (mesh, ids, _attr, diagnostics) => {
-        host.noteCarrierWrite('uv.unwrap', mesh, ids, options.channel, diagnostics);
-        const seams = seamSelection(mesh, options.seams);
-        if (!seams.ok) return seams;
-        return unwrapUv(mesh, ids, options, seams.value, host.uvContext(), diagnostics);
       });
     },
     plan: (options: PlanSeamsOptions & { readonly faces?: FaceSelector } = {}): OpReport => {
@@ -242,125 +223,105 @@ export function createModelUvOps(host: ModelUvHost) {
       });
     },
     lightmap: (options: LightmapOptions): OpReport => {
-      if (canRunDirectRustJob(host.uvContext(), {})) {
-        return host.runRust('uv.lightmap', options, {}, (store, _attr, diagnostics) => {
-          const all = liveFaceIds(store);
-          const carrier = host.carrier();
-          return lightmapOnRustStore(
-            store,
-            all,
-            options,
-            carrier,
-            (channel) => host.setDomainChannel(channel),
-            (packOpts) =>
-              packOnRustStore(
-                store,
-                all,
-                false,
-                packOpts,
-                host.uvContext(),
-                { channel: carrier.channel, surfaces: [] },
-                diagnostics,
-              ),
-            diagnostics,
-          );
-        });
-      }
-      return host.runBridge(
-        'uv.lightmap',
-        undefined,
-        options,
-        {},
-        (mesh, ids, _attr, diagnostics) =>
-          lightmapUv(mesh, ids, options, host.uvContext(), diagnostics, host.carrier(), (channel) =>
-            host.setDomainChannel(channel),
-          ),
-      );
+      return host.runRust('uv.lightmap', options, {}, (store, _attr, diagnostics) => {
+        const policyOk = checkUvBackendPolicy(host.uvContext(), undefined, 'uv.pack');
+        if (!policyOk.ok) return policyOk;
+
+        const all = liveFaceIds(store);
+        const carrier = host.carrier();
+        return lightmapOnRustStore(
+          store,
+          all,
+          options,
+          carrier,
+          (channel) => host.setDomainChannel(channel),
+          (packOpts) =>
+            packOnRustStore(
+              store,
+              all,
+              false,
+              packOpts,
+              host.uvContext(),
+              { channel: carrier.channel, surfaces: [] },
+              diagnostics,
+            ),
+          diagnostics,
+        );
+      });
     },
     straighten: (options: StraightenOptions & { readonly faces?: FaceSelector } = {}): OpReport => {
       const args =
         options.edges === undefined ? options : { ...options, edges: options.edges.description };
       const faces = options.faces;
-      if (canRunDirectRustJob(host.uvContext(), options)) {
-        return host.runRust(
-          'uv.straighten',
-          recordArgs(faces, args),
-          {},
-          (store, _attr, diagnostics) => {
-            const target = resolveTargetFaces(store, faces);
-            if (!target.ok) return target;
-            return straightenOnRustStore(
-              store,
-              target.value.ids,
-              target.value.subset,
-              options,
-              host.uvContext(),
-              host.carrier(),
-              diagnostics,
-            );
-          },
-        );
-      }
-      return host.runBridge('uv.straighten', faces, args, {}, (mesh, ids, _attr, diagnostics) => {
-        host.noteCarrierWrite('uv.straighten', mesh, ids, options.channel, diagnostics);
-        const edges = options.edges === undefined ? undefined : options.edges.resolve(mesh);
-        if (edges !== undefined && !edges.ok) return edges;
-        return straightenUv(mesh, ids, options, edges?.value, host.uvContext(), diagnostics);
-      });
+      return host.runRust(
+        'uv.straighten',
+        recordArgs(faces, args),
+        {},
+        (store, _attr, diagnostics) => {
+          const policyOk = checkUvBackendPolicy(host.uvContext(), options.compute, 'uv.straighten');
+          if (!policyOk.ok) return policyOk;
+
+          const target = resolveTargetFaces(store, faces);
+          if (!target.ok) return target;
+          return straightenOnRustStore(
+            store,
+            target.value.ids,
+            target.value.subset,
+            options,
+            host.uvContext(),
+            host.carrier(),
+            diagnostics,
+          );
+        },
+      );
     },
     pack: (options: PackOptions & { readonly faces?: FaceSelector }): OpReport => {
       const faces = options.faces;
-      if (canRunDirectRustJob(host.uvContext(), options)) {
-        return host.runRust(
-          'uv.pack',
-          recordArgs(faces, options),
-          {},
-          (store, _attr, diagnostics) => {
-            const target = resolveTargetFaces(store, faces);
-            if (!target.ok) return target;
-            return packOnRustStore(
-              store,
-              target.value.ids,
-              target.value.subset,
-              options,
-              host.uvContext(),
-              host.carrier(),
-              diagnostics,
-            );
-          },
-        );
-      }
-      return host.runBridge('uv.pack', faces, options, {}, (mesh, ids, _attr, diagnostics) => {
-        host.noteCarrierWrite('uv.pack', mesh, ids, options.channel, diagnostics);
-        return packUv(mesh, ids, options, host.uvContext(), diagnostics);
-      });
+      return host.runRust(
+        'uv.pack',
+        recordArgs(faces, options),
+        {},
+        (store, _attr, diagnostics) => {
+          const policyOk = checkUvBackendPolicy(host.uvContext(), options.compute, 'uv.pack');
+          if (!policyOk.ok) return policyOk;
+
+          const target = resolveTargetFaces(store, faces);
+          if (!target.ok) return target;
+          return packOnRustStore(
+            store,
+            target.value.ids,
+            target.value.subset,
+            options,
+            host.uvContext(),
+            host.carrier(),
+            diagnostics,
+          );
+        },
+      );
     },
     auto: (options: AutoUvOptions & { readonly faces?: FaceSelector }): OpReport => {
       const faces = options.faces;
-      if (canRunDirectRustJob(host.uvContext(), options)) {
-        return host.runRust(
-          'uv.auto',
-          recordArgs(faces, options),
-          {},
-          (store, _attr, diagnostics) => {
-            const target = resolveTargetFaces(store, faces);
-            if (!target.ok) return target;
-            return autoUvOnRustStore(
-              store,
-              target.value.ids,
-              target.value.subset,
-              options,
-              host.uvContext(),
-              host.carrier(),
-              diagnostics,
-            );
-          },
-        );
-      }
-      return host.runBridge('uv.auto', faces, options, {}, (mesh, ids, _attr, diagnostics) => {
-        host.noteCarrierWrite('uv.auto', mesh, ids, options.channel, diagnostics);
-        return autoUv(mesh, ids, options, host.uvContext(), diagnostics);
-      });
+      return host.runRust(
+        'uv.auto',
+        recordArgs(faces, options),
+        {},
+        (store, _attr, diagnostics) => {
+          const policyOk = checkUvBackendPolicy(host.uvContext(), options.compute, 'uv.chart');
+          if (!policyOk.ok) return policyOk;
+
+          const target = resolveTargetFaces(store, faces);
+          if (!target.ok) return target;
+          return autoUvOnRustStore(
+            store,
+            target.value.ids,
+            target.value.subset,
+            options,
+            host.uvContext(),
+            host.carrier(),
+            diagnostics,
+          );
+        },
+      );
     },
     trim: (options: TrimUvOptions & { readonly faces: FaceSelector }): OpReport => {
       return host.runRust(

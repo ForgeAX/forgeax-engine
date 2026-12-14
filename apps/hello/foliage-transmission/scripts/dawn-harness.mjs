@@ -19,7 +19,7 @@ export const height = 180;
  *   gridMaterial?: 'diffuse-transmission' | 'standard', frames: number, timeFrames?: boolean }} options
  */
 export async function runFoliage({ appRoot, scene = 'foliage', mode, furnaceMode, grid = 0, gridMaterial, frames, timeFrames = false }) {
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  const { create, globals } = await import('upstream-webgpu');
   Object.assign(globalThis, globals);
   if (!globalThis.navigator) Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
   const gpu = create([]);

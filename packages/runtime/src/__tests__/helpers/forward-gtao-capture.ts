@@ -1,7 +1,7 @@
 import type { FrameReceipt, FrameReceiptObservation, Renderer } from '@forgeax/engine-render';
 import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
-import type { Buffer, RhiQueue } from '@forgeax/engine-rhi';
 import type { FrameModel, V7Tape } from '@forgeax/engine-rhi-debug';
+import type { Buffer, RhiQueue } from '../test-rhi-types.fixture';
 
 interface ClusterWorkFrameIdentity {
   readonly graphGeneration: number;

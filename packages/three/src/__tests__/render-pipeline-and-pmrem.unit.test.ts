@@ -568,6 +568,8 @@ describe('Direct-kernel IBL flipY, planar ReflectorNode, and compiled TSL Render
     const compiled = compileDirectTslPostGraph(out, true, ledger);
     expect(compiled).toBeDefined();
 
+    // Wave E promoted iridescence, displacementMap, and vertexNode to first-class supported channels.
+    const promotedLedger = new DirectCompatibilityLedger();
     auditDirectMaterialCold(
       {
         name: 'CarPaint',
@@ -577,8 +579,19 @@ describe('Direct-kernel IBL flipY, planar ReflectorNode, and compiled TSL Render
         isNodeMaterial: true,
         vertexNode: {},
       },
+      promotedLedger,
+    );
+    expect(promotedLedger.snapshot().totalIssueBuckets).toBe(0);
+
+    auditDirectMaterialCold(
+      {
+        name: 'LegacyUnsupported',
+        type: 'MeshPhysicalMaterial',
+        dispersion: 0.5,
+        isNodeMaterial: true,
+        geometryNode: {},
+      },
       ledger,
-      () => false,
     );
     auditDirectGeometryCold(
       {
@@ -602,11 +615,10 @@ describe('Direct-kernel IBL flipY, planar ReflectorNode, and compiled TSL Render
 
     const report = ledger.snapshot();
     expect(report.droppedBuckets).toBeGreaterThanOrEqual(2);
-    expect(report.degradedBuckets).toBeGreaterThanOrEqual(4);
+    expect(report.degradedBuckets).toBeGreaterThanOrEqual(3);
     expect(report.issues.some((i) => i.code === 'secondary-pass-node-dropped')).toBe(true);
     expect(report.issues.some((i) => i.code === 'instanced-buffer-attribute')).toBe(true);
     expect(report.issues.some((i) => i.code === 'unsupported-physical-channel')).toBe(true);
-    expect(report.issues.some((i) => i.code === 'unsupported-map')).toBe(true);
     expect(report.issues.some((i) => i.code === 'unhandled-node-slot')).toBe(true);
     expect(
       report.issues.some(

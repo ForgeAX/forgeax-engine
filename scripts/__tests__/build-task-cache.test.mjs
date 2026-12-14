@@ -99,13 +99,13 @@ for (const [payloadDirectory, payloadName] of [
 
 test('package fingerprints ignore Rust scratch output but retain source and generated WASM', () => {
   const root = mkdtempSync(join(tmpdir(), 'forgeax-build-task-cache-'));
-  const pkg = join(root, 'packages', 'wgpu-wasm');
+  const pkg = join(root, 'packages', 'render-wasm');
   try {
     for (const directory of ['src', 'pkg', 'target/release/deps'])
       mkdirSync(join(pkg, directory), { recursive: true });
     writeFileSync(join(pkg, 'Cargo.toml'), '[package]\nname="probe"\n');
     const source = join(pkg, 'src', 'compose.rs');
-    const payload = join(pkg, 'pkg', 'wgpu_wasm_bg.wasm');
+    const payload = join(pkg, 'pkg', 'render_wasm_bg.wasm');
     const scratch = join(pkg, 'target', 'release', 'deps', 'temporary.rmeta');
     writeFileSync(source, 'source');
     writeFileSync(payload, 'wasm');
@@ -130,32 +130,6 @@ test('package fingerprints ignore Rust scratch output but retain source and gene
     const asset = join(app, 'target', 'mesh.json');
     writeFileSync(asset, '{}');
     assert.ok(appInputFiles(root, app).includes(asset));
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('package fingerprints prune Dawn native scratch before reading broken toolchain links', () => {
-  const root = mkdtempSync(join(tmpdir(), 'forgeax-native-inputs-'));
-  try {
-    const pkg = join(root, 'packages/dawn-node');
-    const recipe = join(pkg, 'scripts/prepare-native.mjs');
-    const patch = join(pkg, 'patches/native.patch');
-    mkdirSync(join(pkg, 'scripts'), { recursive: true });
-    mkdirSync(join(pkg, 'patches'), { recursive: true });
-    writeFileSync(join(pkg, 'package.json'), '{"name":"@forgeax/engine-dawn-node"}');
-    writeFileSync(recipe, 'prepare native');
-    writeFileSync(patch, 'native patch');
-    const before = hashFiles(root, packageInputFiles(root, pkg));
-    const scratch = join(pkg, '.native-build/input-key/node-webgpu/HermeticXcode');
-    mkdirSync(scratch, { recursive: true });
-    symlinkSync('missing-ranlib', join(scratch, 'ranlib'));
-    assert.equal(hashFiles(root, packageInputFiles(root, pkg)), before);
-    writeFileSync(recipe, 'changed native recipe');
-    assert.notEqual(hashFiles(root, packageInputFiles(root, pkg)), before);
-    const recipeChanged = hashFiles(root, packageInputFiles(root, pkg));
-    writeFileSync(patch, 'changed native patch');
-    assert.notEqual(hashFiles(root, packageInputFiles(root, pkg)), recipeChanged);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -189,16 +163,11 @@ test('package fingerprints prune only root Cargo target and preserve authored ta
 test('package fingerprint exclusions do not hide other authored native-build paths', () => {
   const root = mkdtempSync(join(tmpdir(), 'forgeax-authored-inputs-'));
   try {
-    for (const path of [
-      'packages/ordinary/.native-build',
-      'packages/dawn-node/src/.native-build',
-    ]) {
+    for (const path of ['packages/ordinary/.native-build']) {
       const directory = join(root, path);
       mkdirSync(directory, { recursive: true });
       writeFileSync(join(directory, 'authored.pack.ts'), 'authored asset');
-      const pkg = path.startsWith('packages/ordinary')
-        ? join(root, 'packages/ordinary')
-        : join(root, 'packages/dawn-node');
+      const pkg = join(root, 'packages/ordinary');
       assert.ok(packageInputFiles(root, pkg).includes(join(directory, 'authored.pack.ts')));
     }
   } finally {

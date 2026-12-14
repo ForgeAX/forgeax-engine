@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Depth pyramid feature on KernelRenderGraph:
 // - `'shared-hzb'` mode (and `createSharedHzbKernelFeature`) delegates directly to the single
 //   authoritative per-view HZB builder in `../depth-pyramid.ts` (`r32float` padded pow2 linear view
@@ -42,59 +43,27 @@ const GPU_TEX_COPY_DST = 0x02;
 /** Levels a pyramid can have: enough to reduce a 16384-texel side to one texel. */
 export const DEPTH_PYRAMID_MAX_LEVELS = 14;
 
-const NDC_VERTEX = /* wgsl */ `
-@vertex
-fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}
-fn covered(target_px: vec2<i32>, target_size: vec2<i32>, source_size: vec2<i32>) -> vec4<i32> {
-  let lo = (target_px * source_size) / target_size;
-  let hi = min(((target_px + vec2<i32>(1)) * source_size + target_size - vec2<i32>(1)) / target_size,
-    source_size) - vec2<i32>(1);
-  return vec4<i32>(lo, max(lo, hi));
-}
-struct Target { size: vec4<f32> };
-@group(0) @binding(0) var<uniform> u_target: Target;
-`;
+const NDC_VERTEX = PIPELINE_WGSL_ASSETS['features__depth_pyramid_feature/001'];
 
 function firstLevelNdcWgsl(msaa: boolean): string {
-  return /* wgsl */ `${NDC_VERTEX}
-@group(0) @binding(1) var t_depth: ${msaa ? 'texture_depth_multisampled_2d' : 'texture_depth_2d'};
-@fragment
-fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  let source_size = vec2<i32>(textureDimensions(t_depth${msaa ? '' : ', 0'}));
-  let range = covered(vec2<i32>(pos.xy), vec2<i32>(u_target.size.xy), source_size);
-  var farthest = 1.0;
-  for (var y = range.y; y <= min(range.w, range.y + 3); y++) {
-    for (var x = range.x; x <= min(range.z, range.x + 3); x++) {
-${
-  msaa
-    ? '      for (var s = 0; s < 4; s++) { farthest = min(farthest, textureLoad(t_depth, vec2<i32>(x, y), s)); }'
-    : '      farthest = min(farthest, textureLoad(t_depth, vec2<i32>(x, y), 0));'
-}
-    }
-  }
-  return vec4<f32>(farthest, 0.0, 0.0, 1.0);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['features__depth_pyramid_feature/002']
+    .replaceAll('__FX_TPL_0__', String(NDC_VERTEX))
+    .replaceAll('__FX_TPL_1__', String(msaa ? 'texture_depth_multisampled_2d' : 'texture_depth_2d'))
+    .replaceAll('__FX_TPL_2__', String(msaa ? '' : ', 0'))
+    .replaceAll(
+      '__FX_TPL_3__',
+      String(
+        msaa
+          ? '      for (var s = 0; s < 4; s++) { farthest = min(farthest, textureLoad(t_depth, vec2<i32>(x, y), s)); }'
+          : '      farthest = min(farthest, textureLoad(t_depth, vec2<i32>(x, y), 0));',
+      ),
+    );
 }
 
-const NEXT_LEVEL_NDC_WGSL = /* wgsl */ `${NDC_VERTEX}
-@group(0) @binding(1) var t_level: texture_2d<f32>;
-@fragment
-fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  let source_size = vec2<i32>(textureDimensions(t_level, 0));
-  let range = covered(vec2<i32>(pos.xy), vec2<i32>(u_target.size.xy), source_size);
-  var farthest = 1.0;
-  for (var y = range.y; y <= min(range.w, range.y + 3); y++) {
-    for (var x = range.x; x <= min(range.z, range.x + 3); x++) {
-      farthest = min(farthest, textureLoad(t_level, vec2<i32>(x, y), 0).r);
-    }
-  }
-  return vec4<f32>(farthest, 0.0, 0.0, 1.0);
-}
-`;
+const NEXT_LEVEL_NDC_WGSL = PIPELINE_WGSL_ASSETS['features__depth_pyramid_feature/003'].replaceAll(
+  '__FX_TPL_0__',
+  String(NDC_VERTEX),
+);
 
 export type DepthPyramidFeatureMode = 'occlusion-ndc' | 'shared-hzb';
 

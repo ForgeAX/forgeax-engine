@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { sectionByPlane } from '../../../src/brep/query/section.ts';
+import { sectionByPlane } from '../../../src/brep/query.ts';
 import { buildHousing } from '../../brep-showcase/housing.ts';
 import { probe, RAY, rayCrossings, renderQueries, SECTION_PLANE } from '../query.ts';
 

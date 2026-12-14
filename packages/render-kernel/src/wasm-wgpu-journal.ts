@@ -409,7 +409,7 @@ export async function reexecuteKernelJournal(
   },
 ): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
   if (mod.createWasmWgpuKernelForCanvas === undefined)
-    return { ok: false, reason: 'this wgpu-wasm payload cannot create a device-owning kernel' };
+    return { ok: false, reason: 'this render-wasm payload cannot create a device-owning kernel' };
   const submits: number[] = [];
   journal.calls.forEach((call, index) => {
     if (call.name === 'submit_frame_words') submits.push(index);

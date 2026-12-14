@@ -10,10 +10,14 @@ import {
   transcodeTexturePacked,
 } from '@forgeax/engine-codec';
 import { basisEncode } from '@forgeax/engine-codec/encode';
-import { ok, type RhiDevice, type Texture } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
-import { deriveTextureLayout, type TextureAsset, textureFormatBlock } from '@forgeax/engine-types';
+import {
+  deriveTextureLayout,
+  ok,
+  type TextureAsset,
+  textureFormatBlock,
+} from '@forgeax/engine-types';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { createShaderModule, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import type {
   BasisEncoderModule,
   BasisModuleFactory,
@@ -24,6 +28,7 @@ import {
   GPU_TEXTURE_USAGE_TEXTURE_BINDING,
 } from '../gpu-texture-usage';
 import { readbackTexture } from './ktx2-gpu-readback.fixture';
+import type { RhiDevice, Texture } from './test-rhi-types.fixture';
 
 function uploadTextureToGpu(device: RhiDevice, asset: TextureAsset) {
   const layout = deriveTextureLayout(asset);

@@ -1,21 +1,17 @@
 #!/usr/bin/env node
-// AC-06 (c): @forgeax/engine-shader/src/**/*.ts must not import build-core. Plan
-// §S-2 + feat-20260511-naga-rhi-wgpu-merge §D-P6.
+// AC-06 (c): @forgeax/engine-shader/src/**/*.ts must not import build-core.
 //
-// banned import set (feat-20260511-naga-rhi-wgpu-merge w12 rewrite):
-//   - @forgeax/engine-shader-compiler  (build-time WGSL compile core)
-//   - @forgeax/engine-wgpu-wasm        (Rust crate + raw bindings; build-time
-//                                 shader path only)
-//   - @forgeax/engine-naga             (TS-only build-time shader shell)
-//   - bare `naga` / `naga-wasm` symbols (covers any unrelated rust-named
-//                                         shim resurfacing in TS layer)
+// banned import set:
+//   - @forgeax/engine-shader-compiler (and any subpath such as ./naga or ./program)
+//   - @forgeax/engine-render-wasm       (Rust crate + raw bindings)
+//   - legacy @forgeax/engine-naga / bare `naga` / `naga-wasm` symbols
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 
 const root = process.argv[2] ?? 'packages/shader/src';
 const pat =
-  /(?:import\s+[^'"`]*from\s*|import\s*\(|require\s*\()\s*['"](@forgeax\/engine-shader-compiler|@forgeax\/engine-wgpu-wasm|@forgeax\/engine-naga|@forgeax\/shader-compiler|@forgeax\/wgpu-wasm|@forgeax\/naga|naga-wasm?)['"]/;
+  /(?:import\s+[^'"`]*from\s*|import\s*\(|require\s*\()\s*['"]((?:@forgeax\/engine-(?:shader-compiler|render-wasm|naga)|@forgeax\/engine\/(?:shader-compiler|render-wasm|naga)|@forgeax\/(?:shader-compiler|render-wasm|naga)|naga-wasm?)(?:\/[^'"`]*)?)['"]/;
 const hits = [];
 
 function walk(dir) {
@@ -42,7 +38,7 @@ if (hits.length > 0) {
   process.stderr.write(`AC-06 (c) FAIL: ${root} src imports contain banned packages:\n`);
   for (const h of hits) process.stderr.write(`  ${h.path}: ${h.hit}\n`);
   process.stderr.write(
-    `[hint] @forgeax/engine-shader is runtime-only; route build-time work through @forgeax/engine-shader-compiler / @forgeax/engine-vite-plugin-shader instead.\n`,
+    `[hint] @forgeax/engine-shader is runtime-only; route build-time work through @forgeax/engine-shader-compiler (including ./naga) / @forgeax/engine-vite-plugin-shader instead.\n`,
   );
   process.exit(1);
 }

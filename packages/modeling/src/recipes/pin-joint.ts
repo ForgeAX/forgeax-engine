@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { cos, sin } from '../dmath';
+import { atan2, cos, sin } from '../dmath';
 import { invalidArgument, type ModelingError } from '../errors';
 import type { DesignedContact } from '../interference';
 import { type Model, model } from '../model';
@@ -10,13 +10,79 @@ import {
   checkRanges,
   degrees,
   finishPart,
+  inRange,
   type Range,
   type RecipeNaming,
   type RecipePart,
   revolveCircle,
   vertexRadius,
 } from './common';
-import { type FitClass, type IsoFit, isoFit } from './fits';
+
+/** ISO 286 clearance fits, hole basis: locating, sliding, precision running, loose running. */
+export type FitClass = 'H7/h6' | 'H7/g6' | 'H8/f7' | 'H11/c11';
+
+export const FIT_CLASSES: readonly FitClass[] = ['H7/h6', 'H7/g6', 'H8/f7', 'H11/c11'];
+
+/** One ISO 286 fit at a nominal size, in meters: diameters as [min, max], clearance diametral. */
+export interface IsoFit {
+  readonly fit: FitClass;
+  readonly nominal: number;
+  readonly hole: readonly [number, number];
+  readonly shaft: readonly [number, number];
+  readonly clearance: readonly [number, number];
+  /** Diameters at the middle of each tolerance band, and their clearance. */
+  readonly holeMid: number;
+  readonly shaftMid: number;
+  readonly clearanceMid: number;
+}
+
+// Nominal size steps (upper bound, mm), standard tolerance grades IT6/IT7/IT8/IT11 and the
+// shaft fundamental deviations c/f/g (es, micrometres) of ISO 286-1/-2 up to 180 mm.
+const STEPS = [3, 6, 10, 18, 30, 40, 50, 65, 80, 100, 120, 140, 160, 180] as const;
+const IT6 = [6, 8, 9, 11, 13, 16, 16, 19, 19, 22, 22, 25, 25, 25] as const;
+const IT7 = [10, 12, 15, 18, 21, 25, 25, 30, 30, 35, 35, 40, 40, 40] as const;
+const IT8 = [14, 18, 22, 27, 33, 39, 39, 46, 46, 54, 54, 63, 63, 63] as const;
+const IT11 = [60, 75, 90, 110, 130, 160, 160, 190, 190, 220, 220, 250, 250, 250] as const;
+const C = [-60, -70, -80, -95, -110, -120, -130, -140, -150, -170, -180, -200, -210, -230] as const;
+const F = [-6, -10, -13, -16, -20, -25, -25, -30, -30, -36, -36, -43, -43, -43] as const;
+const G = [-2, -4, -5, -6, -7, -9, -9, -10, -10, -12, -12, -14, -14, -14] as const;
+
+/** The ISO 286 limits of `fit` at nominal diameter `d` (meters, 1 mm to 180 mm). */
+export function isoFit(d: number, fit: FitClass): Result<IsoFit, ModelingError> {
+  const mm = d * 1000;
+  if (!Number.isFinite(mm) || mm < 1 || mm > 180) {
+    return invalidArgument('a nominal diameter within the ISO 286 table, 0.001 to 0.18 m', { d });
+  }
+  if (!FIT_CLASSES.includes(fit)) {
+    return invalidArgument(`a fit class ${FIT_CLASSES.join(' | ')}`, {
+      fit,
+    });
+  }
+  const step = STEPS.findIndex((upper) => mm <= upper);
+  const at = (row: readonly number[]) => (row[step] as number) / 1e6;
+  const [holeGrade, shaftGrade, es] =
+    fit === 'H7/h6'
+      ? [at(IT7), at(IT6), 0]
+      : fit === 'H7/g6'
+        ? [at(IT7), at(IT6), at(G)]
+        : fit === 'H8/f7'
+          ? [at(IT8), at(IT7), at(F)]
+          : [at(IT11), at(IT11), at(C)];
+  const hole = [d, d + holeGrade] as const;
+  const shaft = [d + es - shaftGrade, d + es] as const;
+  const holeMid = (hole[0] + hole[1]) / 2;
+  const shaftMid = (shaft[0] + shaft[1]) / 2;
+  return ok({
+    fit,
+    nominal: d,
+    hole,
+    shaft,
+    clearance: [hole[0] - shaft[1], hole[1] - shaft[0]],
+    holeMid,
+    shaftMid,
+    clearanceMid: holeMid - shaftMid,
+  });
+}
 
 /** Lug proportions (USAF stress manual §9): edge distance and plate thickness. */
 export interface LugShape {
@@ -463,5 +529,276 @@ export function clevis(options: ClevisOptions): Result<RecipePart, ModelingError
       wall: t1,
       segments: shape.value.n,
     },
+  );
+}
+
+export interface HingeOptions extends RecipeNaming {
+  /** Length along the pin axis (+Y), centred on y = 0 (meters). */
+  readonly length: number;
+  /** Leaf width from the knuckle to the free edge. */
+  readonly leafWidth: number;
+  /** Leaf plate thickness. */
+  readonly thickness: number;
+  /** Pin diameter. */
+  readonly pin: number;
+  /** Knuckle count, odd: leaf A owns the even ones, including both ends (default 5). */
+  readonly knuckles?: number;
+  /** Screw holes per leaf (default 3). */
+  readonly holes?: number;
+  /** Angle between the leaves in degrees, 180 = flat open (default 180). */
+  readonly openAngle?: number;
+  /** Extra pin length above the top knuckle, for a spring or a cap (default 0). */
+  readonly pinOverhang?: number;
+  /** Segments around the pin (default 24). */
+  readonly segments?: number;
+}
+
+/** Declared ranges; leaf sizes and the pin scale with the length. */
+export const HINGE_RANGES = {
+  length: [0.02, 1],
+  leafWidthLengths: [0.25, 1],
+  thicknessLengths: [0.01, 0.05],
+  pinLengths: [0.02, 0.12],
+  knuckles: [3, 9],
+  holes: [0, 6],
+  openAngle: [20, 340],
+  segments: [12, 48],
+} as const satisfies Record<string, Range>;
+
+function leaf(
+  m: Model,
+  label: string,
+  from: number,
+  width: number,
+  length: number,
+  thickness: number,
+): void {
+  m.extrudePolygon({
+    points: [
+      [from, -length / 2],
+      [from + width, -length / 2],
+      [from + width, length / 2],
+      [from, length / 2],
+    ],
+    depth: thickness,
+    label,
+  });
+  m.translate(sel.createdBy(label), [0, 0, -thickness / 2]);
+}
+
+/**
+ * Butt hinge about the +Y pin axis: two leaves with countersunk screw holes (the
+ * countersinks keep the leaf label, role `countersink`)
+ * (`<name>-leaf-a` along +X, `<name>-leaf-b` turned to `openAngle`), alternating
+ * hollow knuckles (`<name>-knuckle-a`, `<name>-knuckle-b`) and a headed pin
+ * (`<name>-pin`, slot `chrome`); leaves and knuckles use slot `steel`. Parts clear
+ * each other: knuckles by an axial gap, the pin by a radial clearance. Leaf B and its
+ * knuckles are tagged `<name>-b` for opening the hinge later about the Y axis.
+ * Anchors: `axisTop`, `axisBottom`, `knuckleTop`; dimensions: `knuckleRadius`, `pinRadius`,
+ * `headRadius`.
+ */
+export function hinge(options: HingeOptions): Result<RecipePart, ModelingError> {
+  const name = options.name ?? 'hinge';
+  const { length, leafWidth, thickness, pin } = options;
+  const knuckles = options.knuckles ?? 5;
+  const holes = options.holes ?? 3;
+  const openAngle = options.openAngle ?? 180;
+  const segments = options.segments ?? 24;
+  const overhang = options.pinOverhang ?? 0;
+  const checked = checkRanges([
+    ['length', length, HINGE_RANGES.length],
+    ['leafWidth', leafWidth, [length * 0.25, length]],
+    ['thickness', thickness, [length * 0.01, length * 0.05]],
+    ['pin', pin, [length * 0.02, length * 0.12]],
+    ['knuckles', knuckles, HINGE_RANGES.knuckles, true],
+    ['holes', holes, HINGE_RANGES.holes, true],
+    ['openAngle', openAngle, HINGE_RANGES.openAngle],
+    ['segments', segments, HINGE_RANGES.segments, true],
+    ['pinOverhang', overhang, [0, length * 0.5]],
+  ]);
+  if (!checked.ok) return checked;
+  if (knuckles % 2 === 0) {
+    return invalidArgument('knuckles is odd', { knuckles }, 'pass an odd knuckle count');
+  }
+  const hole = Math.min(leafWidth * 0.12, length / (holes * 2 + 1) / 2, thickness * 1.6);
+  const bore = (pin / 2) * 1.06;
+  const knuckle = bore + Math.max(thickness, pin * 0.25);
+  const gap = length * 0.006;
+  const pitch = (length - gap * (knuckles - 1)) / knuckles;
+  const from = knuckle * 1.02;
+  const closest = degrees(2 * atan2(thickness / 2, from)) + 2;
+  const angleOk = inRange('openAngle', openAngle, [closest, 360 - closest]);
+  if (!angleOk.ok) return angleOk;
+  const m = model();
+  // A second boolean on a target holding an already-holed plate can fail to re-triangulate
+  // its keyhole faces, so each leaf is cut in its own session and appended.
+  const rim = hole + Math.min(0.4 * hole, 0.45 * thickness);
+  const rows = Array.from({ length: holes }, (_, i) => (length * (i + 0.5)) / holes - length / 2);
+  for (const [label, turned] of [
+    [`${name}-leaf-a`, false],
+    [`${name}-leaf-b`, true],
+  ] as const) {
+    const part = model();
+    leaf(part, label, from, leafWidth, length, thickness);
+    if (holes > 0) {
+      // 90 degree countersinks for flat-head screws on the face both leaves show when the
+      // hinge lies flat (+Z): leaf B is turned over afterwards, so its countersinks go in
+      // its bottom. Cutting before the turn keeps the target coordinates exact.
+      part.hole(sel.createdBy(label, turned ? 'bottom' : 'top'), {
+        kind: 'countersink',
+        diameter: 2 * hole,
+        countersink: { diameter: 2 * rim },
+        depth: 'through',
+        centers: rows.map((y) => [from + leafWidth * 0.55, turned ? -y : y] as const),
+        segments: 16,
+        label,
+      });
+    }
+    if (turned) part.rotate(sel.createdBy(label), 'y', 180);
+    m.append(part);
+  }
+  for (let i = 0; i < knuckles; i++) {
+    const y0 = -length / 2 + i * (pitch + gap);
+    m.revolve({
+      points: [
+        [bore, y0],
+        [knuckle, y0],
+        [knuckle, y0 + pitch],
+        [bore, y0 + pitch],
+        [bore, y0],
+      ],
+      segments,
+      label: `${name}-knuckle-${i % 2 === 0 ? 'a' : 'b'}`,
+    });
+  }
+  const head = length * 0.03;
+  const end = length / 2 + gap;
+  const rp = pin / 2;
+  m.revolve({
+    points: [
+      [0, -end - head],
+      [knuckle * 0.9, -end - head],
+      [knuckle * 0.9, -end],
+      [rp, -end],
+      [rp, end + overhang],
+      [knuckle * 0.9, end + overhang],
+      [knuckle * 0.9, end + overhang + head],
+      [0, end + overhang + head],
+    ],
+    segments,
+    label: `${name}-pin`,
+  });
+  const partB = sel.createdBy(`${name}-leaf-b`).or(sel.createdBy(`${name}-knuckle-b`));
+  m.tag(partB, `${name}-b`);
+  if (openAngle !== 180) m.rotate(sel.tag(`${name}-b`), 'y', 180 - openAngle);
+  m.assign(sel.all(), 'steel');
+  m.assign(sel.createdBy(`${name}-pin`), 'chrome');
+  return finishPart(
+    m,
+    name,
+    {
+      axisTop: [0, end + overhang + head, 0],
+      axisBottom: [0, -end - head, 0],
+      knuckleTop: [0, length / 2, 0],
+    },
+    { knuckleRadius: knuckle, pinRadius: rp, headRadius: knuckle * 0.9, leafFrom: from, hole, gap },
+  );
+}
+
+export interface BallBearingOptions extends RecipeNaming {
+  /** Inner (bore) diameter (meters). */
+  readonly bore: number;
+  readonly outer: number;
+  /** Width along +Y, centred on y = 0. */
+  readonly width: number;
+  /** Number of balls (default: as many as fit with a 10% gap). */
+  readonly balls?: number;
+  /** Segments around the axis (default 48). */
+  readonly segments?: number;
+}
+
+/** Declared ranges; `outer` is a multiple of the bore and `width` of the radial section. */
+export const BALL_BEARING_RANGES = {
+  bore: [0.003, 0.3],
+  outerBores: [1.6, 3.2],
+  widthSections: [0.65, 1.4],
+  segments: [24, 96],
+} as const satisfies Record<string, Range>;
+
+const arc = (cx: number, radius: number, from: number, to: number, n: number): Point2[] =>
+  arc2d(radius, from, to, n, [cx, 0]);
+
+/**
+ * Deep-groove ball bearing about +Y: inner and outer races with a ball groove
+ * (labels `<name>-inner`, `<name>-outer`, slot `steel`) and balls on the pitch circle
+ * (`<name>-ball`, slot `chrome`). Balls clear the grooves by 3% of their diameter.
+ * Anchors: `center`; dimensions: `ballDiameter`, `pitchRadius`, `balls`.
+ */
+export function ballBearing(options: BallBearingOptions): Result<RecipePart, ModelingError> {
+  const name = options.name ?? 'bearing';
+  const { bore, outer, width } = options;
+  const segments = options.segments ?? 48;
+  const section = (outer - bore) / 2;
+  const pitch = (outer + bore) / 4;
+  const ball = 0.6 * section;
+  const fit = Math.floor((2 * Math.PI * pitch) / (1.1 * ball));
+  const balls = options.balls ?? fit;
+  const checked = checkRanges([
+    ['bore', bore, BALL_BEARING_RANGES.bore],
+    ['outer', outer, [bore * 1.6, bore * 3.2]],
+    ['width', width, [section * 0.65, section * 1.4]],
+    ['balls', balls, [3, fit], true],
+    ['segments', segments, BALL_BEARING_RANGES.segments, true],
+  ]);
+  if (!checked.ok) return checked;
+  const groove = 0.53 * ball;
+  const shoulder = 0.35 * ball;
+  const opening = atan2(Math.sqrt(groove * groove - shoulder * shoulder), shoulder);
+  const ri = pitch - shoulder;
+  const ro = pitch + shoulder;
+  const h = width / 2;
+  const n = 10;
+  const m = model();
+  m.revolve({
+    points: [
+      [bore / 2, -h],
+      [ri, -h],
+      ...arc(pitch, groove, Math.PI + opening, Math.PI - opening, n),
+      [ri, h],
+      [bore / 2, h],
+      [bore / 2, -h],
+    ],
+    segments,
+    label: `${name}-inner`,
+  });
+  m.revolve({
+    points: [
+      [ro, -h],
+      [outer / 2, -h],
+      [outer / 2, h],
+      [ro, h],
+      ...arc(pitch, groove, opening, -opening, n),
+      [ro, -h],
+    ],
+    segments,
+    label: `${name}-outer`,
+  });
+  for (let k = 0; k < balls; k++) {
+    const a = (2 * Math.PI * k) / balls;
+    m.sphere({
+      radius: ball / 2,
+      widthSegments: 16,
+      heightSegments: 10,
+      center: [pitch * sin(a), 0, pitch * cos(a)],
+      label: `${name}-ball`,
+    });
+  }
+  m.assign(sel.createdBy(`${name}-inner`).or(sel.createdBy(`${name}-outer`)), 'steel');
+  m.assign(sel.createdBy(`${name}-ball`), 'chrome');
+  return finishPart(
+    m,
+    name,
+    { center: [0, 0, 0] },
+    { ballDiameter: ball, pitchRadius: pitch, balls, bore, outer, width },
   );
 }

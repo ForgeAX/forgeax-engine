@@ -13,8 +13,8 @@ import {
   VIEW_STATUS_TOPIC,
   viewDisplayFrontendPlugin,
 } from '../src/index.ts';
-import { createBackendHost, createFrontendHost } from '@forgeax/engine-host';
-import { createHostAssembly } from '@forgeax/engine-host/protocol';
+import { createBackendHost, createFrontendHost } from '@forgeax/engine-devkit/host';
+import { createHostAssembly } from '@forgeax/engine-devkit/host/protocol';
 
 function decorateBrowserPage(page) {
   const frame = {

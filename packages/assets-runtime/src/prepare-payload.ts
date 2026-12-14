@@ -1,5 +1,4 @@
 import { withMeshAabb } from '@forgeax/engine-geometry';
-import { isBrowserResolvableVideoUrl } from '@forgeax/engine-graphics-extras';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { copyPackData, packArrayStorage } from '@forgeax/engine-pack/runtime';
 import { validateTerrain } from '@forgeax/engine-terrain';
@@ -18,7 +17,6 @@ import {
   type Result,
   subsurfaceProfileShape,
 } from '@forgeax/engine-types';
-import { validateWaterRuntimeAsset } from '@forgeax/engine-water';
 import { prepareRuntimeIesProfile } from './loaders/contributions';
 import {
   inferAtlasExtent,
@@ -26,6 +24,7 @@ import {
   validateTilesetPayload,
 } from './payload-validate.js';
 import { validateMaterialPasses, validateSpriteSlices } from './registry/validate-material.js';
+import { isBrowserResolvableVideoUrl } from './video-source-provider';
 
 const assetErr = (
   code: AssetErrorCode,
@@ -99,13 +98,16 @@ export function copyPreparedAsset(asset: Asset): Asset {
   return structuredClone(asset);
 }
 
-/** Domain preparation has no Catalog, World or GPU side effects. */
+/** Built-in kinds whose payload validator belongs to the package of their decoder. */
+export function ownerValidatesPayload(kind: string): boolean {
+  return kind.startsWith('water-');
+}
+
+/**
+ * Domain preparation has no Catalog, World or GPU side effects. A payload of a kind in
+ * `ownerValidatesPayload` arrives here already validated by its decoder.
+ */
 export function prepareAssetPayload(asset: Asset): Result<Asset, AssetError> {
-  if (asset.kind.startsWith('water-')) {
-    const valid = validateWaterRuntimeAsset(asset);
-    if (!valid.ok) return err(parseErr(valid.error.expected, valid.error.hint));
-    asset = valid.value;
-  }
   if (asset.kind === 'subsurface-profile' && !subsurfaceProfileShape(asset))
     return err(
       assetErr(

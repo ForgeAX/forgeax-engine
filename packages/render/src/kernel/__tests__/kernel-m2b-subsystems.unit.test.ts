@@ -22,11 +22,13 @@ import {
 } from '@forgeax/engine-render-kernel';
 import { Transform, WaterBodyInstance } from '@forgeax/engine-scene';
 import {
+  type AssetKind,
   type MaterialAsset,
   RenderQueue,
   type TerrainAsset,
   type WaterBodyAsset,
 } from '@forgeax/engine-types';
+import { waterAssetDecoderContributions } from '@forgeax/engine-water';
 import { describe, expect, it } from 'vitest';
 import type { CloudKernelLayer } from '../../cloud/kernel-feature';
 import {
@@ -320,6 +322,8 @@ function makeFrameCtx(
 describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
   it('auto-wires WaterAdvanced, VolumetricCloud, Subsurface, OIT, Stereo, and PCSS from ECS', () => {
     const assets = new AssetRegistry();
+    for (const contribution of waterAssetDecoderContributions)
+      assets.installDecoder(contribution.kind as AssetKind<unknown>, contribution.decoder);
     const world = new World({ assets });
     const mockAssets = makeMockAssets();
     const { host, getState } = makeMockHost();
@@ -593,5 +597,62 @@ describe('Terrain LOD & Material-IDs + EcsSubsystemsSync (Wave M2B-3)', () => {
 
     world.set(camEntity, Camera, { transparency: TRANSPARENCY_SORTED }).unwrap();
     expect(collectOitClaimedEntities(world)).toBeUndefined();
+  });
+});
+
+describe('EcsSubsystemsSync material reads', () => {
+  it('reads a used material once per revision, not once per frame', () => {
+    const assets = new AssetRegistry();
+    const world = new World({ assets });
+    const mockAssets = makeMockAssets();
+    const { host } = makeMockHost();
+    const sync = new EcsSubsystemsSync();
+    const box = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+    const translucent = assets
+      .create(Materials.standard({ baseColor: [1, 0.2, 0.1, 0.5], alphaMode: 'preserve' }))
+      .unwrap();
+    world
+      .spawn(
+        { component: Transform, data: {} },
+        {
+          component: Camera,
+          data: perspective({ fov: Math.PI / 3, aspect: 1, near: 0.1, far: 100 }),
+        },
+      )
+      .unwrap();
+    const user = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: MeshFilter, data: { assetHandle: box } },
+        { component: MeshRenderer, data: { materials: [translucent] } },
+      )
+      .unwrap();
+    // A material read copies the asset: count them.
+    let reads = 0;
+    const snapshot = assets.snapshot.bind(assets);
+    assets.snapshot = ((handle: Parameters<typeof assets.snapshot>[0]) => {
+      if (Number(handle) === Number(translucent)) reads++;
+      return snapshot(handle);
+    }) as typeof assets.snapshot;
+    const frame = (materialUse = indexMaterialUse(world)) => {
+      sync.sync(world, mockAssets, host, makeFrameCtx(materialUse));
+      return sync.getStatus().oitSortedDrawCount;
+    };
+
+    for (let i = 0; i < 3; i++) expect(frame()).toBe(1);
+    expect(reads).toBe(1);
+
+    // A new revision is read again, and its new value classifies the draw.
+    assets.replace(translucent, Materials.standard({ baseColor: [1, 0.2, 0.1, 1] })).unwrap();
+    expect(frame()).toBe(0);
+    expect(frame()).toBe(0);
+    expect(reads).toBe(2);
+
+    // A material no frame uses leaves the cache; using it again reads it again.
+    expect(frame(new MaterialUseIndex())).toBe(0);
+    world.set(user, MeshRenderer, { materials: [translucent] }).unwrap();
+    expect(frame()).toBe(0);
+    expect(reads).toBe(3);
+    sync.dispose(mockAssets);
   });
 });

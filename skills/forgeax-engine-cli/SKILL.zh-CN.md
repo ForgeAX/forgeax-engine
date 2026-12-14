@@ -11,7 +11,7 @@
 | 步骤 | 命令 | 说明 |
 |:--|:--|:--|
 | 检查环境 | `project check` | Node/pnpm、清单、依赖 |
-| 单元/类型检查 | `pnpm test`、`pnpm typecheck` | `project test` 执行项目测试门禁 |
+| 单元/类型检查 | `pnpm test`、`pnpm typecheck` | `project test` 执行项目测试门禁；规则与物理可用 `createGameTest` 在 Node 中运行（[App skill](../forgeax-engine-app/SKILL.zh-CN.md)） |
 | 资产 | `asset verify`、`asset list`、`asset inspect <guid>` | GUID、sidecar、Pack、闭包 |
 | 启动游戏 | `dev start [--headless true] [--backend auto]` | 可选常驻 owner；默认有窗口 |
 | 状态 | `dev status` | phase、revision、帧、未完成 eval；stopped/unreachable |
@@ -81,7 +81,7 @@ App 桥属于 owner 启动的页面。owner 为每页生成 token，只放该页
 
 ### 视觉迭代：dev look
 
-灯光、材质、雾、后处理、相机工作保留一个 dev start --headless true owner，每次编辑后 dev look --hide-ui true --json；project play 用于游戏交互验收。look 等编辑后的 revision（waitedMs）、启动淡出、两个新帧，在常驻 owner 页面截图：--viewports（WxH[,WxH...]，仅 headless）× --cameras（固定 {name?, position, target, up?, lens?}，结束后释放）。每视图返回 name、PNG 路径（screenshot）和像素 width/height。look 只截图，不评判画面，也不报告渲染器状态；打开 PNG，编辑后再 look。没有新帧时以 live-look-frame-stalled 失败；运行时与渲染器状态用 dev status 或 dev verify 读取。
+灯光、材质、雾、后处理、相机工作保留一个 dev start --headless true owner，每次编辑后 dev look --hide-ui true --json；project play 用于游戏交互验收。look 等编辑后的 revision（waitedMs）、启动淡出、每个 ReflectionProbe 的首次捕获（最多 30 秒；pendingReflectionProbes 非零表示 PNG 中的光滑表面仍只反射天空光）、两个新帧，在常驻 owner 页面截图：--viewports（WxH[,WxH...]，仅 headless）× --cameras（固定 {name?, position, target, up?, lens?}，结束后释放）。每视图返回 name、PNG 路径（screenshot）和像素 width/height。look 只截图，不评判画面，也不报告渲染器状态；打开 PNG，编辑后再 look。没有新帧时以 live-look-frame-stalled 失败；运行时与渲染器状态用 dev status 或 dev verify 读取。
 
 --view luminance 额外写 <view>-luminance.png/.json，显示曝光和色调映射前、用于 bloom 阈值的线性 HDR 帧：相机阈值周围整档假彩色、smoothstep knee 阴影线及 min/max/mean、低于/位于 knee/高于的比例。--samples '[[x,y],...]'（最多 32 个）取每个返回视图 PNG 的像素，并在该视图的 samples 中返回（采样使用与该 PNG 相同的相机和尺寸：带 --cameras 时采样这些相机，否则采样当前视图） HDR rgb、luminance、ev、bloom 类别和权重，以及最前表面的实体、路径、mesh、含 emissive 的材质槽、世界坐标。HDR 是合成像素；实体仅为最近表面，烟/玻璃后可能命中透明层而非光源。
 
@@ -109,10 +109,11 @@ HUD 正常而 Canvas 白/透明通常是渲染错误；JSON 带 rendererError（
 |:--|:--|
 | 外部 forge.json 游戏静态构建 | forgeax project build <project> --base <url> --out-dir <dir> --json |
 | 安装 Engine 与 CLI | `npm install -g @forgeax/engine` |
-| 新建/初始化/检查外部项目 | project new [dir] --template empty\|game-3d / project init / project check |
+| 新建/初始化/检查外部项目 | project new [dir] --template empty\|game-2d\|game-3d / project init / project check |
 | 本地 Engine 技能 | project skill install / project skill verify |
 | 含 Engine 的 Web ZIP | project package --format web-zip [--output release/game-web.zip] [--compress=false]；默认较大 JSON 用 zstd 存储，false 保留明文 |
 | 原生 WebView 安装包 | project package --format tauri --platform windows\|macos\|linux\|android\|ios --json |
+| 原生桌面安装包（Engine 自有 Host；默认平台为 Windows x64 MSI，另有 Apple Silicon DMG） | project package --format native --platform windows --publisher <name> --version <x.y.z> --node-dist <dir> --vc-runtime <dir> --json / project package --format native --platform macos --arch arm64 --bundle-id <reverse.dns.id> --version <x.y.z> --node-dist <dir> --json |
 | 导出其他宿主 Tauri 项目 | project package --format tauri --platform ios --prepare-only --json |
 | 单 HTML 离线候选 | project package --format single-html --output release/game-offline.html --json |
 | Canvas + HTML/Shadow DOM 截图 | project capture --backend auto --require-ui --output <png> --json |
@@ -131,7 +132,7 @@ Tauri 打包要求新输出目录（--output，默认 release/<id>-tauri-<platfo
 区分 ForgeAX 导出/构建与平台工具配置、人工同意。登录、签名凭据、手机信任/开发者模式、首次 keychain 提示由操作人员准备；配置后工具可自动化后续签名部署。ADB 测试不同于普通 APK 安装；iOS 开发测试不同于 App Store/TestFlight。代理辅助安装/快捷方式设置应与 Engine 能力分开描述。见平台配置。设备验收前检查 Android ELF/APK 16 KB 页对齐。原生包在 artifacts/，结果区分 prepared/built，运行时验收仍为 not-run；另跑桌面包 smoke（60 完成帧及 Host 清理），Android/iOS 需设备验收。签名/输出见 [DevKit](../../packages/devkit/README.md)。
 
 > [!IMPORTANT]
-> project new 必须明确模板：3D 用 game-3d，其余 empty。目标必须在 Engine 安装目录外，根或子目录报 project-target-inside-sdk；已有外部项目用 project init。game-3d 复制可运行第三人称参考（场景、可见对象/碰撞体、角色/材质/动画 Pack、UI）；保留、调整、替换、删除前读生成 README，同步更新场景、运行代码和 Pack 引用。
+> project new 必须明确模板：3D 用 game-3d，2D 平台跳跃用 game-2d，其余 empty。目标必须在 Engine 安装目录外，根或子目录报 project-target-inside-sdk；已有外部项目用 project init。game-3d 复制可运行第三人称参考（场景、可见对象/碰撞体、角色/材质/动画 Pack、UI）；保留、调整、替换、删除前读生成 README，同步更新场景、运行代码和 Pack 引用。
 
 项目创建使用已安装 Engine 的模板，并为项目固定该 Engine 版本。将项目的锁文件与游戏源文件一起管理。
 
@@ -546,7 +547,7 @@ dev eval 查询当前实例；领域插件拥有 import/Cook/Meta/LKG 策略。
 
 ### 深入
 
-[状态机](../forgeax-engine-state/SKILL.zh-CN.md)。
+[ECS 资源](../forgeax-engine-ecs/SKILL.zh-CN.md)。
 
 > [!CAUTION]
 > eval 可调用 renderer.dispose()、despawn、清 AssetRegistry，无代码级拦截。生产无 server（app.remote undefined）；开发调用者执行前必须检查破坏性调用。

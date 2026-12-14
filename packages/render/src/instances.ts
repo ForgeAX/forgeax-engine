@@ -1,5 +1,5 @@
 import type { ArrayRangesChange } from '@forgeax/engine-ecs/projection';
-import type { RhiErrorCode } from '@forgeax/engine-rhi';
+import type { RhiErrorCode } from '@forgeax/engine-types/internal/rhi';
 import { InstanceTransformsStrideMismatchError } from './errors/component-validation';
 import { issueInstanceGenerations } from './instance-generations';
 

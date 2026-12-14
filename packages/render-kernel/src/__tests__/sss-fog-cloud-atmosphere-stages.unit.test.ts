@@ -886,17 +886,17 @@ describe('Stream B3: Volumetric Cloud (E-P0-10)', () => {
 });
 
 describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P0-11, DTL-P0-6)', () => {
-  it('runs LUTs + background pre-opaque (zero depth read), publishes atmosphereCloudSources, and uses rgba16float on WebGL2', () => {
-    // 1. Compute path (WebGPU / Native): compute LUTs + pre-opaque atmosphere-background + post-opaque composition.
+  it('runs LUTs pre-opaque and sky background post-opaque by default (UE 5.8.1), preserves opt-in pre-opaque background, publishes atmosphereCloudSources, and uses rgba16float on WebGL2', () => {
+    // 1. Default compute path (UE 5.8.1): compute LUTs pre-opaque; sky background + aerial composition post-opaque.
     const computeMock = createMockAssets();
     const atmoCompute = createAtmosphereSkyKernelFeature(computeMock.assets, {
       supportsCompute: true,
     }).unwrap();
     expect(atmoCompute.feature.stage).toBe('before-opaque');
-    expect(hasPreOpaqueAtmosphereBackground([atmoCompute.feature])).toBe(true);
+    expect(hasPreOpaqueAtmosphereBackground([atmoCompute.feature])).toBe(false);
     expect(atmoCompute.aerialFeature?.stage).toBe('after-opaque');
     expect(atmoCompute.aerialFeature?.after).toEqual(
-      expect.arrayContaining(['kernel.ssr', 'kernel.opaque-fog']),
+      expect.arrayContaining(['kernel.ssr', 'kernel.opaque-fog', 'lumen-hwrt']),
     );
     expect(atmoCompute.aerialFeature?.before).toEqual(
       expect.arrayContaining(['kernel.volumetric-cloud', 'kernel.water-advanced']),
@@ -919,10 +919,7 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
       'atmosphere-aerial-perspective',
       'atmosphere-aerial-perspective-fast',
     ]);
-    expect(compCap.rasterPasses.map((p) => p.name)).toEqual([ATMOSPHERE_BACKGROUND_PASS_NAME]);
-    const bgPass = requireDefined(compCap.rasterPasses[0], 'atmosphere-background pass');
-    expect(bgPass.desc.colorAttachments[0]?.loadOp).toBe('clear');
-    expect(bgPass.desc.reads?.some((r) => r === sceneDepth)).toBe(false);
+    expect(compCap.rasterPasses.map((p) => p.name)).toEqual([]);
     expect(buildPreOpaqueAtmosphereBackgroundWgsl()).not.toContain('atmosphereDepth');
 
     // Extras published for clouds, opaque solar transmittance, and addOpaqueFogPasses.
@@ -932,7 +929,6 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
     expect(cloudSources?.distantSkyLight).toBeDefined();
     const bundle = readGraphAtmosphereBundle(compTargets);
     expect(bundle?.aerialPerspective).toBeDefined();
-    expect(compTargets.extras[ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_KEY]).toBe(sceneColor);
     expect(compTargets.extras[ATMOSPHERE_EXTRAS_KEY]).toBeDefined();
 
     // R1-P0-9: infinite Reverse-Z (`far: Infinity`) never writes Infinity/NaN into atmosphere UBO.
@@ -952,13 +948,8 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
       expect(Number.isFinite(atmoUbo[i])).toBe(true);
     }
 
-    // R1-P1-3: when frame.sampleCount === 4 but no targets.extras.msaaColor exists (target is 1x sceneColor),
-    // atmosphere-background MUST draw with a 1x shader (never sampleCount=4 shader on 1x target!).
-    const bgExec4xOn1x = runPassPrepareAndEncode(bgPass, makeDummyFrame({ sampleCount: 4 }));
-    const bgDrawnShader = computeMock.shaders.find((s) => s.id === bgExec4xOn1x.draws[0]?.shader);
-    expect(bgDrawnShader?.sampleCount ?? 1).toBe(1);
-
-    // Post-opaque aerialFeature reuses pre-opaque LUTs, emits atmosphere-opaque-composition, and sets ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_KEY.
+    // Post-opaque aerialFeature reuses pre-opaque LUTs, emits depth-tested atmosphere-background +
+    // atmosphere-opaque-composition, and sets ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_KEY.
     requireDefined(atmoCompute.aerialFeature, 'aerialFeature')
       .install(compCap.builder, compTargets)
       .unwrap();
@@ -966,7 +957,38 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
       ATMOSPHERE_BACKGROUND_PASS_NAME,
       ATMOSPHERE_COMPOSITION_PASS_NAME,
     ]);
+    const bgPass = requireDefined(compCap.rasterPasses[0], 'atmosphere-background pass');
+    expect(bgPass.desc.colorAttachments[0]?.loadOp).toBe('load');
     expect(compTargets.extras[ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_KEY]).toBe(sceneColor);
+
+    // R1-P1-3: when frame.sampleCount === 4 but no targets.extras.msaaColor exists (target is 1x sceneColor),
+    // atmosphere-background MUST draw with a 1x shader (never sampleCount=4 shader on 1x target!).
+    const bgExec4xOn1x = runPassPrepareAndEncode(bgPass, makeDummyFrame({ sampleCount: 4 }));
+    const bgDrawnShader = computeMock.shaders.find((s) => s.id === bgExec4xOn1x.draws[0]?.shader);
+    expect(bgDrawnShader?.sampleCount ?? 1).toBe(1);
+
+    // Explicit opt-in `stage: 'before-opaque'` preserves legacy pre-opaque clear background (zero depth read).
+    const preOptMock = createMockAssets();
+    const atmoPre = createAtmosphereSkyKernelFeature(preOptMock.assets, {
+      supportsCompute: true,
+      stage: 'before-opaque',
+    }).unwrap();
+    expect(hasPreOpaqueAtmosphereBackground([atmoPre.feature])).toBe(true);
+    const preCap = createCapturingBuilder();
+    const preColor = preCap.makeHandle('scene-color', 'rgba16float');
+    const preDepth = preCap.makeHandle('scene-depth', 'depth32float');
+    const preTargets = createPipelineTargets({
+      sceneColor: preColor,
+      sceneDepth: preDepth,
+      outputTarget: preCap.makeHandle('out', 'rgba8unorm'),
+    });
+    atmoPre.feature.install(preCap.builder, preTargets).unwrap();
+    expect(preCap.rasterPasses.map((p) => p.name)).toEqual([ATMOSPHERE_BACKGROUND_PASS_NAME]);
+    expect(preCap.rasterPasses[0]?.desc.colorAttachments[0]?.loadOp).toBe('clear');
+    expect(preCap.rasterPasses[0]?.desc.reads?.some((r) => r === preDepth)).toBe(false);
+    expect(preTargets.extras[ATMOSPHERE_BACKGROUND_PRE_OPAQUE_EXTRA_KEY]).toBe(preColor);
+    atmoPre.dispose();
+
     // R1-P0-8 / R4-P0-9: running addOpaqueFogPasses AFTER aerialFeature emits ZERO duplicate passes!
     const dupFogCache = createOpaqueFogShaderCache(computeMock.assets);
     const dupCap = createCapturingBuilder();
@@ -995,6 +1017,9 @@ describe('Stream B3: Pre-Opaque Atmosphere & Analytic Opaque Fog (E-P0-13, CAP-P
     });
     atmoGl.feature.install(glCap.builder, glTargets).unwrap();
     requireDefined(atmoGl.iblFeature, 'iblFeature').install(glCap.builder, glTargets).unwrap();
+    requireDefined(atmoGl.aerialFeature, 'aerialFeature')
+      .install(glCap.builder, glTargets)
+      .unwrap();
 
     expect(glCap.computePasses).toHaveLength(0);
     expect(glCap.rasterPasses.map((p) => p.name)).toEqual(

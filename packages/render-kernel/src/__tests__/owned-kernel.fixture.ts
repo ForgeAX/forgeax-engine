@@ -1,4 +1,4 @@
-import { ensureReady } from '@forgeax/engine-wgpu-wasm';
+import { ensureReady } from '@forgeax/engine-render-wasm';
 import {
   type KernelGpuDeviceObserver,
   type WasmWgpuKernelModule,

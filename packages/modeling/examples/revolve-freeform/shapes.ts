@@ -2,7 +2,7 @@ import {
   nurbsSegment,
   type ProfileSegment,
   revolveProfile,
-} from '../../src/brep/revolve-profile.ts';
+} from '../../src/brep/build.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import type { P2 } from '../../src/brep/vec.ts';
 

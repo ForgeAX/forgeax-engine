@@ -1,7 +1,7 @@
 import type {
   EngineWorkspaceProjectHandle,
   EngineWorkspaceProjectPreparation,
-} from '@forgeax/engine-app';
+} from '@forgeax/engine-app/workspace';
 import type {
   PluginPackProgress,
   PluginPackSourceProgress,

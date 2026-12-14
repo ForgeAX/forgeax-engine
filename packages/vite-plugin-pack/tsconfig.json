@@ -21,7 +21,7 @@
       "path": "../codec"
     },
     {
-      "path": "../ddc"
+      "path": "../pack"
     },
     {
       "path": "../fbx"
@@ -31,9 +31,6 @@
     },
     {
       "path": "../image"
-    },
-    {
-      "path": "../pack"
     },
     {
       "path": "../types"
@@ -48,7 +45,7 @@
       "path": "../vfx-compiler"
     },
     {
-      "path": "../vfx-render"
+      "path": "../vfx"
     }
   ],
   "exclude": [

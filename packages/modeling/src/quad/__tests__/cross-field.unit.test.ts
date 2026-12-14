@@ -9,8 +9,8 @@ import {
 } from '../../../examples/quad-field/models';
 import { DEFAULT_WORK_BUDGET, WorkMeter } from '../../compute/job';
 import { solveSparse, TripletList } from '../../compute/sparse';
-import { type CrossFieldOptions, crossField } from '../cross-field';
-import type { TriMesh } from '../trimesh';
+import { type CrossFieldOptions, crossField } from './helpers/cross-field';
+import type { TriMesh } from './helpers/trimesh';
 
 function solve(mesh: TriMesh, options: CrossFieldOptions = {}) {
   const r = crossField(mesh, options);

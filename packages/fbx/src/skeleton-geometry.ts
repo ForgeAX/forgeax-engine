@@ -4,7 +4,7 @@ import {
   morphPositionExtent,
 } from '@forgeax/engine-animation/animated-bounds';
 import { deriveAnimationTargetId } from '@forgeax/engine-animation/target-id';
-import { fitShadowCapsules } from '@forgeax/engine-skinning';
+import { fitShadowCapsules } from '@forgeax/engine-geometry/skinning';
 import type { AnimationClipPod, MeshAsset, SkeletonPod } from '@forgeax/engine-types';
 import type { FbxRawDocument } from './parse-mesh.js';
 import { buildFbxNodePaths, buildFbxParentMap, type FbxRawNodes } from './parse-scene.js';

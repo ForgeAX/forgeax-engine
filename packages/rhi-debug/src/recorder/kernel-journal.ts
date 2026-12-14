@@ -28,7 +28,7 @@ export function createKernelJournalRecorder(read: KernelJournalReader): Recorder
     resolve?.(result);
   };
   const capture = (frames: number): Promise<Result<EncodedTape, RhiDebugError>> => {
-    if (state !== 'idle')
+    if (state !== 'idle') {
       return Promise.resolve(
         err(
           createRhiDebugError('capture-busy', {
@@ -37,6 +37,7 @@ export function createKernelJournalRecorder(read: KernelJournalReader): Recorder
           }),
         ),
       );
+    }
     state = 'armed';
     framesLeft = Math.max(1, Math.floor(frames));
     generation += 1;
@@ -45,9 +46,6 @@ export function createKernelJournalRecorder(read: KernelJournalReader): Recorder
     });
   };
   return {
-    get backend(): never {
-      throw new Error('a kernel journal records no RHI backend');
-    },
     get captureGeneration() {
       return generation;
     },

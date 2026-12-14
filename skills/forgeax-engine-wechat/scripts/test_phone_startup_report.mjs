@@ -263,7 +263,7 @@ test('an unavailable result dialog cannot replace the original startup failure',
     wx => { wx.showModal = () => { throw Error('native dialog unavailable'); }; });
   assert.equal(f.report().observation.renderer.startupError.code, 'original-failure');
 });
-const wasmStack = '    at wgpu_core::storage::Storage::get (wasm://wasm/wgpu_wasm.wasm-015fe636:3617609:1)\n    at wasm-function[3210]:0x373426';
+const wasmStack = '    at wgpu_core::storage::Storage::get (wasm://wasm/render_wasm.wasm-015fe636:3617609:1)\n    at wasm-function[3210]:0x373426';
 const panicMessage = panicText + '\n\nStack:\n\nError\n    at error (https://private-host.invalid/game.js?token=private-query:1:2)\n' + wasmStack + '\n\n';
 
 test('bundled startup lifetime is explicit, source-bound and stops before report transfer', async () => {
@@ -275,7 +275,7 @@ test('bundled startup lifetime is explicit, source-bound and stops before report
     const f = fixture({ phase: 'scene' }, { observeWasmLifetime: enabled,
       reportUrl: 'http://127.0.0.1:19143/startup-test' }, {}, undefined, undefined, undefined,
     context => { context.WXWebAssembly = owner; context.FinalizationRegistry = undefined; });
-    const exports = (await owner.instantiate('wgpu.wasm', { './wgpu_wasm_bg.js': {} })).instance.exports;
+    const exports = (await owner.instantiate('wgpu.wasm', { './render_wasm_bg.js': {} })).instance.exports;
     exports.rhiwgpuqueue_submit(); exports.__wbg_rhiwgpucommandencoder_free(48, 1);
     memory.grow(1); f.advance(2000); f.handlers.Hide();
     const report = f.report(), observed = report.nativeWasmErrors;
@@ -325,7 +325,7 @@ test('lifetime passively counts late GL fences inside and outside synchronous su
   const f = fixture({ phase: 'scene' }, { observeWasmLifetime: true, deadlineMs: 600000 }, {}, undefined, undefined,
     wx => { wx.createCanvas = () => ({ getContext: () => gl }); }, context => { context.WXWebAssembly = owner; });
   f.context.wx.createCanvas().getContext('webgl2');
-  exports = (await owner.instantiate('wgpu.wasm', { './wgpu_wasm_bg.js': {} })).instance.exports;
+  exports = (await owner.instantiate('wgpu.wasm', { './render_wasm_bg.js': {} })).instance.exports;
   for (let i = 0; i < 6005; i++) exports.rhiwgpuqueue_submit(false);
   queryValue = 0x9119; exports.rhiwgpuqueue_submit(true);
   throwQuery = true;
@@ -383,7 +383,7 @@ test('large terminal errors keep their original bounds while lifetime samples fi
     context => { context.WXWebAssembly = owner; });
   for (let i = 0; i < 4; i++) f.context.wx.createCanvas().getContext('webgl2').fenceSync();
   for (let i = 0; i < 2; i++) {
-    const exports = (await owner.instantiate('wgpu.wasm', { './wgpu_wasm_bg.js': {} })).instance.exports;
+    const exports = (await owner.instantiate('wgpu.wasm', { './render_wasm_bg.js': {} })).instance.exports;
     exports.rhiwgpuqueue_submit();
   }
   f.advance(599000);
@@ -543,7 +543,7 @@ test('delayed fence probes begin after the ready baseline and record synchronous
     fenceProbeDelayMs: 10000, fenceProbeIntervalMs: 1000, deadlineMs: 60000 }, {}, undefined, undefined,
     wx => { wx.createCanvas = () => ({ getContext: () => gl }); }, context => { context.WXWebAssembly = owner; });
   f.context.wx.createCanvas().getContext('webgl2');
-  exports = (await owner.instantiate('wgpu.wasm', { './wgpu_wasm_bg.js': {} })).instance.exports;
+  exports = (await owner.instantiate('wgpu.wasm', { './render_wasm_bg.js': {} })).instance.exports;
   f.advance(4750); f.state(ready(100, 50)); f.advance(5000);
   f.state(ready(110, 60)); f.advance(5250);
   gl.getSyncParameter(sync, 0x9114); f.advance(14999); gl.getSyncParameter(sync, 0x9114);
@@ -723,8 +723,8 @@ test('stack depth capability failures and another owner replacement remain expli
 });
 
 test('retains a full 64-frame WASM caller stack and bounds a panic flood within the existing receiver envelope', () => {
-  const stack = Array.from({ length: 64 }, (_, index) => '    at wgpu_wasm.wasm.render_owner::long_resource_call_' + index +
-    ' (wasm://wasm/wgpu_wasm.wasm-015fe636:wasm-function[' + index + ']:0x3be994)').join('\n');
+  const stack = Array.from({ length: 64 }, (_, index) => '    at render_wasm.wasm.render_owner::long_resource_call_' + index +
+    ' (wasm://wasm/render_wasm.wasm-015fe636:wasm-function[' + index + ']:0x3be994)').join('\n');
   const f = fixture({ phase: 'scene' });
   for (let i = 0; i < 20; i++) f.context.console.error(panicText + '\n\nStack:\n\n' + stack);
   f.state({ phase: 'failed', startupError: { detail: {

@@ -74,7 +74,9 @@ export abstract class RapierDerivedWorld extends RapierNativeQueries {
   protected abstract readonly staticResidency: StaticPhysicsResidency;
 
   protected readonly motionReadback = new BodyMotionReadback();
-  protected readonly collisions = new RapierCollisionLedger<Rapier3DCollisionEvent>();
+  protected readonly collisions = new RapierCollisionLedger<
+    Omit<Rapier3DCollisionEvent, 'sequence'>
+  >();
 
   /** One backend owns every derived shape; these maps are not a second world. */
   protected readonly derivedBodies = new Map<number, DerivedBodyRecord>();
@@ -217,7 +219,7 @@ export abstract class RapierDerivedWorld extends RapierNativeQueries {
     );
   }
 
-  protected pushCollisionEvent(event: Rapier3DCollisionEvent): void {
+  protected pushCollisionEvent(event: Omit<Rapier3DCollisionEvent, 'sequence'>): void {
     const ordered =
       event.entityA <= event.entityB
         ? event
@@ -820,20 +822,12 @@ export abstract class RapierDerivedWorld extends RapierNativeQueries {
       : undefined;
   }
 
-  private pruneShapeEvents(
-    events: { entityA: number; entityB: number; shapeA?: string; shapeB?: string }[],
-    entity: number,
-    shapeIds: ReadonlySet<string>,
-  ): void {
-    for (let index = events.length - 1; index >= 0; index--) {
-      const event = events[index];
-      if (event === undefined) continue;
-      if (
+  private pruneShapeEvents(entity: number, shapeIds: ReadonlySet<string>): void {
+    this.collisions.removeEvents(
+      (event) =>
         (event.entityA === entity && event.shapeA !== undefined && shapeIds.has(event.shapeA)) ||
-        (event.entityB === entity && event.shapeB !== undefined && shapeIds.has(event.shapeB))
-      )
-        events.splice(index, 1);
-    }
+        (event.entityB === entity && event.shapeB !== undefined && shapeIds.has(event.shapeB)),
+    );
   }
 
   private retireCredentialAccepted(
@@ -977,8 +971,7 @@ export abstract class RapierDerivedWorld extends RapierNativeQueries {
         const index = this.retiredDerivedBodies.indexOf(owned);
         if (index >= 0) this.retiredDerivedBodies.splice(index, 1);
       }
-      this.pruneShapeEvents(this.collisions.pending, entity, shapeIds);
-      this.pruneShapeEvents(this.collisions.history, entity, shapeIds);
+      this.pruneShapeEvents(entity, shapeIds);
       this.derivedCollisionReceipts.delete(current);
       this.clearEntityDerivedMaps(entity);
       this.derivedBodySources.delete(entity);

@@ -363,33 +363,6 @@ export function resolveCanonicalVertexLayouts(
   return [];
 }
 
-function detectSceneDepthSlot(code: string): number | undefined {
-  const depthMatch =
-    /@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*(\d+)\s*\)\s*var\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*texture_depth_2d\b/.exec(
-      code,
-    );
-  if (depthMatch !== null && depthMatch[1] !== undefined) {
-    return Number(depthMatch[1]);
-  }
-  if (/@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*1\s*\)\s*var\b/.test(code)) {
-    return 1;
-  }
-  return undefined;
-}
-
-function detectUsesViewUniform(code: string): boolean {
-  const stripped = code.replace(/\/\/[^\n]*/g, '');
-  const match =
-    /@group\s*\(\s*0\s*\)\s*@binding\s*\(\s*0\s*\)\s*var\s*<\s*uniform\s*>\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(
-      stripped,
-    );
-  if (match === null || match[1] === undefined) return false;
-  const vsEntry = detectShaderEntryPoint(stripped, '@vertex', 'vs_main');
-  const fsEntry = detectShaderEntryPoint(stripped, '@fragment', 'fs_main');
-  const reachable = collectReachableWgslBody(stripped, [vsEntry, fsEntry]);
-  return new RegExp(`\\b${match[1]}\\b`).test(reachable);
-}
-
 function extractTopLevelWgslFunctions(code: string): ReadonlyMap<string, string> {
   const fns = new Map<string, string>();
   const re = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
@@ -1250,9 +1223,10 @@ export class FeatureBridgeResourceRegistry {
       ),
     );
     if (!reg.ok) return false;
-    const sceneDepthSlot = detectSceneDepthSlot(resolvedCode);
     const group0Bindings = parseGroupBindings(resolvedCode, 0);
     const group1Bindings = parseGroupBindings(resolvedCode, 1);
+    // An automatic layout contains only resources reached from the selected entry points.
+    const sceneDepthSlot = group0Bindings.find((entry) => entry.kind === 'depth-2d')?.binding;
     this.graphicsPrograms.set(key, {
       name: decl.name,
       key: progKey,
@@ -1265,7 +1239,9 @@ export class FeatureBridgeResourceRegistry {
         ),
       usesSceneDepthBinding: sceneDepthSlot !== undefined,
       sceneDepthSlot,
-      usesViewUniform: detectUsesViewUniform(resolvedCode),
+      usesViewUniform: group0Bindings.some(
+        (entry) => entry.binding === 0 && entry.kind === 'uniform',
+      ),
       usesShadowCasterUniform: group0Bindings.some(
         (entry) => entry.binding === 7 && entry.kind === 'uniform',
       ),

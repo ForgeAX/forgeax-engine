@@ -1,15 +1,13 @@
-import { StateSet } from "@forgeax/engine-state";
 import { defineSystem } from "@forgeax/engine-ecs";
 import { FixedUpdate, Time, Update, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { Camera } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { inState } from '@forgeax/engine-state';
 import type { AnimatedMaterialTarget } from '../animated-target-material';
 import { resetAnimatedMaterial, stepAnimatedMaterial } from '../animated-target-material';
 import type { DebugAxesHandle } from '../debug-axes';
 import { stepRotatingTargets } from '../rotating-target';
 import { CameraRig } from '../components/gameplay';
-import { GameState } from '../gameplay-state';
+import { GameplayPhaseUpdate, GAMEPLAY_STATE_WITNESS_KEY, isPlaying } from '../gameplay-state';
 
 export type PresentationSystemsContext = {
   readonly world: World;
@@ -29,7 +27,7 @@ export type PresentationSystemsContext = {
 export function installPresentationSystems(ctx: PresentationSystemsContext): void {
   const systemToken1 = defineSystem({
     name: 'game-rotating-targets',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     after: [FixedUpdate],
     queries: [],
     fn: () => {
@@ -43,7 +41,7 @@ export function installPresentationSystems(ctx: PresentationSystemsContext): voi
 ctx.world.addSystem(Update, systemToken1).unwrap();
   const systemToken2 = defineSystem({
     name: 'game-debug-axes',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     after: [systemToken1],
     queries: [],
     fn: () => ctx.debugAxes.draw(),
@@ -51,9 +49,9 @@ ctx.world.addSystem(Update, systemToken1).unwrap();
 ctx.world.addSystem(Update, systemToken2).unwrap();
   const systemToken3 = defineSystem({
     name: 'game-reset-camera',
-    runIf: inState(GameState, 'Reset'),
+    runIf: (world) => world.getResource(GAMEPLAY_STATE_WITNESS_KEY).phase === 'Reset',
     queries: [],
-    after: [StateSet],
+    after: [GameplayPhaseUpdate],
     before: [FixedUpdate],
     fn: () => {
       ctx.world.set(ctx.camera, Transform, { pos: [ctx.initX, ctx.topDownY, ctx.initZ + ctx.topDownOffsetZ], quat: ctx.topQuaternion });

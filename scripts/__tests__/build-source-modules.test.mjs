@@ -8,14 +8,14 @@ import '../../config/__tests__/tsup-base.test.mjs';
 
 const script = resolve('scripts/build.mjs');
 
-test('build fails fast with one actionable line when the modeling submodule is missing', (t) => {
+test('build fails fast with one actionable line when packages/modeling is missing', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'forgeax-build-source-modules-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const result = spawnSync(process.execPath, [script, '--engine'], { cwd: root, encoding: 'utf8' });
   assert.equal(result.status, 1);
   assert.match(
     result.stderr,
-    /build-source-module-missing: modeling submodule missing: run bun fx setup/,
+    /build-source-module-missing: packages\/modeling\/package\.json missing in workspace checkout/,
   );
   assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND|Cannot find/);
 });

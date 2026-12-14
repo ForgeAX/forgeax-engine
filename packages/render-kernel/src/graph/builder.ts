@@ -686,6 +686,25 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
         `backdrop and output both reference texture '${output.name}'`,
       );
     }
+    if (desc.background !== undefined) {
+      const bg = this.textures[desc.background.id];
+      if (bg === undefined || bg.name !== desc.background.name) {
+        return kernelErr(
+          'kernel-handle-invalid',
+          `KernelRenderGraph(${name})`,
+          'a valid graph background texture for fused native UI pass',
+          `background '${desc.background.name}' is invalid for this graph`,
+        );
+      }
+      if (bg.id === backdrop.id || bg.id === output.id) {
+        return kernelErr(
+          'kernel-pass-resource-conflict',
+          `KernelRenderGraph(${name})`,
+          'distinct background, backdrop, and UI output textures',
+          `background '${bg.name}' aliases backdrop or output`,
+        );
+      }
+    }
     const check = this.registerPassName(name);
     if (!check.ok) return check;
     this.passes.push({ kind: 'native-ui', name, desc });
@@ -854,12 +873,21 @@ export class KernelRenderGraphBuilder<Frame> implements KernelRenderGraphBuilder
       case 'readback':
         return this.analyzeReadbackPass(pass.name, pass.desc, index, tracking, passNames, deps);
       case 'native-ui': {
-        const { backdrop, output } = pass.desc;
+        const { backdrop, output, background } = pass.desc;
         const inputTrack = tracking[backdrop.id] as TextureTracking;
         const outputTrack = tracking[output.id] as TextureTracking;
-        touchTex(inputTrack, index, USAGE_COPY_SRC);
-        const read = recordRead(inputTrack, backdrop.name, index, pass.name, passNames, deps);
-        if (!read.ok) return read;
+        if (background !== undefined) {
+          const bgTrack = tracking[background.id] as TextureTracking;
+          touchTex(bgTrack, index, USAGE_TEXTURE_BINDING);
+          const bgRead = recordRead(bgTrack, background.name, index, pass.name, passNames, deps);
+          if (!bgRead.ok) return bgRead;
+          touchTex(inputTrack, index, USAGE_RENDER_ATTACHMENT | USAGE_COPY_SRC);
+          recordWrite(inputTrack, backdrop.name, index, pass.name, passNames, deps);
+        } else {
+          touchTex(inputTrack, index, USAGE_COPY_SRC);
+          const read = recordRead(inputTrack, backdrop.name, index, pass.name, passNames, deps);
+          if (!read.ok) return read;
+        }
         touchTex(outputTrack, index, USAGE_RENDER_ATTACHMENT);
         recordWrite(outputTrack, output.name, index, pass.name, passNames, deps);
         return ok(undefined);

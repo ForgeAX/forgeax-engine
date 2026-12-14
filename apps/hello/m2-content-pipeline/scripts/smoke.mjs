@@ -10,7 +10,7 @@ import { reimportReuseMeta } from '@forgeax/engine-image';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { scan } from '@forgeax/engine-pack/scanner';
 import { discoverPluginAssets } from '@forgeax/engine-devkit/plugin-build';
-import { loadGameProjectSync } from '@forgeax/engine-project';
+import { loadGameProjectSync } from '@forgeax/engine-devkit/project';
 
 const here = resolve(fileURLToPath(new URL('.', import.meta.url)));
 const root = resolve(here, '..', '..', '..', '..');

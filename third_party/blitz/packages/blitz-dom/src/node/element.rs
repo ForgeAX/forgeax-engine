@@ -80,6 +80,9 @@ pub struct ElementData {
 
     pub mask_images: ThinVec<Option<ImageResourceData>>,
 
+    /// CSS Content Level 3 `content: url(<image>)` replacement image on regular elements.
+    pub content_image: Option<ImageResourceData>,
+
     /// Parley text layout (elements with inline inner display mode only)
     pub inline_layout_data: Option<Box<TextLayout>>,
 
@@ -299,6 +302,7 @@ impl std::fmt::Debug for ElementData {
             .field("special_data", &self.special_data)
             .field("background_images", &self.background_images)
             .field("mask_images", &self.mask_images)
+            .field("content_image", &self.content_image)
             .field("inline_layout_data", &self.inline_layout_data)
             .field("list_item_data", &self.list_item_data)
             .field("template_contents", &self.template_contents)
@@ -326,6 +330,7 @@ impl Clone for ElementData {
             special_data: self.special_data.clone(),
             background_images: self.background_images.clone(),
             mask_images: self.mask_images.clone(),
+            content_image: self.content_image.clone(),
             inline_layout_data: self.inline_layout_data.clone(),
             list_item_data: self.list_item_data.clone(),
             template_contents: self.template_contents,
@@ -463,6 +468,7 @@ impl ElementData {
             shadow_root: None,
             background_images: ThinVec::new(),
             mask_images: ThinVec::new(),
+            content_image: None,
 
             stylo_element_data: Default::default(),
             selector_flags: Cell::new(ElementSelectorFlags::empty()),
@@ -583,6 +589,30 @@ impl ElementData {
         }
     }
 
+    /// The active replaced image for this element, honoring CSS Content Level 3
+    /// `content: url(<image>)` ahead of the element's intrinsic `special_data` image.
+    pub fn effective_image_data(&self) -> Option<&ImageData> {
+        if let Some(res) = &self.content_image {
+            return (res.status == Status::Ok).then_some(&res.image);
+        }
+        self.image_data()
+    }
+
+    pub fn effective_raster_image_data(&self) -> Option<&RasterImageData> {
+        match self.effective_image_data()? {
+            ImageData::Raster(data) => Some(data),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "svg")]
+    pub fn effective_svg_data(&self) -> Option<&usvg::Tree> {
+        match self.effective_image_data()? {
+            ImageData::Svg(data) => Some(&data.tree),
+            _ => None,
+        }
+    }
+
     pub fn raster_image_data_mut(&mut self) -> Option<&mut RasterImageData> {
         match self.image_data_mut()? {
             ImageData::Raster(data) => Some(data),
@@ -615,6 +645,14 @@ impl ElementData {
     pub fn svg_data(&self) -> Option<&usvg::Tree> {
         match self.image_data()? {
             ImageData::Svg(data) => Some(&data.tree),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "svg")]
+    pub fn svg_image_data(&self) -> Option<&SvgImageData> {
+        match self.image_data()? {
+            ImageData::Svg(data) => Some(data),
             _ => None,
         }
     }

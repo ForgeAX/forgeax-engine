@@ -42,7 +42,6 @@ function smokeAppBuilds(entries) {
 // Pure CPU owners consume their own inputs and package outputs, not Engine profiles.
 const packageOnlyUnitOwners = new Set([
   '@forgeax/engine-content',
-  '@forgeax/engine-naga',
   '@forgeax/engine-shader-compiler',
   '@forgeax/engine-modeling',
   ...packageOnlyNodeAppProjects,
@@ -359,7 +358,7 @@ async function prepareFocus(plan, assetsSourceRoot, run) {
     return run(buildArgs);
   }
   // Semantic receipts validate current inputs and every generated output.
-  for (const owner of ['wgpu-wasm', 'fbx', 'codec'])
+  for (const owner of ['render-wasm', 'fbx', 'codec'])
     await run([`packages/${owner}/scripts/ensure-wasm.mjs`]);
   for (const dimension of ['2d', '3d']) {
     try {

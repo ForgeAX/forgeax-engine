@@ -3,7 +3,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fieldQuads } from '../../src/quad/field-quads.ts';
+import { fieldQuads } from '../../src/quad/remesh.ts';
 import {
   contactSheet,
   drawLegend,

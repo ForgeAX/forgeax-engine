@@ -22,6 +22,7 @@ import {
 } from '@forgeax/engine-render-kernel';
 import type { MaterialRenderState } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
+import * as weight from '../../__tests__/oit-reference.fixture';
 import {
   CameraError,
   TRANSPARENCY_SORTED,
@@ -30,7 +31,6 @@ import {
 } from '../../components/camera';
 import { classifyOitDraw, OIT_ACCUMULATE_BLEND, OIT_INELIGIBLE_REASONS } from '../eligibility';
 import { resolveTransparencyView, type TransparencyViewDrawInput } from '../view';
-import * as weight from '../weight';
 
 const OIT_WGSL = readFileSync(
   fileURLToPath(new URL('../../../../shader/src/oit.wgsl', import.meta.url)),

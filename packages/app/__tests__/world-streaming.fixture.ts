@@ -7,22 +7,21 @@ import {
 } from '@forgeax/engine-ecs';
 import { vec3 } from '@forgeax/engine-math';
 import type { Plugin } from '@forgeax/engine-plugin';
+import { RigidBody } from '@forgeax/engine-physics';
 import { RapierPhysicsWorld3D } from '@forgeax/engine-physics-rapier3d';
 import { Camera, CameraView, DirectionalLight, perspective } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import {
-  StreamingAnchor,
-  type WorldPartition,
-  type WorldStreamingStatus,
-  worldStreamingPlugin,
-} from '../src/index';
+import { StreamingAnchor, type WorldStreamingStatus, worldStreamingPlugin } from '../src/index';
 import { LEVEL_STREAMING_SOURCE_COMPONENTS } from '../src/levels/source-preflight';
 
 export interface WorldStreamingFixtureInput {
-  readonly cellGuids: readonly string[];
+  /** GUID of the cooked world. */
+  readonly world: string;
+  /** Cooked cell id of each cell the probe reports, by the probe's name for it. */
+  readonly cellIds: Readonly<Record<(typeof STREAMING_CELL_IDS)[number], string>>;
   readonly cellOrigins: readonly (readonly number[])[];
-  /** Content budget of the detail layer, in bytes. */
-  readonly detailContentByteBudget: number;
+  /** Content budget of the world, in bytes. */
+  readonly contentByteBudget: number;
   /** Retire a cell's unused cached assets when it unloads. */
   readonly releaseCache?: boolean;
 }
@@ -45,8 +44,14 @@ export interface StreamingProbeStatus {
       contentBytes: number;
       evicted: boolean;
       failure?: string;
+      /** Whether the cell's objects are placed; absent while they are not wanted. */
+      objects?: boolean;
     }
   >;
+  /** Entities with a rigid body in the World: the fixture's only one is the crate object. */
+  readonly bodies: number;
+  /** `worldStreaming.ready` for a small region around each cell's origin. */
+  readonly ready: Record<string, boolean>;
   /** Whether a downward physics ray finds the cell's static collision. */
   readonly hits: Record<string, boolean>;
   /** Updates since the last `cover` request in which neither representation was fully shown. */
@@ -54,36 +59,6 @@ export interface StreamingProbeStatus {
   /** Updates in which the proxy and a detail cell were both in their active phase. */
   readonly overlaps: number;
   readonly error?: string;
-}
-
-/** The partition every execution tier streams: one proxy replaced by two detail cells, one far cell. */
-export function streamingFixturePartition(input: WorldStreamingFixtureInput): WorldPartition {
-  const bounds = (index: number, min: readonly number[], max: readonly number[]) => {
-    const origin = input.cellOrigins[index] as readonly number[];
-    return {
-      min: [origin[0]! + min[0]!, origin[1]! + min[1]!, origin[2]! + min[2]!] as const,
-      max: [origin[0]! + max[0]!, origin[1]! + max[1]!, origin[2]! + max[2]!] as const,
-    };
-  };
-  const box = [[-1, -1, -1], [2, 2, 1]] as const;
-  return {
-    layers: [
-      {
-        name: 'detail',
-        activeRadius: 20,
-        preparedRadius: 40,
-        hysteresis: 5,
-        contentByteBudget: input.detailContentByteBudget,
-      },
-      { name: 'proxy', activeRadius: 150, preparedRadius: 220 },
-    ],
-    cells: [
-      { id: 'detail-0', scene: input.cellGuids[0] as string, bounds: bounds(0, ...box), replaces: 'proxy' },
-      { id: 'detail-1', scene: input.cellGuids[1] as string, bounds: bounds(1, ...box), replaces: 'proxy' },
-      { id: 'proxy', scene: input.cellGuids[2] as string, bounds: bounds(2, [-3, -1, -1], [4, 2, 4]), layer: 'proxy' },
-      { id: 'far', scene: input.cellGuids[3] as string, bounds: bounds(3, ...box) },
-    ],
-  };
 }
 
 function describe(cause: unknown): string {
@@ -162,7 +137,9 @@ export function worldStreamingFixturePlugins(
       };
       // The participation phase itself: a Level is not `current` while its exchange is pending,
       // yet it keeps participating as before until the boundary commits both sides.
-      const phase = (id: string) => streaming.cell(id)?.level?.phase;
+      const cellOf = (id: (typeof STREAMING_CELL_IDS)[number]) =>
+        streaming.cell(input.cellIds[id]);
+      const phase = (id: (typeof STREAMING_CELL_IDS)[number]) => cellOf(id)?.level?.phase;
       const sample = defineSystem({
         name: 'world-streaming-probe-sample',
         queries: [],
@@ -182,7 +159,7 @@ export function worldStreamingFixturePlugins(
         streaming: streaming.inspect(),
         cells: Object.fromEntries(
           STREAMING_CELL_IDS.map((id) => {
-            const cell = streaming.cell(id);
+            const cell = cellOf(id);
             return [
               id,
               {
@@ -199,8 +176,16 @@ export function worldStreamingFixturePlugins(
                       renderAccepted: cell.level.renderAccepted,
                     }),
                 ...(cell?.failure === undefined ? {} : { failure: describe(cell.failure) }),
+                ...(cell?.objects === undefined ? {} : { objects: cell.objects.placed }),
               },
             ];
+          }),
+        ),
+        ready: Object.fromEntries(
+          STREAMING_CELL_IDS.map((id, index) => {
+            const [x, , z] = input.cellOrigins[index] as readonly number[];
+            const near = [(x as number) - 0.25, (z as number) - 0.25, (x as number) + 0.25, (z as number) + 0.25] as const;
+            return [id, streaming.ready(near)];
           }),
         ),
         hits: Object.fromEntries(
@@ -216,6 +201,12 @@ export function worldStreamingFixturePlugins(
         ),
         holes,
         overlaps,
+        bodies: (() => {
+          const bodies = world.query({ read: [RigidBody] });
+          let count = 0;
+          if (bodies.ok) for (const span of bodies.value.spans().unwrap()) count += span.length;
+          return count;
+        })(),
       });
       const receive = ({ data }: MessageEvent<{ id: number; kind: string; x?: number }>) => {
         try {
@@ -251,7 +242,8 @@ export function worldStreamingFixturePlugins(
   };
   return [
     worldStreamingPlugin({
-      partition: streamingFixturePartition(input),
+      world: input.world,
+      contentByteBudget: input.contentByteBudget,
       releaseCache: input.releaseCache === true,
     }),
     probe,

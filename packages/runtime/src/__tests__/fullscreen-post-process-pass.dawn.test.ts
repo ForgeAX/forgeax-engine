@@ -36,7 +36,6 @@ import type {
   RendererHostAssembly,
   RendererLegacyHostAdapter,
 } from '@forgeax/engine-render/internal/construct-renderer';
-import type { Buffer } from '@forgeax/engine-rhi';
 import { Transform } from '@forgeax/engine-scene';
 import { describe, expect, it } from 'vitest';
 import {
@@ -44,6 +43,7 @@ import {
   drawReadyFrame,
 } from '../../../../scripts/test/ready-render-frame.mjs';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
+import type { Buffer } from './test-rhi-types.fixture';
 
 const LIGHTWEIGHT_DAWN = process.env.FORGEAX_DAWN_LIGHTWEIGHT === '1';
 // All acceptance checks are center/readback/finite-value checks. Keep the

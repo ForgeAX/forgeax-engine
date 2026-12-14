@@ -180,7 +180,7 @@ function packageJson(spec) {
       '@forgeax/engine-runtime': 'workspace:*',
     },
     devDependencies: {
-      '@forgeax/engine-vite-plugin-rhi-debug': 'workspace:*',
+      '@forgeax/engine-rhi-debug': 'workspace:*',
       '@forgeax/engine-vite-plugin-shader': 'workspace:*',
       '@webgpu/types': '^0.1.71',
       vite: '8.0.10',
@@ -247,7 +247,7 @@ function files(spec) {
 `,
     'vite.config.ts': `import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import vitePluginRhiDebug from '@forgeax/engine-vite-plugin-rhi-debug';
+import vitePluginRhiDebug from '@forgeax/engine-rhi-debug/vite';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
 import { defineConfig } from 'vite';
 

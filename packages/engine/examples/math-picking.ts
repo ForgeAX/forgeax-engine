@@ -1,6 +1,6 @@
 import type { EntityHandle, World } from '@forgeax/engine/ecs';
 import { type box3, type Mat4, mat4, ray, type Vec3, vec2, vec3 } from '@forgeax/engine/math';
-import { pickVertex, pickVertexOnEntity, type VertexHit } from '@forgeax/engine/picking';
+import { pickVertex, pickVertexOnEntity, type VertexHit } from '@forgeax/engine/runtime/picking';
 import { GlobalTransform, propagateTransforms } from '@forgeax/engine/scene';
 
 export function readPoseAndProject(

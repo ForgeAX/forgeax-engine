@@ -2,8 +2,8 @@
 import { describe, expect, it } from 'vitest';
 import { triangleArea } from '../../geom';
 import type { EditMesh } from '../../mesh';
+import { validateMesh } from '../../model-validation';
 import { uvOverlapPairs } from '../../uv-overlap';
-import { validateMesh } from '../../validate';
 import { cone, revolve, sphere, torus } from '../build';
 import { tessellate } from '../tessellate';
 import type { Shape } from '../types';

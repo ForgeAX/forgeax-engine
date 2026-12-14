@@ -63,6 +63,13 @@ test('only self-contained fixture copies omit the optional Engine content librar
     await reduceTestProject(root);
     assert.deepEqual(JSON.parse(await readFile(manifestPath, 'utf8')), manifest);
 
+    // A fixture that imports the library's ids loads its assets, so it keeps the mount.
+    const consumer = resolve(root, 'assets/sounds.ts');
+    await writeFile(consumer, "import { EngineContent } from '@forgeax/engine/content';\n");
+    await reduceTestProject(root, { omitEngineContent: true });
+    assert.deepEqual(JSON.parse(await readFile(manifestPath, 'utf8')), manifest);
+    await rm(consumer);
+
     await reduceTestProject(root, { omitEngineContent: true });
     assert.deepEqual(JSON.parse(await readFile(manifestPath, 'utf8')), {
       ...manifest,

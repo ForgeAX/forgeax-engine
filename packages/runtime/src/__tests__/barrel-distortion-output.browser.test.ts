@@ -21,8 +21,8 @@ import type { AssetHandle, TextureAsset } from '@forgeax/engine-types';
 import { afterEach, describe, expect, it } from 'vitest';
 import { page } from 'vitest/browser';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
-import { pickDisplay } from '../../../picking/src/display-picking';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';
+import { pickDisplay } from '../picking/display-picking';
 import { testAssets } from './helpers/runtime-assets';
 
 const WIDTH = 128;

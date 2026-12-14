@@ -66,6 +66,8 @@ export interface NativeHttpResponse {
   readonly statusText: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly body: Uint8Array;
+  /** Final URL after following any HTTP redirects, when reported by the native HTTP stack. */
+  readonly finalUrl?: string;
 }
 
 export interface NativeVfsByteRange {

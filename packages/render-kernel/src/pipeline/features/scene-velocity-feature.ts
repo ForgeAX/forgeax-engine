@@ -209,6 +209,7 @@ export interface SceneVelocityDrawItem {
   readonly vertexCount: number;
   readonly indexBuf: BufferId | undefined;
   readonly indexCount: number;
+  readonly firstIndex?: number | undefined;
   readonly isUint32: boolean;
   readonly currModel: Float32Array;
   readonly prevModel: Float32Array;
@@ -229,8 +230,22 @@ export interface SceneVelocityDrawItem {
   readonly jointCount?: number | undefined;
   /** Optional alpha-masked cutout threshold (`> 0` enables alpha-masked velocity/depth discard). */
   readonly alphaCutoff?: number | undefined;
-  /** Optional albedo/alpha texture bound for alpha-masked velocity discard. */
+  /** Optional albedo/baseColor texture bound for alpha-masked velocity discard (`.a`). */
   readonly alphaTextureId?: TextureId | undefined;
+  /** Optional separate alpha-mask texture bound for `alphaTexture` materials (channel selected by `alphaTextureChannel`). */
+  readonly alphaMaskTextureId?: TextureId | undefined;
+  /** Channel index `0..3` (R/G/B/A, default `3`) sampled from `alphaMaskTextureId`. */
+  readonly alphaTextureChannel?: number | undefined;
+  /** Optional material sampler used when sampling masked cutout textures (defaults to `frame.defaultMaterialSampler`). */
+  readonly alphaSamplerId?: SamplerId | undefined;
+  /** Material `baseColorFactor.a` multiplier applied before cutout compare (default `1.0`). */
+  readonly baseColorAlpha?: number | undefined;
+  /** Optional 2x3 UV affine transform `[m0, m1, m2, m3, ox, oy]` matching `kernelWgslTransformUv`. */
+  readonly uvTransform?: readonly [number, number, number, number, number, number] | undefined;
+  /** Optional V-axis texture flip matching `forward-opaque`'s `flipYBaseColor` (`mat_flags & 16u`). */
+  readonly flipY?: boolean | undefined;
+  /** Optional hardware face culling mode matching `forward-opaque` (defaults to `'none'` when omitted). */
+  readonly cullMode?: GPUCullMode | undefined;
   /** Optional compact 20B `[pos(3), uv(2)]` vertex buffer for alpha-masked velocity draws. */
   readonly maskedVertexBuf?: BufferId | undefined;
   /** Optional bitmask of render layers matched against `frame.camera.cullMask`. */
@@ -325,6 +340,23 @@ function classifyVelocityDrawKind(item: SceneVelocityDrawItem): VelocityDrawKind
   return 'rigid';
 }
 
+function computeVelocityTemporalMipBias(renderScale: number): number {
+  const resolutionFraction = Math.max(1e-4, renderScale);
+  const bias = -Math.max(-Math.log2(resolutionFraction), 0) - 0.3;
+  const clamped = Math.min(Math.max(Math.max(bias, -2), -4), 4);
+  const step = 8 / 1024;
+  return Math.ceil(clamped / step) * step;
+}
+
+function resolveVelocitySurfaceMipBias(frame: KernelStandardPipelineFrame): number {
+  const explicit = frame.surfaceMipBias ?? frame.camera.surfaceMipBias;
+  if (explicit !== undefined && Number.isFinite(explicit)) return explicit;
+  if (frame.temporalActive === true) {
+    return computeVelocityTemporalMipBias(frame.renderScale ?? 1);
+  }
+  return 0;
+}
+
 function registerVelocityVariantShaders(
   assets: KernelAssetApi,
   spec: {
@@ -336,6 +368,7 @@ function registerVelocityVariantShaders(
     readonly vertexBufferLayouts: readonly GPUVertexBufferLayout[];
     readonly maxVertexStreamCount?: number | undefined;
     readonly depthFormat: GPUTextureFormat;
+    readonly cullMode: GPUCullMode;
     readonly labelPrefix: string;
   },
 ): VelocityVariantShaderSet | undefined {
@@ -360,7 +393,7 @@ function registerVelocityVariantShaders(
     colorFormats: [],
     depthStencil,
     sampleCount: 1,
-    cullMode: 'none',
+    cullMode: spec.cullMode,
     primitiveTopology: 'triangle-list',
     label: `${spec.labelPrefix}.depth-prepass`,
   });
@@ -376,7 +409,7 @@ function registerVelocityVariantShaders(
     colorTargets: [{ format: 'r32uint' }],
     depthStencil,
     sampleCount: 1,
-    cullMode: 'none',
+    cullMode: spec.cullMode,
     primitiveTopology: 'triangle-list',
     label: `${spec.labelPrefix}.writer`,
   });
@@ -395,7 +428,7 @@ function registerVelocityVariantShaders(
     colorTargets: [{ format: 'rg32uint' }],
     depthStencil,
     sampleCount: 1,
-    cullMode: 'none',
+    cullMode: spec.cullMode,
     primitiveTopology: 'triangle-list',
     label: `${spec.labelPrefix}.writer-rg32`,
   });
@@ -409,7 +442,7 @@ function registerVelocityVariantShaders(
     colorTargets: [{ format: 'rgba16float' }],
     depthStencil,
     sampleCount: 1,
-    cullMode: 'none',
+    cullMode: spec.cullMode,
     primitiveTopology: 'triangle-list',
     label: `${spec.labelPrefix}.coverage`,
   });
@@ -423,7 +456,7 @@ function registerVelocityVariantShaders(
     colorTargets: [{ format: 'rgba16float' }],
     depthStencil,
     sampleCount: 4,
-    cullMode: 'none',
+    cullMode: spec.cullMode,
     primitiveTopology: 'triangle-list',
     label: `${spec.labelPrefix}.msaa-temporal`,
   });
@@ -584,7 +617,7 @@ export function createSceneVelocityKernelFeature(
     msaaTemporal: msaaTemporalShader,
   };
   const variantShadersByKey = new Map<string, VelocityVariantShaderSet>([
-    ['rigid|depth32float', rigidShaders],
+    ['rigid|depth32float|none', rigidShaders],
   ]);
   let alphaSampler: SamplerId | undefined;
   let fallbackWhiteTex: TextureId | undefined;
@@ -596,6 +629,7 @@ export function createSceneVelocityKernelFeature(
       const sRes = assets.createSampler({
         magFilter: 'linear',
         minFilter: 'linear',
+        mipmapFilter: 'linear',
         addressModeU: 'repeat',
         addressModeV: 'repeat',
         label: 'kernel.scene-velocity.alpha-sampler',
@@ -623,11 +657,14 @@ export function createSceneVelocityKernelFeature(
   const ensureVariantShaders = (
     kind: VelocityDrawKind,
     depthFormat: GPUTextureFormat = 'depth32float',
+    cullMode: GPUCullMode = 'none',
   ): VelocityVariantShaderSet => {
-    const key = `${kind}|${depthFormat}`;
+    const key = `${kind}|${depthFormat}|${cullMode}`;
     const cached = variantShadersByKey.get(key);
     if (cached !== undefined) return cached;
     const fmtSuffix = depthFormat === 'depth32float' ? '' : `.${depthFormat}`;
+    const cullSuffix = cullMode === 'none' ? '' : `.${cullMode}`;
+    const suffix = `${fmtSuffix}${cullSuffix}`;
     let created: VelocityVariantShaderSet | undefined;
     if (kind === 'rigid') {
       created = registerVelocityVariantShaders(assets, {
@@ -638,7 +675,8 @@ export function createSceneVelocityKernelFeature(
         vertexBufferLayouts: VELOCITY_VERTEX_LAYOUTS,
         maxVertexStreamCount: 1,
         depthFormat,
-        labelPrefix: `kernel.scene-velocity.rigid${fmtSuffix}`,
+        cullMode,
+        labelPrefix: `kernel.scene-velocity.rigid${suffix}`,
       });
     } else if (kind === 'instanced') {
       created = registerVelocityVariantShaders(assets, {
@@ -649,7 +687,8 @@ export function createSceneVelocityKernelFeature(
         vertexBufferLayouts: VELOCITY_INSTANCED_VERTEX_LAYOUTS,
         maxVertexStreamCount: 1,
         depthFormat,
-        labelPrefix: `kernel.scene-velocity.instanced${fmtSuffix}`,
+        cullMode,
+        labelPrefix: `kernel.scene-velocity.instanced${suffix}`,
       });
     } else if (kind === 'skinned') {
       created = registerVelocityVariantShaders(assets, {
@@ -659,7 +698,8 @@ export function createSceneVelocityKernelFeature(
         temporalFragmentEntryPoint: 'fs_temporal_depth',
         vertexBufferLayouts: VELOCITY_SKINNED_VERTEX_LAYOUTS,
         depthFormat,
-        labelPrefix: `kernel.scene-velocity.skinned${fmtSuffix}`,
+        cullMode,
+        labelPrefix: `kernel.scene-velocity.skinned${suffix}`,
       });
     } else {
       created = registerVelocityVariantShaders(assets, {
@@ -670,7 +710,8 @@ export function createSceneVelocityKernelFeature(
         temporalFragmentEntryPoint: 'fs_temporal_depth_masked',
         vertexBufferLayouts: VELOCITY_MASKED_VERTEX_LAYOUTS,
         depthFormat,
-        labelPrefix: `kernel.scene-velocity.masked${fmtSuffix}`,
+        cullMode,
+        labelPrefix: `kernel.scene-velocity.masked${suffix}`,
       });
     }
     if (created !== undefined) {
@@ -744,8 +785,8 @@ export function createSceneVelocityKernelFeature(
   const viewUboF32 = new Float32Array(SCENE_VELOCITY_VIEW_BYTES / 4);
   const viewUboBytes = new Uint8Array(viewUboF32.buffer);
 
-  // Per-draw uniform: 5 mat4 (80 floats) + 2 vec4 (8 floats) = 88 floats = 352 bytes
-  const drawUboF32 = new Float32Array(88);
+  // Per-draw uniform: 5 mat4 (80 floats) + 5 vec4 (20 floats) = 100 floats = 400 bytes
+  const drawUboF32 = new Float32Array(100);
   const drawUboBytes = new Uint8Array(drawUboF32.buffer);
 
   interface PreparedVelDraw {
@@ -792,16 +833,44 @@ export function createSceneVelocityKernelFeature(
       const preparedCoverage: PreparedVelDraw[] = [];
       const covIndirectIndexByDraw: number[] = [];
 
+      const writeItemMaskUniform = (
+        item: SceneVelocityDrawItem,
+        invW: number,
+        invH: number,
+        surfaceMipBias: number,
+      ): void => {
+        drawUboF32[85] = invW;
+        drawUboF32[86] = invH;
+        drawUboF32[87] = item.alphaCutoff ?? 0;
+        const uvXf = item.uvTransform;
+        if (uvXf !== undefined) {
+          drawUboF32.set(uvXf, 88);
+        } else {
+          drawUboF32[88] = 1;
+          drawUboF32[89] = 0;
+          drawUboF32[90] = 0;
+          drawUboF32[91] = 1;
+          drawUboF32[92] = 0;
+          drawUboF32[93] = 0;
+        }
+        drawUboF32[94] = surfaceMipBias;
+        drawUboF32[95] = item.baseColorAlpha ?? 1;
+        drawUboF32[96] = item.flipY === true ? 1 : 0;
+        drawUboF32[97] = item.alphaMaskTextureId !== undefined ? 1 : 0;
+        drawUboF32[98] = (item.alphaTextureChannel ?? 3) & 3;
+        drawUboF32[99] = 0;
+      };
+
       const buildItemBindingSet = (
         res: KernelGraphFrameResources,
         item: SceneVelocityDrawItem,
         kind: VelocityDrawKind,
         invW: number,
         invH: number,
+        surfaceMipBias: number,
+        defaultMaterialSampler: SamplerId | undefined,
       ): BindingSetId => {
-        drawUboF32[85] = invW;
-        drawUboF32[86] = invH;
-        drawUboF32[87] = item.alphaCutoff ?? 0;
+        writeItemMaskUniform(item, invW, invH, surfaceMipBias);
         const slice = res.writeUniform(drawUboBytes);
         const b = res.beginBindingSet();
         b.bindUniformSlice(0, slice.offset, slice.length);
@@ -815,8 +884,13 @@ export function createSceneVelocityKernelFeature(
         } else if (kind === 'masked') {
           const maskedRes = ensureMaskedResources();
           if (maskedRes !== undefined) {
+            const fallbackSampler =
+              defaultMaterialSampler && defaultMaterialSampler !== 0
+                ? defaultMaterialSampler
+                : maskedRes.sampler;
             b.bindTexture(1, item.alphaTextureId ?? maskedRes.white);
-            b.bindSampler(2, maskedRes.sampler);
+            b.bindSampler(2, item.alphaSamplerId ?? fallbackSampler);
+            b.bindTexture(3, item.alphaMaskTextureId ?? maskedRes.white);
           }
         }
         return b.finish();
@@ -835,6 +909,8 @@ export function createSceneVelocityKernelFeature(
         outW: number,
         outH: number,
         cullMask: number,
+        surfaceMipBias: number,
+        defaultMaterialSampler: SamplerId | undefined,
       ): void => {
         const invRw = 1 / Math.max(1, rw);
         const invRh = 1 / Math.max(1, rh);
@@ -858,8 +934,26 @@ export function createSceneVelocityKernelFeature(
           drawUboF32[82] = near;
           drawUboF32[83] = safeFar;
           drawUboF32[84] = isOrtho ? 1 : 0;
-          const bg = buildItemBindingSet(res, item, kind, invRw, invRh);
-          const covBg = separateCovBg ? buildItemBindingSet(res, item, kind, invOutW, invOutH) : bg;
+          const bg = buildItemBindingSet(
+            res,
+            item,
+            kind,
+            invRw,
+            invRh,
+            surfaceMipBias,
+            defaultMaterialSampler,
+          );
+          const covBg = separateCovBg
+            ? buildItemBindingSet(
+                res,
+                item,
+                kind,
+                invOutW,
+                invOutH,
+                surfaceMipBias,
+                defaultMaterialSampler,
+              )
+            : bg;
           const entry: PreparedVelDraw = { item, kind, bg, covBg };
           preparedCoverage.push(entry);
           if (item.writeVelocity || !item.motionValid || item.reactive > 0) {
@@ -890,7 +984,7 @@ export function createSceneVelocityKernelFeature(
           const it = entry.item;
           args[i * 5] = it.indexCount;
           args[i * 5 + 1] = it.instanceCount ?? 1;
-          args[i * 5 + 2] = 0;
+          args[i * 5 + 2] = it.firstIndex ?? 0;
           args[i * 5 + 3] = 0;
           args[i * 5 + 4] = 0;
         }
@@ -938,7 +1032,7 @@ export function createSceneVelocityKernelFeature(
           const it = entry.item;
           args[slot * 5] = it.indexCount;
           args[slot * 5 + 1] = it.instanceCount ?? 1;
-          args[slot * 5 + 2] = 0;
+          args[slot * 5 + 2] = it.firstIndex ?? 0;
           args[slot * 5 + 3] = 0;
           args[slot * 5 + 4] = 0;
           slot += 1;
@@ -1008,6 +1102,8 @@ export function createSceneVelocityKernelFeature(
           frame.width,
           frame.height,
           frame.camera.cullMask ?? 0xffff_ffff,
+          resolveVelocitySurfaceMipBias(frame),
+          frame.defaultMaterialSampler,
         );
         prepareDynamicIndirectArgs();
         prepareCoverageIndirectArgs();
@@ -1045,7 +1141,7 @@ export function createSceneVelocityKernelFeature(
         if (p.kind === 'instanced' && it.instanceBuf !== undefined) {
           pass.setVertexBuffer((1 | VB_SLOT_BUFFER_FLAG) >>> 0, it.instanceBuf);
         }
-        const useMeshIb = !useMaskedBuf && it.meshId !== undefined && it.indexBuf === undefined;
+        const useMeshIb = it.meshId !== undefined && it.indexBuf === undefined;
         if (it.indexCount > 0 && (useMeshIb || it.indexBuf !== undefined)) {
           if (useMeshIb && it.meshId !== undefined) {
             pass.setIndexBuffer(it.meshId, it.isUint32, 0, false);
@@ -1055,7 +1151,7 @@ export function createSceneVelocityKernelFeature(
           if (indirectBuffer !== undefined && indirectByteOffset >= 0) {
             pass.drawIndexedIndirect(indirectBuffer, indirectByteOffset);
           } else {
-            pass.drawIndexed(it.indexCount, instCount, 0, 0, 0);
+            pass.drawIndexed(it.indexCount, instCount, it.firstIndex ?? 0, 0, 0);
           }
         } else {
           pass.draw(it.vertexCount, instCount, 0, 0);
@@ -1077,7 +1173,7 @@ export function createSceneVelocityKernelFeature(
           const instCount = p.item.instanceCount ?? 1;
           if (!indirect && instCount <= 0) continue;
           const targetShader = selectVariantShaderForMode(
-            ensureVariantShaders(p.kind, depthFormat),
+            ensureVariantShaders(p.kind, depthFormat, p.item.cullMode ?? 'none'),
             mode,
           );
           if (targetShader !== boundShader) {
@@ -1267,7 +1363,7 @@ export function createSceneVelocityKernelFeature(
               const instCount = p.item.instanceCount ?? 1;
               if (covSlot < 0 && instCount <= 0) continue;
               const targetShader = selectVariantShaderForMode(
-                ensureVariantShaders(p.kind, 'depth32float'),
+                ensureVariantShaders(p.kind, 'depth32float', p.item.cullMode ?? 'none'),
                 'coverage',
               );
               if (targetShader !== boundShader) {

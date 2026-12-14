@@ -1,6 +1,6 @@
 import { runInNewContext } from 'node:vm';
 import { expect, it } from 'vitest';
-import { tauriLibrarySource } from '../tauri-source.js';
+import { tauriLibrarySource, tauriSmokeScript } from '../tauri-source.js';
 
 it('waits for the renderer inspection method before observing completed frames', async () => {
   const source = tauriLibrarySource.match(/const SMOKE: &str = r#"([\s\S]*?)"#;/)?.[1];
@@ -71,4 +71,32 @@ it('waits for the renderer inspection method before observing completed frames',
       },
     },
   ]);
+});
+
+it('a timed-out packaged smoke reports the last Host phase and a hidden window', () => {
+  const source = tauriSmokeScript.match(/^const timedOut = [^\n]*$/m)?.[0];
+  expect(source).toBeDefined();
+  const timedOut = runInNewContext(`${source}; timedOut`) as (last?: unknown) => string;
+  expect(timedOut()).toBe('Tauri smoke timed out before the Host reported: {}');
+  expect(timedOut({ phase: 'document-loaded', visibility: 'visible', startupError: '' })).toBe(
+    'Tauri smoke timed out after the Host reported: {"phase":"document-loaded","visibility":"visible","startupError":""}',
+  );
+  const hidden = timedOut({ phase: 'document-loaded', visibility: 'hidden', startupError: '' });
+  expect(hidden).toContain('"visibility":"hidden"');
+  expect(hidden).toContain('unlocked desktop session');
+  expect(tauriSmokeScript).toContain('if (!exited) throw new Error(timedOut(last));');
+});
+
+it('a macOS smoke Host renders while its window is occluded and says so; ordinary launches do not', () => {
+  // An occluded WKWebView (a locked or covered desktop) hides its document and stops its frames.
+  expect(tauriLibrarySource).toContain('_setWindowOcclusionDetectionEnabled: false');
+  // The view is already in its window, so WebKit must recompute its visibility.
+  expect(tauriLibrarySource).toMatch(
+    /_setWindowOcclusionDetectionEnabled: false\];\s*let _: \(\) = msg_send!\[native, setHidden: true\];\s*let _: \(\) = msg_send!\[native, setHidden: false\];/,
+  );
+  const calls = tauriLibrarySource.match(/^.*ignore_window_occlusion\(&window\).*$/gm) ?? [];
+  expect(calls).toEqual(['            if smoke { ignore_window_occlusion(&window)?; }']);
+  expect(tauriLibrarySource).toContain(
+    '"occlusionIgnored": state.occlusion_ignored.load(Ordering::SeqCst)',
+  );
 });

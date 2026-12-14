@@ -43,6 +43,7 @@ import {
   Visibility,
 } from './components';
 import { ClippingPlanes } from './components/clipping-planes';
+import { GlyphText } from './components/glyph-text';
 import { GpuMeshVertexSource } from './components/gpu-mesh-vertex-source';
 import { LensFlare } from './components/lens-flare';
 import { LightShafts } from './components/light-shafts';
@@ -78,6 +79,7 @@ const RENDER_COMPONENTS: readonly Component[] = [
   Fog,
   Cloth,
   Flesh,
+  GlyphText,
   GpuMeshVertexSource,
   Instances,
   Layer,

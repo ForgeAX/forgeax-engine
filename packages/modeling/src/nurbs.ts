@@ -1,29 +1,41 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
-  createRustSurfaceLocator,
   type KernelResult,
+  type RustFfDomainOutcome,
+  type RustFfErrorPayload,
   type RustNurbsDomainOutcome,
   type RustNurbsErrorPayload,
+  rustFfFillN,
   rustNurbsApproximate,
+  rustNurbsBirailSurface,
   rustNurbsCheckCurve,
   rustNurbsCheckSurface,
   rustNurbsCompatibleCurves,
   rustNurbsElevateCurve,
-  rustNurbsFitKnots,
+  rustNurbsFairSurface,
+  rustNurbsFitSurface,
   rustNurbsInsertKnot,
   rustNurbsInterpolate,
   rustNurbsInterpolateGrid,
   rustNurbsLoftSurface,
+  rustNurbsMatchSurfaces,
   rustNurbsNetworkSurface,
   rustNurbsNormalizeCurve,
+  rustNurbsOffsetSurface,
   rustNurbsRefineCurve,
-  rustNurbsSolveDense,
   rustNurbsSplitCurve,
   rustNurbsSurfaceClosest,
+  rustNurbsSurfaceCompatible,
+  rustNurbsSurfaceElevate,
+  rustNurbsSurfaceExtend,
+  rustNurbsSurfaceInsertKnot,
+  rustNurbsSurfaceRefine,
+  rustNurbsSurfaceSplit,
   rustNurbsSurfaceTranspose,
-} from '@forgeax/modeling-kernel';
+  rustNurbsSweepSurface,
+} from '@forgeax/modeling-kernel/poly';
+import { cos } from './dmath';
 import {
-  degenerateGeometry,
   MODELING_ERROR_HINTS,
   type ModelingError,
   type ModelingErrorCode,
@@ -31,19 +43,678 @@ import {
 } from './errors';
 import type { Tuple3 } from './geom';
 import { kernelErrorToModelingError } from './mesh-store-rust';
-import { fairSurface, fitSurface } from './nurbs-fit';
-import { matchSurfaces } from './nurbs-match';
-import { offsetSurface } from './nurbs-offset';
-import {
-  surfaceCompatible,
-  surfaceElevate,
-  surfaceExtend,
-  surfaceInsertKnot,
-  surfaceRefine,
-  surfaceSplit,
-} from './nurbs-surface';
-import { birailSurface, sweepSurface } from './nurbs-sweep';
-import { fillN } from './surface-fill';
+import { type EdgeResidual, measureEdge } from './surface-analysis';
+
+/**
+ * Surface algebra (The NURBS Book chapter 5 applied per direction): knot insertion,
+ * refinement, degree elevation, isoparametric split, extension and compatibility. Every
+ * operation except `extend` keeps the shape exactly; each acts on the control lines
+ * running along one parameter direction and leaves the other direction untouched.
+ */
+export type SurfaceDirection = 'u' | 'v';
+
+/** A boundary of a patch: `u0` is the isoparm u = u-min (it runs along v). */
+export const PATCH_SIDES = ['u0', 'u1', 'v0', 'v1'] as const;
+export type PatchSide = (typeof PATCH_SIDES)[number];
+
+/** Cross-edge derivative order for each supported geometric continuity grade. */
+export const CONTINUITY_ORDER = { G0: 0, G1: 1, G2: 2, G3: 3 } as const;
+export type Continuity = keyof typeof CONTINUITY_ORDER;
+
+/** Parameters (u, v) of normalized position `f` along a side. */
+export function sideParameters(s: NurbsSurface, side: PatchSide, f: number): [number, number] {
+  const [[u0, u1], [v0, v1]] = surfaceDomain(s);
+  const u = u0 + (u1 - u0) * f;
+  const v = v0 + (v1 - v0) * f;
+  switch (side) {
+    case 'u0':
+      return [u0, v];
+    case 'u1':
+      return [u1, v];
+    case 'v0':
+      return [u, v0];
+    case 'v1':
+      return [u, v1];
+  }
+}
+
+export function sidePoint(s: NurbsSurface, side: PatchSide, f: number): Tuple3 {
+  const [u, v] = sideParameters(s, side, f);
+  return surfacePoint(s, u, v);
+}
+
+export interface ExtendOptions {
+  /**
+   * 'G2' (default) continues the boundary span's own polynomial, so the extension is as
+   * smooth as the patch; 'G1' continues along the cross-boundary tangent (ruled).
+   */
+  readonly continuity?: 'G1' | 'G2';
+}
+
+function invalid(expected: string, detail: Record<string, unknown> = {}): ModelingError {
+  return modelingError('model-invalid-argument', expected, detail);
+}
+
+/** Insert knot `t` along `dir` up to `times` times (multiplicity stops at the degree). */
+export function surfaceInsertKnot(
+  s: NurbsSurface,
+  dir: SurfaceDirection,
+  t: number,
+  times = 1,
+): Result<NurbsSurface, ModelingError> {
+  return unwrapNurbsResult(rustNurbsSurfaceInsertKnot(s, dir, t, times)) as Result<
+    NurbsSurface,
+    ModelingError
+  >;
+}
+
+/** Insert every knot of the non-decreasing list `knots` along `dir` that is missing. */
+export function surfaceRefine(
+  s: NurbsSurface,
+  dir: SurfaceDirection,
+  knots: readonly number[],
+): Result<NurbsSurface, ModelingError> {
+  if (!Array.isArray(knots)) {
+    return err(invalid('knots is a non-decreasing list inside the domain', { dir }));
+  }
+  return unwrapNurbsResult(rustNurbsSurfaceRefine(s, dir, knots)) as Result<
+    NurbsSurface,
+    ModelingError
+  >;
+}
+
+/**
+ * Raise the degree along `dir` by `by` exactly (A5.9 on each line; end knots are
+ * clamped first). Interior knots keep their multiplicity plus `by`.
+ */
+export function surfaceElevate(
+  s: NurbsSurface,
+  dir: SurfaceDirection,
+  by = 1,
+): Result<NurbsSurface, ModelingError> {
+  return unwrapNurbsResult(rustNurbsSurfaceElevate(s, dir, by)) as Result<
+    NurbsSurface,
+    ModelingError
+  >;
+}
+
+/**
+ * Split at the isoparm `dir` = `t` (strictly inside the domain) into the part before and
+ * the part after. Both keep the original parametrization; they are one polynomial, so
+ * the seam is exactly as smooth as the patch there.
+ */
+export function surfaceSplit(
+  s: NurbsSurface,
+  dir: SurfaceDirection,
+  t: number,
+): Result<readonly [NurbsSurface, NurbsSurface], ModelingError> {
+  return unwrapNurbsResult(rustNurbsSurfaceSplit(s, dir, t)) as Result<
+    readonly [NurbsSurface, NurbsSurface],
+    ModelingError
+  >;
+}
+
+/**
+ * Make surfaces compatible along `dir`: domain [0, 1], one degree (the highest) and one
+ * knot vector (the union), each exactly the same shape as before.
+ */
+export function surfaceCompatible(
+  surfaces: readonly NurbsSurface[],
+  dir: SurfaceDirection,
+): Result<NurbsSurface[], ModelingError> {
+  if (!Array.isArray(surfaces)) {
+    return err(invalid('compatible takes at least one surface', {}));
+  }
+  return unwrapNurbsResult(rustNurbsSurfaceCompatible(surfaces, dir)) as Result<
+    NurbsSurface[],
+    ModelingError
+  >;
+}
+
+/**
+ * Extend the patch past `side` by about `length` meters (the mean distance between the
+ * old and the new side). The original domain keeps its shape; the new domain grows by
+ * the extension's parameter length.
+ */
+export function surfaceExtend(
+  s: NurbsSurface,
+  side: PatchSide,
+  length: number,
+  options: ExtendOptions = {},
+): Result<NurbsSurface, ModelingError> {
+  return unwrapNurbsResult(rustNurbsSurfaceExtend(s, side, length, options)) as Result<
+    NurbsSurface,
+    ModelingError
+  >;
+}
+
+/**
+ * Least-squares surface fitting with variational fairing terms: a grid of points is
+ * approximated by a control net much smaller than the grid, optionally with fixed
+ * boundary curves, and the net can grow span by span until it reaches an error bound.
+ */
+export interface FitSurfaceOptions {
+  /** Degrees along u and v (default [3, 3]). Primary panels use 5 to 7. */
+  readonly degree?: readonly [number, number];
+  /**
+   * Control points along u and v, or 'auto': start with one span per direction and add
+   * spans (where the error is largest) until `maxError` holds or `maxNet` is reached.
+   */
+  readonly net: readonly [number, number] | 'auto';
+  /** Largest point error for 'auto', meters. */
+  readonly maxError?: number;
+  /** Net limit for 'auto' (default [8, 8], the primary limit). */
+  readonly maxNet?: readonly [number, number];
+  /**
+   * Fairing weights (dimensionless; the energies integrate squared first, second and third
+   * derivatives over the unit parameter square, the data term is the mean squared error):
+   * `stretch` tightens the surface, `bend` reduces curvature, `rate` its variation.
+   */
+  readonly fair?: { readonly stretch?: number; readonly bend?: number; readonly rate?: number };
+  /**
+   * Fixed boundary curves: the side's control row becomes exactly the curve (raised to the
+   * fit degree; its domain maps onto the side). `u0` and `u1` run along v.
+   */
+  readonly boundaries?: Partial<Readonly<Record<PatchSide, NurbsCurve>>>;
+  /** Grid parameters (default 'chord', averaged over rows and columns). */
+  readonly parametrization?: Parametrization;
+  /** Explicit increasing parameters from 0 to 1 per grid direction. */
+  readonly parameters?: { readonly u: readonly number[]; readonly v: readonly number[] };
+}
+
+export interface FitSurfaceResult {
+  readonly surface: NurbsSurface;
+  /** Root mean square and largest distance between a grid point and its surface point, m. */
+  readonly rms: number;
+  readonly max: number;
+  /** Where `max` occurs: grid indices and the grid point. */
+  readonly at: { readonly i: number; readonly j: number; readonly point: Tuple3 };
+  readonly net: readonly [number, number];
+  /** False when 'auto' stopped at `maxNet` above `maxError`. */
+  readonly converged: boolean;
+}
+
+function __nurbs_fit_invalid(
+  expected: string,
+  detail: Record<string, unknown> = {},
+): ModelingError {
+  return modelingError('model-invalid-argument', expected, detail);
+}
+
+/** Gauss-Legendre nodes and weights on [-1, 1] (Newton on the Legendre recurrence). */
+function gaussLegendre(n: number): { x: number[]; w: number[] } {
+  const x: number[] = [];
+  const w: number[] = [];
+  for (let i = 1; i <= n; i++) {
+    let z = cos((Math.PI * (i - 0.25)) / (n + 0.5));
+    let dp = 1;
+    for (let it = 0; it < 100; it++) {
+      let p0 = 1;
+      let p1 = z;
+      for (let k = 2; k <= n; k++) {
+        const p2 = ((2 * k - 1) * z * p1 - (k - 1) * p0) / k;
+        p0 = p1;
+        p1 = p2;
+      }
+      const pn = n === 1 ? z : p1;
+      const pm = n === 1 ? 1 : p0;
+      dp = (n * (z * pn - pm)) / (z * z - 1);
+      const step = pn / dp;
+      z -= step;
+      if (Math.abs(step) < 1e-16) break;
+    }
+    x.push(z);
+    w.push(2 / ((1 - z * z) * dp * dp));
+  }
+  return { x, w };
+}
+
+/** Gram matrix of the `order`-th derivatives of the basis on its domain, row-major. */
+function gram(p: number, knots: readonly number[], count: number, order: number): Float64Array {
+  const G = new Float64Array(count * count);
+  if (order > p) return G;
+  const { x, w } = gaussLegendre(p + 1);
+  for (let s = p; s < count; s++) {
+    const a = knots[s] as number;
+    const b = knots[s + 1] as number;
+    if (!(b > a)) continue;
+    for (const [q, xi] of x.entries()) {
+      const t = a + ((b - a) * (xi + 1)) / 2;
+      const d = basisDerivatives(s, t, p, order, knots)[order] as number[];
+      const wq = ((w[q] as number) * (b - a)) / 2;
+      for (let r = 0; r <= p; r++)
+        for (let c = 0; c <= p; c++) {
+          const o = (s - p + r) * count + (s - p + c);
+          G[o] = (G[o] as number) + wq * (d[r] as number) * (d[c] as number);
+        }
+    }
+  }
+  return G;
+}
+
+/** Fairing weights: integrated squared first (stretch), second (bend) and third (rate) derivatives. */
+export interface Fairing {
+  readonly stretch: number;
+  readonly bend: number;
+  readonly rate: number;
+}
+
+/**
+ * @internal The fairing energy of a tensor net (p, U) x (q, V) as the quadratic form
+ * sum g P[ki] P[kj] over control keys `i * nv + j`; `visit` receives every non-zero term in
+ * a fixed order. Used by `fillN`.
+ */
+export function forEachFairing(
+  p: number,
+  U: readonly number[],
+  q: number,
+  V: readonly number[],
+  fair: Fairing,
+  visit: (ki: number, kj: number, g: number) => void,
+): void {
+  const nu = U.length - p - 1;
+  const nv = V.length - q - 1;
+  const terms: [number, number, number][] = [];
+  if (fair.stretch > 0) terms.push([1, 0, fair.stretch], [0, 1, fair.stretch]);
+  if (fair.bend > 0) terms.push([2, 0, fair.bend], [1, 1, 2 * fair.bend], [0, 2, fair.bend]);
+  if (fair.rate > 0)
+    terms.push([3, 0, fair.rate], [2, 1, 3 * fair.rate], [1, 2, 3 * fair.rate], [0, 3, fair.rate]);
+  for (const [a, b, weight] of terms) {
+    const Gu = gram(p, U, nu, a);
+    const Gv = gram(q, V, nv, b);
+    for (let i = 0; i < nu; i++)
+      for (let k = 0; k < nu; k++) {
+        const gu = Gu[i * nu + k] as number;
+        if (gu === 0) continue;
+        for (let j = 0; j < nv; j++)
+          for (let l = 0; l < nv; l++) {
+            const g = weight * gu * (Gv[j * nv + l] as number);
+            if (g !== 0) visit(i * nv + j, k * nv + l, g);
+          }
+      }
+  }
+}
+
+function validateFitShape(
+  rows: readonly (readonly Tuple3[])[],
+  options: FitSurfaceOptions,
+): ModelingError | undefined {
+  if (!Array.isArray(rows) || rows.length < 2 || (rows[0]?.length ?? 0) < 2) {
+    return __nurbs_fit_invalid('a fit grid has at least 2 x 2 points in equal rows', {
+      rows: rows?.length,
+    });
+  }
+  if (options.boundaries !== undefined) {
+    for (const side of Object.keys(options.boundaries)) {
+      if (!PATCH_SIDES.includes(side as PatchSide)) {
+        return __nurbs_fit_invalid("boundaries are keyed by 'u0', 'u1', 'v0' or 'v1'", { side });
+      }
+    }
+  }
+  if (options.net !== 'auto' && (!Array.isArray(options.net) || options.net.length !== 2)) {
+    return __nurbs_fit_invalid(
+      'net holds two integers from degree + 1 to the grid size (larger nets need fair weights)',
+      { net: options.net },
+    );
+  }
+  if (
+    options.maxNet !== undefined &&
+    (!Array.isArray(options.maxNet) || options.maxNet.length !== 2)
+  ) {
+    return __nurbs_fit_invalid('maxNet holds two integers >= degree + 1', {
+      maxNet: options.maxNet,
+    });
+  }
+  return undefined;
+}
+
+/**
+ * Fit a grid of points `rows[i][j]` (i along u, j along v) with a smaller control net:
+ * least squares plus optional fairing and fixed boundary curves. With
+ * `net: 'auto'` the fit starts from one span per direction and adds spans
+ * until `maxError` holds.
+ */
+export function fitSurface(
+  rows: readonly (readonly Tuple3[])[],
+  options: FitSurfaceOptions,
+): Result<FitSurfaceResult, ModelingError> {
+  const shapeErr = validateFitShape(rows, options);
+  if (shapeErr !== undefined) return err(shapeErr);
+  return unwrapNurbsResult(rustNurbsFitSurface(rows, options)) as Result<
+    FitSurfaceResult,
+    ModelingError
+  >;
+}
+
+export interface FairSurfaceOptions {
+  /** Fairing weights against the mean squared control-point move (the `fitSurface` scale). */
+  readonly fair: { readonly stretch?: number; readonly bend?: number; readonly rate?: number };
+  /** Control rows that stay put (default 'boundary': the four outer rows). */
+  readonly keep?: 'boundary' | 'none';
+}
+
+/**
+ * Fair a non-rational surface (equal weights count as non-rational; the result has none)
+ * in place of its knots: the control net minimizing the mean
+ * squared move plus the `fitSurface` fairing energy, solved sparse (Jacobi-preconditioned
+ * CG, started at the input net, so a net already at the minimum comes back unchanged).
+ */
+export function fairSurface(
+  s: NurbsSurface,
+  options: FairSurfaceOptions,
+): Result<NurbsSurface, ModelingError> {
+  return unwrapNurbsResult(rustNurbsFairSurface(s, options)) as Result<NurbsSurface, ModelingError>;
+}
+
+/**
+ * Boundary matching (G0 to G3 matching): move the control rows of patch `a`
+ * next to `sideA` so it meets `b`'s `sideB` with G0 to G3 continuity. Both sides are made
+ * compatible along the edge first (same degree and knots, exact); then rows 0..level
+ * of `a` (counted from the edge) are set from `b`'s cross-edge derivatives under a
+ * constant reparametrization chosen to move `a` least. No other control point changes.
+ */
+export type MatchLevel = Continuity;
+
+export interface MatchOptions {
+  readonly level: MatchLevel;
+  /** 'a' (default) moves only `a`; 'both' moves both patches toward a common edge. */
+  readonly modify?: 'a' | 'both';
+  /** Keep `a`'s edge row (and `b`'s, with 'both') where it is; match only the derivatives. */
+  readonly lockPosition?: boolean;
+  /**
+   * Continuity `a`'s opposite side must keep (its rows stay fixed): default 'G0', the
+   * opposite edge does not move; 'none' lets the match move it.
+   */
+  readonly opposite?: MatchLevel | 'none';
+  /**
+   * Spread the last matched row's displacement over the free rows behind it, fading
+   * linearly to zero (0, the default: only the matched rows move; 1: across all free rows).
+   */
+  readonly influence?: number;
+  /** Residual samples along the edge (default 32). */
+  readonly samples?: number;
+  /**
+   * Where the constant reparametrization is fit: 'fit' (default) to every control column,
+   * 'ends' to the two end columns only, so a side whose ends lie on fixed curves (pieces of
+   * the same feature lines as the master's adjacent sides) keeps them exactly.
+   */
+  readonly scale?: 'fit' | 'ends';
+}
+
+export interface MatchResult {
+  readonly a: NurbsSurface;
+  readonly b: NurbsSurface;
+  /** Measured on the result along the edge. */
+  readonly residual: EdgeResidual;
+  /** Control rows of `a` that changed, counted from the edge. */
+  readonly rows: number;
+}
+
+/**
+ * Match `a`'s `sideA` to `b`'s `sideB` (see the module comment). Fails with
+ * `model-precondition` when `a` lacks the rows or degree the level needs, when the
+ * patches fold over at the edge, or for rational patches.
+ */
+export function matchSurfaces(
+  a: NurbsSurface,
+  sideA: PatchSide,
+  b: NurbsSurface,
+  sideB: PatchSide,
+  options: MatchOptions,
+): Result<MatchResult, ModelingError> {
+  const matched = unwrapNurbsResult(rustNurbsMatchSurfaces(a, sideA, b, sideB, options));
+  if (!matched.ok) return matched;
+  const outA = matched.value.a as NurbsSurface;
+  const outB = (options.modify ?? 'a') === 'both' ? (matched.value.b as NurbsSurface) : b;
+  const residual = measureEdge(outA, sideA, outB, sideB, options.samples ?? 32);
+  if (!residual.ok) return residual;
+  return ok({ a: outA, b: outB, residual: residual.value, rows: matched.value.rows });
+}
+
+/** Approximation controls for a free-form surface offset. */
+export interface OffsetSurfaceOptions {
+  /** Largest independently measured offset error in meters (default 1e-5). */
+  readonly tolerance?: number;
+  /** Maximum fitted control points in u and v (default [32, 32]). */
+  readonly maxNet?: readonly [number, number];
+}
+
+/** Fitted offset and independently measured geometric error. */
+export interface OffsetSurfaceResult {
+  /** The output knot domains map affinely to the input domains, preserving parameter correspondence. */
+  readonly surface: NurbsSurface;
+  /** Largest of the off-grid pointwise and true-distance errors, in meters. */
+  readonly max: number;
+  /** RMS of off-grid pointwise errors, including true-distance checks at the independent subset. */
+  readonly rms: number;
+  readonly net: readonly [number, number];
+  /** True when the independent off-grid maximum is no greater than the requested tolerance. */
+  readonly converged: boolean;
+  /** Smallest sampled radius on the side toward which the offset moves; Infinity when none exists. */
+  readonly minRadius: number;
+}
+
+/** Fit the exact normal offset of a NURBS patch, rejecting sampled focal-distance folds. */
+export function offsetSurface(
+  s: NurbsSurface,
+  distance: number,
+  options: OffsetSurfaceOptions = {},
+): Result<OffsetSurfaceResult, ModelingError> {
+  if (
+    options.maxNet !== undefined &&
+    (!Array.isArray(options.maxNet) || options.maxNet.length !== 2)
+  ) {
+    return err(
+      modelingError(
+        'model-invalid-argument',
+        'maxNet holds two integers >= the surface degrees + 1',
+        { maxNet: options.maxNet },
+      ),
+    );
+  }
+  const res = unwrapNurbsResult(rustNurbsOffsetSurface(s, distance, options)) as Result<
+    OffsetSurfaceResult,
+    ModelingError
+  >;
+  if (!res.ok || distance !== 0) return res;
+  return ok({ ...res.value, surface: s });
+}
+
+/** Options for an arc-length rail sweep. */
+export interface RailSweepOptions {
+  /** Normalized arc-length station of each section, increasing from 0 to 1. */
+  readonly parameters?: readonly number[];
+  /** Rotation-minimizing frame (default) or a frame aligned to a fixed up direction. */
+  readonly frame?: 'rmf' | { readonly up: Tuple3 };
+  /** Maximum measured between-station deviation in meters (default 1e-5). */
+  readonly tolerance?: number;
+  /** Maximum loft stations (default 65). */
+  readonly maxStations?: number;
+  /** Degree along the rail (default 3). */
+  readonly degree?: number;
+}
+
+/** A rail-sweep surface and its between-station convergence evidence. */
+export interface RailSweepResult {
+  readonly surface: NurbsSurface;
+  readonly stations: number;
+  readonly deviation: number;
+  readonly converged: boolean;
+}
+
+/** Options for a two-rail sweep. */
+export interface BirailOptions extends Omit<RailSweepOptions, 'frame'> {
+  /** Uniformly scale the section by chord ratio (default), or scale only its width. */
+  readonly scale?: 'uniform' | 'width';
+}
+
+/** A two-rail sweep and the maximum sampled mismatch at each rail. */
+export interface BirailResult extends RailSweepResult {
+  readonly railGap: readonly [number, number];
+}
+
+function validateSweepFrame(frame: RailSweepOptions['frame']): ModelingError | undefined {
+  if (frame === undefined || frame === 'rmf') return undefined;
+  if (
+    typeof frame !== 'object' ||
+    frame === null ||
+    !Array.isArray(frame.up) ||
+    frame.up.length !== 3
+  ) {
+    return modelingError('model-invalid-argument', "frame is 'rmf' or has a finite up vector", {
+      frame,
+    });
+  }
+  return undefined;
+}
+
+/** Sweep compatible sections along a rail using a transported or fixed-up frame. */
+export function sweepSurface(
+  rail: NurbsCurve,
+  sections: readonly NurbsCurve[],
+  options: RailSweepOptions = {},
+): Result<RailSweepResult, ModelingError> {
+  const frameErr = validateSweepFrame(options.frame);
+  if (frameErr !== undefined) return err(frameErr);
+  return unwrapNurbsResult(rustNurbsSweepSurface(rail, sections, options)) as Result<
+    RailSweepResult,
+    ModelingError
+  >;
+}
+
+/** Build a surface between two rails, with sections constrained to both rails. */
+export function birailSurface(
+  railA: NurbsCurve,
+  railB: NurbsCurve,
+  sections: readonly NurbsCurve[],
+  options: BirailOptions = {},
+): Result<BirailResult, ModelingError> {
+  return unwrapNurbsResult(rustNurbsBirailSurface(railA, railB, sections, options)) as Result<
+    BirailResult,
+    ModelingError
+  >;
+}
+
+/**
+ * N-sided hole filling by the midpoint scheme, solved as one plate: the
+ * center O sits on the boundary's normal, n quads [O, e(k-1), c(k), e(k)] join the side
+ * midpoints e and hole corners c, and all quads are faired together under penalty
+ * continuity rows, outer `n . S_cross = 0` and spoke `X_l + X_r = 2 cos(2 pi / n)(1 - t) T`.
+ */
+export type FillBoundary =
+  | {
+      readonly surface: NurbsSurface;
+      readonly side: PatchSide;
+      /** Normalized sub-range of the side (default [0, 1]). */
+      readonly range?: readonly [number, number];
+    }
+  /** A bare curve bounds the fill with G0 only. */
+  | { readonly curve: NurbsCurve };
+
+export interface FillOptions {
+  /**
+   * The hole sides in loop order (3 to 8). A side is one boundary, or an array of
+   * consecutive boundaries joined G1 (face isoparm + blend end + face isoparm). A piece may
+   * run either way; each must end where the next begins.
+   */
+  readonly boundaries: readonly (FillBoundary | readonly FillBoundary[])[];
+  /** 'G1' (default) everywhere; 'G2' to the neighbours along the outer sides (spokes stay G1). */
+  readonly continuity?: 'G0' | 'G1' | 'G2';
+  /** Loop closure tolerance, meters (default 1e-6). */
+  readonly tolerance?: number;
+}
+
+/** Residual of one outer side (against its neighbours) or spoke (between two quads). */
+export interface FillResidual extends EdgeResidual {
+  readonly edge: 'side' | 'spoke';
+  /** Index of the side in `boundaries`; spoke k ends at the midpoint of side k. */
+  readonly index: number;
+}
+
+export interface FillResult {
+  /** One quad per hole corner, normals oriented with the neighbour surfaces. */
+  readonly patches: readonly NurbsSurface[];
+  readonly residual: readonly FillResidual[];
+  /**
+   * Largest angle between a quad normal and the boundary-oriented reference (the bilinear
+   * blend of the normals at the quad corners), degrees, over a 41 x 41 grid per quad; a fold
+   * exceeds 90 and fails with `model-degenerate`.
+   */
+  readonly normalSpread: number;
+}
+
+function __surface_fill_invalid(
+  expected: string,
+  detail: Record<string, unknown> = {},
+): ModelingError {
+  return modelingError('model-invalid-argument', expected, detail);
+}
+
+function ffErrorToModelingError(error: RustFfErrorPayload): ModelingError {
+  return modelingError(
+    error.code as ModelingErrorCode,
+    error.expected || error.message,
+    error.detail,
+    error.hint ?? undefined,
+  );
+}
+
+function unwrapFf<T>(res: KernelResult<RustFfDomainOutcome<T>>): Result<T, ModelingError> {
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
+  if (!res.value.ok) return err(ffErrorToModelingError(res.value.error));
+  return ok(res.value.value);
+}
+
+function validatePiece(piece: unknown, side: number): ModelingError | undefined {
+  if (piece === null || typeof piece !== 'object')
+    return __surface_fill_invalid('each boundary has a surface and side, or a curve', { side });
+  if ('curve' in piece) {
+    const c = (piece as { curve?: unknown }).curve as Partial<NurbsCurve> | undefined;
+    if (c === null || typeof c !== 'object' || !Array.isArray(c.points) || !Array.isArray(c.knots))
+      return __surface_fill_invalid('each boundary curve is a valid NURBS curve', { side });
+    return undefined;
+  }
+  const b = piece as Partial<Extract<FillBoundary, { readonly surface: NurbsSurface }>>;
+  const s = b.surface as Partial<NurbsSurface> | undefined;
+  if (
+    s === null ||
+    typeof s !== 'object' ||
+    !Array.isArray(s.points) ||
+    !Array.isArray(s.knotsU) ||
+    !Array.isArray(s.knotsV)
+  )
+    return __surface_fill_invalid('each boundary has a surface and side, or a curve', { side });
+  return undefined;
+}
+
+function validateFillOptions(options: FillOptions): ModelingError | undefined {
+  if (options === null || typeof options !== 'object' || !Array.isArray(options.boundaries))
+    return __surface_fill_invalid('options.boundaries lists the hole sides');
+  for (let i = 0; i < options.boundaries.length; i++) {
+    const entry = options.boundaries[i];
+    const pieces = Array.isArray(entry) ? entry : [entry];
+    for (const piece of pieces) {
+      const bad = validatePiece(piece, i);
+      if (bad !== undefined) return bad;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Fill an n-sided hole (3 to 8 sides) bounded by patch sides or curves with n quads that
+ * meet the neighbours G1 (or G2 along the outer sides) and each other G1, solved
+ * simultaneously so the spokes close around the center. Residuals are measured on the
+ * result per outer side and spoke; spans grow until every G1 angle is <= 0.1 deg. A quad
+ * folding against the boundary orientation is `model-degenerate`; a G1 angle still above
+ * 0.1 deg after the last span count (neighbour normals that disagree at a corner) is
+ * `model-precondition` with the residuals.
+ */
+export function fillN(options: FillOptions): Result<FillResult, ModelingError> {
+  const bad = validateFillOptions(options);
+  if (bad !== undefined) return err(bad);
+  return unwrapFf(rustFfFillN(options));
+}
 
 /**
  * NURBS curves and tensor-product surfaces (The NURBS Book, Piegl and Tiller): basis
@@ -92,7 +763,7 @@ export type H = Float64Array;
 
 const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
 
-function invalid(expected: string, detail: Record<string, unknown> = {}): ModelingError {
+function __nurbs_invalid(expected: string, detail: Record<string, unknown> = {}): ModelingError {
   return modelingError('model-invalid-argument', expected, detail);
 }
 
@@ -172,7 +843,7 @@ export function checkCurve(curve: NurbsCurve): Result<NurbsCurve, ModelingError>
   for (let i = 0; i < curve.points.length; i++) {
     const p = curve.points[i];
     if (!Array.isArray(p) || p.length !== 3) {
-      return err(invalid('curve points are finite [x, y, z]', { point: p }));
+      return err(__nurbs_invalid('curve points are finite [x, y, z]', { point: p }));
     }
   }
   const res = unwrapNurbsResult(rustNurbsCheckCurve(curve));
@@ -184,20 +855,20 @@ export function checkSurface(s: NurbsSurface): Result<NurbsSurface, ModelingErro
   const nu = s.points.length;
   const nv = s.points[0]?.length ?? 0;
   if (s.points.some((row) => row.length !== nv)) {
-    return err(invalid('surface control rows have equal length', {}));
+    return err(__nurbs_invalid('surface control rows have equal length', {}));
   }
   if (
     s.weights !== undefined &&
     (s.weights.length !== nu || s.weights.some((r) => r.length !== nv))
   ) {
-    return err(invalid('surface has one weight per control point', {}));
+    return err(__nurbs_invalid('surface has one weight per control point', {}));
   }
   for (let i = 0; i < nu; i++) {
     const row = s.points[i] as readonly Tuple3[];
     for (let j = 0; j < nv; j++) {
       const p = row[j];
       if (!Array.isArray(p) || p.length !== 3) {
-        return err(invalid('surface points are finite [x, y, z]', { point: p }));
+        return err(__nurbs_invalid('surface points are finite [x, y, z]', { point: p }));
       }
     }
   }
@@ -512,54 +1183,6 @@ export function normalizeCurve(curve: NurbsCurve): NurbsCurve {
 
 // ---- linear algebra (delegated to Rust/WASM) --------------------------------------------
 
-/** Solve A X = B (A n x n row-major, B n x m) by Gaussian elimination with partial pivoting. */
-export function solve(
-  A: Float64Array,
-  B: Float64Array,
-  n: number,
-  m: number,
-): Result<Float64Array, ModelingError> {
-  return unwrapNurbsResult(rustNurbsSolveDense(A, B, n, m));
-}
-
-// ---- fitting & construction (delegated to Rust/WASM) ------------------------------------
-
-function distanceNd(a: readonly number[], b: readonly number[]): number {
-  let s = 0;
-  for (let i = 0; i < a.length; i++)
-    s += ((a[i] as number) - (b[i] as number)) * ((a[i] as number) - (b[i] as number));
-  return Math.sqrt(s);
-}
-
-/** Parameters in [0, 1] for rows of data (each row a point of any dimension). */
-export function parametersOf(
-  rows: readonly (readonly number[])[],
-  kind: Parametrization,
-): Result<number[], ModelingError> {
-  const n = rows.length;
-  if (kind === 'uniform') return ok(rows.map((_, i) => i / (n - 1)));
-  const steps: number[] = [];
-  for (let i = 1; i < n; i++) {
-    const d = distanceNd(rows[i] as readonly number[], rows[i - 1] as readonly number[]);
-    steps.push(kind === 'chord' ? d : Math.sqrt(d));
-  }
-  const total = steps.reduce((x, y) => x + y, 0);
-  if (!(total > 0)) return degenerateGeometry('the points are not all coincident', {});
-  if (steps.some((d) => d === 0)) {
-    return degenerateGeometry('consecutive points are distinct', {
-      at: steps.indexOf(0) + 1,
-    });
-  }
-  const out = [0];
-  let acc = 0;
-  for (let i = 0; i < n - 2; i++) {
-    acc += steps[i] as number;
-    out.push(acc / total);
-  }
-  out.push(1);
-  return ok(out);
-}
-
 /** The curve through `points` (global interpolation, A9.1), parameter domain [0, 1]. */
 export function interpolate(
   points: readonly Tuple3[],
@@ -580,23 +1203,6 @@ export function approximate(
   options: ApproximateOptions,
 ): Result<NurbsCurve, ModelingError> {
   return unwrapNurbsResult(rustNurbsApproximate(points, options)) as Result<
-    NurbsCurve,
-    ModelingError
-  >;
-}
-
-/**
- * Least-squares fit on a given clamped knot vector (end points interpolated): the core of
- * `approximate`, for callers that place knots themselves.
- * @internal
- */
-export function fitKnots(
-  points: readonly Tuple3[],
-  params: readonly number[],
-  p: number,
-  knots: readonly number[],
-): Result<NurbsCurve, ModelingError> {
-  return unwrapNurbsResult(rustNurbsFitKnots(points, params, p, knots)) as Result<
     NurbsCurve,
     ModelingError
   >;
@@ -691,14 +1297,6 @@ export interface SurfaceFoot {
  * and runs Newton steps on the distance gradient, clamped to the domain.
  * @internal
  */
-export function surfaceLocator(s: NurbsSurface, samples = 24): (p: Tuple3) => SurfaceFoot {
-  const locator = unwrapNurbsOrThrow(createRustSurfaceLocator(s, samples));
-  return (p: Tuple3): SurfaceFoot => {
-    const res = locator.locate(p);
-    if (!res.ok) throw kernelErrorToModelingError(res.error);
-    return res.value as SurfaceFoot;
-  };
-}
 
 /** Closest surface point to `p` (point inversion, Section 6.1); see `surfaceLocator` for many points. */
 export function surfaceClosest(s: NurbsSurface, p: Tuple3, samples = 24): SurfaceFoot {

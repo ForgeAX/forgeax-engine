@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { imageImporter } from '@forgeax/engine-image/image-importer';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
 import { pluginPack, reloadAssetHost } from '@forgeax/engine-vite-plugin-pack';
-import vitePluginRhiDebug from '@forgeax/engine-vite-plugin-rhi-debug';
+import vitePluginRhiDebug from '@forgeax/engine-rhi-debug/vite';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
 import { optionalAssetPack } from '../../shared/src/optional-asset-pack.js';
 import { defineConfig } from 'vite';

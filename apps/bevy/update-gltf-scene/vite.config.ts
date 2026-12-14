@@ -1,6 +1,6 @@
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import vitePluginRhiDebug from '@forgeax/engine-vite-plugin-rhi-debug';
+import vitePluginRhiDebug from '@forgeax/engine-rhi-debug/vite';
 import { pluginPack, reloadAssetHost } from '@forgeax/engine-vite-plugin-pack';
 import { forgeaxShader } from '@forgeax/engine-vite-plugin-shader';
 import { gltfImporter } from '@forgeax/engine-gltf';

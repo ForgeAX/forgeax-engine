@@ -19,7 +19,19 @@
       "types": "./dist/caustics.d.ts",
       "import": "./dist/caustics.mjs"
     },
-    "./caustics/shaders/*": "./src/caustics/shaders/*"
+    "./caustics/shaders/*": "./src/caustics/shaders/*",
+    "./scene": {
+      "types": "./dist/scene.d.ts",
+      "import": "./dist/scene.mjs"
+    },
+    "./render": {
+      "types": "./dist/render.d.ts",
+      "import": "./dist/render.mjs"
+    },
+    "./app": {
+      "types": "./dist/app.d.ts",
+      "import": "./dist/app.mjs"
+    }
   },
   "main": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
@@ -42,11 +54,16 @@
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-physics": "workspace:*",
+    "@forgeax/engine-plugin": "workspace:*",
+    "@forgeax/engine-scene": "workspace:*",
+    "@forgeax/engine-terrain": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "cdt2d": "1.0.0",
     "clipper2-ts": "2.0.1-18"
   },
   "devDependencies": {
+    "@forgeax/engine-physics-rapier3d": "workspace:*",
+    "@forgeax/engine-shader-compiler": "workspace:*",
     "tsup": "9.0.0",
     "vitest": "4.1.12"
   },
@@ -78,13 +95,21 @@
   },
   "peerDependencies": {
     "@forgeax/engine-assets-runtime": "workspace:*",
-    "@forgeax/engine-render": "workspace:*"
+    "@forgeax/engine-render": "workspace:*",
+    "@forgeax/engine-render-kernel": "workspace:*",
+    "@forgeax/engine-shader": "workspace:*"
   },
   "peerDependenciesMeta": {
     "@forgeax/engine-assets-runtime": {
       "optional": true
     },
     "@forgeax/engine-render": {
+      "optional": true
+    },
+    "@forgeax/engine-render-kernel": {
+      "optional": true
+    },
+    "@forgeax/engine-shader": {
       "optional": true
     }
   }

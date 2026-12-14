@@ -17,6 +17,60 @@ function createMockCAbiHost() {
     },
     kernelDispose: (h) => calls.push({ name: 'kernelDispose', args: [h] }),
     kernelStatsJson: () => JSON.stringify({ adapterName: 'MockGPU', backendName: 'Metal' }),
+    kernelArmRhiCapture: (k, optsJson) => {
+      calls.push({ name: 'kernelArmRhiCapture', args: [k, optsJson] });
+      return 7n;
+    },
+    kernelTakeRhiCapture: (k, cid) => {
+      calls.push({ name: 'kernelTakeRhiCapture', args: [k, cid] });
+      return new Uint8Array([0x52, 0x48, 0x49, 0x54, 0x41, 0x50, 0x45]);
+    },
+    rhiReplayOpen: (tapeBytes) => {
+      calls.push({ name: 'rhiReplayOpen', args: [tapeBytes.byteLength] });
+      return 19n;
+    },
+    rhiReplayInfoJson: (sess) => {
+      calls.push({ name: 'rhiReplayInfoJson', args: [sess] });
+      return JSON.stringify({ generation: 1, adapterName: 'MockGPU', adapterBackend: 'metal' });
+    },
+    rhiReplayReadResources: (sess, reqJson) => {
+      calls.push({ name: 'rhiReplayReadResources', args: [sess, reqJson] });
+      return new Uint8Array([2, 0, 0, 0, 0x5b, 0x5d]);
+    },
+    rhiReplayTimeFrame: (sess, optsJson) => {
+      calls.push({ name: 'rhiReplayTimeFrame', args: [sess, optsJson] });
+      return new Uint8Array(8);
+    },
+    rhiReplayClose: (sess) => {
+      calls.push({ name: 'rhiReplayClose', args: [sess] });
+    },
+    physicsCreateWorld: (dim, configJson) => {
+      calls.push({ name: 'physicsCreateWorld', args: [dim, configJson] });
+      return ++nextHandle;
+    },
+    physicsDisposeWorld: (world) => {
+      calls.push({ name: 'physicsDisposeWorld', args: [world] });
+    },
+    physicsExecBatchFxp1: (world, cmdBytes) => {
+      calls.push({ name: 'physicsExecBatchFxp1', args: [world, cmdBytes.byteLength] });
+      return new Uint8Array(32);
+    },
+    physicsQueryFxp1: (world, queryBytes) => {
+      calls.push({ name: 'physicsQueryFxp1', args: [world, queryBytes.byteLength] });
+      return new Uint8Array(16);
+    },
+    physicsSnapshot: (world) => {
+      calls.push({ name: 'physicsSnapshot', args: [world] });
+      return new Uint8Array([1, 2, 3, 4]);
+    },
+    physicsRestore: (world, bytes) => {
+      calls.push({ name: 'physicsRestore', args: [world, bytes.byteLength] });
+      return true;
+    },
+    physicsCapabilitiesJson: (world) => {
+      calls.push({ name: 'physicsCapabilitiesJson', args: [world] });
+      return JSON.stringify({ backend: 'native-rust', dim: 3 });
+    },
     kernelReadbackPoolTexture: () => {
       const buf = new Uint8Array(8 + 4);
       const dv = new DataView(buf.buffer);
@@ -613,5 +667,76 @@ describe('createCabiNativeAddon', () => {
         abiHash: 0xdeadbeefn,
       }),
     ).toThrow(/ABI mismatch/);
+  });
+
+  it('forwards deadlock-free two-phase RHI capture calls', () => {
+    const { host, calls } = createMockCAbiHost();
+    const addon = createCabiNativeAddon(host);
+    const kernel = new addon.NativeRenderKernelHandle(2, null);
+    const cid = kernel.armRhiCapture('{"frames":1}');
+    expect(cid).toBe(7);
+    const bytes = kernel.takeRhiCapture(cid);
+    expect(new TextDecoder().decode(bytes)).toBe('RHITAPE');
+    expect(calls.some((c) => c.name === 'kernelArmRhiCapture')).toBe(true);
+    expect(calls.some((c) => c.name === 'kernelTakeRhiCapture')).toBe(true);
+    kernel.dispose();
+  });
+
+  it('forwards native .rhitape v7 replay session lifecycle calls over C-ABI', () => {
+    const { host, calls } = createMockCAbiHost();
+    const addon = createCabiNativeAddon(host);
+    const sess = addon.rhiReplayOpen(new Uint8Array([1, 2, 3, 4]));
+    expect(sess).toBe(19);
+    expect(JSON.parse(addon.rhiReplayInfoJson(sess)).adapterBackend).toBe('metal');
+    expect(addon.rhiReplayReadResources(sess, '[]').byteLength).toBe(6);
+    expect(addon.rhiReplayTimeFrame(sess, '{}').byteLength).toBe(8);
+    addon.rhiReplayClose(sess);
+    expect(calls.filter((c) => c.name.startsWith('rhiReplay')).map((c) => c.name)).toEqual([
+      'rhiReplayOpen',
+      'rhiReplayInfoJson',
+      'rhiReplayReadResources',
+      'rhiReplayTimeFrame',
+      'rhiReplayClose',
+    ]);
+  });
+
+  it('forwards optional GPU pass timing C-ABI hooks and degrades cleanly when absent', () => {
+    const { host, calls } = createMockCAbiHost();
+    const addonFallback = createCabiNativeAddon(host);
+    const kFallback = new addonFallback.NativeRenderKernelHandle(2, null);
+    expect(kFallback.enablePassTiming(64, 4)).toBe(false);
+    expect(kFallback.takePassTimingJson()).toBe('');
+    kFallback.setPassLabels(['', 'main']);
+    kFallback.dispose();
+
+    const sampleJson = JSON.stringify({
+      schemaVersion: '1.0',
+      frameId: 1,
+      executedPassCount: 1,
+      measuredPassCount: 1,
+    });
+    const addon = createCabiNativeAddon({
+      ...host,
+      kernelSetPassLabels: (k, json) => {
+        calls.push({ name: 'kernelSetPassLabels', args: [k, json] });
+      },
+      kernelEnablePassTiming: (k, maxPasses, maxFrames) => {
+        calls.push({ name: 'kernelEnablePassTiming', args: [k, maxPasses, maxFrames] });
+        return true;
+      },
+      kernelTakePassTimingJson: (k) => {
+        calls.push({ name: 'kernelTakePassTimingJson', args: [k] });
+        return sampleJson;
+      },
+    });
+    const k = new addon.NativeRenderKernelHandle(2, null);
+    k.setPassLabels(['', 'shadow-clear', 'forward-main']);
+    expect(k.enablePassTiming(128, 4)).toBe(true);
+    expect(k.takePassTimingJson()).toBe(sampleJson);
+    expect(calls.find((c) => c.name === 'kernelSetPassLabels')?.args[1]).toBe(
+      '["","shadow-clear","forward-main"]',
+    );
+    expect(calls.find((c) => c.name === 'kernelEnablePassTiming')?.args.slice(1)).toEqual([128, 4]);
+    k.dispose();
   });
 });

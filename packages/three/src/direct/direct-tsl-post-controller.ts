@@ -56,6 +56,8 @@ import {
 import {
   bindWgslUniform,
   type CompiledWgslFullscreenPass,
+  resolveFlattenedDepthVarNames,
+  restoreStandardZInWgsl,
   updateWgslFrame,
   type WgslFlatBinding,
 } from './direct-tsl-wgsl-host';
@@ -78,6 +80,7 @@ export interface DirectTslPostMeshInfo {
 export interface DirectTslPostExternalTexture {
   readonly textureId: TextureId;
   readonly isDepthTexture: boolean;
+  readonly isReverseZDepth?: boolean | undefined;
 }
 
 interface CompiledTslSceneDraw {
@@ -104,6 +107,7 @@ interface CompiledTslPostPass {
   readonly gpuFormat: GPUTextureFormat;
   readonly shaderId: ShaderProgramId;
   readonly shaderMsaaId?: ShaderProgramId | undefined;
+  reverseZShaderCache?: Map<string, ShaderProgramId> | undefined;
   readonly smaaResources?: SmaaGpuResources | undefined;
   readonly gtaoResources?: GtaoGpuResources | undefined;
   readonly bloomResources?: TslBloomGpuResources | undefined;
@@ -176,6 +180,7 @@ export class DirectTslPostController {
   private zeroTextureId: TextureId | undefined;
   private zeroDepthTextureId: TextureId | undefined;
   private comparisonSamplerId: SamplerId | undefined;
+  private comparisonSamplerReverseZId: SamplerId | undefined;
   private liveCamera: Camera | undefined;
   private toneMapping: ToneMapping = ACESFilmicToneMapping;
   private exposure = 1.0;
@@ -256,6 +261,81 @@ export class DirectTslPostController {
     if (!created.ok) return 0 as SamplerId;
     this.comparisonSamplerId = created.value;
     return created.value;
+  }
+
+  private ensureComparisonSamplerReverseZ(): SamplerId {
+    if (this.comparisonSamplerReverseZId !== undefined) return this.comparisonSamplerReverseZId;
+    const created = this.assets.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+      compare: 'greater-equal',
+      label: 'three.direct.tsl-post.cmp-sampler-revz',
+    });
+    if (!created.ok) return 0 as SamplerId;
+    this.comparisonSamplerReverseZId = created.value;
+    return created.value;
+  }
+
+  private collectReverseZExternalFlatBindings(
+    textures: readonly TslPostTextureBinding[],
+  ): Set<number> | undefined {
+    let out: Set<number> | undefined;
+    for (let i = 0; i < textures.length; i++) {
+      const tb = textures[i] as TslPostTextureBinding;
+      if (tb.source.kind !== 'external-texture') continue;
+      const liveTex = tb.source.textureNode?.value ?? tb.source.texture;
+      const ext = this.resolveExternalTexture?.(liveTex);
+      if (ext?.isDepthTexture === true && ext.isReverseZDepth === true) {
+        if (out === undefined) out = new Set<number>();
+        out.add(tb.flatBinding);
+      }
+    }
+    return out;
+  }
+
+  private resolveReverseZPostShader(
+    live: CompiledTslPostPass,
+    useMsaa: boolean,
+    revFlatBindings: ReadonlySet<number>,
+  ): ShaderProgramId | undefined {
+    if (live.plan.kind !== 'wgsl-builder') return undefined;
+    const sortedKey = Array.from(revFlatBindings)
+      .sort((a, b) => a - b)
+      .join(',');
+    const cacheKey = `${useMsaa ? 'm' : 'b'}:${sortedKey}`;
+    const existing = live.reverseZShaderCache?.get(cacheKey);
+    if (existing !== undefined) return existing;
+
+    const baseWgsl = useMsaa ? live.plan.wgslMsaa : live.plan.wgsl;
+    const baseShaderId = useMsaa ? live.shaderMsaaId : live.shaderId;
+    if (baseWgsl === undefined || baseShaderId === undefined) return undefined;
+
+    const extDepthVars = resolveFlattenedDepthVarNames(baseWgsl, revFlatBindings);
+    const fixedWgsl = restoreStandardZInWgsl(baseWgsl, {
+      depthValueVars: extDepthVars,
+      shadowCompareVars: extDepthVars,
+    });
+    let resolvedId = baseShaderId;
+    if (fixedWgsl !== baseWgsl) {
+      const reg = this.assets.registerShaderProgram({
+        code: fixedWgsl,
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_main',
+        layoutFamilyId: 0,
+        colorFormats: [live.gpuFormat],
+        label: `${live.plan.name}.${useMsaa ? 'msaa.' : ''}revz`,
+      });
+      if (!reg.ok) return undefined;
+      resolvedId = reg.value;
+      this.activeProgram?.handles.shaderIds.push(resolvedId);
+    }
+    if (live.reverseZShaderCache === undefined) {
+      live.reverseZShaderCache = new Map();
+    }
+    live.reverseZShaderCache.set(cacheKey, resolvedId);
+    return resolvedId;
   }
 
   private ensureSmaaResources(gpuFormat: GPUTextureFormat): SmaaGpuResources | undefined {
@@ -587,14 +667,16 @@ export class DirectTslPostController {
   }
 
   private prepareWgslBuilderPass(
+    live: CompiledTslPostPass,
     compiled: CompiledWgslFullscreenPass,
     textureBindings: readonly TslPostTextureBinding[],
     scale: number,
+    useMsaa: boolean,
     destination: KernelGraphTextureHandle,
     frame: KernelStandardPipelineFrame,
     res: KernelGraphFrameResources,
     gt: TslPostGraphTargets,
-  ): number {
+  ): { readonly bgId: number; readonly shaderOverrideId?: ShaderProgramId | undefined } {
     // Fragment position is measured in destination pixels, even when the scene
     // and intermediate post textures render at a lower resolution.
     const surface =
@@ -611,7 +693,22 @@ export class DirectTslPostController {
     }
     compiled.host.setToneMapping(this.toneMapping, this.exposure);
     updateWgslFrame(compiled, this.liveCamera);
-    return this.bindPostResources(compiled.bindings, textureBindings, frame, res, gt);
+    const revFlatBindings = this.collectReverseZExternalFlatBindings(textureBindings);
+    const shaderOverrideId =
+      revFlatBindings !== undefined
+        ? this.resolveReverseZPostShader(live, useMsaa, revFlatBindings)
+        : undefined;
+    const bgId = this.bindPostResources(
+      compiled.bindings,
+      textureBindings,
+      frame,
+      res,
+      gt,
+      -1,
+      undefined,
+      revFlatBindings !== undefined,
+    );
+    return { bgId, shaderOverrideId };
   }
 
   private ensureSceneDrawInstBuffer(
@@ -675,6 +772,7 @@ export class DirectTslPostController {
     gt: TslPostGraphTargets,
     instancedStorageBinding = -1,
     instBufId?: BufferId,
+    useReverseZCmp = false,
   ): BindingSetId {
     const b = res.beginBindingSet();
     let texCursor = 0;
@@ -683,7 +781,10 @@ export class DirectTslPostController {
       if (bind.kind === 'sampler') {
         b.bindSampler(bind.flatBinding, frame.postSampler);
       } else if (bind.kind === 'comparison-sampler') {
-        b.bindSampler(bind.flatBinding, this.ensureComparisonSampler());
+        b.bindSampler(
+          bind.flatBinding,
+          useReverseZCmp ? this.ensureComparisonSamplerReverseZ() : this.ensureComparisonSampler(),
+        );
       } else if (bind.kind === 'uniforms-group' || bind.kind === 'uniform-buffer') {
         bindWgslUniform(bind, b, res);
       } else {
@@ -845,10 +946,12 @@ export class DirectTslPostController {
     return undefined;
   }
 
-  private formatPostPassName(kind: CompiledTslPostPass['plan']['kind'], idx: number): string {
-    if (kind === 'builtin-fxaa') return `three.direct.tsl-post.fxaa-${idx}`;
-    if (kind === 'builtin-mrt-remap') return `three.direct.tsl-post.mrt-remap-${idx}`;
-    return `three.direct.tsl-post.pass-${idx}`;
+  private formatPostPassName(plan: CompiledTslPostPass['plan'], idx: number): string {
+    const tag = plan.debugLabel ? `(${plan.debugLabel})` : '';
+    if (plan.kind === 'builtin-fxaa') return `three.direct.tsl-post.fxaa-${idx}${tag}`;
+    if (plan.kind === 'builtin-mrt-remap') return `three.direct.tsl-post.mrt-remap-${idx}${tag}`;
+    if (plan.kind === 'scene-pass') return `three.direct.tsl-post.scene-${idx}${tag}`;
+    return `three.direct.tsl-post.pass-${idx}${tag}`;
   }
 
   private installPasses(
@@ -922,10 +1025,11 @@ export class DirectTslPostController {
       }
 
       let bgId = 0;
+      let shaderOverrideId: ShaderProgramId | undefined;
       const preparedSceneDraws: PreparedTslSceneDraw[] = [];
       const clearColor: readonly [number, number, number, number] =
         compiledPass.plan.kind === 'scene-pass' ? [0, 0, 0, 0] : [0, 0, 0, 1];
-      const passName = this.formatPostPassName(compiledPass.plan.kind, idx);
+      const passName = this.formatPostPassName(compiledPass.plan, idx);
       const passRes = builder.addRasterPass(passName, {
         reads: readHandles,
         colorAttachments: [{ target: dst, loadOp: 'clear', storeOp: 'store', clearColor }],
@@ -933,9 +1037,11 @@ export class DirectTslPostController {
           const live = this.activeProgram?.passes[idx];
           if (live === undefined) {
             bgId = 0;
+            shaderOverrideId = undefined;
             preparedSceneDraws.length = 0;
             return;
           }
+          shaderOverrideId = undefined;
           const isMsaa = frame.sampleCount === 4;
           const plan = live.plan;
           if (plan.kind === 'scene-pass') {
@@ -958,15 +1064,19 @@ export class DirectTslPostController {
               useMsaa && plan.textureBindingsMsaa !== undefined
                 ? plan.textureBindingsMsaa
                 : plan.textureBindings;
-            bgId = this.prepareWgslBuilderPass(
+            const prepared = this.prepareWgslBuilderPass(
+              live,
               targetCompiled,
               targetTexBinds,
               plan.scale,
+              useMsaa,
               dst,
               frame,
               res,
               gt,
             );
+            bgId = prepared.bgId;
+            shaderOverrideId = prepared.shaderOverrideId;
             return;
           }
           const b = res.beginBindingSet();
@@ -1006,7 +1116,8 @@ export class DirectTslPostController {
           }
           if (bgId === 0) return;
           const isMsaa = live.shaderMsaaId !== undefined && frame.sampleCount === 4;
-          pass.drawFullscreen(isMsaa ? live.shaderMsaaId : live.shaderId, bgId as BindingSetId);
+          const targetShaderId = shaderOverrideId ?? (isMsaa ? live.shaderMsaaId : live.shaderId);
+          pass.drawFullscreen(targetShaderId, bgId as BindingSetId);
         },
       });
       if (!passRes.ok) return passRes;
@@ -1030,6 +1141,10 @@ export class DirectTslPostController {
     if (this.comparisonSamplerId !== undefined) {
       this.assets.destroySampler(this.comparisonSamplerId);
       this.comparisonSamplerId = undefined;
+    }
+    if (this.comparisonSamplerReverseZId !== undefined) {
+      this.assets.destroySampler(this.comparisonSamplerReverseZId);
+      this.comparisonSamplerReverseZId = undefined;
     }
     for (const programId of Array.from(this.liveProgramHandles.keys())) {
       this.destroyProgramHandles(programId);

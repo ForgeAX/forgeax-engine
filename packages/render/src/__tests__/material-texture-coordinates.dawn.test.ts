@@ -1,6 +1,6 @@
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { derive, type MaterialTextureCoordinates } from '@forgeax/engine-types';
 import { expect, it } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import coordinatesSource from '../../../shader/src/texture-coordinates.wgsl?raw';
 import { generateParameterModule } from '../../../shader-compiler/src/material/cook';
 import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';

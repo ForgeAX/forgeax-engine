@@ -1,21 +1,18 @@
 /// <reference types="@webgpu/types" />
 
-import type { Buffer, MappedBuffer, RhiDevice } from '@forgeax/engine-rhi';
 import { buildFrameModel } from '../frame-model';
 import { decodeTape } from '../protocol/codec';
 import type { Tape } from '../protocol/types';
-import type { CreateShaderModuleFn, EncodedTape } from '../recorder';
+import type { EncodedTape } from '../recorder';
 import { openReplay } from '../replay/session';
 
 export type QuerySetFixtureRunner = 'browser' | 'dawn';
 
 export interface QuerySetFixtureHost {
   readonly runner: QuerySetFixtureRunner;
-  readonly device: RhiDevice;
-  readonly createShaderModule: CreateShaderModuleFn;
-  readonly replayCreateShaderModule: CreateShaderModuleFn;
+  readonly device: GPUDevice;
   readonly finishCapture: () => Promise<EncodedTape>;
-  readonly createFreshDevice: () => Promise<RhiDevice>;
+  readonly createFreshDevice: () => Promise<GPUDevice>;
 }
 
 export interface QuerySetErrorReceipt {
@@ -115,7 +112,7 @@ function asReceipt(operation: string, error: unknown): QuerySetErrorReceipt {
     operation,
     code: typeof candidate.code === 'string' ? candidate.code : 'unknown-error',
     expected:
-      typeof candidate.expected === 'string' ? candidate.expected : 'successful RHI operation',
+      typeof candidate.expected === 'string' ? candidate.expected : 'successful WebGPU operation',
     hint: typeof candidate.hint === 'string' ? candidate.hint : String(error),
     detail: candidate.detail ?? null,
   };
@@ -131,33 +128,23 @@ function unwrap<T>(
   return result.value;
 }
 
-function call(operation: string, action: () => void): void {
+function call<T>(operation: string, action: () => T): T {
   try {
-    action();
+    return action();
   } catch (error) {
     throw new FixtureFailure(asReceipt(operation, error));
   }
 }
 
-async function shader(
-  createShaderModule: CreateShaderModuleFn,
-  device: RhiDevice,
-  operation: string,
-  code: string,
-) {
-  return unwrap(operation, await createShaderModule(device, { code }));
-}
-
-function readBytes(mapped: MappedBuffer, operation: string, size: number): Uint8Array {
-  const range = unwrap(`${operation}.getMappedRange`, mapped.getMappedRange(0, size));
-  return new Uint8Array(range.slice(0));
-}
-
-async function readMappedBuffer(buffer: Buffer, operation: string, size: number) {
-  const mapped = unwrap(`${operation}.mapAsync`, await buffer.mapAsync(GPU_MAP_MODE_READ, 0, size));
-  const bytes = readBytes(mapped, operation, size);
-  call(`${operation}.unmap`, () => mapped.unmap());
-  return bytes;
+async function readMappedBuffer(buffer: GPUBuffer, operation: string, size: number) {
+  try {
+    await buffer.mapAsync(GPU_MAP_MODE_READ, 0, size);
+    const bytes = new Uint8Array(buffer.getMappedRange(0, size).slice(0));
+    buffer.unmap();
+    return bytes;
+  } catch (error) {
+    throw new FixtureFailure(asReceipt(operation, error));
+  }
 }
 
 function u64Values(bytes: Uint8Array): readonly string[] {
@@ -203,155 +190,125 @@ function freshHalfWords(bytes: Uint8Array): readonly number[] {
   return Array.from(words);
 }
 
-async function executeFrame(
-  device: RhiDevice,
-  createShaderModule: CreateShaderModuleFn,
-): Promise<{
+async function executeFrame(device: GPUDevice): Promise<{
   readonly queryValues: readonly string[];
   readonly colorBytes: Uint8Array;
   readonly resultHalfWords: readonly number[];
 }> {
-  const vertex = await shader(
-    createShaderModule,
-    device,
-    'create.vertexShader',
-    DRAW_VERTEX_SHADER,
+  const vertex = call('create.vertexShader', () =>
+    device.createShaderModule({ code: DRAW_VERTEX_SHADER }),
   );
-  const fragment = await shader(
-    createShaderModule,
-    device,
-    'create.fragmentShader',
-    DRAW_FRAGMENT_SHADER,
+  const fragment = call('create.fragmentShader', () =>
+    device.createShaderModule({ code: DRAW_FRAGMENT_SHADER }),
   );
-  const queryFragment = await shader(
-    createShaderModule,
-    device,
-    'create.queryResultFragmentShader',
-    QUERY_RESULT_FRAGMENT_SHADER,
+  const queryFragment = call('create.queryResultFragmentShader', () =>
+    device.createShaderModule({ code: QUERY_RESULT_FRAGMENT_SHADER }),
   );
-  const resultVertex = await shader(
-    createShaderModule,
-    device,
-    'create.resultVertexShader',
-    RESULT_VERTEX_SHADER,
+  const resultVertex = call('create.resultVertexShader', () =>
+    device.createShaderModule({ code: RESULT_VERTEX_SHADER }),
   );
-  const drawLayout = unwrap(
-    'create.drawBindGroupLayout',
-    device.createBindGroupLayout({ entries: [] }),
+  const emptyLayout = call('create.emptyLayout', () =>
+    device.createPipelineLayout({ bindGroupLayouts: [] }),
   );
-  const queryLayout = unwrap(
-    'create.queryBindGroupLayout',
+  const queryLayout = call('create.queryLayout', () =>
     device.createBindGroupLayout({
-      entries: [{ binding: 0, visibility: 0x2, buffer: { type: 'read-only-storage' } }],
+      entries: [
+        {
+          binding: 0,
+          visibility: 0x2,
+          buffer: { type: 'read-only-storage' },
+        },
+      ],
     }),
   );
-  const drawPipelineLayout = unwrap(
-    'create.drawPipelineLayout',
-    device.createPipelineLayout({ bindGroupLayouts: [drawLayout] }),
-  );
-  const queryPipelineLayout = unwrap(
-    'create.queryPipelineLayout',
+  const queryPipelineLayout = call('create.queryPipelineLayout', () =>
     device.createPipelineLayout({ bindGroupLayouts: [queryLayout] }),
   );
-  const drawPipeline = unwrap(
-    'create.drawPipeline',
+  const drawPipeline = call('create.drawPipeline', () =>
     device.createRenderPipeline({
-      layout: drawPipelineLayout,
+      layout: emptyLayout,
       vertex: { module: vertex, entryPoint: 'main', buffers: [] },
       fragment: { module: fragment, entryPoint: 'main', targets: [{ format: 'rgba8unorm' }] },
       primitive: { topology: 'triangle-list' },
-    } as never),
+    }),
   );
-  const queryPipeline = unwrap(
-    'create.queryPipeline',
+  const queryPipeline = call('create.queryPipeline', () =>
     device.createRenderPipeline({
       layout: queryPipelineLayout,
       vertex: { module: resultVertex, entryPoint: 'main', buffers: [] },
       fragment: { module: queryFragment, entryPoint: 'main', targets: [{ format: 'rgba16float' }] },
       primitive: { topology: 'triangle-list' },
-    } as never),
+    }),
   );
-  const colorTexture = unwrap(
-    'create.colorTexture',
+  const colorTexture = call('create.colorTexture', () =>
     device.createTexture({
       size: { width: COLOR_WIDTH, height: COLOR_HEIGHT, depthOrArrayLayers: 1 },
       format: 'rgba8unorm',
       usage: TEXTURE_USAGE_RENDER_ATTACHMENT_COPY_SRC,
     }),
   );
-  const colorView = unwrap('create.colorView', device.createTextureView(colorTexture, {}));
-  const queryTexture = unwrap(
-    'create.queryTexture',
+  const colorView = call('create.colorView', () => colorTexture.createView({}));
+  const queryTexture = call('create.queryTexture', () =>
     device.createTexture({
       size: { width: QUERY_COUNT, height: 1, depthOrArrayLayers: 1 },
       format: 'rgba16float',
       usage: TEXTURE_USAGE_RENDER_ATTACHMENT_COPY_SRC,
     }),
   );
-  const queryView = unwrap('create.queryView', device.createTextureView(queryTexture, {}));
-  const querySet = unwrap(
-    'create.querySet',
+  const queryView = call('create.queryView', () => queryTexture.createView({}));
+  const querySet = call('create.querySet', () =>
     device.createQuerySet({ type: 'occlusion', count: QUERY_COUNT }),
   );
-  const queryResolveBuffer = unwrap(
-    'create.queryResolveBuffer',
+  const queryResolveBuffer = call('create.queryResolveBuffer', () =>
     device.createBuffer({
       size: QUERY_RESOLVE_BUFFER_SIZE,
       usage: BUFFER_USAGE_QUERY_RESOLVE_COPY_SRC_STORAGE,
       mappedAtCreation: false,
     }),
   );
-  const queryStagingBuffer = unwrap(
-    'create.queryStagingBuffer',
+  const queryStagingBuffer = call('create.queryStagingBuffer', () =>
     device.createBuffer({
       size: READBACK_SIZE,
       usage: BUFFER_USAGE_MAP_READ_COPY_DST,
       mappedAtCreation: false,
     }),
   );
-  const colorReadbackBuffer = unwrap(
-    'create.colorReadbackBuffer',
+  const colorReadbackBuffer = call('create.colorReadbackBuffer', () =>
     device.createBuffer({
       size: READBACK_SIZE * COLOR_HEIGHT,
       usage: BUFFER_USAGE_MAP_READ_COPY_DST,
       mappedAtCreation: false,
     }),
   );
-  const queryGpuResultBuffer = unwrap(
-    'create.queryGpuResultBuffer',
+  const queryGpuResultBuffer = call('create.queryGpuResultBuffer', () =>
     device.createBuffer({
       size: QUERY_BYTES * QUERY_COUNT,
       usage: BUFFER_USAGE_COPY_DST_STORAGE,
       mappedAtCreation: false,
     }),
   );
-  const resultReadbackBuffer = unwrap(
-    'create.resultReadbackBuffer',
+  const resultReadbackBuffer = call('create.resultReadbackBuffer', () =>
     device.createBuffer({
       size: READBACK_SIZE,
       usage: BUFFER_USAGE_MAP_READ_COPY_DST,
       mappedAtCreation: false,
     }),
   );
-  const queryBindGroup = unwrap(
-    'create.queryBindGroup',
+  const queryBindGroup = call('create.queryBindGroup', () =>
     device.createBindGroup({
       layout: queryLayout,
       entries: [
         {
           binding: 0,
           resource: {
-            kind: 'buffer',
-            value: {
-              buffer: queryGpuResultBuffer,
-              size: QUERY_BYTES * QUERY_COUNT,
-            },
+            buffer: queryGpuResultBuffer,
+            size: QUERY_BYTES * QUERY_COUNT,
           },
         },
       ],
-    } as never),
+    }),
   );
-  const encoder = unwrap('create.commandEncoder', device.createCommandEncoder({}));
+  const encoder = call('create.commandEncoder', () => device.createCommandEncoder({}));
   const pass = encoder.beginRenderPass({
     colorAttachments: [
       {
@@ -362,29 +319,18 @@ async function executeFrame(
       },
     ],
     occlusionQuerySet: querySet,
-  } as never);
+  });
   call('pass.setPipeline', () => pass.setPipeline(drawPipeline));
-  call('pass.beginOcclusionQuery.0', () =>
-    unwrap('pass.beginOcclusionQuery.0', pass.beginOcclusionQuery(0)),
-  );
+  call('pass.beginOcclusionQuery.0', () => pass.beginOcclusionQuery(0));
   call('pass.draw.0', () => pass.draw(3, 1, 0, 0));
-  call('pass.endOcclusionQuery.0', () =>
-    unwrap('pass.endOcclusionQuery.0', pass.endOcclusionQuery()),
-  );
+  call('pass.endOcclusionQuery.0', () => pass.endOcclusionQuery());
   call('pass.setScissorRect.zero', () => pass.setScissorRect(0, 0, 0, 0));
-  call('pass.beginOcclusionQuery.1', () =>
-    unwrap('pass.beginOcclusionQuery.1', pass.beginOcclusionQuery(1)),
-  );
+  call('pass.beginOcclusionQuery.1', () => pass.beginOcclusionQuery(1));
   call('pass.draw.1', () => pass.draw(3, 1, 0, 0));
-  call('pass.endOcclusionQuery.1', () =>
-    unwrap('pass.endOcclusionQuery.1', pass.endOcclusionQuery()),
-  );
+  call('pass.endOcclusionQuery.1', () => pass.endOcclusionQuery());
   call('pass.end', () => pass.end());
   call('encoder.resolveQuerySet', () =>
-    unwrap(
-      'encoder.resolveQuerySet',
-      encoder.resolveQuerySet(querySet, 0, QUERY_COUNT, queryResolveBuffer, QUERY_RESOLVE_OFFSET),
-    ),
+    encoder.resolveQuerySet(querySet, 0, QUERY_COUNT, queryResolveBuffer, QUERY_RESOLVE_OFFSET),
   );
   call('encoder.copyQueryResolveToStaging', () =>
     encoder.copyBufferToBuffer(
@@ -407,11 +353,11 @@ async function executeFrame(
       { width: COLOR_WIDTH, height: COLOR_HEIGHT, depthOrArrayLayers: 1 },
     ),
   );
-  const firstCommand = unwrap('encoder.finish.first', encoder.finish());
-  unwrap('queue.submit.first', device.queue.submit([firstCommand]));
+  const firstCommand = call('encoder.finish.first', () => encoder.finish());
+  call('queue.submit.first', () => device.queue.submit([firstCommand]));
   await device.queue.onSubmittedWorkDone();
 
-  const resultEncoder = unwrap('create.resultCommandEncoder', device.createCommandEncoder({}));
+  const resultEncoder = call('create.resultCommandEncoder', () => device.createCommandEncoder({}));
   call('resultEncoder.copyQueryResolveToGpuResult', () =>
     resultEncoder.copyBufferToBuffer(
       queryResolveBuffer,
@@ -430,7 +376,7 @@ async function executeFrame(
         storeOp: 'store',
       },
     ],
-  } as never);
+  });
   call('resultPass.setPipeline', () => resultPass.setPipeline(queryPipeline));
   call('resultPass.setBindGroup', () => resultPass.setBindGroup(0, queryBindGroup, []));
   call('resultPass.draw', () => resultPass.draw(3, 1, 0, 0));
@@ -447,8 +393,8 @@ async function executeFrame(
       { width: QUERY_COUNT, height: 1, depthOrArrayLayers: 1 },
     ),
   );
-  const resultCommand = unwrap('resultEncoder.finish', resultEncoder.finish());
-  unwrap('queue.submit.result', device.queue.submit([resultCommand]));
+  const resultCommand = call('resultEncoder.finish', () => resultEncoder.finish());
+  call('queue.submit.result', () => device.queue.submit([resultCommand]));
   await device.queue.onSubmittedWorkDone();
   const queryBytes = await readMappedBuffer(
     queryStagingBuffer,
@@ -461,18 +407,14 @@ async function executeFrame(
     READBACK_SIZE * COLOR_HEIGHT,
   );
   const resultBytes = await readMappedBuffer(resultReadbackBuffer, 'resultReadback', READBACK_SIZE);
-  for (const [operation, resource, destroy] of [
-    ['destroy.querySet', querySet, device.destroyQuerySet.bind(device)],
-    ['destroy.colorTexture', colorTexture, device.destroyTexture.bind(device)],
-    ['destroy.queryTexture', queryTexture, device.destroyTexture.bind(device)],
-    ['destroy.queryResolveBuffer', queryResolveBuffer, device.destroyBuffer.bind(device)],
-    ['destroy.queryStagingBuffer', queryStagingBuffer, device.destroyBuffer.bind(device)],
-    ['destroy.queryGpuResultBuffer', queryGpuResultBuffer, device.destroyBuffer.bind(device)],
-    ['destroy.colorReadbackBuffer', colorReadbackBuffer, device.destroyBuffer.bind(device)],
-    ['destroy.resultReadbackBuffer', resultReadbackBuffer, device.destroyBuffer.bind(device)],
-  ] as const) {
-    call(operation, () => unwrap(operation, destroy(resource as never)));
-  }
+  call('destroy.querySet', () => querySet.destroy());
+  call('destroy.colorTexture', () => colorTexture.destroy());
+  call('destroy.queryTexture', () => queryTexture.destroy());
+  call('destroy.queryResolveBuffer', () => queryResolveBuffer.destroy());
+  call('destroy.queryStagingBuffer', () => queryStagingBuffer.destroy());
+  call('destroy.queryGpuResultBuffer', () => queryGpuResultBuffer.destroy());
+  call('destroy.colorReadbackBuffer', () => colorReadbackBuffer.destroy());
+  call('destroy.resultReadbackBuffer', () => resultReadbackBuffer.destroy());
   return {
     queryValues: u64Values(queryBytes),
     colorBytes,
@@ -485,22 +427,17 @@ export async function runQuerySetReplayFixture(
 ): Promise<QuerySetReplayFixtureEvidence> {
   let deviceLost: { reason: string; message: string } | null = null;
   void host.device.lost.then((loss) => {
-    deviceLost = loss;
+    deviceLost = { reason: loss.reason, message: loss.message };
   });
+  let freshDevice: GPUDevice | undefined;
   try {
-    const original = await executeFrame(host.device, host.createShaderModule);
+    const original = await executeFrame(host.device);
     const encoded = await host.finishCapture();
     const decoded = decodeTape(encoded.bytes);
     if (!decoded.ok) throw new FixtureFailure(asReceipt('decodeTape', decoded.error));
     const tape = decoded.value;
-    const freshDevice = await host.createFreshDevice();
-    const replay = unwrap(
-      'openReplay',
-      await openReplay(tape, {
-        device: freshDevice,
-        createShaderModule: host.replayCreateShaderModule,
-      }),
-    );
+    freshDevice = await host.createFreshDevice();
+    const replay = unwrap('openReplay', await openReplay(tape, freshDevice));
     const model = buildFrameModel(tape);
     const queryWork = model.works.at(-1);
     if (queryWork === undefined) {
@@ -549,5 +486,7 @@ export async function runQuerySetReplayFixture(
       errorReceipts: [receipt],
       deviceLost,
     };
+  } finally {
+    freshDevice?.destroy();
   }
 }

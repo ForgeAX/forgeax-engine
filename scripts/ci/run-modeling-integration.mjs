@@ -34,9 +34,7 @@ const modelingReporters = [
 ];
 
 if (!existsSync(resolve(modeling, 'package.json'))) {
-  console.error(
-    'modeling submodule missing: run bun fx setup (or git submodule update --init packages/modeling)',
-  );
+  console.error('packages/modeling/package.json missing in workspace checkout');
   process.exit(1);
 }
 
@@ -60,27 +58,6 @@ const run = (stage, command, args, cwd = root, env = {}, hint = undefined) => {
     process.exit(result.status ?? 1);
   }
 };
-
-if (!candidate) {
-  run('fetch-main', 'git', ['-C', modeling, 'fetch', '--quiet', 'origin', 'main']);
-  const pin = spawnSync('git', ['-C', root, 'rev-parse', 'HEAD:packages/modeling'], {
-    encoding: 'utf8',
-  });
-  const onMain = spawnSync('git', [
-    '-C',
-    modeling,
-    'merge-base',
-    '--is-ancestor',
-    pin.stdout.trim(),
-    'origin/main',
-  ]);
-  if (pin.status !== 0 || onMain.status !== 0) {
-    console.error(
-      `modeling pin ${pin.stdout.trim()} is not on forgeax-modeling main: merge the modeling PR, bump the pin, or rerun with --candidate`,
-    );
-    process.exit(1);
-  }
-}
 
 // Prepare the checkout before any stage: missing gate submodules (the lockfile's tools/view
 // importer, the build's wgpu and blitz) and a resolvable pnpm.

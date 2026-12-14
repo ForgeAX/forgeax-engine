@@ -58,7 +58,6 @@
   "devDependencies": {
     "@forgeax/apps-shared": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@types/node": "^20.14.0",
     "@webgpu/types": "^0.1.74",

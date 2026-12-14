@@ -8,7 +8,6 @@ import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { quat } from '@forgeax/engine-math';
-import { rhi as webgpuRhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import {
   GlobalTransform,
@@ -26,6 +25,7 @@ import {
   type WaterBodyAsset,
   type WaterZoneAsset,
 } from '@forgeax/engine-types';
+import { appWater } from '@forgeax/engine-water/app';
 import { describe, expect, it, vi } from 'vitest';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import { definePackageId } from '../../../pack/src/pack-authoring';
@@ -55,7 +55,7 @@ import {
 import { RENDER_WORLD_COMPONENTS } from '../../../render/src/internal';
 import { createRenderPublisher } from '../../../render/src/publication/publisher';
 import type { Terrain as TerrainComponent } from '../../../terrain/src/index';
-import { buildWaterMaterialFamily } from '../../../water/src/index';
+import { buildWaterMaterialFamily, waterAssetDecoderContributions } from '../../../water/src/index';
 
 vi.mock('@forgeax/engine-render', () => import('../../../render/src/index'));
 vi.mock('@forgeax/engine-render/internal', () => import('../../../render/src/internal'));
@@ -147,7 +147,7 @@ async function renderWorldThroughWorkerBridgeDetailed(
   );
 
   const hostRes = await createKernelCompatRenderer(null, {
-    rhi: webgpuRhi,
+    water: appWater.kernel,
     assets: workerAssets,
     width,
     height,
@@ -164,6 +164,7 @@ async function renderWorldThroughWorkerBridgeDetailed(
     assets: workerAssets,
     identity,
     ...(features.length > 0 ? { features } : {}),
+    water: appWater,
   });
   const publisher = createRenderPublisher(sourceWorld, sourceAssets, identity, undefined, features);
 
@@ -327,6 +328,8 @@ describe('Wave 1A P0 Render Worker subsystem parity (Dawn Metal GPU)', () => {
       absorptionPerM: readonly [number, number, number],
     ): Promise<readonly [number, number, number]> => {
       const assets = new AssetRegistry();
+      for (const contribution of waterAssetDecoderContributions)
+        assets.installDecoder(contribution.kind, contribution.decoder);
       assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
       const world = new World({ assets });
       world.components.register(Terrain).unwrap();

@@ -15,19 +15,38 @@
   },
   "forgeax": {
     "rhiDebug": {
-      "riskFamilies": ["programmable-pipelines"]
+      "riskFamilies": [
+        "programmable-pipelines"
+      ]
     },
     "smokeInvocation": "pnpm --filter @forgeax/hello-cube smoke",
     "gauntletScenario": {
       "id": "hello-cube-dawn",
       "script": "smoke",
-      "domains": ["World and host contract", "GPU abstraction and implementations"],
-      "packages": ["@forgeax/engine-ecs", "@forgeax/engine-runtime"],
-      "risks": ["baseline", "gpu", "behavioral"],
-      "phaseInputs": ["baseline"],
+      "domains": [
+        "World and host contract",
+        "GPU abstraction and implementations"
+      ],
+      "packages": [
+        "@forgeax/engine-ecs",
+        "@forgeax/engine-runtime"
+      ],
+      "risks": [
+        "baseline",
+        "gpu",
+        "behavioral"
+      ],
+      "phaseInputs": [
+        "baseline"
+      ],
       "evidence": {
-        "frontDoors": ["dawn-node"],
-        "legs": ["semantic", "gpu"]
+        "frontDoors": [
+          "dawn-node"
+        ],
+        "legs": [
+          "semantic",
+          "gpu"
+        ]
       },
       "oracle": {
         "stdoutIncludes": [
@@ -63,7 +82,6 @@
   "dependencies": {
     "@forgeax/engine-app": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
-    "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
@@ -71,10 +89,9 @@
   },
   "devDependencies": {
     "@forgeax/engine-rhi-debug": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*",
-    "@webgpu/types": "^0.1.74"
+    "@webgpu/types": "^0.1.74",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

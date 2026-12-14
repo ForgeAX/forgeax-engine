@@ -88,8 +88,8 @@ test('Engine template discovery fails closed on orphan and invalid descriptors',
 test('Engine source contract keeps template discovery, resource allowlist and WASM closure explicit', () => {
   assert.deepEqual(
     ENGINE_TEMPLATES.map(({ id }) => id),
-    ['empty', 'game-3d'],
+    ['empty', 'game-2d', 'game-3d'],
   );
   assert.ok(ENGINE_RESOURCE_ALLOWLIST.some(({ id }) => id === 'preview-canonical-kit'));
-  assert.ok(ENGINE_SOURCE_WASM.some(({ package: name }) => name === '@forgeax/engine-wgpu-wasm'));
+  assert.ok(ENGINE_SOURCE_WASM.some(({ package: name }) => name === '@forgeax/engine-render-wasm'));
 });

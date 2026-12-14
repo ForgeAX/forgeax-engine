@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import type { UiWasmHost } from '../../../ui-blitz/src/index';
 import { verifyGpuUiParity } from './gpu-ui-parity.fixture';
 import {
-  createShaderModule,
+  asGpuDevice,
   disposeDevice,
   ensureReady,
   requestAdapter,
@@ -28,7 +28,7 @@ it('matches real Blitz GPU raster with the shared pixel oracles on WebGL2', asyn
     instantiate: (imports) => WebAssembly.instantiate(bytes, imports as WebAssembly.Imports),
   };
   const canvases: HTMLCanvasElement[] = [];
-  const devices: import('@forgeax/engine-rhi').RhiDevice[] = [];
+  const devices: import('./test-rhi-types.fixture').RhiDevice[] = [];
   const createDevice = async () => {
     const canvas = document.createElement('canvas');
     document.body.append(canvas);
@@ -38,7 +38,7 @@ it('matches real Blitz GPU raster with the shared pixel oracles on WebGL2', asyn
     ).unwrap();
     devices.push(device);
     expect(device.caps.backendKind).toBe('wgpu-webgl2');
-    return device;
+    return asGpuDevice(device);
   };
   try {
     await ensureReady();
@@ -48,11 +48,10 @@ it('matches real Blitz GPU raster with the shared pixel oracles on WebGL2', asyn
       createReplacementDevice: createDevice,
       wasm,
       font,
-      createShaderModule: async (owner, code) =>
-        (await createShaderModule(owner, { code })).unwrap(),
+      createShaderModule: async (owner, code) => owner.createShaderModule({ code }),
     });
     // biome-ignore lint/suspicious/noConsole: retain per-scene pixel evidence in the real backend log.
-    console.info(JSON.stringify({ backend: device.caps.backendKind, results }));
+    console.info(JSON.stringify({ backend: 'wgpu-webgl2', results }));
     await device.queue.onSubmittedWorkDone();
   } finally {
     for (const dev of devices) disposeDevice(dev);

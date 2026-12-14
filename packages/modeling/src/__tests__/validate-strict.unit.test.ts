@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { type Drawing, model } from '..';
 import type { Tuple3 } from '../geom';
-import { type Drawing, model } from '../index';
+import type { ValidateOptions } from '../model-validation';
 import { type NurbsSurface, nurbs } from '../nurbs';
-import type { ValidateOptions } from '../validate';
 
 const S = (n: number) => Array.from({ length: n + 1 }, (_, i) => i / n);
 const grid = (f: (a: number, b: number) => Tuple3): NurbsSurface => {

@@ -6,7 +6,11 @@ import type { Options } from 'tsup';
 // also be checked source assets, so they are never selected for cleanup.
 const generatedChunk = /-[A-Z0-9]{8}\.mjs(?:\.map)?$/;
 
-async function pruneObsoleteChunks(outDir: string, writtenFiles: readonly { name: string }[]) {
+async function pruneObsoleteChunks(
+  outDir: string,
+  writtenFiles: readonly { name: string }[],
+  separateOutputs: readonly string[],
+) {
   const packageRoot = process.cwd();
   const outputRoot = resolve(packageRoot, outDir);
   const outputPath = relative(packageRoot, outputRoot);
@@ -21,16 +25,32 @@ async function pruneObsoleteChunks(outDir: string, writtenFiles: readonly { name
     }
   }
   const currentFiles = new Set(writtenFiles.map(({ name }) => resolve(packageRoot, name)));
+  const separateRoots = new Set(separateOutputs.map((path) => resolve(outputRoot, path)));
   async function visit(directory: string): Promise<void> {
     for (const entry of await readdir(directory, { withFileTypes: true })) {
       const file = join(directory, entry.name);
-      if (entry.isDirectory()) await visit(file);
-      else if (entry.isFile() && generatedChunk.test(entry.name) && !currentFiles.has(file)) {
+      if (entry.isDirectory()) {
+        if (!separateRoots.has(file)) await visit(file);
+      } else if (entry.isFile() && generatedChunk.test(entry.name) && !currentFiles.has(file)) {
         await unlink(file);
       }
     }
   }
   await visit(outputRoot);
+}
+
+// A nested output owned by a different tsup build prunes its own chunks.
+export function esmChunkCleanup(...separateOutputs: string[]): NonNullable<Options['plugins']> {
+  return [
+    {
+      name: 'prune-obsolete-esm-chunks',
+      async buildEnd({ writtenFiles }) {
+        if (this.format === 'esm' && this.splitting) {
+          await pruneObsoleteChunks(this.options.outDir, writtenFiles, separateOutputs);
+        }
+      },
+    },
+  ];
 }
 
 /**
@@ -62,16 +82,7 @@ export const baseTsupConfig: Options = {
     options.sourcesContent = false;
   },
   clean: false,
-  plugins: [
-    {
-      name: 'prune-obsolete-esm-chunks',
-      async buildEnd({ writtenFiles }) {
-        if (this.format === 'esm' && this.splitting) {
-          await pruneObsoleteChunks(this.options.outDir, writtenFiles);
-        }
-      },
-    },
-  ],
+  plugins: esmChunkCleanup(),
   // Force .mjs extension (tsup 8.x defaults to .js for `type: module` packages, but
   // plan-strategy §K-1 + §AC-02 require `.mjs` literal as the published artifact).
   outExtension: ({ format }) => ({ js: format === 'esm' ? '.mjs' : '.js' }),

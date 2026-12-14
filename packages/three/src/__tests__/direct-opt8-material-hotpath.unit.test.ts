@@ -260,8 +260,9 @@ describe('Opt8 ensureMaterial & cameraViewMatrix -> u_view.view_mat hot path', (
     expect(entry1?.lastCheckedEpoch).toBe(-1);
     expect(stats.ensureMaterialCalls).toBe(2);
 
-    // 4. Texture ref swap invalidates cleanly.
+    // 4. Texture ref swap invalidates cleanly under Three.js material.needsUpdate contract.
     texNode.value = texB;
+    mat.needsUpdate = true;
     assets.beginFrameEpoch();
     const entry5 = assets.validateCachedMaterialEntry(
       entry4 as NonNullable<typeof entry4>,
@@ -276,6 +277,7 @@ describe('Opt8 ensureMaterial & cameraViewMatrix -> u_view.view_mat hot path', (
 
     // 5. Geometry attribute signature mutation on the SAME BufferGeometry invalidates cleanly.
     geo.setAttribute('color', new BufferAttribute(new Float32Array(24 * 3), 3));
+    mat.needsUpdate = true;
     assets.beginFrameEpoch();
     const entry6 = assets.validateCachedMaterialEntry(
       entry5 as NonNullable<typeof entry5>,
@@ -305,6 +307,7 @@ describe('Opt8 ensureMaterial & cameraViewMatrix -> u_view.view_mat hot path', (
 
     // Bind rtTex into mat, then rebind rtTex to a new GPU TextureId -> must re-register!
     texNode.value = rtTex;
+    mat.needsUpdate = true;
     assets.beginFrameEpoch();
     const entryRt1 = assets.validateCachedMaterialEntry(
       entry6 as NonNullable<typeof entry6>,
@@ -328,8 +331,9 @@ describe('Opt8 ensureMaterial & cameraViewMatrix -> u_view.view_mat hot path', (
     expect(entryRt2).not.toBe(entryRt1);
     expect(stats.ensureMaterialCalls).toBeGreaterThan(callsBeforeRebind);
 
-    // 7. Root node change invalidates cleanly.
+    // 7. Root node change invalidates cleanly under Three.js material.needsUpdate contract.
     mat.colorNode = vec3(1, 0, 1);
+    mat.needsUpdate = true;
     assets.beginFrameEpoch();
     const entryRoot = assets.validateCachedMaterialEntry(
       entryRt2 as NonNullable<typeof entryRt2>,

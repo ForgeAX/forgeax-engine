@@ -12,10 +12,10 @@ export interface GuideUiOptions {
   readonly crosshair?: boolean;
 }
 
-/** Mounts the guide UI: engine -> HUD over the port, touch controls -> engine. */
+/** Mounts the guide UI: engine -> HUD over the port, touch controls -> virtual input controls. */
 export async function createGuideUi(
   asset: UiAsset,
-  host: Pick<GameHost, 'uiRoot' | 'controlMode' | 'port' | 'presentationPort'>,
+  host: Pick<GameHost, 'uiRoot' | 'controlMode' | 'port' | 'presentationPort' | 'virtualControls'>,
   options: GuideUiOptions = {},
 ): Promise<UiInstance> {
   const root = host.uiRoot;
@@ -38,9 +38,11 @@ export async function createGuideUi(
     const shadow = ui.host.shadowRoot;
     const port = host.presentationPort ?? host.port;
     let touch: ReturnType<typeof installPlayerControls> | undefined;
-    if (port && shadow) {
-      touch = installPlayerControls(shadow, port);
+    if (host.virtualControls && shadow) {
+      touch = installPlayerControls(shadow, host.virtualControls);
       releases.push(() => touch?.dispose());
+    }
+    if (port && shadow) {
       const hud = installPlayerHud(shadow, port);
       releases.push(() => hud.dispose());
     }

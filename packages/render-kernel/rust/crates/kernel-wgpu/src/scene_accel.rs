@@ -89,16 +89,36 @@ pub(crate) fn compute_mesh_face_normals(
     indices: Option<&[u32]>,
     topology: u8,
 ) -> Option<Vec<[f32; 4]>> {
-    if topology != 0 || vertex_count < 3 || vertex_stride < 12 {
+    compute_mesh_face_normals_at(vertex_bytes, vertex_count, 0, vertex_stride, indices, topology)
+}
+
+/// Computes object-space unit face normals + triangle area from `@location(0)` positions starting
+/// at `vertex_pos_offset` with byte stride `vertex_stride` (supporting 5-Stream `12 B` & `24 B` layouts).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn compute_mesh_face_normals_at(
+    vertex_bytes: &[u8],
+    vertex_count: u32,
+    vertex_pos_offset: u64,
+    vertex_stride: u64,
+    indices: Option<&[u32]>,
+    topology: u8,
+) -> Option<Vec<[f32; 4]>> {
+    let pos_off = vertex_pos_offset as usize;
+    if topology != 0 || vertex_count < 3 || vertex_stride < 12 || pos_off >= vertex_bytes.len() {
         return None;
     }
     let stride = vertex_stride as usize;
-    let max_verts = (vertex_bytes.len() / stride).min(vertex_count as usize);
+    let avail = vertex_bytes.len() - pos_off;
+    let max_verts = if avail < 12 {
+        0
+    } else {
+        ((avail - 12) / stride + 1).min(vertex_count as usize)
+    };
     if max_verts < 3 {
         return None;
     }
     let read_pos = |vi: usize| -> [f32; 3] {
-        let base = vi * stride;
+        let base = pos_off + vi * stride;
         let x = f32::from_le_bytes(vertex_bytes[base..base + 4].try_into().unwrap_or([0; 4]));
         let y = f32::from_le_bytes(
             vertex_bytes[base + 4..base + 8]
@@ -522,14 +542,20 @@ fn mesh_blas_geometry_size(
     max_primitives: u32,
     is_masked: bool,
 ) -> Option<(wgpu::BlasTriangleGeometrySizeDescriptor, u32)> {
-    if mesh.topology != 0 || slice.vertex_count < 3 || mesh.vertex_stride < 12 {
+    if mesh.topology != 0
+        || slice.vertex_count < 3
+        || mesh.vertex_stride < 12
+        || (mesh.vertex_pos_offset % mesh.vertex_stride) != 0
+    {
         return None;
     }
     let end_vertex = slice.first_vertex.checked_add(slice.vertex_count)?;
     if end_vertex > mesh.vertex_count {
         return None;
     }
-    let min_vb_bytes = (end_vertex as u64).checked_mul(mesh.vertex_stride)?;
+    let min_vb_bytes = mesh
+        .vertex_pos_offset
+        .checked_add((end_vertex as u64).checked_mul(mesh.vertex_stride)?)?;
     if mesh.vb.size() < min_vb_bytes {
         return None;
     }
@@ -817,7 +843,7 @@ impl SceneAccelerationState {
         let mut reallocated = false;
         if self.triangle_buffer.is_none() || self.triangle_buffer_capacity < cursor_tri.max(1) {
             let byte_size = (required_tris as u64) * 16;
-            self.triangle_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            self.triangle_buffer = Some(crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                 label: Some("kernel.scene-accel.triangles"),
                 size: byte_size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -1040,7 +1066,7 @@ impl SceneAccelerationState {
 
         if self.instance_buffer.is_none() || self.instance_buffer_capacity < (active_count as u32) {
             let byte_size = (required_cap as u64) * (SCENE_RT_INSTANCE_STRIDE_BYTES as u64);
-            self.instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            self.instance_buffer = Some(crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                 label: Some("kernel.scene-accel.instances"),
                 size: byte_size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -1193,7 +1219,7 @@ impl SceneAccelerationState {
             let geom = wgpu::BlasTriangleGeometry {
                 size: &cached.size_desc,
                 vertex_buffer: &mesh.vb,
-                first_vertex: cached.first_vertex,
+                first_vertex: cached.first_vertex.saturating_add(if cached.vertex_stride > 0 { (mesh.vertex_pos_offset / cached.vertex_stride) as u32 } else { 0 }),
                 vertex_stride: cached.vertex_stride,
                 index_buffer: if cached.index_count > 0 {
                     mesh.ib.as_ref()
@@ -1280,4 +1306,270 @@ impl SceneAccelerationState {
         false
     }
     pub fn mark_frame_submitted(&mut self) {}
+}
+
+/// Decodes a 32-bit `tangentFrame32` word (`oct11x2 + diamond9 + bit-31 handedness`) into
+/// orthonormal `(normal_xyz, tangent_xyzw)` matching `packages/geometry/src/tangent-frame32.ts`
+/// and `TANGENT_FRAME32_WGSL`.
+pub fn decode_tangent_frame32(word: u32) -> ([f32; 3], [f32; 4]) {
+    let mut nx = ((word & 2047) as f32 / 2047.0) * 2.0 - 1.0;
+    let mut ny = (((word >> 11) & 2047) as f32 / 2047.0) * 2.0 - 1.0;
+    let mut nz = 1.0 - nx.abs() - ny.abs();
+    let fold = (-nz).max(0.0);
+    nx += if nx >= 0.0 { -fold } else { fold };
+    ny += if ny >= 0.0 { -fold } else { fold };
+    let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt().max(1e-12);
+    nx *= inv;
+    ny *= inv;
+    nz *= inv;
+    let sign = if nz >= 0.0 { 1.0f32 } else { -1.0f32 };
+    let a = -1.0 / (sign + nz);
+    let b = nx * ny * a;
+    let ax = 1.0 + sign * nx * nx * a;
+    let ay = sign * b;
+    let az = -sign * nx;
+    let bx = b;
+    let by = sign + ny * ny * a;
+    let bz = -ny;
+    let diamond = ((word >> 22) & 511) as f32 / 512.0;
+    let x = if diamond < 0.5 {
+        1.0 - 4.0 * diamond
+    } else {
+        4.0 * diamond - 3.0
+    };
+    let y = (1.0 - x.abs()) * if diamond < 0.5 { 1.0 } else { -1.0 };
+    let scale = 1.0 / (x * x + y * y).sqrt().max(1e-12);
+    let tx = (ax * x + bx * y) * scale;
+    let ty = (ay * x + by * y) * scale;
+    let tz = (az * x + bz * y) * scale;
+    let tw = if (word >> 31) != 0 { -1.0 } else { 1.0 };
+    ([nx, ny, nz], [tx, ty, tz, tw])
+}
+
+/// Re-interleaves a split-stream mesh buffer (including Wave E 5-Stream `24 B/vtx` static and
+/// `36 B/vtx` skinned `tangentFrame32` layouts) into canonical 48-byte `[pos(3), normal(3), uv0(2), tangent(4)]`
+/// surface rows for HWRT / native surface parity inspection.
+pub fn reinterleave_split_streams_to_standard_48b(
+    vertex_bytes: &[u8],
+    vertex_count: u32,
+    streams: &[crate::types::NativeMeshVertexStreamDesc],
+) -> Option<Vec<[f32; 12]>> {
+    if vertex_count == 0 || streams.is_empty() {
+        return None;
+    }
+    let n = vertex_count as usize;
+    let mut rows = vec![[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]; n];
+    let read_f32 = |off: usize| -> Option<f32> {
+        vertex_bytes
+            .get(off..off + 4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        vertex_bytes
+            .get(off..off + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut saw_position = false;
+    for stream in streams {
+        let s_off = stream.offset as usize;
+        let stride = stream.array_stride as usize;
+        if stride == 0 {
+            continue;
+        }
+        for attr in &stream.attributes {
+            let a_off = attr.offset as usize;
+            match attr.shader_location {
+                0 if attr.format.starts_with("float32x3") || attr.format.starts_with("float32x4") => {
+                    for (vi, row) in rows.iter_mut().enumerate() {
+                        let base = s_off + vi * stride + a_off;
+                        row[0] = read_f32(base)?;
+                        row[1] = read_f32(base + 4)?;
+                        row[2] = read_f32(base + 8)?;
+                    }
+                    saw_position = true;
+                }
+                1 if attr.format.starts_with("float32x3") || attr.format.starts_with("float32x4") => {
+                    for (vi, row) in rows.iter_mut().enumerate() {
+                        let base = s_off + vi * stride + a_off;
+                        row[3] = read_f32(base)?;
+                        row[4] = read_f32(base + 4)?;
+                        row[5] = read_f32(base + 8)?;
+                    }
+                }
+                2 if attr.format.starts_with("float32x2") => {
+                    for (vi, row) in rows.iter_mut().enumerate() {
+                        let base = s_off + vi * stride + a_off;
+                        row[6] = read_f32(base)?;
+                        row[7] = read_f32(base + 4)?;
+                    }
+                }
+                3 if attr.format.starts_with("float32x4") => {
+                    for (vi, row) in rows.iter_mut().enumerate() {
+                        let base = s_off + vi * stride + a_off;
+                        row[8] = read_f32(base)?;
+                        row[9] = read_f32(base + 4)?;
+                        row[10] = read_f32(base + 8)?;
+                        row[11] = read_f32(base + 12)?;
+                    }
+                }
+                14 if attr.format == "uint32" => {
+                    for (vi, row) in rows.iter_mut().enumerate() {
+                        let base = s_off + vi * stride + a_off;
+                        let (nrm, tan) = decode_tangent_frame32(read_u32(base)?);
+                        row[3] = nrm[0];
+                        row[4] = nrm[1];
+                        row[5] = nrm[2];
+                        row[8] = tan[0];
+                        row[9] = tan[1];
+                        row[10] = tan[2];
+                        row[11] = tan[3];
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if saw_position {
+        Some(rows)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{NativeMeshVertexStreamDesc, NativeVertexAttribute};
+
+    fn encode_tf32_for_test(n: [f32; 3], t: [f32; 3], h: f32) -> u32 {
+        let nl = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let (mut nx, mut ny, mut nz) = (n[0] / nl, n[1] / nl, n[2] / nl);
+        let proj = nx * t[0] + ny * t[1] + nz * t[2];
+        let (tx, ty, tz) = (t[0] - nx * proj, t[1] - ny * proj, t[2] - nz * proj);
+        let l1 = nx.abs() + ny.abs() + nz.abs();
+        let (mut u, mut v) = (nx / l1, ny / l1);
+        if nz < 0.0 {
+            let prev = u;
+            u = (1.0 - v.abs()) * if prev >= 0.0 { 1.0 } else { -1.0 };
+            v = (1.0 - prev.abs()) * if v >= 0.0 { 1.0 } else { -1.0 };
+        }
+        let qu = ((u * 0.5 + 0.5) * 2047.0).round().clamp(0.0, 2047.0) as u32;
+        let qv = ((v * 0.5 + 0.5) * 2047.0).round().clamp(0.0, 2047.0) as u32;
+        nx = (qu as f32 / 2047.0) * 2.0 - 1.0;
+        ny = (qv as f32 / 2047.0) * 2.0 - 1.0;
+        nz = 1.0 - nx.abs() - ny.abs();
+        let fold = (-nz).max(0.0);
+        nx += if nx >= 0.0 { -fold } else { fold };
+        ny += if ny >= 0.0 { -fold } else { fold };
+        let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+        nx *= inv;
+        ny *= inv;
+        nz *= inv;
+        let sign = if nz >= 0.0 { 1.0 } else { -1.0 };
+        let a = -1.0 / (sign + nz);
+        let b = nx * ny * a;
+        let x = tx * (1.0 + sign * nx * nx * a) + ty * sign * b - tz * sign * nx;
+        let y = tx * b + ty * (sign + ny * ny * a) - tz * ny;
+        let len = x.abs() + y.abs();
+        let diamond = if y >= 0.0 {
+            (1.0 - x / len) * 0.25
+        } else {
+            (3.0 + x / len) * 0.25
+        };
+        let qt = ((diamond * 512.0).round() as u32) & 511;
+        qu | (qv << 11) | (qt << 22) | if h < 0.0 { 0x8000_0000 } else { 0 }
+    }
+
+    #[test]
+    fn five_stream_24b_tangent_frame32_matches_48b_face_normals_and_surface_frame() {
+        let positions = [[0.0f32, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let uvs = [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let normal = [0.0f32, 0.0, 1.0];
+        let tangent = [1.0f32, 0.0, 0.0];
+        let tf_word = encode_tf32_for_test(normal, tangent, -1.0);
+
+        let mut split_24b = Vec::with_capacity(3 * 24);
+        for p in &positions {
+            for c in p {
+                split_24b.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for uv in &uvs {
+            for c in uv {
+                split_24b.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for _ in 0..3 {
+            split_24b.extend_from_slice(&tf_word.to_le_bytes());
+        }
+        assert_eq!(split_24b.len(), 72);
+
+        let streams = vec![
+            NativeMeshVertexStreamDesc {
+                offset: 0,
+                size: 36,
+                array_stride: 12,
+                attributes: vec![NativeVertexAttribute {
+                    format: "float32x3".to_owned(),
+                    offset: 0,
+                    shader_location: 0,
+                }],
+            },
+            NativeMeshVertexStreamDesc {
+                offset: 36,
+                size: 24,
+                array_stride: 8,
+                attributes: vec![NativeVertexAttribute {
+                    format: "float32x2".to_owned(),
+                    offset: 0,
+                    shader_location: 2,
+                }],
+            },
+            NativeMeshVertexStreamDesc {
+                offset: 60,
+                size: 12,
+                array_stride: 4,
+                attributes: vec![NativeVertexAttribute {
+                    format: "uint32".to_owned(),
+                    offset: 0,
+                    shader_location: 14,
+                }],
+            },
+        ];
+
+        let rows = reinterleave_split_streams_to_standard_48b(&split_24b, 3, &streams)
+            .expect("reinterleave 24B 5-stream");
+        assert_eq!(rows.len(), 3);
+        for vi in 0..3 {
+            assert_eq!(&rows[vi][0..3], &positions[vi]);
+            assert_eq!(&rows[vi][6..8], &uvs[vi]);
+            let n_dot = rows[vi][3] * normal[0] + rows[vi][4] * normal[1] + rows[vi][5] * normal[2];
+            let t_dot =
+                rows[vi][8] * tangent[0] + rows[vi][9] * tangent[1] + rows[vi][10] * tangent[2];
+            assert!(n_dot > 0.999, "decoded normal dot={n_dot}");
+            assert!(t_dot > 0.999, "decoded tangent dot={t_dot}");
+            assert_eq!(rows[vi][11], -1.0);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut interleaved_48b = Vec::with_capacity(3 * 48);
+            for row in &rows {
+                for f in row {
+                    interleaved_48b.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            let idx = [0u32, 1, 2];
+            let fn_split =
+                compute_mesh_face_normals_at(&split_24b, 3, 0, 12, Some(&idx), 0).expect("split fn");
+            let fn_48b =
+                compute_mesh_face_normals(&interleaved_48b, 3, 48, Some(&idx), 0).expect("48b fn");
+            assert_eq!(fn_split.len(), 1);
+            for k in 0..4 {
+                assert!((fn_split[0][k] - fn_48b[0][k]).abs() < 1e-6);
+            }
+            assert!((fn_split[0][2] - 1.0).abs() < 1e-6);
+            assert!((fn_split[0][3] - 2.0).abs() < 1e-6);
+        }
+    }
 }

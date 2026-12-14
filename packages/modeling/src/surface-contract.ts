@@ -1,8 +1,70 @@
+export type ValidationCode =
+  | 'topology-twin'
+  | 'topology-loop'
+  | 'topology-dead-reference'
+  | 'face-degenerate'
+  | 'face-nonplanar'
+  | 'mesh-open'
+  | 'mesh-inverted'
+  | 'face-flipped'
+  | 'self-intersection'
+  | 'shell-overlap'
+  | 'designed-contact'
+  | 't-junction'
+  | 'thin-wall'
+  | 'isolated-vertex'
+  | 'uv-missing'
+  | 'uv-degenerate'
+  | 'uv-overlap'
+  | 'surface-quality'
+  | 'edge-flow'
+  | 'mesh-quality'
+  | 'patch-layout'
+  | 'shut-line'
+  | 'bake'
+  | 'surface'
+  | 'texel-density'
+  | 'drawing'
+  | 'session-poisoned';
+
+/** Every code, in union order; the exhaustive mapping below fails to compile when one is missing. */
+export const VALIDATION_CODES = [
+  'topology-twin',
+  'topology-loop',
+  'topology-dead-reference',
+  'face-degenerate',
+  'face-nonplanar',
+  'mesh-open',
+  'mesh-inverted',
+  'face-flipped',
+  'self-intersection',
+  'shell-overlap',
+  'designed-contact',
+  't-junction',
+  'thin-wall',
+  'isolated-vertex',
+  'uv-missing',
+  'uv-degenerate',
+  'uv-overlap',
+  'surface-quality',
+  'edge-flow',
+  'mesh-quality',
+  'patch-layout',
+  'shut-line',
+  'bake',
+  'surface',
+  'texel-density',
+  'drawing',
+  'session-poisoned',
+] as const satisfies readonly ValidationCode[];
+
+type Missing = Exclude<ValidationCode, (typeof VALIDATION_CODES)[number]>;
+const assertComplete: [Missing] extends [never] ? true : never = true;
+void assertComplete;
+
 import type { EditMesh } from './mesh';
-import type { OpDiagnostic } from './ops';
 import type { Issue } from './report';
 import { uvOverlapPairs } from './uv-overlap';
-import type { ValidationCode } from './validation-code';
 
 /**
  * P2-S1 SurfaceContract: what the exported game mesh carries per corner. `color` lanes
@@ -194,13 +256,4 @@ export function checkSurface(
 ): void {
   for (const f of surfaceFindings(mesh, contract))
     issues.push({ code: 'surface', severity: f.severity, detail: { check: f.check, ...f.detail } });
-}
-
-/** `toMesh({ surface })`: the same findings as export diagnostics; the export itself is unchanged. */
-export function surfaceDiagnostics(mesh: EditMesh, contract: SurfaceContract): OpDiagnostic[] {
-  return surfaceFindings(mesh, contract).map((f) => ({
-    severity: f.severity,
-    message: `surface ${f.check}`,
-    detail: { check: f.check, ...f.detail },
-  }));
 }

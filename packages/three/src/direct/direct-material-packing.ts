@@ -1,13 +1,15 @@
 // Material property extraction, UV transforms, and dirty-state comparison for Direct-to-RenderKernel.
 
-import type {
-  BufferId,
-  KernelDepthStencilDesc,
-  KernelStandardMaterialCustomBinding,
-  KernelStandardMaterialInput,
-  MaterialId,
-  SamplerId,
-  TextureId,
+import {
+  type BufferId,
+  type KernelDepthStencilDesc,
+  type KernelStandardMaterialCustomBinding,
+  type KernelStandardMaterialInput,
+  type MaterialId,
+  OBJ_FLAG_MASKED,
+  OBJ_FLAG_TRANSPARENT,
+  OBJ_FLAG_VISIBLE,
+  type SamplerId,
 } from '@forgeax/engine-render-kernel';
 import {
   AdditiveBlending,
@@ -21,7 +23,7 @@ import {
   type Texture,
 } from 'three/src/Three.Core.js';
 import { resolveThreeMaterialBlend, resolveThreeMaterialStencil } from './direct-material-blend';
-import type { DirectNodeSurfacePlan } from './direct-node-surface';
+import type { DirectNodeSurfacePlan, TrackedUniformNode } from './direct-node-surface';
 import {
   type DirectTextureEntry,
   packTextureUvTransform,
@@ -30,10 +32,59 @@ import {
 
 const tempColor = new Color();
 
+export interface DirectCachedStorageBufferRef {
+  bufferId: BufferId;
+  byteLength: number;
+  version: number;
+  lastCheckedEpoch: number;
+}
+
+export interface DirectCachedCustomAttrBufferRef {
+  bufferId: BufferId;
+  byteLength: number;
+  readonly slotNames: readonly string[];
+  versions: number[];
+  lastCheckedEpoch: number;
+}
+
+export const MAT_CLASS_LAMBERT = 1;
+export const MAT_CLASS_UNLIT = 2;
+export const MAT_CLASS_NORMAL = 4;
+export const MAT_CLASS_FORCE_DOUBLE_SIDE = 8;
+export const MAT_CLASS_PHYSICAL = 16;
+export const MAT_CLASS_STANDARD_NON_PHYSICAL = 32;
+
+export const MAT_STEADY_STENCIL = 1;
+export const MAT_STEADY_REFLECTORS = 2;
+export const MAT_STEADY_TRANSPARENT = 4;
+export const MAT_STEADY_CUSTOM_BLEND = 8;
+export const MAT_STEADY_TRANSMISSION = 16;
+export const MAT_STEADY_OBJ_REF = 32;
+
+export interface BoundMaterialTexture {
+  readonly tex: Texture;
+  version: number;
+  gpuGen: number;
+  readonly isPrimaryMap: boolean;
+  readonly flipY: boolean;
+  readonly envSrc?: Texture | undefined;
+  /**
+   * Owner object + property key holding this already-bound non-null texture reference
+   * (e.g. `(material, 'map')` or `(textureNode, 'value')`). Unbound null slots are never scanned.
+   */
+  readonly refOwner?: Record<string, unknown> | undefined;
+  readonly refProp?: string | undefined;
+}
+
 export interface DirectMaterialEntry extends ExtractedMaterialProps {
   readonly key: string;
   materialId: MaterialId;
   skinned: boolean;
+  cullOverride?: 'back' | 'front' | undefined;
+  rawSide?: number | undefined;
+  rawShadowSide?: number | null | undefined;
+  /** Last observed `material.version` (`material.needsUpdate = true` contract). */
+  lastMaterialVersion: number;
   queue: number;
   samplerKey?: string | undefined;
   canDiscard?: boolean | undefined;
@@ -42,13 +93,21 @@ export interface DirectMaterialEntry extends ExtractedMaterialProps {
   textures: MaterialTextures;
   flipYMap?: boolean | undefined;
   lastExternalTexVer: number;
+  /** Deduplicated textures bound to this material (standard + TSL) for O(K) version/gen checks. */
+  boundTextures?: readonly BoundMaterialTexture[] | undefined;
   tslPlan?: DirectNodeSurfacePlan | undefined;
+  tslAttrSigId?: number | undefined;
   tslShaderKey?: string | undefined;
   tslExtraParams?: Float32Array | undefined;
-  tslExtraParamsRev?: number | undefined;
+  /** Scene-level deduplicated dynamic `UniformNode` trackers referenced by this entry. */
+  trackedUniformNodes?: readonly TrackedUniformNode[] | undefined;
+  /** Frame epoch when `tslExtraParams` was last synced with `trackedUniformNodes`. */
+  lastTslUniformSyncEpoch?: number | undefined;
+  /** Last `elapsedSeconds` packed when the plan references `frame-time`. */
+  lastPackedElapsedSeconds?: number | undefined;
+  /** True when `auxReaders` only read bound textures currently at default UV & initial `flipY`. */
+  tslAuxTexDefaultOnly?: boolean | undefined;
   tslTexRefs?: readonly (Texture | undefined)[] | undefined;
-  tslTexVers?: readonly number[] | undefined;
-  tslExternalTexIds?: readonly (TextureId | undefined)[] | undefined;
   tslStorageIds?: readonly (BufferId | undefined)[] | undefined;
   tslCustomAttrGeometry?: BufferGeometry | undefined;
   tslCustomBindings?: readonly KernelStandardMaterialCustomBinding[] | undefined;
@@ -58,25 +117,52 @@ export interface DirectMaterialEntry extends ExtractedMaterialProps {
   matEnvCubeExtraParams?: Float32Array | undefined;
   matEnvCubeBindings?: readonly KernelStandardMaterialCustomBinding[] | undefined;
   matEnvMap?: Texture | null | undefined;
-  matEnvMapVer?: number | undefined;
   specIntensityMap?: Texture | null | undefined;
-  specIntensityMapVer?: number | undefined;
   specIntensityScalar?: number | undefined;
   alphaMap?: Texture | null | undefined;
-  alphaMapVer?: number | undefined;
   matcapMap?: Texture | null | undefined;
-  matcapMapVer?: number | undefined;
   lightMap?: Texture | null | undefined;
-  lightMapVer?: number | undefined;
   lightMapIntensity?: number | undefined;
   bumpMap?: Texture | null | undefined;
-  bumpMapVer?: number | undefined;
   bumpScale?: number | undefined;
   clearcoatMap?: Texture | null | undefined;
   clearcoatMapVer?: number | undefined;
+  customDepthPrepassShaderKey?: string | undefined;
+  customScreenShadowShaderKey?: string | undefined;
+  customDeferredGbufferShaderKey?: string | undefined;
+  forwardOnlyInDeferred?: boolean | undefined;
+  overridesTransmission?: boolean | undefined;
+  waveESignature?: string | undefined;
+  waveETexRefs?: readonly (Texture | undefined)[] | undefined;
+  waveETexVers?: readonly number[] | undefined;
   lastCheckedEpoch: number;
-  lastValidatedGeometryRef?: WeakRef<BufferGeometry> | undefined;
-  lastValidatedGeoEpoch?: number | undefined;
+  cachedSetupEnvFn: unknown;
+  /** Bitfield: bit 0 = populated, bit 1 = hasEnvNode, bit 2 = disablesSceneEnv. */
+  cachedSetupEnvFlags: number;
+  uvSnapTex: Texture | null | undefined;
+  uvSnapNums: Float64Array | undefined;
+  /** Immutable Three.js material class bitmask (`MAT_CLASS_*`). */
+  matClassBits: number;
+  /** Cached primary UV channel (`0..3`), refreshed once per material per frame. */
+  uvChannel: number;
+  /** Cached two-pass double-side transparent flag, refreshed once per material per frame. */
+  twoPassDoubleSide: boolean;
+  /** Precomputed `OBJ_FLAG_VISIBLE | TRANSPARENT | MASKED` flags for steady mesh sync. */
+  steadyBaseFlags: number;
+  /** Precomputed bitmask of special steady-path hooks (`MAT_STEADY_*`). */
+  steadySpecialMask: number;
+  /**
+   * Cached classification for static-retention contract:
+   * - `0` / `undefined`: unknown
+   * - `1`: static-safe (any version-tracked DataTexture/CanvasTexture lives in `staticMonitoredTextures`)
+   * - `2`: uniform-only dynamic (`uniform-node` / `frame-time` / `camera-matrix`, fast extra-param refresh)
+   * - `3`: full dynamic (viewport depth/color, lightsOverride, reflectors, storage buffers, updateNodes, or video/RT textures)
+   */
+  staticDynamicFlag?: 0 | 1 | 2 | 3 | undefined;
+  /** Deduplicated version-tracked textures (`DataTexture` / `CanvasTexture`) bound by this material entry. */
+  staticMonitoredTextures?:
+    | readonly { readonly tex: Texture; version: number; gpuGen: number }[]
+    | undefined;
 }
 
 export interface ExtractedMaterialProps {
@@ -88,6 +174,7 @@ export interface ExtractedMaterialProps {
   cullMode: 'back' | 'front' | 'none';
   shadowCullMode: 'back' | 'front' | 'none';
   fog: boolean;
+  toneMapped: boolean;
   vertexColors: boolean;
   flatShading: boolean;
   alphaHash: boolean;
@@ -119,6 +206,10 @@ export interface ExtractedMaterialProps {
   sheenRoughness: number;
   ior: number;
   transmission: number;
+  rawTransmission: number;
+  thickness: number;
+  attenuationColor: [number, number, number];
+  attenuationDistance: number;
   anisotropy: number;
   anisotropyRotation: number;
   specularIntensity: number;
@@ -188,7 +279,16 @@ export function primaryMaterialTexture(m: ThreeMaterialLike): Texture | null | u
     m.roughnessMap ??
     m.metalnessMap ??
     m.emissiveMap ??
-    m.aoMap
+    m.aoMap ??
+    m.gradientMap ??
+    m.specularMap ??
+    m.clearcoatMap ??
+    m.sheenColorMap ??
+    m.iridescenceMap ??
+    m.anisotropyMap ??
+    m.transmissionMap ??
+    m.bumpMap ??
+    m.displacementMap
   );
 }
 
@@ -200,31 +300,113 @@ function extractMaterialUvTransform(
   return transform;
 }
 
-function materialUvTransformMatches(
-  prev: readonly [number, number, number, number, number, number],
-  m: ThreeMaterialLike,
-): boolean {
-  const tex = primaryMaterialTexture(m);
-  if (tex == null) {
-    return (
-      prev[0] === 1 &&
-      prev[1] === 0 &&
-      prev[2] === 0 &&
-      prev[3] === 1 &&
-      prev[4] === 0 &&
-      prev[5] === 0
-    );
-  }
-  if (tex.matrixAutoUpdate) tex.updateMatrix();
-  const e = tex.matrix.elements;
+function hasIdentityAutoUvInputs(tex: Texture): boolean {
   return (
-    prev[0] === e[0] &&
-    prev[1] === e[1] &&
-    prev[2] === e[3] &&
-    prev[3] === e[4] &&
-    prev[4] === e[6] &&
-    prev[5] === e[7]
+    tex.offset.x === 0 &&
+    tex.offset.y === 0 &&
+    tex.repeat.x === 1 &&
+    tex.repeat.y === 1 &&
+    tex.rotation === 0 &&
+    tex.center.x === 0 &&
+    tex.center.y === 0
   );
+}
+
+function identityUvMatrix(elements: ArrayLike<number>): boolean {
+  return (
+    elements[0] === 1 &&
+    elements[4] === 1 &&
+    elements[8] === 1 &&
+    elements[1] === 0 &&
+    elements[2] === 0 &&
+    elements[3] === 0 &&
+    elements[5] === 0 &&
+    elements[6] === 0 &&
+    elements[7] === 0
+  );
+}
+
+function storedUvMatrixMatches(prev: ArrayLike<number>, matrix: ArrayLike<number>): boolean {
+  return (
+    prev[0] === matrix[0] &&
+    prev[1] === matrix[1] &&
+    prev[2] === matrix[3] &&
+    prev[3] === matrix[4] &&
+    prev[4] === matrix[6] &&
+    prev[5] === matrix[7]
+  );
+}
+
+function hasIdentityStoredUvMatrix(prev: ArrayLike<number>): boolean {
+  return (
+    prev[0] === 1 &&
+    prev[1] === 0 &&
+    prev[2] === 0 &&
+    prev[3] === 1 &&
+    prev[4] === 0 &&
+    prev[5] === 0
+  );
+}
+
+function snapshotUvInputsMatch(existing: DirectMaterialEntry, tex: Texture): boolean {
+  const inputs = existing.uvSnapNums;
+  return (
+    existing.uvSnapTex === tex &&
+    inputs !== undefined &&
+    inputs[0] === tex.offset.x &&
+    inputs[1] === tex.offset.y &&
+    inputs[2] === tex.repeat.x &&
+    inputs[3] === tex.repeat.y &&
+    inputs[4] === tex.rotation &&
+    inputs[5] === tex.center.x &&
+    inputs[6] === tex.center.y
+  );
+}
+
+export function snapshotMaterialUvTransformInputs(
+  existing: DirectMaterialEntry,
+  material: ThreeMaterialLike,
+): void {
+  const tex = primaryMaterialTexture(material);
+  if (tex == null || !tex.matrixAutoUpdate || hasIdentityAutoUvInputs(tex)) {
+    existing.uvSnapTex = null;
+    return;
+  }
+  existing.uvSnapNums ??= new Float64Array(7);
+  const inputs = existing.uvSnapNums;
+  existing.uvSnapTex = tex;
+  inputs[0] = tex.offset.x;
+  inputs[1] = tex.offset.y;
+  inputs[2] = tex.repeat.x;
+  inputs[3] = tex.repeat.y;
+  inputs[4] = tex.rotation;
+  inputs[5] = tex.center.x;
+  inputs[6] = tex.center.y;
+}
+
+function materialUvTransformMatches(
+  existing: DirectMaterialEntry,
+  material: ThreeMaterialLike,
+): boolean {
+  const prev = existing.uvTransform;
+  const tex = primaryMaterialTexture(material);
+  if (tex == null) {
+    existing.uvSnapTex = null;
+    return hasIdentityStoredUvMatrix(prev);
+  }
+  const matrix = tex.matrix.elements;
+  if (!tex.matrixAutoUpdate) return storedUvMatrixMatches(prev, matrix);
+  if (
+    storedUvMatrixMatches(prev, matrix) &&
+    (snapshotUvInputsMatch(existing, tex) ||
+      (hasIdentityAutoUvInputs(tex) && identityUvMatrix(matrix)))
+  ) {
+    return true;
+  }
+  tex.updateMatrix();
+  if (!storedUvMatrixMatches(prev, matrix)) return false;
+  snapshotMaterialUvTransformInputs(existing, material);
+  return true;
 }
 
 function isMaterialUnlit(m: ThreeMaterialLike): boolean {
@@ -308,8 +490,9 @@ function extractMaterialStateFlags(
   m: ThreeMaterialLike,
   mirrored = false,
   cullOverride?: 'back' | 'front',
+  preserveOpaqueAlpha = false,
 ) {
-  const blend = resolveThreeMaterialBlend(material);
+  const blend = resolveThreeMaterialBlend(material, preserveOpaqueAlpha);
   const stencil = resolveThreeMaterialStencil(material);
   const depthBias = resolveMaterialDepthBiasUnits(material);
   const depthBiasSlopeScale = resolveMaterialDepthBiasSlopeScale(material);
@@ -325,8 +508,12 @@ function extractMaterialStateFlags(
     depthBiasSlopeScale,
   );
   const additive = material.blending === AdditiveBlending;
-  const transmission = m.transmission ?? 0;
-  const transparent = material.transparent === true || blend.usesBlending || transmission > 0;
+  const rawTrans = m.transmission ?? 0;
+  const hasNodeTrans = m.transmissionNode != null || m.backdropNode != null;
+  const hasEffTrans = rawTrans > 0 || hasNodeTrans;
+  const isShadowCatcher = m.isShadowMaterial === true;
+  const transparent =
+    material.transparent === true || blend.usesBlending || hasEffTrans || isShadowCatcher;
   const alphaCutoff = material.alphaTest > 0 ? material.alphaTest : 0;
   const masked = !transparent && alphaCutoff > 0;
   const isNormalMaterial = m.isMeshNormalMaterial === true || m.isMeshNormalNodeMaterial === true;
@@ -342,6 +529,7 @@ function extractMaterialStateFlags(
     cullMode: resolveMaterialCullMode(material, doubleSided, mirrored, cullOverride),
     shadowCullMode: resolveMaterialShadowCullMode(material, mirrored),
     fog: m.fog !== false,
+    toneMapped: material.toneMapped !== false,
     vertexColors: material.vertexColors === true,
     flatShading: m.flatShading === true,
     alphaHash: material.alphaHash === true,
@@ -349,7 +537,7 @@ function extractMaterialStateFlags(
     premultipliedAlpha: material.premultipliedAlpha === true,
     noBlending:
       material.blending === NoBlending ||
-      (transmission > 0 && material.transparent !== true && !blend.usesBlending),
+      (hasEffTrans && material.transparent !== true && !blend.usesBlending && !isShadowCatcher),
     mirroredFrontFace: mirrored,
     blendKey: blend.blendKey,
     ...(blend.blendState === undefined ? {} : { blendState: blend.blendState }),
@@ -370,6 +558,23 @@ function isLambertMaterial(m: ThreeMaterialLike): boolean {
   return m.isMeshLambertMaterial === true || m.isMeshLambertNodeMaterial === true;
 }
 
+function extractTransmissionSurfaceProps(m: ThreeMaterialLike) {
+  const rawTransmission = m.transmission ?? 0.0;
+  const hasNodeTrans = m.transmissionNode != null || m.backdropNode != null;
+  const attenuationColor: [number, number, number] =
+    m.attenuationColor !== undefined
+      ? [m.attenuationColor.r, m.attenuationColor.g, m.attenuationColor.b]
+      : [1, 1, 1];
+  const rawDist = m.attenuationDistance;
+  return {
+    rawTransmission,
+    transmission: rawTransmission > 0 ? rawTransmission : hasNodeTrans ? 1.0 : 0.0,
+    thickness: m.thickness ?? 0.0,
+    attenuationColor,
+    attenuationDistance: rawDist !== undefined && Number.isFinite(rawDist) ? rawDist : 1e6,
+  };
+}
+
 function extractPhysicalSurfaceProps(m: ThreeMaterialLike, isLambert: boolean) {
   const sheenCol = m.sheenColor;
   const specCol = m.specularColor;
@@ -386,7 +591,7 @@ function extractPhysicalSurfaceProps(m: ThreeMaterialLike, isLambert: boolean) {
     ],
     sheenRoughness: m.sheenRoughness ?? 1.0,
     ior: m.ior ?? 1.5,
-    transmission: m.transmission ?? 0.0,
+    ...extractTransmissionSurfaceProps(m),
     anisotropy: m.anisotropy ?? 0.0,
     anisotropyRotation: m.anisotropyRotation ?? 0.0,
     specularIntensity: isLambert ? 0.0 : (m.specularIntensity ?? 1.0),
@@ -458,6 +663,7 @@ export function extractMaterialProps(
   material: Material,
   mirrored = false,
   cullOverride?: 'back' | 'front',
+  preserveOpaqueAlpha = false,
 ): ExtractedMaterialProps {
   const m = material as ThreeMaterialLike;
   const col = m.color !== undefined ? tempColor.copy(m.color) : tempColor.setRGB(1, 1, 1);
@@ -466,7 +672,7 @@ export function extractMaterialProps(
     : 1;
   const emIntensity = m.emissiveIntensity ?? 1;
   const em = m.emissive;
-  const flags = extractMaterialStateFlags(material, m, mirrored, cullOverride);
+  const flags = extractMaterialStateFlags(material, m, mirrored, cullOverride, preserveOpaqueAlpha);
   const nsX = m.normalScale?.x ?? 1.0;
   const nsY = m.normalScale?.y ?? nsX;
   const isLambert = isLambertMaterial(m);
@@ -514,6 +720,7 @@ export type ThreeMaterialLike = Material & {
   envMapIntensity?: number;
   envMap?: Texture | null;
   fog?: boolean;
+  toneMapped?: boolean;
   flatShading?: boolean;
   map?: Texture | null;
   normalMap?: Texture | null;
@@ -521,6 +728,10 @@ export type ThreeMaterialLike = Material & {
   metalnessMap?: Texture | null;
   emissiveMap?: Texture | null;
   aoMap?: Texture | null;
+  isMeshPhysicalMaterial?: boolean;
+  isMeshPhysicalNodeMaterial?: boolean;
+  isMeshStandardMaterial?: boolean;
+  isMeshStandardNodeMaterial?: boolean;
   isMeshBasicMaterial?: boolean;
   isMeshBasicNodeMaterial?: boolean;
   isMeshLambertMaterial?: boolean;
@@ -528,51 +739,153 @@ export type ThreeMaterialLike = Material & {
   isMeshMatcapMaterial?: boolean;
   isMeshNormalMaterial?: boolean;
   isMeshNormalNodeMaterial?: boolean;
+  gradientMap?: Texture | null;
+  specularMap?: Texture | null;
+  sheenColorMap?: Texture | null;
+  iridescenceMap?: Texture | null;
+  anisotropyMap?: Texture | null;
+  transmissionMap?: Texture | null;
+  displacementMap?: Texture | null;
+  thickness?: number;
+  attenuationColor?: Color;
+  attenuationDistance?: number;
+  transmissionNode?: unknown;
+  backdropNode?: unknown;
+  isShadowMaterial?: boolean;
+  isMeshPhongMaterial?: boolean;
+  isMeshToonMaterial?: boolean;
+  isMeshDepthMaterial?: boolean;
+  isMeshDistanceMaterial?: boolean;
   isLineBasicMaterial?: boolean;
   isLineDashedMaterial?: boolean;
   isPointsMaterial?: boolean;
   isSpriteMaterial?: boolean;
 };
 
-function optionalTextureVersionMatches(
-  prevTex: Texture | null | undefined,
-  prevVer: number | undefined,
-  nextTex: Texture | null | undefined,
+function canUseStandardNonPhysicalMaterialClass(
+  m: ThreeMaterialLike,
+  props: ExtractedMaterialProps,
+  isLambert: boolean,
 ): boolean {
-  const next = nextTex ?? undefined;
-  if (prevTex !== next) return false;
-  return next === undefined || prevVer === next.version;
+  const standard =
+    m.isMeshStandardMaterial === true ||
+    m.isMeshStandardNodeMaterial === true ||
+    m.isMeshBasicMaterial === true ||
+    m.isMeshBasicNodeMaterial === true ||
+    isLambert;
+  return standard && hasDefaultPhysicalMaterialParams(m, props, isLambert);
 }
 
-function existingSecondaryMapsMatch(existing: DirectMaterialEntry, m: ThreeMaterialLike): boolean {
-  if (!optionalTextureVersionMatches(existing.lightMap, existing.lightMapVer, m.lightMap)) {
-    return false;
-  }
-  const lmIntensity = m.lightMapIntensity ?? 1.0;
-  if (existing.lightMap !== undefined && existing.lightMapIntensity !== lmIntensity) {
-    return false;
-  }
-  const activeBumpMap = m.normalMap == null ? m.bumpMap : null;
-  if (!optionalTextureVersionMatches(existing.bumpMap, existing.bumpMapVer, activeBumpMap)) {
-    return false;
-  }
-  const rawBumpScale = m.bumpScale ?? 1.0;
-  const bumpScale = Number.isFinite(rawBumpScale) ? rawBumpScale : 1.0;
-  if (existing.bumpMap !== undefined && existing.bumpScale !== bumpScale) {
-    return false;
-  }
-  const activeClearcoatMap = (m.clearcoat ?? 0) > 0 ? m.clearcoatMap : null;
+function hasDefaultPhysicalMaterialParams(
+  m: ThreeMaterialLike,
+  props: ExtractedMaterialProps,
+  isLambert: boolean,
+): boolean {
+  return (
+    props.clearcoat === 0 &&
+    props.clearcoatRoughness === 0 &&
+    props.sheen === 0 &&
+    props.sheenColor[0] === 0 &&
+    props.sheenColor[1] === 0 &&
+    props.sheenColor[2] === 0 &&
+    props.sheenRoughness === 1.0 &&
+    props.ior === 1.5 &&
+    props.transmission === 0 &&
+    props.anisotropy === 0 &&
+    props.anisotropyRotation === 0 &&
+    props.specularIntensity === (isLambert ? 0.0 : 1.0) &&
+    m.specularIntensityMap == null &&
+    m.clearcoatMap == null
+  );
+}
+
+export function computeMaterialClassBits(
+  m: ThreeMaterialLike,
+  props: ExtractedMaterialProps,
+): number {
+  let bits = 0;
+  const isLambert = m.isMeshLambertMaterial === true || m.isMeshLambertNodeMaterial === true;
+  if (isLambert) bits |= MAT_CLASS_LAMBERT;
+  const isNormal = m.isMeshNormalMaterial === true || m.isMeshNormalNodeMaterial === true;
+  if (isNormal) bits |= MAT_CLASS_NORMAL;
+  const forceDouble =
+    m.isSpriteMaterial === true ||
+    m.isLineBasicMaterial === true ||
+    m.isLineDashedMaterial === true ||
+    m.isPointsMaterial === true;
+  if (forceDouble) bits |= MAT_CLASS_FORCE_DOUBLE_SIDE;
   if (
-    !optionalTextureVersionMatches(
-      existing.clearcoatMap,
-      existing.clearcoatMapVer,
-      activeClearcoatMap,
-    )
+    isNormal ||
+    forceDouble ||
+    m.isMeshBasicMaterial === true ||
+    m.isMeshBasicNodeMaterial === true
   ) {
-    return false;
+    bits |= MAT_CLASS_UNLIT;
   }
-  const specScalar = isLambertMaterial(m) ? 0.0 : (m.specularIntensity ?? 1.0);
-  return existing.specIntensityMap === undefined || existing.specIntensityScalar === specScalar;
+  const isPhysical = m.isMeshPhysicalMaterial === true || m.isMeshPhysicalNodeMaterial === true;
+  if (isPhysical) {
+    bits |= MAT_CLASS_PHYSICAL;
+  } else if (canUseStandardNonPhysicalMaterialClass(m, props, isLambert)) {
+    bits |= MAT_CLASS_STANDARD_NON_PHYSICAL;
+  }
+  return bits;
+}
+
+export function computeMaterialUvChannelFast(m: ThreeMaterialLike): number {
+  const map = m.map;
+  if (map != null) {
+    const ch = (map as Texture & { readonly channel?: number }).channel ?? 0;
+    return ch > 0 && ch <= 3 ? ch : 0;
+  }
+  const ch =
+    (m.alphaMap as (Texture & { readonly channel?: number }) | null | undefined)?.channel ??
+    (m.normalMap as (Texture & { readonly channel?: number }) | null | undefined)?.channel ??
+    (m.roughnessMap as (Texture & { readonly channel?: number }) | null | undefined)?.channel ??
+    (m.metalnessMap as (Texture & { readonly channel?: number }) | null | undefined)?.channel ??
+    (m.emissiveMap as (Texture & { readonly channel?: number }) | null | undefined)?.channel ??
+    (m.aoMap as (Texture & { readonly channel?: number }) | null | undefined)?.channel ??
+    0;
+  return ch > 0 && ch <= 3 ? ch : 0;
+}
+
+export function syncMaterialDerivedSteadyFields(
+  entry: DirectMaterialEntry,
+  m: ThreeMaterialLike,
+): void {
+  entry.uvChannel = computeMaterialUvChannelFast(m);
+  entry.twoPassDoubleSide =
+    m.side === DoubleSide && entry.transparent && m.forceSinglePass !== true;
+  const discardMasked = !entry.transparent && (entry.masked || entry.alphaHash);
+  entry.steadyBaseFlags =
+    OBJ_FLAG_VISIBLE |
+    (entry.transparent ? OBJ_FLAG_TRANSPARENT : 0) |
+    (discardMasked ? OBJ_FLAG_MASKED : 0);
+  const plan = entry.tslPlan;
+  entry.steadySpecialMask =
+    (entry.stencilWrite ? MAT_STEADY_STENCIL : 0) |
+    (plan !== undefined && plan.reflectors.length > 0 ? MAT_STEADY_REFLECTORS : 0) |
+    (entry.transparent ? MAT_STEADY_TRANSPARENT : 0) |
+    (entry.blendState !== undefined ? MAT_STEADY_CUSTOM_BLEND : 0) |
+    (entry.transmission > 0 ||
+    (m as { readonly transmissionNode?: unknown }).transmissionNode != null
+      ? MAT_STEADY_TRANSMISSION
+      : 0) |
+    (plan?.objectRefProp !== undefined ? MAT_STEADY_OBJ_REF : 0);
+}
+
+function hasAllExistingAuxiliaryBindings(
+  existing: DirectMaterialEntry,
+  m: ThreeMaterialLike,
+): boolean {
+  if (existing.matEnvMap == null && m.envMap != null) return false;
+  if (existing.alphaMap == null && m.alphaMap != null) return false;
+  if (existing.matcapMap == null && m.matcap != null) return false;
+  if (existing.specIntensityMap == null && m.specularIntensityMap != null) return false;
+  if (existing.lightMap == null && m.lightMap != null) return false;
+  if (existing.bumpMap == null && m.normalMap == null && m.bumpMap != null) return false;
+  if (existing.clearcoatMap == null && (m.clearcoat ?? 0) > 0 && m.clearcoatMap != null)
+    return false;
+  return true;
 }
 
 function existingMaterialTexturesMatch(
@@ -580,26 +893,12 @@ function existingMaterialTexturesMatch(
   m: ThreeMaterialLike,
   textures: MaterialTextures | undefined,
 ): boolean {
-  if (existing.tslPlan === undefined) {
-    if (!optionalTextureVersionMatches(existing.matEnvMap, existing.matEnvMapVer, m.envMap)) {
-      return false;
-    }
-    if (
-      !optionalTextureVersionMatches(
-        existing.specIntensityMap,
-        existing.specIntensityMapVer,
-        m.specularIntensityMap,
-      )
-    ) {
-      return false;
-    }
-    if (!optionalTextureVersionMatches(existing.alphaMap, existing.alphaMapVer, m.alphaMap)) {
-      return false;
-    }
-    if (!optionalTextureVersionMatches(existing.matcapMap, existing.matcapMapVer, m.matcap)) {
-      return false;
-    }
-    if (!existingSecondaryMapsMatch(existing, m)) return false;
+  if (
+    existing.tslPlan === undefined &&
+    existing.waveESignature === undefined &&
+    !hasAllExistingAuxiliaryBindings(existing, m)
+  ) {
+    return false;
   }
   if (textures === undefined) return true;
   return (
@@ -608,6 +907,19 @@ function existingMaterialTexturesMatch(
     existing.textures.mrTex?.textureId === textures.mrTex?.textureId &&
     existing.textures.emTex?.textureId === textures.emTex?.textureId &&
     existing.textures.aoTex?.textureId === textures.aoTex?.textureId
+  );
+}
+
+export function materialTextureSourcesMatch(
+  bound: MaterialTextures,
+  m: ThreeMaterialLike,
+): boolean {
+  return (
+    (m.map ?? undefined) === bound.mapTex?.source &&
+    (m.normalMap ?? undefined) === bound.normTex?.source &&
+    (m.roughnessMap ?? m.metalnessMap ?? undefined) === bound.mrTex?.source &&
+    (m.emissiveMap ?? undefined) === bound.emTex?.source &&
+    (m.aoMap ?? undefined) === bound.aoTex?.source
   );
 }
 
@@ -622,8 +934,10 @@ function existingMaterialRasterStateMatches(
     existing.skinned !== skinned ||
     existing.depthWrite !== m.depthWrite ||
     existing.depthTest !== m.depthTest ||
-    existing.depthBias !== resolveMaterialDepthBiasUnits(m) ||
-    existing.depthBiasSlopeScale !== resolveMaterialDepthBiasSlopeScale(m) ||
+    (m.polygonOffset === true
+      ? existing.depthBias !== resolveMaterialDepthBiasUnits(m) ||
+        existing.depthBiasSlopeScale !== resolveMaterialDepthBiasSlopeScale(m)
+      : existing.depthBias !== undefined || existing.depthBiasSlopeScale !== undefined) ||
     existing.alphaToCoverage !== (m.alphaToCoverage === true) ||
     existing.colorWrite !== (m.colorWrite !== false) ||
     existing.mirroredFrontFace !== mirrored
@@ -645,11 +959,14 @@ function existingMaterialBlendFlagsMatch(
   blendKey: string,
 ): boolean {
   const blending = m.blending;
-  const transmission = m.transmission ?? 0;
-  const transparent = m.transparent === true || usesBlending || transmission > 0;
+  const rawTrans = m.transmission ?? 0;
+  const hasEffTrans = rawTrans > 0 || m.transmissionNode != null || m.backdropNode != null;
+  const isShadowCatcher = m.isShadowMaterial === true;
+  const transparent = m.transparent === true || usesBlending || hasEffTrans || isShadowCatcher;
   const masked = !transparent && m.alphaTest > 0;
   const noBlending =
-    blending === NoBlending || (transmission > 0 && m.transparent !== true && !usesBlending);
+    blending === NoBlending ||
+    (hasEffTrans && m.transparent !== true && !usesBlending && !isShadowCatcher);
   return (
     existing.transparent === transparent &&
     existing.additive === (blending === AdditiveBlending) &&
@@ -662,6 +979,7 @@ function existingMaterialBlendFlagsMatch(
 function existingMaterialBlendStateMatches(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
+  preserveOpaqueAlpha: boolean,
 ): boolean {
   const blending = m.blending;
   if (blending === NoBlending || (blending === NormalBlending && m.transparent !== true)) {
@@ -673,7 +991,7 @@ function existingMaterialBlendStateMatches(
   if (blending === AdditiveBlending && m.premultipliedAlpha !== true) {
     return existingMaterialBlendFlagsMatch(existing, m, true, 'additive');
   }
-  const resolved = resolveThreeMaterialBlend(m);
+  const resolved = resolveThreeMaterialBlend(m, preserveOpaqueAlpha);
   return existingMaterialBlendFlagsMatch(existing, m, resolved.usesBlending, resolved.blendKey);
 }
 
@@ -707,6 +1025,7 @@ export function existingMaterialStructureMatches(
   textures: MaterialTextures | undefined,
   mirrored = false,
   cullOverride?: 'back' | 'front',
+  preserveOpaqueAlpha = false,
 ): boolean {
   if (!existingMaterialRasterStateMatches(existing, m, skinned, mirrored, cullOverride)) {
     return false;
@@ -718,43 +1037,62 @@ export function existingMaterialStructureMatches(
   ) {
     return false;
   }
-  if (!existingMaterialBlendStateMatches(existing, m)) return false;
+  if (!existingMaterialBlendStateMatches(existing, m, preserveOpaqueAlpha)) return false;
+  if (existing.alphaCutoff > 0 !== m.alphaTest > 0) return false;
   if (!existingMaterialStencilStateMatches(existing, m)) return false;
   if (existing.tslPlan !== undefined && textures === undefined) return true;
   return existingMaterialTexturesMatch(existing, m, textures);
 }
 
-function materialTextureRefClean(
-  source: Texture | null | undefined,
-  bound: MaterialTexture,
-): boolean {
-  if (source == null) return bound === undefined;
-  return (
-    bound !== undefined &&
-    source === bound.source &&
-    (bound.external === true || source.version === bound.version)
-  );
+export function packAlphaMapUvParams(alphaMap: Texture | undefined): Float32Array {
+  const extraParams = new Float32Array(8);
+  packTextureUvTransform(alphaMap, extraParams, 1);
+  return extraParams;
 }
 
-export function materialTextureRefsClean(
-  existing: DirectMaterialEntry,
-  m: ThreeMaterialLike,
-  externalTexVersion: number,
-): boolean {
-  if (
-    externalTexVersion !== existing.lastExternalTexVer ||
-    (m.map?.flipY === true) !== (existing.flipYMap === true)
-  ) {
-    return false;
+export function packMaterialExtExtraParams(
+  envCube: ResolvedDirectEnvCubemap | undefined,
+  specMap: Texture | undefined,
+  hasSpecTex: boolean,
+  aoMap: Texture | null | undefined,
+  specScalar: number,
+  hasCustomAoUv: boolean,
+): Float32Array {
+  const extraParams = new Float32Array(hasCustomAoUv ? 20 : hasSpecTex ? 12 : 4);
+  extraParams[0] = envCube !== undefined ? 1.0 : 0.0;
+  extraParams[1] = envCube !== undefined ? Math.max(0, envCube.mipCount - 1) : 0.0;
+  extraParams[2] = envCube?.prefiltered ? 1.0 : 0.0;
+  extraParams[3] = specScalar;
+  if (hasSpecTex) {
+    packTextureUvTransform(specMap, extraParams, 4);
   }
-  const bound = existing.textures;
-  return (
-    materialTextureRefClean(m.map, bound.mapTex) &&
-    materialTextureRefClean(m.normalMap, bound.normTex) &&
-    materialTextureRefClean(m.roughnessMap ?? m.metalnessMap, bound.mrTex) &&
-    materialTextureRefClean(m.emissiveMap, bound.emTex) &&
-    materialTextureRefClean(m.aoMap, bound.aoTex)
-  );
+  if (hasCustomAoUv) {
+    packTextureUvTransform(aoMap, extraParams, 12);
+  }
+  return extraParams;
+}
+
+export function applyMaterialRasterOverridesToKernelInput(
+  base: KernelStandardMaterialInput,
+  props: ExtractedMaterialProps,
+): KernelStandardMaterialInput {
+  if (
+    props.depthBias === undefined &&
+    props.depthBiasSlopeScale === undefined &&
+    props.depthBiasClamp === undefined &&
+    !props.stencilWrite
+  ) {
+    return base;
+  }
+  return {
+    ...base,
+    ...(props.depthBias === undefined ? {} : { depthBias: props.depthBias }),
+    ...(props.depthBiasSlopeScale === undefined
+      ? {}
+      : { depthBiasSlopeScale: props.depthBiasSlopeScale }),
+    ...(props.depthBiasClamp === undefined ? {} : { depthBiasClamp: props.depthBiasClamp }),
+    ...(props.stencilWrite ? { stencilRef: props.stencilRef } : {}),
+  };
 }
 
 function rgbTripleMatches(
@@ -825,7 +1163,8 @@ function existingMaterialCoatSheenScalarsMatch(
     existing.sheen === (m.sheen ?? 0.0) &&
     existing.sheenRoughness === (m.sheenRoughness ?? 1.0) &&
     existing.ior === (m.ior ?? 1.5) &&
-    existing.transmission === (m.transmission ?? 0.0)
+    existing.rawTransmission === (m.transmission ?? 0.0) &&
+    existing.thickness === (m.thickness ?? 0.0)
   );
 }
 
@@ -854,57 +1193,6 @@ function existingMaterialSpecularAndNormalScalarsMatch(
   return existing.envMapIntensity === resolveEffectiveEnvMapIntensity(m);
 }
 
-export function packAlphaMapUvParams(alphaMap: Texture | undefined): Float32Array {
-  const extraParams = new Float32Array(8);
-  packTextureUvTransform(alphaMap, extraParams, 1);
-  return extraParams;
-}
-
-export function packMaterialExtExtraParams(
-  envCube: ResolvedDirectEnvCubemap | undefined,
-  specMap: Texture | undefined,
-  hasSpecTex: boolean,
-  aoMap: Texture | null | undefined,
-  specScalar: number,
-  hasCustomAoUv: boolean,
-): Float32Array {
-  const extraParams = new Float32Array(hasCustomAoUv ? 20 : hasSpecTex ? 12 : 4);
-  extraParams[0] = envCube !== undefined ? 1.0 : 0.0;
-  extraParams[1] = envCube !== undefined ? Math.max(0, envCube.mipCount - 1) : 0.0;
-  extraParams[2] = envCube?.prefiltered ? 1.0 : 0.0;
-  extraParams[3] = specScalar;
-  if (hasSpecTex) {
-    packTextureUvTransform(specMap, extraParams, 4);
-  }
-  if (hasCustomAoUv) {
-    packTextureUvTransform(aoMap, extraParams, 12);
-  }
-  return extraParams;
-}
-
-export function applyMaterialRasterOverridesToKernelInput(
-  base: KernelStandardMaterialInput,
-  props: ExtractedMaterialProps,
-): KernelStandardMaterialInput {
-  if (
-    props.depthBias === undefined &&
-    props.depthBiasSlopeScale === undefined &&
-    props.depthBiasClamp === undefined &&
-    !props.stencilWrite
-  ) {
-    return base;
-  }
-  return {
-    ...base,
-    ...(props.depthBias === undefined ? {} : { depthBias: props.depthBias }),
-    ...(props.depthBiasSlopeScale === undefined
-      ? {}
-      : { depthBiasSlopeScale: props.depthBiasSlopeScale }),
-    ...(props.depthBiasClamp === undefined ? {} : { depthBiasClamp: props.depthBiasClamp }),
-    ...(props.stencilWrite ? { stencilRef: props.stencilRef } : {}),
-  };
-}
-
 export function existingMaterialScalarsMatch(
   existing: DirectMaterialEntry,
   m: ThreeMaterialLike,
@@ -912,8 +1200,34 @@ export function existingMaterialScalarsMatch(
   if (!existingMaterialColorScalarsMatch(existing, m)) return false;
   const isLambert = m.isMeshLambertMaterial === true || m.isMeshLambertNodeMaterial === true;
   if (!existingMaterialCoreScalarsMatch(existing, m, isLambert)) return false;
+  if (existing.toneMapped !== (m.toneMapped !== false)) return false;
   if (!existingMaterialFlagScalarsMatch(existing, m)) return false;
   if (!existingMaterialCoatSheenScalarsMatch(existing, m)) return false;
   if (!existingMaterialSpecularAndNormalScalarsMatch(existing, m, isLambert)) return false;
-  return materialUvTransformMatches(existing.uvTransform, m);
+  if (
+    existing.tslPlan !== undefined &&
+    (!existing.masked || existing.tslPlan.shadowWgsl !== undefined)
+  ) {
+    return true;
+  }
+  return materialUvTransformMatches(existing, m);
+}
+
+export function collectUnboundMaterialTextures(
+  bound: MaterialTextures,
+  material: ThreeMaterialLike,
+  reasons: string[],
+): void {
+  if (bound.mapTex === undefined && material.map != null) reasons.push('map added (null -> tex)');
+  if (bound.normTex === undefined && material.normalMap != null) {
+    reasons.push('normalMap added (null -> tex)');
+  }
+  if (bound.mrTex === undefined && (material.roughnessMap ?? material.metalnessMap) != null) {
+    reasons.push('roughnessMap/metalnessMap added (null -> tex)');
+  }
+  if (bound.emTex === undefined && material.emissiveMap != null) {
+    reasons.push('emissiveMap added (null -> tex)');
+  }
+  if (bound.aoTex === undefined && material.aoMap != null)
+    reasons.push('aoMap added (null -> tex)');
 }

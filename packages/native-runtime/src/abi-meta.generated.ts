@@ -1,10 +1,10 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x525fe279cb5cf3b6
+// ABI_HASH: 0x4d4a8effa05d276a
 
 export const FORGEAX_NATIVE_ABI_VERSION = 2 as const;
-export const FORGEAX_NATIVE_ABI_HASH = 5935711846628389814n as const;
-export const FORGEAX_NATIVE_ABI_HASH_HEX = '0x525fe279cb5cf3b6' as const;
+export const FORGEAX_NATIVE_ABI_HASH = 0x4d4a8effa05d276an as const;
+export const FORGEAX_NATIVE_ABI_HASH_HEX = '0x4d4a8effa05d276a' as const;
 
 export const HANDLE_TAG = {
   Kernel: 1,
@@ -13,6 +13,7 @@ export const HANDLE_TAG = {
   Video: 4,
   XrSession: 5,
   XrUiLayer: 6,
+  PhysicsWorld: 7,
 } as const;
 
 export const CANVAS2D_BATCH_MAGIC = 'FXC2' as const;
@@ -97,6 +98,30 @@ export const UI_OP = {
   SET_CANVAS_LAYER_PROMOTED: 23,
   SET_CANVAS_TEXTURE: 24,
   SYNC_CANVAS_NODE: 25,
+} as const;
+
+export const PHYSICS_BATCH_MAGIC = 'FXP1' as const;
+export const PHYSICS_BATCH_VERSION = 1 as const;
+export const PHYSICS_OP = {
+  SET_WORLD_CONFIG: 1,
+  UPSERT_RIGID_BODY: 2,
+  REMOVE_RIGID_BODY: 3,
+  SET_BODY_POSE_VEL_BATCH: 4,
+  APPLY_FORCES_IMPULSES_BATCH: 5,
+  UPSERT_SHARED_GEOMETRY: 6,
+  UPDATE_VOXEL_REGION_DELTA: 7,
+  RELEASE_SHARED_GEOMETRY: 8,
+  UPSERT_COLLIDER: 9,
+  REMOVE_COLLIDER: 10,
+  UPSERT_JOINT: 11,
+  UPDATE_JOINT_DRIVE: 12,
+  REMOVE_JOINT: 13,
+  UPSERT_DEFORMABLE: 14,
+  UPDATE_DEFORMABLE_PARAMS: 15,
+  REMOVE_DEFORMABLE: 16,
+  UPSERT_KCC: 17,
+  REMOVE_KCC: 18,
+  STEP: 19,
 } as const;
 
 export const EVENT_BATCH_MAGIC = 'FXE1' as const;

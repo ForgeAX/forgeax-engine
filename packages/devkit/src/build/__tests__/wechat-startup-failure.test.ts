@@ -3,13 +3,14 @@ import { runInNewContext } from 'node:vm';
 import { canvasAspectPlugin } from '@forgeax/engine-app';
 import { AssetRegistry, assetsPlugin } from '@forgeax/engine-assets-runtime';
 import { createWorldContext, World } from '@forgeax/engine-ecs';
+import { makeCompositeBackend } from '@forgeax/engine-input';
 import type { Context, Plugin } from '@forgeax/engine-plugin';
 import { inspectPluginFiber } from '@forgeax/engine-plugin';
 import { Camera, orthographic, perspective, type RendererOptions } from '@forgeax/engine-render';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import { DEFAULT_LOAD_PROGRESS_LABELS } from '@forgeax/engine-types';
 import { ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
 import { gameVfxSource } from '../../game-vfx-source.js';
@@ -186,6 +187,7 @@ async function host(
         return { observer, attachment: recorder };
       },
       createRhiCapture: (recorder: unknown) => recorder,
+      kernelWater: () => undefined,
       createKernelCompatRenderer: async (_canvas: unknown, options: RendererOptions) => {
         graphicsOptions.push(options);
         // The kernel owns the device on the canvas's WebGL2 context; no RHI is lent.
@@ -244,6 +246,7 @@ async function host(
       imports: {},
       programHost: {},
       inputBackendPlugin: () => ({ name: 'test-input-backend', apply() {} }),
+      makeCompositeBackend,
       inputPlugin: () => ({ name: 'test-input', apply() {} }),
       audioBackendPlugin: (backend: unknown) => ({
         name: 'test-audio-backend',

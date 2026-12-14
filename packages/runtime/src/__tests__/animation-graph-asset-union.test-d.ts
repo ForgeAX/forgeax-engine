@@ -102,6 +102,8 @@ describe('AnimationGraph POD in the Asset union (M2 / w12)', () => {
                 return 'water-wave-set';
               case 'water-simulation-recipe':
                 return 'water-simulation-recipe';
+              case 'world':
+                return 'world';
               default: {
                 const _exhaustive: never = a;
                 return _exhaustive;

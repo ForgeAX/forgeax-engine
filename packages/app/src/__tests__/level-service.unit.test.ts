@@ -42,6 +42,7 @@ function fixture() {
         return status.phase;
       },
       target: vi.fn<AppLevelCandidate['target']>(() => ok(undefined)),
+      prioritize: vi.fn<AppLevelCandidate['prioritize']>(),
       inspect: () => status,
     } satisfies AppLevelCandidate;
     return {

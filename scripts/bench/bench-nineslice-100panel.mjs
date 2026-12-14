@@ -141,7 +141,7 @@ function writeReport(payload) {
 
 async function loadDawn() {
   try {
-    const mod = await import('@forgeax/engine-dawn-node');
+    const mod = await import('upstream-webgpu');
     return mod;
   } catch (err) {
     return {

@@ -1,5 +1,4 @@
 import { halfFloat } from '@forgeax/engine-math';
-import type { RhiCanvasTarget, RhiDevice } from '@forgeax/engine-rhi';
 import {
   buildFrameModel,
   decodeTape,
@@ -9,9 +8,11 @@ import {
   replayDeviceRequest,
   type Tape,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import type { RhiCanvasTarget } from '@forgeax/engine-types/internal/rhi';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import type { RhiDevice } from './test-rhi-types.fixture';
 
 interface ReplayHost {
   readonly backend: RecordableBackend;

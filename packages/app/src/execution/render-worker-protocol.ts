@@ -261,13 +261,13 @@ export type RenderWorkerOutput =
   | {
       readonly kind: 'device-admitted';
       readonly identity: RenderPublicationIdentity;
-      readonly capabilities: import('@forgeax/engine-rhi').RhiCaps;
+      readonly capabilities: import('@forgeax/engine-types/internal/rhi').RhiCaps;
       readonly maxSampledTexturesPerShaderStage?: number;
     }
   | {
       readonly kind: 'ready';
       readonly deviceGeneration: number;
-      readonly capabilities: import('@forgeax/engine-rhi').RhiCaps;
+      readonly capabilities: import('@forgeax/engine-types/internal/rhi').RhiCaps;
       readonly limits?: Readonly<Record<string, number>>;
       readonly gi?: import('@forgeax/engine-render').GiDiagnostics;
     }

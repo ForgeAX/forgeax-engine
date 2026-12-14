@@ -93,6 +93,60 @@ const GPU_TEX_USAGE_PMREM_PREVIOUS = GPU_TEXTURE_USAGE_TEXTURE_BINDING | GPU_TEX
 const MAX_PROBE_FACE_SIZE = DEFAULT_REFLECTION_PROBE_LIMITS.maxResolution;
 const DEFAULT_CUBE_FACE_SIZE = 64;
 
+function translateReflectionPlane(
+  plane: readonly [number, number, number, number],
+  pvt: readonly [number, number, number] | undefined,
+): readonly [number, number, number, number] {
+  if (pvt === undefined) return plane;
+  return [
+    plane[0],
+    plane[1],
+    plane[2],
+    plane[3] - (plane[0] * pvt[0] + plane[1] * pvt[1] + plane[2] * pvt[2]),
+  ];
+}
+
+function applyPreViewToWorldMatrix(
+  worldMat: Float32Array,
+  pvt: readonly [number, number, number] | undefined,
+): void {
+  if (pvt === undefined) return;
+  worldMat[12] = (worldMat[12] ?? 0) + pvt[0];
+  worldMat[13] = (worldMat[13] ?? 0) + pvt[1];
+  worldMat[14] = (worldMat[14] ?? 0) + pvt[2];
+}
+
+function translatePointByPreView(
+  pos: readonly [number, number, number],
+  pvt: readonly [number, number, number] | undefined,
+): readonly [number, number, number] {
+  if (pvt === undefined) return [pos[0], pos[1], pos[2]];
+  return [pos[0] + pvt[0], pos[1] + pvt[1], pos[2] + pvt[2]];
+}
+
+function buildCubeFaceCaptureCamera(
+  faceView: {
+    readonly viewProj: Float32Array;
+    readonly view: Float32Array;
+    readonly projection: Float32Array;
+  },
+  cubePos: readonly [number, number, number],
+  pvt: readonly [number, number, number] | undefined,
+  clearColor: KernelStandardCameraInput['clearColor'],
+): KernelStandardCameraInput {
+  return {
+    viewProj: faceView.viewProj,
+    view: faceView.view,
+    proj: faceView.projection,
+    position: cubePos,
+    ...(pvt === undefined ? {} : { preViewTranslation: pvt }),
+    clearColor,
+    exposure: 1,
+    tonemap: 'none',
+    fxaa: false,
+  };
+}
+
 /** Byte size of `PlanarReflectionUniform` (`mat4x4` 64B + 3 * `vec4` 48B = 112B). */
 export const PLANAR_REFLECTION_UNIFORM_BYTES = 112;
 
@@ -847,6 +901,9 @@ export class EcsReflectionSync {
         reflView.planeNormal[2],
         reflView.planeDistance - clipOffset,
       ],
+      ...(ctx.camera.preViewTranslation === undefined
+        ? {}
+        : { preViewTranslation: ctx.camera.preViewTranslation }),
       fogStartsAtMirror: true,
       fxaa: false,
     };
@@ -912,7 +969,14 @@ export class EcsReflectionSync {
         reflView.planeNormal[2],
         reflView.planeDistance - clipOffset,
       ],
-      ...(userClipPlane === undefined ? {} : { clippingPlane1: userClipPlane }),
+      ...(userClipPlane === undefined
+        ? {}
+        : {
+            clippingPlane1: translateReflectionPlane(userClipPlane, ctx.camera.preViewTranslation),
+          }),
+      ...(ctx.camera.preViewTranslation === undefined
+        ? {}
+        : { preViewTranslation: ctx.camera.preViewTranslation }),
       fogStartsAtMirror: true,
       fxaa: false,
       skipAmbientOcclusion: true,
@@ -1031,9 +1095,11 @@ export class EcsReflectionSync {
           : `${userClipPlane[0]},${userClipPlane[1]},${userClipPlane[2]},${userClipPlane[3]}`;
       const explicitTarget =
         pr.target > 0 ? host.resolveRenderTarget?.(world, pr.target) : undefined;
+      const pvt = ctx.camera.preViewTranslation;
       if (explicitTarget !== undefined) {
         seenExplicit.add(row.entity);
         writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.camWorldScratch, 0);
+        applyPreViewToWorldMatrix(this.camWorldScratch, pvt);
         const aspect =
           cam.aspect > 0 ? cam.aspect : explicitTarget.width / Math.max(1, explicitTarget.height);
         const fov = cam.fov > 0 ? cam.fov : Math.PI / 3;
@@ -1043,7 +1109,10 @@ export class EcsReflectionSync {
         const reflView = buildForwardZPlanarReflectionView({
           world: this.camWorldScratch,
           projection: proj,
-          plane: [Number(pr.normal[0]), Number(pr.normal[1]), Number(pr.normal[2]), pr.distance],
+          plane: translateReflectionPlane(
+            [Number(pr.normal[0]), Number(pr.normal[1]), Number(pr.normal[2]), pr.distance],
+            pvt,
+          ),
           clipBias: pr.clipBias,
           extraFovDegrees: pr.captureExtraFovDegrees,
         });
@@ -1114,6 +1183,7 @@ export class EcsReflectionSync {
       if (foundScreen) return;
       foundScreen = true;
       writePoseMatrixAt(row.get(GlobalTransform), row.get(Transform), this.camWorldScratch, 0);
+      applyPreViewToWorldMatrix(this.camWorldScratch, pvt);
       const proj = ctx.camera.proj;
       if (proj === undefined || proj.length < 16) {
         this.disablePlanar(assets, host);
@@ -1122,7 +1192,10 @@ export class EcsReflectionSync {
       const reflView = buildForwardZPlanarReflectionView({
         world: this.camWorldScratch,
         projection: proj,
-        plane: [Number(pr.normal[0]), Number(pr.normal[1]), Number(pr.normal[2]), pr.distance],
+        plane: translateReflectionPlane(
+          [Number(pr.normal[0]), Number(pr.normal[1]), Number(pr.normal[2]), pr.distance],
+          pvt,
+        ),
         clipBias: pr.clipBias,
         extraFovDegrees: pr.captureExtraFovDegrees,
       });
@@ -1397,7 +1470,9 @@ export class EcsReflectionSync {
       hasCallerTarget && entry.kind === 'cube-camera'
         ? 1
         : Math.max(1, Math.min(6, faceBudget | 0));
-    const views = buildForwardZCubeFaceViews(entry.position, near, far);
+    const pvt = ctx.camera.preViewTranslation;
+    const cubePos = translatePointByPreView(entry.position, pvt);
+    const views = buildForwardZCubeFaceViews(cubePos, near, far);
     let rendered = 0;
 
     const startCursor = entry.nextFaceCursor;
@@ -1409,16 +1484,7 @@ export class EcsReflectionSync {
       if (faceView === undefined) continue;
 
       // HDR linear cubemap capture: `tonemap: 'none'` preserves radiance > 1.0, zero CPU readback.
-      const faceCam: KernelStandardCameraInput = {
-        viewProj: faceView.viewProj,
-        view: faceView.view,
-        proj: faceView.projection,
-        position: [entry.position[0], entry.position[1], entry.position[2]],
-        clearColor: ctx.camera.clearColor,
-        exposure: 1,
-        tonemap: 'none',
-        fxaa: false,
-      };
+      const faceCam = buildCubeFaceCaptureCamera(faceView, cubePos, pvt, ctx.camera.clearColor);
       let capRes: Result<unknown, KernelError>;
       if (pinned?.atmosphereSnapshot !== undefined) {
         host.pushAtmosphereOverride?.(
@@ -1659,17 +1725,20 @@ export class EcsReflectionSync {
       }
     }
 
-    this.publishProbeTable();
+    this.publishProbeTable(ctx.camera.preViewTranslation);
   }
 
-  private publishProbeTable(): void {
+  private publishProbeTable(pvt?: readonly [number, number, number]): void {
+    const px = pvt?.[0] ?? 0;
+    const py = pvt?.[1] ?? 0;
+    const pz = pvt?.[2] ?? 0;
     if (this.probeOwner !== undefined) {
       const activeProbes: ActiveSceneReflectionProbe[] = [];
       for (const entry of this.cubeEntries.values()) {
         if (entry.kind !== 'reflection-probe' || entry.completedGeneration === 0) continue;
         activeProbes.push({
           entityKey: entry.entity,
-          center: [entry.position[0], entry.position[1], entry.position[2]],
+          center: [entry.position[0] + px, entry.position[1] + py, entry.position[2] + pz],
           halfExtents: [entry.halfExtents[0], entry.halfExtents[1], entry.halfExtents[2]],
           intensity: entry.intensity,
           priority: entry.priority,
@@ -1689,7 +1758,7 @@ export class EcsReflectionSync {
       fallbackRows.push({
         index: idx++,
         entityKey: entry.entity,
-        center: [entry.position[0], entry.position[1], entry.position[2]] as const,
+        center: [entry.position[0] + px, entry.position[1] + py, entry.position[2] + pz] as const,
         halfExtents: [entry.halfExtents[0], entry.halfExtents[1], entry.halfExtents[2]] as const,
         intensity: entry.intensity,
         boxProjection: entry.boxProjection,

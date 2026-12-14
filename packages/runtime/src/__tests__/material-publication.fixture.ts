@@ -12,7 +12,7 @@ import type {
   RuntimeAssetBinding,
 } from '@forgeax/engine-types';
 import { ParticleEffectPlayer } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { createDevImportTransport } from '../dev-import-transport';

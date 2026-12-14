@@ -1,0 +1,202 @@
+{
+  "schema": "forgeax.model.bevel-spike/1",
+  "gate": {
+    "effectRate": 0.95
+  },
+  "variants": 305,
+  "effectRate": 1,
+  "validRate": 1,
+  "clamped": 36,
+  "warnings": {},
+  "selectedEdges": 11979,
+  "families": {
+    "box": {
+      "variants": 50,
+      "effectRate": 1,
+      "validRate": 1,
+      "clamped": 14
+    },
+    "profile": {
+      "variants": 50,
+      "effectRate": 1,
+      "validRate": 1,
+      "clamped": 5
+    },
+    "plate": {
+      "variants": 45,
+      "effectRate": 1,
+      "validRate": 1,
+      "clamped": 7
+    },
+    "frame": {
+      "variants": 30,
+      "effectRate": 1,
+      "validRate": 1,
+      "clamped": 5
+    },
+    "revolve": {
+      "variants": 30,
+      "effectRate": 1,
+      "validRate": 1,
+      "clamped": 1
+    },
+    "apex": {
+      "variants": 20,
+      "effectRate": 1,
+      "validRate": 1,
+      "clamped": 0
+    },
+    "triangulated": {
+      "variants": 20,
+      "effectRate": 1,
+      "validRate": 1,
+      "clamped": 0
+    },
+    "double": {
+      "variants": 20,
+      "effectRate": 1,
+      "validRate": 1,
+      "clamped": 1
+    },
+    "holed": {
+      "variants": 40,
+      "effectRate": 1,
+      "validRate": 1,
+      "clamped": 3
+    }
+  },
+  "failures": [],
+  "booleanSet": {
+    "schema": "forgeax.model.bevel-spike/1",
+    "gate": {
+      "effectRate": 0.95
+    },
+    "variants": 290,
+    "effectRate": 0.9827586206896551,
+    "validRate": 0.9827586206896551,
+    "clamped": 142,
+    "warnings": {},
+    "selectedEdges": 78147,
+    "families": {
+      "boolean-plate-holes": {
+        "variants": 60,
+        "effectRate": 1,
+        "validRate": 1,
+        "clamped": 4
+      },
+      "boolean-slots": {
+        "variants": 50,
+        "effectRate": 1,
+        "validRate": 1,
+        "clamped": 2
+      },
+      "boolean-nested": {
+        "variants": 50,
+        "effectRate": 1,
+        "validRate": 1,
+        "clamped": 43
+      },
+      "boolean-coplanar": {
+        "variants": 25,
+        "effectRate": 1,
+        "validRate": 1,
+        "clamped": 4
+      },
+      "boolean-radial": {
+        "variants": 25,
+        "effectRate": 1,
+        "validRate": 1,
+        "clamped": 14
+      },
+      "boolean-freeform": {
+        "variants": 50,
+        "effectRate": 0.9,
+        "validRate": 0.9,
+        "clamped": 45
+      },
+      "boolean-radial-windows": {
+        "variants": 30,
+        "effectRate": 1,
+        "validRate": 1,
+        "clamped": 30
+      }
+    },
+    "failures": [
+      {
+        "family": "boolean-freeform",
+        "name": "freeform difference x6 seed6011",
+        "effect": false,
+        "valid": false,
+        "closed": true,
+        "clamped": false,
+        "selected": 214,
+        "faces": 83,
+        "warnings": [],
+        "error": "model-degenerate: the clamped bevel width stays above the model tolerance on every edge",
+        "defects": [
+          "session-poisoned"
+        ]
+      },
+      {
+        "family": "boolean-freeform",
+        "name": "freeform difference x3 seed6032",
+        "effect": false,
+        "valid": false,
+        "closed": true,
+        "clamped": false,
+        "selected": 108,
+        "faces": 47,
+        "warnings": [],
+        "error": "model-degenerate: the clamped bevel width stays above the model tolerance on every edge",
+        "defects": [
+          "session-poisoned"
+        ]
+      },
+      {
+        "family": "boolean-freeform",
+        "name": "freeform union x6 seed6034",
+        "effect": false,
+        "valid": false,
+        "closed": true,
+        "clamped": false,
+        "selected": 258,
+        "faces": 110,
+        "warnings": [],
+        "error": "model-degenerate: the clamped bevel width stays above the model tolerance on every edge",
+        "defects": [
+          "session-poisoned"
+        ]
+      },
+      {
+        "family": "boolean-freeform",
+        "name": "freeform union x3 seed6044",
+        "effect": false,
+        "valid": false,
+        "closed": true,
+        "clamped": false,
+        "selected": 159,
+        "faces": 59,
+        "warnings": [],
+        "error": "model-degenerate: the clamped bevel width stays above the model tolerance on every edge",
+        "defects": [
+          "session-poisoned"
+        ]
+      },
+      {
+        "family": "boolean-freeform",
+        "name": "freeform difference x4 seed6047",
+        "effect": false,
+        "valid": false,
+        "closed": true,
+        "clamped": false,
+        "selected": 141,
+        "faces": 53,
+        "warnings": [],
+        "error": "model-degenerate: the clamped bevel width stays above the model tolerance on every edge",
+        "defects": [
+          "session-poisoned"
+        ]
+      }
+    ]
+  }
+}

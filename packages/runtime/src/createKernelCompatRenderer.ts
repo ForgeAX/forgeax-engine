@@ -4,7 +4,6 @@
 // pipeline without touching legacy `packages/render/src/world/*` or `packages/render-graph`.
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import type { DebugDrawSource } from '@forgeax/engine-debug-draw';
 import { type EntityHandle, Time, type World } from '@forgeax/engine-ecs';
 import {
   appliedOutputColorSpace,
@@ -18,6 +17,7 @@ import {
   type FrameReceiptObservation,
   type GpuPassTimingObservation,
   type GpuPassTimingRef,
+  type InstallReceivedWorldSystems,
   isOutputColorSpace,
   isViewportOutputMode,
   MeshRenderer,
@@ -44,6 +44,7 @@ import {
   type ViewportOutputMode,
   validateRenderProfile,
 } from '@forgeax/engine-render';
+import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import {
   createViewportHitCapture,
   createViewportHitRequests,
@@ -60,15 +61,9 @@ import type {
   KernelStandardPipelineFrame,
   TextureOrTempId,
 } from '@forgeax/engine-render-kernel';
-import type {
-  RhiCanvasTarget,
-  RhiCaps,
-  RhiDevice,
-  ShaderModule as RhiShaderModule,
-  Texture as RhiTexture,
-} from '@forgeax/engine-rhi';
 import { Transform } from '@forgeax/engine-scene';
 import { err, type MaterialAsset, ok, type Result } from '@forgeax/engine-types';
+import type { RhiCanvasTarget, RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { installDefaultAssetDecoders } from './asset-contributions';
 import { stagePublicationAssets } from './asset-publication';
 import {
@@ -165,10 +160,12 @@ import {
   createKernelFrameRetentionTracker,
   detectCompactReceiverChannels,
   type EvaluatedPublishedFeatureFeedback,
+  encodeNativeTextureReadback,
   evaluatePublishedFeatures,
   extractSubmittedBarrelMapping,
   inspectCanvasExtentForDraw,
   type KernelCompatCurrentFrameObservation,
+  type NativeSurfaceReadbackCapture,
   observeCurrentCompatFrame,
   validateCompactGbufferScene,
   validateDeferredSubsurfaceScene,
@@ -186,12 +183,7 @@ import {
   type KernelGpuHitProxyFeeder,
 } from './kernel-gpu-hit-proxy';
 import { createMaterialSourceCompiler } from './material-source-compiler';
-import {
-  encodeNativeTextureReadback,
-  type NativeSurfaceReadbackCapture,
-  wrapNativeCommandEncoder,
-  wrapNativeGpuDeviceAsRhiDevice,
-} from './native-gpu-rhi-bridge';
+import { worldReadsDestinationAlpha } from './scene-destination-alpha';
 import { stagePublicationShaders } from './shader-publication';
 export type KernelCompatViewportHitPicker = (
   world: World,
@@ -206,6 +198,8 @@ export interface CreateKernelCompatRendererOptions extends CreateKernelRendererO
   readonly pickViewportHit?: KernelCompatViewportHitPicker | undefined;
   /** Optional initial `RenderFeature` list to adapt onto `KernelRenderHost`. */
   readonly features?: readonly RenderFeature<unknown>[] | undefined;
+  /** Systems installed on the render World built from a publication passed to `draw`. */
+  readonly receivedWorldSystems?: readonly InstallReceivedWorldSystems[] | undefined;
   /** Optional standard render profile (`renderPath`, `ambientOcclusion`, etc.). */
   readonly standardProfile?: RenderProfile | undefined;
   /** Explicit per-frame byte budget for `'feature-texture'` observation readbacks. */
@@ -238,7 +232,7 @@ export interface CreateKernelCompatRendererOptions extends CreateKernelRendererO
 
 export interface KernelCompatDebugDrawHost {
   readonly initialization: Promise<Result<void, RenderError>>;
-  readonly device?: RhiDevice | undefined;
+  readonly device?: unknown;
   onError(listener: (error: RenderError) => void): () => void;
   configureStandard(options?: Readonly<Record<string, unknown>>): void;
   detachScene(world?: World): void;
@@ -297,7 +291,7 @@ export interface KernelCompatRendererHost {
   readonly renderer: Renderer;
   readonly host: KernelRenderHost;
   readonly kernelRenderer: KernelRuntimeRenderer;
-  readonly device?: RhiDevice | undefined;
+  readonly device?: unknown;
   readonly assets: AssetRegistry;
   readonly initialization: Promise<Result<void, RenderError>>;
   readonly debugDrawHost: KernelCompatDebugDrawHost;
@@ -622,13 +616,9 @@ export async function createKernelCompatRenderer(
   const renderTargetOwner = new RenderPublicationTargetOwner();
   const targetRegistry = new KernelCompatTargetRegistry(renderTargetOwner, host);
   host.setRenderTargetResolver((w, ref) => targetRegistry.resolveTargetForHost(w, ref));
-  let bridgedRhiDevice: RhiDevice | undefined =
-    kernelRenderer.ownedGpuDevice !== undefined
-      ? wrapNativeGpuDeviceAsRhiDevice(kernelRenderer.ownedGpuDevice)
-      : undefined;
   let gpuHitProxyFeeder: KernelGpuHitProxyFeeder | undefined =
-    kernelRenderer.ownedGpuDevice !== undefined && bridgedRhiDevice !== undefined
-      ? createKernelGpuHitProxyFeeder(kernelRenderer.ownedGpuDevice, bridgedRhiDevice)
+    kernelRenderer.ownedGpuDevice !== undefined
+      ? createKernelGpuHitProxyFeeder(kernelRenderer.ownedGpuDevice)
       : undefined;
   let sparseUiCompositor:
     | Awaited<ReturnType<KernelRenderHost['createSparseUiCompositor']>>
@@ -636,16 +626,13 @@ export async function createKernelCompatRenderer(
   if (
     options.ui?.kind === 'sparse-strips' &&
     Object.values(options.ui.shaders).every((s) => typeof s === 'string' && s.trim().length > 0) &&
-    bridgedRhiDevice !== undefined &&
     kernelRenderer.ownedGpuDevice !== undefined
   ) {
-    const ownedDev = kernelRenderer.ownedGpuDevice;
     sparseUiCompositor = await host.createSparseUiCompositor({
       source: options.ui,
-      device: bridgedRhiDevice,
+      device: kernelRenderer.ownedGpuDevice,
       format: kernelRenderer.outputFormat,
-      createShaderModule: async (_dev, code) =>
-        ownedDev.createShaderModule({ code }) as unknown as RhiShaderModule,
+      createShaderModule: async (dev, code) => dev.createShaderModule({ code }),
       retire: (owner, release) => {
         void owner.queue.onSubmittedWorkDone().then(
           () => {
@@ -818,7 +805,7 @@ export async function createKernelCompatRenderer(
   let surfaceAvailable = true;
   interface PendingGraphTargetCaptureRequest {
     readonly name: string;
-    readonly buffer: import('@forgeax/engine-rhi').Buffer;
+    readonly buffer: GPUBuffer;
     readonly bytesPerRow: number;
     readonly width: number;
     readonly height: number;
@@ -1323,19 +1310,15 @@ export async function createKernelCompatRenderer(
     committedCameraViews = undefined;
     lastSubmittedMapping = undefined;
     gpuHitProxyFeeder?.dispose();
-    bridgedRhiDevice =
-      kernelRenderer.ownedGpuDevice !== undefined
-        ? wrapNativeGpuDeviceAsRhiDevice(kernelRenderer.ownedGpuDevice)
-        : undefined;
     gpuHitProxyFeeder =
-      kernelRenderer.ownedGpuDevice !== undefined && bridgedRhiDevice !== undefined
-        ? createKernelGpuHitProxyFeeder(kernelRenderer.ownedGpuDevice, bridgedRhiDevice)
+      kernelRenderer.ownedGpuDevice !== undefined
+        ? createKernelGpuHitProxyFeeder(kernelRenderer.ownedGpuDevice)
         : undefined;
     warmedUiScenePipelines.clear();
     uiWarmShaderModule = undefined;
     uiWarmShaderDevice = undefined;
-    if (sparseUiCompositor !== undefined && bridgedRhiDevice !== undefined) {
-      await sparseUiCompositor.recover(bridgedRhiDevice);
+    if (sparseUiCompositor !== undefined && kernelRenderer.ownedGpuDevice !== undefined) {
+      await sparseUiCompositor.recover(kernelRenderer.ownedGpuDevice);
     }
     viewportHitRequests.invalidate('device-generation');
     activeHitFrameState = undefined;
@@ -1563,18 +1546,9 @@ export async function createKernelCompatRenderer(
   let activeHitFrameState: object | undefined;
   const viewportHitRequests = createViewportHitRequests({
     warmup: false,
-    device: () =>
-      getOptionalHostRhiDevice(host) ??
-      bridgedRhiDevice ??
-      ({ caps: { backendKind: 'null' } } as never),
+    device: () => kernelRenderer.ownedGpuDevice,
     generation: () => deviceGeneration,
-    shader: async (_dev, code) => {
-      const gpuDev = kernelRenderer.ownedGpuDevice;
-      if (gpuDev === undefined) {
-        throw new Error('Backend does not provide createShaderModuleImmediate for Hit Proxy');
-      }
-      return gpuDev.createShaderModule({ code }) as unknown as RhiShaderModule;
-    },
+    shader: async (dev, code) => dev.createShaderModule({ code }),
     trackMeshes() {},
   });
   let unsubscribeDeviceError: (() => void) | undefined;
@@ -1631,6 +1605,7 @@ export async function createKernelCompatRenderer(
         shaderRegistry: assets.shaderRegistry,
         syncPublishedTargets: (targets, targetSources) =>
           targetRegistry.syncPublishedTargets(targets, targetSources),
+        worldSystems: options.receivedWorldSystems,
       });
       const accepted = publicationReceiver.accept(publication);
       if (!accepted.ok) return err(accepted.error);
@@ -2154,86 +2129,14 @@ export async function createKernelCompatRenderer(
     }
     dynamicGeometry.warmWorldMeshes(params.renderTargetWorld);
     const isDeferred = currentProfile.renderPath === 'deferred';
-    let worldUsesDstAlphaBlend = false;
-    if (
+    const worldUsesDstAlphaBlend =
       !isDeferred &&
       currentProfile.directOutput !== true &&
       options.surfaceAlphaMode !== 'premultiplied' &&
       kernelRenderer.kernelDeviceCaps?.rg11b10ufloatRenderable === true &&
       params.ticketSet?.hdrTicketId === undefined &&
-      params.ticketSet?.ldrTicketId === undefined
-    ) {
-      const worldAssets =
-        (params.renderTargetWorld as unknown as { readonly assets?: AssetRegistry }).assets ??
-        assets;
-      const mrQ = params.renderTargetWorld.query({ read: [MeshRenderer] });
-      if (mrQ.ok) {
-        mrQ.value.forEach((row) => {
-          if (worldUsesDstAlphaBlend) return;
-          const mr = row.get(MeshRenderer);
-          const handles: readonly unknown[] = mr.materials ?? [];
-          for (let i = 0; i < handles.length; i++) {
-            const h = handles[i];
-            if (typeof h !== 'number' || h <= 0) continue;
-            const matRes = worldAssets?.read(h as never);
-            if (!matRes?.ok) continue;
-            const matRaw = matRes.value as { readonly kind?: unknown } | undefined;
-            if (matRaw?.kind !== 'material') continue;
-            interface BlendStateLike {
-              readonly color?: { readonly srcFactor?: string; readonly dstFactor?: string };
-              readonly alpha?: { readonly srcFactor?: string; readonly dstFactor?: string };
-            }
-            interface RenderStateLike {
-              readonly blend?: BlendStateLike | null;
-            }
-            const matVal = matRaw as {
-              readonly renderState?: RenderStateLike;
-              readonly passes?: readonly {
-                readonly renderState?: RenderStateLike;
-              }[];
-              readonly values?: Readonly<Record<string, unknown>>;
-            };
-            const blends = [
-              matVal.renderState?.blend,
-              ...(matVal.passes?.map((p) => p.renderState?.blend) ?? []),
-            ];
-            let hasBlend = false;
-            for (const blend of blends) {
-              if (blend === undefined || blend === null) continue;
-              hasBlend = true;
-              const factors = [
-                blend.color?.srcFactor,
-                blend.color?.dstFactor,
-                blend.alpha?.srcFactor,
-                blend.alpha?.dstFactor,
-              ];
-              if (factors.some((f) => f === 'dst-alpha' || f === 'one-minus-dst-alpha')) {
-                worldUsesDstAlphaBlend = true;
-                return;
-              }
-            }
-            const alphaMode = matVal.values?.alphaMode;
-            const alphaCutoff = matVal.values?.alphaCutoff;
-            const isMasked =
-              alphaMode === 1 ||
-              (typeof alphaCutoff === 'number' && Number.isFinite(alphaCutoff) && alphaCutoff > 0);
-            const baseColor = matVal.values?.baseColor;
-            if (
-              !hasBlend &&
-              !isMasked &&
-              Array.isArray(baseColor) &&
-              baseColor.length >= 4 &&
-              typeof baseColor[3] === 'number' &&
-              Number.isFinite(baseColor[3]) &&
-              baseColor[3] < 0.999
-            ) {
-              worldUsesDstAlphaBlend = true;
-              return;
-            }
-          }
-        });
-      }
-    }
+      params.ticketSet?.ldrTicketId === undefined &&
+      worldReadsDestinationAlpha(params.renderTargetWorld, assets);
     const hasActiveBarrel = mapping !== undefined && Math.abs(mapping.strength) > 1e-6;
     const sceneHdrFormat: 'rgba16float' | 'rg11b10ufloat' | undefined =
       !isDeferred && currentProfile.directOutput !== true
@@ -2936,11 +2839,10 @@ export async function createKernelCompatRenderer(
         const rawEncoder = ownedGpuDevice.createCommandEncoder({
           label: 'forgeax::sparse-ui-frame',
         });
-        const rhiEncoder = wrapNativeCommandEncoder(rawEncoder);
         const encoded = sparseUiCompositor.encode(
           nextFrameId,
-          rhiEncoder,
-          presentationTexture as unknown as RhiTexture,
+          rawEncoder,
+          presentationTexture,
           skipSceneForPendingUi || renderTargetWorld === undefined,
         );
         if (encoded.kind === 'failed') {
@@ -3488,6 +3390,11 @@ export async function createKernelCompatRenderer(
     cancelDynamicGeometry: dynamicGeometry.cancelDynamicGeometry,
     retireDynamicGeometry: dynamicGeometry.retireDynamicGeometry,
     retireSupersededDynamicGeometry: dynamicGeometry.retireSupersededDynamicGeometry,
+    prepareEntityResidency(world: World, entity: EntityHandle): boolean {
+      return (
+        state === 'alive' && attachedWorld === world && host.prepareEntityResources(world, entity)
+      );
+    },
     prepareMeshResidency: dynamicGeometry.prepareMeshResidency,
     reservePublishedMeshTransfer: publishedMeshes.reservePublishedMeshTransfer,
     preparePublishedMeshResidency: publishedMeshes.preparePublishedMeshResidency,
@@ -3716,7 +3623,6 @@ export async function createKernelCompatRenderer(
               gpuHitProxyFeeder = undefined;
               sparseUiCompositor?.dispose();
               sparseUiCompositor = undefined;
-              bridgedRhiDevice = undefined;
               kernelRenderer.dispose();
             },
           ],

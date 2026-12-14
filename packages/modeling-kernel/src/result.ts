@@ -1,4 +1,4 @@
-import type { ModelingKernelWasmExports } from '@forgeax/modeling-kernel-wasm';
+import type { ModelingKernelWasmExports } from './wasm-state';
 
 /** Closed error code vocabulary of the engine-agnostic modeling kernel. */
 export type KernelErrorCode = (typeof KERNEL_ERROR_CODES)[number];

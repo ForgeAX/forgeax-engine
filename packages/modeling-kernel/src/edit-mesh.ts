@@ -1,12 +1,12 @@
-import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
 import { textEncoder } from './ffi-codec';
 import type { OutputMode, RawMeshData } from './layout';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
 import { readBuiltMesh, stageInput } from './wasm-io';
+import {
+  ensureModelingKernelWasm,
+  getModelingKernelWasm,
+  type ModelingKernelWasmExports,
+} from './wasm-state';
 
 export type KernelRegionMode = 'merged' | 'perFace' | 'perIsland';
 export type KernelSubdivisionScheme = 'catmullClark' | 'simple';

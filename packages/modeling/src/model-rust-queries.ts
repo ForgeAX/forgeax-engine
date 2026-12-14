@@ -8,9 +8,9 @@ import {
   rustMeshValidateContacts,
   rustMeshValidateCore,
   rustUvMeasureMesh,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { maxOf, minOf } from './arrays';
-import { type PartList, partList, validParts } from './compute/uv-parts';
+import { type PartList, partList, validParts } from './compute/uv-ts';
 import type { ResolvedDrawing } from './drawing';
 import {
   degenerateGeometry,
@@ -33,23 +33,26 @@ import type { Coverage, Issue } from './report';
 
 export { canExportInRust, rustStoreExportMesh } from './rust-mesh-export';
 
-import type { SeamVisibilityOptions, SeamVisibilityReport } from './seam-visibility';
-import {
-  measureShutLinesOnRustMesh,
-  type ShutLineOptions,
-  type ShutLineReport,
-  shutLineChecks,
-} from './shut-lines';
 import {
   CoverageLedger,
+  checkWatertightOnRustStore,
   type MeshSolidReport,
   mergeCoverage,
   type ValidateOptions,
   type ValidationCode,
   type ValidationReport,
-} from './validate';
-import { MAX_VIEWS, type VisibilityAudit, type VisibilityOptions } from './visibility-audit';
-import { checkWatertightOnRustStore, type WatertightReport } from './watertight';
+  type WatertightReport,
+} from './model-validation';
+import type { SeamVisibilityOptions, SeamVisibilityReport } from './seam-visibility';
+import {
+  MAX_VIEWS,
+  measureShutLinesOnRustMesh,
+  type ShutLineOptions,
+  type ShutLineReport,
+  shutLineChecks,
+  type VisibilityAudit,
+  type VisibilityOptions,
+} from './shut-lines';
 
 const ALIVE = 0x80000000;
 const VALID_ERROR_CODES = new Set<string>(Object.keys(MODELING_ERROR_HINTS));
@@ -393,11 +396,6 @@ export function canValidateCoreOptionsInRust(options: ValidateOptions | undefine
     return false;
   }
   return isRustSupportedQualityGates(options.quality);
-}
-
-/** Whether `validateMesh` can execute entirely on the zero-mirror Rust core validation path. */
-export function canValidateCoreInRust(options: ValidateOptions | undefined): boolean {
-  return canValidateCoreOptionsInRust(options) && !needsMirrorForValidate(options);
 }
 
 function buildValidateCoreOptionsJson(

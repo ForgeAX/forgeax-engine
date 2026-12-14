@@ -19,9 +19,8 @@ import {
 } from '@forgeax/engine-physics';
 import { MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { ChildOf, GlobalTransform, Name, Transform } from '@forgeax/engine-scene';
-import { inState } from '@forgeax/engine-state';
 import { PlayerHealth } from './counterattack';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 
 const PICKUP_SENSOR_RADIUS = 0.62;
 
@@ -233,7 +232,7 @@ export function createHealthPickups(
       physics = ctx.physics;
       const systemToken1 = defineSystem({ sets: [GameHealthPickupCollectionOrder],
         name: 'game-health-pickup-collection',
-        runIf: inState(GameState, 'Play'),
+        runIf: isPlaying,
         after: [PhysicsCollisionSync, GamePlayerMovementOrder],
         before: [GameCounterattackOrder],
         queries: [],

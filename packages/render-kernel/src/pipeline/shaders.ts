@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS, skinDualQuaternionWgsl } from '@forgeax/engine-shader';
 // Cross-backend WGSL shader sources for the built-in KernelStandardPipeline.
 // Supports Desktop Native (Metal/DX12/Vulkan), WebGPU/Dawn, and
 // Browser WebGL2 WASM closure (uniform-buffer PBR fallback + identical Skybox/Bloom/Tonemap/FXAA).
@@ -220,6 +221,10 @@ export interface Kernel4BglCustomSurfaceOptions {
   readonly forwardScreenMode?: KernelForwardScreenMode | undefined;
   /** Force compile-time unfogged opaque output (in addition to runtime `KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG`). */
   readonly unfoggedOpaque?: boolean | undefined;
+  /** When true, omits fragment `discard` guards, alpha-hash, LOD coverage, and transparent aerial perspective so opaque custom TSL shaders preserve Early-Z / TBDR HSR. */
+  readonly opaqueNoDiscard?: boolean | undefined;
+  /** When true, omits the `apply_transparent_aerial` raymarch helper and call sites for opaque custom TSL shaders where `is_transparent` is always false. */
+  readonly noTransparentAerial?: boolean | undefined;
 }
 
 export function applyCustomGroup1Wgsl(
@@ -228,19 +233,17 @@ export function applyCustomGroup1Wgsl(
 ): string {
   if (custom?.customGroup1BindingsWgsl !== undefined) {
     return bindingsWgsl.replace(
-      `@group(1) @binding(1) var t_albedo: texture_2d<f32>;
-@group(1) @binding(2) var s_albedo: sampler;
-@group(1) @binding(3) var t_normal: texture_2d<f32>;
-@group(1) @binding(4) var t_metallic_roughness: texture_2d<f32>;
-@group(1) @binding(5) var t_emissive: texture_2d<f32>;
-@group(1) @binding(6) var t_occlusion: texture_2d<f32>;`,
+      PIPELINE_WGSL_ASSETS['shaders/001'],
       custom.customGroup1BindingsWgsl,
     );
   }
   if (custom?.extraGroup1BindingsWgsl !== undefined && custom.extraGroup1BindingsWgsl.length > 0) {
     return bindingsWgsl.replace(
       '@group(1) @binding(6) var t_occlusion: texture_2d<f32>;',
-      `@group(1) @binding(6) var t_occlusion: texture_2d<f32>;\n${custom.extraGroup1BindingsWgsl}`,
+      PIPELINE_WGSL_ASSETS['shaders/002'].replaceAll(
+        '__FX_TPL_0__',
+        String(custom.extraGroup1BindingsWgsl),
+      ),
     );
   }
   return bindingsWgsl;
@@ -454,7 +457,13 @@ export function buildStandardVertexWgsl(
     for (let i = 0; i < custom.extraVaryings.length; i++) {
       const v = custom.extraVaryings[i] as Kernel4BglCustomVarying;
       const interp = v.interpolate !== undefined ? ` @interpolate(${v.interpolate})` : '';
-      extraOutFields.push(`  @location(${nextLoc++})${interp} ${v.name}: ${v.type},`);
+      extraOutFields.push(
+        PIPELINE_WGSL_ASSETS['shaders/003']
+          .replaceAll('__FX_TPL_0__', String(nextLoc++))
+          .replaceAll('__FX_TPL_1__', String(interp))
+          .replaceAll('__FX_TPL_2__', String(v.name))
+          .replaceAll('__FX_TPL_3__', String(v.type)),
+      );
     }
   }
   if (custom?.vsExtraVaryingsWgsl !== undefined && custom.vsExtraVaryingsWgsl.length > 0) {
@@ -466,7 +475,10 @@ export function buildStandardVertexWgsl(
   vs = vs
     .replace(
       '  @location(6) world_b: vec3<f32>,\n};',
-      `  @location(6) world_b: vec3<f32>,\n${extraOutFields.join('\n')}\n};`,
+      PIPELINE_WGSL_ASSETS['shaders/004'].replaceAll(
+        '__FX_TPL_0__',
+        String(extraOutFields.join('\n')),
+      ),
     )
     .replace('  return out;\n}', `${extraOutAssigns.join('\n')}\n  return out;\n}`);
   return vs;
@@ -484,15 +496,7 @@ export const KERNEL_WGSL_STANDARD_GBUFFER = STANDARD_GBUFFER_WGSL.replace(
 
 export const KERNEL_WGSL_ALPHA_HASH = ALPHA_HASH_WGSL;
 
-export const KERNEL_WGSL_LOD_COVERAGE = /* wgsl */ `
-fn applyLodCoverage(position: vec2<f32>, fade: f32) {
-  if (fade != 0.0 && abs(fade) < 1.0) {
-    let lod_noise = fract(52.9829189 * fract(dot(floor(position), vec2<f32>(0.06711056, 0.00583715))));
-    if (fade > 0.0 && lod_noise < fade) { discard; }
-    if (fade < 0.0 && lod_noise >= -fade) { discard; }
-  }
-}
-`;
+export const KERNEL_WGSL_LOD_COVERAGE = PIPELINE_WGSL_ASSETS['shaders/005'];
 
 function composeDirectLightingWgsl(
   custom?: Kernel4BglCustomSurfaceOptions,
@@ -582,30 +586,45 @@ function standardPbrFragmentAlphaWgsl(noDiscard: boolean): string {
   return /* wgsl */ `
   let alpha_fw = fwidth(alpha);
   let _ah_temporal = select(0.0, 1.0, (u_view.view_flags.x & 512u) != 0u);
-  let _ah_rot = fract(f32(u_view.view_flags.x >> 16u) * 0.61803398875);
+  let _ah_rot = fract(f32(u_view.view_flags.x >> 16u) * 0.618033989);
   alphaHashTemporalSample = vec4<f32>(in.pos.xy, _ah_rot, _ah_temporal);
   let _ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
   let alpha_hash_t = alphaHashThreshold(in.local_pos, _ah_deriv);
   applyLodCoverage(in.pos.xy, bitcast<f32>(in.obj_meta.z));
   let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
   let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
-  if (has_cp0 || has_cp1) {
-    let c0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w < 0.0;
-    let c1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w < 0.0;
-    let clipped = select(
-      select(c0 || c1, c0 && c1, u_view.clip_meta.x > 0.5),
-      select(c1, c0, has_cp0),
-      !(has_cp0 && has_cp1),
-    );
-    if (clipped) {
-      discard;
+  var _vc_any = false;
+  var _vc_all = true;
+  var _vc_cnt = 0u;
+  if (has_cp0) {
+    let _o = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w < 0.0;
+    _vc_any = _vc_any || _o;
+    _vc_all = _vc_all && _o;
+    _vc_cnt = _vc_cnt + 1u;
+  }
+  if (has_cp1) {
+    let _o = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w < 0.0;
+    _vc_any = _vc_any || _o;
+    _vc_all = _vc_all && _o;
+    _vc_cnt = _vc_cnt + 1u;
+  }
+  for (var _vci: u32 = 0u; _vci < 4u; _vci = _vci + 1u) {
+    let _vcp = u_view.clip_planes_ext[_vci];
+    if (dot(_vcp.xyz, _vcp.xyz) > 0.0) {
+      let _o = dot(in.world_pos, _vcp.xyz) + _vcp.w < 0.0;
+      _vc_any = _vc_any || _o;
+      _vc_all = _vc_all && _o;
+      _vc_cnt = _vc_cnt + 1u;
     }
-    if (!is_front && u_view.clip_meta.z > 0.5) {
-      let d0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w;
-      let d1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w;
-      let use_cp0 = has_cp0 && (!has_cp1 || d0 <= d1);
-      n = -normalize(select(u_view.clip_plane1.xyz, u_view.clip_plane.xyz, use_cp0));
-    }
+  }
+  if (_vc_cnt > 0u && select(_vc_any, _vc_all, u_view.clip_meta.x > 0.5)) {
+    discard;
+  }
+  if ((has_cp0 || has_cp1) && !is_front && u_view.clip_meta.z > 0.5) {
+    let d0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w;
+    let d1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w;
+    let use_cp0 = has_cp0 && (!has_cp1 || d0 <= d1);
+    n = -normalize(select(u_view.clip_plane1.xyz, u_view.clip_plane.xyz, use_cp0));
   }
   if (clippedByMaterialPlanes(in.world_pos, false)) {
     discard;
@@ -667,15 +686,24 @@ function buildStandardPbrUnlitTailWgsl(noDiscard: boolean, unfoggedOpaque: boole
     ? 'true'
     : `((u_view.view_flags.x & ${KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG}u) != 0u)`;
   return `
-  let unlit_raw = base * u_view.camera_pos_exposure.w;
+  let unlit_direct_flags = u32(max(u_view.direct_output_params.w, 0.0) + 0.5);
+  let unlit_skip_tm = (mat_flags & 262144u) != 0u && u_view.direct_output_params.x >= 0.5 && (unlit_direct_flags & 8u) != 0u;
+  let unlit_raw = base * select(u_view.camera_pos_exposure.w, 1.0, unlit_skip_tm);
 ${aerialWgsl}
   let external_opaque_fog = ${opaqueFogExpr};
   var unlit_hdr = unlit_air;
   if (!skip_fog && (is_transparent || !external_opaque_fog)) {
     unlit_hdr = apply_view_fog(unlit_air, in.world_pos, is_additive);
   }
-  let unlit_direct = kernel_encode_direct_output_rgba(kernel_sanitize_signed_hdr(unlit_hdr), alpha, u_view.direct_output_params, in.pos.xy);
-  let unlit_direct_premul = u_view.direct_output_params.x >= 0.5 && (u32(max(u_view.direct_output_params.w, 0.0) + 0.5) & 4u) != 0u;
+  let unlit_direct_premul_mask = select(unlit_direct_flags, unlit_direct_flags & ~4u, is_transparent && !is_premul);
+  let unlit_direct_params = vec4<f32>(
+    select(u_view.direct_output_params.x, 1.0, unlit_skip_tm),
+    u_view.direct_output_params.y,
+    u_view.direct_output_params.z,
+    f32(unlit_direct_premul_mask),
+  );
+  let unlit_direct = kernel_encode_direct_output_rgba(kernel_sanitize_signed_hdr(unlit_hdr), alpha, unlit_direct_params, in.pos.xy);
+  let unlit_direct_premul = u_view.direct_output_params.x >= 0.5 && (unlit_direct_premul_mask & 4u) != 0u;
   let unlit_out = select(unlit_direct.rgb, unlit_direct.rgb * alpha, is_premul && !unlit_direct_premul);
   return vec4<f32>(unlit_out, unlit_direct.a);
 }
@@ -851,23 +879,12 @@ function buildStandardPbrPreambles(
     ? `${KERNEL_CLUSTER_LOOKUP_WGSL}\n`
     : `${pbrLightingWgsl}\n${KERNEL_PLANAR_REFLECTION_FUNCS_WGSL}\n${KERNEL_CLUSTER_LOOKUP_WGSL}\n${reflectionProbesWgsl}\n${KERNEL_STANDARD_TRANSMISSION_WGSL}\n${forwardScreenHelpersWgsl}`;
   const iblCompPreamble = isUnlitOnly ? '' : `${KERNEL_WGSL_IBL_ENERGY_COMP}\n`;
-  const forwardExtrasBindings = forwardExtras
-    ? `
-@group(2) @binding(17) var t_hzb: texture_2d<f32>;
-@group(2) @binding(18) var t_ssr_history: texture_2d<f32>;
-@group(2) @binding(19) var t_ssao_mask: texture_2d<f32>;`
-    : '';
+  const forwardExtrasBindings = forwardExtras ? PIPELINE_WGSL_ASSETS['shaders/006'] : '';
   const inlineSsrHelperWgsl = forwardExtras
     ? kernelWgslInlineSsrHelper('s_env_cube')
     : isUnlitOnly
       ? ''
-      : `fn kernel_ssr_linear_depth(d: f32, near: f32, far: f32, is_ortho: bool) -> f32 {
-  if (is_ortho) {
-    return far - d * (far - near);
-  }
-  let near_over_far = select(0.0, near / far, far > near && far < 1.0e20);
-  return near / max(d + (1.0 - d) * near_over_far, 1e-7);
-}`;
+      : PIPELINE_WGSL_ASSETS['shaders/007'];
   const opaqueFogExpr = unfoggedOpaque
     ? 'true'
     : `((u_view.view_flags.x & ${KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG}u) != 0u)`;
@@ -909,6 +926,9 @@ function standardPbrShader(
   forwardExtras = rawCustom?.forwardExtras !== false,
 ): string {
   const custom = packCustomSurfaceOptions(rawCustom);
+  const writesFragDepth = custom?.fsWritesFragDepth === true;
+  const skipDiscard = noDiscard || (custom?.opaqueNoDiscard === true && !writesFragDepth);
+  const skipTransparentAerial = skipDiscard || custom?.noTransparentAerial === true;
   const pointShadow = custom?.pointShadow !== false;
   const ltcManualBilinear = custom?.ltcManualBilinear === true;
   const unfoggedOpaque = custom?.unfoggedOpaque === true;
@@ -951,116 +971,48 @@ function standardPbrShader(
   const namedVsWgsl =
     vsName === 'vs_main' ? vsWgsl : vsWgsl.replace('fn vs_main(', `fn ${vsName}(`);
   const forwardScreenSetupWgsl = buildStandardPbrForwardScreenSetupWgsl(forwardScreenMode);
-  return /* wgsl */ `
-const PI: f32 = 3.14159265359;
-
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${bindings}
-@group(2) @binding(5) var t_env_cube: texture_cube<f32>;
-@group(2) @binding(6) var s_env_cube: sampler;
-@group(2) @binding(7) var t_scene_backdrop: texture_2d<f32>;
-@group(2) @binding(16) var<storage, read> s_cluster_data: array<u32>;${forwardExtrasBindings}
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-${helpers}${namedVsWgsl}
-
-${iblCompPreamble}${pbrPreamble}${inlineSsrHelperWgsl}${kernelWgslApplyFog('u_view', 'apply_view_fog', true)}
-${noDiscard ? '' : kernelWgslApplyTransparentAerial('u_view', 'apply_transparent_aerial')}
-
-${kernelWgslTransformUv('u_mat', 'transform_mat_uv')}
-${KERNEL_SAMPLE_MATERIAL_BIASED_WGSL}
-
-${KERNEL_WGSL_PERTURB_NORMAL_ARB}
-${KERNEL_WGSL_DIRECT_OUTPUT_ENCODE}
-
-${KERNEL_WGSL_HDR_GUARD}
-
-${noDiscard ? '' : KERNEL_WGSL_ALPHA_HASH}
-
-${KERNEL_WGSL_SPECULAR_AA}
-
-${KERNEL_MATERIAL_CLIP_HELPER}
-
-${noDiscard ? '' : KERNEL_WGSL_LOD_COVERAGE}
-
-${KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES}
-
-@fragment
-fn ${fsName}(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-  let mat_uv = transform_mat_uv(in.uv);
-  let dpos_dx = dpdx(in.world_pos);
-  let dpos_dy = dpdy(in.world_pos);
-  let duv_dx = dpdx(mat_uv);
-  let duv_dy = dpdy(mat_uv);
-  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let flip_y = (mat_flags & 16u) != 0u;
-  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), flip_y);
-  let sample_duv_dx = select(duv_dx, vec2<f32>(duv_dx.x, -duv_dx.y), flip_y);
-  let sample_duv_dy = select(duv_dy, vec2<f32>(duv_dy.x, -duv_dy.y), flip_y);
-  let surface_mip_bias = clamp(bitcast<f32>(u_view.view_flags.z), -16.0, 15.99);
-  let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, surface_mip_bias);
-  let n_sample_raw = sample_material_tex_biased(t_normal, s_albedo, sample_uv, surface_mip_bias).xyz;
-  let mr_tex = sample_material_tex_biased(t_metallic_roughness, s_albedo, sample_uv, surface_mip_bias);
-  let occ_tex_raw = sample_material_tex_biased(t_occlusion, s_albedo, sample_uv, surface_mip_bias);
-  let occ_tex = select(occ_tex_raw.r, 1.0, (mat_flags & 32768u) != 0u);
-  let alpha_ch = (mat_flags >> 16u) & 3u;
-  let ind_alpha = select(
-    select(occ_tex_raw.r, occ_tex_raw.g, alpha_ch == 1u),
-    select(occ_tex_raw.b, occ_tex_raw.a, alpha_ch == 3u),
-    alpha_ch >= 2u,
-  );
-  let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
-  let emissive_tex = sample_material_tex_biased(t_emissive, s_albedo, sample_uv, surface_mip_bias).rgb;
-  let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
-  let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  var alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
-  var alpha_cutoff = u_mat.pbr_params.z;
-  let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
-  let flat_cross = cross(dpos_dy, dpos_dx);
-  let flat_len = length(flat_cross);
-  let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let in_n_len2 = dot(in.world_n, in.world_n);
-  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
-  let raw_n = select(safe_in_n, flat_n, use_flat);
-  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
-  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
-  var n = geom_n;
-  let _bump_h0 = textureSampleGrad(t_normal, s_albedo, sample_uv, sample_duv_dx, sample_duv_dy).r;
-  let _bump_hx = textureSampleGrad(t_normal, s_albedo, sample_uv + sample_duv_dx, sample_duv_dx, sample_duv_dy).r;
-  let _bump_hy = textureSampleGrad(t_normal, s_albedo, sample_uv + sample_duv_dy, sample_duv_dx, sample_duv_dy).r;
-  let _bump_n = perturbBumpNormal(in.world_pos, geom_n, u_mat.physical2.w * vec2<f32>(_bump_hx - _bump_h0, _bump_hy - _bump_h0), select(-1.0, 1.0, eff_front));
-  if ((mat_flags & 4u) != 0u) {
-    n = decode_tangent_normal(n_sample_raw, u_mat.normal_extra.xy, geom_n, in.world_t, in.world_b, dpos_dx, dpos_dy, sample_duv_dx, sample_duv_dy, eff_front);
-  } else if ((mat_flags & 16384u) != 0u) {
-    n = _bump_n;
-  }
-  // UE 5.8.1 BasePassPixelShader.usf (GeometricSpecularAA) & forgeax_pbr::specular_aa:
-  // specular AA uses geometric normal spread with half weight from @forgeax/engine-shader,
-  // zeroed on flat-shaded faces where screen-space derivatives across triangles are discontinuous.
-  let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
-  var roughness = clamp(specularAntiAliasedRoughness(max(u_mat.pbr_params.x * mr_tex.g, 0.045), normal_spread), 0.045, 1.0);
-  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  var specular_intensity = max(u_mat.physical2.z, 0.0);
-  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
-  if ((u_view.view_flags.x & 1024u) != 0u) {
-    // UE Default Lit GBuffer A-D quantization (10-bit normal + 8-bit base/roughness/metallic/AO).
-    let qn_u = round(clamp(n * 0.5 + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0);
-    n = normalize(qn_u * (2.0 / 1023.0) - vec3<f32>(1.0));
-    base = round(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0) * (1.0 / 255.0);
-    roughness = max(round(roughness * 255.0) * (1.0 / 255.0), 0.045);
-    metallic = round(metallic * 255.0) * (1.0 / 255.0);
-    ao = round(ao * 255.0) * (1.0 / 255.0);
-  }
-  var emissive = u_mat.emissive_occ.rgb * emissive_tex;${surfaceHook}${standardPbrFragmentAlphaWgsl(noDiscard)}
-  let is_premul = (mat_flags & 1024u) != 0u;
-  let is_additive = (mat_flags & 8192u) != 0u;
-  let skip_fog = (mat_flags & 64u) != 0u;${
-    isUnlitOnly
-      ? buildStandardPbrUnlitTailWgsl(noDiscard, unfoggedOpaque)
-      : `
+  return PIPELINE_WGSL_ASSETS['shaders/044']
+    .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+    .replaceAll('__FX_TPL_1__', String(bindings))
+    .replaceAll('__FX_TPL_2__', String(forwardExtrasBindings))
+    .replaceAll('__FX_TPL_3__', String(helpers))
+    .replaceAll('__FX_TPL_4__', String(namedVsWgsl))
+    .replaceAll('__FX_TPL_5__', String(iblCompPreamble))
+    .replaceAll('__FX_TPL_6__', String(pbrPreamble))
+    .replaceAll('__FX_TPL_7__', String(inlineSsrHelperWgsl))
+    .replaceAll('__FX_TPL_8__', String(kernelWgslApplyFog('u_view', 'apply_view_fog', true)))
+    .replaceAll(
+      '__FX_TPL_9__',
+      String(
+        skipTransparentAerial
+          ? ''
+          : kernelWgslApplyTransparentAerial('u_view', 'apply_transparent_aerial'),
+      ),
+    )
+    .replaceAll('__FX_TPL_10__', String(kernelWgslTransformUv('u_mat', 'transform_mat_uv')))
+    .replaceAll('__FX_TPL_11__', String(KERNEL_SAMPLE_MATERIAL_BIASED_WGSL))
+    .replaceAll('__FX_TPL_12__', String(KERNEL_WGSL_PERTURB_NORMAL_ARB))
+    .replaceAll('__FX_TPL_13__', String(KERNEL_WGSL_DIRECT_OUTPUT_ENCODE))
+    .replaceAll('__FX_TPL_14__', String(KERNEL_WGSL_HDR_GUARD))
+    .replaceAll('__FX_TPL_15__', String(skipDiscard ? '' : KERNEL_WGSL_ALPHA_HASH))
+    .replaceAll('__FX_TPL_16__', String(KERNEL_WGSL_SPECULAR_AA))
+    .replaceAll('__FX_TPL_17__', String(KERNEL_MATERIAL_CLIP_HELPER))
+    .replaceAll('__FX_TPL_18__', String(skipDiscard ? '' : KERNEL_WGSL_LOD_COVERAGE))
+    .replaceAll('__FX_TPL_19__', String(KERNEL_WGSL_EVAL_VIEW_LIGHT_PROBES))
+    .replaceAll('__FX_TPL_20__', String(fsName))
+    .replaceAll('__FX_TPL_21__', String(surfaceHook))
+    .replaceAll('__FX_TPL_22__', String(standardPbrFragmentAlphaWgsl(skipDiscard)))
+    .replaceAll(
+      '__FX_TPL_23__',
+      String(
+        isUnlitOnly
+          ? buildStandardPbrUnlitTailWgsl(skipTransparentAerial, unfoggedOpaque)
+          : `
   let is_unlit = ${unlitCond};
-  var lit_raw = base * u_view.camera_pos_exposure.w;
+  let direct_flags = u32(max(u_view.direct_output_params.w, 0.0) + 0.5);
+  let skip_direct_tm = (mat_flags & 262144u) != 0u && u_view.direct_output_params.x >= 0.5 && (direct_flags & 8u) != 0u;
+  let direct_exposure = select(u_view.camera_pos_exposure.w, 1.0, skip_direct_tm);
+  var lit_raw = base * direct_exposure;
   if (!is_unlit) {${forwardScreenSetupWgsl}
 
 ${directLightingWgsl}
@@ -1228,8 +1180,8 @@ ${
   hasFinishHook && custom !== undefined
     ? `  var outgoing_lit = ambient + direct;
 ${custom.fsFinishLightingWgsl}
-  lit_raw = (outgoing_lit + sheen_direct + sheen_indirect + emissive_out) * u_view.camera_pos_exposure.w;`
-    : `  lit_raw = (ambient + sheen_indirect + direct + emissive_out) * u_view.camera_pos_exposure.w;`
+  lit_raw = (outgoing_lit + sheen_direct + sheen_indirect + emissive_out) * direct_exposure;`
+    : `  lit_raw = (ambient + sheen_indirect + direct + emissive_out) * direct_exposure;`
 }
   if (transmission > 0.0) {
     let trans_eff = clamp(transmission * u_mat.transmission0.z, 0.0, 1.0);
@@ -1273,7 +1225,7 @@ ${custom.fsFinishLightingWgsl}
   }
   }
 ${
-  noDiscard
+  skipTransparentAerial
     ? '  let lit_air = lit_raw;'
     : `  var lit_air = lit_raw;
   if (is_transparent) {
@@ -1286,13 +1238,21 @@ ${
     hdr = apply_view_fog(lit_air, in.world_pos, is_additive);
   }
   let lit_safe = select(kernel_sanitize_hdr(hdr), kernel_sanitize_signed_hdr(hdr), is_unlit);
-  let direct_out = kernel_encode_direct_output_rgba(lit_safe, alpha, u_view.direct_output_params, in.pos.xy);
-  let direct_premul = u_view.direct_output_params.x >= 0.5 && (u32(max(u_view.direct_output_params.w, 0.0) + 0.5) & 4u) != 0u;
+  let direct_premul_mask = select(direct_flags, direct_flags & ~4u, is_transparent && !is_premul);
+  let eff_direct_params = vec4<f32>(
+    select(u_view.direct_output_params.x, 1.0, skip_direct_tm),
+    u_view.direct_output_params.y,
+    u_view.direct_output_params.z,
+    f32(direct_premul_mask),
+  );
+  let direct_out = kernel_encode_direct_output_rgba(lit_safe, alpha, eff_direct_params, in.pos.xy);
+  let direct_premul = u_view.direct_output_params.x >= 0.5 && (direct_premul_mask & 4u) != 0u;
   let lit_out = select(direct_out.rgb, direct_out.rgb * alpha, is_premul && !direct_premul);
   return vec4<f32>(lit_out, direct_out.a);
 }
-`
-  }`;
+`,
+      ),
+    );
 }
 
 export interface Kernel4BglPbrOptions {
@@ -1405,20 +1365,7 @@ export const WGSL_KERNEL_4BGL_PBR_SKINNED_UNFOGGED = buildKernel4BglPbrWgsl({
   unfoggedOpaque: true,
 });
 
-const KERNEL_TEMPORAL_GROUP3_STRUCTS_WGSL = /* wgsl */ `
-struct PrevObjectTemporalGpu {
-  prev_world: mat4x4<f32>,
-  bounds_min: vec4<f32>,
-  bounds_max: vec4<f32>,
-  temporal_meta: vec4<u32>,
-};
-
-struct TemporalViewUniform {
-  curr_vp: mat4x4<f32>,
-  prev_vp: mat4x4<f32>,
-  temporal_projection: vec4<f32>,
-};
-`;
+const KERNEL_TEMPORAL_GROUP3_STRUCTS_WGSL = PIPELINE_WGSL_ASSETS['shaders/008'];
 
 const KERNEL_TEMPORAL_RIGID_VS_EXTRA_WGSL = /* wgsl */ `  let _t_cand = u32(max(obj.params1.w, 0.0) + 0.5);
   let _t_prev_obj = s_prev_objects[_t_cand];
@@ -1431,22 +1378,11 @@ const KERNEL_TEMPORAL_RIGID_VS_EXTRA_WGSL = /* wgsl */ `  let _t_cand = u32(max(
 const KERNEL_TEMPORAL_SKINNED_VS_EXTRA_WGSL = /* wgsl */ `  out.temporal_flags = 0u;
   out.clip_delta = (u_temporal_view.curr_vp - u_temporal_view.prev_vp) * wp;`;
 
-export const WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL_SCENE4BGL = /* wgsl */ `
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${kernelPbrBindings(false)}
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-${buildStandardVertexWgsl(false)}
-${KERNEL_WGSL_LOD_COVERAGE}
-
-@fragment
-fn fs_temporal(in: VsOut) -> @location(0) vec4<f32> {
-  applyLodCoverage(in.pos.xy, bitcast<f32>(in.obj_meta.z));
-  let view_pos = u_view.view_mat * vec4<f32>(in.world_pos, 1.0);
-  let view_depth = max(-view_pos.z, 0.0);
-  return vec4<f32>(0.0, 0.0, log2(1.0 + view_depth), 0.0);
-}
-`;
+export const WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL_SCENE4BGL = PIPELINE_WGSL_ASSETS['shaders/009']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+  .replaceAll('__FX_TPL_1__', String(kernelPbrBindings(false)))
+  .replaceAll('__FX_TPL_2__', String(buildStandardVertexWgsl(false)))
+  .replaceAll('__FX_TPL_3__', String(KERNEL_WGSL_LOD_COVERAGE));
 
 export function downgradeDeferredGbufferTemporalToScene4Bgl(code: string): string {
   return code
@@ -1476,181 +1412,41 @@ export function downgradeDeferredGbufferTemporalToScene4Bgl(code: string): strin
     );
 }
 
-export const WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL = /* wgsl */ `
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${KERNEL_TEMPORAL_GROUP3_STRUCTS_WGSL}
-${kernelPbrBindings(false)}
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-@group(3) @binding(1) var<storage, read> s_prev_objects: array<PrevObjectTemporalGpu>;
-@group(3) @binding(2) var<uniform> u_temporal_view: TemporalViewUniform;
-
-${buildStandardVertexWgsl(false, {
-  skinned: false,
-  extraVec4Count: 0,
-  fsSurfaceWgsl: '',
-  extraVaryings: [
-    { name: 'temporal_flags', type: 'u32', interpolate: 'flat' },
-    { name: 'clip_delta', type: 'vec4<f32>' },
-  ],
-  vsExtraVaryingsWgsl: KERNEL_TEMPORAL_RIGID_VS_EXTRA_WGSL,
-})}
-${KERNEL_WGSL_LOD_COVERAGE}
-${SCENE_TEMPORAL_WGSL}
-
-@fragment
-fn fs_temporal(in: VsOut) -> @location(0) vec4<f32> {
-  applyLodCoverage(in.pos.xy, bitcast<f32>(in.obj_meta.z));
-  let curr_clip_f = u_temporal_view.curr_vp * vec4<f32>(in.world_pos, 1.0);
-  return packSceneTemporalV1WithValidity(
-    curr_clip_f,
-    curr_clip_f - in.clip_delta,
-    u_temporal_view.temporal_projection,
-    f32(in.temporal_flags & 1u),
-    (in.temporal_flags & 2u) == 0u,
-  );
-}
-`;
+export const WGSL_KERNEL_4BGL_SCENE_DATA_TEMPORAL = PIPELINE_WGSL_ASSETS['shaders/010']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+  .replaceAll('__FX_TPL_1__', String(KERNEL_TEMPORAL_GROUP3_STRUCTS_WGSL))
+  .replaceAll('__FX_TPL_2__', String(kernelPbrBindings(false)))
+  .replaceAll(
+    '__FX_TPL_3__',
+    String(
+      buildStandardVertexWgsl(false, {
+        skinned: false,
+        extraVec4Count: 0,
+        fsSurfaceWgsl: '',
+        extraVaryings: [
+          { name: 'temporal_flags', type: 'u32', interpolate: 'flat' },
+          { name: 'clip_delta', type: 'vec4<f32>' },
+        ],
+        vsExtraVaryingsWgsl: KERNEL_TEMPORAL_RIGID_VS_EXTRA_WGSL,
+      }),
+    ),
+  )
+  .replaceAll('__FX_TPL_4__', String(KERNEL_WGSL_LOD_COVERAGE))
+  .replaceAll('__FX_TPL_5__', String(SCENE_TEMPORAL_WGSL));
 
 function gbufferShader(skinned: boolean): string {
-  return /* wgsl */ `
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${kernelPbrBindings(skinned)}
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-${buildStandardVertexWgsl(skinned)}
-
-${kernelWgslTransformUv('u_mat', 'transform_mat_uv')}
-${KERNEL_SAMPLE_MATERIAL_BIASED_WGSL}
-
-${KERNEL_WGSL_PERTURB_NORMAL_ARB}
-${KERNEL_WGSL_DIRECT_OUTPUT_ENCODE}
-
-${KERNEL_WGSL_SPECULAR_AA}
-
-${KERNEL_WGSL_ALPHA_HASH}
-
-${KERNEL_MATERIAL_CLIP_HELPER}
-
-${KERNEL_WGSL_LOD_COVERAGE}
-
-struct GBufferOut {
-  @location(0) normal_out: vec4<f32>,
-  @location(1) diffuse_out: vec4<f32>,
-  @location(2) metal_rough_out: vec4<f32>,
-  @location(3) roughness_out: vec4<f32>,
-};
-
-@fragment
-fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
-  let mat_uv = transform_mat_uv(in.uv);
-  let dpos_dx = dpdx(in.world_pos);
-  let dpos_dy = dpdy(in.world_pos);
-  let duv_dx = dpdx(mat_uv);
-  let duv_dy = dpdy(mat_uv);
-  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let flip_y = (mat_flags & 16u) != 0u;
-  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), flip_y);
-  let sample_duv_dx = select(duv_dx, vec2<f32>(duv_dx.x, -duv_dx.y), flip_y);
-  let sample_duv_dy = select(duv_dy, vec2<f32>(duv_dy.x, -duv_dy.y), flip_y);
-  let surface_mip_bias = clamp(bitcast<f32>(u_view.view_flags.z), -16.0, 15.99);
-  let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, surface_mip_bias);
-  let n_sample_raw = sample_material_tex_biased(t_normal, s_albedo, sample_uv, surface_mip_bias).xyz;
-  let mr_tex = sample_material_tex_biased(t_metallic_roughness, s_albedo, sample_uv, surface_mip_bias);
-  let occ_tex_raw = sample_material_tex_biased(t_occlusion, s_albedo, sample_uv, surface_mip_bias);
-  let occ_tex = select(occ_tex_raw.r, 1.0, (mat_flags & 32768u) != 0u);
-  let alpha_ch = (mat_flags >> 16u) & 3u;
-  let ind_alpha = select(
-    select(occ_tex_raw.r, occ_tex_raw.g, alpha_ch == 1u),
-    select(occ_tex_raw.b, occ_tex_raw.a, alpha_ch == 3u),
-    alpha_ch >= 2u,
-  );
-  let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
-  let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
-  let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  let base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  let alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
-  let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
-  let flat_cross = cross(dpos_dy, dpos_dx);
-  let flat_len = length(flat_cross);
-  let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let in_n_len2 = dot(in.world_n, in.world_n);
-  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
-  let raw_n = select(safe_in_n, flat_n, use_flat);
-  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
-  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
-  var n = geom_n;
-  let _bump_h0 = textureSampleGrad(t_normal, s_albedo, sample_uv, sample_duv_dx, sample_duv_dy).r;
-  let _bump_hx = textureSampleGrad(t_normal, s_albedo, sample_uv + sample_duv_dx, sample_duv_dx, sample_duv_dy).r;
-  let _bump_hy = textureSampleGrad(t_normal, s_albedo, sample_uv + sample_duv_dy, sample_duv_dx, sample_duv_dy).r;
-  let _bump_n = perturbBumpNormal(in.world_pos, geom_n, u_mat.physical2.w * vec2<f32>(_bump_hx - _bump_h0, _bump_hy - _bump_h0), select(-1.0, 1.0, eff_front));
-  if ((mat_flags & 4u) != 0u) {
-    n = decode_tangent_normal(n_sample_raw, u_mat.normal_extra.xy, geom_n, in.world_t, in.world_b, dpos_dx, dpos_dy, sample_duv_dx, sample_duv_dy, eff_front);
-  } else if ((mat_flags & 16384u) != 0u) {
-    n = _bump_n;
-  }
-  let _ah_temporal = select(0.0, 1.0, (u_view.view_flags.x & 512u) != 0u);
-  let _ah_rot = fract(f32(u_view.view_flags.x >> 16u) * 0.61803398875);
-  alphaHashTemporalSample = vec4<f32>(in.pos.xy, _ah_rot, _ah_temporal);
-  let _ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
-  let alpha_hash_t = alphaHashThreshold(in.local_pos, _ah_deriv);
-  // UE 5.8.1 BasePassPixelShader.usf (GeometricSpecularAA) & forgeax_pbr::specular_aa.
-  let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
-  let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
-  let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
-  if (has_cp0 || has_cp1) {
-    let c0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w < 0.0;
-    let c1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w < 0.0;
-    let clipped = select(
-      select(c0 || c1, c0 && c1, u_view.clip_meta.x > 0.5),
-      select(c1, c0, has_cp0),
-      !(has_cp0 && has_cp1),
-    );
-    if (clipped) {
-      discard;
-    }
-  }
-  if (clippedByMaterialPlanes(in.world_pos, false)) {
-    discard;
-  }
-  applyLodCoverage(in.pos.xy, bitcast<f32>(in.obj_meta.z));
-  if ((mat_flags & 2u) != 0u && alpha <= u_mat.pbr_params.z) {
-    discard;
-  }
-  if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
-    discard;
-  }
-  if (!is_front && u_view.clip_meta.z > 0.5 && (has_cp0 || has_cp1)) {
-    let d0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w;
-    let d1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w;
-    let use_cp0 = has_cp0 && (!has_cp1 || d0 <= d1);
-    n = -normalize(select(u_view.clip_plane1.xyz, u_view.clip_plane.xyz, use_cp0));
-  }
-  let roughness = clamp(specularAntiAliasedRoughness(u_mat.pbr_params.x * mr_tex.g, normal_spread), 0.045, 1.0);
-  let metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  let ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
-  let vn_raw = (u_view.view_mat * vec4<f32>(n, 0.0)).xyz;
-  let vn_len = length(vn_raw);
-  let vn = select(vec3<f32>(0.0, 0.0, 1.0), vn_raw / vn_len, vn_len > 1e-6);
-  let n_mode = u32(max(u_view.env_meta.w, 0.0) + 0.5);
-  var n_encoded = vn;
-  if (n_mode == 1u) {
-    n_encoded = vn * 0.5 + vec3<f32>(0.5);
-  } else if (n_mode == 2u) {
-    n_encoded = n;
-  }
-  var out: GBufferOut;
-  out.normal_out = vec4<f32>(n_encoded, 1.0);
-  out.diffuse_out = vec4<f32>(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
-  let q_roughness = round(roughness * 255.0) / 255.0;
-  let gb_ior = max(u_mat.physical0.w, 1.0);
-  let gb_ior_r = (gb_ior - 1.0) / (gb_ior + 1.0);
-  let gb_spec_i = max(u_mat.physical2.z, 0.0);
-  let gb_f0_s = min(gb_ior_r * gb_ior_r, 1.0) * clamp(gb_spec_i, 0.0, 2.0);
-  out.metal_rough_out = vec4<f32>(metallic, q_roughness, ao, clamp(gb_f0_s / 0.16, 0.0, 1.0));
-  out.roughness_out = vec4<f32>(q_roughness, q_roughness, q_roughness, clamp(gb_spec_i, 0.0, 1.0));
-  return out;
-}
-`;
+  return PIPELINE_WGSL_ASSETS['shaders/011']
+    .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+    .replaceAll('__FX_TPL_1__', String(kernelPbrBindings(skinned)))
+    .replaceAll('__FX_TPL_2__', String(buildStandardVertexWgsl(skinned)))
+    .replaceAll('__FX_TPL_3__', String(kernelWgslTransformUv('u_mat', 'transform_mat_uv')))
+    .replaceAll('__FX_TPL_4__', String(KERNEL_SAMPLE_MATERIAL_BIASED_WGSL))
+    .replaceAll('__FX_TPL_5__', String(KERNEL_WGSL_PERTURB_NORMAL_ARB))
+    .replaceAll('__FX_TPL_6__', String(KERNEL_WGSL_DIRECT_OUTPUT_ENCODE))
+    .replaceAll('__FX_TPL_7__', String(KERNEL_WGSL_SPECULAR_AA))
+    .replaceAll('__FX_TPL_8__', String(KERNEL_WGSL_ALPHA_HASH))
+    .replaceAll('__FX_TPL_9__', String(KERNEL_MATERIAL_CLIP_HELPER))
+    .replaceAll('__FX_TPL_10__', String(KERNEL_WGSL_LOD_COVERAGE));
 }
 
 export const WGSL_KERNEL_4BGL_GBUFFER = gbufferShader(false);
@@ -1724,113 +1520,35 @@ export function buildKernel4BglCustomGBufferWgsl(
   } else if ((mat_flags & 16384u) != 0u) {
     n = _bump_n;
   }`;
-  return /* wgsl */ `
-const PI: f32 = 3.14159265359;
-
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${bindings}
-@group(2) @binding(5) var t_env_cube: texture_cube<f32>;
-@group(2) @binding(6) var s_env_cube: sampler;
-@group(2) @binding(7) var t_scene_backdrop: texture_2d<f32>;
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-${helpers}${vsWgsl}
-${kernelWgslTransformUv('u_mat', 'transform_mat_uv')}
-${skipNormal ? '' : `${KERNEL_WGSL_PERTURB_NORMAL_ARB}\n`}${KERNEL_WGSL_SPECULAR_AA}
-${KERNEL_WGSL_ALPHA_HASH}
-${KERNEL_MATERIAL_CLIP_HELPER}
-${skipLodFade ? '' : `${KERNEL_WGSL_LOD_COVERAGE}\n`}
-struct GBufferOut {
-  @location(0) normal_out: vec4<f32>,
-  @location(1) diffuse_out: vec4<f32>,
-  @location(2) metal_rough_out: vec4<f32>,
-  @location(3) roughness_out: vec4<f32>,${writesFragDepth ? '\n  @builtin(frag_depth) depth: f32,' : ''}
-};
-
-@fragment
-fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> GBufferOut {
-  let mat_uv = transform_mat_uv(in.uv);
-  let dpos_dx = dpdx(in.world_pos);
-  let dpos_dy = dpdy(in.world_pos);
-  let duv_dx = dpdx(mat_uv);
-  let duv_dy = dpdy(mat_uv);
-  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-${albedoSampleWgsl}
-${mrSampleWgsl}
-${occSampleWgsl}
-  let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
-  let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  var alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
-  var alpha_cutoff = u_mat.pbr_params.z;
-  let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
-  let flat_cross = cross(dpos_dy, dpos_dx);
-  let flat_len = length(flat_cross);
-  let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let in_n_len2 = dot(in.world_n, in.world_n);
-  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
-  let raw_n = select(safe_in_n, flat_n, use_flat);
-  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
-  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
-  var n = geom_n;${stdNormalWgsl}
-  let _ah_temporal = select(0.0, 1.0, (u_view.view_flags.x & 512u) != 0u);
-  let _ah_rot = fract(f32(u_view.view_flags.x >> 16u) * 0.61803398875);
-  alphaHashTemporalSample = vec4<f32>(in.pos.xy, _ah_rot, _ah_temporal);
-  let _ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
-  let alpha_hash_t = alphaHashThreshold(in.local_pos, _ah_deriv);
-  let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
-  var roughness = clamp(specularAntiAliasedRoughness(u_mat.pbr_params.x * mr_tex.g, normal_spread), 0.045, 1.0);
-  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  var specular_intensity = max(u_mat.physical2.z, 0.0);
-  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
-  var emissive = u_mat.emissive_occ.rgb;${writesFragDepth ? '\n  var frag_depth_out: f32 = in.pos.z;' : ''}
-${options.fsSurfaceWgsl}
-  let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
-  let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
-  if (has_cp0 || has_cp1) {
-    let c0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w < 0.0;
-    let c1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w < 0.0;
-    let clipped = select(
-      select(c0 || c1, c0 && c1, u_view.clip_meta.x > 0.5),
-      select(c1, c0, has_cp0),
-      !(has_cp0 && has_cp1),
-    );
-    if (clipped) {
-      discard;
-    }
-  }
-  if (clippedByMaterialPlanes(in.world_pos, false)) {
-    discard;
-  }${skipLodFade ? '' : '\n  applyLodCoverage(in.pos.xy, bitcast<f32>(in.obj_meta.z));'}
-  if ((mat_flags & 2u) != 0u && alpha <= alpha_cutoff) {
-    discard;
-  }
-  if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
-    discard;
-  }
-  let _unused_emissive_ref = emissive.x * 0.0;
-  let vn_raw = (u_view.view_mat * vec4<f32>(n, 0.0)).xyz;
-  let vn_len = length(vn_raw);
-  let vn = select(vec3<f32>(0.0, 0.0, 1.0), vn_raw / vn_len, vn_len > 1e-6);
-  let n_mode = u32(max(u_view.env_meta.w, 0.0) + 0.5);
-  var n_encoded = vn;
-  if (n_mode == 1u) {
-    n_encoded = vn * 0.5 + vec3<f32>(0.5);
-  } else if (n_mode == 2u) {
-    n_encoded = n;
-  }
-  var out: GBufferOut;
-  out.normal_out = vec4<f32>(n_encoded, 1.0 + _unused_emissive_ref);
-  out.diffuse_out = vec4<f32>(clamp(base, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
-  let q_roughness = round(roughness * 255.0) / 255.0;
-  let gb_ior = max(u_mat.physical0.w, 1.0);
-  let gb_ior_r = (gb_ior - 1.0) / (gb_ior + 1.0);
-  let gb_f0_s = min(gb_ior_r * gb_ior_r, 1.0) * clamp(specular_intensity, 0.0, 2.0);
-  out.metal_rough_out = vec4<f32>(metallic, q_roughness, ao, clamp(gb_f0_s / 0.16, 0.0, 1.0));
-  out.roughness_out = vec4<f32>(q_roughness, q_roughness, q_roughness, clamp(specular_intensity, 0.0, 1.0));${writesFragDepth ? '\n  out.depth = frag_depth_out;' : ''}
-  return out;
-}
-`;
+  return PIPELINE_WGSL_ASSETS['shaders/045']
+    .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+    .replaceAll('__FX_TPL_1__', String(bindings))
+    .replaceAll('__FX_TPL_2__', String(helpers))
+    .replaceAll('__FX_TPL_3__', String(vsWgsl))
+    .replaceAll('__FX_TPL_4__', String(kernelWgslTransformUv('u_mat', 'transform_mat_uv')))
+    .replaceAll('__FX_TPL_5__', String(skipNormal ? '' : `${KERNEL_WGSL_PERTURB_NORMAL_ARB}\n`))
+    .replaceAll('__FX_TPL_6__', String(KERNEL_WGSL_SPECULAR_AA))
+    .replaceAll('__FX_TPL_7__', String(KERNEL_WGSL_ALPHA_HASH))
+    .replaceAll('__FX_TPL_8__', String(KERNEL_MATERIAL_CLIP_HELPER))
+    .replaceAll('__FX_TPL_9__', String(skipLodFade ? '' : `${KERNEL_WGSL_LOD_COVERAGE}\n`))
+    .replaceAll(
+      '__FX_TPL_10__',
+      String(writesFragDepth ? '\n  @builtin(frag_depth) depth: f32,' : ''),
+    )
+    .replaceAll('__FX_TPL_11__', String(albedoSampleWgsl))
+    .replaceAll('__FX_TPL_12__', String(mrSampleWgsl))
+    .replaceAll('__FX_TPL_13__', String(occSampleWgsl))
+    .replaceAll('__FX_TPL_14__', String(stdNormalWgsl))
+    .replaceAll(
+      '__FX_TPL_15__',
+      String(writesFragDepth ? '\n  var frag_depth_out: f32 = in.pos.z;' : ''),
+    )
+    .replaceAll('__FX_TPL_16__', String(options.fsSurfaceWgsl))
+    .replaceAll(
+      '__FX_TPL_17__',
+      String(skipLodFade ? '' : '\n  applyLodCoverage(in.pos.xy, bitcast<f32>(in.obj_meta.z));'),
+    )
+    .replaceAll('__FX_TPL_18__', String(writesFragDepth ? '\n  out.depth = frag_depth_out;' : ''));
 }
 
 /**
@@ -1867,67 +1585,16 @@ export function buildKernel4BglCustomShadowWgsl(
   const shadowBody = options.fsShadowWgsl ?? options.fsSurfaceWgsl;
   const fsBlock =
     options.alphaTest === true
-      ? /* wgsl */ `
-@fragment
-fn fs_shadow(in: VsOut, @builtin(front_facing) is_front: bool) {
-  let mat_uv = transform_mat_uv(in.uv);
-  let dpos_dx = dpdx(in.world_pos);
-  let dpos_dy = dpdy(in.world_pos);
-  let duv_dx = dpdx(mat_uv);
-  let duv_dy = dpdy(mat_uv);
-  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let flip_y = (mat_flags & 16u) != 0u;
-  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), flip_y);
-  let surface_mip_bias = clamp(bitcast<f32>(u_view.view_flags.z), -16.0, 15.99);
-  let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, surface_mip_bias);
-  let n_sample_raw = sample_material_tex_biased(t_normal, s_albedo, sample_uv, surface_mip_bias).xyz;
-  let mr_tex = sample_material_tex_biased(t_metallic_roughness, s_albedo, sample_uv, surface_mip_bias);
-  let occ_tex = sample_material_tex_biased(t_occlusion, s_albedo, sample_uv, surface_mip_bias).r;
-  let emissive_tex = sample_material_tex_biased(t_emissive, s_albedo, sample_uv, surface_mip_bias).rgb;
-  let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
-  let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  var alpha = clamp(tex.a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
-  var alpha_cutoff = u_mat.pbr_params.z;
-  let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
-  let flat_cross = cross(dpos_dy, dpos_dx);
-  let flat_len = length(flat_cross);
-  let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let in_n_len2 = dot(in.world_n, in.world_n);
-  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
-  let raw_n = select(safe_in_n, flat_n, use_flat);
-  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
-  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
-  var n = geom_n;
-  var roughness = clamp(u_mat.pbr_params.x * mr_tex.g, 0.045, 1.0);
-  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  var specular_intensity = max(u_mat.physical2.z, 0.0);
-  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));
-  var emissive = u_mat.emissive_occ.rgb * emissive_tex;
-  let _unused_shadow_refs = vec4<f32>(n.x + roughness + metallic + specular_intensity + ao + emissive.x + n_sample_raw.x + dpos_dx.x + dpos_dy.x + duv_dx.x + duv_dy.x, 0.0, 0.0, 0.0);
-  if (_unused_shadow_refs.w > 1e30) { discard; }
-${shadowBody}
-  if (alpha <= alpha_cutoff) {
-    discard;
-  }
-}`
+      ? PIPELINE_WGSL_ASSETS['shaders/012'].replaceAll('__FX_TPL_0__', String(shadowBody))
       : '';
-  return /* wgsl */ `
-const PI: f32 = 3.14159265359;
-
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${bindings}
-@group(2) @binding(5) var t_env_cube: texture_cube<f32>;
-@group(2) @binding(6) var s_env_cube: sampler;
-@group(2) @binding(7) var t_scene_backdrop: texture_2d<f32>;
-@group(2) @binding(16) var<storage, read> s_cluster_data: array<u32>;
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-${helpers}${vsWgsl}
-${kernelWgslTransformUv('u_mat', 'transform_mat_uv')}
-${KERNEL_SAMPLE_MATERIAL_BIASED_WGSL}
-${fsBlock}
-`;
+  return PIPELINE_WGSL_ASSETS['shaders/013']
+    .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+    .replaceAll('__FX_TPL_1__', String(bindings))
+    .replaceAll('__FX_TPL_2__', String(helpers))
+    .replaceAll('__FX_TPL_3__', String(vsWgsl))
+    .replaceAll('__FX_TPL_4__', String(kernelWgslTransformUv('u_mat', 'transform_mat_uv')))
+    .replaceAll('__FX_TPL_5__', String(KERNEL_SAMPLE_MATERIAL_BIASED_WGSL))
+    .replaceAll('__FX_TPL_6__', String(fsBlock));
 }
 
 export interface KernelUniformPbrOptions {
@@ -2017,30 +1684,30 @@ function buildUniformPbrVertexSetup(
 } {
   if (skinned) {
     return {
-      skinBinding: `
-struct SkinUniformTask {
-  joints: array<mat4x4<f32>, 255>,
-  state: vec4<u32>,
-};
-@group(0) @binding(11) var<uniform> u_skin: SkinUniformTask;
-
-fn fb_load_bone(idx: u32) -> mat4x4<f32> {
-  return u_skin.joints[min(idx, 254u)];
-}`,
-      skinInputs: `
-  @location(4) joints: vec4<f32>,
-  @location(5) weights: vec4<f32>,`,
+      skinBinding: PIPELINE_WGSL_ASSETS['shaders/014'],
+      skinInputs: PIPELINE_WGSL_ASSETS['shaders/015'],
       skinTransform: `  var model_mat = u_draw.world;
   let joint_count = min(u_skin.state.x, 255u);
   if (joint_count > 0u) {
     let wsum = weights.x + weights.y + weights.z + weights.w;
     if (wsum > 1e-5) {
       let max_j = joint_count - 1u;
-      let blended =
+      var blended =
         fb_load_bone(min(u32(max(joints.x, 0.0) + 0.5), max_j)) * weights.x +
         fb_load_bone(min(u32(max(joints.y, 0.0) + 0.5), max_j)) * weights.y +
         fb_load_bone(min(u32(max(joints.z, 0.0) + 0.5), max_j)) * weights.z +
         fb_load_bone(min(u32(max(joints.w, 0.0) + 0.5), max_j)) * weights.w;
+${skinDualQuaternionWgsl(
+  [
+    'fb_load_bone(min(u32(max(joints.x, 0.0) + 0.5), max_j))',
+    'fb_load_bone(min(u32(max(joints.y, 0.0) + 0.5), max_j))',
+    'fb_load_bone(min(u32(max(joints.z, 0.0) + 0.5), max_j))',
+    'fb_load_bone(min(u32(max(joints.w, 0.0) + 0.5), max_j))',
+  ],
+  'weights',
+  (matrix) => `blended = ${matrix};`,
+  '      ',
+)}
       if (u_draw.uv_xform1.w > 0.5 || u_skin.state.y != 0u) {
         model_mat = u_draw.world * blended;
       } else {
@@ -2052,13 +1719,8 @@ fn fb_load_bone(idx: u32) -> mat4x4<f32> {
   }
   if (instanced) {
     return {
-      skinBinding: `
-struct FallbackInstancePage {
-  worlds: array<mat4x4<f32>, 128>,
-};
-@group(0) @binding(11) var<uniform> u_page: FallbackInstancePage;`,
-      skinInputs: `
-  @builtin(instance_index) inst: u32,`,
+      skinBinding: PIPELINE_WGSL_ASSETS['shaders/016'],
+      skinInputs: PIPELINE_WGSL_ASSETS['shaders/017'],
       skinTransform: `  let model_mat = u_page.worlds[min(inst, 127u)];`,
     };
   }
@@ -2147,406 +1809,47 @@ export function buildKernelUniformPbrWgsl(options: KernelUniformPbrOptions = {})
   const extOpaqueFogExpr = unfoggedOpaque
     ? '!is_transparent'
     : `(((fb_filter_flags & ${KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG}u) != 0u || (fb_extra_flags & 1u) != 0u) && !is_transparent)`;
-  return /* wgsl */ `
-const PI: f32 = 3.14159265359;
-struct DrawUniform {
-  world: mat4x4<f32>,
-  albedo: vec4<f32>,
-  emissive_occ: vec4<f32>,
-  pbr_params: vec4<f32>,
-  normal_extra: vec4<f32>,
-  uv_xform0: vec4<f32>,
-  uv_xform1: vec4<f32>,
-  light_meta: vec4<u32>,
-};
-struct FallbackLight {
-  position_range: vec4<f32>,
-  direction_intensity: vec4<f32>,
-  color_outer_cos: vec4<f32>,
-  meta_inner_decay: vec4<f32>,
-};
-struct FallbackSceneUniform {
-  view_proj: mat4x4<f32>,
-  camera_pos_exposure: vec4<f32>,
-  sky_color_intensity: vec4<f32>,
-  ground_color_light_count: vec4<f32>,
-  fog_params0: vec4<f32>,
-  fog_params1: vec4<f32>,
-  fog_params2: vec4<f32>,
-  clip_plane: vec4<f32>,
-  cascade_vp: array<mat4x4<f32>, 4>,
-  cascade_atlas_rect: array<vec4<f32>, 4>,
-  cascade_splits: vec4<f32>,
-  // x = texelX, y = texelY, z = depthBias, w = normalBias
-  shadow_meta: vec4<f32>,
-  // x = cascadeCount (0..4), y = shadowIntensity, z = filterProfile | flags, w = hasContactMask (0|1)
-  shadow_params: vec4<f32>,
-  lights: array<FallbackLight, 32>,
-  light_channels: array<vec4<u32>, 32>,
-  atmo_aerial: array<vec4<f32>, 7>,
-  view_mat: mat4x4<f32>,
-  cluster_grid: vec4<u32>,
-  cluster_near_far_log_vp: vec4<f32>,
-  cluster_tex_meta: vec4<u32>,
-  direct_output_params: vec4<f32>,
-  ssr_prev_view_proj: mat4x4<f32>,
-  ssr_params: vec4<f32>,
-  ssr_proj_meta: vec4<f32>,
-  // x = tan(sunAngularRadius), y = maxPenumbraTexels, z = extraFlags (bit0 extOpaqueFog, bit1 solarTrans), w = surfaceMipBias
-  shadow_pcss_params: vec4<f32>,
-};
-${KERNEL_PLANAR_REFLECTION_STRUCT_WGSL}
-@group(0) @binding(0) var<uniform> u_draw: DrawUniform;
-@group(0) @binding(1) var t_albedo: texture_2d<f32>;
-@group(0) @binding(2) var s_albedo: sampler;
-@group(0) @binding(3) var<uniform> u_scene: FallbackSceneUniform;
-@group(0) @binding(4) var t_normal: texture_2d<f32>;
-@group(0) @binding(5) var t_metallic_roughness: texture_2d<f32>;
-@group(0) @binding(6) var t_emissive: texture_2d<f32>;
-@group(0) @binding(7) var t_occlusion: texture_2d<f32>;
-@group(0) @binding(8) var t_shadow_csm: texture_depth_2d_array;
-@group(0) @binding(9) var s_shadow: sampler_comparison;
-@group(0) @binding(10) var t_contact_mask: texture_2d<f32>;${vsSetup.skinBinding}
-@group(0) @binding(12) var t_env_cube: texture_cube<f32>;
-@group(0) @binding(13) var t_cluster_data: texture_2d<u32>;${opt.hzbBinding}
-@group(0) @binding(15) var t_ssao_mask: texture_2d<f32>;
-@group(0) @binding(22) var t_shadow_spot: texture_depth_2d_array;${opt.ltcBindings}${opt.planarBindings}${opt.ssrHistoryBinding}
-
-struct VsOut {
-  @invariant @builtin(position) pos: vec4<f32>,
-  @location(0) world_pos: vec3<f32>,
-  @location(1) world_n: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-  @location(3) world_t: vec4<f32>,
-  @location(4) v_color: vec4<f32>,
-  @location(5) world_b: vec3<f32>,
-};
-
-@vertex
-fn vs_main(
-  @location(0) pos: vec3<f32>,
-  @location(1) normal: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-  @location(3) tangent: vec4<f32>,${vsSetup.skinInputs}
-) -> VsOut {
-${vsSetup.skinTransform}
-  let wp = model_mat * vec4<f32>(pos, 1.0);
-  var o: VsOut;
-  o.pos = u_scene.view_proj * wp;
-  o.world_pos = wp.xyz;
-  let c0 = model_mat[0].xyz;
-  let c1 = model_mat[1].xyz;
-  let c2 = model_mat[2].xyz;
-  let det_sign = select(1.0, -1.0, dot(c0, cross(c1, c2)) < 0.0);
-  let wn = (cross(c1, c2) * normal.x + cross(c2, c0) * normal.y + cross(c0, c1) * normal.z) * det_sign;
-  let n_len = length(wn);
-  o.world_n = select(vec3<f32>(0.0, 0.0, 0.0), wn / n_len, n_len > 1e-6);
-  o.uv = uv;
-  let has_vcolor = tangent.w > 1.5;
-  let v_alpha = select(1.0, select(1.0, clamp(tangent.w - 3.0, 0.0, 1.0), tangent.w >= 2.5), has_vcolor);
-  o.v_color = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), vec4<f32>(tangent.xyz, v_alpha), has_vcolor);
-  let has_tangent = !has_vcolor && abs(tangent.w) > 0.5;
-  if (has_tangent) {
-    let wt = (model_mat * vec4<f32>(tangent.xyz, 0.0)).xyz;
-    let t_len = length(wt);
-    let t_norm = select(vec3<f32>(1.0, 0.0, 0.0), wt / t_len, t_len > 1e-6);
-    o.world_t = vec4<f32>(t_norm, tangent.w * det_sign);
-    o.world_b = cross(o.world_n, t_norm) * (tangent.w * det_sign);
-  } else {
-    o.world_t = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-    o.world_b = vec3<f32>(0.0, 0.0, 0.0);
-  }
-  return o;
-}
-
-${kernelWgslTransformUv('u_draw', 'fb_transform_uv')}
-${KERNEL_SAMPLE_MATERIAL_BIASED_WGSL}
-
-${KERNEL_WGSL_PERTURB_NORMAL_ARB}
-${KERNEL_WGSL_DIRECT_OUTPUT_ENCODE}
-
-${KERNEL_WGSL_HDR_GUARD}
-
-${kernelWgslApplyFog('u_scene', 'fb_apply_fog')}
-${kernelWgslApplyTransparentAerial('u_scene', 'fb_apply_transparent_aerial')}
-${kernelSolarTransmittanceWgsl('u_scene', 'fb_eval_solar_transmittance')}
-
-${KERNEL_WGSL_IBL_ENERGY_COMP}
-
-${KERNEL_WGSL_PBR_BRDF}
-${opt.ltcHelper}
-${opt.planarHelper}
-${fsSetup.helperWgsl}
-fn fb_load_cluster_texel(texel: u32) -> vec4<u32> {
-  let width = max(textureDimensions(t_cluster_data).x, 1u);
-  return textureLoad(t_cluster_data, vec2<i32>(i32(texel % width), i32(texel / width)), 0);
-}
-
-fn fb_load_cluster_word(word: u32) -> u32 {
-  return fb_load_cluster_texel(word >> 2u)[word & 3u];
-}
-
-fn fb_load_cluster_light(index: u32) -> FallbackLight {
-  let first = index * 5u;
-  return FallbackLight(
-    bitcast<vec4<f32>>(fb_load_cluster_texel(first)),
-    bitcast<vec4<f32>>(fb_load_cluster_texel(first + 1u)),
-    bitcast<vec4<f32>>(fb_load_cluster_texel(first + 2u)),
-    bitcast<vec4<f32>>(fb_load_cluster_texel(first + 3u)),
-  );
-}
-
-fn fb_load_cluster_light_meta(index: u32) -> vec4<u32> {
-  return fb_load_cluster_texel(index * 5u + 4u);
-}
-
-fn fb_cluster_cell_range(pixel: vec2<f32>, world_pos: vec3<f32>) -> vec2<u32> {
-  let _unused_pixel = pixel;
-  let gx = u_scene.cluster_grid.x;
-  let gy = u_scene.cluster_grid.y;
-  let gz = u_scene.cluster_grid.z;
-  let near_z = u_scene.cluster_near_far_log_vp.x;
-  let log_far = u_scene.cluster_near_far_log_vp.z;
-  let clip = u_scene.view_proj * vec4<f32>(world_pos, 1.0);
-  let inv_w = 1.0 / max(abs(clip.w), 1e-6);
-  let ndc_x = clamp(clip.x * inv_w, -1.0, 1.0);
-  let ndc_y = clamp(clip.y * inv_w, -1.0, 1.0);
-  let view_z = (u_scene.view_mat * vec4<f32>(world_pos, 1.0)).z;
-  let cx = clamp(u32(max(floor((ndc_x * 0.5 + 0.5) * f32(gx)), 0.0)), 0u, gx - 1u);
-  let cy = clamp(u32(max(floor((ndc_y * 0.5 + 0.5) * f32(gy)), 0.0)), 0u, gy - 1u);
-  var cz: u32 = 0u;
-  if (view_z < -near_z && log_far > 0.0) {
-    let raw_slice = floor(log(-view_z / near_z) / log_far * f32(gz));
-    cz = min(u32(max(raw_slice, 0.0)), gz - 1u);
-  }
-  let cell = cz * gy * gx + cy * gx + cx;
-  let grid_base = u_scene.cluster_tex_meta.x + cell * 2u;
-  return vec2<u32>(fb_load_cluster_word(grid_base), fb_load_cluster_word(grid_base + 1u));
-}
-
-${kernelUniformFallbackReverseZShadowWgsl()}
-
-${opt.ssrHelper}
-@fragment
-fn ${fsSetup.fsName}(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-  let mat_uv = fb_transform_uv(in.uv);
-  let dpos_dx = dpdx(in.world_pos);
-  let dpos_dy = dpdy(in.world_pos);
-  let duv_dx = dpdx(mat_uv);
-  let duv_dy = dpdy(mat_uv);
-  if (dot(u_scene.clip_plane.xyz, u_scene.clip_plane.xyz) > 0.0 &&
-      dot(in.world_pos, u_scene.clip_plane.xyz) + u_scene.clip_plane.w < 0.0) {
-    discard;
-  }
-  let mat_flags = u32(max(u_draw.pbr_params.w, 0.0) + 0.5);
-  let flip_y = (mat_flags & 16u) != 0u;
-  let sample_uv = select(mat_uv, vec2<f32>(mat_uv.x, 1.0 - mat_uv.y), flip_y);
-  let sample_duv_dx = select(duv_dx, vec2<f32>(duv_dx.x, -duv_dx.y), flip_y);
-  let sample_duv_dy = select(duv_dy, vec2<f32>(duv_dy.x, -duv_dy.y), flip_y);
-  let surface_mip_bias = clamp(u_scene.shadow_pcss_params.w, -16.0, 15.99);
-  let tex = sample_material_tex_biased(t_albedo, s_albedo, sample_uv, surface_mip_bias);
-  let n_sample_raw = sample_material_tex_biased(t_normal, s_albedo, sample_uv, surface_mip_bias).xyz;
-  let mr_tex = sample_material_tex_biased(t_metallic_roughness, s_albedo, sample_uv, surface_mip_bias);
-  let emissive_tex = sample_material_tex_biased(t_emissive, s_albedo, sample_uv, surface_mip_bias).rgb;
-  let occ_tex_raw = sample_material_tex_biased(t_occlusion, s_albedo, sample_uv, surface_mip_bias);
-  let occ_tex = select(occ_tex_raw.r, 1.0, (mat_flags & 32768u) != 0u);
-  let alpha_ch = (mat_flags >> 16u) & 3u;
-  let ind_alpha = select(
-    select(occ_tex_raw.r, occ_tex_raw.g, alpha_ch == 1u),
-    select(occ_tex_raw.b, occ_tex_raw.a, alpha_ch == 3u),
-    alpha_ch >= 2u,
-  );
-  let eff_tex_a = select(tex.a, tex.a * ind_alpha, (mat_flags & 32768u) != 0u);
-  let v_col = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
-  var base = tex.rgb * u_draw.albedo.rgb * v_col.rgb;
-  let alpha = clamp(eff_tex_a * u_draw.albedo.a * v_col.a, 0.0, 1.0);
-  if ((mat_flags & 2u) != 0u && alpha <= u_draw.pbr_params.z) {
-    discard;
-  }
-  let is_transparent = (mat_flags & 1u) != 0u;
-  let is_premul = (mat_flags & 1024u) != 0u;
-  let is_additive = (mat_flags & 8192u) != 0u;
-  let skip_fog = (mat_flags & 64u) != 0u;
-  let is_unlit = (mat_flags & 8u) != 0u;
-  let fb_filter_flags = u32(max(u_scene.shadow_params.z, 0.0) + 0.5);
-  let fb_extra_flags = u32(max(u_scene.shadow_pcss_params.z, 0.0) + 0.5);
-  let external_opaque_fog = ${extOpaqueFogExpr};
-  var lit_raw = base * u_scene.camera_pos_exposure.w;
-  if (!is_unlit) {
-
-  let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
-  let flat_cross = cross(dpos_dy, dpos_dx);
-  let flat_len = length(flat_cross);
-  let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let in_n_len2 = dot(in.world_n, in.world_n);
-  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
-  let raw_n = select(safe_in_n, flat_n, use_flat);
-  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
-  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
-  var n = geom_n;
-  if ((mat_flags & 4u) != 0u) {
-    n = decode_tangent_normal(n_sample_raw, u_draw.normal_extra.xy, geom_n, in.world_t, in.world_b, dpos_dx, dpos_dy, sample_duv_dx, sample_duv_dy, eff_front);
-  }
-
-  var roughness = clamp(u_draw.pbr_params.x * mr_tex.g, 0.045, 1.0);
-  let metallic = clamp(u_draw.pbr_params.y * mr_tex.b, 0.0, 1.0);
-${fsSetup.preBrdfDecalWgsl}
-  var ao = mix(1.0, occ_tex, clamp(u_draw.emissive_occ.w, 0.0, 1.0));
-${fsSetup.screenAoWgsl}
-  let emissive = u_draw.emissive_occ.rgb * emissive_tex;
-
-  let v_raw = u_scene.camera_pos_exposure.xyz - in.world_pos;
-  let v_len = length(v_raw);
-  let v_persp = select(vec3<f32>(0.0, 0.0, 1.0), v_raw / v_len, v_len > 1e-5);
-  let vp_row3 = vec3<f32>(u_scene.view_proj[0].w, u_scene.view_proj[1].w, u_scene.view_proj[2].w);
-  let is_ortho = dot(vp_row3, vp_row3) < 1e-8;
-  // Reverse-Z orthographic projection maps near -> 1 and far -> 0, so +row2(view_proj) points toward the camera.
-  let ortho_raw = vec3<f32>(u_scene.view_proj[0].z, u_scene.view_proj[1].z, u_scene.view_proj[2].z);
-  let ortho_len = length(ortho_raw);
-  let v_ortho = select(v_persp, ortho_raw / ortho_len, ortho_len > 1e-8);
-  let v = select(v_persp, v_ortho, is_ortho);
-  let ndotv = max(dot(n, v), 1e-4);
-  let spec_int = f32(u_draw.light_meta.y) * 0.001;
-  let f0_dielectric = vec3<f32>(0.04) * spec_int;
-  let dielectric_f90 = clamp(spec_int, 0.0, 1.0);
-  let spec_f90 = mix(dielectric_f90, 1.0, metallic);
-  let f0 = mix(f0_dielectric, base, metallic);
-
-  let recv_shadow = u_draw.normal_extra.w > 0.5;
-  var fb_dir_shadow = 1.0;
-  if (recv_shadow && u_scene.shadow_params.x > 0.5) {
-    fb_dir_shadow = fb_sample_dir_shadow(in.world_pos, geom_n);
-  }
-${fsSetup.contactVisWgsl}
-
-  var direct = vec3<f32>(0.0);
-  var primary_dir_done = false;
-  let fb_cl_active = u_scene.cluster_grid.x > 0u;
-  var fb_cl_dir_count: u32 = 0u;
-  var fb_cl_range = vec2<u32>(0u, 0u);
-  if (fb_cl_active) {
-    fb_cl_dir_count = u_scene.cluster_grid.w;
-    fb_cl_range = fb_cluster_cell_range(in.pos.xy, in.world_pos);
-  }
-  let light_count = min(u32(max(u_scene.ground_color_light_count.w, 0.0) + 0.5), 32u);
-  let fb_total_iters = select(light_count, fb_cl_dir_count + fb_cl_range.y, fb_cl_active);
-  for (var li = 0u; li < fb_total_iters; li = li + 1u) {
-    var lt: FallbackLight;
-    var lt_channels: u32 = 0xffffffffu;
-    var lt_spot_slot_plus_one: u32 = 0u;
-    var lt_rect_two_sided: u32 = 0u;
-    if (fb_cl_active) {
-      var cl_idx: u32 = 0u;
-      if (li < fb_cl_dir_count) {
-        cl_idx = fb_load_cluster_word(u_scene.cluster_tex_meta.z + li);
-      } else {
-        cl_idx = fb_load_cluster_word(u_scene.cluster_tex_meta.y + fb_cl_range.x + (li - fb_cl_dir_count));
-      }
-      let cl_meta = fb_load_cluster_light_meta(cl_idx);
-      lt_channels = cl_meta.x;
-      lt_spot_slot_plus_one = cl_meta.y;
-      lt_rect_two_sided = cl_meta.z;
-      if ((lt_channels & u_draw.light_meta.x) == 0u) {
-        continue;
-      }
-      lt = fb_load_cluster_light(cl_idx);
-    } else {
-      let row_meta = u_scene.light_channels[li];
-      lt_channels = row_meta.x;
-      lt_spot_slot_plus_one = row_meta.y;
-      lt_rect_two_sided = row_meta.z;
-      if ((lt_channels & u_draw.light_meta.x) == 0u) {
-        continue;
-      }
-      lt = u_scene.lights[li];
-    }
-    let kind = u32(max(lt.meta_inner_decay.x, 0.0) + 0.5);
-    if (kind == 3u) {
-${opt.ltcEval}
-      continue;
-    }
-    var l_dir = vec3<f32>(0.0, 1.0, 0.0);
-    var atten = 1.0;
-    var solar_trans = vec3<f32>(1.0);
-    if (kind == 0u) {
-      let ld_len = length(lt.direction_intensity.xyz);
-      l_dir = select(vec3<f32>(0.0, 1.0, 0.0), -lt.direction_intensity.xyz / ld_len, ld_len > 1e-5);
-      if (!primary_dir_done) {
-        primary_dir_done = true;
-        if (u_scene.shadow_params.x > 0.5 && recv_shadow) {
-          atten = atten * mix(1.0, fb_dir_shadow, clamp(u_scene.shadow_params.y, 0.0, 1.0));
-        }
-        atten = atten * fb_contact_vis;
-        if ((fb_filter_flags & ${KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE}u) != 0u || (fb_extra_flags & 2u) != 0u) {
-          solar_trans = fb_eval_solar_transmittance(in.world_pos, l_dir);
-        }
-      }
-    } else {
-      let to_l = lt.position_range.xyz - in.world_pos;
-      let raw_dist_sq = dot(to_l, to_l);
-      let dist_sq = max(raw_dist_sq, 1e-4);
-      let dist = sqrt(dist_sq);
-      l_dir = to_l / dist;
-      let decay = lt.meta_inner_decay.z;
-      let rng = lt.position_range.w;
-      let inv_rng_sq = select(0.0, 1.0 / (rng * rng), rng > 0.0 && rng < 1e8);
-      atten = evalDistanceAttenuation(raw_dist_sq, inv_rng_sq, decay, 1e-4);
-      if (kind == 2u) {
-        let sd_len = length(lt.direction_intensity.xyz);
-        let spot_dir = select(vec3<f32>(0.0, -1.0, 0.0), lt.direction_intensity.xyz / sd_len, sd_len > 1e-5);
-        let cos_a = dot(-l_dir, spot_dir);
-        let outer_c = lt.color_outer_cos.w;
-        let inner_c = max(lt.meta_inner_decay.y, outer_c + 0.001);
-        atten = atten * smoothstep(outer_c, inner_c, cos_a);
-        let spot_slot_plus_one = lt_spot_slot_plus_one;
-        if (spot_slot_plus_one > 0u && recv_shadow) {
-          let sp_vis = fb_sample_spot_shadow(spot_slot_plus_one - 1u, in.world_pos, geom_n);
-          atten = atten * mix(1.0, sp_vis, clamp(lt.meta_inner_decay.w, 0.0, 1.0));
-        }
-      }
-    }
-    let radiance = lt.color_outer_cos.rgb * lt.direction_intensity.w * atten * solar_trans;
-    direct = direct + eval_pbr_brdf(n, v, l_dir, base, f0, spec_f90, roughness, metallic, ndotv) * radiance;
-  }
-
-  let hemi = mix(u_scene.ground_color_light_count.rgb, u_scene.sky_color_intensity.rgb, n.y * 0.5 + 0.5);
-  let r2 = roughness * roughness;
-  let off_smooth = clamp(1.0 - r2, 0.0, 1.0);
-  let off_lerp = off_smooth * (sqrt(off_smooth) + r2);
-  let r_dir = normalize(mix(n, reflect(-v, n), off_lerp));
-  let sky_i = u_scene.sky_color_intensity.w;
-  var env_rad = u_scene.sky_color_intensity.rgb * sky_i;
-  var env_irr = hemi * sky_i;
-  if (u_scene.fog_params2.y > 0.5) {
-    let max_mip = max(u_scene.fog_params2.z, 0.0);
-    let is_pmrem = u_scene.fog_params2.y > 1.5;
-    let spec_max_mip = select(max_mip, max(max_mip - 1.0, 0.0), is_pmrem);
-    let r_clamped = clamp(roughness, 0.0, 1.0);
-    let spec_mip = clamp(r_clamped * (1.7 - 0.7 * r_clamped) * spec_max_mip, 0.0, spec_max_mip);
-    let ibl_scale = max(u_scene.fog_params2.w, 0.0) * max(u_draw.normal_extra.z, 0.0);
-    env_rad = textureSampleLevel(t_env_cube, s_albedo, r_dir, spec_mip).rgb * ibl_scale;
-    env_irr = textureSampleLevel(t_env_cube, s_albedo, n, max_mip).rgb * ibl_scale;
-  }
-${opt.ssrEval}${opt.planarEval}
-  let ambient = eval_ibl_multiscatter(base, base, f0_dielectric, dielectric_f90, roughness, metallic, ndotv, ao, env_rad, env_irr, 1.0);
-  lit_raw = (ambient + direct + emissive) * u_scene.camera_pos_exposure.w;
-  }
-
-  var lit_air = lit_raw;
-  if (is_transparent) {
-    lit_air = fb_apply_transparent_aerial(lit_raw, in.world_pos, is_additive);
-  }
-  var hdr = lit_air;
-  if (!skip_fog && !external_opaque_fog) {
-    hdr = fb_apply_fog(lit_air, in.world_pos, is_additive);
-  }
-  let lit_safe = select(kernel_sanitize_hdr(hdr), kernel_sanitize_signed_hdr(hdr), is_unlit);
-  let direct_premul = (u32(max(u_scene.direct_output_params.w, 0.0) + 0.5) & 4u) != 0u && u_scene.direct_output_params.x > 0.5;
-  let enc_rgba = kernel_encode_direct_output_rgba(lit_safe, alpha, u_scene.direct_output_params, in.pos.xy);
-  let lit_out = select(enc_rgba.rgb, enc_rgba.rgb * alpha, is_premul && !direct_premul);
-  return vec4<f32>(lit_out, enc_rgba.a);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['shaders/018']
+    .replaceAll('__FX_TPL_0__', String(KERNEL_PLANAR_REFLECTION_STRUCT_WGSL))
+    .replaceAll('__FX_TPL_1__', String(vsSetup.skinBinding))
+    .replaceAll('__FX_TPL_2__', String(opt.hzbBinding))
+    .replaceAll('__FX_TPL_3__', String(opt.ltcBindings))
+    .replaceAll('__FX_TPL_4__', String(opt.planarBindings))
+    .replaceAll('__FX_TPL_5__', String(opt.ssrHistoryBinding))
+    .replaceAll('__FX_TPL_6__', String(vsSetup.skinInputs))
+    .replaceAll('__FX_TPL_7__', String(vsSetup.skinTransform))
+    .replaceAll('__FX_TPL_8__', String(kernelWgslTransformUv('u_draw', 'fb_transform_uv')))
+    .replaceAll('__FX_TPL_9__', String(KERNEL_SAMPLE_MATERIAL_BIASED_WGSL))
+    .replaceAll('__FX_TPL_10__', String(KERNEL_WGSL_PERTURB_NORMAL_ARB))
+    .replaceAll('__FX_TPL_11__', String(KERNEL_WGSL_DIRECT_OUTPUT_ENCODE))
+    .replaceAll('__FX_TPL_12__', String(KERNEL_WGSL_HDR_GUARD))
+    .replaceAll('__FX_TPL_13__', String(KERNEL_WGSL_ALPHA_HASH))
+    .replaceAll('__FX_TPL_14__', String(KERNEL_WGSL_SPECULAR_AA))
+    .replaceAll('__FX_TPL_15__', String(kernelWgslApplyFog('u_scene', 'fb_apply_fog')))
+    .replaceAll(
+      '__FX_TPL_16__',
+      String(kernelWgslApplyTransparentAerial('u_scene', 'fb_apply_transparent_aerial')),
+    )
+    .replaceAll(
+      '__FX_TPL_17__',
+      String(kernelSolarTransmittanceWgsl('u_scene', 'fb_eval_solar_transmittance')),
+    )
+    .replaceAll('__FX_TPL_18__', String(KERNEL_WGSL_IBL_ENERGY_COMP))
+    .replaceAll('__FX_TPL_19__', String(KERNEL_WGSL_PBR_BRDF))
+    .replaceAll('__FX_TPL_20__', String(opt.ltcHelper))
+    .replaceAll('__FX_TPL_21__', String(opt.planarHelper))
+    .replaceAll('__FX_TPL_22__', String(fsSetup.helperWgsl))
+    .replaceAll('__FX_TPL_23__', String(kernelUniformFallbackReverseZShadowWgsl()))
+    .replaceAll('__FX_TPL_24__', String(opt.ssrHelper))
+    .replaceAll('__FX_TPL_25__', String(fsSetup.fsName))
+    .replaceAll('__FX_TPL_26__', String(extOpaqueFogExpr))
+    .replaceAll('__FX_TPL_27__', String(fsSetup.preBrdfDecalWgsl))
+    .replaceAll('__FX_TPL_28__', String(fsSetup.screenAoWgsl))
+    .replaceAll('__FX_TPL_29__', String(fsSetup.contactVisWgsl))
+    .replaceAll('__FX_TPL_30__', String(opt.ltcEval))
+    .replaceAll('__FX_TPL_31__', String(KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE))
+    .replaceAll('__FX_TPL_32__', String(opt.ssrEval))
+    .replaceAll('__FX_TPL_33__', String(opt.planarEval));
 }
 
 export const WGSL_KERNEL_UNIFORM_PBR = buildKernelUniformPbrWgsl({ skinned: false });
@@ -2579,71 +1882,17 @@ export const WGSL_KERNEL_UNIFORM_PBR_UNFOGGED = buildKernelUniformPbrWgsl({
 
 // Canonical #5410 Bloom stages built on @forgeax/engine-shader `bloom-filter.wgsl`
 // (`bloomGaussian` + `bloomAttachmentColor` round-to-nearest-even for `rg11b10ufloat`).
-export const WGSL_KERNEL_BLOOM_EXTRACT_H = /* wgsl */ `
-struct BloomUniform {
-  // x = threshold, y = intensity, z = radius, w = packed (1.0 when target is rg11b10ufloat)
-  params: vec4<f32>,
-};
-@group(0) @binding(0) var t_src: texture_2d<f32>;
-@group(0) @binding(1) var s_src: sampler;
-@group(0) @binding(2) var<uniform> u_bloom: BloomUniform;
-${KERNEL_FULLSCREEN_TRIANGLE}
-${BLOOM_FILTER_WGSL}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let texel = max(textureSampleLevel(t_src, s_src, in.uv, 0.0).rgb, vec3<f32>(0.0));
-  let thresh = u_bloom.params.x;
-  let packed = u_bloom.params.w > 0.5;
-  if (thresh < 0.0) { return vec4<f32>(bloomAttachmentColor(texel, packed), 1.0); }
-  let lum = min(dot(texel, vec3<f32>(0.2126, 0.7152, 0.0722)), 65504.0);
-  let alpha = smoothstep(thresh, thresh + 0.01, lum);
-  return vec4<f32>(bloomAttachmentColor(texel * alpha, packed), 1.0);
-}
-`;
+export const WGSL_KERNEL_BLOOM_EXTRACT_H = PIPELINE_WGSL_ASSETS['shaders/019']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_FULLSCREEN_TRIANGLE))
+  .replaceAll('__FX_TPL_1__', String(BLOOM_FILTER_WGSL));
 
-export const WGSL_KERNEL_BLOOM_BLUR_H = /* wgsl */ `
-struct BloomHorizontalParams {
-  level: f32,
-  pad0: f32,
-  pad1: f32,
-  packed: f32,
-};
-@group(0) @binding(0) var t_src: texture_2d<f32>;
-@group(0) @binding(1) var s_src: sampler;
-@group(0) @binding(2) var<uniform> u_params: BloomHorizontalParams;
-${KERNEL_FULLSCREEN_TRIANGLE}
-${BLOOM_FILTER_WGSL}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let step = vec2<f32>(1.0 / f32(textureDimensions(t_src).x), 0.0);
-  let color = bloomGaussian(t_src, s_src, in.uv, step, u32(u_params.level + 0.5));
-  return vec4<f32>(bloomAttachmentColor(color, u_params.packed > 0.5), 1.0);
-}
-`;
+export const WGSL_KERNEL_BLOOM_BLUR_H = PIPELINE_WGSL_ASSETS['shaders/020']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_FULLSCREEN_TRIANGLE))
+  .replaceAll('__FX_TPL_1__', String(BLOOM_FILTER_WGSL));
 
-export const WGSL_KERNEL_BLOOM_BLUR_V = /* wgsl */ `
-struct BloomVerticalParams {
-  level: f32,
-  weight: f32,
-  coarserWeight: f32,
-  packed: f32,
-};
-@group(0) @binding(0) var t_src: texture_2d<f32>;
-@group(0) @binding(1) var t_coarser: texture_2d<f32>;
-@group(0) @binding(2) var s_src: sampler;
-@group(0) @binding(3) var<uniform> u_params: BloomVerticalParams;
-${KERNEL_FULLSCREEN_TRIANGLE}
-${BLOOM_FILTER_WGSL}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let step = vec2<f32>(0.0, 1.0 / f32(textureDimensions(t_src).y));
-  var color = bloomGaussian(t_src, s_src, in.uv, step, u32(u_params.level + 0.5)) * u_params.weight;
-  if (u_params.coarserWeight > 0.0) {
-    color += textureSampleLevel(t_coarser, s_src, in.uv, 0.0).rgb * u_params.coarserWeight;
-  }
-  return vec4<f32>(bloomAttachmentColor(color, u_params.packed > 0.5), 1.0);
-}
-`;
+export const WGSL_KERNEL_BLOOM_BLUR_V = PIPELINE_WGSL_ASSETS['shaders/021']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_FULLSCREEN_TRIANGLE))
+  .replaceAll('__FX_TPL_1__', String(BLOOM_FILTER_WGSL));
 
 /** Multi-curve Output Transform composed directly from `@forgeax/engine-shader` `standard-output-v2.wgsl`. */
 export const WGSL_KERNEL_TONEMAP_OUTPUT = STANDARD_OUTPUT_V2_WGSL;
@@ -2655,521 +1904,72 @@ export const WGSL_KERNEL_FXAA = kernelFxaaShader(true);
 
 export const WGSL_KERNEL_DEBUG_LINES = kernelDebugLinesShader();
 
-export const WGSL_KERNEL_UI_OVERLAY = /* wgsl */ `
-@group(0) @binding(0) var t_ui: texture_2d<f32>;
-@group(0) @binding(1) var s_ui: sampler;
-${KERNEL_FULLSCREEN_TRIANGLE}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let c = textureSample(t_ui, s_ui, in.uv);
-  let rgb = select(vec3<f32>(0.0), clamp(c.rgb / max(c.a, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0)), c.a > 0.0001);
-  return vec4<f32>(rgb, c.a);
-}
-`;
+export const WGSL_KERNEL_UI_OVERLAY = PIPELINE_WGSL_ASSETS['shaders/022'].replaceAll(
+  '__FX_TPL_0__',
+  String(KERNEL_FULLSCREEN_TRIANGLE),
+);
 
-export const WGSL_KERNEL_UI_OVERLAY_STRAIGHT = /* wgsl */ `
-@group(0) @binding(0) var t_ui: texture_2d<f32>;
-@group(0) @binding(1) var s_ui: sampler;
-${KERNEL_FULLSCREEN_TRIANGLE}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  return textureSample(t_ui, s_ui, in.uv);
-}
-`;
+export const WGSL_KERNEL_UI_OVERLAY_STRAIGHT = PIPELINE_WGSL_ASSETS['shaders/023'].replaceAll(
+  '__FX_TPL_0__',
+  String(KERNEL_FULLSCREEN_TRIANGLE),
+);
 
-export const WGSL_KERNEL_UI_LAYER_OVERLAY = /* wgsl */ `
-struct UiLayerUniform {
-  // (x0, y0, width, height) in normalized [0..1] viewport coordinates (top-left origin).
-  rect_norm: vec4<f32>,
-  // (rect_width_px, rect_height_px, border_radius_px, opacity)
-  params: vec4<f32>,
-};
-@group(0) @binding(0) var t_layer: texture_2d<f32>;
-@group(0) @binding(1) var s_layer: sampler;
-@group(0) @binding(2) var<uniform> u_layer: UiLayerUniform;
-${KERNEL_FULLSCREEN_OUTPUT}
-@vertex
-fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
-  let r = u_layer.rect_norm;
-  var uvs = array<vec2<f32>, 3>(vec2(0.0, 0.0), vec2(2.0, 0.0), vec2(0.0, 2.0));
-  let uv = uvs[idx];
-  let px = r.x + uv.x * r.z;
-  let py = r.y + uv.y * r.w;
-  var o: VsOut;
-  o.pos = vec4<f32>(px * 2.0 - 1.0, 1.0 - py * 2.0, 0.0, 1.0);
-  o.uv = uv;
-  return o;
-}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  if (in.uv.x < 0.0 || in.uv.x > 1.0 || in.uv.y < 0.0 || in.uv.y > 1.0) {
-    discard;
-  }
-  let c = textureSample(t_layer, s_layer, in.uv);
-  var alpha = c.a * u_layer.params.w;
-  let radius = u_layer.params.z;
-  if (radius > 0.0) {
-    let half_size = u_layer.params.xy * 0.5;
-    let p = (in.uv - vec2<f32>(0.5)) * u_layer.params.xy;
-    let r = min(radius, min(half_size.x, half_size.y));
-    let q = abs(p) - (half_size - vec2<f32>(r));
-    let dist = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
-    let mask = clamp(0.5 - dist, 0.0, 1.0);
-    alpha = alpha * mask;
-  }
-  if (alpha <= 0.0001) {
-    discard;
-  }
-  let rgb = select(vec3<f32>(0.0), c.rgb / c.a, c.a > 0.0001);
-  return vec4<f32>(rgb, alpha);
-}
-`;
+export const WGSL_KERNEL_UI_LAYER_OVERLAY = PIPELINE_WGSL_ASSETS['shaders/024'].replaceAll(
+  '__FX_TPL_0__',
+  String(KERNEL_FULLSCREEN_OUTPUT),
+);
 
-export const WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE = /* wgsl */ `
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${KERNEL_STANDARD_MATERIAL_UNIFORM}
-${KERNEL_SCENE_OBJECT}
-@group(0) @binding(0) var<uniform> u_view: ViewUniform;
-@group(1) @binding(0) var<uniform> u_mat: MaterialUniform;
-@group(1) @binding(1) var t_albedo: texture_2d<f32>;
-@group(1) @binding(2) var s_albedo: sampler;
-@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-${KERNEL_MATERIAL_CLIP_HELPER}
-${KERNEL_WGSL_LOD_COVERAGE}
+export const WGSL_KERNEL_4BGL_UNLIT_PRIMITIVE = PIPELINE_WGSL_ASSETS['shaders/025']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+  .replaceAll('__FX_TPL_1__', String(KERNEL_STANDARD_MATERIAL_UNIFORM))
+  .replaceAll('__FX_TPL_2__', String(KERNEL_SCENE_OBJECT))
+  .replaceAll('__FX_TPL_3__', String(KERNEL_MATERIAL_CLIP_HELPER))
+  .replaceAll('__FX_TPL_4__', String(KERNEL_WGSL_LOD_COVERAGE));
 
-struct VsOut {
-  @invariant @builtin(position) pos: vec4<f32>,
-  @location(0) world_pos: vec3<f32>,
-  @location(1) @interpolate(flat) color: vec4<f32>,
-  @location(2) uv: vec2<f32>,
-  @location(3) v_color: vec4<f32>,
-  @location(4) @interpolate(flat) lod_fade: f32,
-};
+export const WGSL_KERNEL_4BGL_NORMAL = PIPELINE_WGSL_ASSETS['shaders/026']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+  .replaceAll('__FX_TPL_1__', String(KERNEL_SCENE_OBJECT));
 
-@vertex
-fn vs_main(
-  @location(0) pos: vec3<f32>,
-  @location(1) normal_or_color: vec3<f32>,
-  @location(2) uv: vec2<f32>,
-  @location(3) tangent: vec4<f32>,
-  @builtin(instance_index) inst: u32,
-) -> VsOut {
-  let obj = s_objects[s_instance_rows[inst]];
-  let wp = obj.world * vec4<f32>(pos, 1.0);
-  var out: VsOut;
-  out.pos = u_view.view_proj * wp;
-  out.world_pos = wp.xyz;
-  let has_vcolor = tangent.w < -0.5;
-  out.v_color = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), vec4<f32>(normal_or_color, tangent.x), has_vcolor);
-  let has_tint = obj.params0.w > 0.0;
-  let tint = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), obj.params0, has_tint);
-  out.color = tint;
-  out.uv = uv;
-  out.lod_fade = obj.params1.x;
-  return out;
-}
+export const WGSL_KERNEL_4BGL_DEPTH = PIPELINE_WGSL_ASSETS['shaders/027']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+  .replaceAll('__FX_TPL_1__', String(KERNEL_SCENE_OBJECT));
 
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
-  let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
-  if (has_cp0 || has_cp1) {
-    let c0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w < 0.0;
-    let c1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w < 0.0;
-    let clipped = select(
-      select(c0 || c1, c0 && c1, u_view.clip_meta.x > 0.5),
-      select(c1, c0, has_cp0),
-      !(has_cp0 && has_cp1),
-    );
-    if (clipped) {
-      discard;
-    }
-  }
-  if (clippedByMaterialPlanes(in.world_pos, false)) {
-    discard;
-  }
-  let mat_uv = vec2<f32>(
-    u_mat.uv_xform0.x * in.uv.x + u_mat.uv_xform0.z * in.uv.y + u_mat.uv_xform1.x,
-    u_mat.uv_xform0.y * in.uv.x + u_mat.uv_xform0.w * in.uv.y + u_mat.uv_xform1.y,
-  );
-  let tex = textureSample(t_albedo, s_albedo, mat_uv);
-  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-  let v_col = select(vec4<f32>(1.0, 1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
-  let rgb = tex.rgb * u_mat.albedo.rgb * in.color.rgb * v_col.rgb * u_view.camera_pos_exposure.w;
-  let alpha = clamp(tex.a * u_mat.albedo.a * in.color.a * v_col.a, 0.0, 1.0);
-  applyLodCoverage(in.pos.xy, in.lod_fade);
-  if ((mat_flags & 2u) != 0u && alpha <= u_mat.pbr_params.z) {
-    discard;
-  }
-  return vec4<f32>(rgb, alpha);
-}
-`;
-
-export const WGSL_KERNEL_4BGL_NORMAL = /* wgsl */ `
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${KERNEL_SCENE_OBJECT}
-@group(0) @binding(0) var<uniform> u_view: ViewUniform;
-@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-struct VsOut {
-  @invariant @builtin(position) pos: vec4<f32>,
-  @location(0) world_pos: vec3<f32>,
-  @location(1) world_n: vec3<f32>,
-};
-
-@vertex
-fn vs_main(
-  @location(0) pos: vec3<f32>,
-  @location(1) normal: vec3<f32>,
-  @builtin(instance_index) inst: u32,
-) -> VsOut {
-  let obj = s_objects[s_instance_rows[inst]];
-  let wp = obj.world * vec4<f32>(pos, 1.0);
-  var out: VsOut;
-  out.pos = u_view.view_proj * wp;
-  out.world_pos = wp.xyz;
-  let wn = (obj.world * vec4<f32>(normal, 0.0)).xyz;
-  let vn = (u_view.view_mat * vec4<f32>(wn, 0.0)).xyz;
-  let n_len = length(vn);
-  out.world_n = select(vec3<f32>(0.0, 0.0, 1.0), vn / n_len, n_len > 1e-6);
-  return out;
-}
-
-@fragment
-fn fs_main(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
-  let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
-  let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
-  if (has_cp0 || has_cp1) {
-    let c0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w < 0.0;
-    let c1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w < 0.0;
-    let clipped = select(
-      select(c0 || c1, c0 && c1, u_view.clip_meta.x > 0.5),
-      select(c1, c0, has_cp0),
-      !(has_cp0 && has_cp1),
-    );
-    if (clipped) {
-      discard;
-    }
-  }
-  let face_sign = select(-1.0, 1.0, is_front);
-  let n = normalize(in.world_n) * face_sign * 0.5 + vec3<f32>(0.5);
-  return vec4<f32>(n, 1.0);
-}
-`;
-
-export const WGSL_KERNEL_4BGL_DEPTH = /* wgsl */ `
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${KERNEL_SCENE_OBJECT}
-@group(0) @binding(0) var<uniform> u_view: ViewUniform;
-@group(2) @binding(0) var<storage, read> s_objects: array<SceneObjectGpu>;
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;
-
-struct VsOut {
-  @invariant @builtin(position) pos: vec4<f32>,
-  @location(0) world_pos: vec3<f32>,
-};
-
-@vertex
-fn vs_main(
-  @location(0) pos: vec3<f32>,
-  @builtin(instance_index) inst: u32,
-) -> VsOut {
-  let obj = s_objects[s_instance_rows[inst]];
-  let wp = obj.world * vec4<f32>(pos, 1.0);
-  var out: VsOut;
-  out.pos = u_view.view_proj * wp;
-  out.world_pos = wp.xyz;
-  return out;
-}
-
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
-  let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
-  if (has_cp0 || has_cp1) {
-    let c0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w < 0.0;
-    let c1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w < 0.0;
-    let clipped = select(
-      select(c0 || c1, c0 && c1, u_view.clip_meta.x > 0.5),
-      select(c1, c0, has_cp0),
-      !(has_cp0 && has_cp1),
-    );
-    if (clipped) {
-      discard;
-    }
-  }
-  let d = clamp(in.pos.z, 0.0, 1.0);
-  return vec4<f32>(d, d, d, 1.0);
-}
-`;
-
-export const WGSL_KERNEL_ENV_BACKGROUND = /* wgsl */ `
-struct BgUniform {
-  params: vec4<f32>,
-  direct_params: vec4<f32>,
-};
-@group(0) @binding(0) var t_bg: texture_2d<f32>;
-@group(0) @binding(1) var s_bg: sampler;
-@group(0) @binding(2) var<uniform> u_bg: BgUniform;
-${KERNEL_FULLSCREEN_TRIANGLE}
-${KERNEL_WGSL_DIRECT_OUTPUT_ENCODE}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let hdr = textureSample(t_bg, s_bg, in.uv).rgb * u_bg.params.x * select(1.0, u_bg.direct_params.z, u_bg.direct_params.x > 0.5);
-  return vec4<f32>(kernel_encode_direct_output_rgba(hdr, 1.0, u_bg.direct_params, in.pos.xy).rgb, 1.0);
-}
-`;
+export const WGSL_KERNEL_ENV_BACKGROUND = PIPELINE_WGSL_ASSETS['shaders/028']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_FULLSCREEN_TRIANGLE))
+  .replaceAll('__FX_TPL_1__', String(KERNEL_WGSL_DIRECT_OUTPUT_ENCODE));
 
 // UE 5.8.1 SkyAtmosphere.usf (GetScreenWorldDir): reconstruct world view ray per pixel from
 // inverse view-projection, apply environment rotation R^T, and sample cubemap with explicit blur LOD.
-export const WGSL_KERNEL_ENV_BACKGROUND_CUBE = /* wgsl */ `
-struct BgCubeUniform {
-  inv_view_proj: mat4x4<f32>,
-  rot_row0: vec4<f32>,
-  rot_row1: vec4<f32>,
-  rot_row2: vec4<f32>,
-  params: vec4<f32>, // [intensity, blur_lod, 0, 0]
-  direct_params: vec4<f32>, // [mode+1, encodeSrgb, whitePointOrExposure, flags]
-};
-@group(0) @binding(0) var t_bg_cube: texture_cube<f32>;
-@group(0) @binding(1) var s_bg: sampler;
-@group(0) @binding(2) var<uniform> u_bg: BgCubeUniform;
-struct VsOut {
-  @builtin(position) pos: vec4<f32>,
-  @location(0) ndc: vec2<f32>,
-};
-@vertex
-fn vs_main(@builtin(vertex_index) idx: u32) -> VsOut {
-  var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-  var o: VsOut;
-  o.pos = vec4<f32>(p[idx], 0.0, 1.0);
-  o.ndc = p[idx];
-  return o;
-}
-${KERNEL_WGSL_HDR_GUARD}
-${KERNEL_WGSL_DIRECT_OUTPUT_ENCODE}
-@fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-  let near_w = u_bg.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
-  let far_w = u_bg.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
-  let raw_dir = far_w.xyz / select(far_w.w, 1e-5, abs(far_w.w) < 1e-5)
-              - near_w.xyz / select(near_w.w, 1e-5, abs(near_w.w) < 1e-5);
-  let dir_len2 = dot(raw_dir, raw_dir);
-  let dir = raw_dir * inverseSqrt(max(dir_len2, 1e-12));
-  let rot_d = vec3<f32>(
-    dot(u_bg.rot_row0.xyz, dir),
-    dot(u_bg.rot_row1.xyz, dir),
-    dot(u_bg.rot_row2.xyz, dir),
-  );
-  let rot_len2 = dot(rot_d, rot_d);
-  let sample_dir = rot_d * inverseSqrt(max(rot_len2, 1e-12));
-  let col = textureSampleLevel(t_bg_cube, s_bg, sample_dir, u_bg.params.y).rgb * u_bg.params.x;
-  let hdr = kernel_sanitize_hdr(col) * select(1.0, u_bg.direct_params.z, u_bg.direct_params.x > 0.5);
-  return vec4<f32>(kernel_encode_direct_output_rgba(hdr, 1.0, u_bg.direct_params, in.pos.xy).rgb, 1.0);
-}
-`;
+export const WGSL_KERNEL_ENV_BACKGROUND_CUBE = PIPELINE_WGSL_ASSETS['shaders/029']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_WGSL_HDR_GUARD))
+  .replaceAll('__FX_TPL_1__', String(KERNEL_WGSL_DIRECT_OUTPUT_ENCODE));
 
-export const KERNEL_SSAO_COS_SIN_TURNS_WGSL = /* wgsl */ `
-fn ssao_cos_sin_turns(turns_in: f32) -> vec2<f32> {
-  // Pure f32 quadrant-reduced polynomial sin/cos from fractional turns in [0, 1).
-  // Avoids cross-backend trig drift (e.g. Lavapipe vs SwiftShader sin/cos) when
-  // snapping sample offsets onto integer depth texels.
-  let t = fract(turns_in);
-  let q4 = t * 4.0;
-  let qf = floor(q4 + 0.5);
-  let qi = i32(qf) & 3;
-  let u = (q4 - qf) * 1.57079633;
-  let u2 = u * u;
-  let s = u * (1.0 + u2 * (-0.16666667 + u2 * (0.008333333 + u2 * (-0.0001984127))));
-  let c = 1.0 + u2 * (-0.5 + u2 * (0.041666668 + u2 * (-0.0013888889 + u2 * 0.000024801587)));
-  if (qi == 0) {
-    return vec2<f32>(c, s);
-  }
-  if (qi == 1) {
-    return vec2<f32>(-s, c);
-  }
-  if (qi == 2) {
-    return vec2<f32>(-c, -s);
-  }
-  return vec2<f32>(s, -c);
-}
-`;
+export const KERNEL_SSAO_COS_SIN_TURNS_WGSL = PIPELINE_WGSL_ASSETS['shaders/030'];
 
-export const WGSL_KERNEL_SSAO_FULL_DEPTH = /* wgsl */ `
-struct AoUniform {
-  // UE-style InvDeviceZToWorldZTransform + ScreenToViewSpace precomputed on CPU.
-  inv_device_z_to_view_z: vec4<f32>,
-  screen_to_view: vec4<f32>,
-  params: vec4<f32>, // [radius, intensity, inv_w, inv_h]
-  extra: vec4<f32>,  // [samples, bias, width, height]
-  extra2: vec4<f32>, // [thickness, 0, 0, 0]
-};
-@group(0) @binding(0) var t_depth: texture_depth_2d;
-@group(0) @binding(1) var<uniform> u_ao: AoUniform;
+export const WGSL_KERNEL_SSAO_FULL_DEPTH = PIPELINE_WGSL_ASSETS['shaders/031']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_FULLSCREEN_OUTPUT))
+  .replaceAll('__FX_TPL_1__', String(KERNEL_FULLSCREEN_VERTEX))
+  .replaceAll('__FX_TPL_2__', String(KERNEL_SSAO_COS_SIN_TURNS_WGSL));
 
-${KERNEL_FULLSCREEN_OUTPUT}
+export const WGSL_KERNEL_HZB_SEED = PIPELINE_WGSL_ASSETS['shaders/032'].replaceAll(
+  '__FX_TPL_0__',
+  String(KERNEL_FULLSCREEN_TRIANGLE),
+);
 
-${KERNEL_FULLSCREEN_VERTEX}
+export const WGSL_KERNEL_HZB_SEED_MSAA = PIPELINE_WGSL_ASSETS['shaders/033'].replaceAll(
+  '__FX_TPL_0__',
+  String(KERNEL_FULLSCREEN_TRIANGLE),
+);
 
-fn load_depth_px(px: vec2<i32>, dims: vec2<i32>) -> f32 {
-  let c = clamp(px, vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
-  return textureLoad(t_depth, c, 0);
-}
+export const WGSL_KERNEL_HZB_REDUCE = PIPELINE_WGSL_ASSETS['shaders/034'].replaceAll(
+  '__FX_TPL_0__',
+  String(KERNEL_FULLSCREEN_TRIANGLE),
+);
 
-fn view_pos_from_depth(uv: vec2<f32>, d: f32) -> vec3<f32> {
-  let zp = u_ao.inv_device_z_to_view_z;
-  let is_persp = (abs(zp.z) + abs(zp.w)) > 0.0;
-  let denom = zp.z * (1.0 - d) + zp.w * d;
-  let persp_z = select(0.0, 1.0 / denom, abs(denom) > 1e-7);
-  let z_v = select(zp.x * d + zp.y, persp_z, is_persp);
-  let xy_scale = select(1.0, z_v, is_persp);
-  let xy = (uv * u_ao.screen_to_view.xy + u_ao.screen_to_view.zw) * xy_scale;
-  return vec3<f32>(xy, z_v);
-}
-
-${KERNEL_SSAO_COS_SIN_TURNS_WGSL}
-
-@fragment
-fn fs_ssao_full_depth(in: VsOut) -> @location(0) vec4<f32> {
-  let dims = vec2<i32>(max(1, i32(u_ao.extra.z)), max(1, i32(u_ao.extra.w)));
-  let dims_f = vec2<f32>(dims);
-  let inv_dims = vec2<f32>(1.0) / dims_f;
-  let px = clamp(vec2<i32>(in.uv * dims_f), vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
-  let d0 = load_depth_px(px, dims);
-  if (d0 <= 0.0) {
-    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-  }
-  let uv0 = (vec2<f32>(px) + 0.5) * inv_dims;
-  let is_persp = (abs(u_ao.inv_device_z_to_view_z.z) + abs(u_ao.inv_device_z_to_view_z.w)) > 0.0;
-  let p0 = view_pos_from_depth(uv0, d0);
-  let radius = max(0.05, u_ao.params.x);
-  let view_z = max(abs(p0.z), 0.2);
-  let world_height = max(abs(u_ao.screen_to_view.y) * select(1.0, view_z, is_persp), 1e-4);
-  let raw_screen_rad_px = (radius * dims_f.y) / world_height;
-  if (raw_screen_rad_px < 1.0) {
-    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-  }
-  let screen_rad_px = min(raw_screen_rad_px, max(dims_f.y * 0.08, 1.0));
-  let du = inv_dims.x;
-  let dv = inv_dims.y;
-  let p_r = view_pos_from_depth(uv0 + vec2<f32>(du, 0.0), load_depth_px(px + vec2<i32>(1, 0), dims));
-  let p_l = view_pos_from_depth(uv0 - vec2<f32>(du, 0.0), load_depth_px(px - vec2<i32>(1, 0), dims));
-  let p_d = view_pos_from_depth(uv0 + vec2<f32>(0.0, dv), load_depth_px(px + vec2<i32>(0, 1), dims));
-  let p_u = view_pos_from_depth(uv0 - vec2<f32>(0.0, dv), load_depth_px(px - vec2<i32>(0, 1), dims));
-  let dx = select(p0 - p_l, p_r - p0, abs(p_r.z - p0.z) < abs(p_l.z - p0.z));
-  let dy = select(p0 - p_u, p_d - p0, abs(p_d.z - p0.z) < abs(p_u.z - p0.z));
-  let raw_n = cross(dy, dx);
-  let n_len = length(raw_n);
-  if (n_len < 1e-6) {
-    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
-  }
-  let n = raw_n / n_len;
-
-  let thickness = max(0.05, select(1.5, u_ao.extra2.x, u_ao.extra2.x > 0.0));
-  let intensity = clamp(u_ao.params.y, 0.0, 2.0);
-  let bias = max(0.005, u_ao.extra.y);
-  let sample_count = clamp(i32(u_ao.extra.x + 0.5), 4, 16);
-  let noise = fract(52.9829189 * fract(dot(vec2<f32>(px) + 0.5, vec2<f32>(0.06711056, 0.00583715))));
-
-  var occ = 0.0;
-  for (var i: i32 = 0; i < sample_count; i = i + 1) {
-    let fi = (f32(i) + 0.5) / f32(sample_count);
-    let turns = noise + f32(i) * 0.38196601;
-    let r_px = 1.0 + (screen_rad_px - 1.0) * sqrt(fi);
-    let suv = uv0 + ssao_cos_sin_turns(turns) * r_px * inv_dims;
-    if (any(suv < vec2<f32>(0.0)) || any(suv >= vec2<f32>(1.0))) {
-      continue;
-    }
-    let spx = clamp(vec2<i32>(suv * dims_f), vec2<i32>(0, 0), dims - vec2<i32>(1, 1));
-    if (all(spx == px)) {
-      continue;
-    }
-    let sd = load_depth_px(spx, dims);
-    if (sd <= 0.0) {
-      continue;
-    }
-    let sp = view_pos_from_depth((vec2<f32>(spx) + 0.5) * inv_dims, sd);
-    let diff = sp - p0;
-    let dist = length(diff);
-    if (dist > 1e-4 && dist < radius && abs(diff.z) < thickness) {
-      let dir = diff / dist;
-      let ndotd = max(dot(n, dir) - bias, 0.0);
-      let falloff = 1.0 - (dist / radius);
-      occ = occ + ndotd * falloff * falloff;
-    }
-  }
-  let ao = clamp(1.0 - (occ / f32(sample_count)) * intensity * 2.4, 0.15, 1.0);
-  return vec4<f32>(ao, ao, ao, 1.0);
-}
-`;
-
-export const WGSL_KERNEL_HZB_SEED = /* wgsl */ `
-@group(0) @binding(0) var t_depth: texture_depth_2d;
-${KERNEL_FULLSCREEN_TRIANGLE}
-@fragment
-fn fs_hzb_seed(in: VsOut) -> @location(0) vec4<f32> {
-  let dims = vec2<i32>(textureDimensions(t_depth, 0));
-  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
-  let d = textureLoad(t_depth, px, 0);
-  return vec4<f32>(d, 0.0, 0.0, 1.0);
-}
-`;
-
-export const WGSL_KERNEL_HZB_SEED_MSAA = /* wgsl */ `
-@group(0) @binding(0) var t_depth: texture_depth_multisampled_2d;
-${KERNEL_FULLSCREEN_TRIANGLE}
-@fragment
-fn fs_hzb_seed_msaa(in: VsOut) -> @location(0) vec4<f32> {
-  let dims = vec2<i32>(textureDimensions(t_depth));
-  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
-  var nearest = 0.0;
-  let numSamples = textureNumSamples(t_depth);
-  for (var s: u32 = 0u; s < numSamples; s = s + 1u) {
-    nearest = max(nearest, textureLoad(t_depth, px, i32(s)));
-  }
-  return vec4<f32>(nearest, 0.0, 0.0, 1.0);
-}
-`;
-
-export const WGSL_KERNEL_HZB_REDUCE = /* wgsl */ `
-@group(0) @binding(0) var t_src: texture_2d<f32>;
-${KERNEL_FULLSCREEN_TRIANGLE}
-@fragment
-fn fs_hzb_reduce(in: VsOut) -> @location(0) vec4<f32> {
-  let src_dims = vec2<i32>(textureDimensions(t_src, 0));
-  let base = vec2<i32>(in.pos.xy) * 2;
-  let max_coord = src_dims - vec2<i32>(1);
-  let d00 = textureLoad(t_src, clamp(base, vec2<i32>(0), max_coord), 0).r;
-  let d10 = textureLoad(t_src, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), max_coord), 0).r;
-  let d01 = textureLoad(t_src, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), max_coord), 0).r;
-  let d11 = textureLoad(t_src, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), max_coord), 0).r;
-  var d_max = max(max(d00, d10), max(d01, d11));
-  if ((src_dims.x & 1) != 0 && base.x + 2 < src_dims.x) {
-    let d20 = textureLoad(t_src, clamp(base + vec2<i32>(2, 0), vec2<i32>(0), max_coord), 0).r;
-    let d21 = textureLoad(t_src, clamp(base + vec2<i32>(2, 1), vec2<i32>(0), max_coord), 0).r;
-    d_max = max(d_max, max(d20, d21));
-  }
-  if ((src_dims.y & 1) != 0 && base.y + 2 < src_dims.y) {
-    let d02 = textureLoad(t_src, clamp(base + vec2<i32>(0, 2), vec2<i32>(0), max_coord), 0).r;
-    let d12 = textureLoad(t_src, clamp(base + vec2<i32>(1, 2), vec2<i32>(0), max_coord), 0).r;
-    d_max = max(d_max, max(d02, d12));
-  }
-  return vec4<f32>(d_max, 0.0, 0.0, 1.0);
-}
-`;
-
-export const WGSL_KERNEL_SSR_HISTORY_COPY = /* wgsl */ `
-@group(0) @binding(0) var t_src: texture_2d<f32>;
-${KERNEL_FULLSCREEN_TRIANGLE}
-@fragment
-fn fs_ssr_history_copy(in: VsOut) -> @location(0) vec4<f32> {
-  let dims = vec2<i32>(textureDimensions(t_src, 0));
-  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), dims - vec2<i32>(1));
-  return textureLoad(t_src, px, 0);
-}
-`;
+export const WGSL_KERNEL_SSR_HISTORY_COPY = PIPELINE_WGSL_ASSETS['shaders/035'].replaceAll(
+  '__FX_TPL_0__',
+  String(KERNEL_FULLSCREEN_TRIANGLE),
+);
 
 export const WGSL_KERNEL_MEDIUM_MSAA_PAIRED_RESOLVE = SINGLE_LAYER_MEDIUM_MSAA_PAIRED_WGSL.replace(
   '@group(1) @binding(0) var sourceColor : texture_multisampled_2d<f32>;\n@group(1) @binding(1) var sourceSampler : sampler;\n@group(1) @binding(3) var sourceDepth : texture_depth_multisampled_2d;\n@group(1) @binding(4) var sourceDepthSampler : sampler;',
@@ -3186,132 +1986,19 @@ export const WGSL_KERNEL_MEDIUM_MSAA_PAIRED_RESOLVE_WITH_DEPTH =
   );
 
 /** Colorless nearest covered Reverse-Z MSAA depth resolve (matches `msaa-depth-resolve.ts`). */
-export const WGSL_KERNEL_DEPTH_RESOLVE_MSAA = /* wgsl */ `
-@group(0) @binding(0) var sourceDepth: texture_depth_multisampled_2d;
-
-@vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
-  let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
-  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}
-
-fn nearestSample(pixel: vec2<i32>) -> vec2<u32> {
-  let dims = vec2<i32>(textureDimensions(sourceDepth));
-  let px = clamp(pixel, vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
-  var nearest = 0.0;
-  var selected = 0u;
-  for (var sample = 0u; sample < textureNumSamples(sourceDepth); sample = sample + 1u) {
-    let depth = textureLoad(sourceDepth, px, i32(sample));
-    if (depth > nearest) {
-      nearest = depth;
-      selected = sample;
-    }
-  }
-  return vec2<u32>(bitcast<u32>(nearest), selected);
-}
-
-@fragment
-fn fs_resolve_depth(@builtin(position) position: vec4<f32>) -> @builtin(frag_depth) f32 {
-  return bitcast<f32>(nearestSample(vec2<i32>(position.xy)).x);
-}
-`;
+export const WGSL_KERNEL_DEPTH_RESOLVE_MSAA = PIPELINE_WGSL_ASSETS['shaders/036'];
 
 /** Paired nearest-sample MSAA depth + temporal surface resolve (matches `msaa-depth-resolve.ts`). */
-export const WGSL_KERNEL_DEPTH_RESOLVE_MSAA_SURFACE = /* wgsl */ `
-@group(0) @binding(0) var sourceDepth: texture_depth_multisampled_2d;
-@group(0) @binding(1) var sourceTemporal: texture_multisampled_2d<f32>;
-
-@vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
-  let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
-  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}
-
-fn nearestSample(pixel: vec2<i32>) -> vec2<u32> {
-  let dims = vec2<i32>(textureDimensions(sourceDepth));
-  let px = clamp(pixel, vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
-  var nearest = 0.0;
-  var selected = 0u;
-  for (var sample = 0u; sample < textureNumSamples(sourceDepth); sample = sample + 1u) {
-    let depth = textureLoad(sourceDepth, px, i32(sample));
-    if (depth > nearest) {
-      nearest = depth;
-      selected = sample;
-    }
-  }
-  return vec2<u32>(bitcast<u32>(nearest), selected);
-}
-
-struct Surface {
-  @builtin(frag_depth) depth: f32,
-  @location(0) temporal: vec4<f32>,
-};
-
-@fragment
-fn fs_resolve_surface(@builtin(position) position: vec4<f32>) -> Surface {
-  let dims = vec2<i32>(textureDimensions(sourceDepth));
-  let pixel = clamp(vec2<i32>(position.xy), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
-  let hit = nearestSample(pixel);
-  return Surface(bitcast<f32>(hit.x), textureLoad(sourceTemporal, pixel, i32(hit.y)));
-}
-`;
+export const WGSL_KERNEL_DEPTH_RESOLVE_MSAA_SURFACE = PIPELINE_WGSL_ASSETS['shaders/037'];
 
 /** Colorless single-sample depth copy into a depth attachment. */
-export const WGSL_KERNEL_DEPTH_COPY = /* wgsl */ `
-@group(0) @binding(0) var sourceDepth: texture_depth_2d;
+export const WGSL_KERNEL_DEPTH_COPY = PIPELINE_WGSL_ASSETS['shaders/038'];
 
-@vertex
-fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
-  let p = vec2<f32>(f32((index << 1u) & 2u), f32(index & 2u));
-  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}
+export const WGSL_KERNEL_SHADOW_TILE_EXTRACT = PIPELINE_WGSL_ASSETS['shaders/039'];
 
-@fragment
-fn fs_copy_depth(@builtin(position) position: vec4<f32>) -> @builtin(frag_depth) f32 {
-  let dims = vec2<i32>(textureDimensions(sourceDepth, 0));
-  let px = clamp(vec2<i32>(position.xy), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
-  return textureLoad(sourceDepth, px, 0);
-}
-`;
-
-export const WGSL_KERNEL_SHADOW_TILE_EXTRACT = /* wgsl */ `
-@group(0) @binding(0) var t_shadow_atlas: texture_depth_2d;
-
-struct ShadowTileVsOut {
-  @builtin(position) pos: vec4<f32>,
-};
-
-@vertex
-fn vs_main(@builtin(vertex_index) idx: u32) -> ShadowTileVsOut {
-  var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
-  var o: ShadowTileVsOut;
-  o.pos = vec4<f32>(p[idx], 0.0, 1.0);
-  return o;
-}
-
-struct ShadowTileFsOut {
-  @location(0) dummy: vec4<f32>,
-  @builtin(frag_depth) depth: f32,
-};
-
-@fragment
-fn fs_main(in: ShadowTileVsOut) -> ShadowTileFsOut {
-  let dims = vec2<i32>(textureDimensions(t_shadow_atlas, 0));
-  let px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
-  return ShadowTileFsOut(vec4<f32>(0.0), textureLoad(t_shadow_atlas, px, 0));
-}
-`;
-
-export const WGSL_KERNEL_PRESENT_BLIT = /* wgsl */ `
-@group(0) @binding(0) var picture: texture_2d<f32>;
-@group(0) @binding(1) var s_src: sampler;
-${KERNEL_FULLSCREEN_OUTPUT}
-${KERNEL_FULLSCREEN_VERTEX}
-@fragment
-fn fragment(in: VsOut) -> @location(0) vec4<f32> {
-  return textureSample(picture, s_src, in.uv);
-}
-`;
+export const WGSL_KERNEL_PRESENT_BLIT = PIPELINE_WGSL_ASSETS['shaders/040']
+  .replaceAll('__FX_TPL_0__', String(KERNEL_FULLSCREEN_OUTPUT))
+  .replaceAll('__FX_TPL_1__', String(KERNEL_FULLSCREEN_VERTEX));
 
 function buildDeferredGbufferSurfaceBlocks(untextured: boolean): {
   readonly textureSamplingBlock: string;
@@ -3376,61 +2063,103 @@ function buildDeferredGbufferOutputs(
   if (compact) {
     const chField = compactChannels ? '\n  @location(5) receiver_channels: u32,' : '';
     const tempField = withTemporal
-      ? `\n  @location(${compactChannels ? 6 : 5}) temporal: vec4<f32>,`
+      ? PIPELINE_WGSL_ASSETS['shaders/041'].replaceAll(
+          '__FX_TPL_0__',
+          String(compactChannels ? 6 : 5),
+        )
       : '';
     const chZero = compactChannels ? '\n    out.receiver_channels = 0u;' : '';
     const chLit = compactChannels ? '\n  out.receiver_channels = in.obj_meta.y;' : '';
     const tempZero = withTemporal ? '\n    out.temporal = temporal_out;' : '';
     const tempLit = withTemporal ? '\n  out.temporal = temporal_out;' : '';
     return {
-      outStructWgsl: `struct DeferredGBufferOut {
-  @location(0) hdr_emissive: vec4<f32>,
-  @location(1) gbuffer_a: u32,
-  @location(2) gbuffer_b: u32,
-  @location(3) gbuffer_c: u32,
-  @location(4) gbuffer_d: u32,${chField}${tempField}
-};`,
+      outStructWgsl: PIPELINE_WGSL_ASSETS['shaders/042']
+        .replaceAll('__FX_TPL_0__', String(chField))
+        .replaceAll('__FX_TPL_1__', String(tempField)),
       unlitOutWgsl: `    out.gbuffer_a = 0u;
     out.gbuffer_b = 0u;
     out.gbuffer_c = 0u;
     out.gbuffer_d = 0u;${chZero}${tempZero}`,
-      litPackWgsl: `  let sss_profile = pack4x8unorm(clamp(u_mat.subsurface, vec4<f32>(0.0), vec4<f32>(1.0)));
-  let shading_model = select(COMPACT_DEFAULT_LIT, COMPACT_SUBSURFACE_PROFILE, standardSubsurfaceActive(sss_profile));
+      litPackWgsl: `  let _mat_meta = u32(max(u_mat.uv_xform1.w, 0.0) + 0.5);
+  let _model_code = _mat_meta & 255u;
+  let _compact_prof_id = max((_mat_meta >> 8u) & 255u, 1u);
   let obj_flags = select(0u, 1u, in.obj_meta.x != 0u) | select(0u, 2u, skip_fog);
   let dielectric_f0_s = dot(f0_dielectric, vec3<f32>(0.2126, 0.7152, 0.0722));
-  let compact_words = encodeCompactGBuffer(n, metallic, dielectric_f0_s, roughness, base, ao, shading_model, obj_flags);
-  out.gbuffer_a = compact_words.x;
-  out.gbuffer_b = compact_words.y;
-  out.gbuffer_c = compact_words.z;
-  out.gbuffer_d = sss_profile;${chLit}${tempLit}`,
+  if (_model_code == 10u) {
+    let _w_ab = encodeCompactWaterGBuffer(n, alpha, 0.02, roughness, 3u);
+    out.gbuffer_a = _w_ab.x;
+    out.gbuffer_b = _w_ab.y;
+    out.gbuffer_c = encodeCompactBaseColor(base, ao);
+    out.gbuffer_d = 0u;
+  } else {
+    var shading_model = COMPACT_DEFAULT_LIT;
+    var custom_d = 0u;
+    if (_model_code == 2u) {
+      shading_model = COMPACT_SUBSURFACE;
+      custom_d = encodeSubsurfaceMaterial(u_mat.subsurface.rgb, u_mat.subsurface.a);
+    } else if (_model_code == 3u) {
+      shading_model = COMPACT_PREINTEGRATED_SKIN;
+      custom_d = encodeSubsurfaceMaterial(u_mat.subsurface.rgb, u_mat.subsurface.a);
+    } else if (_model_code == 6u || u_mat.clip_control.w > 0.0) {
+      shading_model = COMPACT_TWO_SIDED_FOLIAGE;
+      let _dt_rgb = select(vec3<f32>(1.0), u_mat.subsurface.rgb, any(u_mat.subsurface.rgb > vec3<f32>(0.0)));
+      custom_d = encodeStandardDiffuseTransmission(vec4<f32>(_dt_rgb, clamp(u_mat.clip_control.w, 0.0, 1.0)), true);
+    } else if (u_mat.subsurface.a > 0.1 && any(u_mat.subsurface.rgb > vec3<f32>(0.0))) {
+      shading_model = COMPACT_SUBSURFACE_PROFILE;
+      custom_d = (u32(round(clamp(u_mat.subsurface.a, 0.0, 1.0) * 255.0)) << 24u) | _compact_prof_id;
+    }
+    let compact_words = encodeCompactGBuffer(n, metallic, dielectric_f0_s, roughness, base, ao, shading_model, obj_flags);
+    out.gbuffer_a = compact_words.x;
+    out.gbuffer_b = compact_words.y;
+    out.gbuffer_c = compact_words.z;
+    out.gbuffer_d = custom_d;
+  }${chLit}${tempLit}`,
     };
   }
   const tempField = withTemporal ? '\n  @location(6) temporal: vec4<f32>,' : '';
   const tempZero = withTemporal ? '\n    out.temporal = temporal_out;' : '';
   const tempLit = withTemporal ? '\n  out.temporal = temporal_out;' : '';
   return {
-    outStructWgsl: `struct DeferredGBufferOut {
-  @location(0) hdr_emissive: vec4<f32>,
-  @location(1) normal_packed: vec2<u32>,
-  @location(2) specular_packed: u32,
-  @location(3) albedo_packed: u32,
-  @location(4) context_packed: vec2<u32>,
-  @location(5) receiver_packed: vec2<u32>,${tempField}
-};`,
+    outStructWgsl: PIPELINE_WGSL_ASSETS['shaders/043'].replaceAll(
+      '__FX_TPL_0__',
+      String(tempField),
+    ),
     unlitOutWgsl: `    out.normal_packed = vec2<u32>(0u, 0u);
     out.specular_packed = 0u;
     out.albedo_packed = 0u;
     out.context_packed = vec2<u32>(0u, 0u);
     out.receiver_packed = vec2<u32>(0u, 0u);${tempZero}`,
-    litPackWgsl: `  out.normal_packed = encodeStandardGBufferNormal(n, roughness, ao, false);
-  out.specular_packed = encodeStandardReflectance(f0_dielectric, spec_f90);
-  out.albedo_packed = encodeStandardReflectance(base, metallic);
+    litPackWgsl: `  let _mat_meta = u32(max(u_mat.uv_xform1.w, 0.0) + 0.5);
+  let _model_code = _mat_meta & 255u;
   let probe_row = 0u;
   let skip_fog_bit = select(0u, 0x100000u, skip_fog);
   let ctx_word = probe_row | skip_fog_bit | select(STANDARD_GBUFFER_NO_RECEIVE_BIT, 0u, in.obj_meta.x != 0u);
-  let sss_profile = pack4x8unorm(clamp(u_mat.subsurface, vec4<f32>(0.0), vec4<f32>(1.0)));
-  out.context_packed = vec2<u32>(ctx_word, sss_profile);
-  out.receiver_packed = vec2<u32>(encodeStandardReceiverNormal(geom_n), in.obj_meta.y);${tempLit}`,
+  if (_model_code == 10u) {
+    out.normal_packed = encodeFullWaterGBufferNormal(n, roughness, alpha, 3u);
+    out.specular_packed = encodeFullWaterGBufferSpecular(0.02, alpha);
+    out.albedo_packed = encodeStandardReflectance(base, 0.0);
+    out.context_packed = vec2<u32>(ctx_word, 0u);
+    out.receiver_packed = vec2<u32>(encodeStandardReceiverNormal(geom_n), in.obj_meta.y);
+  } else {
+    var nr_packed = encodeStandardGBufferNormal(n, roughness, ao, false);
+    var custom_d = 0u;
+    if (_model_code == 2u || _model_code == 3u) {
+      nr_packed.y = nr_packed.y | STANDARD_GBUFFER_SUBSURFACE_BIT | select(0u, STANDARD_GBUFFER_PREINTEGRATED_SKIN_BIT, _model_code == 3u);
+      custom_d = encodeSubsurfaceMaterial(u_mat.subsurface.rgb, u_mat.subsurface.a);
+    } else if (u_mat.subsurface.a > 0.1 && any(u_mat.subsurface.rgb > vec3<f32>(0.0))) {
+      custom_d = pack4x8unorm(clamp(u_mat.subsurface, vec4<f32>(0.0), vec4<f32>(1.0)));
+    } else if (_model_code == 6u || u_mat.clip_control.w > 0.0) {
+      let _dt_f = clamp(u_mat.clip_control.w, 0.0, 1.0);
+      let _dt_rgb = select(vec3<f32>(1.0), u_mat.subsurface.rgb, any(u_mat.subsurface.rgb > vec3<f32>(0.0)));
+      nr_packed.y = nr_packed.y | (u32(round(_dt_f * 255.0)) << STANDARD_GBUFFER_DIFFUSE_TRANSMISSION_SHIFT);
+      custom_d = encodeStandardDiffuseTransmission(vec4<f32>(_dt_rgb, _dt_f), false);
+    }
+    out.normal_packed = nr_packed;
+    out.specular_packed = encodeStandardReflectance(f0_dielectric, spec_f90);
+    out.albedo_packed = encodeStandardReflectance(base, metallic);
+    out.context_packed = vec2<u32>(ctx_word, custom_d);
+    out.receiver_packed = vec2<u32>(encodeStandardReceiverNormal(geom_n), in.obj_meta.y);
+  }${tempLit}`,
   };
 }
 
@@ -3527,134 +2256,41 @@ function deferredGbufferShader(
       ? `\n${custom.helperWgsl}\n`
       : '';
   const temporalCfg = resolveDeferredGbufferTemporalWgsl(skinned, withTemporal, custom);
-  return /* wgsl */ `
-${KERNEL_STANDARD_VIEW_UNIFORM}
-${temporalCfg.structsWgsl}
-${bindings}
-@group(3) @binding(0) var<storage, read> s_instance_rows: array<u32>;${temporalCfg.group3Wgsl}
-
-${buildStandardVertexWgsl(skinned, temporalCfg.effectiveCustom)}
-
-${kernelWgslTransformUv('u_mat', 'transform_mat_uv')}
-${biasedHelperWgsl}
-
-${perturbHelperWgsl}
-
-${KERNEL_WGSL_HDR_GUARD}
-
-${kernelWgslApplyFog('u_view', 'apply_view_fog', true)}
-
-${KERNEL_WGSL_SPECULAR_AA}
-
-${KERNEL_WGSL_ALPHA_HASH}
-
-${KERNEL_MATERIAL_CLIP_HELPER}
-
-${KERNEL_WGSL_LOD_COVERAGE}
-
-${KERNEL_WGSL_STANDARD_GBUFFER}
-${temporalCfg.helperWgsl}
-${customHelperWgsl}
-${outStructWgsl}
-
-@fragment
-fn ${compact ? 'fs_gbuffer_compact' : 'fs_gbuffer'}(in: VsOut, @builtin(front_facing) is_front: bool) -> DeferredGBufferOut {
-  let mat_uv = transform_mat_uv(in.uv);
-  let dpos_dx = dpdx(in.world_pos);
-  let dpos_dy = dpdy(in.world_pos);
-  let duv_dx = dpdx(mat_uv);
-  let duv_dy = dpdy(mat_uv);
-  let mat_flags = u32(u_mat.pbr_params.w + 0.5);
-${textureSamplingBlock}
-  let v_col = select(vec3<f32>(1.0, 1.0, 1.0), in.v_color, (mat_flags & 32u) != 0u);
-  let v_a = select(1.0, in.v_alpha, (mat_flags & 32u) != 0u);
-  var base = tex.rgb * u_mat.albedo.rgb * in.tint.rgb * v_col;
-  let alpha = clamp(eff_tex_a * u_mat.albedo.a * in.tint.a * v_a, 0.0, 1.0);
-  let use_flat = (mat_flags & 128u) != 0u || dot(in.world_n, in.world_n) < 1e-6;
-  let flat_cross = cross(dpos_dy, dpos_dx);
-  let flat_len = length(flat_cross);
-  let flat_n = select(vec3<f32>(0.0, 1.0, 0.0), flat_cross / flat_len, flat_len > 1e-8);
-  let in_n_len2 = dot(in.world_n, in.world_n);
-  let safe_in_n = in.world_n * inverseSqrt(max(in_n_len2, 1e-12));
-  let raw_n = select(safe_in_n, flat_n, use_flat);
-  let eff_front = is_front != ((mat_flags & 4096u) != 0u);
-  let geom_n = select(select(-raw_n, raw_n, eff_front), raw_n, use_flat);
-  var n = geom_n;
-${normalPerturbBlock}
-  let normal_spread = select(geometricNormalSpread(geom_n), 0.0, use_flat);
-  let _ah_temporal = select(0.0, 1.0, (u_view.view_flags.x & 512u) != 0u);
-  let _ah_rot = fract(f32(u_view.view_flags.x >> 16u) * 0.61803398875);
-  alphaHashTemporalSample = vec4<f32>(in.pos.xy, _ah_rot, _ah_temporal);
-  let _ah_deriv = max(length(dpdx(in.local_pos)), length(dpdy(in.local_pos)));
-  let alpha_hash_t = alphaHashThreshold(in.local_pos, _ah_deriv);
-  let has_cp0 = dot(u_view.clip_plane.xyz, u_view.clip_plane.xyz) > 0.0;
-  let has_cp1 = dot(u_view.clip_plane1.xyz, u_view.clip_plane1.xyz) > 0.0;
-  if (has_cp0 || has_cp1) {
-    let c0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w < 0.0;
-    let c1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w < 0.0;
-    let clipped = select(
-      select(c0 || c1, c0 && c1, u_view.clip_meta.x > 0.5),
-      select(c1, c0, has_cp0),
-      !(has_cp0 && has_cp1),
-    );
-    if (clipped) {
-      discard;
-    }
-  }
-  if (clippedByMaterialPlanes(in.world_pos, false)) {
-    discard;
-  }
-  applyLodCoverage(in.pos.xy, bitcast<f32>(in.obj_meta.z));
-  if ((mat_flags & 2u) != 0u && alpha <= u_mat.pbr_params.z) {
-    discard;
-  }
-  if ((mat_flags & 256u) != 0u && alpha < alpha_hash_t) {
-    discard;
-  }
-  if (!is_front && u_view.clip_meta.z > 0.5 && (has_cp0 || has_cp1)) {
-    let d0 = dot(in.world_pos, u_view.clip_plane.xyz) + u_view.clip_plane.w;
-    let d1 = dot(in.world_pos, u_view.clip_plane1.xyz) + u_view.clip_plane1.w;
-    let use_cp0 = has_cp0 && (!has_cp1 || d0 <= d1);
-    n = -normalize(select(u_view.clip_plane1.xyz, u_view.clip_plane.xyz, use_cp0));
-  }
-  let skip_fog = (mat_flags & 64u) != 0u;
-  let skip_inline_fog = skip_fog || ((u_view.view_flags.x & ${KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG}u) != 0u);${temporalCfg.packWgsl}
-  var out: DeferredGBufferOut;
-  if ((mat_flags & 8u) != 0u) {
-    let unlit_raw = base * u_view.camera_pos_exposure.w;
-    let unlit_hdr = select(apply_view_fog(unlit_raw, in.world_pos, false), unlit_raw, skip_inline_fog);
-    out.hdr_emissive = vec4<f32>(kernel_sanitize_signed_hdr(unlit_hdr), alpha);
-${unlitOutWgsl}
-    return out;
-  }
-  var roughness = clamp(specularAntiAliasedRoughness(max(u_mat.pbr_params.x * mr_tex.g, 0.04), normal_spread), 0.04, 1.0);
-  var metallic = clamp(u_mat.pbr_params.y * mr_tex.b, 0.0, 1.0);
-  let specular_intensity = max(u_mat.physical2.z, 0.0);
-  var ao = mix(1.0, occ_tex, clamp(u_mat.emissive_occ.w, 0.0, 1.0));${
-    custom !== undefined && custom.fsSurfaceWgsl.length > 0 ? `\n${custom.fsSurfaceWgsl}` : ''
-  }
-  let ior = max(u_mat.physical0.w, 1.0);
-  let ior_r = (ior - 1.0) / (ior + 1.0);
-  let spec_col = max(u_mat.physical3.rgb, vec3<f32>(0.0));
-  let f0_dielectric = min(vec3<f32>(ior_r * ior_r) * spec_col, vec3<f32>(1.0)) * clamp(specular_intensity, 0.0, 2.0);
-  let spec_f90 = clamp(specular_intensity, 0.0, 1.0);
-  let emissive = u_mat.emissive_occ.rgb * emissive_tex;
-  let clearcoat = clamp(u_mat.physical0.x, 0.0, 1.0);
-  var emissive_out = emissive;
-  if (clearcoat > 0.0) {
-    let to_cam_e = u_view.camera_pos_exposure.xyz - in.world_pos;
-    let v_e = to_cam_e / max(length(to_cam_e), 1e-5);
-    let ndotv_e = max(dot(n, v_e), 0.001);
-    let f_cc_e = 0.04 + 0.96 * pow(clamp(1.0 - ndotv_e, 0.0, 1.0), 5.0);
-    emissive_out = emissive_out * (1.0 - clearcoat * f_cc_e);
-  }
-  let emissive_raw = emissive_out * u_view.camera_pos_exposure.w;
-  let emissive_hdr = select(apply_view_fog(emissive_raw, in.world_pos, false), emissive_raw, skip_inline_fog);
-  out.hdr_emissive = vec4<f32>(kernel_sanitize_hdr(emissive_hdr), alpha);
-${litPackWgsl}
-  return out;
-}
-`;
+  return PIPELINE_WGSL_ASSETS['shaders/046']
+    .replaceAll('__FX_TPL_0__', String(KERNEL_STANDARD_VIEW_UNIFORM))
+    .replaceAll('__FX_TPL_1__', String(temporalCfg.structsWgsl))
+    .replaceAll('__FX_TPL_2__', String(bindings))
+    .replaceAll('__FX_TPL_3__', String(temporalCfg.group3Wgsl))
+    .replaceAll(
+      '__FX_TPL_4__',
+      String(buildStandardVertexWgsl(skinned, temporalCfg.effectiveCustom)),
+    )
+    .replaceAll('__FX_TPL_5__', String(kernelWgslTransformUv('u_mat', 'transform_mat_uv')))
+    .replaceAll('__FX_TPL_6__', String(biasedHelperWgsl))
+    .replaceAll('__FX_TPL_7__', String(perturbHelperWgsl))
+    .replaceAll('__FX_TPL_8__', String(KERNEL_WGSL_HDR_GUARD))
+    .replaceAll('__FX_TPL_9__', String(kernelWgslApplyFog('u_view', 'apply_view_fog', true)))
+    .replaceAll('__FX_TPL_10__', String(KERNEL_WGSL_SPECULAR_AA))
+    .replaceAll('__FX_TPL_11__', String(KERNEL_WGSL_ALPHA_HASH))
+    .replaceAll('__FX_TPL_12__', String(KERNEL_MATERIAL_CLIP_HELPER))
+    .replaceAll('__FX_TPL_13__', String(KERNEL_WGSL_LOD_COVERAGE))
+    .replaceAll('__FX_TPL_14__', String(KERNEL_WGSL_STANDARD_GBUFFER))
+    .replaceAll('__FX_TPL_15__', String(temporalCfg.helperWgsl))
+    .replaceAll('__FX_TPL_16__', String(customHelperWgsl))
+    .replaceAll('__FX_TPL_17__', String(outStructWgsl))
+    .replaceAll('__FX_TPL_18__', String(compact ? 'fs_gbuffer_compact' : 'fs_gbuffer'))
+    .replaceAll('__FX_TPL_19__', String(textureSamplingBlock))
+    .replaceAll('__FX_TPL_20__', String(normalPerturbBlock))
+    .replaceAll('__FX_TPL_21__', String(KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG))
+    .replaceAll('__FX_TPL_22__', String(temporalCfg.packWgsl))
+    .replaceAll('__FX_TPL_23__', String(unlitOutWgsl))
+    .replaceAll(
+      '__FX_TPL_24__',
+      String(
+        custom !== undefined && custom.fsSurfaceWgsl.length > 0 ? `\n${custom.fsSurfaceWgsl}` : '',
+      ),
+    )
+    .replaceAll('__FX_TPL_25__', String(litPackWgsl));
 }
 
 export const WGSL_KERNEL_DEFERRED_GBUFFER = deferredGbufferShader(false, false, false);

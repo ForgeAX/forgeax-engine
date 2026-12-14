@@ -3,7 +3,6 @@ import { readdir, readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getCompilerFingerprint } from '@forgeax/engine-naga';
 import { isStandardRootModule } from '@forgeax/engine-pack';
 import {
   collectMaterialCookRefs,
@@ -25,6 +24,7 @@ import {
   selectMaterialStaticContract,
 } from '@forgeax/engine-types';
 import { shaderModuleId } from '../module-path.js';
+import { getCompilerFingerprint } from '../naga/index.js';
 import { stockShaderVariants } from '../stock-shader-families.js';
 import {
   cookLightFunctionMaterial,
@@ -174,7 +174,7 @@ export function materialShaderSourceRoots(): readonly string[] {
   const roots: string[] = [];
   for (const [packageName, relativePath, workspacePath] of [
     ['@forgeax/engine-shader', 'src', 'packages/shader/src'],
-    ['@forgeax/engine-vfx-render', 'src/shaders', 'packages/vfx-render/src/shaders'],
+    ['@forgeax/engine-vfx', 'src/shaders', 'packages/vfx/src/shaders'],
   ] as const) {
     try {
       roots.push(resolve(dirname(require.resolve(`${packageName}/package.json`)), relativePath));
@@ -985,7 +985,7 @@ export function createMaterialPackCooker(
     // executing compiler and direct runtime dependencies in the DDC identity.
     for (const url of [
       import.meta.url,
-      import.meta.resolve('@forgeax/engine-naga'),
+      import.meta.resolve('@forgeax/engine-shader-compiler/naga'),
       import.meta.resolve('@forgeax/engine-shader'),
       import.meta.resolve('@forgeax/engine-pack/material-cook'),
       import.meta.resolve('@forgeax/engine-types'),

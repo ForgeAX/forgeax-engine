@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { box, cone, cylinder, extrude, sphere, torus } from '../../build';
+import { sectionByPlane, silhouette } from '../../query';
 import { dist3, len3, type P3, sub3 } from '../../vec';
-import { sectionByPlane } from '../section';
-import { silhouette } from '../silhouette';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

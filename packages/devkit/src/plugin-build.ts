@@ -20,8 +20,9 @@ export { withBuildGpuDevice } from './node-gpu.js';
 import type { CreateAppOptions, ExecutionWorkersOptions } from '@forgeax/engine-app';
 import type { ImporterRegistry } from '@forgeax/engine-import';
 import type { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
-import type { NativePresentMode } from '@forgeax/engine-rhi-wgpu-native';
 import type { LoadProgressLabelInput } from '@forgeax/engine-types';
+export type NativePresentMode = 'auto-vsync' | 'auto-no-vsync' | 'fifo' | 'immediate' | 'mailbox';
+
 import type { StartupUiOptions } from './host/startup-ui.js';
 
 /** Serializable project options sampled after the native build root starts. */
@@ -44,6 +45,11 @@ export type DevKitAppOptions = Pick<
     readonly export: string;
     readonly config?: Readonly<Record<string, unknown>>;
   }[];
+  /**
+   * Install water (`appWater` of `@forgeax/engine/water/app`) in every App and realm DevKit
+   * generates. Omitted, the game loads no water module and refuses water content.
+   */
+  readonly water?: boolean;
   /** Selected feature identities whose managed outputs particles sample. */
   readonly vfxDependencies?: readonly string[];
   /** Browser drawing-buffer pixels per CSS pixel. Omission keeps App's 1x default.

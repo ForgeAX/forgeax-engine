@@ -1,8 +1,7 @@
 import { defineSystem } from "@forgeax/engine-ecs";
 import { FixedUpdate, Update, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
-import { inState } from '@forgeax/engine-state';
-import { GameState } from '../gameplay-state';
+import { isPlaying } from '../gameplay-state';
 
 export type FbxTargetCompanionSystemContext = {
   readonly world: World;
@@ -17,7 +16,7 @@ export type FbxTargetCompanionSystemContext = {
 export function installFbxTargetCompanionSystem(ctx: FbxTargetCompanionSystemContext): void {
   const systemToken1 = defineSystem({
     name: 'game-fbx-target-companion',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     after: [FixedUpdate],
     queries: [],
     fn: () => {

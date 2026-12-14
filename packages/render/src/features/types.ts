@@ -1,7 +1,7 @@
 /** Public RenderFeature lifecycle, diagnostics, and host-context declarations. */
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import type { RhiCaps } from '@forgeax/engine-rhi';
 import type { Asset, Result } from '@forgeax/engine-types';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import type { RenderError, RenderFeatureErrorDescriptor } from '../errors/render';
 import type { VisibilitySnapshot } from '../extract/visibility';
 import type {
@@ -121,7 +121,6 @@ export interface RenderFeatureFrameContext {
   readonly view?: RenderFeatureViewContext;
   /** Captured selected atmosphere parameters; excludes continuous camera/sun motion. */
   readonly aerialPerspectiveIdentity?: string;
-  readonly waterFoamMaterials?: readonly import('../water/fluid-foam').WaterFluidFoamMaterial[];
 }
 
 /** A producer's structured report for one hidden render candidate. */

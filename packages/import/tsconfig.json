@@ -9,20 +9,43 @@
     "outDir": "./dist",
     "rootDir": "./src",
     "tsBuildInfoFile": "./dist/.tsbuildinfo",
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
-  "include": ["src/**/*"],
-  "exclude": ["src/**/__tests__/**/*.ts"],
+  "include": [
+    "src/**/*"
+  ],
+  "exclude": [
+    "src/**/__tests__/**/*.ts"
+  ],
   "references": [
-    { "path": "../codec" },
-    { "path": "../ddc" },
-    { "path": "../geometry" },
-    { "path": "../math" },
-    { "path": "../pack" },
-    { "path": "../scene" },
-    { "path": "../shader" },
-    { "path": "../types" }
-    ,{ "path": "../tool-runtime" },
-    { "path": "../water" }
+    {
+      "path": "../codec"
+    },
+    {
+      "path": "../pack"
+    },
+    {
+      "path": "../geometry"
+    },
+    {
+      "path": "../math"
+    },
+    {
+      "path": "../scene"
+    },
+    {
+      "path": "../shader"
+    },
+    {
+      "path": "../types"
+    },
+    {
+      "path": "../tool-runtime"
+    },
+    {
+      "path": "../water"
+    }
   ]
 }

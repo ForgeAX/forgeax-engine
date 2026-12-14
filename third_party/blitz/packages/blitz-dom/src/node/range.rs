@@ -308,7 +308,11 @@ impl Node {
         if !element.attr(local_name!("type")).is_some_and(|kind| kind.eq_ignore_ascii_case("number"))
             || element.attr(local_name!("readonly")).is_some()
             || element.element_state.contains(style_dom::ElementState::DISABLED)
-            || self.primary_styles()?.clone_appearance() == style::values::specified::Appearance::Textfield
+            || matches!(
+                self.primary_styles()?.clone_appearance(),
+                style::values::specified::Appearance::Textfield
+                    | style::values::specified::Appearance::None
+            )
         { return None; }
         let layout = self.final_layout();
         let text = element.text_input_data()?.editor.try_layout()?;

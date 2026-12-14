@@ -45,6 +45,33 @@ use peniko::{self, Fill, ImageData, ImageSampler};
 use style::values::generics::color::GenericColor;
 use taffy::Layout;
 
+/// Map CSS Compositing and Blending Level 1 `mix-blend-mode` to `peniko::BlendMode`.
+fn convert_mix_blend_mode(
+    mode: style::computed_values::mix_blend_mode::T,
+) -> peniko::BlendMode {
+    use peniko::{BlendMode, Compose, Mix};
+    use style::computed_values::mix_blend_mode::T as MixBlendMode;
+    match mode {
+        MixBlendMode::Normal => BlendMode::new(Mix::Normal, Compose::SrcOver),
+        MixBlendMode::Multiply => BlendMode::new(Mix::Multiply, Compose::SrcOver),
+        MixBlendMode::Screen => BlendMode::new(Mix::Screen, Compose::SrcOver),
+        MixBlendMode::Overlay => BlendMode::new(Mix::Overlay, Compose::SrcOver),
+        MixBlendMode::Darken => BlendMode::new(Mix::Darken, Compose::SrcOver),
+        MixBlendMode::Lighten => BlendMode::new(Mix::Lighten, Compose::SrcOver),
+        MixBlendMode::ColorDodge => BlendMode::new(Mix::ColorDodge, Compose::SrcOver),
+        MixBlendMode::ColorBurn => BlendMode::new(Mix::ColorBurn, Compose::SrcOver),
+        MixBlendMode::HardLight => BlendMode::new(Mix::HardLight, Compose::SrcOver),
+        MixBlendMode::SoftLight => BlendMode::new(Mix::SoftLight, Compose::SrcOver),
+        MixBlendMode::Difference => BlendMode::new(Mix::Difference, Compose::SrcOver),
+        MixBlendMode::Exclusion => BlendMode::new(Mix::Exclusion, Compose::SrcOver),
+        MixBlendMode::Hue => BlendMode::new(Mix::Hue, Compose::SrcOver),
+        MixBlendMode::Saturation => BlendMode::new(Mix::Saturation, Compose::SrcOver),
+        MixBlendMode::Color => BlendMode::new(Mix::Color, Compose::SrcOver),
+        MixBlendMode::Luminosity => BlendMode::new(Mix::Luminosity, Compose::SrcOver),
+        MixBlendMode::PlusLighter => BlendMode::new(Mix::Normal, Compose::Plus),
+    }
+}
+
 /// A view of the track positions reported by taffy in physical (left-to-right /
 /// top-to-bottom) order. Taffy reports tracks in logical order, which for RTL grid
 /// containers is physically reversed.
@@ -1165,6 +1192,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             raw_opacity
         };
         let has_opacity = opacity < 1.0;
+        let blend_mode = convert_mix_blend_mode(effects.mix_blend_mode);
+        let has_blend_mode = blend_mode != peniko::BlendMode::default();
 
         // `contain: paint` (and stronger values like `strict`/`content`) clips the element's
         // contents to its padding box. Paint containment does not apply to non-atomic inlines
@@ -1178,7 +1207,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         };
         let is_image = node
             .element_data()
-            .is_some_and(|e| e.raster_image_data().is_some() || e.canvas_data().is_some_and(|c| c.texture_size.is_some()));
+            .is_some_and(|e| e.effective_raster_image_data().is_some() || e.effective_svg_data().is_some() || e.canvas_data().is_some_and(|c| c.texture_size.is_some()));
         let is_sub_doc = node
             .element_data()
             .and_then(|el| el.sub_doc_data())
@@ -1513,14 +1542,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                     cx.draw_image(scene);
                                     #[cfg(feature = "svg")]
                                     cx.draw_svg(scene);
-                                    #[cfg(feature = "custom-widget")]
-                                    cx.draw_custom_widget(scene);
-                                    cx.draw_sub_document(scene);
-                                    cx.draw_input(scene);
-                                    cx.draw_text_input_text(scene, content_position);
-                                    cx.draw_inline_layout(scene, content_position);
-                                    cx.draw_marker(scene, content_position);
-                                    cx.draw_children(scene, cx.transform, child_clip_rect);
+                                    if cx.element.content_image.is_none() {
+                                        #[cfg(feature = "custom-widget")]
+                                        cx.draw_custom_widget(scene);
+                                        cx.draw_sub_document(scene);
+                                        cx.draw_input(scene);
+                                        cx.draw_text_input_text(scene, content_position);
+                                        cx.draw_inline_layout(scene, content_position);
+                                        cx.draw_marker(scene, content_position);
+                                        cx.draw_children(scene, cx.transform, child_clip_rect);
+                                    }
                                 },
                             );
                         }
@@ -1535,7 +1566,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                 };
 
-                if backdrop_filter.is_some() && !has_opacity && filter.is_none() {
+                if backdrop_filter.is_some() && !has_opacity && !has_blend_mode && filter.is_none() {
                     // CSS Filter Effects Level 2: `backdrop-filter` is clipped strictly to the
                     // element's rounded border-box (`border-radius`), and does not clip
                     // overflowing `overflow: visible` descendants.
@@ -1554,12 +1585,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     );
                     paint_box_contents(&mut cx, scene);
                 } else if backdrop_filter.is_some() && filter_expansion_area == Rect::ZERO {
-                    // Combined `backdrop-filter` with `opacity` or non-expanding `filter`: keep
-                    // the rounded `border_box_path` clip so circular/pill elements never bleed a
-                    // rectangular backdrop halo.
-                    self.layer_manager.maybe_with_layer(
+                    // Combined `backdrop-filter` with `opacity`, `mix-blend-mode`, or non-expanding
+                    // `filter`: keep the rounded `border_box_path` clip so circular/pill elements
+                    // never bleed a rectangular backdrop halo.
+                    self.layer_manager.maybe_with_blended_layer(
                         scene,
                         true,
+                        blend_mode,
                         opacity,
                         Fill::NonZero,
                         cx.transform,
@@ -1572,11 +1604,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         },
                     );
                 } else {
-                    // Opacity/Filter layer if box has opacity or a filter.
+                    // Opacity/Blend/Filter layer if box has opacity, mix-blend-mode, or a filter.
                     // Clipped to border-box (expanded by foreground filter bounds).
-                    self.layer_manager.maybe_with_layer(
+                    self.layer_manager.maybe_with_blended_layer(
                         scene,
-                        has_opacity || filter.is_some() || backdrop_filter.is_some(),
+                        has_opacity || has_blend_mode || filter.is_some() || backdrop_filter.is_some(),
+                        blend_mode,
                         opacity,
                         Fill::NonZero,
                         cx.transform,
@@ -1662,7 +1695,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             element,
             transform,
             #[cfg(feature = "svg")]
-            svg: element.svg_data(),
+            svg: element.effective_svg_data(),
             text_input: element.text_input_data(),
             list_item: element.list_item_data.as_deref(),
             devtools: self.dom.devtools(),
@@ -1953,11 +1986,27 @@ impl ElementCx<'_, '_> {
     fn draw_text_input_text(&self, scene: &mut impl PaintScene, pos: Point) {
         // Render the text in text inputs
         if let Some(input_data) = self.text_input {
-            // For single-line inputs, add an offset to vertically center the text input layout
-            // within the content box of it's node.
+            let is_empty = input_data.editor.raw_text().is_empty();
+            let active_width = if is_empty {
+                input_data
+                    .placeholder_layout
+                    .as_deref()
+                    .map(|l| l.width())
+                    .unwrap_or(0.0)
+            } else {
+                input_data
+                    .editor
+                    .try_layout()
+                    .map(|l| l.width())
+                    .unwrap_or(0.0)
+            };
+            // For single-line inputs, vertically center the text and apply horizontal `text-align`.
             let y_offset = self.node.text_input_v_centering_offset(self.scale);
+            let x_offset = self
+                .node
+                .text_input_h_alignment_offset(self.scale, active_width);
             let pos = Point {
-                x: pos.x,
+                x: pos.x + x_offset,
                 y: pos.y + y_offset,
             };
 
@@ -1979,6 +2028,44 @@ impl ElementCx<'_, '_> {
                 let mut clip = self.frame.content_box;
                 clip.x1 = stepper.x0 * self.scale;
                 scene.push_clip_layer(Fill::NonZero, self.transform, &clip);
+            }
+            if is_empty
+                && let Some(placeholder) = input_data.placeholder_layout.as_deref()
+            {
+                let placeholder_color = if let Some((color, opacity)) =
+                    self.context.dom.placeholder_color(self.node.id)
+                {
+                    let c = color.as_srgb_color();
+                    c.with_alpha(c.components[3] * opacity)
+                } else {
+                    let c = self.style.get_inherited_text().color.as_srgb_color();
+                    c.with_alpha(c.components[3] * 0.54)
+                };
+                for line in placeholder.lines() {
+                    for item in line.items() {
+                        let parley::PositionedLayoutItem::GlyphRun(glyphs) = item else {
+                            continue;
+                        };
+                        let run = glyphs.run();
+                        scene.draw_glyphs(
+                            run.font(),
+                            run.font_size(),
+                            true,
+                            bytemuck::cast_slice(run.normalized_coords()),
+                            Vec2::ZERO,
+                            Fill::NonZero,
+                            &anyrender::Paint::from(placeholder_color),
+                            1.0,
+                            transform,
+                            None,
+                            glyphs.positioned_glyphs().map(|glyph| anyrender::Glyph {
+                                id: glyph.id as _,
+                                x: glyph.x,
+                                y: glyph.y,
+                            }),
+                        );
+                    }
+                }
             }
             if self.node.is_focussed() {
                 // Render selection/caret
@@ -2009,16 +2096,18 @@ impl ElementCx<'_, '_> {
             }
 
             // Render text
-            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
-            crate::text::stroke_text(
-                scene,
-                input_data.editor.try_layout().unwrap().lines(),
-                self.context.dom,
-                transform,
-                self.scale,
-                self.node.id,
-                &mut draw_text_context,
-            );
+            if !is_empty {
+                let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+                crate::text::stroke_text(
+                    scene,
+                    input_data.editor.try_layout().unwrap().lines(),
+                    self.context.dom,
+                    transform,
+                    self.scale,
+                    self.node.id,
+                    &mut draw_text_context,
+                );
+            }
             if self.node.is_focussed() {
                 // Selected text uses the native highlight foreground independently
                 // of the author's normal input color.
@@ -2215,7 +2304,11 @@ impl ElementCx<'_, '_> {
         let x = self.frame.content_box.origin().x;
         let y = self.frame.content_box.origin().y;
 
-        // let object_fit = self.style.clone_object_fit();
+        let object_fit = if self.node.local_name() == "img" || self.element.content_image.is_some() {
+            self.style.clone_object_fit()
+        } else {
+            ObjectFit::Contain
+        };
         let object_position = self.style.clone_object_position();
 
         // Apply object-fit algorithm
@@ -2227,7 +2320,7 @@ impl ElementCx<'_, '_> {
             width: svg_size.width(),
             height: svg_size.height(),
         };
-        let paint_size = compute_object_fit(container_size, Some(object_size), ObjectFit::Contain);
+        let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
 
         // Compute object-position
         let x_offset = object_position.horizontal.resolve(
@@ -2251,7 +2344,8 @@ impl ElementCx<'_, '_> {
     }
 
     fn draw_image(&self, scene: &mut impl PaintScene) {
-        if let Some(canvas) = self.element.canvas_data()
+        if self.element.content_image.is_none()
+            && let Some(canvas) = self.element.canvas_data()
             && let Some([width, height]) = canvas.texture_size
         {
             let rect = self.frame.content_box;
@@ -2267,7 +2361,7 @@ impl ElementCx<'_, '_> {
                 &Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
             return;
         }
-        if let Some(image) = self.element.raster_image_data() {
+        if let Some(image) = self.element.effective_raster_image_data() {
             let x = self.frame.content_box.origin().x;
             let y = self.frame.content_box.origin().y;
 

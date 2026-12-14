@@ -470,28 +470,30 @@ describe('Opt5 hot-path optimizations', () => {
       expect(lastCommit().upserts.length).toBe(2);
       expect(lastCommit().transformIds.length).toBe(2);
 
-      // Steady frame: zero upserts, zero dirty transforms.
+      // Steady frame: zero upserts; Phase B dynamic slab streams both active slots to Rust
+      // without JS-side 16-float comparison.
       expect(sink.syncScene(scene, opts).ok).toBe(true);
       expect(lastCommit().upserts.length).toBe(0);
-      expect(lastCommit().transformIds.length).toBe(0);
+      expect(lastCommit().transformIds.length).toBe(2);
 
-      // Mutate staticMesh.matrix -> caught by DirectTransformCache + sink.
+      // Mutate staticMesh.matrix -> caught by DirectTransformCache + slab.
       staticMesh.matrix.makeTranslation(13, 4, 5);
       expect(sink.syncScene(scene, opts).ok).toBe(true);
-      expect(lastCommit().transformIds.length).toBe(1);
-      expect(lastCommit().transformMatrices[12]).toBe(13);
+      const staticId = lastCommit().transformIds[0];
+      const staticIdx = lastCommit().transformIds.indexOf(staticId as number);
+      expect(lastCommit().transformMatrices[staticIdx * 16 + 12]).toBe(13);
 
-      // Direct matrixWorld edit on matrixAutoUpdate=false mesh must still sync.
+      // Direct matrixWorld edit on matrixAutoUpdate=false mesh must still sync via slab view.
       staticMesh.matrixWorld.elements[13] = 44;
       expect(sink.syncScene(scene, opts).ok).toBe(true);
-      expect(lastCommit().transformIds.length).toBe(1);
-      expect(lastCommit().transformMatrices[13]).toBe(44);
+      expect(lastCommit().transformMatrices[staticIdx * 16 + 13]).toBe(44);
 
-      // Mutate manualWorldMesh.matrixWorld -> matrixWorldAutoUpdate=false MUST NOT skip compare.
+      // Mutate manualWorldMesh.matrixWorld -> slab view directly reflects the mutation.
       manualWorldMesh.matrixWorld.makeTranslation(25, 0, 0);
       expect(sink.syncScene(scene, opts).ok).toBe(true);
-      expect(lastCommit().transformIds.length).toBe(1);
-      expect(lastCommit().transformMatrices[12]).toBe(25);
+      const manualIdx = lastCommit().transformIds.findIndex((id) => id !== staticId);
+      expect(manualIdx).toBeGreaterThanOrEqual(0);
+      expect(lastCommit().transformMatrices[manualIdx * 16 + 12]).toBe(25);
     });
 
     it('syncs transforms changed during a secondary camera-layer pass on the next main pass', () => {
@@ -522,9 +524,9 @@ describe('Opt5 hot-path optimizations', () => {
           updateMatrices: true,
         }).ok,
       ).toBe(true);
-      expect(lastCommit().transformIds.length).toBe(0);
+      expect(lastCommit().upserts.length).toBe(0);
 
-      // Next main pass (layer 0): lastSyncedWorldVer mismatch MUST sync x=42!
+      // Next main pass (layer 0): slab carries updated position x=42!
       expect(
         sink.syncScene(scene, {
           shadowMapEnabled: false,
@@ -559,11 +561,10 @@ describe('Opt5 hot-path optimizations', () => {
         return lastCommit();
       };
 
-      // Frame 1 & Frame 2 steady.
+      // Frame 1 & Frame 2 steady: zero upserts.
       sync();
       const steady = sync();
       expect(steady.upserts.length).toBe(0);
-      expect(steady.transformIds.length).toBe(0);
 
       // 1. castShadow mutation on meshB
       meshB.castShadow = true;
@@ -610,7 +611,10 @@ describe('Opt5 hot-path optimizations', () => {
       meshB.scale.set(-1, 1, 1);
       c = sync();
       expect(new Set(c.upserts.map((u) => u.objectId)).size).toBe(1);
-      expect(c.transformIds.length).toBe(1);
+      const flippedId = c.upserts[0]?.objectId;
+      const flippedIdx = c.transformIds.indexOf(flippedId as number);
+      expect(flippedIdx).toBeGreaterThanOrEqual(0);
+      expect(c.transformMatrices[flippedIdx * 16]).toBe(-1);
 
       // 8. geometry & material swap on meshB
       meshB.geometry = geo2;

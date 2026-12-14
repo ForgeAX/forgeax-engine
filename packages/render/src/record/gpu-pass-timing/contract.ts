@@ -1,4 +1,4 @@
-import type { RhiCaps } from '@forgeax/engine-rhi';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import type { GpuPassTimingError } from './errors.js';
 
 export const GPU_PASS_TIMING_SCHEMA_VERSION = '1.0' as const;

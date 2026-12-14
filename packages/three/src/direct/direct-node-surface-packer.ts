@@ -2,16 +2,25 @@
 
 import type { Camera, Material, Texture } from 'three/src/Three.Core.js';
 import { time as tslTimeNode } from 'three/src/Three.TSL.js';
-import type {
-  DirectNodeSurfacePlan,
-  DirectNodeSurfaceTextureBinding,
-  FlatCameraMatrixProp,
-  FlatUniformPlan,
-  FlatUniformReader,
-  FlatUniformSource,
-  FlatUniformValueKind,
-  MaterialUniformSource,
-  ThreeUniformItemLike,
+import {
+  type DirectNodeSurfacePlan,
+  type DirectNodeSurfaceTextureBinding,
+  FLAT_DYN_AUX_READERS,
+  FLAT_DYN_AUX_TEX_ONLY,
+  FLAT_DYN_CAMERA_MATRIX,
+  FLAT_DYN_FRAME_TIME,
+  FLAT_DYN_OBJECT_REF,
+  FLAT_DYN_UNIFORM_NODE,
+  FLAT_DYN_UPDATE_NODES,
+  type FlatCameraMatrixProp,
+  type FlatUniformPlan,
+  type FlatUniformReader,
+  type FlatUniformSource,
+  type FlatUniformValueKind,
+  type MaterialUniformSource,
+  type ThreeUniformItemLike,
+  type TrackedUniformNode,
+  type UniqueFlatUniformNode,
 } from './direct-node-surface';
 
 let cachedI32Out: Float32Array | undefined;
@@ -244,6 +253,130 @@ function resolveFlatItemSource(
   return undefined;
 }
 
+const STANDARD_MATERIAL_SCALAR_REF_PROPS = new Set<string>([
+  'color',
+  'opacity',
+  'emissive',
+  'emissiveIntensity',
+  'roughness',
+  'metalness',
+  'alphaTest',
+  'aoMapIntensity',
+  'normalScale',
+  'clearcoat',
+  'clearcoatRoughness',
+  'sheen',
+  'sheenColor',
+  'sheenRoughness',
+  'ior',
+  'transmission',
+  'anisotropy',
+  'anisotropyRotation',
+  'specularIntensity',
+  'specularColor',
+  'envMapIntensity',
+]);
+
+function needsAuxMaterialReader(source: FlatUniformSource): boolean {
+  return (
+    source.kind === 'material-ref' &&
+    (source.explicitMaterial !== undefined ||
+      source.properties.length > 1 ||
+      !STANDARD_MATERIAL_SCALAR_REF_PROPS.has(source.prop0))
+  );
+}
+
+function buildReaderOpsIfNeeded(readers: readonly FlatUniformReader[]): Uint8Array | undefined {
+  return readers.length > 0 ? buildReaderOps(readers) : undefined;
+}
+
+export function finalizeFlatUniformPlan(
+  updateNodes: readonly unknown[],
+  readers: readonly FlatUniformReader[],
+): FlatUniformPlan {
+  const dynamicReaders: FlatUniformReader[] = [];
+  const auxReaders: FlatUniformReader[] = [];
+  const uniqueUniformNodes: UniqueFlatUniformNode[] = [];
+  const seenUniformNodes = new Set<object>();
+  let dynamicKindMask = updateNodes.length > 0 ? FLAT_DYN_UPDATE_NODES : 0;
+  let hasNonTexAux = false;
+
+  for (let i = 0; i < readers.length; i++) {
+    const reader = readers[i] as FlatUniformReader;
+    const source = reader.source;
+    if (source.kind === 'uniform-node') {
+      dynamicReaders.push(reader);
+      dynamicKindMask |= FLAT_DYN_UNIFORM_NODE;
+      if (!seenUniformNodes.has(source.node)) {
+        seenUniformNodes.add(source.node);
+        uniqueUniformNodes.push({ node: source.node, valueKind: reader.valueKind });
+      }
+    } else if (source.kind === 'frame-time') {
+      dynamicReaders.push(reader);
+      dynamicKindMask |= FLAT_DYN_FRAME_TIME;
+    } else if (source.kind === 'camera-matrix') {
+      dynamicReaders.push(reader);
+      dynamicKindMask |= FLAT_DYN_CAMERA_MATRIX;
+    } else if (source.kind === 'object-ref') {
+      dynamicReaders.push(reader);
+      dynamicKindMask |= FLAT_DYN_OBJECT_REF;
+    } else if (source.kind === 'texture-matrix' || source.kind === 'texture-flipy') {
+      auxReaders.push(reader);
+      dynamicKindMask |= FLAT_DYN_AUX_READERS;
+    } else if (needsAuxMaterialReader(source)) {
+      auxReaders.push(reader);
+      dynamicKindMask |= FLAT_DYN_AUX_READERS;
+      hasNonTexAux = true;
+    }
+  }
+  if (auxReaders.length > 0 && !hasNonTexAux) {
+    dynamicKindMask |= FLAT_DYN_AUX_TEX_ONLY;
+  }
+
+  const readerOps = buildReaderOpsIfNeeded(readers);
+  const finalDynamicReaders = dynamicReaders.length === readers.length ? readers : dynamicReaders;
+  const dynamicReaderOps =
+    finalDynamicReaders === readers ? readerOps : buildReaderOpsIfNeeded(finalDynamicReaders);
+  const auxReaderOps = buildReaderOpsIfNeeded(auxReaders);
+  return {
+    updateNodes,
+    readers,
+    readerOps,
+    dynamicReaders: finalDynamicReaders,
+    dynamicReaderOps,
+    ...(auxReaders.length > 0 ? { auxReaders, auxReaderOps } : {}),
+    ...(uniqueUniformNodes.length > 0 ? { uniqueUniformNodes } : {}),
+    dynamicKindMask,
+  };
+}
+
+export function createTrackedUniformNode(
+  node: { readonly value?: unknown },
+  valueKind: FlatUniformValueKind,
+): TrackedUniformNode {
+  const snapshot = new Float32Array(flatUniformKindFloatCount(valueKind));
+  writeFlatReaderValue(valueKind, node.value, snapshot, 0);
+  return {
+    node,
+    valueKind,
+    snapshot,
+    lastPolledEpoch: -1,
+    lastChangedEpoch: -1,
+  };
+}
+
+export function pollTrackedUniformNode(tracked: TrackedUniformNode, frameEpoch: number): boolean {
+  if (tracked.lastPolledEpoch === frameEpoch) {
+    return tracked.lastChangedEpoch === frameEpoch;
+  }
+  tracked.lastPolledEpoch = frameEpoch;
+  if (writeFlatReaderValue(tracked.valueKind, tracked.node.value, tracked.snapshot, 0)) {
+    tracked.lastChangedEpoch = frameEpoch;
+    return true;
+  }
+  return false;
+}
+
 export function compileFlatUniformPlan(
   updateNodes: readonly unknown[],
   uniformSources: readonly MaterialUniformSource[],
@@ -303,7 +436,7 @@ export function compileFlatUniformPlan(
       readers.push({ dstOffset, endOffset, valueKind, source });
     }
   }
-  return { updateNodes: remainingUpdateNodes, readers };
+  return finalizeFlatUniformPlan(remainingUpdateNodes, readers);
 }
 
 function readTextureFlipY(tex: Texture | undefined): number {
@@ -326,18 +459,6 @@ function readTextureFlipY(tex: Texture | undefined): number {
   return 0;
 }
 
-function hasNonDefaultTextureTransform(tex: Texture): boolean {
-  return (
-    tex.offset.x !== 0 ||
-    tex.offset.y !== 0 ||
-    tex.repeat.x !== 1 ||
-    tex.repeat.y !== 1 ||
-    tex.rotation !== 0 ||
-    tex.center.x !== 0 ||
-    tex.center.y !== 0
-  );
-}
-
 function isNonIdentityMat3Elements(e: ArrayLike<number>): boolean {
   return (
     e[0] !== 1 ||
@@ -350,39 +471,6 @@ function isNonIdentityMat3Elements(e: ArrayLike<number>): boolean {
     e[6] !== 0 ||
     e[7] !== 0
   );
-}
-
-function readFlatSourceValue(
-  material: Material,
-  source: FlatUniformSource,
-  frameTimeSeconds: number,
-  camera: Camera | undefined,
-): unknown {
-  if (source.kind === 'uniform-node') return source.node.value;
-  if (source.kind === 'frame-time') return frameTimeSeconds;
-  if (source.kind === 'camera-matrix') {
-    return camera !== undefined ? camera[source.prop] : undefined;
-  }
-  if (source.kind === 'texture-matrix') {
-    const tex = resolveDirectNodeSurfaceBindingTexture(source.binding, material);
-    if (tex === undefined) return undefined;
-    if (
-      tex.matrixAutoUpdate === true &&
-      (hasNonDefaultTextureTransform(tex) || isNonIdentityMat3Elements(tex.matrix.elements))
-    ) {
-      tex.updateMatrix();
-    }
-    return tex.matrix;
-  }
-  if (source.kind === 'texture-flipy') {
-    return readTextureFlipY(resolveDirectNodeSurfaceBindingTexture(source.binding, material));
-  }
-  const root =
-    source.kind === 'material-ref' ? (source.explicitMaterial ?? material) : source.target;
-  if (source.properties.length === 1) {
-    return (root as unknown as Record<string, unknown>)[source.prop0];
-  }
-  return readMaterialRefValue(root as Material, source.properties);
 }
 
 function writeI32Slot(out: Float32Array, idx: number, value: number): boolean {
@@ -614,20 +702,395 @@ function writeFlatReaderValue(
   return writeFlatMatrix(kind, val as { readonly elements?: ArrayLike<number> }, out, dst);
 }
 
+const SRC_OP_UNIFORM = 0;
+const SRC_OP_FRAME_TIME = 1;
+const SRC_OP_CAMERA_MAT = 2;
+const SRC_OP_TEX_MAT = 3;
+const SRC_OP_TEX_FLIPY = 4;
+const SRC_OP_MAT_REF_1 = 5;
+const SRC_OP_MAT_REF_N = 6;
+const SRC_OP_OBJ_REF_1 = 7;
+const SRC_OP_OBJ_REF_N = 8;
+
+const VAL_OP_FLOAT = 0;
+const VAL_OP_INT = 1;
+const VAL_OP_UINT = 2;
+const VAL_OP_COLOR = 3;
+const VAL_OP_VEC2 = 4;
+const VAL_OP_VEC3 = 5;
+const VAL_OP_VEC4 = 6;
+const VAL_OP_MAT3 = 7;
+const VAL_OP_MAT4 = 8;
+const VAL_OP_OTHER = 9;
+
+const FUSED_UNIFORM_FLOAT = 0;
+const FUSED_UNIFORM_VEC2 = 1;
+const FUSED_UNIFORM_VEC3 = 2;
+const FUSED_UNIFORM_VEC4 = 3;
+const FUSED_UNIFORM_COLOR = 4;
+const FUSED_FRAME_TIME = 5;
+const FUSED_MAT_REF_FLOAT = 6;
+const FUSED_MAT_REF_COLOR = 7;
+const FUSED_TEX_MAT3 = 8;
+const FUSED_TEX_FLIPY = 9;
+
+const readerOpsCache = new WeakMap<readonly FlatUniformReader[], Uint8Array>();
+
+function coldUniformSourceOp(source: FlatUniformSource): number {
+  switch (source.kind) {
+    case 'uniform-node':
+      return SRC_OP_UNIFORM;
+    case 'frame-time':
+      return SRC_OP_FRAME_TIME;
+    case 'camera-matrix':
+      return SRC_OP_CAMERA_MAT;
+    case 'texture-matrix':
+      return SRC_OP_TEX_MAT;
+    case 'texture-flipy':
+      return SRC_OP_TEX_FLIPY;
+    case 'material-ref':
+      return source.properties.length === 1 ? SRC_OP_MAT_REF_1 : SRC_OP_MAT_REF_N;
+    case 'object-ref':
+      return source.properties.length === 1 ? SRC_OP_OBJ_REF_1 : SRC_OP_OBJ_REF_N;
+  }
+}
+
+function coldUniformValueOp(kind: FlatUniformValueKind): number {
+  switch (kind) {
+    case 'float':
+      return VAL_OP_FLOAT;
+    case 'color':
+      return VAL_OP_COLOR;
+    case 'vec2':
+      return VAL_OP_VEC2;
+    case 'vec3':
+      return VAL_OP_VEC3;
+    case 'vec4':
+      return VAL_OP_VEC4;
+    case 'mat3':
+      return VAL_OP_MAT3;
+    case 'mat4':
+      return VAL_OP_MAT4;
+    case 'int':
+      return VAL_OP_INT;
+    case 'uint':
+      return VAL_OP_UINT;
+    default:
+      return VAL_OP_OTHER;
+  }
+}
+
+function buildReaderOps(readers: readonly FlatUniformReader[]): Uint8Array {
+  const len = readers.length;
+  const ops = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    const r = readers[i] as FlatUniformReader;
+    const s = r.source;
+    const k = r.valueKind;
+    if (s.kind === 'uniform-node') {
+      if (k === 'float') {
+        ops[i] = FUSED_UNIFORM_FLOAT;
+        continue;
+      }
+      if (k === 'vec2') {
+        ops[i] = FUSED_UNIFORM_VEC2;
+        continue;
+      }
+      if (k === 'vec3') {
+        ops[i] = FUSED_UNIFORM_VEC3;
+        continue;
+      }
+      if (k === 'vec4') {
+        ops[i] = FUSED_UNIFORM_VEC4;
+        continue;
+      }
+      if (k === 'color') {
+        ops[i] = FUSED_UNIFORM_COLOR;
+        continue;
+      }
+    } else if (s.kind === 'frame-time' && k === 'float') {
+      ops[i] = FUSED_FRAME_TIME;
+      continue;
+    } else if (s.kind === 'material-ref' && s.properties.length === 1) {
+      if (k === 'float') {
+        ops[i] = FUSED_MAT_REF_FLOAT;
+        continue;
+      }
+      if (k === 'color') {
+        ops[i] = FUSED_MAT_REF_COLOR;
+        continue;
+      }
+    } else if (s.kind === 'texture-matrix' && k === 'mat3') {
+      ops[i] = FUSED_TEX_MAT3;
+      continue;
+    } else if (s.kind === 'texture-flipy' && k === 'float') {
+      ops[i] = FUSED_TEX_FLIPY;
+      continue;
+    }
+    ops[i] = ((coldUniformSourceOp(s) + 1) << 4) | coldUniformValueOp(k);
+  }
+  readerOpsCache.set(readers, ops);
+  return ops;
+}
+
+const textureMatrixSnapCache = new WeakMap<Texture, Float64Array>();
+
+function ensureAutoTextureMatrixCurrent(tex: Texture): void {
+  const e = tex.matrix.elements;
+  const ox = tex.offset.x;
+  const oy = tex.offset.y;
+  const rx = tex.repeat.x;
+  const ry = tex.repeat.y;
+  const rot = tex.rotation;
+  const cx = tex.center.x;
+  const cy = tex.center.y;
+  if (hasIdentityTextureInputs(tex) && !isNonIdentityMat3Elements(e)) return;
+  let snap = textureMatrixSnapCache.get(tex);
+  if (
+    snap !== undefined &&
+    snap[0] === ox &&
+    snap[1] === oy &&
+    snap[2] === rx &&
+    snap[3] === ry &&
+    snap[4] === rot &&
+    snap[5] === cx &&
+    snap[6] === cy &&
+    snap[7] === e[0] &&
+    snap[8] === e[1] &&
+    snap[9] === e[3] &&
+    snap[10] === e[4] &&
+    snap[11] === e[6] &&
+    snap[12] === e[7]
+  ) {
+    return;
+  }
+  tex.updateMatrix();
+  if (snap === undefined) {
+    snap = new Float64Array(13);
+    textureMatrixSnapCache.set(tex, snap);
+  }
+  snap[0] = ox;
+  snap[1] = oy;
+  snap[2] = rx;
+  snap[3] = ry;
+  snap[4] = rot;
+  snap[5] = cx;
+  snap[6] = cy;
+  snap[7] = e[0] as number;
+  snap[8] = e[1] as number;
+  snap[9] = e[3] as number;
+  snap[10] = e[4] as number;
+  snap[11] = e[6] as number;
+  snap[12] = e[7] as number;
+}
+
+function packColdFlatUniformReader(
+  op: number,
+  r: FlatUniformReader,
+  material: Material,
+  frameTimeSeconds: number,
+  camera: Camera | undefined,
+  out: Float32Array,
+): boolean {
+  const srcOp = (op >> 4) - 1;
+  const valOp = op & 0x0f;
+  const src = r.source;
+  let val: unknown;
+  if (srcOp === SRC_OP_UNIFORM) {
+    val = (src as { readonly node: { readonly value?: unknown } }).node.value;
+  } else if (srcOp === SRC_OP_MAT_REF_1) {
+    const ms = src as {
+      readonly prop0: string;
+      readonly explicitMaterial?: Material | undefined;
+    };
+    val = ((ms.explicitMaterial ?? material) as unknown as Record<string, unknown>)[ms.prop0];
+  } else if (srcOp === SRC_OP_FRAME_TIME) {
+    val = frameTimeSeconds;
+  } else if (srcOp === SRC_OP_OBJ_REF_1) {
+    const os = src as { readonly target: object; readonly prop0: string };
+    val = (os.target as Record<string, unknown>)[os.prop0];
+  } else if (srcOp === SRC_OP_CAMERA_MAT) {
+    const prop = (src as { readonly prop: FlatCameraMatrixProp }).prop;
+    val = camera?.[prop];
+  } else if (srcOp === SRC_OP_TEX_MAT) {
+    const tex = resolveDirectNodeSurfaceBindingTexture(
+      (src as { readonly binding: DirectNodeSurfaceTextureBinding }).binding,
+      material,
+    );
+    if (tex === undefined) return false;
+    if (tex.matrixAutoUpdate === true) {
+      ensureAutoTextureMatrixCurrent(tex);
+    }
+    val = tex.matrix;
+  } else if (srcOp === SRC_OP_TEX_FLIPY) {
+    val = readTextureFlipY(
+      resolveDirectNodeSurfaceBindingTexture(
+        (src as { readonly binding: DirectNodeSurfaceTextureBinding }).binding,
+        material,
+      ),
+    );
+  } else if (srcOp === SRC_OP_MAT_REF_N) {
+    const ms = src as {
+      readonly explicitMaterial?: Material | undefined;
+      readonly properties: readonly string[];
+    };
+    val = readMaterialRefValue(ms.explicitMaterial ?? material, ms.properties);
+  } else {
+    const os = src as { readonly target: object; readonly properties: readonly string[] };
+    val = readMaterialRefValue(os.target as Material, os.properties);
+  }
+
+  return writeColdUniformValue(valOp, r, val, out);
+}
+
+function writeColdUniformValue(
+  operator: number,
+  reader: FlatUniformReader,
+  value: unknown,
+  out: Float32Array,
+): boolean {
+  const offset = reader.dstOffset;
+  if (operator === VAL_OP_FLOAT) return writeF32Slot(out, offset, value as number);
+  if (operator === VAL_OP_INT) return writeI32Slot(out, offset, value as number);
+  if (operator === VAL_OP_UINT) return writeU32Slot(out, offset, value as number);
+  return writeFlatReaderValue(reader.valueKind, value, out, offset);
+}
+
+function writeFusedUniformVector(
+  op: number,
+  value: unknown,
+  out: Float32Array,
+  dst: number,
+): boolean {
+  if (value === null || typeof value !== 'object') return false;
+  if (op === FUSED_UNIFORM_COLOR || op === FUSED_MAT_REF_COLOR) {
+    const c = value as { readonly r: number; readonly g: number; readonly b: number };
+    const red = writeF32Slot(out, dst, c.r);
+    const green = writeF32Slot(out, dst + 1, c.g);
+    const blue = writeF32Slot(out, dst + 2, c.b);
+    return red || green || blue;
+  }
+  const v = value as {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly w: number;
+  };
+  const x = writeF32Slot(out, dst, v.x);
+  const y = writeF32Slot(out, dst + 1, v.y);
+  const z = op !== FUSED_UNIFORM_VEC2 && writeF32Slot(out, dst + 2, v.z);
+  const w = op === FUSED_UNIFORM_VEC4 && writeF32Slot(out, dst + 3, v.w);
+  return x || y || z || w;
+}
+
+function hasIdentityTextureInputs(texture: Texture): boolean {
+  return (
+    texture.offset.x === 0 &&
+    texture.offset.y === 0 &&
+    texture.repeat.x === 1 &&
+    texture.repeat.y === 1 &&
+    texture.rotation === 0 &&
+    texture.center.x === 0 &&
+    texture.center.y === 0
+  );
+}
+
+function packedMat3IsIdentity(out: Float32Array, dst: number): boolean {
+  return (
+    out[dst] === 1 &&
+    out[dst + 5] === 1 &&
+    out[dst + 10] === 1 &&
+    out[dst + 1] === 0 &&
+    out[dst + 2] === 0 &&
+    out[dst + 4] === 0 &&
+    out[dst + 6] === 0 &&
+    out[dst + 8] === 0 &&
+    out[dst + 9] === 0
+  );
+}
+
+function packFusedTextureMatrix(
+  reader: FlatUniformReader,
+  material: Material,
+  out: Float32Array,
+): boolean {
+  const binding = (reader.source as { readonly binding: DirectNodeSurfaceTextureBinding }).binding;
+  const tex = resolveDirectNodeSurfaceBindingTexture(binding, material);
+  if (tex === undefined) return false;
+  const dst = reader.dstOffset;
+  if (tex.matrixAutoUpdate === true) {
+    if (
+      hasIdentityTextureInputs(tex) &&
+      !isNonIdentityMat3Elements(tex.matrix.elements) &&
+      packedMat3IsIdentity(out, dst)
+    ) {
+      return false;
+    }
+    ensureAutoTextureMatrixCurrent(tex);
+  }
+  return writeFlatMatrix('mat3', tex.matrix, out, dst);
+}
+
+function packAuxFlatUniformReader(
+  op: number,
+  r: FlatUniformReader,
+  material: Material,
+  frameTimeSeconds: number,
+  camera: Camera | undefined,
+  out: Float32Array,
+): boolean {
+  const dst = r.dstOffset;
+  if (op === FUSED_MAT_REF_FLOAT) {
+    const ms = r.source as {
+      readonly prop0: string;
+      readonly explicitMaterial?: Material | undefined;
+    };
+    const raw = ((ms.explicitMaterial ?? material) as unknown as Record<string, number>)[
+      ms.prop0
+    ] as number;
+    return writeF32Slot(out, dst, raw);
+  } else if (op === FUSED_MAT_REF_COLOR) {
+    const source = r.source as Extract<FlatUniformSource, { readonly kind: 'material-ref' }>;
+    const owner = (source.explicitMaterial ?? material) as unknown as Record<string, unknown>;
+    return writeFusedUniformVector(op, owner[source.prop0], out, dst);
+  } else if (op === FUSED_TEX_MAT3) {
+    return packFusedTextureMatrix(r, material, out);
+  } else if (op === FUSED_TEX_FLIPY) {
+    const tex = resolveDirectNodeSurfaceBindingTexture(
+      (r.source as { readonly binding: DirectNodeSurfaceTextureBinding }).binding,
+      material,
+    );
+    return writeF32Slot(out, dst, readTextureFlipY(tex));
+  }
+  return packColdFlatUniformReader(op, r, material, frameTimeSeconds, camera, out);
+}
+
 function packFlatUniformReaders(
   material: Material,
   readers: readonly FlatUniformReader[],
   frameTimeSeconds: number,
   camera: Camera | undefined,
   out: Float32Array,
+  precomputedOps?: Uint8Array,
 ): boolean {
+  if (readers.length === 0) return false;
+  const ops = precomputedOps ?? readerOpsCache.get(readers) ?? buildReaderOps(readers);
   let changed = false;
   const outLen = out.length;
   for (let i = 0; i < readers.length; i++) {
     const r = readers[i] as FlatUniformReader;
     if (r.endOffset > outLen) continue;
-    const val = readFlatSourceValue(material, r.source, frameTimeSeconds, camera);
-    if (writeFlatReaderValue(r.valueKind, val, out, r.dstOffset)) {
+    const op = ops[i] as number;
+    const dst = r.dstOffset;
+    if (op === FUSED_UNIFORM_FLOAT) {
+      const raw = (r.source as { readonly node: { readonly value: number } }).node.value;
+      if (writeF32Slot(out, dst, raw)) changed = true;
+    } else if (op <= FUSED_UNIFORM_COLOR) {
+      const node = (r.source as { readonly node: { readonly value?: unknown } }).node;
+      if (writeFusedUniformVector(op, node.value, out, dst)) changed = true;
+    } else if (op === FUSED_FRAME_TIME) {
+      if (writeF32Slot(out, dst, frameTimeSeconds)) changed = true;
+    } else if (packAuxFlatUniformReader(op, r, material, frameTimeSeconds, camera, out)) {
       changed = true;
     }
   }
@@ -695,6 +1158,7 @@ export function packDirectNodeSurfaceExtraParams(
   viewportWidth = 1280,
   viewportHeight = 720,
   viewportRect?: readonly [number, number, number, number],
+  dynamicOnly = false,
 ): boolean {
   const flatPlan = plan.flatUniformPlan;
   if (flatPlan !== undefined) {
@@ -710,12 +1174,14 @@ export function packDirectNodeSurfaceExtraParams(
         viewportRect,
       );
     }
+    const useDynamic = dynamicOnly && flatPlan.dynamicReaders !== undefined;
     return packFlatUniformReaders(
       material,
-      flatPlan.readers,
+      useDynamic ? flatPlan.dynamicReaders : flatPlan.readers,
       frameTimeSeconds,
       camera ?? (plan.frame.camera as unknown as Camera | undefined),
       out,
+      useDynamic ? flatPlan.dynamicReaderOps : flatPlan.readerOps,
     );
   }
   if (plan.updateNodes.length > 0) {
@@ -761,6 +1227,25 @@ export function packDirectNodeSurfaceExtraParams(
     }
   }
   return changed;
+}
+
+export function packDirectNodeSurfaceAuxParams(
+  material: Material,
+  plan: DirectNodeSurfacePlan,
+  frameTimeSeconds: number,
+  out: Float32Array,
+  camera?: Camera,
+): boolean {
+  const flatPlan = plan.flatUniformPlan;
+  if (flatPlan === undefined || flatPlan.auxReaders === undefined) return false;
+  return packFlatUniformReaders(
+    material,
+    flatPlan.auxReaders,
+    frameTimeSeconds,
+    camera ?? (plan.frame.camera as unknown as Camera | undefined),
+    out,
+    flatPlan.auxReaderOps,
+  );
 }
 
 export function extractFallbackNodeColorTexture(material: Material): Texture | undefined {
@@ -846,35 +1331,26 @@ export function readDirectNodeSurfaceTextures(
 }
 
 /**
- * Zero-allocation inline check comparing live TSL texture bindings against a cached
- * `DirectMaterialEntry`'s bound refs, versions, and optional external texture IDs.
+ * Audit-only helper: checks whether any TSL texture slot swapped its bound `Texture` object
+ * reference without incrementing `material.version` (`material.needsUpdate = true`).
  */
-export function directNodeSurfaceTexturesMatchInline(
+export function findDirectNodeSurfaceTextureRefMismatch(
   plan: DirectNodeSurfacePlan,
   material: Material,
   refs: readonly (Texture | undefined)[],
-  vers: readonly number[],
-  externalBindingsChanged: boolean,
-  extIds: readonly (number | undefined)[] | undefined,
-  getCachedTexId: (t: Texture | undefined) => number | undefined,
-): boolean {
+): string | undefined {
   const bindings = plan.textureBindings;
-  if (bindings.length === 0) return true;
-  const slotCount = Math.max(5, plan.maxTextureSlot + 1);
-  if (refs.length !== slotCount) return false;
-  let nonNullLive = 0;
   for (let i = 0; i < bindings.length; i++) {
     const b = bindings[i] as DirectNodeSurfaceTextureBinding;
+    // Already-bound non-null swaps (`texA -> texB` / `tex -> null`) on both `TextureNode.value`
+    // and `materialRef` are synced in `syncBoundTextures`; strict audit only flags unbound
+    // `null -> tex` additions that alter shader structure without `material.needsUpdate = true`.
+    if (b.reflectorBase !== undefined || b.materialRef === undefined) continue;
+    const prev = refs[b.slot];
     const live = resolveDirectNodeSurfaceBindingTexture(b, material);
-    const slot = b.slot;
-    if (live !== refs[slot]) return false;
-    if ((live !== undefined ? live.version : -1) !== vers[slot]) return false;
-    if (externalBindingsChanged && getCachedTexId(live) !== extIds?.[slot]) return false;
-    if (live !== undefined) nonNullLive += 1;
+    if (prev === undefined && live !== undefined) {
+      return `tsl texture slot ${b.slot} added (none -> ${live.name || live.id || 'tex'})`;
+    }
   }
-  let nonNullRefs = 0;
-  for (let i = 0; i < slotCount; i++) {
-    if (refs[i] !== undefined) nonNullRefs += 1;
-  }
-  return nonNullLive === nonNullRefs;
+  return undefined;
 }

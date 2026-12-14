@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { measure, measureVolume } from '../measure';
+import { measure } from '../measure';
 import type { Shape } from '../types';
 import { validate } from '../validate';
+import { measureVolume } from './helpers/brep-test-wrappers';
 import { primitives } from './support';
 
 const cases = primitives();

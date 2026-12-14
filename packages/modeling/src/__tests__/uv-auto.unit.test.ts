@@ -6,7 +6,7 @@ import { encodeSnapshot } from '../fxem';
 import { EDGE_SEAM, EDGE_SHARP } from '../mesh';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
-import { crossedEdges } from '../uv';
+import { crossedEdges } from './helpers/uv-reference';
 
 type Metrics = Record<string, number>;
 

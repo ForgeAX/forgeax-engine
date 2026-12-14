@@ -44,7 +44,8 @@
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
-    "@zappar/msdf-generator": "1.2.4"
+    "@zappar/msdf-generator": "1.2.4",
+    "@forgeax/engine-geometry": "workspace:*"
   },
   "devDependencies": {
     "@forgeax/engine-remote": "workspace:*",

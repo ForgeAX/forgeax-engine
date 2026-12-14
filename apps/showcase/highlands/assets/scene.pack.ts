@@ -2,6 +2,7 @@ import { quat } from '@forgeax/engine/math';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
 import {
   CharacterController,
+  CharacterMotor,
   Collider,
   ColliderShapeValue,
   RigidBody,
@@ -33,7 +34,7 @@ import {
   VolumetricFogSamplingValue,
 } from '@forgeax/engine/render';
 import { ChildOf, Name, Transform } from '@forgeax/engine/scene';
-import { Skin } from '@forgeax/engine/skinning';
+import { Skin } from '@forgeax/engine/geometry/skinning';
 import type { AssetGuid, SceneAsset, SceneEntity } from '@forgeax/engine/types';
 import { ok } from '@forgeax/engine/types';
 import { assetGuid, guidText, PACKAGE_IDS } from './shared/asset-refs.ts';
@@ -64,7 +65,8 @@ import { thresholdAsset, TUFT_VARIANTS } from './env/threshold.pack.ts';
 import { doorMesh } from './env/threshold-door.pack.ts';
 import { CLOUD_MATERIAL } from './sky/cloud.pack.ts';
 import { DAWN_SKY } from './sky/dawn-sky.pack.ts';
-import { CAMERA_DISTANCE, CAMERA_TARGET_HEIGHT, INITIAL_CAMERA_PITCH, orbitPosition } from './shared/third-person.ts';
+import { orbitPosition } from '@forgeax/engine/scene';
+import { CAMERA_DISTANCE, CAMERA_TARGET_HEIGHT, INITIAL_CAMERA_PITCH } from './shared/third-person.ts';
 
 // The outlet spray particles stall the renderer beside the lake's single-layer medium (the
 // morning: frames stop at about 12, host frame p95 near 5 s; docs/feedback.md). Only the
@@ -722,6 +724,7 @@ function showcaseScene(): SceneAsset {
             autoStepMinWidth: 0.15,
             snapToGroundDist: 0.24,
           },
+          CharacterMotor: { gravity: 17, jumpSpeed: 6.25 },
         },
       }),
       meshEntity('player-body', 'Player Body', assetGuid(PACKAGE_IDS.character, 'mesh/player'), [0, 0, 0], [1, 1, 1], [0, 0, 0, 1], {
@@ -748,6 +751,7 @@ export default definePack({
     Atmosphere,
     Camera,
     CharacterController,
+    CharacterMotor,
     ChildOf,
     Collider,
     DirectionalLight,

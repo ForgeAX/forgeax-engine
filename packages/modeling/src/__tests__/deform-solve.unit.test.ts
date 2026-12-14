@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { meanCurvatures } from '../deform-solve';
 import { meshVolume, type Tuple3 } from '../geom';
 import type { EditMesh } from '../mesh';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
+import { meanCurvatures } from './helpers/deform-reference';
 
 const R = 2 / Math.PI;
 

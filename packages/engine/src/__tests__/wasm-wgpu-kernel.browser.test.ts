@@ -15,7 +15,7 @@ import {
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
-import { ensureReady } from '@forgeax/engine-wgpu-wasm';
+import { ensureReady } from '@forgeax/engine-render-wasm';
 import { expect, it } from 'vitest';
 
 const IDENTITY_VP = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);

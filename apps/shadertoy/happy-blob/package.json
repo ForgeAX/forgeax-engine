@@ -16,7 +16,9 @@
   "forgeax": {
     "smokeInvocation": "pnpm --filter @forgeax/engine-shadertoy-happy-blob smoke",
     "rhiDebug": {
-      "riskFamilies": ["programmable-pipelines"]
+      "riskFamilies": [
+        "programmable-pipelines"
+      ]
     },
     "metrics": {
       "bundle-size": {
@@ -55,7 +57,7 @@
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*",
-    "@webgpu/types": "^0.1.74"
+    "@webgpu/types": "^0.1.74",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

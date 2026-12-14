@@ -133,8 +133,13 @@ export interface AuthoredSlotMap {
   readonly hasMask: boolean;
   readonly hasEmissive: boolean;
   readonly hasPosition: boolean;
+  readonly hasVertexClip: boolean;
+  readonly effectivePositionNode: unknown;
   readonly hasCastShadow: boolean;
   readonly hasCustomFrag: boolean;
+  readonly hasBackdrop: boolean;
+  readonly hasBackdropAlpha: boolean;
+  readonly hasTransmissionNode: boolean;
   readonly colorSlot: number;
   readonly normalSlot: number;
   readonly pbrSlot: number;
@@ -145,6 +150,12 @@ export interface AuthoredSlotMap {
   readonly anisoSlot: number;
   readonly sheenSlot: number;
   readonly clearcoatSlot: number;
+  readonly iridescenceSlot: number;
+  readonly envSlot: number;
+  readonly receivedShadowSlot0: number;
+  readonly receivedShadowSlot1: number;
+  readonly backdropSlot: number;
+  readonly transmissionSlot: number;
   readonly fragmentNode: unknown;
 }
 
@@ -239,23 +250,26 @@ function resolveEffectiveSurfaceRec(rec: Record<string, unknown>): Record<string
 
 let sharedTypeProbeBuilder: WGSLNodeBuilder | undefined;
 
-function buildCastShadowSlotMember(csNode: unknown): unknown {
-  let nodeType: string | null | undefined;
-  if (csNode !== null && typeof csNode === 'object') {
-    const typed = csNode as {
-      readonly nodeType?: string | null;
-      getNodeType?(builder: WGSLNodeBuilder): string | null;
-    };
-    nodeType = typed.nodeType;
-    if (nodeType == null && typeof typed.getNodeType === 'function') {
-      try {
-        sharedTypeProbeBuilder ??= new WGSLNodeBuilder(undefined as never, undefined as never);
-        nodeType = typed.getNodeType(sharedTypeProbeBuilder);
-      } catch {
-        nodeType = undefined;
-      }
+export function probeTslNodeType(node: unknown): string | undefined {
+  if (node === null || node === undefined || typeof node !== 'object') return undefined;
+  const typed = node as {
+    readonly nodeType?: string | null;
+    getNodeType?(builder: WGSLNodeBuilder): string | null;
+  };
+  let nodeType = typed.nodeType;
+  if (nodeType == null && typeof typed.getNodeType === 'function') {
+    try {
+      sharedTypeProbeBuilder ??= new WGSLNodeBuilder(undefined as never, undefined as never);
+      nodeType = typed.getNodeType(sharedTypeProbeBuilder);
+    } catch {
+      nodeType = undefined;
     }
   }
+  return nodeType ?? undefined;
+}
+
+function buildCastShadowSlotMember(csNode: unknown): unknown {
+  const nodeType = probeTslNodeType(csNode);
   if (nodeType === 'float' || nodeType === 'bool' || nodeType === 'int' || nodeType === 'uint') {
     return vec4(0.0, 0.0, 0.0, float(csNode as never));
   }
@@ -265,10 +279,25 @@ function buildCastShadowSlotMember(csNode: unknown): unknown {
   return vec4(csNode as never);
 }
 
+function resolveVertexAndPositionSlots(rec: Record<string, unknown>): {
+  readonly hasPosition: boolean;
+  readonly hasVertexClip: boolean;
+  readonly effectivePositionNode: unknown;
+} {
+  const rawVertex = rec.vertexNode;
+  const hasVertexClip = rawVertex != null && probeTslNodeType(rawVertex) === 'vec4';
+  const effectivePositionNode = !hasVertexClip ? (rawVertex ?? rec.positionNode) : rec.positionNode;
+  return {
+    hasPosition: effectivePositionNode != null,
+    hasVertexClip,
+    effectivePositionNode,
+  };
+}
+
 function buildCustomFragSlotLayout(
   rec: Record<string, unknown>,
   customFrag: unknown,
-  hasPosition: boolean,
+  vsInfo: ReturnType<typeof resolveVertexAndPositionSlots>,
   hasCastShadow: boolean,
 ): AuthoredSlotMap {
   const members: unknown[] = [vec4(customFrag as never)];
@@ -295,9 +324,14 @@ function buildCustomFragSlotLayout(
     hasAlphaTest: false,
     hasMask,
     hasEmissive: false,
-    hasPosition,
+    hasPosition: vsInfo.hasPosition,
+    hasVertexClip: vsInfo.hasVertexClip,
+    effectivePositionNode: vsInfo.effectivePositionNode,
     hasCastShadow,
     hasCustomFrag: true,
+    hasBackdrop: false,
+    hasBackdropAlpha: false,
+    hasTransmissionNode: false,
     colorSlot: 0,
     normalSlot: -1,
     pbrSlot: -1,
@@ -308,6 +342,12 @@ function buildCustomFragSlotLayout(
     anisoSlot: -1,
     sheenSlot: -1,
     clearcoatSlot: -1,
+    iridescenceSlot: -1,
+    envSlot: -1,
+    receivedShadowSlot0: -1,
+    receivedShadowSlot1: -1,
+    backdropSlot: -1,
+    transmissionSlot: -1,
     fragmentNode: outputStruct(...(members as [never, ...never[]])),
   };
 }
@@ -404,14 +444,127 @@ function buildColorSlotWithDiffuseSeed(
   })();
 }
 
+function buildIridescenceSlotNode(
+  rec: Record<string, unknown>,
+  eff: Record<string, unknown>,
+): unknown {
+  const ownRange =
+    Object.hasOwn(rec, 'iridescenceThicknessRange') && Array.isArray(rec.iridescenceThicknessRange)
+      ? rec.iridescenceThicknessRange
+      : undefined;
+  const defIrid =
+    typeof rec.iridescence === 'number' && rec.iridescence > 0 ? rec.iridescence : 1.0;
+  const defIor = typeof rec.iridescenceIOR === 'number' ? rec.iridescenceIOR : 1.3;
+  const defThk =
+    typeof rec.iridescenceThicknessMaximum === 'number'
+      ? rec.iridescenceThicknessMaximum
+      : typeof ownRange?.[1] === 'number'
+        ? ownRange[1]
+        : 400.0;
+  const iridN = eff.iridescenceNode != null ? float(eff.iridescenceNode as never) : float(defIrid);
+  const iorN =
+    eff.iridescenceIORNode != null ? float(eff.iridescenceIORNode as never) : float(defIor);
+  const thkN =
+    eff.iridescenceThicknessNode != null
+      ? float(eff.iridescenceThicknessNode as never)
+      : float(defThk);
+  return vec4(iridN, iorN, thkN, 0.0);
+}
+
+function appendReceivedShadowSlots(
+  rawShadow: unknown,
+  members: unknown[],
+): { readonly s0: number; readonly s1: number } {
+  if (rawShadow == null) return { s0: -1, s1: -1 };
+  let node0: unknown;
+  let node1: unknown;
+  if (typeof rawShadow === 'function') {
+    try {
+      const fn = rawShadow as (shadow: unknown) => unknown;
+      node0 = vec3(fn(float(0.0)) as never);
+      node1 = vec3(fn(float(1.0)) as never);
+    } catch {
+      return { s0: -1, s1: -1 };
+    }
+  } else {
+    node0 = vec3(rawShadow as never);
+    node1 = node0;
+  }
+  const s0 = members.length;
+  members.push(vec4(node0 as never, 0.0));
+  const s1 = members.length;
+  members.push(vec4(node1 as never, 0.0));
+  return { s0, s1 };
+}
+
+function appendExtendedPhysicalAndEnvSlots(
+  rec: Record<string, unknown>,
+  eff: Record<string, unknown>,
+  existingSheenSlot: number,
+  members: unknown[],
+) {
+  let sheenSlot = existingSheenSlot;
+  if (sheenSlot < 0 && (eff.sheenNode != null || eff.sheenRoughnessNode != null)) {
+    sheenSlot = members.length;
+    const sc = eff.sheenNode != null ? vec3(eff.sheenNode as never) : vec3(-1.0, -1.0, -1.0);
+    const sr =
+      eff.sheenRoughnessNode != null ? float(eff.sheenRoughnessNode as never) : float(-1.0);
+    members.push(vec4(sc as never, sr as never));
+  }
+  let iridescenceSlot = -1;
+  if (
+    eff.iridescenceNode != null ||
+    eff.iridescenceIORNode != null ||
+    eff.iridescenceThicknessNode != null
+  ) {
+    iridescenceSlot = members.length;
+    members.push(buildIridescenceSlotNode(rec, eff));
+  }
+  let envSlot = -1;
+  if (eff.envNode != null) {
+    envSlot = members.length;
+    members.push(vec4(vec3(eff.envNode as never), 1.0));
+  }
+  const recv = appendReceivedShadowSlots(rec.receivedShadowNode, members);
+  const hasBackdrop = eff.backdropNode != null;
+  const hasBackdropAlpha = eff.backdropAlphaNode != null;
+  let backdropSlot = -1;
+  if (hasBackdrop || hasBackdropAlpha) {
+    backdropSlot = members.length;
+    const bd = hasBackdrop ? vec3(eff.backdropNode as never) : vec3(-1.0, -1.0, -1.0);
+    const bda = hasBackdropAlpha ? float(eff.backdropAlphaNode as never) : float(-1.0);
+    members.push(vec4(bd as never, bda as never));
+  }
+  const hasTransmissionNode = eff.transmissionNode != null;
+  let transmissionSlot = -1;
+  if (hasTransmissionNode || eff.thicknessNode != null) {
+    transmissionSlot = members.length;
+    const tr = hasTransmissionNode ? float(eff.transmissionNode as never) : float(-1.0);
+    const th = eff.thicknessNode != null ? float(eff.thicknessNode as never) : float(-1.0);
+    members.push(vec4(tr, th, 0.0, 0.0));
+  }
+  return {
+    sheenSlot,
+    iridescenceSlot,
+    envSlot,
+    receivedShadowSlot0: recv.s0,
+    receivedShadowSlot1: recv.s1,
+    hasBackdrop,
+    hasBackdropAlpha,
+    backdropSlot,
+    hasTransmissionNode,
+    transmissionSlot,
+  };
+}
+
 export function buildAuthoredSlotLayout(material: Material): AuthoredSlotMap {
   const rec = material as unknown as Record<string, unknown>;
   const customFrag = rec.fragmentNode ?? rec.outputNode;
-  const hasPosition = rec.positionNode != null;
+  const vsInfo = resolveVertexAndPositionSlots(rec);
   const hasCastShadow = rec.castShadowNode != null;
 
   if (customFrag != null) {
-    return buildCustomFragSlotLayout(rec, customFrag, hasPosition, hasCastShadow);
+    return buildCustomFragSlotLayout(rec, customFrag, vsInfo, hasCastShadow);
   }
 
   const effectiveRec = resolveEffectiveSurfaceRec(rec);
@@ -489,10 +642,11 @@ export function buildAuthoredSlotLayout(material: Material): AuthoredSlotMap {
     clearcoatSlot = members.length;
     members.push(buildClearcoatSlotNode(effectiveRec));
   }
-  const { specularSlot, anisoSlot, sheenSlot } = appendCustomHookSlots(
-    material,
+  const hookSlots = appendCustomHookSlots(material, rec, hooks, members);
+  const extSlots = appendExtendedPhysicalAndEnvSlots(
     rec,
-    hooks,
+    effectiveRec,
+    hookSlots.sheenSlot,
     members,
   );
   if (members.length === 0) members.push(vec4(1.0, 1.0, 1.0, 1.0));
@@ -509,19 +663,30 @@ export function buildAuthoredSlotLayout(material: Material): AuthoredSlotMap {
     hasAlphaTest,
     hasMask,
     hasEmissive,
-    hasPosition,
+    hasPosition: vsInfo.hasPosition,
+    hasVertexClip: vsInfo.hasVertexClip,
+    effectivePositionNode: vsInfo.effectivePositionNode,
     hasCastShadow,
     hasCustomFrag: false,
+    hasBackdrop: extSlots.hasBackdrop,
+    hasBackdropAlpha: extSlots.hasBackdropAlpha,
+    hasTransmissionNode: extSlots.hasTransmissionNode,
     colorSlot,
     normalSlot,
     pbrSlot,
     maskSlot,
     emissiveSlot,
     castShadowSlot,
-    specularSlot,
-    anisoSlot,
-    sheenSlot,
+    specularSlot: hookSlots.specularSlot,
+    anisoSlot: hookSlots.anisoSlot,
+    sheenSlot: extSlots.sheenSlot,
     clearcoatSlot,
+    iridescenceSlot: extSlots.iridescenceSlot,
+    envSlot: extSlots.envSlot,
+    receivedShadowSlot0: extSlots.receivedShadowSlot0,
+    receivedShadowSlot1: extSlots.receivedShadowSlot1,
+    backdropSlot: extSlots.backdropSlot,
+    transmissionSlot: extSlots.transmissionSlot,
     fragmentNode: outputStruct(...(members as [never, ...never[]])),
   };
 }
@@ -667,7 +832,134 @@ export function buildFsSpecularOverrideWgsl(slots: AuthoredSlotMap): string | un
     lines.push('    cc_rough = clamp(_tsl_cc.y, 0.045, 1.0);');
     lines.push('  }');
   }
+  if (slots.iridescenceSlot >= 0) {
+    const m = `tsl_out.m${slots.iridescenceSlot}`;
+    lines.push(`  let _tsl_irid = ${m};`);
+    lines.push('  let _tsl_irid_fac = clamp(_tsl_irid.x, 0.0, 1.0);');
+    lines.push('  if (_tsl_irid_fac > 0.001) {');
+    lines.push(
+      '    f0_dielectric = forgeaxEvalIridescenceFresnel(f0_dielectric, _tsl_irid_fac, _tsl_irid.y, _tsl_irid.z);',
+    );
+    lines.push(
+      '    let _tsl_irid_m = forgeaxEvalIridescenceFresnel(base, _tsl_irid_fac, _tsl_irid.y, _tsl_irid.z);',
+    );
+    lines.push('    f0 = mix(f0_dielectric, _tsl_irid_m, metallic);');
+    lines.push('  }');
+  }
   return lines.length > 0 ? lines.join('\n') : undefined;
+}
+
+export const FORGEAX_IRIDESCENCE_HELPER_WGSL = /* wgsl */ `
+fn forgeaxEvalIridescenceFresnel(
+  baseF0: vec3<f32>,
+  strength: f32,
+  filmIor: f32,
+  thicknessNanometres: f32,
+) -> vec3<f32> {
+  let safeStrength = clamp(strength, 0.0, 1.0);
+  let safeIor = max(filmIor, 1.0);
+  let r0 = clamp((safeIor - 1.0) / (safeIor + 1.0), 0.0, 1.0);
+  let phase = thicknessNanometres * 0.018;
+  let spectral = vec3<f32>(
+    0.5 + 0.5 * cos(phase),
+    0.5 + 0.5 * cos(phase + 2.0943952),
+    0.5 + 0.5 * cos(phase + 4.1887903),
+  );
+  let film = clamp(vec3<f32>(r0) * spectral, vec3<f32>(0.0), vec3<f32>(1.0));
+  return clamp(mix(baseF0, film, safeStrength), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+`;
+
+export function buildNodeSlotIndirectLightingWgsl(
+  slots: AuthoredSlotMap,
+  customIndirectWgsl?: string,
+): string | undefined {
+  const parts: string[] = [];
+  if (slots.envSlot >= 0) {
+    const m = `tsl_out.m${slots.envSlot}`;
+    parts.push(
+      `    let _tsl_env_rad = max(${m}.rgb, vec3<f32>(0.0)) * max(u_mat.normal_extra.z, 0.0);`,
+      '    let _tsl_env_dfg = env_approximate_dfg(roughness, ndotv);',
+      '    let _tsl_env_ems = clamp(1.0 - _tsl_env_dfg.x - _tsl_env_dfg.y, 0.0, 1.0);',
+      '    let _tsl_env_sd = f0_dielectric * _tsl_env_dfg.x + vec3<f32>(_tsl_env_dfg.y * spec_f90);',
+      '    let _tsl_env_fd = f0_dielectric + (vec3<f32>(1.0) - f0_dielectric) * (1.0 / 21.0);',
+      '    let _tsl_env_md = _tsl_env_sd * _tsl_env_fd * _tsl_env_ems / max(vec3<f32>(1.0) - _tsl_env_ems * _tsl_env_fd, vec3<f32>(1e-6));',
+      '    let _tsl_env_sm = base * _tsl_env_dfg.x + vec3<f32>(_tsl_env_dfg.y);',
+      '    let _tsl_env_fm = base + (vec3<f32>(1.0) - base) * (1.0 / 21.0);',
+      '    let _tsl_env_mm = _tsl_env_sm * _tsl_env_fm * _tsl_env_ems / max(vec3<f32>(1.0) - _tsl_env_ems * _tsl_env_fm, vec3<f32>(1e-6));',
+      '    let _tsl_env_s = mix(_tsl_env_sd, _tsl_env_sm, metallic);',
+      '    let _tsl_env_m = mix(_tsl_env_md, _tsl_env_mm, metallic);',
+      '    let _tsl_env_sao = clamp(pow(max(ndotv + ao, 0.0), roughness * roughness) - 1.0 + ao, 0.0, 1.0);',
+      '    let _tsl_env_kd = max(vec3<f32>(1.0) - _tsl_env_sd - _tsl_env_md, vec3<f32>(0.0)) * (1.0 - metallic);',
+      '    indirect_specular = _tsl_env_rad * (_tsl_env_s * _tsl_env_sao + _tsl_env_m * ao);',
+      '    indirect_diffuse = base_diff * _tsl_env_kd * _tsl_env_rad * ao;',
+      '    env_irr_out = _tsl_env_rad;',
+    );
+  }
+  if (customIndirectWgsl !== undefined && customIndirectWgsl.length > 0) {
+    parts.push(customIndirectWgsl);
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined;
+}
+
+export function buildNodeSlotFinishLightingWgsl(
+  slots: AuthoredSlotMap,
+  customFinishWgsl?: string,
+): string | undefined {
+  const parts: string[] = [];
+  if (customFinishWgsl !== undefined && customFinishWgsl.length > 0) {
+    parts.push(customFinishWgsl);
+  }
+  if (slots.hasBackdrop && slots.backdropSlot >= 0) {
+    const bdExpr = `max(tsl_out.m${slots.backdropSlot}.rgb, vec3<f32>(0.0))`;
+    const alphaExpr = slots.hasBackdropAlpha
+      ? `clamp(tsl_out.m${slots.backdropSlot}.a, 0.0, 1.0)`
+      : slots.hasTransmissionNode && slots.transmissionSlot >= 0
+        ? `clamp(tsl_out.m${slots.transmissionSlot}.x, 0.0, 1.0)`
+        : '1.0';
+    parts.push(
+      `  let _tsl_bd = ${bdExpr};`,
+      `  let _tsl_bda = ${alphaExpr};`,
+      '  outgoing_lit = mix(outgoing_lit, _tsl_bd, _tsl_bda);',
+    );
+  } else if (slots.hasTransmissionNode && slots.transmissionSlot >= 0) {
+    const trM = `tsl_out.m${slots.transmissionSlot}`;
+    parts.push(
+      `  let _tsl_tr_eff = clamp(max(${trM}.x, 0.0) * u_mat.transmission0.z, 0.0, 1.0);`,
+      '  if (_tsl_tr_eff > 0.0) {',
+      '    let _tr_bg_dim = max(vec2<f32>(textureDimensions(t_scene_backdrop, 0)), vec2<f32>(1.0, 1.0));',
+      '    let _tr_suv = clamp(in.pos.xy / _tr_bg_dim, vec2<f32>(0.0), vec2<f32>(1.0));',
+      '    let _tr_un = select(-n, n, eff_front);',
+      '    let _tr_f0s = clamp(ior_r * ior_r, 0.0, 1.0);',
+      '    let _tr_ray = standardRefraction(_tr_un, v, dot(_tr_un, v), ior, _tr_f0s, roughness, _tsl_tr_eff, metallic);',
+      '    let _tr_ow = s_objects[in.obj_meta.w].world;',
+      '    let _tr_o2w = mat3x3<f32>(_tr_ow[0].xyz, _tr_ow[1].xyz, _tr_ow[2].xyz);',
+      `    let _tr_thk_in = select(max(u_mat.transmission0.x, 0.0), max(${trM}.y, 0.0), ${trM}.y >= 0.0);`,
+      '    let _tr_wthk = standardTransmissionThickness(_tr_o2w, _tr_ray.direction, _tr_thk_in, max(u_mat.transmission0.w, 0.0));',
+      '    let _tr_max_lod = max(f32(textureNumLevels(t_scene_backdrop)) - 1.0, 0.0);',
+      '    let _tr_bg = sampleStandardTransmissionBackdrop(t_scene_backdrop, s_env_cube, _tr_suv, in.world_pos, u_view.view_proj, _tr_ray, _tr_wthk, roughness, _tr_max_lod);',
+      '    let _tr_beer = standardBeerAttenuation(clamp(u_mat.transmission1.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), max(u_mat.transmission0.y, 0.0), _tr_wthk);',
+      '    let _tr_en = select(_tr_ray.energy, _tsl_tr_eff * (1.0 - metallic), _tr_f0s <= 1e-6 && _tr_ray.lengthSquared > 1e-6);',
+      '    outgoing_lit = outgoing_lit * (1.0 - _tsl_tr_eff * (1.0 - metallic)) + max(_tr_bg, vec3<f32>(0.0)) * _tr_en * base * _tr_beer / max(u_view.camera_pos_exposure.w, 1e-4);',
+      '  }',
+    );
+  }
+  return parts.length > 0 ? parts.join('\n') : undefined;
+}
+
+export function applyReceivedShadowWgslHook(wgsl: string, slots: AuthoredSlotMap): string {
+  if (slots.receivedShadowSlot0 < 0 || slots.receivedShadowSlot1 < 0) return wgsl;
+  const s0 = `tsl_out.m${slots.receivedShadowSlot0}.rgb`;
+  const s1 = `tsl_out.m${slots.receivedShadowSlot1}.rgb`;
+  return wgsl
+    .replace(
+      '    var dir_solar_trans = vec3<f32>(1.0);',
+      `    var dir_solar_trans = max(mix(${s0}, ${s1}, 1.0), vec3<f32>(0.0));`,
+    )
+    .replace(
+      '          atten = mix(1.0, d_vis, dir_sh.x);',
+      `          dir_solar_trans = max(mix(${s0}, ${s1}, mix(1.0, d_vis, dir_sh.x)), vec3<f32>(0.0));`,
+    );
 }
 
 export interface ThreeModelTransformNodeLike {
@@ -787,8 +1079,20 @@ export const DIRECT_SURFACE_ROOTS = [
   'aoNode',
   'clearcoatNode',
   'clearcoatRoughnessNode',
+  'sheenNode',
+  'sheenRoughnessNode',
+  'iridescenceNode',
+  'iridescenceIORNode',
+  'iridescenceThicknessNode',
+  'transmissionNode',
+  'thicknessNode',
+  'envNode',
+  'backdropNode',
+  'backdropAlphaNode',
+  'receivedShadowNode',
   'lightsNode',
   'positionNode',
+  'vertexNode',
   'castShadowNode',
   'mrtNode',
   'fragmentNode',
@@ -812,5 +1116,7 @@ export function getFallbackSceneAndCamera(): {
 
 export function snapshotSurfaceRoots(material: Material): readonly unknown[] {
   const rec = material as unknown as Record<string, unknown>;
-  return DIRECT_SURFACE_ROOTS.map((r) => rec[r]);
+  const snap: unknown[] = DIRECT_SURFACE_ROOTS.map((r) => rec[r]);
+  snap.push(rec.transparent === true, Number(rec.alphaTest ?? 0) > 0, rec.alphaHash === true);
+  return snap;
 }

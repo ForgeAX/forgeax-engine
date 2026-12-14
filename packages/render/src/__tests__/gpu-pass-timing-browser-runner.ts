@@ -1,7 +1,7 @@
 import { World } from '@forgeax/engine-ecs';
-import { rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
+import { rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim.js';
 import { Camera } from '../components/camera.js';
 import type { GpuPassTimingFrame } from '../record/gpu-pass-timing/contract.js';

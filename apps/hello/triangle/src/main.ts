@@ -57,7 +57,7 @@ const BUILTIN_TRIANGLE = createPrimitiveMesh('triangle').unwrap();
 // plugin transform fires on each module and emits the manifest; the
 // compileShader build-time API itself is exercised by
 // @forgeax/engine-shader-compiler tests, never imported into the runtime
-// bundle (AC-06 ship-runtime 0-wasm: shader-compiler -> naga -> wgpu-wasm
+// bundle (AC-06 ship-runtime 0-wasm: shader-compiler -> naga -> render-wasm
 // must not appear in the static import graph rooted at main.ts).
 void brdfSrc;
 void pbrSrc;

@@ -22,13 +22,10 @@
       "types": "./dist/browser.d.ts",
       "import": "./dist/browser.mjs"
     },
-    "./webgpu-adapter": {
-      "types": "./dist/webgpu-adapter/index.d.ts",
-      "import": "./dist/webgpu-adapter/index.mjs"
-    },
-    "./null-adapter": {
-      "types": "./dist/null-adapter/index.d.ts",
-      "import": "./dist/null-adapter/index.mjs"
+    "./vite": {
+      "types": "./dist/vite/index.d.ts",
+      "node": "./dist/vite/index.mjs",
+      "import": "./dist/vite/index.mjs"
     },
     "./package.json": "./package.json"
   },
@@ -48,14 +45,14 @@
   "dependencies": {
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
-    "@noble/hashes": "^2.2.0",
-    "@forgeax/engine-rhi": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
+    "@noble/hashes": "^2.2.0",
+    "@webgpu/types": "^0.1.74",
     "pako": "^1.0.11"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",
-    "@webgpu/types": "^0.1.74"
+    "vite": "8.3.5"
   },
   "forgeax": {
     "metrics": {
@@ -74,12 +71,20 @@
       },
       "gate": {
         "enabled": false,
-        "reason": "r12-lint runs at repo root via root package.json#scripts.r12-lint; not modelled as a per-package metric gate yet"
+        "reason": "not a benchmark owner; structural and replay performance are verified by dedicated perf/timing gates"
       },
       "spike-report": {
         "enabled": false,
         "reason": "not a spike package"
       }
+    }
+  },
+  "peerDependencies": {
+    "vite": "^7 || ^8"
+  },
+  "peerDependenciesMeta": {
+    "vite": {
+      "optional": true
     }
   }
 }

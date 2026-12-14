@@ -640,11 +640,16 @@ export class CompiledKernelGraph<Frame> {
         }
         break;
       case 'native-ui':
-        this.executedPassNames.push(entry.name);
-        recorder.rasterNativeUi(
-          this.texHandles[entry.desc.backdrop.id] as TextureOrTempId,
-          this.texHandles[entry.desc.output.id] as number,
-        );
+        if (entry.desc.when === undefined || entry.desc.when()) {
+          this.executedPassNames.push(entry.name);
+          recorder.rasterNativeUi(
+            this.texHandles[entry.desc.backdrop.id] as TextureOrTempId,
+            this.texHandles[entry.desc.output.id] as number,
+            entry.desc.background !== undefined
+              ? (this.texHandles[entry.desc.background.id] as TextureOrTempId)
+              : undefined,
+          );
+        }
         break;
       case 'copy-buffer':
         if (this.emitCopyBufferPass(entry.desc, recorder, frame)) {

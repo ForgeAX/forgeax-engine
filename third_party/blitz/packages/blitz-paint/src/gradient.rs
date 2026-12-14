@@ -342,9 +342,10 @@ fn resolve_color_stops<T>(
     item_resolver: impl Fn(CSSPixelLength, &T) -> Option<f32>,
 ) -> (f32, f32) {
     let mut hint: Option<f32> = None;
+    let mut max_offset: Option<f32> = None;
 
     for (idx, item) in items.iter().enumerate() {
-        let (color, offset) = match item {
+        let (color, raw_offset) = match item {
             GenericGradientItem::SimpleColorStop(color) => {
                 let step = 1.0 / (items.len() as f32 - 1.0);
                 (
@@ -364,10 +365,23 @@ fn resolve_color_stops<T>(
                 }
             }
             GenericGradientItem::InterpolationHint(position) => {
-                hint = item_resolver(gradient_length, position);
+                if let Some(raw_hint) = item_resolver(gradient_length, position) {
+                    // CSS Images 3 §3.4.3 step 2: transition hints also participate in
+                    // monotonic color-stop fixup.
+                    let clamped_hint = max_offset.map_or(raw_hint, |prev| raw_hint.max(prev));
+                    max_offset = Some(clamped_hint);
+                    hint = Some(clamped_hint);
+                } else {
+                    hint = None;
+                }
                 continue;
             }
         };
+
+        // CSS Images 3 §3.4.3 step 2 (Color Stop Fixup): if a color stop has a position
+        // less than any preceding stop or transition hint, clamp it up to the running max.
+        let offset = max_offset.map_or(raw_offset, |prev| raw_offset.max(prev));
+        max_offset = Some(offset);
 
         if idx == 0 && !repeating && offset != 0.0 {
             gradient

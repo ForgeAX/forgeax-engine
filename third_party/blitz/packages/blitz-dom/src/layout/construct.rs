@@ -323,21 +323,12 @@ fn classify_flow_children(
     classification: &mut FlowClassification,
 ) {
     let node = &doc.nodes[container_node_id];
-    // ::before/::after pseudos with display:contents are transparent for box
-    // generation, so their children (e.g. generated text) participate in the
-    // container's formatting context and vote in the classification. Pseudos
-    // with any other display value generate their own box, which every
-    // construction arm already pushes explicitly, so they cast no vote.
-    let pseudo_ids = node
-        .before()
-        .into_iter()
-        .chain(node.after())
-        .filter(|pe_id| {
-            let display = doc.nodes[*pe_id]
-                .display_style()
-                .unwrap_or(Display::inline());
-            matches!(display.inside(), DisplayInside::Contents)
-        });
+    // ::before/::after pseudo-elements participate in the container's formatting
+    // context just like DOM children (CSS2 §9.2.1.1 / CSS Pseudo-Elements 4):
+    // e.g. a `display: block` ::after next to inline text forces block formatting
+    // (anonymous block wrapper around the text + block box for ::after), while
+    // out-of-flow or `display: none` pseudos are ignored by the loop below.
+    let pseudo_ids = node.before().into_iter().chain(node.after());
     let child_ids = node.flat_children().iter().copied().chain(pseudo_ids);
     for child_id in child_ids {
         let child = &doc.nodes[child_id];
@@ -453,55 +444,38 @@ fn collect_layout_children_with_wrap(
         } else if tag_name == "input"
             && matches!(el.attr(local_name!("type")), Some("checkbox" | "radio"))
         {
+            let appearance_none = doc.nodes[container_node_id]
+                .primary_styles()
+                .is_some_and(|s| s.clone_appearance() == style::values::specified::Appearance::None);
             create_checkbox_input(doc, container_node_id);
-            return;
-        }
-
-        #[cfg(feature = "svg")]
-        if matches!(tag_name, "svg") {
-            let outer_html = doc.get_node(container_node_id).unwrap().svg_source();
-
-            // Remove contruction damage from subtree
-            doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
-                doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
-            });
-
-            match crate::util::parse_svg_image(outer_html.as_bytes()) {
-                Ok(svg) => {
-                    doc.get_node_mut(container_node_id)
-                        .unwrap()
-                        .element_data_mut()
-                        .unwrap()
-                        .special_data =
-                        SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
-                }
-                Err(err) => {
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        node_id = ?container_node_id,
-                        html = outer_html,
-                        error = ?err,
-                        "SVG parse failed",
-                    );
-                    #[cfg(not(feature = "tracing"))]
-                    let _ = err;
-                }
-            };
-            return;
-        }
-
-        //Only ol tags have start and reversed attributes
-        let (mut index, reversed) = if tag_name == "ol" {
-            (
-                el.attr_parsed(local_name!("start"))
-                    .map(|start: usize| start - 1)
-                    .unwrap_or(0),
-                el.attr_parsed(local_name!("reversed")).unwrap_or(false),
-            )
+            if !appearance_none {
+                return;
+            }
         } else {
-            (0, false)
-        };
-        collect_list_item_children(doc, &mut index, reversed, container_node_id);
+            #[cfg(feature = "svg")]
+            if matches!(tag_name, "svg") {
+                // Remove construction damage from subtree
+                doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
+                    doc.nodes[id]
+                        .remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
+                });
+                doc.reparse_inline_svg(container_node_id);
+                return;
+            }
+
+            //Only ol tags have start and reversed attributes
+            let (mut index, reversed) = if tag_name == "ol" {
+                (
+                    el.attr_parsed(local_name!("start"))
+                        .map(|start: usize| start - 1)
+                        .unwrap_or(0),
+                    el.attr_parsed(local_name!("reversed")).unwrap_or(false),
+                )
+            } else {
+                (0, false)
+            };
+            collect_list_item_children(doc, &mut index, reversed, container_node_id);
+        }
     }
 
     // Skip further construction if the node has no children or psuedo-children
@@ -871,23 +845,29 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId) {
 
     let element = &mut node.data.downcast_element_mut().unwrap();
 
+    let placeholder_text = element
+        .attr(local_name!("placeholder"))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     let SpecialElementData::TextInput(text_input_data) = &mut element.special_data else {
         unreachable!();
     };
 
+    let scale = doc.viewport.scale_f64() as f32;
     let editor = &mut text_input_data.editor;
-    editor.set_scale(doc.viewport.scale_f64() as f32);
+    editor.set_scale(scale);
     editor.set_width(None);
 
     let styles = editor.edit_styles();
     styles.retain(|_| false);
-    styles.insert(StyleProperty::FontFamily(parley_style.font_family));
+    styles.insert(StyleProperty::FontFamily(parley_style.font_family.clone()));
     styles.insert(StyleProperty::FontSize(parley_style.font_size));
     styles.insert(StyleProperty::FontWidth(parley_style.font_width));
     styles.insert(StyleProperty::FontStyle(parley_style.font_style));
     styles.insert(StyleProperty::FontWeight(parley_style.font_weight));
-    styles.insert(StyleProperty::FontVariations(parley_style.font_variations));
-    styles.insert(StyleProperty::FontFeatures(parley_style.font_features));
+    styles.insert(StyleProperty::FontVariations(parley_style.font_variations.clone()));
+    styles.insert(StyleProperty::FontFeatures(parley_style.font_features.clone()));
     styles.insert(StyleProperty::LineHeight(parley_style.line_height));
     styles.insert(StyleProperty::WordSpacing(parley_style.word_spacing));
     styles.insert(StyleProperty::LetterSpacing(parley_style.letter_spacing));
@@ -901,7 +881,19 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId) {
     editor.set_alignment(alignment);
     editor.set_base_direction(base_direction);
 
-    editor.refresh_layout(&mut doc.font_ctx.lock().unwrap(), &mut doc.layout_ctx);
+    let mut font_ctx = doc.font_ctx.lock().unwrap();
+    editor.refresh_layout(&mut font_ctx, &mut doc.layout_ctx);
+
+    text_input_data.placeholder_layout = placeholder_text.map(|placeholder| {
+        let mut builder = doc
+            .layout_ctx
+            .tree_builder(&mut font_ctx, scale, true, &parley_style);
+        builder.set_base_direction(base_direction);
+        builder.push_text(&placeholder);
+        let (mut layout, _) = builder.build();
+        layout.break_all_lines(None);
+        Box::new(layout)
+    });
 }
 
 fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {

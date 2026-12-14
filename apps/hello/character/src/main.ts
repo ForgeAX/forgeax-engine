@@ -17,10 +17,10 @@ import { PhysicsWorldResource } from '@forgeax/engine-physics';
 import { defineSystem } from "@forgeax/engine-ecs";
 import type { CanvasAppError } from '@forgeax/engine-app';
 import { createApp } from '@forgeax/engine-app/browser';
-import { Time, Update, type World } from '@forgeax/engine-ecs';
+import { type EntityHandle, Time, Update, type World } from '@forgeax/engine-ecs';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine-input';
 import { vec3 } from '@forgeax/engine-math';
-import { CharacterController,
+import { CharacterController, CharacterMotor, stepCharacterMotor,
   Collider,
   ColliderShapeValue,
   type PhysicsWorld,
@@ -48,7 +48,7 @@ const GROUND_TOP_Y = -0.35;
 const CHAR_REST_Y = GROUND_TOP_Y + CHAR_HALF_TOTAL;
 
 const MOVE_SPEED = 4; // units/second planar
-const GRAVITY = -12; // units/second^2
+const GRAVITY = 12; // units/second^2, downward
 const JUMP_SPEED = 6; // units/second initial upward
 
 const canvas = document.querySelector<HTMLCanvasElement>('#app');
@@ -136,6 +136,7 @@ const primitiveCube = sceneAssets.create(createPrimitiveMesh('cube').unwrap()).u
         },
       },
       { component: CharacterController, data: {} },
+      { component: CharacterMotor, data: { gravity: GRAVITY, jumpSpeed: JUMP_SPEED } },
     )
     .unwrap();
 
@@ -167,7 +168,6 @@ function driveCharacter(
   character: number,
 ): void {
   const hud = document.querySelector<HTMLPreElement>('#hud');
-  let verticalVel = 0; // accumulated jump/gravity velocity (units/sec)
 
   const systemToken1 = defineSystem({
       name: 'character-drive',
@@ -201,27 +201,21 @@ function driveCharacter(
     // Normalize planar intent so diagonal isn't faster.
     const len = Math.hypot(dx, dz);
     if (len > 0) {
-      dx = (dx / len) * MOVE_SPEED * dt;
-      dz = (dz / len) * MOVE_SPEED * dt;
+      dx = (dx / len) * MOVE_SPEED;
+      dz = (dz / len) * MOVE_SPEED;
     }
 
-    const grounded = readGrounded(app.world, character);
+    // The motor owns gravity, the grounded jump and landing; the game supplies intent.
+    stepCharacterMotor(
+      app.world,
+      pw,
+      character as EntityHandle,
+      { velocityX: dx, velocityZ: dz, jump: snap?.keyboard.down(' ') === true },
+      dt,
+    );
 
-    // Jump: only when grounded; otherwise integrate gravity.
-    if (grounded && snap && snap.keyboard.down(' ')) {
-      verticalVel = JUMP_SPEED;
-    }
-    verticalVel += GRAVITY * dt;
-    // When grounded and not jumping, keep a small downward bias so the KCC
-    // stays glued to the surface (snap-to-ground); clamp so it does not grow.
-    if (grounded && verticalVel < 0) verticalVel = GRAVITY * dt;
-    const dy = verticalVel * dt;
-
-    pw.moveAndSlide(character, vec3.create(dx, dy, dz));
-
-    // Re-read grounded after the move and visualize it on the capsule.
+    // Read grounded after the move and visualize it on the capsule.
     const groundedNow = readGrounded(app.world, character);
-    if (groundedNow) verticalVel = 0; // landed -> reset accumulated fall
 
     drawCharacterGizmo(app, character, groundedNow);
 

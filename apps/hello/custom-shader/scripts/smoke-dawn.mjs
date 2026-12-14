@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { teardownDawnInstance } from '../../../../scripts/lib/dawn-teardown.mjs';
 import { emitSmokeReceipt } from '../../../shared/scripts/smoke-receipt.mjs';
 import { createMaterialLoader } from '@forgeax/engine-assets-runtime';
-import { create, globals } from '@forgeax/engine-dawn-node';
+import { create, globals } from 'upstream-webgpu';
 
 const APP_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURE_PATH = resolve(APP_ROOT, 'fixtures', 'pulse-material.runtime-pack.json');

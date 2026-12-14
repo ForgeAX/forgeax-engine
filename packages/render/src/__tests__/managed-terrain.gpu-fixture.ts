@@ -1,12 +1,12 @@
 import { World } from '@forgeax/engine-ecs';
 import { Camera, DirectionalLight, type FrameReceipt } from '@forgeax/engine-render';
-import { rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import { Terrain } from '@forgeax/engine-terrain';
 import { standardSurfaceParameters } from '@forgeax/engine-types';
 import { assert, expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import { rhi } from '../../../../scripts/test/webgpu-test-harness';
 import {
   constructRuntimeRendererHost,
   type RendererHostAssembly,

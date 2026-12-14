@@ -1,0 +1,272 @@
+<button
+  type="button"
+  class="hud-open-pill"
+  data-ui-part="btn-open-hud"
+  data-ui-action="open-hud"
+  aria-label="打开参数面板"
+>
+  <span class="hud-sigil" aria-hidden="true"></span>
+  <span>调参 [H]</span>
+</button>
+
+<aside
+  class="hud-drawer"
+  data-ui-part="hud-drawer"
+  aria-label="星辰钟楼 · 实时参数面板"
+  aria-hidden="true"
+  hidden
+  inert
+>
+  <header class="hud-header">
+    <div class="hud-title-group">
+      <div class="hud-eyebrow">
+        <span class="hud-sigil" aria-hidden="true"></span>
+        <span>星辰钟楼 · 60 FPS 精简调参</span>
+      </div>
+      <div class="hud-active-view" data-ui-slot="active-view">01 主全景视角</div>
+    </div>
+    <button
+      type="button"
+      class="hud-close-btn"
+      data-ui-part="btn-close-hud"
+      data-ui-action="close-hud"
+      aria-label="收起参数面板"
+    >
+      H
+    </button>
+  </header>
+
+  <div class="hud-meta-bar">
+    <span class="hud-meta-item" data-ui-slot="camera-coords">0.0, 2.6, 15.8</span>
+    <span class="hud-meta-item" data-ui-slot="atlas-telemetry">RGBA8 · 0L→0S</span>
+  </div>
+
+  <!-- 视角切换 -->
+  <section class="hud-section" aria-label="相机视角切换">
+    <div class="section-head">
+      <h2 class="section-title">视角切换 [1–8]</h2>
+      <button
+        type="button"
+        class="mini-btn"
+        data-ui-part="btn-reset-camera"
+        data-ui-action="reset-camera"
+      >
+        重置 [R]
+      </button>
+    </div>
+    <div class="camera-grid" role="group" aria-label="标准机位">
+      <button type="button" class="cam-btn" data-cam="master" data-ui-part="cam-master" aria-pressed="true">
+        <span class="cam-key">1</span><span class="cam-name">主全景</span>
+      </button>
+      <button type="button" class="cam-btn" data-cam="overhead" data-ui-part="cam-overhead" aria-pressed="false">
+        <span class="cam-key">2</span><span class="cam-name">俯视布局</span>
+      </button>
+      <button type="button" class="cam-btn" data-cam="player" data-ui-part="cam-player" aria-pressed="false">
+        <span class="cam-key">3</span><span class="cam-name">玩家视角</span>
+      </button>
+      <button type="button" class="cam-btn" data-cam="cutaway" data-ui-part="cam-cutaway" aria-pressed="false">
+        <span class="cam-key">4</span><span class="cam-name">剖面视图</span>
+      </button>
+      <button type="button" class="cam-btn" data-cam="glass-closeup" data-ui-part="cam-glass" aria-pressed="false">
+        <span class="cam-key">5</span><span class="cam-name">圆盘特写</span>
+      </button>
+      <button type="button" class="cam-btn" data-cam="rgb-projection" data-ui-part="cam-rgb" aria-pressed="false">
+        <span class="cam-key">6</span><span class="cam-name">彩光投影</span>
+      </button>
+      <button type="button" class="cam-btn" data-cam="clockwork-shadow" data-ui-part="cam-shadow" aria-pressed="false">
+        <span class="cam-key">7</span><span class="cam-name">齿轮投影</span>
+      </button>
+      <button type="button" class="cam-btn" data-cam="water-reflection" data-ui-part="cam-water" aria-pressed="false">
+        <span class="cam-key">8</span><span class="cam-name">水洼反射</span>
+      </button>
+    </div>
+  </section>
+
+  <!-- 分组 1：地面照射 vs 水洼反射（零管线重建，纯数值滑条） -->
+  <section class="hud-section" aria-label="地面照射与反射分离">
+    <button
+      type="button"
+      class="acc-head"
+      data-acc="floor"
+      aria-expanded="true"
+    >
+      <span class="section-title">1 · 地面：照射 vs 反射</span>
+      <span class="acc-badge" data-ui-slot="floor-preset-badge">干湿混合</span>
+    </button>
+    <div class="acc-body" data-acc-body="floor">
+      <div class="preset-row preset-row-3" role="group" aria-label="地面预设">
+        <button type="button" class="seg-btn" data-floor-preset="dry-illumination" aria-pressed="false">
+          纯干石照射
+        </button>
+        <button type="button" class="seg-btn" data-floor-preset="mixed-puddles" aria-pressed="true">
+          干湿混合
+        </button>
+        <button type="button" class="seg-btn" data-floor-preset="wet-mirror" aria-pressed="false">
+          大面积积水
+        </button>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-floor-rough">石面粗糙度</label>
+        <input id="ld-floor-rough" class="hud-slider" type="range" min="0.25" max="1.25" step="0.01" value="0.95" data-lookdev="floorRoughness" />
+        <span class="slider-val" data-lookdev-val="floorRoughness">0.95</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-puddle-cov">水洼覆盖率</label>
+        <input id="ld-puddle-cov" class="hud-slider" type="range" min="0" max="1" step="0.01" value="0.45" data-lookdev="puddleCoverage" />
+        <span class="slider-val" data-lookdev-val="puddleCoverage">0.45</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-refl-boost">水洼反射强度</label>
+        <input id="ld-refl-boost" class="hud-slider" type="range" min="0" max="1.6" step="0.02" value="1.00" data-lookdev="waterReflectionBoost" />
+        <span class="slider-val" data-lookdev-val="waterReflectionBoost">1.00</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="planar-dist-range">平面反射扭曲</label>
+        <input id="planar-dist-range" class="hud-slider" type="range" min="0" max="4" step="0.05" value="1.35" data-ui-part="slider-planar-dist" data-lookdev="planarDistortion" />
+        <span class="slider-val" data-ui-slot="planar-dist-readout" data-lookdev-val="planarDistortion">1.35</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 分组 2：核心灯光与彩窗投影 -->
+  <section class="hud-section" aria-label="核心灯光与彩窗投影">
+    <button
+      type="button"
+      class="acc-head"
+      data-acc="lighting"
+      aria-expanded="true"
+    >
+      <span class="section-title">2 · 灯光与彩窗投影</span>
+      <span class="acc-badge" data-ui-slot="lf-sat-readout">饱和 0.72</span>
+    </button>
+    <div class="acc-body" data-acc-body="lighting">
+      <div class="slider-row">
+        <label class="slider-label" for="ld-rose-int">主月光强度</label>
+        <input id="ld-rose-int" class="hud-slider" type="range" min="0" max="1200" step="10" value="340" data-lookdev="roseSpotIntensity" />
+        <span class="slider-val" data-lookdev-val="roseSpotIntensity">340</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="lf-sat-range">投影饱和度</label>
+        <input id="lf-sat-range" class="hud-slider" type="range" min="0" max="1.5" step="0.02" value="0.72" data-ui-part="slider-lf-sat" data-lookdev="lfSaturation" />
+        <span class="slider-val" data-lookdev-val="lfSaturation">0.72</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-vault-int">穹顶补光</label>
+        <input id="ld-vault-int" class="hud-slider" type="range" min="0" max="40" step="0.5" value="24.0" data-lookdev="vaultBounceIntensity" />
+        <span class="slider-val" data-lookdev-val="vaultBounceIntensity">24.0</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-clock-fill">钟表正面补光</label>
+        <input id="ld-clock-fill" class="hud-slider" type="range" min="0" max="80" step="1" value="28.0" data-lookdev="clockworkFillIntensity" />
+        <span class="slider-val" data-lookdev-val="clockworkFillIntensity">28.0</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-rose-emissive">玫瑰玻璃发光</label>
+        <input id="ld-rose-emissive" class="hud-slider" type="range" min="0.2" max="3.0" step="0.05" value="1.65" data-lookdev="roseGlassEmissive" />
+        <span class="slider-val" data-lookdev-val="roseGlassEmissive">1.65</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-god-ray-scale">破口月光光束</label>
+        <input id="ld-god-ray-scale" class="hud-slider" type="range" min="0" max="2.0" step="0.05" value="1.00" data-lookdev="godRayScale" />
+        <span class="slider-val" data-lookdev-val="godRayScale">1.00</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-candle-scl">烛光倍率</label>
+        <input id="ld-candle-scl" class="hud-slider" type="range" min="0" max="2.5" step="0.05" value="2.00" data-lookdev="candleIntensityScale" />
+        <span class="slider-val" data-lookdev-val="candleIntensityScale">2.00</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 分组 3：后处理与钟表（默认折叠，零高耗开关） -->
+  <section class="hud-section" aria-label="后处理与钟表">
+    <button
+      type="button"
+      class="acc-head"
+      data-acc="postfx"
+      aria-expanded="false"
+    >
+      <span class="section-title">3 · 后处理与钟表</span>
+      <span class="acc-badge" data-ui-slot="tonemap-badge">ACES</span>
+    </button>
+    <div class="acc-body" data-acc-body="postfx" hidden>
+      <div class="speed-group" role="group" aria-label="色调映射曲线">
+        <button type="button" class="seg-btn" data-tonemap="aces" aria-pressed="true">ACES</button>
+        <button type="button" class="seg-btn" data-tonemap="agx" aria-pressed="false">AgX</button>
+        <button type="button" class="seg-btn" data-tonemap="ue-filmic" aria-pressed="false">UE电影</button>
+        <button type="button" class="seg-btn" data-tonemap="neutral" aria-pressed="false">中性</button>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-exposure">曝光倍率</label>
+        <input id="ld-exposure" class="hud-slider" type="range" min="0.3" max="2.0" step="0.02" value="1.00" data-lookdev="exposure" />
+        <span class="slider-val" data-lookdev-val="exposure">1.00</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-temp">色温 (K)</label>
+        <input id="ld-temp" class="hud-slider" type="range" min="4500" max="9500" step="50" value="7650" data-lookdev="temperature" />
+        <span class="slider-val" data-lookdev-val="temperature">7650</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-bloom-int">泛光强度</label>
+        <input id="ld-bloom-int" class="hud-slider" type="range" min="0" max="1.2" step="0.02" value="0.24" data-lookdev="bloomIntensity" />
+        <span class="slider-val" data-lookdev-val="bloomIntensity">0.24</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-vig-int">暗角强度</label>
+        <input id="ld-vig-int" class="hud-slider" type="range" min="0" max="0.85" step="0.02" value="0.38" data-lookdev="vignetteIntensity" />
+        <span class="slider-val" data-lookdev-val="vignetteIntensity">0.38</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-clock-rough">钟表粗糙度</label>
+        <input id="ld-clock-rough" class="hud-slider" type="range" min="0.25" max="1.0" step="0.02" value="0.64" data-lookdev="clockworkRoughness" />
+        <span class="slider-val" data-lookdev-val="clockworkRoughness">0.64</span>
+      </div>
+      <div class="slider-row">
+        <label class="slider-label" for="ld-clock-metal">钟表金属度</label>
+        <input id="ld-clock-metal" class="hud-slider" type="range" min="0" max="1.0" step="0.02" value="0.38" data-lookdev="clockworkMetallic" />
+        <span class="slider-val" data-lookdev-val="clockworkMetallic">0.38</span>
+      </div>
+      <div class="toggle-grid">
+        <button type="button" class="toggle-btn" data-lookdev-toggle="godRaysVisible" aria-pressed="true">
+          <span class="toggle-label">光束与尘埃</span>
+          <span class="toggle-pill" data-lookdev-pill="godRaysVisible">开启</span>
+        </button>
+        <button
+          type="button"
+          class="toggle-btn"
+          data-ui-part="toggle-clock-play"
+          data-ui-action="toggle-clock-play"
+          aria-pressed="true"
+        >
+          <span class="toggle-label">钟表 [空格]</span>
+          <span class="toggle-pill" data-ui-slot="clock-play-pill">运转</span>
+        </button>
+        <div class="speed-group" role="group" aria-label="钟表转速">
+          <button type="button" class="seg-btn" data-speed="0.25" data-ui-part="speed-025" aria-pressed="false">0.25×</button>
+          <button type="button" class="seg-btn" data-speed="1" data-ui-part="speed-1" aria-pressed="true">1×</button>
+          <button type="button" class="seg-btn" data-speed="2" data-ui-part="speed-2" aria-pressed="false">2×</button>
+          <button type="button" class="seg-btn" data-speed="4" data-ui-part="speed-4" aria-pressed="false">4×</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 预设槽位、导出与重置 -->
+  <section class="hud-section" aria-label="参数预设与导出">
+    <div class="speed-group" role="group" aria-label="本地对比槽位">
+      <button type="button" class="seg-btn" data-ui-action="save-slot-a">存槽 A</button>
+      <button type="button" class="seg-btn" data-ui-action="load-slot-a">读槽 A</button>
+      <button type="button" class="seg-btn" data-ui-action="save-slot-b">存槽 B</button>
+      <button type="button" class="seg-btn" data-ui-action="load-slot-b">读槽 B</button>
+    </div>
+    <div class="preset-row">
+      <button type="button" class="action-btn" data-ui-action="copy-lookdev-json">复制参数 JSON</button>
+      <button type="button" class="action-btn action-btn-warn" data-ui-action="reset-lookdev">全部重置</button>
+    </div>
+    <div class="hud-toast" data-ui-slot="lookdev-toast">就绪 · 拖动滑块实时生效</div>
+  </section>
+
+  <footer class="hud-footer">
+    左键环绕 · 右键转向 · 滚轮缩放 · WASD/QE 漫游 · Shift 加速
+  </footer>
+</aside>

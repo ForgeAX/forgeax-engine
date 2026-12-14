@@ -1,6 +1,6 @@
 import type { Result } from '@forgeax/engine-types';
 import { box } from '../../src/brep/build';
-import { sweep } from '../../src/brep/sweep';
+import { sweep } from '../../src/brep/build';
 import type { Shape } from '../../src/brep/types';
 import type { P2, P3 } from '../../src/brep/vec';
 import { cos, sin } from '../../src/dmath';

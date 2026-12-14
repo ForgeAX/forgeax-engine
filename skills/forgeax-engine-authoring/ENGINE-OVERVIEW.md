@@ -9,7 +9,7 @@ Capabilities are enabled only when your `forge.json`, plugins, components, asset
 | Game need | Engine capability | Skill (open on demand) |
 |:--|:--|:--|
 | Frame loop, input (keyboard, mouse, gamepad, pointer lock, action mapping), plugins, pause/resume | App host, `InputSnapshot`, Cordis plugins, `forge.json` roots | `forgeax-engine-app` |
-| Entities, components, queries, `Update` / `FixedUpdate`, game states | ECS world, schedules, deferred commands, `StateToken` | `forgeax-engine-ecs`, `forgeax-engine-state` |
+| Entities, components, queries, `Update` / `FixedUpdate`, game states | ECS world, schedules, deferred commands, typed resources | `forgeax-engine-ecs` |
 | Camera, sun & lights, shadows, sky, fog, HDR, tone mapping, bloom, AO, SSR, AA (MSAA/FXAA/SMAA/TAA), DoF, motion blur, decals, reflections | Standard render pipeline, camera & light components, `Atmosphere` / `SkyboxBackground`, `Fog`, camera post effects | `forgeax-engine-render-pipeline` |
 | Volumetric clouds, wind-driven cloud shadows | `VolumetricCloudLayer`, cooked `cloud-material` / `cloud-material-instance` | [Render Pipeline](../forgeax-engine-render-pipeline/SKILL.md#volumetric-clouds) · [Cloud Authoring](../forgeax-engine-cloud-authoring/SKILL.md) |
 | Lakes, rivers, oceans, waves, foam, underwater, surface queries, buoyancy, caustics | Water bodies, zones, Single-Layer Water material family, water simulation | [`forgeax-engine-water`](../forgeax-engine-water/SKILL.md) |
@@ -31,7 +31,7 @@ Capabilities are enabled only when your `forge.json`, plugins, components, asset
 
 Good to know so you don't get surprised:
 
-- **Directional lights**: Only one `DirectionalLight` per World is honored; extra ones are dropped. Use `PointLight`, `SpotLight` or `Skylight` for fill/rim light.
+- **Directional lights**: The first `DirectionalLight` with `castShadow` (otherwise the first one) is the sun: it alone casts cascaded shadows and drives the `Atmosphere`. Every other `DirectionalLight` lights the scene without shadows.
 - **3D sprites**: No camera-facing `Sprite` billboards in 3D by default — rotate an unlit quad toward the camera.
 - **Per-vertex / per-instance color**: No per-vertex color on `Lines` and no per-instance color on `Instances`; use separate materials when different colors are needed.
 - **Material models**: No Phong or Toon model built in; use `Materials.standard` (with roughness/metallic), `Materials.unlit`, `Materials.lambert`, or a custom `surfaceModule`.

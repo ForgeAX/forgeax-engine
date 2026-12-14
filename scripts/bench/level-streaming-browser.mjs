@@ -1,5 +1,5 @@
 // Browser host for the same frozen App lifecycle, served by level-streaming-preview.mjs.
-import { createBrowserPlatform } from '../../packages/platform-browser/dist/index.mjs';
+import { createBrowserPlatform } from '../../packages/platform/dist/browser/index.mjs';
 import { runLevelStreamingRuntime } from './level-streaming-runtime.mjs';
 
 const button = document.querySelector('button'),

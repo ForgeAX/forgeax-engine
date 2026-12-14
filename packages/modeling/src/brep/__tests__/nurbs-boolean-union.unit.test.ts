@@ -1,9 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { booleanSolids } from '../boolean';
-import { box } from '../build';
+import { box, sweep, transformShape } from '../build';
 import { measure } from '../measure';
-import { sweep } from '../sweep';
-import { transformShape } from '../transform';
+import { booleanSolids } from '../ops';
 
 const sq = (h: number) =>
   [

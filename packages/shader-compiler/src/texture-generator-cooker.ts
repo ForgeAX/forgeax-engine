@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { getCompilerFingerprint } from '@forgeax/engine-naga';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import {
   TEXTURE_GENERATOR_VERTEX_ENTRY,
@@ -22,6 +21,7 @@ import {
   materialShaderSourceRoots,
 } from './material/pack-cooker.js';
 import { buildMaterialSourceCatalog } from './material/source-catalog.js';
+import { getCompilerFingerprint } from './naga/index.js';
 
 /** Prepare finite GPU programs only. This cooker never creates pixels or a GPU device. */
 export function createTextureGeneratorPackCooker(
@@ -41,7 +41,7 @@ export function createTextureGeneratorPackCooker(
     const implementation = await Promise.all(
       [
         import.meta.url,
-        import.meta.resolve('@forgeax/engine-naga'),
+        import.meta.resolve('@forgeax/engine-shader-compiler/naga'),
         import.meta.resolve('@forgeax/engine-shader'),
         import.meta.resolve('@forgeax/engine-types'),
       ].map(async (url) =>

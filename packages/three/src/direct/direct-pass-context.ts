@@ -64,6 +64,7 @@ export interface DirectKernelRenderOptions {
   readonly clippingPlane?: readonly [number, number, number, number] | undefined;
   readonly toneMapping: ToneMapping;
   readonly toneMappingExposure: number;
+  readonly honorMaterialToneMapped?: boolean | undefined;
   readonly shadowMapEnabled: boolean;
   readonly shadowMapAutoUpdate?: boolean | undefined;
   readonly shadowMapType?: ShadowMapType | undefined;
@@ -249,6 +250,35 @@ export function cropReadbackPixels(
   return cropped;
 }
 
+export function hasNonAlphaOutputEffects(
+  effects: KernelStandardCameraInput['outputEffects'],
+): boolean {
+  if (effects === undefined) return false;
+  for (const key of Object.keys(effects) as (keyof NonNullable<typeof effects>)[]) {
+    if (key === 'propagateAlpha') continue;
+    const value = effects[key];
+    if (value !== undefined && value !== false) return true;
+  }
+  return false;
+}
+
+export function isDirectSwapchainLdrOptionsEligible(
+  options: DirectKernelRenderOptions,
+  isOffscreen: boolean,
+): boolean {
+  if (isOffscreen) return false;
+  if (options.sampleCount === 4) return false;
+  if (options.clearColorOp === 'load' || options.clearDepthOp === 'load') return false;
+  if (options.readbackTicketId !== undefined) return false;
+  if (options.tslPostGraph !== undefined) return false;
+  if (options.ao?.enabled === true || options.bloom?.enabled === true || options.fxaa === true) {
+    return false;
+  }
+  if (options.motionBlur !== undefined) return false;
+  if (hasNonAlphaOutputEffects(options.outputEffects)) return false;
+  return options.volumetricFog === undefined || options.volumetricFog.length === 0;
+}
+
 function isDirectSwapchainLoad(
   options: DirectKernelRenderOptions,
   isOffscreen: boolean,
@@ -305,7 +335,9 @@ export function resolveDirectPassContext(
   const isOffscreen = rtEntry !== undefined;
   const activeColorFormats: readonly GPUTextureFormat[] = isOffscreen
     ? rtEntry.gpuFormats
-    : canvasFrame === undefined && isDirectSwapchainLoad(options, isOffscreen, headless)
+    : canvasFrame === undefined &&
+        (isDirectSwapchainLoad(options, isOffscreen, headless) ||
+          isDirectSwapchainLdrOptionsEligible(options, isOffscreen))
       ? [outputFormat]
       : [hdrFormat];
 

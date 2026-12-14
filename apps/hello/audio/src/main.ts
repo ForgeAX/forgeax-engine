@@ -50,7 +50,7 @@ import {
   audioPlugin,
   type AudioBackend,
 } from '@forgeax/engine-audio';
-import { WebAudioEngine, webAudioPlugin } from '@forgeax/engine-audio-webaudio';
+import { WebAudioEngine, webAudioPlugin } from '@forgeax/engine-audio/webaudio';
 import { installAudioControls } from './audio-controls';
 
 import { Collider,

@@ -2446,7 +2446,7 @@ describe('standalone host', () => {
       expect(generated).not.toContain('component: SkyboxBackground, data: {}');
       expect(config.server?.fs?.allow).toEqual(
         expect.arrayContaining([
-          expect.stringMatching(/packages[\\/]preview[\\/]assets[\\/]canonical-kit$/),
+          expect.stringMatching(/packages[\\/]devkit[\\/]assets[\\/]canonical-kit$/),
         ]),
       );
 

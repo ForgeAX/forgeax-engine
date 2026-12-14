@@ -12,7 +12,7 @@ import {
   VIDEO_SOURCE_PROVIDER_KEY,
   VideoPlayer,
   type VideoSourceProvider,
-} from '@forgeax/engine/graphics-extras';
+} from '@forgeax/engine/assets-runtime';
 import {
   DirectionalLight,
   Fog,

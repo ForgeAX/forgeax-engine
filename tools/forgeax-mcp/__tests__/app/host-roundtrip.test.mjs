@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createNetworkBroker } from '../../src/app/broker.mjs';
 import { WebSocketServer } from 'ws';
-import { createHostTransport, attachHostWebSocketServer } from '@forgeax/engine-host/transport';
+import { createHostTransport, attachHostWebSocketServer } from '@forgeax/engine-devkit/host/transport';
 const compiled = await build({
   entryPoints: [fileURLToPath(new URL('../../src/app/tool-queue.ts', import.meta.url))],
   bundle: true,

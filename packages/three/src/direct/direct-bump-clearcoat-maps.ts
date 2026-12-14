@@ -5,8 +5,8 @@ import {
   buildKernel4BglCustomSurfaceWgsl,
   type KernelCustomMaterialLayoutEntry,
   type KernelPrimitiveTopology,
+  type KernelStandardCustomShaderOptions,
   type KernelStandardMaterialCustomBinding,
-  type KernelStandardSceneRenderer,
 } from '@forgeax/engine-render-kernel';
 import type { Texture } from 'three/src/Three.Core.js';
 
@@ -177,7 +177,14 @@ export function buildBumpClearcoatCustomBindings(
 }
 
 export interface BumpClearcoatSetupHost {
-  readonly renderer: KernelStandardSceneRenderer;
+  readonly renderer: {
+    readonly supportsScene4Bgl: boolean;
+    registerCustomShader(
+      key: string,
+      wgsl: string,
+      options: KernelStandardCustomShaderOptions,
+    ): { readonly ok: boolean };
+  };
   readonly registeredShaders: Set<string>;
   ensureTexture(tex: Texture): { readonly key: string } | undefined;
   ensureSamplerKeyForTexture(tex: Texture): string | undefined;
@@ -188,10 +195,8 @@ export interface BumpClearcoatSetupResult {
   readonly extraParams: Float32Array;
   readonly customBindings: readonly KernelStandardMaterialCustomBinding[];
   readonly bumpMap?: Texture | undefined;
-  readonly bumpMapVer?: number | undefined;
   readonly bumpScale?: number | undefined;
   readonly clearcoatMap?: Texture | undefined;
-  readonly clearcoatMapVer?: number | undefined;
 }
 
 function ensureBumpClearcoatShader(
@@ -279,7 +284,7 @@ export function resolveBumpClearcoatMapSetup(
     shaderKey,
     extraParams,
     customBindings,
-    ...(bumpTex !== undefined ? { bumpMap: bumpTex, bumpMapVer: bumpTex.version, bumpScale } : {}),
-    ...(ccTex !== undefined ? { clearcoatMap: ccTex, clearcoatMapVer: ccTex.version } : {}),
+    ...(bumpTex !== undefined ? { bumpMap: bumpTex, bumpScale } : {}),
+    ...(ccTex !== undefined ? { clearcoatMap: ccTex } : {}),
   };
 }

@@ -5,11 +5,13 @@
 import {
   type BufferId,
   buildKernel4BglCustomSurfaceWgsl,
+  FORWARD_SHADOW_COLOR_ENTRY,
   type KernelCustomMaterialLayoutEntry,
   type KernelPrimitiveTopology,
   type KernelStandardCustomShaderOptions,
   type KernelStandardMaterialCustomBinding,
   type KernelStandardMaterialInput,
+  LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
   type TextureId,
 } from '@forgeax/engine-render-kernel';
 import type { BufferGeometry, Material, Texture } from 'three/src/Three.Core.js';
@@ -32,27 +34,6 @@ import {
 } from './direct-multi-uv-maps';
 import type { DirectNodeSurfacePlan } from './direct-node-surface';
 import type { DirectTextureEntry } from './direct-texture-packing';
-
-export interface CachedGeometryAttrSig {
-  readonly keys: readonly string[];
-  readonly values: readonly unknown[];
-  readonly sig: string;
-  lastCheckedEpoch: number;
-}
-
-export function geoAttrsMatchCache(
-  attrs: Record<string, unknown>,
-  cached: CachedGeometryAttrSig,
-): boolean {
-  const keys = cached.keys;
-  const values = cached.values;
-  let i = 0;
-  for (const k in attrs) {
-    if (i >= keys.length || keys[i] !== k || values[i] !== attrs[k]) return false;
-    i++;
-  }
-  return i === keys.length;
-}
 
 export function buildMaterialExtBindings(
   effectiveTextures: MaterialTextures,
@@ -159,17 +140,20 @@ export type DirectGcCleanupRecord =
 export function collectMaterialCustomShaderKeys(
   entry: DirectMaterialEntry,
 ): readonly string[] | undefined {
-  const mainKey = entry.tslShaderKey ?? entry.tslPlan?.shaderKey ?? entry.matEnvCubeShaderKey;
-  const shadowKey = entry.customShadowShaderKey ?? entry.tslPlan?.shadowShaderKey;
-  const gbufferKey = entry.tslPlan?.gbufferShaderKey;
-  if (mainKey === undefined && shadowKey === undefined && gbufferKey === undefined) {
-    return undefined;
-  }
+  const candidates = [
+    entry.tslShaderKey ?? entry.tslPlan?.shaderKey ?? entry.matEnvCubeShaderKey,
+    entry.customShadowShaderKey ?? entry.tslPlan?.shadowShaderKey,
+    entry.tslPlan?.gbufferShaderKey,
+    entry.customDeferredGbufferShaderKey ?? entry.tslPlan?.deferredGbufferShaderKey,
+    entry.customScreenShadowShaderKey ?? entry.tslPlan?.screenShadowShaderKey,
+    entry.customDepthPrepassShaderKey ?? entry.tslPlan?.depthPrepassShaderKey,
+  ];
   const out: string[] = [];
-  if (mainKey !== undefined) out.push(mainKey);
-  if (shadowKey !== undefined && !out.includes(shadowKey)) out.push(shadowKey);
-  if (gbufferKey !== undefined && !out.includes(gbufferKey)) out.push(gbufferKey);
-  return out;
+  for (let i = 0; i < candidates.length; i++) {
+    const k = candidates[i];
+    if (k !== undefined && !out.includes(k)) out.push(k);
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 /**
@@ -542,22 +526,24 @@ export interface DirectMatEnvSetupLike {
   readonly extraParams: Float32Array;
   readonly customBindings?: readonly KernelStandardMaterialCustomBinding[] | undefined;
   readonly envMap?: Texture | undefined;
-  readonly envMapVer?: number | undefined;
   readonly specIntensityMap?: Texture | undefined;
-  readonly specIntensityMapVer?: number | undefined;
   readonly specIntensityScalar?: number | undefined;
   readonly alphaMap?: Texture | undefined;
-  readonly alphaMapVer?: number | undefined;
   readonly matcapMap?: Texture | undefined;
-  readonly matcapMapVer?: number | undefined;
   readonly lightMap?: Texture | undefined;
-  readonly lightMapVer?: number | undefined;
   readonly lightMapIntensity?: number | undefined;
   readonly bumpMap?: Texture | undefined;
-  readonly bumpMapVer?: number | undefined;
   readonly bumpScale?: number | undefined;
   readonly clearcoatMap?: Texture | undefined;
   readonly clearcoatMapVer?: number | undefined;
+  readonly shadowShaderKey?: string | undefined;
+  readonly depthPrepassShaderKey?: string | undefined;
+  readonly screenShadowShaderKey?: string | undefined;
+  readonly forwardOnlyInDeferred?: boolean | undefined;
+  readonly overridesTransmission?: boolean | undefined;
+  readonly waveESignature?: string | undefined;
+  readonly waveETexRefs?: readonly (Texture | undefined)[] | undefined;
+  readonly waveETexVers?: readonly number[] | undefined;
 }
 
 export function buildMatcapOrAlphaWgsl(
@@ -613,60 +599,37 @@ export function buildMatEnvEntryFields(
     matEnvCubeShaderKey: matEnv.shaderKey,
     matEnvCubeExtraParams: matEnv.extraParams,
     ...(matEnv.customBindings === undefined ? {} : { matEnvCubeBindings: matEnv.customBindings }),
-    ...(matEnv.envMap === undefined
-      ? {}
-      : { matEnvMap: matEnv.envMap, matEnvMapVer: matEnv.envMapVer }),
+    ...(matEnv.envMap === undefined ? {} : { matEnvMap: matEnv.envMap }),
     ...(matEnv.specIntensityMap === undefined
       ? {}
       : {
           specIntensityMap: matEnv.specIntensityMap,
-          specIntensityMapVer: matEnv.specIntensityMapVer,
           specIntensityScalar: matEnv.specIntensityScalar,
         }),
-    ...(matEnv.alphaMap === undefined
-      ? {}
-      : { alphaMap: matEnv.alphaMap, alphaMapVer: matEnv.alphaMapVer }),
-    ...(matEnv.matcapMap === undefined
-      ? {}
-      : { matcapMap: matEnv.matcapMap, matcapMapVer: matEnv.matcapMapVer }),
+    ...(matEnv.alphaMap === undefined ? {} : { alphaMap: matEnv.alphaMap }),
+    ...(matEnv.matcapMap === undefined ? {} : { matcapMap: matEnv.matcapMap }),
     ...(matEnv.lightMap === undefined
       ? {}
-      : {
-          lightMap: matEnv.lightMap,
-          lightMapVer: matEnv.lightMapVer,
-          lightMapIntensity: matEnv.lightMapIntensity,
-        }),
+      : { lightMap: matEnv.lightMap, lightMapIntensity: matEnv.lightMapIntensity }),
     ...(matEnv.bumpMap === undefined
       ? {}
-      : { bumpMap: matEnv.bumpMap, bumpMapVer: matEnv.bumpMapVer, bumpScale: matEnv.bumpScale }),
+      : { bumpMap: matEnv.bumpMap, bumpScale: matEnv.bumpScale }),
     ...(matEnv.clearcoatMap === undefined
       ? {}
       : { clearcoatMap: matEnv.clearcoatMap, clearcoatMapVer: matEnv.clearcoatMapVer }),
+    ...(matEnv.depthPrepassShaderKey === undefined
+      ? {}
+      : { customDepthPrepassShaderKey: matEnv.depthPrepassShaderKey }),
+    ...(matEnv.screenShadowShaderKey === undefined
+      ? {}
+      : { customScreenShadowShaderKey: matEnv.screenShadowShaderKey }),
+    ...(matEnv.forwardOnlyInDeferred ? { forwardOnlyInDeferred: true } : {}),
+    ...(matEnv.overridesTransmission ? { overridesTransmission: true } : {}),
+    ...(matEnv.waveESignature === undefined ? {} : { waveESignature: matEnv.waveESignature }),
+    ...(matEnv.waveETexRefs === undefined
+      ? {}
+      : { waveETexRefs: matEnv.waveETexRefs, waveETexVers: matEnv.waveETexVers }),
   };
-}
-
-export function syncExtraParamsFromSnapshot(
-  existing: DirectMaterialEntry,
-  out: Float32Array,
-  cached: { readonly rev: number; readonly params: Float32Array },
-): boolean {
-  if (existing.tslExtraParamsRev === cached.rev) return false;
-  const src = cached.params;
-  if (existing.tslExtraParamsRev === undefined) {
-    let changed = false;
-    for (let i = 0; i < out.length; i++) {
-      const v = src[i] as number;
-      if (out[i] !== v) {
-        out[i] = v;
-        changed = true;
-      }
-    }
-    existing.tslExtraParamsRev = cached.rev;
-    return changed;
-  }
-  out.set(src);
-  existing.tslExtraParamsRev = cached.rev;
-  return true;
 }
 
 export function applyExtractedMaterialPropsToEntry(
@@ -691,7 +654,13 @@ export function applyExtractedMaterialPropsToEntry(
   existing.sheenColor[2] = props.sheenColor[2];
   existing.sheenRoughness = props.sheenRoughness;
   existing.ior = props.ior;
+  existing.rawTransmission = props.rawTransmission;
   existing.transmission = props.transmission;
+  existing.thickness = props.thickness;
+  existing.attenuationColor[0] = props.attenuationColor[0];
+  existing.attenuationColor[1] = props.attenuationColor[1];
+  existing.attenuationColor[2] = props.attenuationColor[2];
+  existing.attenuationDistance = props.attenuationDistance;
   existing.anisotropy = props.anisotropy;
   existing.anisotropyRotation = props.anisotropyRotation;
   existing.specularIntensity = props.specularIntensity;
@@ -720,6 +689,46 @@ export function applyExtractedMaterialPropsToEntry(
   existing.flipYMap = flipYMap;
 }
 
+function buildOptionalCustomShaderInputFields(
+  transparent: boolean,
+  customShaderKey: string | undefined,
+  customShadowShaderKey: string | undefined,
+  customGBufferShaderKey: string | undefined,
+  extraParams: Float32Array | undefined,
+  customBindings: readonly KernelStandardMaterialCustomBinding[] | undefined,
+  companion:
+    | {
+        readonly customDeferredGbufferShaderKey?: string | undefined;
+        readonly customDepthPrepassShaderKey?: string | undefined;
+        readonly customScreenShadowShaderKey?: string | undefined;
+        readonly forwardOnlyInDeferred?: boolean | undefined;
+      }
+    | undefined,
+): Partial<KernelStandardMaterialInput> {
+  const opaqueCompanion = transparent
+    ? {}
+    : {
+        ...(customGBufferShaderKey === undefined ? {} : { customGBufferShaderKey }),
+        ...(companion?.customDeferredGbufferShaderKey === undefined
+          ? {}
+          : { customDeferredGbufferShaderKey: companion.customDeferredGbufferShaderKey }),
+        ...(companion?.customDepthPrepassShaderKey === undefined
+          ? {}
+          : { customDepthPrepassShaderKey: companion.customDepthPrepassShaderKey }),
+        ...(companion?.customScreenShadowShaderKey === undefined
+          ? {}
+          : { customScreenShadowShaderKey: companion.customScreenShadowShaderKey }),
+      };
+  return {
+    ...(customShaderKey === undefined ? {} : { customShaderKey }),
+    ...(customShadowShaderKey === undefined ? {} : { customShadowShaderKey }),
+    ...opaqueCompanion,
+    ...(companion?.forwardOnlyInDeferred === true ? { forwardOnlyInDeferred: true } : {}),
+    ...(extraParams === undefined ? {} : { extraParams }),
+    ...(customBindings === undefined ? {} : { customBindings }),
+  };
+}
+
 export function buildKernelMaterialInput(
   key: string,
   material: Material,
@@ -734,6 +743,13 @@ export function buildKernelMaterialInput(
   customBindings?: readonly KernelStandardMaterialCustomBinding[],
   customShadowShaderKey?: string,
   customGBufferShaderKey?: string,
+  companion?: {
+    readonly customDeferredGbufferShaderKey?: string | undefined;
+    readonly customDepthPrepassShaderKey?: string | undefined;
+    readonly customScreenShadowShaderKey?: string | undefined;
+    readonly forwardOnlyInDeferred?: boolean | undefined;
+    readonly suppressBuiltInTransmission?: boolean | undefined;
+  },
 ): KernelStandardMaterialInput {
   const base: KernelStandardMaterialInput = {
     key,
@@ -747,7 +763,10 @@ export function buildKernelMaterialInput(
     sheenColor: props.sheenColor,
     sheenRoughness: props.sheenRoughness,
     ior: props.ior,
-    transmission: props.transmission,
+    transmission: companion?.suppressBuiltInTransmission ? 0 : props.rawTransmission,
+    thickness: props.thickness,
+    attenuationColor: props.attenuationColor,
+    attenuationDistance: props.attenuationDistance,
     anisotropy: props.anisotropy,
     anisotropyRotation: props.anisotropyRotation,
     specularIntensity: props.specularIntensity,
@@ -765,6 +784,7 @@ export function buildKernelMaterialInput(
     additive: props.additive,
     unlit: props.unlit,
     fog: props.fog,
+    toneMapped: props.toneMapped,
     vertexColors: props.vertexColors,
     flatShading: props.flatShading,
     alphaHash: props.alphaHash,
@@ -778,13 +798,15 @@ export function buildKernelMaterialInput(
     cullMode: props.cullMode,
     uvTransform: props.uvTransform,
     skinned,
-    ...(customShaderKey === undefined ? {} : { customShaderKey }),
-    ...(customShadowShaderKey === undefined ? {} : { customShadowShaderKey }),
-    ...(customGBufferShaderKey === undefined || props.transparent
-      ? {}
-      : { customGBufferShaderKey }),
-    ...(extraParams === undefined ? {} : { extraParams }),
-    ...(customBindings === undefined ? {} : { customBindings }),
+    ...buildOptionalCustomShaderInputFields(
+      props.transparent,
+      customShaderKey,
+      customShadowShaderKey,
+      customGBufferShaderKey,
+      extraParams,
+      customBindings,
+      companion,
+    ),
     ...(primitiveTopology === 'triangle-list' ? {} : { primitiveTopology }),
     ...(samplerKey === undefined ? {} : { samplerKey }),
     ...(flipYBaseColor ? { flipYBaseColor: true } : {}),
@@ -811,24 +833,126 @@ export function registerTslGBufferShaderIfNeeded(
   plan: DirectNodeSurfacePlan,
   props?: ExtractedMaterialProps,
 ): void {
+  if (props?.transparent === true) return;
   if (
-    props?.transparent === true ||
-    plan.gbufferShaderKey === undefined ||
-    plan.gbufferWgsl === undefined ||
-    registeredTslShaders.has(plan.gbufferShaderKey)
+    plan.gbufferShaderKey !== undefined &&
+    plan.gbufferWgsl !== undefined &&
+    !registeredTslShaders.has(plan.gbufferShaderKey)
   ) {
-    return;
+    const gbReg = renderer.registerCustomShader(plan.gbufferShaderKey, plan.gbufferWgsl, {
+      skinned,
+      colorFormats: ['rgba16float', 'rgba8unorm', 'rgba8unorm', 'rgba8unorm'],
+      sampleCount: 1,
+      ...(plan.customMaterialLayout === undefined
+        ? {}
+        : { customMaterialLayout: plan.customMaterialLayout }),
+      label: plan.gbufferShaderKey,
+    });
+    if (gbReg.ok) {
+      registeredTslShaders.add(plan.gbufferShaderKey);
+    }
   }
-  const gbReg = renderer.registerCustomShader(plan.gbufferShaderKey, plan.gbufferWgsl, {
-    skinned,
-    colorFormats: ['rgba16float', 'rgba8unorm', 'rgba8unorm', 'rgba8unorm'],
-    sampleCount: 1,
-    ...(plan.customMaterialLayout === undefined
-      ? {}
-      : { customMaterialLayout: plan.customMaterialLayout }),
-    label: plan.gbufferShaderKey,
-  });
-  if (gbReg.ok) {
-    registeredTslShaders.add(plan.gbufferShaderKey);
+  if (
+    plan.deferredGbufferShaderKey !== undefined &&
+    plan.deferredGbufferWgsl !== undefined &&
+    !registeredTslShaders.has(plan.deferredGbufferShaderKey)
+  ) {
+    const dgbReg = renderer.registerCustomShader(
+      plan.deferredGbufferShaderKey,
+      plan.deferredGbufferWgsl,
+      {
+        skinned,
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: 'fs_gbuffer',
+        colorFormats: ['rgba16float', 'rg32uint', 'r32uint', 'r32uint', 'r32uint', 'rg32uint'],
+        ...(plan.customMaterialLayout === undefined
+          ? {}
+          : { customMaterialLayout: plan.customMaterialLayout }),
+        label: plan.deferredGbufferShaderKey,
+      },
+    );
+    if (dgbReg.ok) registeredTslShaders.add(plan.deferredGbufferShaderKey);
   }
+  registerTslForwardCompanionShaders(renderer, registeredTslShaders, skinned, plan);
+}
+
+function registerTslForwardCompanionShaders(
+  renderer: {
+    registerCustomShader(
+      key: string,
+      code: string,
+      options: KernelStandardCustomShaderOptions,
+    ): { readonly ok: boolean };
+  },
+  registeredTslShaders: Set<string>,
+  skinned: boolean,
+  plan: DirectNodeSurfacePlan,
+): void {
+  if (
+    !skinned &&
+    plan.screenShadowShaderKey !== undefined &&
+    plan.screenShadowWgsl !== undefined &&
+    !registeredTslShaders.has(plan.screenShadowShaderKey)
+  ) {
+    const fssReg = renderer.registerCustomShader(
+      plan.screenShadowShaderKey,
+      plan.screenShadowWgsl,
+      {
+        vertexEntryPoint: 'vs_scene_index',
+        fragmentEntryPoint: FORWARD_SHADOW_COLOR_ENTRY,
+        layoutFamilyId: LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
+        ...(plan.customMaterialLayout === undefined
+          ? {}
+          : { customMaterialLayout: plan.customMaterialLayout }),
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: false,
+          depthCompare: 'greater-equal',
+        },
+        label: plan.screenShadowShaderKey,
+      },
+    );
+    if (fssReg.ok) registeredTslShaders.add(plan.screenShadowShaderKey);
+  }
+  if (
+    plan.depthPrepassShaderKey !== undefined &&
+    plan.depthPrepassWgsl !== undefined &&
+    !registeredTslShaders.has(plan.depthPrepassShaderKey)
+  ) {
+    const preReg = renderer.registerCustomShader(
+      plan.depthPrepassShaderKey,
+      plan.depthPrepassWgsl,
+      {
+        skinned,
+        vertexEntryPoint: 'vs_depth_masked',
+        fragmentEntryPoint: 'fs_depth_masked',
+        colorFormats: [],
+        ...(plan.customMaterialLayout === undefined
+          ? {}
+          : { customMaterialLayout: plan.customMaterialLayout }),
+        depthStencil: {
+          format: 'depth32float',
+          depthWriteEnabled: true,
+          depthCompare: 'greater',
+        },
+        label: plan.depthPrepassShaderKey,
+      },
+    );
+    if (preReg.ok) registeredTslShaders.add(plan.depthPrepassShaderKey);
+  }
+}
+
+export function buildNewEntryCompanionOptions(
+  plan: DirectNodeSurfacePlan | undefined,
+  extMat: DirectMatEnvSetupLike | undefined,
+): Parameters<typeof buildKernelMaterialInput>[13] {
+  return {
+    customDeferredGbufferShaderKey: plan?.deferredGbufferShaderKey,
+    customDepthPrepassShaderKey: plan?.depthPrepassShaderKey ?? extMat?.depthPrepassShaderKey,
+    customScreenShadowShaderKey: plan?.screenShadowShaderKey ?? extMat?.screenShadowShaderKey,
+    forwardOnlyInDeferred:
+      plan?.forwardOnlyInDeferred === true || extMat?.forwardOnlyInDeferred === true,
+    suppressBuiltInTransmission:
+      plan?.hasNodeTransmission === true || extMat?.overridesTransmission === true,
+  };
 }

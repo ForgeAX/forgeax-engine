@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { rustExtSubdivideReport } from '@forgeax/modeling-kernel';
+import { rustExtSubdivideReport } from '@forgeax/modeling-kernel/poly';
 import { TS_BACKEND_IDENTITY } from './compute/boolean-ts';
 import {
   type ComputeBackend,
@@ -12,14 +12,13 @@ import {
 } from './compute/job';
 import { sha256 } from './compute/sha256';
 import { subdividedFaceCount, tsSubdivideBackend } from './compute/subdivide-ts';
-import { append } from './connect';
-import { faceFolded } from './deform';
 import { invalidArgument, type ModelingError, modelingFailure } from './errors';
 import { decodeSnapshot, encodeCompactedSnapshot } from './fxem';
 import { faceCentroid, facesArea, facesVolume } from './geom';
-import { clearedMeshCopy, type EditMesh, NONE, takeMeshState } from './mesh';
+import { type EditMesh, NONE, takeMeshState } from './mesh';
 import { kernelErrorToModelingError, type RustEditMeshStore } from './mesh-store-rust';
 import { jobRunOptions } from './model-helpers';
+import { faceFolded } from './model-op-types';
 import { isClosed, type OpDiagnostic, type RoleCounts, requireSegments } from './ops';
 
 export interface SubdivideOptions {
@@ -602,9 +601,9 @@ export function subdivide(
       },
     });
   }
-  const next = clearedMeshCopy(mesh);
-  const written = append(next, out);
-  if (!written.ok) return written;
+  if (outFaces.length === 0) {
+    return modelingFailure('model-op-no-effect', 'the subdivided mesh has faces', {});
+  }
   const refinedFaces = outFaces.length - untouched;
   diagnostics.push({
     severity: 'info',
@@ -623,6 +622,6 @@ export function subdivide(
       },
     },
   });
-  takeMeshState(mesh, next);
+  takeMeshState(mesh, out);
   return ok({ subdivided: refinedFaces });
 }

@@ -60,6 +60,8 @@ import { invalid, ThreeCompatibilityError, unsupported } from './errors';
 import type { ThreeGpuAdapterInfo } from './host/contract';
 import { formatRhiAdapterInfo, THREE_HOST_ADAPTER_INFO } from './host/internal';
 import {
+  type ContextNodeLike,
+  resolveContextNodeOutput,
   resolveThreeOutputEffects,
   type ThreeOutputEffects,
   type ThreeOutputEffectsOptions,
@@ -98,6 +100,8 @@ export interface WebGPURendererParameters extends Omit<UpstreamParameters, 'canv
     readonly headless?: boolean;
     /** Optional swapchain/output surface format (e.g. 'bgra8unorm' on Metal/DX12). */
     readonly outputFormat?: GPUTextureFormat;
+    /** Optional callback returning physical swapchain dimensions when 3D render extent may differ. */
+    readonly getSurfaceSize?: DirectKernelHostOptions['getSurfaceSize'];
     /** Optional shadow map resolution. */
     readonly shadowMapSize?: number;
     /** Opt-in RHI debug recorder attachment (defaults to false for zero per-frame overhead). */
@@ -495,6 +499,7 @@ export class WebGPURenderer {
   toneMapping: ToneMapping = NoToneMapping;
   toneMappingExposure = 1;
   outputColorSpace: string = SRGBColorSpace;
+  contextNode: ContextNodeLike | null = null;
   readonly executionMode: ThreeExecutionMode = 'direct-kernel';
   readonly androidBackendPolicy: AndroidBackendPolicy;
   /** Lightweight backend descriptor for r187 `three/webgpu` callers inspecting `renderer.backend`. */
@@ -693,7 +698,7 @@ export class WebGPURenderer {
     if (!loadedModule.ok) {
       throw notReady(
         'WebGPURenderer kernel',
-        `the wgpu-wasm kernel payload could not be loaded: ${loadedModule.reason}`,
+        `the render-wasm kernel payload could not be loaded: ${loadedModule.reason}`,
       );
     }
     const module = loadedModule.module;
@@ -763,6 +768,7 @@ export class WebGPURenderer {
         headless,
         flipYRenderTargetBaseColor: this.coordinateSystem !== WebGPUCoordinateSystem,
         outputFormat: options?.outputFormat ?? (format === 'rgba16float' ? 'rgba8unorm' : format),
+        getSurfaceSize: options?.getSurfaceSize,
         shadowMapSize: options?.shadowMapSize,
         features: options?.kernelFeatures,
         onDeviceLost: (info) =>
@@ -858,13 +864,20 @@ export class WebGPURenderer {
     return this.getOutputBufferType();
   }
   get currentToneMapping(): ToneMapping {
-    return this.renderTarget === null ? this.toneMapping : NoToneMapping;
+    if (this.renderTarget !== null) return NoToneMapping;
+    return this.contextNode != null
+      ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
+          .toneMapping
+      : this.toneMapping;
   }
   get currentColorSpace(): string {
-    return (
-      this.renderTarget?.texture.colorSpace ||
-      (this.renderTarget === null ? this.outputColorSpace : 'srgb-linear')
-    );
+    if (this.renderTarget !== null) {
+      return this.renderTarget.texture.colorSpace || 'srgb-linear';
+    }
+    return this.contextNode != null
+      ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
+          .outputColorSpace
+      : this.outputColorSpace;
   }
   get isOutputTarget(): boolean {
     return this.renderTarget === null;
@@ -912,25 +925,40 @@ export class WebGPURenderer {
       invalid('CanvasTarget size/pixelRatio').unwrap();
     }
     this.validateCanvasViewport(target, size.x, size.y);
-    if (
-      target.getScissorTest() &&
-      !this.withinCanvas(target.getScissor(this.canvasRectangle), target)
-    ) {
-      invalid('Renderer scissor: a positive rectangle within the canvas').unwrap();
+    if (target.getScissorTest()) {
+      const scissor = target.getScissor(this.canvasRectangle);
+      if (!this.clampWithinCanvas(scissor, target)) {
+        invalid('Renderer scissor: a positive rectangle within the canvas').unwrap();
+      }
+      target.setScissor(scissor);
     }
   }
 
-  private withinCanvas(rectangle: Vector4, target = this.canvasTarget): boolean {
+  private clampWithinCanvas(rectangle: Vector4, target = this.canvasTarget): boolean {
     const size = target.getSize(this.canvasSize);
-    return (
-      rectangle.toArray().every(Number.isFinite) &&
-      rectangle.x >= 0 &&
-      rectangle.y >= 0 &&
-      rectangle.z > 0 &&
-      rectangle.w > 0 &&
-      rectangle.x + rectangle.z <= size.x &&
-      rectangle.y + rectangle.w <= size.y
-    );
+    if (
+      !Number.isFinite(rectangle.x) ||
+      !Number.isFinite(rectangle.y) ||
+      !Number.isFinite(rectangle.z) ||
+      !Number.isFinite(rectangle.w) ||
+      rectangle.z <= 0 ||
+      rectangle.w <= 0 ||
+      rectangle.x <= -1 ||
+      rectangle.y <= -1 ||
+      rectangle.x >= size.x ||
+      rectangle.y >= size.y ||
+      rectangle.x + rectangle.z - size.x >= 1 ||
+      rectangle.y + rectangle.w - size.y >= 1
+    ) {
+      return false;
+    }
+    const clampedX = Math.max(0, rectangle.x);
+    const clampedY = Math.max(0, rectangle.y);
+    const clampedZ = Math.min(rectangle.z - (clampedX - rectangle.x), size.x - clampedX);
+    const clampedW = Math.min(rectangle.w - (clampedY - rectangle.y), size.y - clampedY);
+    if (clampedZ <= 0 || clampedW <= 0) return false;
+    rectangle.set(clampedX, clampedY, clampedZ, clampedW);
+    return true;
   }
 
   private validateCanvasViewport(target: CanvasTarget, width: number, height: number): void {
@@ -942,7 +970,7 @@ export class WebGPURenderer {
     if ((viewport.minDepth ?? 0) !== 0 || (viewport.maxDepth ?? 1) !== 1) {
       unsupported('Viewport depth ranges require native per-draw depth state').unwrap();
     }
-    if (!this.withinCanvas(viewport, target) || width <= 0 || height <= 0) {
+    if (!this.clampWithinCanvas(viewport, target) || width <= 0 || height <= 0) {
       invalid('Renderer viewport: a positive rectangle within the canvas').unwrap();
     }
   }
@@ -1181,6 +1209,26 @@ export class WebGPURenderer {
     };
   }
 
+  private resolveCanvasPixelRectangle(
+    rectangle: Vector4,
+    width: number,
+    height: number,
+    ratio: number,
+    cssHeight: number,
+  ): readonly [number, number, number, number] {
+    const x = Math.max(0, Math.min(width - 1, Math.round(rectangle.x * ratio)));
+    const y = Math.max(
+      0,
+      Math.min(height - 1, Math.round((cssHeight - rectangle.y - rectangle.w) * ratio)),
+    );
+    return [
+      x,
+      y,
+      Math.max(1, Math.min(width - x, Math.round(rectangle.z * ratio))),
+      Math.max(1, Math.min(height - y, Math.round(rectangle.w * ratio))),
+    ];
+  }
+
   private resolveCanvasScissorRectangle(
     width: number,
     height: number,
@@ -1190,17 +1238,18 @@ export class WebGPURenderer {
   ): readonly [number, number, number, number] | undefined {
     if (!this.canvasTarget.getScissorTest()) return undefined;
     const sc = this.canvasTarget.getScissor(new Vector4());
-    if (sc.x < vp.x || sc.y < vp.y || sc.x + sc.z > vp.x + vp.z || sc.y + sc.w > vp.y + vp.w) {
+    const eps = 1e-4;
+    if (
+      sc.x < vp.x - eps ||
+      sc.y < vp.y - eps ||
+      sc.x + sc.z > vp.x + vp.z + eps ||
+      sc.y + sc.w > vp.y + vp.w + eps
+    ) {
       unsupported('Clearing with a scissor box outside the viewport is unsupported').unwrap();
     }
     const fullSc = sc.x === 0 && sc.y === 0 && sc.z === cssSize.x && sc.w === cssSize.y;
     if (fullSc) return undefined;
-    return [
-      Math.max(0, Math.round(sc.x * ratio)),
-      Math.max(0, Math.round((cssSize.y - sc.y - sc.w) * ratio)),
-      Math.max(1, Math.min(width, Math.round(sc.z * ratio))),
-      Math.max(1, Math.min(height, Math.round(sc.w * ratio))),
-    ];
+    return this.resolveCanvasPixelRectangle(sc, width, height, ratio, cssSize.y);
   }
 
   private resolveDirectViewRectangles(
@@ -1217,14 +1266,9 @@ export class WebGPURenderer {
     const cssSize = this.canvasTarget.getSize(this.canvasSize);
     const vp = this.canvasTarget.getViewport(this.canvasRectangle);
     const fullVp = vp.x === 0 && vp.y === 0 && vp.z === cssSize.x && vp.w === cssSize.y;
-    const viewport: readonly [number, number, number, number] | undefined = fullVp
+    const viewport = fullVp
       ? undefined
-      : [
-          Math.round(vp.x * ratio),
-          Math.round((cssSize.y - vp.y - vp.w) * ratio),
-          Math.max(1, Math.round(vp.z * ratio)),
-          Math.max(1, Math.round(vp.w * ratio)),
-        ];
+      : this.resolveCanvasPixelRectangle(vp, width, height, ratio, cssSize.y);
     const scissor = this.resolveCanvasScissorRectangle(width, height, ratio, cssSize, vp);
     return { viewport, scissor };
   }
@@ -1293,9 +1337,19 @@ export class WebGPURenderer {
     }
   }
 
-  private resolveDirectSampleCount(): 1 | 4 {
+  private resolveDirectSampleCount(post?: ThreePostProcessing): 1 | 4 {
     if (this.renderTarget !== null) {
       return this.renderTarget.samples > 1 ? 4 : 1;
+    }
+    const tslPost = post?.tslPostGraph;
+    if (tslPost !== undefined) {
+      const liveSamples = tslPost.primaryPassOptions?.samples;
+      if (typeof liveSamples === 'number') {
+        return liveSamples > 1 ? 4 : 1;
+      }
+      if (tslPost.primarySampleCount !== undefined) {
+        return tslPost.primarySampleCount;
+      }
     }
     return this.samples === 4 ? 4 : 1;
   }
@@ -1335,6 +1389,10 @@ export class WebGPURenderer {
       this.validateDirectRenderTarget(this.renderTarget);
     }
     const camFx = this.outputEffects?.get(camera);
+    const contextOut =
+      this.renderTarget === null && post?.toneMapping === undefined && this.contextNode != null
+        ? resolveContextNodeOutput(this.contextNode, this.toneMapping, this.outputColorSpace)
+        : undefined;
     return {
       width,
       height,
@@ -1346,8 +1404,9 @@ export class WebGPURenderer {
       viewport: rects.viewport,
       scissor: rects.scissor,
       clippingPlane: this.resolveDirectClippingPlane(),
-      toneMapping: post?.toneMapping ?? this.toneMapping,
+      toneMapping: post?.toneMapping ?? contextOut?.toneMapping ?? this.toneMapping,
       toneMappingExposure: post?.toneMappingExposure ?? this.toneMappingExposure,
+      ...(contextOut?.honorMaterialToneMapped === true ? { honorMaterialToneMapped: true } : {}),
       shadowMapEnabled: this.shadowMap.enabled,
       shadowMapAutoUpdate: this.shadowMap.autoUpdate || this.shadowMap.needsUpdate,
       shadowMapType: this.shadowMap.type,
@@ -1364,7 +1423,7 @@ export class WebGPURenderer {
             b: { id: number; z: number; renderOrder: number; groupOrder: number },
           ) => number)
         | null,
-      sampleCount: this.resolveDirectSampleCount(),
+      sampleCount: this.resolveDirectSampleCount(post),
       fxaa: post?.fxaa ?? camFx?.fxaa,
       outputEffects: mergeDirectOutputEffects(
         camFx,

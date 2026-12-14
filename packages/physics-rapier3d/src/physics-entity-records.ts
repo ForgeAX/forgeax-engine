@@ -2,6 +2,7 @@ import type { World } from '@forgeax/engine-ecs';
 import { type Vec3, vec3 } from '@forgeax/engine-math';
 import {
   ColliderShapeValue,
+  type CollisionEventRecord,
   type PhysicsBodyDynamics,
   type PhysicsMassProperties,
   type PhysicsQuaternion,
@@ -40,10 +41,7 @@ export interface Rapier3DKinematicControllerState {
   readonly offset: number;
 }
 
-export interface Rapier3DCollisionEvent {
-  readonly type: 'started' | 'stopped';
-  readonly entityA: number;
-  readonly entityB: number;
+export interface Rapier3DCollisionEvent extends CollisionEventRecord {
   readonly fixedStep?: number;
   readonly shapeA?: string;
   readonly shapeB?: string;

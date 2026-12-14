@@ -247,6 +247,21 @@ enum ThreadCmd {
     SetRtCullConfig {
         config: SceneRtCullConfig,
     },
+    ArmRhiCapture {
+        options_json: String,
+        reply: mpsc::Sender<Result<u64, NativeKernelError>>,
+    },
+    SetPassLabels {
+        labels: Vec<String>,
+    },
+    EnablePassTiming {
+        max_passes: u32,
+        max_frames: u32,
+        reply: mpsc::Sender<Result<bool, NativeKernelError>>,
+    },
+    TakePassTimingJson {
+        reply: mpsc::Sender<Result<String, NativeKernelError>>,
+    },
 }
 
 enum WorkerMessage {
@@ -377,6 +392,7 @@ struct RenderContext {
     telemetry: Arc<SharedTelemetry>,
     gate: Arc<(Mutex<usize>, Condvar)>,
     handles: Arc<ResourceHandlePools>,
+    pass_timing_tracker: crate::pass_timing::NativePassTimingTracker,
 }
 
 struct SharedTelemetry {
@@ -390,15 +406,24 @@ struct SharedTelemetry {
     total_sync_gpu_ns: AtomicU64,
     total_encode_ns: AtomicU64,
     total_vello_ui_ns: AtomicU64,
+    total_acquire_ns: AtomicU64,
+    total_hal_encode_ns: AtomicU64,
     total_submit_ns: AtomicU64,
+    total_present_ns: AtomicU64,
     total_gpu_wait_ns: AtomicU64,
     last_sync_gpu_ns: AtomicU64,
     last_encode_ns: AtomicU64,
     last_vello_ui_ns: AtomicU64,
+    last_acquire_ns: AtomicU64,
+    last_hal_encode_ns: AtomicU64,
     last_submit_ns: AtomicU64,
+    last_present_ns: AtomicU64,
     last_gpu_wait_ns: AtomicU64,
+    gpu_in_flight_count: AtomicU64,
     last_pass_count: AtomicU64,
     last_draw_count: AtomicU64,
+    last_scene_draw_count: AtomicU64,
+    last_triangle_count: AtomicU64,
     vello_ui_raster_count: AtomicU64,
     gpu_mesh_count: AtomicU64,
     gpu_texture_count: AtomicU64,
@@ -422,6 +447,8 @@ struct SharedTelemetry {
     texture_compression_bc: bool,
     texture_compression_etc2: bool,
     texture_compression_astc: bool,
+    timestamp_query: bool,
+    timestamp_period_ns: f32,
     max_texture_array_layers: u32,
     ray_query_caps: RayQueryCaps,
     rt_blas_count: AtomicU64,
@@ -439,6 +466,7 @@ impl SharedTelemetry {
         adapter_name: String,
         backend_name: String,
         compression_caps: (bool, bool, bool),
+        timestamp_period_ns: Option<f32>,
         max_texture_array_layers: u32,
         ray_query_caps: RayQueryCaps,
     ) -> Arc<Self> {
@@ -453,15 +481,24 @@ impl SharedTelemetry {
             total_sync_gpu_ns: AtomicU64::new(0),
             total_encode_ns: AtomicU64::new(0),
             total_vello_ui_ns: AtomicU64::new(0),
+            total_acquire_ns: AtomicU64::new(0),
+            total_hal_encode_ns: AtomicU64::new(0),
             total_submit_ns: AtomicU64::new(0),
+            total_present_ns: AtomicU64::new(0),
             total_gpu_wait_ns: AtomicU64::new(0),
             last_sync_gpu_ns: AtomicU64::new(0),
             last_encode_ns: AtomicU64::new(0),
             last_vello_ui_ns: AtomicU64::new(0),
+            last_acquire_ns: AtomicU64::new(0),
+            last_hal_encode_ns: AtomicU64::new(0),
             last_submit_ns: AtomicU64::new(0),
+            last_present_ns: AtomicU64::new(0),
             last_gpu_wait_ns: AtomicU64::new(0),
+            gpu_in_flight_count: AtomicU64::new(0),
             last_pass_count: AtomicU64::new(0),
             last_draw_count: AtomicU64::new(0),
+            last_scene_draw_count: AtomicU64::new(0),
+            last_triangle_count: AtomicU64::new(0),
             vello_ui_raster_count: AtomicU64::new(0),
             gpu_mesh_count: AtomicU64::new(0),
             gpu_texture_count: AtomicU64::new(0),
@@ -485,6 +522,8 @@ impl SharedTelemetry {
             texture_compression_bc: compression_caps.0,
             texture_compression_etc2: compression_caps.1,
             texture_compression_astc: compression_caps.2,
+            timestamp_query: timestamp_period_ns.is_some(),
+            timestamp_period_ns: timestamp_period_ns.unwrap_or(0.0),
             max_texture_array_layers,
             ray_query_caps,
             rt_blas_count: AtomicU64::new(0),
@@ -508,6 +547,8 @@ pub struct DedicatedNativeRenderThread {
     telemetry: Arc<SharedTelemetry>,
     handles: Arc<ResourceHandlePools>,
     shader_compiler: Arc<crate::executor::SharedShaderCompiler>,
+    #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+    rhi_tape_recorder: Option<forgeax_rhi_tape_recorder::RhiTapeRecorderController>,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -539,17 +580,21 @@ impl DedicatedNativeRenderThread {
             executor.adapter_name.clone(),
             executor.backend_name.clone(),
             executor.compression_caps(),
+            executor.timestamp_period_ns(),
             executor.max_texture_array_layers(),
             executor.ray_query_caps(),
         );
         let handles = ResourceHandlePools::new();
         let shader_compiler = executor.shader_compiler();
+        #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+        let rhi_tape_recorder = executor.rhi_tape_recorder.clone();
         let mut primary = RenderContext {
             core: RenderKernelCore::new(),
             executor,
             telemetry: Arc::clone(&telemetry),
             gate: Arc::clone(&in_flight_gate),
             handles: Arc::clone(&handles),
+            pass_timing_tracker: crate::pass_timing::NativePassTimingTracker::default(),
         };
 
         let join = thread::Builder::new()
@@ -560,10 +605,11 @@ impl DedicatedNativeRenderThread {
                     let should_break = crate::executor::apple_autoreleasepool(|| {
                     let (context, cmd) = match message {
                         WorkerMessage::Render(0, ThreadCmd::RecoverDevice { reply }) => {
-                            let RenderContext { core, executor, telemetry: tel, handles, .. } = &mut primary;
+                            let RenderContext { core, executor, telemetry: tel, handles, pass_timing_tracker, .. } = &mut primary;
                             let res = executor.recover_device().map(|gen| {
                                 *core = RenderKernelCore::new();
                                 handles.reset();
+                                pass_timing_tracker.reset();
                                 tel.device_generation.store(gen, Ordering::Relaxed);
                                 tel.recovery_count
                                     .store(executor.recovery_count(), Ordering::Relaxed);
@@ -578,6 +624,7 @@ impl DedicatedNativeRenderThread {
                                 for target in offscreen.values_mut() {
                                     target.core = RenderKernelCore::new();
                                     target.handles.reset();
+                                    target.pass_timing_tracker.reset();
                                     target.executor = executor.offscreen();
                                     target.telemetry.device_generation.store(gen, Ordering::Relaxed);
                                     target.telemetry.gpu_memory_bytes.store(0, Ordering::Relaxed);
@@ -608,6 +655,7 @@ impl DedicatedNativeRenderThread {
                                 telemetry,
                                 gate,
                                 handles,
+                                pass_timing_tracker: crate::pass_timing::NativePassTimingTracker::default(),
                             });
                             let _ = reply.send(());
                             return false;
@@ -638,7 +686,7 @@ impl DedicatedNativeRenderThread {
                         }
                         WorkerMessage::Shutdown => return true,
                     };
-                    let RenderContext { core, executor, telemetry: tel, gate, handles } = context;
+                    let RenderContext { core, executor, telemetry: tel, gate, handles, pass_timing_tracker } = context;
                     match cmd {
                         ThreadCmd::CreateMesh {
                             id,
@@ -678,6 +726,12 @@ impl DedicatedNativeRenderThread {
                                         &vertex_bytes,
                                         index_bytes.as_deref(),
                                     );
+                                    if !desc.vertex_streams.is_empty() {
+                                        executor.set_mesh_vertex_streams(
+                                            id,
+                                            desc.vertex_streams.clone(),
+                                        );
+                                    }
                                 });
                             finish_resource_create(
                                 res,
@@ -1161,6 +1215,7 @@ impl DedicatedNativeRenderThread {
                                 Err(e) => Err(NativeKernelError::CoreError(format!("{e:?}"))),
                                 Ok(stats) => {
                                     let t_exec = Instant::now();
+                                    executor.begin_rhi_capture_frame_scope();
                                     executor.set_occlusion_plan(core.occlusion_slots, &core.occlusion_draws);
                                     let sync_stats = executor.sync_scene_gpu_buffers(
                                         &mut core.scene,
@@ -1175,6 +1230,7 @@ impl DedicatedNativeRenderThread {
                                         &core.resolved_phys_cmds,
                                         &uniform_bytes,
                                     );
+                                    executor.end_rhi_capture_frame_scope();
                                     let exec_ns = t_exec.elapsed().as_nanos() as u64;
                                     match exec_res {
                                         Err(e) => Err(e),
@@ -1196,8 +1252,14 @@ impl DedicatedNativeRenderThread {
                                                 .fetch_add(br.encode_ns, Ordering::Relaxed);
                                             tel.total_vello_ui_ns
                                                 .fetch_add(br.vello_ui_ns, Ordering::Relaxed);
+                                            tel.total_acquire_ns
+                                                .fetch_add(br.acquire_ns, Ordering::Relaxed);
+                                            tel.total_hal_encode_ns
+                                                .fetch_add(br.hal_encode_ns, Ordering::Relaxed);
                                             tel.total_submit_ns
                                                 .fetch_add(br.submit_ns, Ordering::Relaxed);
+                                            tel.total_present_ns
+                                                .fetch_add(br.present_ns, Ordering::Relaxed);
                                             tel.total_gpu_wait_ns
                                                 .fetch_add(br.gpu_wait_ns, Ordering::Relaxed);
                                             tel.last_sync_gpu_ns
@@ -1206,14 +1268,32 @@ impl DedicatedNativeRenderThread {
                                                 .store(br.encode_ns, Ordering::Relaxed);
                                             tel.last_vello_ui_ns
                                                 .store(br.vello_ui_ns, Ordering::Relaxed);
+                                            tel.last_acquire_ns
+                                                .store(br.acquire_ns, Ordering::Relaxed);
+                                            tel.last_hal_encode_ns
+                                                .store(br.hal_encode_ns, Ordering::Relaxed);
                                             tel.last_submit_ns
                                                 .store(br.submit_ns, Ordering::Relaxed);
+                                            tel.last_present_ns
+                                                .store(br.present_ns, Ordering::Relaxed);
                                             tel.last_gpu_wait_ns
                                                 .store(br.gpu_wait_ns, Ordering::Relaxed);
+                                            tel.gpu_in_flight_count.store(
+                                                br.gpu_in_flight_count as u64,
+                                                Ordering::Relaxed,
+                                            );
                                             tel.last_pass_count
                                                 .store(br.pass_count as u64, Ordering::Relaxed);
                                             tel.last_draw_count
                                                 .store(br.draw_count as u64, Ordering::Relaxed);
+                                            tel.last_scene_draw_count.store(
+                                                stats.submitted_scene_draw_count as u64,
+                                                Ordering::Relaxed,
+                                            );
+                                            tel.last_triangle_count.store(
+                                                stats.submitted_triangle_count,
+                                                Ordering::Relaxed,
+                                            );
                                             tel.vello_ui_raster_count
                                                 .store(rc.vello_ui_raster_count, Ordering::Relaxed);
                                             tel.gpu_mesh_count
@@ -1257,6 +1337,12 @@ impl DedicatedNativeRenderThread {
                                                 accel_stats.blas_count as u64,
                                                 Ordering::Relaxed,
                                             );
+                                            pass_timing_tracker.on_frame_executed(
+                                                executor,
+                                                frame_id,
+                                                tel.device_generation.load(Ordering::Relaxed),
+                                                &tel.backend_name,
+                                            );
                                             tel.rt_compacted_blas_count.store(
                                                 accel_stats.compacted_blas_count as u64,
                                                 Ordering::Relaxed,
@@ -1275,6 +1361,10 @@ impl DedicatedNativeRenderThread {
                                                 submitted_pass_count: stats.submitted_pass_count,
                                                 merged_pass_count: stats.merged_pass_count,
                                                 submitted_draw_count: stats.submitted_draw_count,
+                                                submitted_scene_draw_count: stats
+                                                    .submitted_scene_draw_count,
+                                                submitted_triangle_count: stats
+                                                    .submitted_triangle_count,
                                                 submitted_indirect_count: stats
                                                     .submitted_indirect_count,
                                                 pending_pipeline_count: stats
@@ -1309,7 +1399,10 @@ impl DedicatedNativeRenderThread {
                             uniform_bytes,
                         } => {
                             let t_plan = Instant::now();
-                            let prep = (|| -> Result<(), NativeKernelError> {
+                            let prep = (|| -> Result<
+                                forgeax_render_kernel_core::planner::PlanResultStats,
+                                NativeKernelError,
+                            > {
                                 if let Some(delta) = delta_bytes {
                                     if !delta.is_empty() {
                                         core.commit_scene_delta(&delta).map_err(|e| {
@@ -1330,8 +1423,7 @@ impl DedicatedNativeRenderThread {
                                     .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))?;
                                 }
                                 core.submit_frame(&input_cmds)
-                                    .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))?;
-                                Ok(())
+                                    .map_err(|e| NativeKernelError::CoreError(format!("{e:?}")))
                             })();
                             let plan_ns = t_plan.elapsed().as_nanos() as u64;
                             match prep {
@@ -1340,8 +1432,9 @@ impl DedicatedNativeRenderThread {
                                         *slot = Some(err.to_string());
                                     }
                                 }
-                                Ok(()) => {
+                                Ok(stats) => {
                                     let t_exec = Instant::now();
+                                    executor.begin_rhi_capture_frame_scope();
                                     executor.set_occlusion_plan(core.occlusion_slots, &core.occlusion_draws);
                                     let sync_stats = executor.sync_scene_gpu_buffers(
                                         &mut core.scene,
@@ -1352,10 +1445,12 @@ impl DedicatedNativeRenderThread {
                                         &core.resolved_phys_cmds,
                                     );
                                     let sync_gpu_ns = t_exec.elapsed().as_nanos() as u64;
-                                    match executor.execute_physical_stream(
+                                    let async_exec_res = executor.execute_physical_stream(
                                         &core.resolved_phys_cmds,
                                         &uniform_bytes,
-                                    ) {
+                                    );
+                                    executor.end_rhi_capture_frame_scope();
+                                    match async_exec_res {
                                         Err(err) => {
                                             if let Ok(mut slot) = tel.last_async_error.lock() {
                                                 *slot = Some(err.to_string());
@@ -1380,8 +1475,14 @@ impl DedicatedNativeRenderThread {
                                                 .fetch_add(br.encode_ns, Ordering::Relaxed);
                                             tel.total_vello_ui_ns
                                                 .fetch_add(br.vello_ui_ns, Ordering::Relaxed);
+                                            tel.total_acquire_ns
+                                                .fetch_add(br.acquire_ns, Ordering::Relaxed);
+                                            tel.total_hal_encode_ns
+                                                .fetch_add(br.hal_encode_ns, Ordering::Relaxed);
                                             tel.total_submit_ns
                                                 .fetch_add(br.submit_ns, Ordering::Relaxed);
+                                            tel.total_present_ns
+                                                .fetch_add(br.present_ns, Ordering::Relaxed);
                                             tel.total_gpu_wait_ns
                                                 .fetch_add(br.gpu_wait_ns, Ordering::Relaxed);
                                             tel.last_sync_gpu_ns
@@ -1390,14 +1491,32 @@ impl DedicatedNativeRenderThread {
                                                 .store(br.encode_ns, Ordering::Relaxed);
                                             tel.last_vello_ui_ns
                                                 .store(br.vello_ui_ns, Ordering::Relaxed);
+                                            tel.last_acquire_ns
+                                                .store(br.acquire_ns, Ordering::Relaxed);
+                                            tel.last_hal_encode_ns
+                                                .store(br.hal_encode_ns, Ordering::Relaxed);
                                             tel.last_submit_ns
                                                 .store(br.submit_ns, Ordering::Relaxed);
+                                            tel.last_present_ns
+                                                .store(br.present_ns, Ordering::Relaxed);
                                             tel.last_gpu_wait_ns
                                                 .store(br.gpu_wait_ns, Ordering::Relaxed);
+                                            tel.gpu_in_flight_count.store(
+                                                br.gpu_in_flight_count as u64,
+                                                Ordering::Relaxed,
+                                            );
                                             tel.last_pass_count
                                                 .store(br.pass_count as u64, Ordering::Relaxed);
                                             tel.last_draw_count
                                                 .store(br.draw_count as u64, Ordering::Relaxed);
+                                            tel.last_scene_draw_count.store(
+                                                stats.submitted_scene_draw_count as u64,
+                                                Ordering::Relaxed,
+                                            );
+                                            tel.last_triangle_count.store(
+                                                stats.submitted_triangle_count,
+                                                Ordering::Relaxed,
+                                            );
                                             tel.vello_ui_raster_count
                                                 .store(rc.vello_ui_raster_count, Ordering::Relaxed);
                                             tel.gpu_mesh_count
@@ -1440,6 +1559,12 @@ impl DedicatedNativeRenderThread {
                                             tel.rt_blas_count.store(
                                                 accel_stats.blas_count as u64,
                                                 Ordering::Relaxed,
+                                            );
+                                            pass_timing_tracker.on_frame_executed(
+                                                executor,
+                                                frame_id,
+                                                tel.device_generation.load(Ordering::Relaxed),
+                                                &tel.backend_name,
                                             );
                                             tel.rt_compacted_blas_count.store(
                                                 accel_stats.compacted_blas_count as u64,
@@ -1529,6 +1654,33 @@ impl DedicatedNativeRenderThread {
                         ThreadCmd::SetRtCullConfig { config } => {
                             executor.set_rt_cull_config(config);
                         }
+                        ThreadCmd::ArmRhiCapture {
+                            options_json,
+                            reply,
+                        } => {
+                            let _ = reply.send(executor.arm_rhi_capture(&options_json));
+                        }
+                        ThreadCmd::SetPassLabels { labels } => {
+                            executor.set_pass_labels(labels.clone());
+                            pass_timing_tracker.set_labels(labels);
+                        }
+                        ThreadCmd::EnablePassTiming {
+                            max_passes,
+                            max_frames,
+                            reply,
+                        } => {
+                            let enabled =
+                                pass_timing_tracker.enable(executor, max_passes, max_frames);
+                            let _ = reply.send(Ok(enabled));
+                        }
+                        ThreadCmd::TakePassTimingJson { reply } => {
+                            let json = pass_timing_tracker.take_latest_json(
+                                executor,
+                                tel.device_generation.load(Ordering::Relaxed),
+                                &tel.backend_name,
+                            );
+                            let _ = reply.send(Ok(json));
+                        }
                     }
                     false
                     });
@@ -1555,6 +1707,8 @@ impl DedicatedNativeRenderThread {
             telemetry,
             handles,
             shader_compiler,
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            rhi_tape_recorder,
             join: Some(join),
         }
     }
@@ -1571,6 +1725,7 @@ impl DedicatedNativeRenderThread {
             self.telemetry.adapter_name.clone(),
             self.telemetry.backend_name.clone(),
             (self.telemetry.texture_compression_bc, self.telemetry.texture_compression_etc2, self.telemetry.texture_compression_astc),
+            self.telemetry.timestamp_query.then_some(self.telemetry.timestamp_period_ns),
             self.telemetry.max_texture_array_layers,
             self.telemetry.ray_query_caps,
         );
@@ -1594,6 +1749,8 @@ impl DedicatedNativeRenderThread {
             telemetry,
             handles,
             shader_compiler: Arc::clone(&self.shader_compiler),
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            rhi_tape_recorder: self.rhi_tape_recorder.clone(),
             join: None,
         })
     }
@@ -2226,6 +2383,27 @@ impl DedicatedNativeRenderThread {
             .map_err(|_| NativeKernelError::ChannelClosed)
     }
 
+    pub fn set_pass_labels(&self, labels: Vec<String>) -> Result<(), NativeKernelError> {
+        self.send(ThreadCmd::SetPassLabels { labels })
+            .map_err(|_| NativeKernelError::ChannelClosed)
+    }
+
+    pub fn enable_pass_timing(
+        &self,
+        max_passes: u32,
+        max_frames: u32,
+    ) -> Result<bool, NativeKernelError> {
+        self.call(|reply| ThreadCmd::EnablePassTiming {
+            max_passes,
+            max_frames,
+            reply,
+        })
+    }
+
+    pub fn take_pass_timing_json(&self) -> Result<String, NativeKernelError> {
+        self.call(|reply| ThreadCmd::TakePassTimingJson { reply })
+    }
+
     pub fn recover_device(&self) -> Result<u64, NativeKernelError> {
         if self.context != 0 {
             return Err(NativeKernelError::CoreError("only the device owner can recover it".into()));
@@ -2262,7 +2440,13 @@ impl DedicatedNativeRenderThread {
                 / 1_000.0,
             total_vello_ui_us: self.telemetry.total_vello_ui_ns.load(Ordering::Relaxed) as f64
                 / 1_000.0,
+            total_acquire_us: self.telemetry.total_acquire_ns.load(Ordering::Relaxed) as f64
+                / 1_000.0,
+            total_hal_encode_us: self.telemetry.total_hal_encode_ns.load(Ordering::Relaxed) as f64
+                / 1_000.0,
             total_submit_us: self.telemetry.total_submit_ns.load(Ordering::Relaxed) as f64
+                / 1_000.0,
+            total_present_us: self.telemetry.total_present_ns.load(Ordering::Relaxed) as f64
                 / 1_000.0,
             total_gpu_wait_us: self.telemetry.total_gpu_wait_ns.load(Ordering::Relaxed) as f64
                 / 1_000.0,
@@ -2271,11 +2455,23 @@ impl DedicatedNativeRenderThread {
             last_encode_us: self.telemetry.last_encode_ns.load(Ordering::Relaxed) as f64 / 1_000.0,
             last_vello_ui_us: self.telemetry.last_vello_ui_ns.load(Ordering::Relaxed) as f64
                 / 1_000.0,
+            last_acquire_us: self.telemetry.last_acquire_ns.load(Ordering::Relaxed) as f64
+                / 1_000.0,
+            last_hal_encode_us: self.telemetry.last_hal_encode_ns.load(Ordering::Relaxed) as f64
+                / 1_000.0,
             last_submit_us: self.telemetry.last_submit_ns.load(Ordering::Relaxed) as f64 / 1_000.0,
+            last_present_us: self.telemetry.last_present_ns.load(Ordering::Relaxed) as f64
+                / 1_000.0,
             last_gpu_wait_us: self.telemetry.last_gpu_wait_ns.load(Ordering::Relaxed) as f64
                 / 1_000.0,
+            gpu_in_flight_count: self.telemetry.gpu_in_flight_count.load(Ordering::Relaxed) as u32,
             last_pass_count: self.telemetry.last_pass_count.load(Ordering::Relaxed) as u32,
             last_draw_count: self.telemetry.last_draw_count.load(Ordering::Relaxed) as u32,
+            last_scene_draw_count: self
+                .telemetry
+                .last_scene_draw_count
+                .load(Ordering::Relaxed) as u32,
+            last_triangle_count: self.telemetry.last_triangle_count.load(Ordering::Relaxed),
             vello_ui_raster_count: self.telemetry.vello_ui_raster_count.load(Ordering::Relaxed),
             gpu_mesh_count: self.telemetry.gpu_mesh_count.load(Ordering::Relaxed) as u32,
             gpu_texture_count: self.telemetry.gpu_texture_count.load(Ordering::Relaxed) as u32,
@@ -2299,9 +2495,12 @@ impl DedicatedNativeRenderThread {
             texture_compression_bc: self.telemetry.texture_compression_bc,
             texture_compression_etc2: self.telemetry.texture_compression_etc2,
             texture_compression_astc: self.telemetry.texture_compression_astc,
+            timestamp_query: self.telemetry.timestamp_query,
+            timestamp_period_ns: self.telemetry.timestamp_period_ns,
             max_texture_array_layers: self.telemetry.max_texture_array_layers,
             ray_query: self.telemetry.ray_query_caps.supported,
             max_blas_primitive_count: self.telemetry.ray_query_caps.max_blas_primitive_count,
+            supports_fused_native_ui_bg: cfg!(feature = "vello-gpu"),
             max_blas_geometry_count: self.telemetry.ray_query_caps.max_blas_geometry_count,
             max_tlas_instance_count: self.telemetry.ray_query_caps.max_tlas_instance_count,
             rt_blas_count: self.telemetry.rt_blas_count.load(Ordering::Relaxed) as u32,
@@ -2317,6 +2516,46 @@ impl DedicatedNativeRenderThread {
                 .telemetry
                 .rt_triangle_count
                 .load(Ordering::Relaxed) as u32,
+        }
+    }
+}
+
+
+impl DedicatedNativeRenderThread {
+    pub fn arm_rhi_capture(&self, options_json: String) -> Result<u64, NativeKernelError> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(WorkerMessage::Render(
+                self.context,
+                ThreadCmd::ArmRhiCapture {
+                    options_json,
+                    reply,
+                },
+            ))
+            .map_err(|_| NativeKernelError::ChannelClosed)?;
+        rx.recv().map_err(|_| NativeKernelError::ChannelClosed)?
+    }
+
+    pub fn take_rhi_capture(&self, capture_id: u64) -> Result<Option<Vec<u8>>, NativeKernelError> {
+        #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+        {
+            let Some(ref rec) = self.rhi_tape_recorder else {
+                return Err(NativeKernelError::CoreError(
+                    "RHI tape recorder is not installed on this render thread".to_owned(),
+                ));
+            };
+            return match rec.take_capture(capture_id) {
+                None => Ok(None),
+                Some(Ok(bytes)) => Ok(Some(bytes)),
+                Some(Err(err)) => Err(NativeKernelError::CoreError(err)),
+            };
+        }
+        #[cfg(not(all(feature = "rhi-debug", not(target_arch = "wasm32"))))]
+        {
+            let _ = capture_id;
+            Err(NativeKernelError::CoreError(
+                "native runtime was built without feature 'rhi-debug'".to_owned(),
+            ))
         }
     }
 }
@@ -2367,6 +2606,7 @@ mod opt7_tests {
                         is_uint32_index: false,
                         topology: 0,
                         submeshes: Vec::new(),
+                    vertex_streams: Vec::new(),
                         label: None,
                     },
                     vec![0u8; 36],
@@ -2377,6 +2617,8 @@ mod opt7_tests {
             let tex = rt
                 .create_texture(
                     NativeTextureDesc {
+                        prefilter_env_cubemap: false,
+                        prefilter_blur_sigma: 0.0,
                         width: 4,
                         height: 4,
                         array_layer_count: 1,
@@ -2453,6 +2695,7 @@ mod opt7_tests {
                     is_uint32_index: false,
                     topology: 0,
                     submeshes: Vec::new(),
+                    vertex_streams: Vec::new(),
                     label: None,
                 },
                 vec![0u8; 36],
@@ -2472,6 +2715,7 @@ mod opt7_tests {
                 is_uint32_index: false,
                 topology: 0,
                 submeshes: Vec::new(),
+                    vertex_streams: Vec::new(),
                 label: None,
             },
             vertex_bytes: vec![0u8; 36],

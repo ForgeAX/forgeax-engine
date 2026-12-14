@@ -17,6 +17,7 @@ export interface AssetTagMap {
   mesh: 'MeshAsset';
   terrain: 'TerrainAsset';
   'navigation-mesh': 'NavigationMeshAsset';
+  world: 'WorldAsset';
   texture: 'TextureAsset';
   equirect: 'EquirectAsset';
   sampler: 'SamplerAsset';

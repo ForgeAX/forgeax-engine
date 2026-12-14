@@ -1,0 +1,103 @@
+{
+  "schema": "forgeax-modeling-brep-ops/1",
+  "note": "Operation counts of the exact stage per case; brep-ops.unit.test.ts fails a count above baseline x bound. Rewrite with node scripts/brep-ops-baseline.ts.",
+  "bound": 1.1,
+  "cases": {
+    "cylinder": {
+      "segmentPairs": 1110,
+      "segmentGaps": 0,
+      "surfaceEvals": 192510,
+      "curveEvals": 6028,
+      "quadratureEvals": 101776,
+      "triangulations": 0,
+      "triangulationPoints": 0,
+      "vertexCalls": 10,
+      "vertexProbes": 8,
+      "finiteChecks": 762
+    },
+    "cone": {
+      "segmentPairs": 555,
+      "segmentGaps": 0,
+      "surfaceEvals": 120104,
+      "curveEvals": 3545,
+      "quadratureEvals": 63376,
+      "triangulations": 0,
+      "triangulationPoints": 0,
+      "vertexCalls": 8,
+      "vertexProbes": 6,
+      "finiteChecks": 582
+    },
+    "sphere": {
+      "segmentPairs": 0,
+      "segmentGaps": 0,
+      "surfaceEvals": 80419,
+      "curveEvals": 1263,
+      "quadratureEvals": 41280,
+      "triangulations": 0,
+      "triangulationPoints": 0,
+      "vertexCalls": 4,
+      "vertexProbes": 2,
+      "finiteChecks": 432
+    },
+    "torus": {
+      "segmentPairs": 0,
+      "segmentGaps": 0,
+      "surfaceEvals": 271381,
+      "curveEvals": 4266,
+      "quadratureEvals": 139392,
+      "triangulations": 0,
+      "triangulationPoints": 0,
+      "vertexCalls": 4,
+      "vertexProbes": 3,
+      "finiteChecks": 456
+    },
+    "extrude-gear-64": {
+      "segmentPairs": 10848,
+      "segmentGaps": 0,
+      "surfaceEvals": 1041792,
+      "curveEvals": 86022,
+      "quadratureEvals": 572160,
+      "triangulations": 2,
+      "triangulationPoints": 128,
+      "vertexCalls": 1152,
+      "vertexProbes": 1024,
+      "finiteChecks": 33168
+    },
+    "extrude-plate-3-holes": {
+      "segmentPairs": 15162,
+      "segmentGaps": 0,
+      "surfaceEvals": 3432168,
+      "curveEvals": 107640,
+      "quadratureEvals": 1782144,
+      "triangulations": 2,
+      "triangulationPoints": 152,
+      "vertexCalls": 1368,
+      "vertexProbes": 1216,
+      "finiteChecks": 39360
+    },
+    "extrude-gear-256": {
+      "segmentPairs": 166272,
+      "segmentGaps": 80,
+      "surfaceEvals": 6111744,
+      "curveEvals": 344070,
+      "quadratureEvals": 3260928,
+      "triangulations": 2,
+      "triangulationPoints": 512,
+      "vertexCalls": 4608,
+      "vertexProbes": 4096,
+      "finiteChecks": 132240
+    },
+    "revolve-vase": {
+      "segmentPairs": 1125,
+      "segmentGaps": 0,
+      "surfaceEvals": 595962,
+      "curveEvals": 13897,
+      "quadratureEvals": 311248,
+      "triangulations": 0,
+      "triangulationPoints": 0,
+      "vertexCalls": 34,
+      "vertexProbes": 29,
+      "finiteChecks": 2010
+    }
+  }
+}

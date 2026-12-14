@@ -1,5 +1,5 @@
 import { encodePng } from '@forgeax/engine-image/png';
-import { create, globals } from '@forgeax/engine-dawn-node';
+import { create, globals } from 'upstream-webgpu';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';

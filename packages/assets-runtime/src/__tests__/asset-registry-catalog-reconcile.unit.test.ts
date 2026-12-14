@@ -1,5 +1,4 @@
-import { ok } from '@forgeax/engine-rhi';
-import { ASSET_ERROR_HINTS, type CatalogDelta, type CatalogEntry } from '@forgeax/engine-types';
+import { ASSET_ERROR_HINTS, type CatalogDelta, type CatalogEntry, ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AssetRegistry,

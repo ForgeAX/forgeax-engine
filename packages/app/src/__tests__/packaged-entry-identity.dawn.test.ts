@@ -6,7 +6,7 @@ it.each([
   'errors',
   'submitted-frame',
 ])('shares %s through the built root and browser entries', (mode) => {
-  // Native ESM must load the published entries: source imports share modules
+  // Native ESM must load the published root, browser and workspace entries: source imports share modules
   // before bundling and cannot detect duplicated private state in dist.
   const result = spawnSync(
     process.execPath,

@@ -1,10 +1,10 @@
-import { createShaderModuleImmediate, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import {
   DEFAULT_STANDARD_PBR_PARAM_SCHEMA,
   STANDARD_TEXTURE_MASK_OVERRIDE,
   standardTextureMask,
 } from '@forgeax/engine-shader';
 import { expect, it } from 'vitest';
+import { createShaderModuleImmediate, rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { lowerStandardPhysicalBindings } from '../../../shader-compiler/src/material/lower-standard-contract';
 import { GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import {

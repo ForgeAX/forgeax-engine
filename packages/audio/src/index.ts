@@ -48,3 +48,4 @@ export {
   listenerPoseFromWorldMatrix,
   sourcePoseFromWorldMatrix,
 } from './plugin-factory';
+export * from './sound-cue';

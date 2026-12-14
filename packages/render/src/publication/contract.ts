@@ -83,6 +83,7 @@ export type RenderPublicationMetadata = Omit<
   | 'dispatch'
   | 'visibilitySnapshot'
   | 'hiddenEntityReports'
+  | 'failedMaterialSlots'
 >;
 
 export interface RenderPublicationTemplate {

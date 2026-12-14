@@ -3,7 +3,7 @@ import { totalmem } from 'node:os';
 import { isAbsolute, relative } from 'node:path';
 import { OVERLAY_KINDS } from '@forgeax/engine-modeling';
 import type { JsonValue, ToolContribution, ToolJsonSchema } from '@forgeax/engine-tool-runtime';
-import type { ValidateOptions } from '../validate';
+import type { ValidateOptions } from '../model-validation';
 import { modelBakeTool } from './bake-tool';
 import { confineToRoot } from './confine';
 import { modelDiffTool } from './diff-tool';
@@ -46,19 +46,6 @@ export {
   MODEL_DIFF_REPORT,
   type ModelDiffReport,
 } from './diff-tool';
-export { FLIP_DEFAULT_PPD, type FlipOptions, type FlipResult, flip } from './flip';
-export {
-  type AnalyticSurface,
-  GOLDEN_SURFACES,
-  type GoldenAo,
-  type GoldenCase,
-  type GoldenReport,
-  type GoldenSettings,
-  type GoldenShape,
-  type GoldenThresholds,
-  goldenCase,
-  goldenReport,
-} from './golden';
 export {
   type ColorImage,
   colorImage,
@@ -118,21 +105,6 @@ export {
   type StabilityCheck,
 } from './synthesize-tool';
 export {
-  ACCEPT_LEVELS,
-  type AcceptCode,
-  type AcceptLevel,
-  accept,
-  type ContractEntry,
-  type GateResult,
-  type GateRow,
-  type GateStatus,
-  type LevelRow,
-  type LevelStatus,
-  MODEL_ACCEPT_REPORT,
-  type ModelAcceptReport,
-  type PartRow,
-} from './visual-accept';
-export {
   type CompareCode,
   type CompareOptions,
   type CompareResult,
@@ -141,16 +113,6 @@ export {
   MODEL_COMPARE_REPORT,
   type ModelCompareReport,
 } from './visual-compare';
-export {
-  type ConvergeAction,
-  type ConvergeCode,
-  type ConvergeEntry,
-  type ConvergeOptions,
-  type ConvergeRule,
-  converge,
-  MODEL_CONVERGE_REPORT,
-  type ModelConvergeReport,
-} from './visual-converge';
 export {
   type Feature,
   type FeatureScore,
@@ -161,13 +123,34 @@ export {
   scoreFeatures,
 } from './visual-microscope';
 export {
+  ACCEPT_LEVELS,
+  type AcceptCode,
+  type AcceptLevel,
+  accept,
+  type ContractEntry,
+  type ConvergeAction,
+  type ConvergeCode,
+  type ConvergeEntry,
+  type ConvergeOptions,
+  type ConvergeRule,
+  converge,
   evaluateTurntable,
+  type GateResult,
+  type GateRow,
+  type GateStatus,
+  type LevelRow,
+  type LevelStatus,
+  MODEL_ACCEPT_REPORT,
+  MODEL_CONVERGE_REPORT,
   MODEL_TURNTABLE_REPORT,
+  type ModelAcceptReport,
+  type ModelConvergeReport,
   type ModelTurntableReport,
+  type PartRow,
   type TurntableCapture,
   type TurntableCode,
   type TurntableOptions,
-} from './visual-turntable';
+} from './visual-tools';
 
 export interface ModelingToolOptions {
   /** Project root that `source` paths are resolved against and confined to. */

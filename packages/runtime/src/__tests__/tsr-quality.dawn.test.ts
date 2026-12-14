@@ -1,13 +1,14 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { ANTIALIAS_NONE, ANTIALIAS_TSR, Camera } from '@forgeax/engine-render';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import { attachRecorder, buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { buildFrameModel, decodeTape } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { temporalJitterSampleCount } from '../../../render/src/temporal/view';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { encodeRgbaPng, offscreenCanvas } from './hdr-evidence.fixture';

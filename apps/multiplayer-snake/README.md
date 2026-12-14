@@ -7,7 +7,7 @@
 # @forgeax/multiplayer-snake
 
 [![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6?logo=typescript&logoColor=white)](../../tsconfig.base.json)
-[![WebSocket](https://img.shields.io/badge/transport-WebSocket-4353ff)](../../packages/net-websocket)
+[![WebSocket](https://img.shields.io/badge/transport-WebSocket-4353ff)](../../packages/net)
 [![WebGPU](https://img.shields.io/badge/rendering-WebGPU-005A9C?logo=webgpu&logoColor=white)](../../packages/runtime)
 [![ECS](https://img.shields.io/badge/state-archetype_ECS-6E56CF)](../../packages/ecs)
 
@@ -139,7 +139,7 @@ is the positive mode; `M17_SABOTAGE=<name>` is reserved for the named negative c
 
 `@forgeax/engine-net` is the sole owner of application-session recovery. `NetSession` owns the
 logical session, endpoint replacement, bounded ACK/retry accounting, epoch and sequence gating,
-and terminal cleanup. `@forgeax/engine-net-websocket` supplies only browser/Node endpoint and
+and terminal cleanup. `@forgeax/engine-net/websocket` supplies only browser/Node endpoint and
 connector mechanics. This app owns Snake commands and presentation; it does not reconnect a
 socket, retain an ACK ledger, or treat socket-open as authority.
 
@@ -209,7 +209,7 @@ flowchart TB
         APP["engine-app: frame loop + schedules"]
         ECS["engine-ecs: World + entities + components"]
         NET["engine-net: authority/replica + baselines/deltas"]
-        WS["engine-net-websocket: browser/Node transport"]
+        WS["engine-net/websocket: browser/Node transport"]
         RUNTIME["engine-runtime: camera + meshes + materials + WebGPU"]
         TYPES["engine-types: Result + shared typed contracts"]
     end
@@ -233,7 +233,7 @@ flowchart TB
 | `engine-app` | Creates the app and drives `Update` / `FixedUpdate` plus rendering | The frame loop, delta handling, renderer lifecycle, and structured app errors |
 | `engine-ecs` | Stores `Snake`, `GridPosition`, `SnakeBody`, and `SnakeSession` components in a `World` | Schema-defined entities, systems, resources, scheduling, spawn/despawn, and typed component access |
 | `engine-net` | Attaches an authority on the server and a replica in each browser | `NetSession` recovery ownership, stable `SessionId`, transport `PeerId` mapping, bounded ACK/retry accounting, protocol-v2 baselines/deltas, snapshots, and entity-reference remapping |
-| `engine-net-websocket` | Connects the browser to the Node authority | WebSocket endpoint/connector mechanics, binary frames, browser client endpoint, and Node listener; no application recovery policy |
+| `engine-net/websocket` | Connects the browser to the Node authority | WebSocket endpoint/connector mechanics, binary frames, browser client endpoint, and Node listener; no application recovery policy |
 | `engine-runtime` | Renders cubes, materials, camera, and transforms | Camera/render extraction, mesh/material resources, render graph execution, and WebGPU backend integration |
 | `engine-types` | Supplies shared `Result`-style contracts and typed failures | Cross-package POD types and explicit success/failure handling |
 
@@ -397,6 +397,7 @@ The `snake-replica-derivation` `Update` system then:
 - reads `replica.snapshot()` and `replica.readComponent()`;
 - derives head, body, food, and session data for the HUD;
 - creates or updates local render entities with `Transform`, `MeshFilter`, and `MeshRenderer`;
+- places heads and body cells at `replica.present(id, GridPosition)`, which glides to each accepted cell over one move interval (`snakeGlide`); the HUD and game state keep reading the replicated cell;
 - despawns local render entities that are no longer present in the snapshot;
 - sends `ready` once while the session is waiting.
 

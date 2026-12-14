@@ -32,7 +32,7 @@ import { testAssets } from './helpers/runtime-assets';
 // ok:false. Real canvas + Engine.create boots the full swap-chain pipeline;
 // draw succeeds in chromium like every other browser e2e test.
 //
-// Runs via pnpm test:browser against wgpu-wasm/WebGL2 backend.
+// Runs via pnpm test:browser against render-wasm/WebGL2 backend.
 
 import { World } from '@forgeax/engine-ecs';
 import { Camera, MeshFilter, MeshRenderer } from '@forgeax/engine-render';

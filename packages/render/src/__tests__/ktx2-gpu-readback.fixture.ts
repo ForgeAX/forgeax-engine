@@ -1,12 +1,12 @@
-import type { RhiDevice, Texture } from '@forgeax/engine-rhi';
 import type { TextureAsset } from '@forgeax/engine-types';
 import { GPU_BUFFER_USAGE_COPY_DST, GPU_BUFFER_USAGE_MAP_READ } from '../gpu-usage';
+import type { RhiDevice, Texture } from './test-rhi-types.fixture';
 
 export async function readbackTexture(
   device: RhiDevice,
   texture: TextureAsset,
   gpuTexture: { readonly handle: Texture },
-  createShaderModule: typeof import('@forgeax/engine-rhi-debug/webgpu-adapter').createShaderModule,
+  createShaderModule: typeof import('../../../../scripts/test/webgpu-test-harness').createShaderModule,
   mipLevel = 0,
 ): Promise<Uint8Array> {
   const width = Math.max(1, texture.shape.extent.width >> mipLevel);

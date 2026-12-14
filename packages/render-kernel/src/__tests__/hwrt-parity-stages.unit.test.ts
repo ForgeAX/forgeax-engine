@@ -14,6 +14,7 @@ import { createAutoExposureKernelFeature } from '../pipeline/features/auto-expos
 import { createLumenHwrtKernelFeature } from '../pipeline/features/lumen-hwrt-feature.js';
 import {
   computeSnappedRcOrigin,
+  LUMEN_RC_SAMPLING_WGSL,
   LUMEN_RT_HELPERS_WGSL,
   LUMEN_SHARED_COMMON_WGSL,
   RC_CELL_SPACING_0,
@@ -25,10 +26,13 @@ import {
   WGSL_LUMEN_GI_RESOLVE,
   WGSL_LUMEN_REFL_DENOISE,
   WGSL_LUMEN_REFL_SPATIAL,
+  WGSL_LUMEN_REFL_TRACE_HWRT,
   WGSL_LUMEN_REFL_TRACE_V2,
   WGSL_LUMEN_SP_FILTER_OCT,
   WGSL_LUMEN_SP_GATHER,
+  WGSL_LUMEN_SP_PLACE_UNIFORM,
   WGSL_LUMEN_SP_PROJECT_SH,
+  WGSL_LUMEN_SP_TRACE_HWRT,
 } from '../pipeline/features/lumen-screen-probe-shaders.js';
 import {
   applyTsrJitterToCamera,
@@ -473,32 +477,33 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
       renderer.dispose();
       kernel.dispose();
     }
-  });
+  }, 20_000);
 
   it('enforces RAY_FLAG_FORCE_OPAQUE, backface rejection, neutral sky, and albedo-modulated SS bounce', () => {
     const rtShaders = [
       LUMEN_RT_HELPERS_WGSL,
       WGSL_LUMEN_RC_UPDATE,
-      WGSL_LUMEN_SP_GATHER,
-      WGSL_LUMEN_REFL_TRACE_V2,
+      WGSL_LUMEN_SP_TRACE_HWRT,
+      WGSL_LUMEN_REFL_TRACE_HWRT,
     ];
     for (const src of rtShaders) {
       expect(src).not.toMatch(/RayDesc\(\s*0u\s*,/);
       expect(src).not.toMatch(/RayDesc\(\s*0x04u\s*,/);
     }
     expect(LUMEN_RT_HELPERS_WGSL).toContain('RayDesc(0x05u,');
-    expect(WGSL_LUMEN_RC_UPDATE).toContain('RayDesc(0x01u,');
-    expect(WGSL_LUMEN_SP_GATHER).toContain('RayDesc(0x01u,');
-    expect(WGSL_LUMEN_REFL_TRACE_V2).toContain('RayDesc(0x01u,');
+    // UE 5.8.1 LumenRadianceCacheHardwareRayTracing.usf: RAY_FLAG_NONE (0x00u) to hit backfaces cleanly.
+    expect(WGSL_LUMEN_RC_UPDATE).toContain('RayDesc(0x00u,');
+    expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('RayDesc(0x01u,');
+    expect(WGSL_LUMEN_REFL_TRACE_HWRT).toContain('RayDesc(0x01u,');
 
     expect(LUMEN_SHARED_COMMON_WGSL).toContain('var sky = sky_col * sky_int;');
     expect(LUMEN_RT_HELPERS_WGSL).toContain('fetch_hit_world_normal_sided');
     expect(WGSL_LUMEN_SP_GATHER).toContain('var t_diffuse: texture_2d<f32>');
-    expect(WGSL_LUMEN_SP_PROJECT_SH).toContain('irr_sum * inv_nd');
-    expect(WGSL_LUMEN_REFL_TRACE_V2).toContain('eval_screen_probe_rough_specular');
+    expect(WGSL_LUMEN_SP_PROJECT_SH).toContain('lumen_sh3_diffuse_transfer_div_pi');
+    expect(WGSL_LUMEN_GI_RESOLVE).toContain('t_sp_oct_mip');
     expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('eff_max_rough');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('var m1 = vec3<f32>(0.0);');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('surf_alpha = select(0.0, 0.8');
+    expect(WGSL_LUMEN_REFL_DENOISE).toContain('var m1 = curr_ycc;');
+    expect(WGSL_LUMEN_REFL_DENOISE).toContain('get_specular_dominant_dir_factor');
     expect(WGSL_LUMEN_REFL_SPATIAL).toContain(
       'let disocc = 1.0 - clamp(refl_meta.x * 0.5, 0.0, 1.0);',
     );
@@ -510,9 +515,10 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
     expect(LUMEN_SHARED_COMMON_WGSL).toContain('fn lumen_hammersley8(');
     expect(LUMEN_SHARED_COMMON_WGSL).toContain('fn lumen_screen_tile_jitter(');
     expect(LUMEN_SHARED_COMMON_WGSL).toContain('fn lumen_clamp_ray_intensity(');
-    expect(WGSL_LUMEN_SP_GATHER).toContain('lumen_screen_tile_jitter(frame_u)');
-    expect(WGSL_LUMEN_SP_GATHER).toContain('lumen_probe_jitter(probe_coord, lid.xy, frame_u)');
+    expect(WGSL_LUMEN_SP_PLACE_UNIFORM).toContain('lumen_screen_tile_jitter(frame_u)');
+    expect(WGSL_LUMEN_SP_GATHER).toContain('lumen_probe_jitter(wg_tile_coord,');
     expect(WGSL_LUMEN_SP_GATHER).toContain('lumen_clamp_ray_intensity(rad, 10.0)');
+    expect(WGSL_LUMEN_SP_TRACE_HWRT).toContain('lumen_clamp_ray_intensity(rad, 10.0)');
     expect(WGSL_LUMEN_SP_GATHER).not.toContain('lumen_ign(vec2<f32>(oct_px)');
     expect(WGSL_LUMEN_SP_GATHER).toContain('u_lumen.prev_view_proj * vec4<f32>(ss_hit_pos, 1.0)');
     expect(WGSL_LUMEN_SP_FILTER_OCT).toContain('exp2(-1000.0 * rel_d * rel_d)');
@@ -520,27 +526,27 @@ describe('RenderKernel Stage 1-3 full native GPU integration', () => {
     expect(WGSL_LUMEN_RC_UPDATE).not.toContain('t_scene_color');
     expect(WGSL_LUMEN_RC_UPDATE).not.toContain('lumen_ign(vec2<f32>(px)');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('lumen_screen_tile_jitter(frame_u)');
-    expect(WGSL_LUMEN_GI_RESOLVE).toContain('u_lumen.clip_to_prev_clip');
+    expect(WGSL_LUMEN_GI_RESOLVE).toContain('lumen_reproject_pixel(');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('t_gi_geom_hist');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('let alpha = select(');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('u_lumen.clip_to_prev_clip');
-    expect(WGSL_LUMEN_REFL_DENOISE).toContain('rgb_to_denoiser_space');
+    expect(WGSL_LUMEN_REFL_DENOISE).toContain('lumen_reproject_pixel(');
+    expect(WGSL_LUMEN_REFL_DENOISE).toContain('refl_rgb_to_ds');
     expect(WGSL_LUMEN_REFL_DENOISE).toContain('t_gi_geom_hist');
   });
 
   it('prevents wall/roof light leaking via RC probe visibility, embedded culling, and albedo-modulated reflection SS hits', () => {
-    expect(LUMEN_SHARED_COMMON_WGSL).toContain('fn sample_rc_probe_visibility(');
+    expect(LUMEN_RC_SAMPLING_WGSL).toContain('fn sample_rc_probe_visibility(');
     expect(LUMEN_SHARED_COMMON_WGSL).toContain(
       'smoothstep(0.0, 0.25 * spacing, dot(to_probe, wn))',
     );
     expect(LUMEN_SHARED_COMMON_WGSL).not.toContain('smoothstep(-0.15 * spacing');
-    expect(WGSL_LUMEN_RC_SH).toContain('let probe_valid = valid_cnt >= 56.0;');
-    expect(WGSL_LUMEN_RC_SH).toContain('1.0 / 64.0');
+    expect(WGSL_LUMEN_RC_SH).toContain('let probe_valid = (num_back < 26u)');
+    expect(WGSL_LUMEN_RC_SH).toContain('rc_equi_area_decode');
     expect(WGSL_LUMEN_RC_UPDATE).not.toContain('fallback_sky');
     expect(WGSL_LUMEN_SP_GATHER).not.toContain('fallback_sky');
     expect(WGSL_LUMEN_GI_RESOLVE).toContain('exp2(-10000.0 * rel_sq)');
-    expect(WGSL_LUMEN_REFL_TRACE_V2).toContain('fn sample_sp_oct_lobe(');
-    expect(WGSL_LUMEN_REFL_TRACE_V2).toContain('traced_rad = sc + hit_albedo * hit_gi * 0.85;');
+    expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('fn sample_sp_oct_lobe(');
+    expect(WGSL_LUMEN_REFL_TRACE_V2).toContain('traced_rad = sc + hit_albedo * hit_gi;');
     expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('rc_ss.rgb * 0.42');
     expect(WGSL_LUMEN_REFL_TRACE_V2).not.toContain('fallback_sky');
     expect(WGSL_LUMEN_GI_RESOLVE).not.toContain('prev_cam_pos.w');

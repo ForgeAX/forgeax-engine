@@ -1,4 +1,12 @@
+import {
+  getPhysicsBackendPreference,
+  setPhysicsBackendPreference,
+} from '@forgeax/engine-physics/rapier';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import {
+  ensureNativePhysicsAddonLoaded,
+  shouldRunNativePhysicsTests,
+} from './support/dual-backend.js';
 
 const validate = WebAssembly.validate.bind(WebAssembly);
 
@@ -9,13 +17,19 @@ const { init, module, simdInit, simdModule } = vi.hoisted(() => {
 });
 vi.mock('../../pkg/rapier.mjs', () => ({ default: module }));
 vi.mock('../../pkg/rapier-simd.mjs', () => ({ default: simdModule }));
+
+let savedPref = getPhysicsBackendPreference();
+
 beforeEach(() => {
+  savedPref = getPhysicsBackendPreference();
+  setPhysicsBackendPreference('wasm');
   vi.resetModules();
   init.mockReset();
   simdInit.mockReset();
   vi.spyOn(WebAssembly, 'validate').mockReturnValue(false);
 });
 afterEach(() => {
+  setPhysicsBackendPreference(savedPref);
   vi.restoreAllMocks();
 });
 
@@ -87,3 +101,20 @@ it('returns one structured failure to waiting consumers and retries initializati
   expect(await loadRapier3D()).toBe(module);
   expect(init).toHaveBeenCalledTimes(2);
 });
+
+it.runIf(shouldRunNativePhysicsTests())(
+  'auto-selects the Native FXP1 3D backend without loading pkg/rapier*.wasm when native runtime bindings are registered',
+  async () => {
+    ensureNativePhysicsAddonLoaded();
+    setPhysicsBackendPreference('auto');
+    const { loadRapier3D } = await import('../wasm-browser');
+    const first = loadRapier3D();
+    const second = loadRapier3D();
+    expect(second).toBe(first);
+    const resolved = await first;
+    expect(resolved.isFxp1Module).toBe(true);
+    expect(resolved.dim).toBe(3);
+    expect(init).not.toHaveBeenCalled();
+    expect(simdInit).not.toHaveBeenCalled();
+  },
+);

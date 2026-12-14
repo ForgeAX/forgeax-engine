@@ -4,7 +4,12 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { deserialize, Serializer } from 'node:v8';
 import { brotliCompress, brotliDecompress, constants } from 'node:zlib';
-import { type DdcEntry, DdcEntryStore, ddcOutputDigest, semanticDdcKey } from '@forgeax/engine-ddc';
+import {
+  type DdcEntry,
+  DdcEntryStore,
+  ddcOutputDigest,
+  semanticDdcKey,
+} from '@forgeax/engine-pack/ddc';
 import {
   type CookedMaterialRecord,
   rebindMaterialPublicationGeneration,

@@ -14,8 +14,6 @@
     { "path": "../pack" },
     { "path": "../import" },
     { "path": "../runtime" },
-    { "path": "../picking" },
-    { "path": "../skinning" },
     { "path": "../geometry" }
   ]
 }

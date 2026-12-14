@@ -74,6 +74,8 @@ pub struct TextInputData {
     /// vertical offset. It is kept up to date so that the caret remains visible within the
     /// input's content box.
     pub scroll_offset: f32,
+    /// Cached Parley layout for the `placeholder` attribute, painted when the input value is empty.
+    pub placeholder_layout: Option<Box<parley::Layout<TextBrush>>>,
 }
 
 // FIXME: Implement Clone for PlainEditor
@@ -94,6 +96,7 @@ impl TextInputData {
             is_multiline,
             dirty_value: false,
             scroll_offset: 0.0,
+            placeholder_layout: None,
         }
     }
 

@@ -1,57 +1,28 @@
-import { defineSystem } from "@forgeax/engine-ecs";
-import { Time, Update, type World } from '@forgeax/engine-ecs';
-import { addOnEnter, addOnExit, defineState, getState, setNextState } from '@forgeax/engine-state';
+import { defineResource, defineSystem, Time, Update, type World } from '@forgeax/engine-ecs';
 
-export const AppState = defineState('AppState', ['menu', 'in-game'] as const);
-
+type Phase = 'menu' | 'in-game';
+const AppState = defineResource<{ current: Phase }>('BevyStatesPhase');
 export interface StatesResult {
   enterCalls: string[];
   exitCalls: string[];
   currentState: string;
 }
-
 export function buildStatesWorld(world: World): { getState: () => StatesResult } {
+  const phase = { current: 'menu' } as { current: Phase };
+  world.insertResource(AppState, phase);
   const enterCalls: string[] = [];
   const exitCalls: string[] = [];
-
-  addOnEnter(AppState, 'menu', () => {
-    enterCalls.push('menu');
-  });
-  addOnExit(AppState, 'menu', () => {
-    exitCalls.push('menu');
-  });
-  addOnEnter(AppState, 'in-game', () => {
-    enterCalls.push('in-game');
-  });
-  addOnExit(AppState, 'in-game', () => {
-    exitCalls.push('in-game');
-  });
-
-  let accumulator = 0;
-  let toggled = false;
-  const systemToken1 = defineSystem({
-    name: 'state-transition',
-    queries: [],
-    fn: (_world) => {
-      const time = _world.getResource(Time);
-      accumulator += time.delta;
-      if (accumulator > 0.5 && !toggled) {
-        toggled = true;
-        setNextState(_world, AppState, 'in-game');
-      }
+  let elapsed = 0;
+  const transition = defineSystem({
+    name: 'state-transition', queries: [],
+    fn(world) {
+      elapsed += world.getResource(Time).delta;
+      if (elapsed <= 0.5 || phase.current !== 'menu') return;
+      exitCalls.push(phase.current);
+      phase.current = 'in-game';
+      enterCalls.push(phase.current);
     },
   });
-world.addSystem(Update, systemToken1);
-
-  return {
-    getState: () => {
-      const result = getState(world, AppState);
-      const currentState = result.ok ? result.value : 'unknown';
-      return {
-        enterCalls: [...enterCalls],
-        exitCalls: [...exitCalls],
-        currentState,
-      };
-    },
-  };
+  world.addSystem(Update, transition).unwrap();
+  return { getState: () => ({ currentState: phase.current, enterCalls: [...enterCalls], exitCalls: [...exitCalls] }) };
 }

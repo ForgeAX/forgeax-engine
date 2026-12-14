@@ -122,13 +122,17 @@ ${startupCover}
       <button id="sp-exp-up" type="button">] · EV +</button>
     </div>
     <div class="row">
+      <button id="sp-debug-view" type="button">V · View: lit</button>
+      <button id="sp-rhi-capture" type="button">F12 · RHI Tape</button>
+    </div>
+    <div class="row">
       <button id="sp-reset" type="button">R · Reset</button>
       <button id="sp-orbit" type="button">C · Auto Orbit</button>
       <button id="sp-fullscreen" type="button">F11 · Fullscreen</button>
       <button id="sp-capture-case" type="button">P / F9 · Capture case</button>
     </div>
     <p id="sponza-hud-pose">Cam --</p>
-    <p>WASD move · Q/E down/up · Shift faster · Hold RMB + drag or Arrows look · F9/P Capture · F11 Fullscreen</p>
+    <p>WASD move · Q/E down/up · Shift faster · Hold RMB + drag or Arrows look · V/0 View · F9 Case · F12 RHI Tape · F11 Fullscreen</p>
   </div>
 </div>
 <div id="sponza-hud-fps"${loadingAttr}>Render FPS --</div>
@@ -146,6 +150,8 @@ const BUTTON_COMMANDS = [
   ['sp-exp-auto', 'toggle-exposure'],
   ['sp-exp-down', 'exposure-down'],
   ['sp-exp-up', 'exposure-up'],
+  ['sp-debug-view', 'cycle-debug-view'],
+  ['sp-rhi-capture', 'capture-rhi-frame'],
   ['sp-reset', 'reset-camera'],
   ['sp-orbit', 'toggle-orbit'],
   ['sp-fullscreen-quick', 'toggle-fullscreen'],
@@ -233,6 +239,13 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
       state.automaticExposure,
       `${evMode} (${evSign}${state.exposureEv.toFixed(1)})`,
     );
+    const activeView = state.debugView ?? 'lit';
+    setPressed(byId('sp-debug-view'), activeView !== 'lit', `V · View: ${activeView}`);
+    setPressed(
+      byId('sp-rhi-capture'),
+      state.rhiCaptureBusy === true,
+      state.rhiCaptureBusy === true ? 'F12 · Capturing…' : 'F12 · RHI Tape',
+    );
     setPressed(byId('sp-orbit'), state.autoOrbit, state.autoOrbit ? 'C · Orbit ON' : 'C · Auto Orbit');
     setPressed(
       byId('sp-fullscreen-quick'),
@@ -260,7 +273,9 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
     }
     if (statusEl) {
       const giTag = state.mode === 'off' ? 'GI OFF' : hwrtActive ? 'HWRT + CSM' : 'SSGI + CSM';
-      statusEl.textContent = `ForgeAX Sponza · ${giTag} · ${state.fps.toFixed(1)} FPS (${Math.round(state.maxGapMs)} ms max gap) · ${state.width}×${state.height} (TSR ${state.tsrPercent}%) · F9 Capture · F11 Fullscreen`;
+      const viewTag = state.debugView && state.debugView !== 'lit' ? ` · View ${state.debugView}` : '';
+      const rhiTag = state.rhiCaptureStatus ? ` · ${state.rhiCaptureStatus}` : '';
+      statusEl.textContent = `ForgeAX Sponza · ${giTag}${viewTag} · ${state.fps.toFixed(1)} FPS (${Math.round(state.maxGapMs)} ms max gap) · ${state.width}×${state.height} (TSR ${state.tsrPercent}%)${rhiTag} · V View · F12 RHI · F9 Case`;
     }
   }
 
@@ -359,7 +374,7 @@ export async function createNativeSponzaKernelUi(facts, enqueue, onError, startu
         toastUntilMs = 0;
         dirty = true;
       }
-      const controlKey = `${state.mode}|${state.hardwareRayTracing}|${state.reflections}|${state.automaticExposure}|${state.exposureEv.toFixed(1)}|${state.fullscreen}|${state.autoOrbit}|${state.tsrPercent}|${state.width}x${state.height}|${expandedState}`;
+      const controlKey = `${state.mode}|${state.debugView ?? 'lit'}|${state.rhiCaptureBusy === true}|${state.rhiCaptureStatus ?? ''}|${state.hardwareRayTracing}|${state.reflections}|${state.automaticExposure}|${state.exposureEv.toFixed(1)}|${state.fullscreen}|${state.autoOrbit}|${state.tsrPercent}|${state.width}x${state.height}|${expandedState}`;
       const controlChanged = controlKey !== lastControlKey;
       const telemetryKey = `${state.fps.toFixed(1)}|${Math.round(state.maxGapMs)}|${expandedState ? `${state.exposureState}|${state.poseText}` : ''}`;
       const telemetryDue =

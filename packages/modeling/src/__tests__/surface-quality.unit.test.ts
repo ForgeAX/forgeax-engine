@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { model } from '../model';
 import { type NurbsCurve, type NurbsSurface, nurbs } from '../nurbs';
-import { checkSurfaceQuality, curveFairness, isoparm } from '../surface-quality';
+import { checkSurfaceQuality, curveFairness, isoparm } from '../surface-analysis';
 
 /** Bicubic patch of the height field z = f(x, y) over a rectangle (exact for cubic f). */
 function heightPatch(

@@ -1834,6 +1834,9 @@ export function archAssetsResult(
       cage: { offset: 0.004, maxRay: 0.012 },
       // The floor is part of the occlusion: the foot of the block is where the damp holds.
       ao: { rays: options.aoRays ?? 16, distance: 0.5, denoise: 2, floor: 0 },
+      // Sixteen occlusion rays for each of about a million texels: the pier bake spends 305 million
+      // work units and the plinth 79 million, against a default of 200 million.
+      budget: 400_000_000,
       ...(options.cache === undefined ? {} : { cache: options.cache }),
     });
     if (!baked.ok) return baked;

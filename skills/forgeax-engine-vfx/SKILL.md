@@ -37,7 +37,7 @@ Use one path:
 4. Ordinary DevKit games already install one VFX assembly per execution realm; consume that owner. For explicit standalone assembly, create one `createVfxRuntimeHost({ camera })`, attach each `{ world, assets }`, and register `host.feature` through the owning App/Renderer assembly. Do not add a second host to an SDK game.
 5. Load by GUID with `loadVfxGpuEffect`, allocate a shared `ParticleEffectAsset` ref, and spawn `ParticleEffectPlayer`.
 
-Read [`packages/vfx/README.md`](../../packages/vfx/README.md) for the author ABI and lifecycle, [`packages/vfx-compiler/README.md`](../../packages/vfx-compiler/README.md) for reflection and cook errors, and [`packages/vfx-render/README.md`](../../packages/vfx-render/README.md) for GPU/render ownership.
+Read [`packages/vfx/README.md`](../../packages/vfx/README.md) for the author ABI and lifecycle, [`packages/vfx-compiler/README.md`](../../packages/vfx-compiler/README.md) for reflection and cook errors, and [`packages/vfx/src/render/README.md`](../../packages/vfx/src/render/README.md) for GPU/render ownership.
 
 One-shot bursts (sparks, hit flashes, an enemy dissipating; Three.js additive
 `Points`/`Sprite`, Godot `GPUParticles3D.one_shot`) need no extra API: give the
@@ -68,7 +68,7 @@ For static-scene collision, import `forgeax_vfx::data::scene_sdf` and supply
 range and explicit budgets. Cook geometric fields on ordinary Mesh GUIDs through
 Import; sampled-visibility data cannot qualify collision. Renderer owns retained
 scene projection, sharing, graph production and fence retirement. Follow
-[the host contract](../../packages/vfx-render/README.md#managed-scene-sdf-collision)
+[the host contract](../../packages/vfx/src/render/README.md#managed-scene-sdf-collision)
 for bounded response, approximation error and structured unavailable results.
 Use RHI Debug to inspect the actual producer/consumer work before changing the
 collision shader; a successful replay alone does not establish collision quality.
@@ -82,7 +82,7 @@ For Water-driven GPU particles, declare `waterGridEmission` and import
 `forgeax_vfx::data::water_surface`. `scanCellCapacity` bounds cells examined;
 `maximumEmissionPerCell` and `maxParticlesPerFrame` bound the grid append
 path; zero `maxParticlesPerFrame` leaves explicit schedule bursts intact.
-See the [`water-surface` contract](../../packages/vfx-render/README.md#water-surface-grid-emission)
+See the [`water-surface` contract](../../packages/vfx/src/render/README.md#water-surface-grid-emission)
 and [water grid / translucent-water-sphere contract](../../packages/vfx/README.md#water-grid-emission-and-translucent-sphere-billboards)
 for shader inputs and material setup.
 
@@ -149,4 +149,4 @@ a follow-up) is set per Feature by `RenderFeature.capture`: `'display-only'`
 declare `'all'`: they draw again in each recorded face, costing one extra
 particle draw per face at the face resolution. Opt out with
 `createGpuParticleFeature({ capture: 'display-only' })`. Post effects stay
-display-only. See `packages/vfx-render/README.md`.
+display-only. See `packages/vfx/src/render/README.md`.

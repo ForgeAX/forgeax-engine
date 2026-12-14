@@ -1,5 +1,5 @@
 import { expectTypeOf, it } from 'vitest';
-import type { HoleCutOptions, ThreadDesignation } from '../index';
+import type { HoleCutOptions, ThreadDesignation } from '..';
 
 it('closes thread designations and the segments or tolerance choice', () => {
   expectTypeOf<'M8'>().toExtend<ThreadDesignation>();

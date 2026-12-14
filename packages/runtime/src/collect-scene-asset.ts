@@ -13,7 +13,6 @@ import { classifyEntityField } from '@forgeax/engine-ecs/externalization';
 import { componentSchema } from '@forgeax/engine-ecs/internal';
 import { readRenderArrayView } from '@forgeax/engine-ecs/projection';
 import { SceneInstance } from '@forgeax/engine-render';
-import { err, ok, type Result } from '@forgeax/engine-rhi';
 import type { SceneInstanceState } from '@forgeax/engine-scene';
 import {
   collectSubtree,
@@ -24,6 +23,7 @@ import {
   worldGetSceneInstanceState,
 } from '@forgeax/engine-scene';
 import type { Handle, SceneAsset, SceneEntity, SceneEntityAddress } from '@forgeax/engine-types';
+import { err, ok, type Result } from '@forgeax/engine-types';
 import { foldMountOverrides, type KeyedMountOverride } from './scene-utils/mount-override-fold';
 
 /** The collector needs identity lookup, not an authoring registry implementation. */

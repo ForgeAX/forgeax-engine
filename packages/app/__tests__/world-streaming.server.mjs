@@ -1,9 +1,14 @@
 import { createServer } from 'node:http';
 import { createLevelStreamingPack } from '../../../scripts/bench/fixtures/level-streaming-pack.mjs';
+import {
+  ColliderShapeValue,
+  RigidBodyTypeValue,
+} from '../../physics/dist/index.mjs';
+import { cookWorld } from '../dist/world-cook.mjs';
 
 const fixtures = new Map();
 
-/** World-space origin of each cooked cell Scene: two detail cells, their proxy and a far cell. */
+/** World-space origin of each authored group: two detail groups, their proxy and a far group. */
 export const WORLD_STREAMING_CELL_ORIGINS = [
   [0, 0, 0],
   [3, 0, 0],
@@ -56,7 +61,11 @@ export async function openWorldStreamingFixture() {
   origin = `http://127.0.0.1:${server.address().port}`;
   const close = async () => {
     openGate();
-    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => {
+      server.close(resolve);
+      // A browser can hold a connection it never sent a request on; close() alone waits for it.
+      server.closeAllConnections();
+    });
     await fixture?.producer.dispose();
   };
   try {
@@ -76,7 +85,11 @@ export async function openWorldStreamingFixture() {
           colliders: { cuboid: 12 },
         },
       },
-      { baseUrl: `${origin}/`, cellOrigins: WORLD_STREAMING_CELL_ORIGINS },
+      {
+        baseUrl: `${origin}/`,
+        cellOrigins: WORLD_STREAMING_CELL_ORIGINS,
+        extend: cookFixtureWorld,
+      },
     );
     rows = (await fixture.producer.catalog.enumerate()).unwrap();
   } catch (cause) {
@@ -101,9 +114,69 @@ export async function openWorldStreamingFixture() {
   return {
     origin,
     catalog: `${origin}/catalog`,
-    cellGuids: fixture.cellGuids,
+    world: fixture.extension.guid,
+    cellIds: fixture.extension.cellIds,
     cellOrigins: WORLD_STREAMING_CELL_ORIGINS,
     scope: fixture.producer.catalog.expectedScope,
+  };
+}
+
+/**
+ * Cooks the fixture's groups as one authored world: two detail groups and a far group become
+ * grid cells, and the third group is the authored proxy of the ground under the detail groups.
+ */
+function cookFixtureWorld(outputs, { packageId, guidText }) {
+  const byGuid = new Map(Object.entries(outputs).map(([key, asset]) => [guidText(key), asset]));
+  const group = (index) => ({
+    components: { Transform: {} },
+    instance: { source: guidText(`scene/${index}`) },
+  });
+  const cooked = cookWorld({
+    packageId,
+    scene: {
+      kind: 'scene',
+      entities: {
+        'detail-0': group(0),
+        'detail-1': group(1),
+        far: group(3),
+        // A gameplay object over the first detail group: it is cooked into that cell's objects.
+        crate: {
+          components: {
+            Transform: { pos: [1.2, 1.5, 0.5] },
+            RigidBody: { type: RigidBodyTypeValue.dynamic },
+            Collider: { shape: ColliderShapeValue.cuboid, halfExtents: [0.25, 0.25, 0.25] },
+          },
+        },
+      },
+    },
+    resolve: (guid) => byGuid.get(guid),
+    cellSize: 3,
+    detail: { activeRadius: 20, preparedRadius: 40, hysteresis: 5 },
+    proxies: {
+      activeRadius: 150,
+      preparedRadius: 220,
+      scenes: {
+        region: {
+          scene: { kind: 'scene', entities: { proxy: group(2) } },
+          region: [-1.5, -4, 5.5, 1],
+        },
+      },
+    },
+  }).unwrap();
+  Object.assign(outputs, cooked.outputs);
+  const { cells } = cooked.world;
+  if (cells.filter((cell) => cell.objects !== undefined).length !== 1)
+    throw Error('The fixture crate must be cooked into one cell');
+  const detail = cells
+    .filter((cell) => cell.replaces !== undefined)
+    .sort((a, b) => a.bounds[0] - b.bounds[0]);
+  const proxy = cells.find((cell) => cell.layer === 1);
+  const far = cells.find((cell) => cell.layer === 0 && cell.replaces === undefined);
+  if (detail.length !== 2 || proxy === undefined || far === undefined)
+    throw Error(`Unexpected cooked fixture world: ${cells.map((cell) => cell.id).join(' ')}`);
+  return {
+    guid: cooked.guid,
+    cellIds: { 'detail-0': detail[0].id, 'detail-1': detail[1].id, proxy: proxy.id, far: far.id },
   };
 }
 

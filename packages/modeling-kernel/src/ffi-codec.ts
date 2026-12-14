@@ -1,9 +1,11 @@
+import { err, type KernelResult, ok, readKernelError } from './result';
 import {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
   type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
-import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+  requireFullBakeWasm,
+  requireLoadedWasm,
+  requireWasm,
+  wasmMemoryU8,
+} from './wasm-state';
 
 /** Shared UTF-8 encoder/decoder instances for modeling-kernel FFI codecs. */
 export const textEncoder = new TextEncoder();
@@ -38,27 +40,7 @@ export function stringifyWithNonFinite(value: unknown): string {
   });
 }
 
-/** Resolve the loaded exports without allocating a success Result or initializing WASM. */
-export function requireLoadedWasm(
-  field = 'backend',
-  reason = 'Rust WASM modeling kernel is not initialized; call initModelingKernelWasmSync() first',
-): ModelingKernelWasmExports | KernelError {
-  const wasm = getModelingKernelWasm();
-  return wasm ?? new KernelError('kernel-capability-unavailable', field, reason);
-}
-
-/** Ensure the bundled modeling-kernel WASM is loaded and return its exports. */
-export function requireWasm(op?: string): ModelingKernelWasmExports | KernelError {
-  try {
-    ensureModelingKernelWasm();
-  } catch (cause) {
-    return new KernelError('kernel-capability-unavailable', 'backend', String(cause));
-  }
-  if (op !== undefined) {
-    return requireLoadedWasm('wasm', `call initModelingKernelWasm() before using ${op}`);
-  }
-  return requireLoadedWasm();
-}
+export { requireFullBakeWasm, requireLoadedWasm, requireWasm };
 
 /** Reserve at least `bytes` in the native scratch buffer, aligned to 8 bytes. */
 export function allocScratch(wasm: ModelingKernelWasmExports, bytes: number): number {
@@ -68,7 +50,7 @@ export function allocScratch(wasm: ModelingKernelWasmExports, bytes: number): nu
 /** Copy `data` into WASM linear memory at `ptr` (no-op when `data` is empty). */
 export function writeBytes(wasm: ModelingKernelWasmExports, ptr: number, data: Uint8Array): void {
   if (data.byteLength > 0) {
-    new Uint8Array(wasm.memory.buffer, ptr, data.byteLength).set(data);
+    wasmMemoryU8(wasm, ptr, data.byteLength).set(data);
   }
 }
 

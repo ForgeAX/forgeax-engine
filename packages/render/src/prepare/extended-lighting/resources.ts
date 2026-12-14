@@ -1,6 +1,6 @@
 import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '@forgeax/engine-render-kernel';
-import type { Buffer, RhiDevice, Sampler, Texture } from '@forgeax/engine-rhi';
 import { mipDimension, numMipLevels } from '@forgeax/engine-types';
+import type { RhiCaps, RhiLimits } from '@forgeax/engine-types/internal/rhi';
 import type { DeviceScope } from '../../device/device-scope';
 
 export const EXTENDED_LIGHTING_TOPOLOGY = 'extendedLighting' as const;
@@ -67,18 +67,19 @@ export interface ExtendedLightingResourceCandidate {
   readonly iesSliceCount: number;
   readonly cookieSliceCount: number;
   readonly cookieMatrices: number;
-  readonly sampler: Sampler;
-  readonly iesTexture: Texture | undefined;
-  readonly cookieTexture: Texture | undefined;
-  readonly cookieMatrixBuffer: Buffer | undefined;
+  readonly sampler: GPUSampler;
+  readonly iesTexture: GPUTexture | undefined;
+  readonly cookieTexture: GPUTexture | undefined;
+  readonly cookieMatrixBuffer: GPUBuffer | undefined;
   readonly descriptorBytes: number;
   readonly uploadCount: number;
 }
 
 /** Derive admission from the RHI facts; no backend-kind policy is involved. */
-export function deriveExtendedLightingCapability(
-  device: Pick<RhiDevice, 'caps' | 'limits'>,
-): ExtendedLightingCapabilityResult {
+export function deriveExtendedLightingCapability(device: {
+  readonly caps: RhiCaps;
+  readonly limits: RhiLimits;
+}): ExtendedLightingCapabilityResult {
   const maxSampledTextures = device.limits.maxSampledTexturesPerShaderStage;
   if (!extendedLightingSampledTextureCapacityAvailable(maxSampledTextures)) {
     return {

@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Occlusion test on the kernel render graph: one compute pass that asks, for every instance-row
 // slot of the frame's main opaque draw list, whether the row's world bounds lie wholly behind
 // the depth pyramid built in the previous frame.
@@ -44,160 +45,42 @@ const VERDICT_USAGE = 0x01 | 0x04 | 0x08;
  * The test itself. Expects `u.view_proj`, `t_pyramid` and `struct Aabb { lo, hi }` in scope.
  * Exported so a device test can run the same text in its own pass and read its internals.
  */
-export const OCCLUSION_VISIBLE_WGSL = /* wgsl */ `// Why the last call of visible() answered as it did: one of the OCCLUSION_VERDICT_* codes.
-var<private> why: f32 = 0.0;
-// The pyramid level the last call of visible() read, when it read one.
-var<private> read_level: f32 = 0.0;
-// What the last call of visible() compared: nearest depth of the bounds and farthest depth
-// loaded, and the texel rectangle it loaded (first.xy, end.xy).
-var<private> seen_depths: vec2<f32> = vec2<f32>(0.0);
-var<private> seen_rect: vec4<i32> = vec4<i32>(0);
-
-// 1 when the bounds may be visible, 0 when every point of them is behind the pyramid.
-fn visible(box: Aabb) -> f32 {
-  read_level = 0.0;
-  var lo = vec3<f32>(1e30);
-  var hi = vec3<f32>(-1e30);
-  for (var corner = 0u; corner < 8u; corner++) {
-    let pick = vec3<f32>(f32(corner & 1u), f32((corner >> 1u) & 1u), f32((corner >> 2u) & 1u));
-    let clip = u.view_proj * vec4<f32>(mix(box.lo.xyz, box.hi.xyz, pick), 1.0);
-    // At or behind the near plane (Reverse-Z: clip.z >= clip.w) the projection is not a rectangle.
-    if (clip.w <= 1e-4 || clip.z >= clip.w) { why = 3.0; return 1.0; }
-    let ndc = clip.xyz / clip.w;
-    lo = min(lo, ndc);
-    hi = max(hi, ndc);
-  }
-  let uv_lo = clamp(vec2<f32>(lo.x * 0.5 + 0.5, 0.5 - hi.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-  let uv_hi = clamp(vec2<f32>(hi.x * 0.5 + 0.5, 0.5 - lo.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-  let levels = i32(textureNumLevels(t_pyramid));
-  let finest = vec2<i32>(textureDimensions(t_pyramid, 0));
-  let extent = (uv_hi - uv_lo) * vec2<f32>(finest);
-  // The level at which the rectangle is at most one texel wide, so it touches at most 2 x 2.
-  let level = clamp(i32(ceil(log2(max(max(extent.x, extent.y), 1.0)))), 0, levels - 1);
-  // The level size by the mip rule, from level 0. Asking textureDimensions for a level that
-  // differs between invocations returned the first invocation's size for all of them on
-  // Lavapipe, which put the rectangle on the wrong texels.
-  let size = max(finest >> vec2<u32>(u32(level)), vec2<i32>(1));
-  let last = size - vec2<i32>(1);
-  let first = min(vec2<i32>(uv_lo * vec2<f32>(size)), last);
-  let end = min(vec2<i32>(uv_hi * vec2<f32>(size)), last);
-  // A rectangle wider than the coarsest level resolves is not decided here.
-  read_level = f32(level);
-  if (any((end - first) > vec2<i32>(3))) { why = 4.0; return 1.0; }
-  var farthest = 1.0;
-  for (var y = first.y; y <= end.y; y++) {
-    for (var x = first.x; x <= end.x; x++) {
-      farthest = min(farthest, textureLoad(t_pyramid, vec2<i32>(x, y), level).r);
-    }
-  }
-  seen_depths = vec2<f32>(hi.z, farthest);
-  seen_rect = vec4<i32>(first, end);
-  why = select(2.0, 1.0, hi.z < farthest);
-  return select(1.0, 0.0, hi.z < farthest);
-}
-`;
+export const OCCLUSION_VISIBLE_WGSL = PIPELINE_WGSL_ASSETS['features__occlusion_cull_feature/001'];
 
 function cullWgsl(mode: 'test' | 'draw' | 'retest'): string {
   const draw = mode !== 'test';
-  return /* wgsl */ `
-struct Cull {
-  // The view-projection the pyramid's depth was drawn with.
-  view_proj: mat4x4<f32>,
-  // x: verdict width, y: verdict capacity in slots
-  verdict: vec4<f32>,
-};
-struct Aabb { lo: vec4<f32>, hi: vec4<f32> };
-struct Bounds {
-  // x: candidate slot base, y: candidate slot count, z: rows held,
-  // w: argument record that counts rejected rows (0xffffffff: none)
-  header: vec4<u32>,
-  rows: array<Aabb>,
-};
-@group(0) @binding(0) var<uniform> u: Cull;
-@group(0) @binding(1) var t_pyramid: texture_2d<f32>;
-@group(0) @binding(2) var<storage, read> s_bounds: Bounds;
-@group(0) @binding(3) var<storage, read> s_rows: array<u32>;
-${
-  mode === 'retest'
-    ? '@group(0) @binding(4) var t_first: texture_2d<f32>;'
-    : '@group(0) @binding(4) var t_verdict: texture_storage_2d<rgba8unorm, write>;'
-}
-${
-  draw
-    ? `struct DrawArgs {
-  index_count: u32,
-  instance_count: atomic<u32>,
-  first_index: u32,
-  base_vertex: u32,
-  first_instance: u32,
-};
-@group(0) @binding(5) var<storage, read_write> s_args: array<DrawArgs>;
-@group(0) @binding(6) var<storage, read> s_slot_draw: array<u32>;
-@group(0) @binding(7) var<storage, read_write> s_visible: array<u32>;`
-    : ''
-}
-
-${OCCLUSION_VISIBLE_WGSL}
-${
-  mode === 'retest'
-    ? `// Rows the first test rejected, against the depth the first pass drew.
-@compute @workgroup_size(${GROUP})
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let slot = gid.x;
-  if (slot >= u32(u.verdict.y) || slot >= s_bounds.header.y) { return; }
-  let width = u32(u.verdict.x);
-  if (textureLoad(t_first, vec2<i32>(i32(slot % width), i32(slot / width)), 0).r > 0.5) { return; }
-  let target_draw = s_slot_draw[slot];
-  let row = s_rows[s_bounds.header.x + slot];
-  if (target_draw == 0xffffffffu || row >= s_bounds.header.z) { return; }
-  if (visible(s_bounds.rows[row]) > 0.5) {
-    let place = atomicAdd(&s_args[target_draw].instance_count, 1u);
-    s_visible[s_args[target_draw].first_instance + place] = row;
-  } else if (s_bounds.header.w != 0xffffffffu) {
-    atomicAdd(&s_args[s_bounds.header.w].instance_count, 1u);
-  }
-}
-`
-    : `${firstTestMain(mode === 'draw')}`
-}
-`;
+  return PIPELINE_WGSL_ASSETS['features__occlusion_cull_feature/005']
+    .replaceAll(
+      '__FX_TPL_0__',
+      String(
+        mode === 'retest'
+          ? '@group(0) @binding(4) var t_first: texture_2d<f32>;'
+          : '@group(0) @binding(4) var t_verdict: texture_storage_2d<rgba8unorm, write>;',
+      ),
+    )
+    .replaceAll(
+      '__FX_TPL_1__',
+      String(draw ? PIPELINE_WGSL_ASSETS['features__occlusion_cull_feature/002'] : ''),
+    )
+    .replaceAll('__FX_TPL_2__', String(OCCLUSION_VISIBLE_WGSL))
+    .replaceAll(
+      '__FX_TPL_3__',
+      String(
+        mode === 'retest'
+          ? PIPELINE_WGSL_ASSETS['features__occlusion_cull_feature/003'].replaceAll(
+              '__FX_TPL_0__',
+              String(GROUP),
+            )
+          : `${firstTestMain(mode === 'draw')}`,
+      ),
+    );
 }
 
 /** Texels of the statistics texture: candidates, rejected by the first test, culled, tests ran. */
 export const OCCLUSION_STATISTICS_WIDTH = 4;
 
 // One invocation: copies the two rejected-row counters where a texture read-back can get them.
-const STATISTICS_WGSL = /* wgsl */ `
-struct Stats { ran: vec4<f32> };
-struct Aabb { lo: vec4<f32>, hi: vec4<f32> };
-struct Bounds { header: vec4<u32>, rows: array<Aabb> };
-struct DrawArgs {
-  index_count: u32,
-  instance_count: atomic<u32>,
-  first_index: u32,
-  base_vertex: u32,
-  first_instance: u32,
-};
-@group(0) @binding(0) var<uniform> u: Stats;
-@group(0) @binding(1) var<storage, read> s_bounds: Bounds;
-@group(0) @binding(2) var<storage, read_write> s_first: array<DrawArgs>;
-@group(0) @binding(3) var<storage, read_write> s_retest: array<DrawArgs>;
-@group(0) @binding(4) var t_stats: texture_storage_2d<r32float, write>;
-@compute @workgroup_size(1)
-fn cs_main() {
-  let counter = s_bounds.header.w;
-  var rejected = 0u;
-  var culled = 0u;
-  if (u.ran.x > 0.5 && counter != 0xffffffffu) {
-    rejected = atomicLoad(&s_first[counter].instance_count);
-    culled = atomicLoad(&s_retest[counter].instance_count);
-  }
-  textureStore(t_stats, vec2<i32>(0, 0), vec4<f32>(f32(s_bounds.header.y), 0.0, 0.0, 1.0));
-  textureStore(t_stats, vec2<i32>(1, 0), vec4<f32>(f32(rejected), 0.0, 0.0, 1.0));
-  textureStore(t_stats, vec2<i32>(2, 0), vec4<f32>(f32(culled), 0.0, 0.0, 1.0));
-  textureStore(t_stats, vec2<i32>(3, 0), vec4<f32>(u.ran.x, 0.0, 0.0, 1.0));
-}
-`;
+const STATISTICS_WGSL = PIPELINE_WGSL_ASSETS['features__occlusion_cull_feature/004'];
 
 /**
  * The verdict texture's alpha byte of a tested slot is `OCCLUSION_VERDICT_BASE` plus one of
@@ -214,25 +97,13 @@ export const OCCLUSION_VERDICT_REASONS = [
 ] as const;
 
 function firstTestMain(draw: boolean): string {
-  return /* wgsl */ `
-@compute @workgroup_size(${GROUP})
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let slot = gid.x;
-  if (slot >= u32(u.verdict.y)) { return; }
-  let width = u32(u.verdict.x);
-  let texel = vec2<i32>(i32(slot % width), i32(slot / width));
-  if (slot >= s_bounds.header.y) {
-    textureStore(t_verdict, texel, vec4<f32>(0.0));
-    return;
-  }
-  let row = s_rows[s_bounds.header.x + slot];
-  var seen = 1.0;
-  why = 5.0;
-  read_level = 0.0;
-  if (row < s_bounds.header.z) { seen = visible(s_bounds.rows[row]); }
-${
-  draw
-    ? `  let target_draw = s_slot_draw[slot];
+  return PIPELINE_WGSL_ASSETS['features__occlusion_cull_feature/006']
+    .replaceAll('__FX_TPL_0__', String(GROUP))
+    .replaceAll(
+      '__FX_TPL_1__',
+      String(
+        draw
+          ? `  let target_draw = s_slot_draw[slot];
   if (target_draw != 0xffffffffu) {
     if (seen > 0.5) {
       let place = atomicAdd(&s_args[target_draw].instance_count, 1u);
@@ -241,20 +112,9 @@ ${
       atomicAdd(&s_args[s_bounds.header.w].instance_count, 1u);
     }
   }`
-    : ''
-}
-  textureStore(
-    t_verdict,
-    texel,
-    vec4<f32>(
-      (seen * 128.0 + read_level) / 255.0,
-      f32(row & 255u) / 255.0,
-      f32((row >> 8u) & 255u) / 255.0,
-      (200.0 + why) / 255.0,
-    ),
-  );
-}
-`;
+          : '',
+      ),
+    );
 }
 
 export interface OcclusionCullKernelFeatureOptions {

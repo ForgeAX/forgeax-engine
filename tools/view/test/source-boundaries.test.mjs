@@ -197,7 +197,7 @@ it('bundles shared catalog metadata without frontend implementations or UI', asy
 it('erases native owner type contracts from runtime closure while checking dependency direction', t => {
   const f = fixture(t);
   f.manifest(core, manifest => { manifest.devDependencies = { '@forgeax/engine': '*' }; });
-  f.put('packages/view-workspace-core/src/index.ts', "import type { EngineWorkspaceTarget } from '@forgeax/engine/app'; export type Target = EngineWorkspaceTarget;");
+  f.put('packages/view-workspace-core/src/index.ts', "import type { EngineWorkspaceTarget } from '@forgeax/engine/app/workspace'; export type Target = EngineWorkspaceTarget;");
   f.put('packages/viewer/src/host/index.ts', "import type { Display } from '@forgeax/view-plugin-display'; export type Target = Display;");
   assert.deepEqual(checkArchitecture(f.directory).errors, []);
   const imports = parseImports('fixture.ts', "import type { A } from 'a'; import { type B } from 'b'; export type { C } from 'c'; type D = import('d').D; import { type E, value } from 'e';").imports;

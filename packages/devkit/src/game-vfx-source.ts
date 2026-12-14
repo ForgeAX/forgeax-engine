@@ -1,5 +1,5 @@
 /** One native VFX assembly is constructed independently in each execution realm. */
-export const gameVfxSource = `import { createVfxRuntimeHost } from '@forgeax/engine/vfx-render';
+export const gameVfxSource = `import { createVfxRuntimeHost } from '@forgeax/engine/vfx/render';
 import { ParticleEffectPlayer } from '@forgeax/engine/vfx';
 export function createGameVfx({ isolateViewGraph = true, instanceArenas = true, nativePlanning = true, retainedResources = true, dependencies = [] as readonly string[], providers = undefined as NonNullable<Parameters<typeof createVfxRuntimeHost>[0]>['providers'], providersForWorld = undefined as NonNullable<Parameters<typeof createVfxRuntimeHost>[0]>['providersForWorld'] } = {}) {
   const host = createVfxRuntimeHost({

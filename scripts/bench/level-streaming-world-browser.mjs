@@ -26,8 +26,8 @@ let failure;
 let cruiseRequested = false;
 
 document.addEventListener('pine-basin-measure-residency', () => {
-  if (app?.remoteEval === undefined) return;
-  void app.remoteEval("return await execution.inspectRenderer({ fields: ['meshResidency'] })").then(
+  if (app === undefined) return;
+  void app.execution.inspectRenderer({ fields: ['deviceMemory'] }).then(
     (result) => document.dispatchEvent(new CustomEvent('pine-basin-residency', { detail: result })),
     (cause) =>
       document.dispatchEvent(

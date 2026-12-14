@@ -1,15 +1,15 @@
 // Main-thread App assembly is loaded after the browser selects its execution realm.
 import { type AssetRegistry, createCatalogSource } from '@forgeax/engine-assets-runtime';
 import { type AudioBackend, createAudioIntentBackend } from '@forgeax/engine-audio';
-import type { DebugDrawSource } from '@forgeax/engine-debug-draw';
 import { createWorldContext, World, worldPlugin } from '@forgeax/engine-ecs';
 import type { InputBackend } from '@forgeax/engine-input';
 import { PHYSICS_STARTUP_OPTIONS } from '@forgeax/engine-physics';
 import type { Platform } from '@forgeax/engine-platform';
-import { createBrowserPlatform } from '@forgeax/engine-platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine-platform/browser';
 import type { Context, Fiber, Plugin } from '@forgeax/engine-plugin';
 import { createProfiler } from '@forgeax/engine-profiler';
 import type { Renderer } from '@forgeax/engine-render';
+import type { DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
 import type { CaptureFrameOptions, RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import * as engineRuntimeModule from '@forgeax/engine-runtime';
@@ -65,6 +65,7 @@ import type { RenderFeatureHost } from './renderer-plugin';
 import type {
   App,
   AppHostAdapter,
+  AppWater,
   BrowserRemoteBridgeAdapter,
   BundlerOptions,
   CanvasAppError,
@@ -183,8 +184,10 @@ export async function createLocalBrowserApp(
     return fiber;
   };
   const pluginPrograms = preparedExecutionBootstrap?.pluginPrograms ?? opts?.pluginPrograms;
+  const water = appWaterFor(opts, preparedExecutionBootstrap);
   const profile = engineProfile({
     renderer,
+    ...(water === undefined ? {} : { water }),
     assetAssembly,
     pluginPrograms,
     runtimePacks: runtimePacks.options,
@@ -195,6 +198,7 @@ export async function createLocalBrowserApp(
     input: inputBackend,
     inputDispose: inputHandle?.cleanup,
     inputMap: opts?.inputMap,
+    pointerSurfaceSize: () => canvas,
     onDebugDrawReady: (value) => {
       debugDraw = value;
     },
@@ -497,6 +501,7 @@ async function constructKernelBrowserHostWithBootstrap(
   preparedExecutionBootstrap: PreparedExecutionBootstrap | undefined,
   assets: AssetRegistry | undefined,
   canvasPixelRatio: number | undefined,
+  water: AppWater | undefined,
   gpuDeviceObserver?: Parameters<typeof constructKernelBrowserRendererHost>[4],
 ): Promise<Result<BrowserRendererHost, EngineEnvironmentError>> {
   markRendererBootstrapStage('renderer-host-start');
@@ -506,6 +511,7 @@ async function constructKernelBrowserHostWithBootstrap(
     bundler,
     assets,
     gpuDeviceObserver,
+    water?.kernel,
   );
   if (!host.ok) {
     markRendererBootstrapStage('renderer-host-failed', {
@@ -602,6 +608,7 @@ async function constructBrowserRendering(
     preparedExecutionBootstrap,
     opts?.assets,
     opts?.canvasPixelRatio,
+    appWaterFor(opts, preparedExecutionBootstrap),
     observeBoth(deviceRecorder?.observer, rendererOpts.gpuDeviceObserver),
   );
   if (deviceRecorder?.attached() === true) rhiDebug = rhiDebugHostFor(deviceRecorder.attachment);
@@ -708,6 +715,14 @@ function browserHostServicePlugins(
       },
     });
   return plugins;
+}
+
+/** Water, like the user plugins, comes from the local options or from the prepared bootstrap. */
+function appWaterFor(
+  opts: CreateAppOptions | undefined,
+  preparedExecutionBootstrap: PreparedExecutionBootstrap | undefined,
+): AppWater | undefined {
+  return preparedExecutionBootstrap === undefined ? opts?.water : preparedExecutionBootstrap.water;
 }
 
 /** User plugins come from the local options, or from the prepared bootstrap module. */

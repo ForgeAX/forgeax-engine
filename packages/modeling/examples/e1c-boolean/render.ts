@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { type BooleanOp, booleanSolids } from '../../src/brep/boolean.ts';
+import { type BooleanOp, booleanSolids } from '../../src/brep/ops.ts';
 import { box, cylinder } from '../../src/brep/build.ts';
-import { curvePoint } from '../../src/brep/curves.ts';
+import { curvePoint } from '../../src/brep/surfaces.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import {

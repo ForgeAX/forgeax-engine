@@ -4,7 +4,7 @@ import {
   model,
   resolveCurveSpec,
   sel,
-} from '@forgeax/engine-modeling';
+} from '@forgeax/engine-modeling/poly';
 import type { SessionFactory } from '../case/record.ts';
 import { CAR, FRONT_TIRE_DIAMETER, REAR_TIRE_DIAMETER } from '../mech-gt/proportions.ts';
 

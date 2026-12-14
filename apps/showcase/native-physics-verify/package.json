@@ -1,0 +1,69 @@
+{
+  "name": "@forgeax/app-showcase-native-physics-verify",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Four-platform native physics visual verification showcase (V1-V6), progressive ablation benchmark suite (L0-L4 x S1-S5), and offline single-file HTML dashboard generator.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "verify:smoke": "node scripts/run-verify-and-bench.mjs --mode smoke",
+    "verify:full": "node scripts/run-verify-and-bench.mjs --mode full",
+    "verify:thermal": "node scripts/run-verify-and-bench.mjs --mode full --thermal",
+    "html:render": "node scripts/generate-html.mjs"
+  },
+  "forgeax": {
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "Verification showcase; engine packages own bundle budgets."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "Ablation suite records solver p50/p95/p99 outside CI gates."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "Cross-platform L0-L4 x S1-S5 ablation runs on dedicated desktop and mobile hardware."
+      },
+      "gate": {
+        "enabled": false,
+        "reason": "Unit tests run in pnpm test:unit; Dawn visual smoke runs via verify:smoke."
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "Maintained verification and ablation showcase app, not a temporary spike."
+      }
+    }
+  },
+  "dependencies": {
+    "@forgeax/engine-app": "workspace:*",
+    "@forgeax/engine-assets-runtime": "workspace:*",
+    "@forgeax/engine-ecs": "workspace:*",
+    "@forgeax/engine-geometry": "workspace:*",
+    "@forgeax/engine-input": "workspace:*",
+    "@forgeax/engine-math": "workspace:*",
+    "@forgeax/engine-physics": "workspace:*",
+    "@forgeax/engine-physics-rapier2d": "workspace:*",
+    "@forgeax/engine-physics-rapier3d": "workspace:*",
+    "@forgeax/engine-plugin": "workspace:*",
+    "@forgeax/engine-render": "workspace:*",
+    "@forgeax/engine-runtime": "workspace:*",
+    "@forgeax/engine-scene": "workspace:*",
+    "@forgeax/engine-types": "workspace:*"
+  },
+  "devDependencies": {
+    "@forgeax/engine-image": "workspace:*",
+    "@forgeax/engine-rhi-debug": "workspace:*",
+    "@forgeax/engine-vite-plugin-shader": "workspace:*",
+    "@types/node": "^20.19.40",
+    "@webgpu/types": "^0.1.74",
+    "typescript": "6.0.3",
+    "upstream-webgpu": "npm:webgpu@0.6.2",
+    "vite": "8.3.5",
+    "vitest": "4.1.12"
+  }
+}

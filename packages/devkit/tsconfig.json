@@ -7,41 +7,88 @@
     "rootDir": "src",
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo",
-    "types": ["node"]
+    "types": [
+      "node"
+    ]
   },
-  "include": ["src/**/*"],
+  "include": [
+    "src/**/*"
+  ],
   "references": [
-    { "path": "../platform" },
-    { "path": "../app" },
-    { "path": "../ddc" },
-    { "path": "../audio" },
-    { "path": "../audio-webaudio" },
-    { "path": "../project" },
-    { "path": "../fbx" },
-    { "path": "../font" },
-    { "path": "../geometry" },
-    { "path": "../gltf" },
-    { "path": "../graphics-extras" },
-    { "path": "../host" },
-    { "path": "../mesh-io" },
-    { "path": "../image" },
-    { "path": "../physics" },
-    { "path": "../ecs" },
-    { "path": "../assets-runtime" },
-    { "path": "../render" },
-    { "path": "../render-kernel" },
-    { "path": "../scene" },
-    { "path": "../modeling" },
-    { "path": "../codec" },
-    { "path": "../pack" },
-    { "path": "../preview" },
-    { "path": "../tool-runtime" },
-    { "path": "../shader-compiler" },
-    { "path": "../types" },
-    { "path": "../ui-blitz" },
-    { "path": "../vfx-compiler" },
-    { "path": "../vite-plugin-pack" },
-    { "path": "../vite-plugin-rhi-debug" },
-    { "path": "../vite-plugin-shader" }
+    {
+      "path": "../platform"
+    },
+    {
+      "path": "../app"
+    },
+    {
+      "path": "../pack"
+    },
+    {
+      "path": "../audio"
+    },
+    {
+      "path": "../fbx"
+    },
+    {
+      "path": "../font"
+    },
+    {
+      "path": "../geometry"
+    },
+    {
+      "path": "../gltf"
+    },
+    {
+      "path": "../assets-runtime"
+    },
+    {
+      "path": "../mesh-io"
+    },
+    {
+      "path": "../image"
+    },
+    {
+      "path": "../physics"
+    },
+    {
+      "path": "../ecs"
+    },
+    {
+      "path": "../render"
+    },
+    {
+      "path": "../render-kernel"
+    },
+    {
+      "path": "../scene"
+    },
+    {
+      "path": "../modeling"
+    },
+    {
+      "path": "../codec"
+    },
+    {
+      "path": "../tool-runtime"
+    },
+    {
+      "path": "../shader-compiler"
+    },
+    {
+      "path": "../types"
+    },
+    {
+      "path": "../ui-blitz"
+    },
+    {
+      "path": "../vfx-compiler"
+    },
+    {
+      "path": "../vite-plugin-pack"
+    },
+    {
+      "path": "../vite-plugin-shader"
+    }
   ]
 }

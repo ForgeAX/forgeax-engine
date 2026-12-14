@@ -19,6 +19,7 @@ export const DIRECT_OUTPUT_UNIFORM_FLOATS = 4;
 export const DIRECT_OUTPUT_FLAG_DISPLAY_P3 = 1;
 export const DIRECT_OUTPUT_FLAG_DITHER = 2;
 export const DIRECT_OUTPUT_FLAG_PREMULTIPLIED_ALPHA = 4;
+export const DIRECT_OUTPUT_FLAG_HONOR_MATERIAL_TONE_MAPPED = 8;
 
 // Primary wavelengths in nm (UE PostProcessTonemap.cpp:724-731).
 export const FRINGE_SCALE_RED = 0.007 * (611.3 - 464.3);
@@ -567,6 +568,7 @@ export interface DirectOutputUniformInput {
   readonly outputColorSpace?: 'srgb' | 'display-p3' | undefined;
   readonly outputDither?: boolean | undefined;
   readonly premultipliedAlpha?: boolean | undefined;
+  readonly honorMaterialToneMapped?: boolean | undefined;
 }
 
 export interface DirectOutputViewControl {
@@ -642,7 +644,8 @@ export function packDirectOutputUniform(
   const flags =
     (input.outputColorSpace === 'display-p3' ? DIRECT_OUTPUT_FLAG_DISPLAY_P3 : 0) |
     (input.outputDither === true ? DIRECT_OUTPUT_FLAG_DITHER : 0) |
-    (input.premultipliedAlpha === true ? DIRECT_OUTPUT_FLAG_PREMULTIPLIED_ALPHA : 0);
+    (input.premultipliedAlpha === true ? DIRECT_OUTPUT_FLAG_PREMULTIPLIED_ALPHA : 0) |
+    (input.honorMaterialToneMapped === true ? DIRECT_OUTPUT_FLAG_HONOR_MATERIAL_TONE_MAPPED : 0);
   out[offset] = (input.tonemapCode | 0) + 1;
   out[offset + 1] = input.encodeSrgb ? 1 : 0;
   out[offset + 2] = resolvePositiveWhitePoint(input.whitePoint, 4.0);

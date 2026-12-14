@@ -11,6 +11,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
     },
+    "./poly": {
+      "types": "./dist/poly/index.d.ts",
+      "import": "./dist/poly/index.mjs"
+    },
     "./brep": {
       "types": "./dist/brep/index.d.ts",
       "import": "./dist/brep/index.mjs"
@@ -68,7 +72,7 @@
       },
       "bench": {
         "enabled": false,
-        "reason": "tier budgets are absolute, not a relative baseline: the perf-tiers unit test gates each case (reports/perf-tiers.md)"
+        "reason": "tier budgets are absolute, not a relative baseline: the perf-tiers unit test gates each case (baselines/perf-tiers.md)"
       },
       "gate": {
         "enabled": true,
@@ -89,7 +93,6 @@
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@types/node": "^20.14.0"
   }

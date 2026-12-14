@@ -1,14 +1,14 @@
-import type { Buffer, MappedBuffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
-import { textureReadbackLayout } from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { isCompressedFormat, mipDimension, ok, type Result } from '@forgeax/engine-types';
 import { debugFailure, type RhiDebugError, type RhiDebugErrorFor } from '../errors';
+import { textureReadbackLayout } from '../internal/texture-copy-layout';
 import {
   readbackSingleTextureSlice,
   readbackTexturePixelsBatch,
   type TextureReadbackBatchRequest,
 } from '../readback';
 import { isDepth32FloatCopySource, readbackDepthTexture } from '../readback-depth';
-import type { CreateShaderModuleFn } from '../recorder';
 import { projectTextureExtent } from '../texel-layout';
 import type { ResourceTable, ResourceTableEntry } from './resources';
 import {
@@ -27,14 +27,12 @@ export interface BufferReadbackRange {
 
 export interface TextureReadbackSubresource {
   readonly mipLevel?: number;
-  /** Array layer, or the depth slice of a `3d` texture (the copy origin z). */
   readonly arrayLayer?: number;
   readonly aspect?: GPUTextureAspect;
 }
 
 export type ReplayReadbackRequest = BufferReadbackRange | TextureReadbackSubresource;
 
-/** Public readback selector: a buffer byte range or one texture subresource. */
 export interface TextureSubresource {
   readonly mipLevel: number;
   readonly arrayLayer: number;
@@ -63,19 +61,17 @@ export interface ReplayReadbackResult {
 type ReplayReadbackPayload = Omit<ReplayReadbackResult, 'provenance'>;
 
 type TextureCopyReader = (
-  source: Texture,
+  source: GPUTexture,
   copy: Parameters<typeof copyTextureBytes>[3],
 ) => Promise<Result<Uint8Array, RhiDebugError>>;
 
-/** Read one post-work state; compatible texture copies share the existing staging owner. */
 export async function readReplayResources(
-  device: RhiDevice,
+  device: GPUDevice,
   table: ResourceTable,
   requests: readonly {
     readonly resourceId: string;
     readonly subresource?: ReadbackSubresource | undefined;
   }[],
-  createShaderModule: CreateShaderModuleFn,
 ): Promise<readonly Result<ReplayReadbackResult, RhiDebugError>[]> {
   const copies: TextureReadbackBatchRequest[] = [];
   const completions: ((result: Result<Uint8Array, RhiDebugError>) => void)[] = [];
@@ -102,8 +98,6 @@ export async function readReplayResources(
       });
       completions.push(resolve);
     });
-  // Copyable texture plans enqueue synchronously before their first await.
-  // Buffer/depth fallbacks retain their existing independent readback paths.
   const pending = Promise.all(
     requests.map(async (request) => {
       try {
@@ -112,7 +106,6 @@ export async function readReplayResources(
           table,
           request.resourceId,
           request.subresource,
-          createShaderModule,
           copy,
         );
       } catch (cause) {
@@ -144,16 +137,16 @@ export async function readReplayResources(
 }
 
 export async function readReplayResource(
-  device: RhiDevice,
+  device: GPUDevice,
   table: ResourceTable,
   resourceId: string,
   subresource: ReplayReadbackRequest | undefined,
-  createShaderModule: CreateShaderModuleFn,
   copyReader?: TextureCopyReader,
 ): Promise<Result<ReplayReadbackResult, RhiDebugError>> {
   const entry = table.get(resourceId);
-  if (entry === undefined)
+  if (entry === undefined) {
     return readbackFailure(`resource ${resourceId} is not present in the current generation`);
+  }
   let result: Result<ReplayReadbackPayload, RhiDebugError>;
   if (entry.resource.kind === 'texture-view') {
     const sourceId = stringField(entry.descriptor, 'sourceHandleId');
@@ -163,23 +156,9 @@ export async function readReplayResource(
     }
     const sourceSubresource = resolveTextureViewSubresource(entry, source, subresource);
     if (!sourceSubresource.ok) return sourceSubresource;
-    result = await readTexture(
-      device,
-      source,
-      resourceId,
-      sourceSubresource.value,
-      createShaderModule,
-      copyReader,
-    );
+    result = await readTexture(device, source, resourceId, sourceSubresource.value, copyReader);
   } else if (entry.resource.kind === 'texture') {
-    result = await readTexture(
-      device,
-      entry,
-      resourceId,
-      subresource,
-      createShaderModule,
-      copyReader,
-    );
+    result = await readTexture(device, entry, resourceId, subresource, copyReader);
   } else if (entry.resource.kind === 'buffer') {
     result = await readBuffer(device, entry, resourceId, subresource);
   } else {
@@ -196,7 +175,6 @@ export async function readReplayResource(
   });
 }
 
-/** Copyable z extent: array layers, or the mip's depth slices for a `3d` texture. */
 function textureLayerExtent(depthOrArrayLayers: number, dimension: string, mip: number): number {
   return dimension === '3d' ? mipDimension(depthOrArrayLayers, mip) : depthOrArrayLayers;
 }
@@ -209,8 +187,9 @@ function resolveTextureViewSubresource(
   if (isBufferRange(requested)) return ok(requested);
   const sourceDescriptor = recordField(source.descriptor, 'desc');
   const sourceSize = projectTextureExtent(sourceDescriptor?.size);
-  if (sourceSize === undefined)
+  if (sourceSize === undefined) {
     return readbackFailure('the source texture descriptor has invalid dimensions');
+  }
   const sourceMipCount = numberField(sourceDescriptor, 'mipLevelCount') ?? 1;
   const viewDescriptor = recordField(view.descriptor, 'desc');
   const baseMipLevel = numberField(viewDescriptor, 'baseMipLevel') ?? 0;
@@ -222,7 +201,6 @@ function resolveTextureViewSubresource(
   const localMipLevel = requested?.mipLevel ?? 0;
   const localArrayLayer = requested?.arrayLayer ?? 0;
   if ((stringField(sourceDescriptor, 'dimension') ?? '2d') === '3d') {
-    // A 3d view spans every depth slice; the request names the slice directly.
     const mipLevel = baseMipLevel + localMipLevel;
     if (
       !validIndex(localMipLevel, mipLevelCount) ||
@@ -261,33 +239,34 @@ function resolveTextureViewSubresource(
 }
 
 async function readBuffer(
-  device: RhiDevice,
+  device: GPUDevice,
   entry: ResourceTableEntry,
   resourceId: string,
   subresource: ReplayReadbackRequest | undefined,
 ): Promise<Result<ReplayReadbackPayload, RhiDebugError>> {
   const size = numberField(recordField(entry.descriptor, 'desc'), 'size');
-  if (size === undefined || !Number.isSafeInteger(size) || size < 0)
+  if (size === undefined || !Number.isSafeInteger(size) || size < 0) {
     return readbackFailure(`buffer ${resourceId} has no valid recorded size`);
-  // The recorder never promotes a mappable buffer, so one recorded without
-  // COPY_SRC (MAP_READ staging) cannot be a copy source; MAP_WRITE | COPY_SRC can.
+  }
   const usage = numberField(recordField(entry.descriptor, 'desc'), 'usage') ?? 0;
-  if ((usage & 0x3) !== 0 && (usage & 0x4) === 0)
+  if ((usage & 0x3) !== 0 && (usage & 0x4) === 0) {
     return readbackUnsupported(
       resourceId,
       'buffer',
       'a mappable staging buffer cannot be a copy source; read the buffer it was copied from',
     );
+  }
   const request = isBufferRange(subresource) ? subresource : undefined;
   const offset = request?.offset ?? 0;
   const requestedSize = request?.size ?? size - offset;
-  if (!validRange(offset, requestedSize, size))
+  if (!validRange(offset, requestedSize, size)) {
     return readbackFailure(
       `buffer range ${offset}:${requestedSize} escapes ${resourceId} (${size} bytes)`,
     );
+  }
   const bytes = await copyBufferBytes(
     device,
-    entry.resource.value as Buffer,
+    entry.resource.value as GPUBuffer,
     offset,
     requestedSize,
   );
@@ -296,11 +275,10 @@ async function readBuffer(
 }
 
 async function readTexture(
-  device: RhiDevice,
+  device: GPUDevice,
   entry: ResourceTableEntry,
   resourceId: string,
   subresource: ReplayReadbackRequest | undefined,
-  createShaderModule: CreateShaderModuleFn,
   copyReader?: TextureCopyReader,
 ): Promise<Result<ReplayReadbackPayload, RhiDebugError>> {
   const descriptor = recordField(entry.descriptor, 'desc');
@@ -353,7 +331,7 @@ async function readTexture(
       blockHeight: 1,
       bytesPerBlock,
     });
-    const bytes = await readCopy(device, entry.resource.value as Texture, byteLength, {
+    const bytes = await readCopy(device, entry.resource.value as GPUTexture, byteLength, {
       mipLevel,
       arrayLayer,
       aspect,
@@ -382,12 +360,11 @@ async function readTexture(
     }
     const bytes = await readbackDepthTexture(
       device,
-      entry.resource.value as Texture,
+      entry.resource.value as GPUTexture,
       width,
       height,
       mipLevel,
       arrayLayer,
-      createShaderModule,
       size.layerCount > 1 || stringField(descriptor, 'textureBindingViewDimension') === '2d-array',
       undefined,
       isDepth32FloatCopySource(format, numberField(descriptor, 'usage')),
@@ -412,53 +389,47 @@ function readbackUnsupported(
   });
 }
 
-/** Own the staging lifetime through encoding, submission, mapping and detached output. */
 async function copyBufferBytes(
-  device: RhiDevice,
-  source: Buffer,
+  device: GPUDevice,
+  source: GPUBuffer,
   sourceOffset: number,
   size: number,
 ): Promise<Result<Uint8Array, RhiDebugError>> {
   const alignedSourceOffset = sourceOffset - (sourceOffset % 4);
   const leadingBytes = sourceOffset - alignedSourceOffset;
   const copySize = align4(leadingBytes + size);
-  let staging: Buffer | undefined;
-  let mapped: MappedBuffer | undefined;
+  let staging: GPUBuffer | undefined;
+  let mapped = false;
   try {
-    const created = device.createBuffer({
+    staging = device.createBuffer({
       size: Math.max(4, copySize),
       usage: COPY_DST_MAP_READ,
     });
-    if (!created.ok)
-      return readbackFailure(`staging buffer creation failed: ${created.error.code}`);
-    staging = created.value;
-    const encoderResult = device.createCommandEncoder({});
-    if (!encoderResult.ok)
-      return readbackFailure(`readback encoder creation failed: ${encoderResult.error.code}`);
-    encoderResult.value.copyBufferToBuffer(source, alignedSourceOffset, staging, 0, copySize);
-    const finished = encoderResult.value.finish();
-    if (!finished.ok)
-      return readbackFailure(`readback encoder finish failed: ${finished.error.code}`);
-    const submitted = device.queue.submit([finished.value]);
-    if (!submitted.ok) return readbackFailure(`readback submit failed: ${submitted.error.code}`);
+    const encoder = device.createCommandEncoder({});
+    encoder.copyBufferToBuffer(source, alignedSourceOffset, staging, 0, copySize);
+    device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
-    const mappedResult = await staging.mapAsync(GPU_MAP_MODE_READ);
-    if (!mappedResult.ok) return readbackFailure(`readback map failed: ${mappedResult.error.code}`);
-    mapped = mappedResult.value;
-    const range = mapped.getMappedRange(0, copySize);
-    if (!range.ok) return readbackFailure(`readback mapped range failed: ${range.error.code}`);
-    return ok(new Uint8Array(range.value).slice(leadingBytes, leadingBytes + size));
+    await staging.mapAsync(GPU_MAP_MODE_READ);
+    mapped = true;
+    const range = staging.getMappedRange(0, Math.max(4, copySize));
+    return ok(new Uint8Array(range).slice(leadingBytes, leadingBytes + size));
   } catch (cause) {
     return readbackFailure(`buffer readback failed: ${messageOf(cause)}`);
   } finally {
-    if (mapped !== undefined) mapped.unmap();
-    if (staging !== undefined) device.destroyBuffer(staging);
+    if (mapped && staging !== undefined) {
+      try {
+        staging.unmap();
+      } catch {
+        // Ignore unmap errors on lost/destroyed buffers.
+      }
+    }
+    staging?.destroy();
   }
 }
 
 function copyTextureBytes(
-  device: RhiDevice,
-  source: Texture,
+  device: GPUDevice,
+  source: GPUTexture,
   _bufferSize: number,
   copy: {
     readonly mipLevel: number;

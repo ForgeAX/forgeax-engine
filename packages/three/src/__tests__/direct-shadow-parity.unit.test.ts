@@ -349,6 +349,7 @@ describe('direct shadow parity (layer mask, asymmetric frustum, bias, alphaTest 
 
     cache.beginFrameEpoch();
     mat.shadowSide = BackSide;
+    mat.needsUpdate = true;
     expect(cache.ensureMaterial(mat, false)?.customShadowShaderKey).toBe(
       'three-mat-shadow-cull-front',
     );
@@ -356,6 +357,7 @@ describe('direct shadow parity (layer mask, asymmetric frustum, bias, alphaTest 
 
     cache.beginFrameEpoch();
     mat.shadowSide = DoubleSide;
+    mat.needsUpdate = true;
     expect(cache.ensureMaterial(mat, false)?.customShadowShaderKey).toBe(
       'three-mat-shadow-cull-none',
     );
@@ -367,6 +369,7 @@ describe('direct shadow parity (layer mask, asymmetric frustum, bias, alphaTest 
 
     cache.beginFrameEpoch();
     mat.shadowSide = null;
+    mat.needsUpdate = true;
     expect(cache.ensureMaterial(mat, false)?.customShadowShaderKey).toBe(
       'three-mat-shadow-cull-front',
     );

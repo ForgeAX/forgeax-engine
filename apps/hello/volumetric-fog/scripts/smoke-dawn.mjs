@@ -72,7 +72,7 @@ const smokeCleanup = createSmokeCleanup();
 let primaryFailure;
 let cleanupErrors = [];
 try {
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  const { create, globals } = await import('upstream-webgpu');
   const originalGlobalDescriptors = new Map(
     Object.keys(globals).map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
   );
@@ -187,7 +187,7 @@ try {
   } = await import('@forgeax/engine-render');
 
   const { ChildOf, scenePlugin, Transform } = await import('@forgeax/engine-scene');
-  const { Skin, skinningPlugin } = await import('@forgeax/engine-skinning');
+  const { Skin, skinningPlugin } = await import('@forgeax/engine-geometry/skinning');
   const { animationPlugin } = await import('@forgeax/engine-animation');
   const { gltfDocToSceneAsset, meshIrToMeshAsset, parseGlb, toMaterialAsset } = await import(
     '@forgeax/engine-gltf'

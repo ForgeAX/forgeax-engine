@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { filletBox } from '../fillet';
+import { filletBox } from '../ops';
 import { quadrangulate } from '../quad';
 import { g1RowContinuity } from './quad-g1-metric-support';
 

@@ -4,7 +4,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { executionWorkerEntries } from '@forgeax/engine/devkit/plugin-build';
-import rhiDebug from '@forgeax/engine/vite-plugin-rhi-debug';
+import rhiDebug from '@forgeax/engine/rhi-debug/vite';
 import { forgeaxShader } from '@forgeax/engine/vite-plugin-shader';
 import { createServer } from 'vite';
 const root = fileURLToPath(new URL('..', import.meta.url));

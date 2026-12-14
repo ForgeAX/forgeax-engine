@@ -2,6 +2,7 @@ import { PhysicsWorldResource } from '@forgeax/engine/physics';
 import { Game3dPlayerInputOrder } from '../shared/system-order.ts';
 import { AdvanceAnimationPlayer } from "@forgeax/engine/animation";
 import { InputFrameStartScan } from "@forgeax/engine/input";
+import { AUDIO_ENGINE_RESOURCE_KEY } from "@forgeax/engine/audio";
 import { defineSystem } from "@forgeax/engine/ecs";
 import { AnimatedBy, AnimationPlayer, AnimationTargetId, bindAnimationTargets, defineAnimationMask, deriveAnimationTargetId } from '@forgeax/engine/animation';
 import {
@@ -13,27 +14,28 @@ import {
   type EntityHandle,
   type World,
 } from '@forgeax/engine/ecs';
-import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine/input';
+import { INPUT_SNAPSHOT_RESOURCE_KEY, installInputMap } from '@forgeax/engine/input';
 import { quat, vec3 } from '@forgeax/engine/math';
-import { CharacterController } from '@forgeax/engine/physics';
+import { CharacterController, CharacterMotor, stepCharacterMotor } from '@forgeax/engine/physics';
 import type { Plugin } from '@forgeax/engine/plugin';
 import { resetTransformInterpolation, Transform } from '@forgeax/engine/scene';
-import { cameraRelativeMove, facingYaw, INITIAL_CAMERA_PITCH } from '../shared/third-person.ts';
+import { cameraRelativeMove, facingYaw } from '@forgeax/engine/scene';
+import { INITIAL_CAMERA_PITCH } from '../shared/third-person.ts';
 import { resolveGameEntity, type GameScene } from '../shared/scene-refs.ts';
 import {
   CONVOY_WHEELS, PLAYER_JOINT_NAMES, PLAYER_RIG, PLAYER_TRANSFORM_SECONDS, PLAYER_WALK_SECONDS,
   PLAYER_WHEEL_RADIUS, playerTargetPath,
 } from '../shared/player-rig.ts';
 import {
-  PLAYER_STATE_CHANNEL, type Game3dPlayerService, type PlayerHudState, type PlayerInput,
+  PlayerHud, type Game3dPlayerService, type PlayerInput,
 } from '../shared/player-protocol.ts';
 import { installCheckpoint } from './checkpoint.ts';
-import { createPlayerInput } from './player-input.ts';
+import { createGroundSounds, installPlayerSounds, type PlayerSounds } from './player-sounds.ts';
+import { createPlayerInput, PLAYER_ACTIONS } from './player-input.ts';
 
 export const ThirdPersonRig = defineComponent(
   'Game3dThirdPersonRig',
   {
-    verticalVelocity: { type: 'f32', default: 0 },
     vehicleSpeed: { type: 'f32', default: 0 },
     yaw: { type: 'f32', default: 0 },
     pitch: { type: 'f32', default: INITIAL_CAMERA_PITCH },
@@ -47,10 +49,7 @@ type SceneHost = NonNullable<import('@forgeax/engine/app').GameHost>;
 
 interface PlayerConfig {
   readonly speed: number;
-  readonly jumpSpeed: number;
-  readonly gravity: number;
   readonly music: string;
-  readonly chime: string;
   readonly walk: string;
   readonly transform: string;
   readonly wheels: string;
@@ -63,18 +62,14 @@ const playerPlugin: Plugin.Object<PlayerConfig> = {
     const world = ctx.world;
     const host = ctx.gameHost;
     if (host === undefined) throw new Error('game-3d/player requires the App-owned GameHost');
-    const readDrawingBufferSize = host.drawingBufferSize?.bind(host);
     const player = resolveGameEntity(world, ctx.gameScene, 'player');
     await ctx.effect(async function* () {
       const sampleInput = createPlayerInput();
       let frameInput: PlayerInput = { horizontal: 0, vertical: 0, lookX: 0, lookY: 0, run: false };
-      const receive = (event: MessageEvent) => sampleInput.receive(event.data);
-      host.port?.addEventListener('message', receive);
-      host.port?.start();
-      yield () => {
-        host.port?.removeEventListener('message', receive);
-        sampleInput.reset();
-      };
+      yield installInputMap(world, PLAYER_ACTIONS);
+      const hud = host.port === undefined ? undefined : PlayerHud.publish(host.port);
+      yield () => hud?.dispose();
+      let checkpointStatus = '';
       const lease = world.components.register(ThirdPersonRig).unwrap();
       yield () => lease.dispose().unwrap();
       world
@@ -95,7 +90,7 @@ const playerPlugin: Plugin.Object<PlayerConfig> = {
         teleport: (position) => {
           const physics = world.getResource(PhysicsWorldResource);
           physics.teleport(player, vec3.create(position[0], position[1], position[2]));
-          world.set(player, ThirdPersonRig, { verticalVelocity: 0 }).unwrap();
+          world.set(player, CharacterMotor, { verticalVelocity: 0 }).unwrap();
           resetTransformInterpolation(world, player);
           for (const listener of teleportListeners) listener();
         },
@@ -112,12 +107,8 @@ const playerPlugin: Plugin.Object<PlayerConfig> = {
         before: [FixedUpdate, AdvanceAnimationPlayer],
         queries: [],
         fn: () => {
-          const size = readDrawingBufferSize?.();
           const dt = world.getResource(Time).delta;
-          frameInput = sampleInput.sample(
-            world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY),
-            size?.width ?? 0, size?.height ?? 0, dt,
-          );
+          frameInput = sampleInput.sample(world.getResource(INPUT_SNAPSHOT_RESOURCE_KEY), dt);
           // Visual playback consumes this frame's input even when no fixed
           // step runs. Physics alone consumes the fixed-step movement delta.
           if (sampleInput.takeTransform()) vehicle = !vehicle;
@@ -136,12 +127,15 @@ const playerPlugin: Plugin.Object<PlayerConfig> = {
       });
 world.addSystem(Update, systemToken1).unwrap();
       yield () => world.removeSystem(Update, systemToken1).unwrap();
-      // Engine -> UI: the HUD only receives a small rounded snapshot, and only when it changes.
+      // World -> UI: a small rounded snapshot; the channel posts it only when a field changes.
       // Speed comes from the displacement physics actually applied in the last fixed step,
       // so it is stable regardless of render frame rate and fixed-step count per frame.
-      const resumeCheckpoint = yield* installCheckpoint(world, host, playerService, config.music, config.chime);
+      const sounds = yield* installPlayerSounds(world, host);
+      const resumeCheckpoint = yield* installCheckpoint(
+        world, host, playerService, config.music, sounds?.confirm, hud,
+        (status) => { checkpointStatus = status; },
+      );
       const motion = { planarSpeed: 0 };
-      let lastHud = '';
       const systemToken2 = defineSystem({
         name: 'game-3d-player-hud',
         after: [FixedUpdate, systemToken1],
@@ -150,21 +144,18 @@ world.addSystem(Update, systemToken1).unwrap();
           resumeCheckpoint();
           const pos = world.get(player, Transform).unwrap().pos;
           const controller = world.get(player, CharacterController);
-          const state: PlayerHudState = {
+          hud?.set({
             height: Math.round((pos[1] ?? 0) * 10) / 10,
             speed: Math.round(motion.planarSpeed * 10) / 10,
             grounded: controller.ok ? controller.value.grounded : true,
             running: frameInput.run,
-          };
-          const key = JSON.stringify(state);
-          if (key === lastHud) return;
-          lastHud = key;
-          host.port?.postMessage({ channel: PLAYER_STATE_CHANNEL, state });
+            checkpoint: checkpointStatus,
+          });
         },
       });
 world.addSystem(Update, systemToken2).unwrap();
       yield () => world.removeSystem(Update, systemToken2).unwrap();
-      yield installMovement(world, player, config, playerService.readInput, sampleInput.takeJump, () => transformProgress, motion);
+      yield installMovement(world, player, config, playerService.readInput, sampleInput.takeJump, () => transformProgress, motion, sounds);
       const unregisterRead = host.gameProjection?.registerRead({
         id: 'game-3d.player',
         title: 'Third-person player state',
@@ -189,6 +180,9 @@ world.addSystem(Update, systemToken2).unwrap();
             controls: { horizontal: frameInput.horizontal, vertical: frameInput.vertical, run: frameInput.run },
             simulation: { fixedTick: world.getResource(FixedTime).tick },
             animation: { walkWeight: animation.weights[0] ?? 0, walkTime: animation.times[0] ?? 0 },
+            // Sources the Host is playing (music plus cue voices); null until the Host reports.
+            audioSources: world.hasResource(AUDIO_ENGINE_RESOURCE_KEY)
+              ? world.getResource(AUDIO_ENGINE_RESOURCE_KEY).getActiveSourceCount() : null,
           };
         },
       });
@@ -267,7 +261,9 @@ function installMovement(
   world: World, player: EntityHandle, config: PlayerConfig,
   readInput: () => PlayerInput, takeJump: () => boolean, readTransform: () => number,
   motion: { planarSpeed: number },
+  sounds: PlayerSounds | undefined,
 ): () => void {
+  const groundSounds = createGroundSounds(sounds);
   const systemToken3 = defineSystem({
       name: 'game-3d-player-movement',
       queries: [],
@@ -277,7 +273,6 @@ function installMovement(
         if (!physics.hasBody(player)) return;
         const dt = world.getResource(FixedTime).delta;
         const rig = world.get(player, ThirdPersonRig).unwrap();
-        const controller = world.get(player, CharacterController).unwrap();
         const { horizontal, vertical, run } = readInput();
         const jump = takeJump();
         const progress = readTransform();
@@ -289,22 +284,16 @@ function installMovement(
         if (progress === 1) {
           ({ move, vehicleSpeed, distance } = vehicleMotion(dt, speed, horizontal, vertical, rig));
         }
-        let verticalVelocity = rig.verticalVelocity;
-        if (controller.grounded && jump && progress === 0)
-          verticalVelocity = config.jumpSpeed;
-        verticalVelocity -= config.gravity * dt;
-        if (controller.grounded && verticalVelocity < 0) verticalVelocity = -config.gravity * dt;
-        const applied = physics.moveAndSlide(
-          player,
-          vec3.create(
-            move.x * distance,
-            verticalVelocity * dt,
-            move.z * distance,
-          ),
-        );
+        const applied = stepCharacterMotor(world, physics, player, {
+          velocityX: move.x * distance / dt,
+          velocityZ: move.z * distance / dt,
+          jump: jump && progress === 0,
+        }, dt);
         motion.planarSpeed = planarSpeed(applied, dt);
-        if (world.get(player, CharacterController).unwrap().grounded && verticalVelocity < 0)
-          verticalVelocity = 0;
+        groundSounds(
+          world.get(player, CharacterController).unwrap().grounded,
+          world.get(player, CharacterMotor).unwrap().verticalVelocity > 0,
+        );
         if (move.length > 0.001) {
           const rotation = quat.eulerY(facingYaw(move.x, move.z));
           world
@@ -315,7 +304,7 @@ function installMovement(
         }
         world
           .set(player, ThirdPersonRig, {
-            verticalVelocity, vehicleSpeed,
+            vehicleSpeed,
             ...(move.length > 0.001 ? { facingX: move.x, facingZ: move.z } : {}),
           })
           .unwrap();

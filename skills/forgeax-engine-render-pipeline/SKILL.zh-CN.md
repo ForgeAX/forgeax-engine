@@ -55,7 +55,7 @@ producer history 共用 persistent outputs 和 submit/abort 边界：writer 前�
 
 shallow rigid capture 消费 Physics 已接受 native primitive snapshot 与 held MeshAsset 字段；prior pose 复用 submission owner，f32 上传前共用 grid-relative origin。步末 fraction 1 与 solver substep 无关。在 WaterSystem 当前 ComputeLocation 表面高度、identity rotation 用 Physics native OBB query 选择完整 component。完整 Y size 必须为创作 rigidMeshCollisions.overlapThicknessCells × 实际 X cell size，无隐式厚度；向 Physics 传完整边长，仅其转换一次 half extent。保持 raw-empty-only held mesh bounds fallback 和显式 component-bounds identity；native geometry 被过滤不能触发 fallback。field scalar 取已接受 transform 最小轴 scale，坐标用完整 inverse。
 
-v2 visual FFT child 复用 World OceanPatch feature，但 noise revision/scratch/visualNormal 与 residual history 分开。完整 child pass roster 提交后，仅 parent generation、child revision、noise revision、size、device 全匹配才能在 held/paused/collision-pending 帧保留 target allocation。新 revision/device 丢资源，不能把 neutral visual texture 标 current。暂停中 child revision 变仍在 held clock 执行 visual producer，匹配 completion 后才 current。见[v2 生命周期](../../packages/render/src/water/advanced-feature.ts)。
+v2 visual FFT child 复用 World OceanPatch feature，但 noise revision/scratch/visualNormal 与 residual history 分开。完整 child pass roster 提交后，仅 parent generation、child revision、noise revision、size、device 全匹配才能在 held/paused/collision-pending 帧保留 target allocation。新 revision/device 丢资源，不能把 neutral visual texture 标 current。暂停中 child revision 变仍在 held clock 执行 visual producer，匹配 completion 后才 current。见v2 生命周期。
 
 WaterInfo input wire v6 携 detached GPU WaterMesh、已接受 WaveSet readiness、source loader 精确 owner-qualified availability，Body 独立。Prepared Water 仅等待 pending dependency；failed/missing/incompatible 明确。metadata 不能代替反射 shader 的真实 WaterInfo target/descriptor；producer/receiver 拒旧版本。shared builtin roster 注册，publication 选择 Feature 可选 source adapter、保留 publisher lifetime；WaterInfo adapter 发 v6 DTO，不发 renderer frame。本地 capture 保精确资产版本和 renderer view/device/graph facts，plan 先 resolve 捕获 revision。共享 fluid impulse noise residency 消费已验证 captured TextureAsset 和 owner scope，不能把释放的 extraction snapshot 经 live exact-version 重解析。
 
@@ -160,7 +160,6 @@ Camera.transparency:TRANSPARENCY_WEIGHTED_BLENDED 对符合 draw 用 oit-accumul
 | 改 pass topology | RenderPipeline.build |
 | Feature 写 scene color/depth | createRenderFeatureTarget+staging.addGraphicsPass |
 | compute 产 vertex/index/indirect | staging.addComputePass/addGraphicsPass，共 prepared refs |
-| RHI 后端/能力 | [RHI](../forgeax-engine-rhi/SKILL.zh-CN.md) |
 | 帧捕获/重放 | [RHI Debug](../forgeax-engine-rhi-debug/SKILL.zh-CN.md) |
 
 pending readback ticket 保留 format/mip extent/layer/device generation。resize 仍可读匹配 accepted image；无物理匹配时 observe 返回 render-target-operation-failed、不做非法 copy，换尺寸要新 ticket。已提交 copy 保原 receipt。见[target/probe 生命周期](../../packages/render/README.md#target-and-probe-lifecycle-index)。
@@ -488,7 +487,7 @@ prepare 建 GPU program/binding/buffer ref；contribute 在 compute 和后续 gr
 - 缺 capability 结构化错误或明确 fallback，不能静默非法 compute。
 - 一 Renderer 消费一 source World，cache 归 Renderer；source epoch/full entity/device-target generation 保替换退役。
 
-prepared-compute VFX 见[VFX](../forgeax-engine-vfx/SKILL.zh-CN.md)，builder/error 见[RenderGraph](../../packages/render-graph/README.md)。
+prepared-compute VFX 见[VFX](../forgeax-engine-vfx/SKILL.zh-CN.md)，builder/error 见RenderGraph。
 
 ## Points/Lines 主 pass
 

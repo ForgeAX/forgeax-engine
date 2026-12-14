@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 
 it('WaterInfo material sampling keeps raw B while vertex mapping excludes invalid heights', async () => {
   const adapter = await navigator.gpu.requestAdapter();

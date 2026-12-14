@@ -1,10 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { loft } from '../loft';
-import { joinBranches } from '../query/stitch';
+import { loft, sweep } from '../build';
 import { intersectFaces } from '../ssi';
 import { makeFrame } from '../surfaces';
-import { sweep } from '../sweep';
 import type { Shape } from '../types';
+import { joinBranches } from './helpers/stitch';
 
 const sq = (h: number) =>
   [

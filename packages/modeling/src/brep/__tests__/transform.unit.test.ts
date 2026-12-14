@@ -1,10 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { interpolate } from '../../nurbs';
-import { loft } from '../loft';
+import { loft, sweep, transformShape } from '../build';
 import { measure } from '../measure';
-import { sweep } from '../sweep';
 import { tessellate } from '../tessellate';
-import { transformShape } from '../transform';
 import type { Shape, Surface } from '../types';
 import { validate } from '../validate';
 import {

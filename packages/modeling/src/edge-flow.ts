@@ -14,7 +14,7 @@ import type { EditMesh } from './mesh';
 import { SparseGroups } from './mesh-topology';
 import { curveCurvature, domain } from './nurbs';
 import type { Issue } from './report';
-import type { FeatureLine } from './surface-quality';
+import type { FeatureLine } from './surface-analysis';
 
 /**
  * Edge-flow check: whether the mesh's edges follow the feature

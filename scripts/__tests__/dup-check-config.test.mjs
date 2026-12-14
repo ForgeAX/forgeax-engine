@@ -52,7 +52,7 @@ test('nested duplication config still scans repository source paths', async (t) 
 test('nested duplication config excludes WASM payloads and archived evidence', async (t) => {
   const root = await fixture(t, {
     'packages/sample/current.ts': source,
-    'packages/wgpu-wasm/pkg/generated.ts': source,
+    'packages/render-wasm/pkg/generated.ts': source,
     // Archived measurements live outside the repository source scan roots.
     'archived-evidence/previous-run/historical.ts': source,
   });

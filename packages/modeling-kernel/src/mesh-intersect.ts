@@ -2,7 +2,7 @@ import type { RustEditMesh } from './edit-mesh';
 import { invokeModelingRpcRaw, prependU32, prependU64 } from './protocol';
 import { err, KernelError, type KernelResult, ok } from './result';
 
-// ---- Wire Constants (matched with packages/modeling-kernel-wasm/src/mesh_intersect.rs) ----
+// ---- Wire Constants (matched with packages/modeling-kernel/rust/crates/kernel-wasm/src/mesh_intersect.rs) ----
 
 const FLAG_HAS_ONLY = 1 << 0;
 

@@ -30,7 +30,6 @@ import {
   type RecorderAttachment,
   replayDeviceRequest,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { Transform } from '@forgeax/engine-scene';
 import { createBuiltinMaterialAsset } from '@forgeax/engine-shader';
 import {
@@ -40,11 +39,12 @@ import {
   type Result,
 } from '@forgeax/engine-types';
 import { ParticleEffectPlayer } from '@forgeax/engine-vfx';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import type { ParticleCodeModuleSet } from '@forgeax/engine-vfx-compiler';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
 import { expect, onTestFailed, onTestFinished } from 'vitest';
 import { completeReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';
 import {
   constructRuntimeRendererHost,

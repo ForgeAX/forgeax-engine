@@ -73,6 +73,7 @@ export type {
   PointerSample,
   PointerType,
   VirtualAxisSample,
+  VirtualControls,
   VirtualJoystickConfig,
   XrControllerInputSample,
   XrHandInputSample,

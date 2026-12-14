@@ -3,11 +3,11 @@ import { describe, expect, it } from 'vitest';
 import type { ModelingError } from '../../errors';
 import { box, cone, cylinder, extrude, revolve, sphere, torus } from '../build';
 import { measure } from '../measure';
-import { countOps } from '../ops';
 import { wrapPeriod } from '../surfaces';
 import { tessellate } from '../tessellate';
 import type { Shape } from '../types';
 import { validate } from '../validate';
+import { countOps } from './helpers/brep-test-wrappers';
 
 type Mutable<T> = { -readonly [K in keyof T]: Mutable<T[K]> };
 type Pt = [number, number];

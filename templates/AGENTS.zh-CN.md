@@ -14,7 +14,7 @@
 - **引擎能力与默认行为**：[引擎概览](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)
 - **导入路径与签名**：[API 索引](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI 命令与参数**：`pnpm exec forgeax help --tree --json` 或 `pnpm exec forgeax help <command> --json`
-- **专题技能**（按需打开）：`forgeax-engine-app`（循环/输入）、`forgeax-engine-ecs` / `forgeax-engine-state`、`forgeax-engine-render-pipeline`（相机/光照/天空/后处理）、`forgeax-engine-material` / `forgeax-engine-shader`、`forgeax-engine-modeling`、`forgeax-engine-physics`、`forgeax-engine-ui`、`forgeax-engine-vfx`、`forgeax-engine-water`、`forgeax-engine-audio`、`forgeax-engine-assets`、`forgeax-engine-cli`。
+- **专题技能**（按需打开）：`forgeax-engine-app`（循环/输入）、`forgeax-engine-ecs`、`forgeax-engine-render-pipeline`（相机/光照/天空/后处理）、`forgeax-engine-material` / `forgeax-engine-shader`、`forgeax-engine-modeling`、`forgeax-engine-physics`、`forgeax-engine-ui`、`forgeax-engine-vfx`、`forgeax-engine-water`、`forgeax-engine-audio`、`forgeax-engine-assets`、`forgeax-engine-cli`。
 
 ## 引擎契约
 

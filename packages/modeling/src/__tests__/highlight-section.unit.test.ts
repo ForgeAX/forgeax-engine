@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
-import { type HighlightOptions, highlightLines } from '../highlight-lines';
 import { curveCurvature, curvePoint, interpolateGrid, type NurbsSurface } from '../nurbs';
-import { checkSurfaceQuality } from '../surface-quality';
+import { checkSurfaceQuality, type HighlightOptions, highlightLines } from '../surface-analysis';
 
 /** Exact rational quarter-cylinder patch, parameterized along x and around the arc. */
 function quarterCylinder(x0: number, x1: number, radius: number): NurbsSurface {

@@ -3,10 +3,10 @@ import {
   type EngineWorkspaceAsset,
   type EngineWorkspaceRuntime,
   projectEngineWorkspaceAssets,
-} from '@forgeax/engine-app';
-import { DdcEntryStore, ddcOutputDigest, withDdcLock } from '@forgeax/engine-ddc';
+} from '@forgeax/engine-app/workspace';
+import { previewThumbnailInput, THUMBNAIL_PREVIEW } from '@forgeax/engine-devkit/preview';
 import { decodeCatalogWire } from '@forgeax/engine-pack';
-import { previewThumbnailInput, THUMBNAIL_PREVIEW } from '@forgeax/engine-preview';
+import { DdcEntryStore, ddcOutputDigest, withDdcLock } from '@forgeax/engine-pack/ddc';
 import { defineTool, toolJsonSchema } from '@forgeax/engine-tool-runtime';
 import type { CatalogEntry } from '@forgeax/engine-types';
 import { sha256 } from '@forgeax/engine-types';

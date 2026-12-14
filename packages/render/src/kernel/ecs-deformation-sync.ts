@@ -122,6 +122,10 @@ function escapes(published: ArrayLike<number>, bounds: ArrayLike<number>): boole
  */
 export class EcsDeformationSync {
   private readonly active = new Map<EntityHandle, DeformedRecord>();
+
+  get activeCount(): number {
+    return this.active.size + this.rejected.size;
+  }
   private readonly rejected = new Map<EntityHandle, RejectedRecord>();
   private readonly seenThisFrame = new Set<EntityHandle>();
   private readonly changed = new Set<EntityHandle>();

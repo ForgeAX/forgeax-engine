@@ -29,9 +29,61 @@ export interface ReplaySkipPlan {
 
 type PassBegin = Extract<RhiCallEvent, { kind: 'beginRenderPass' | 'beginComputePass' }>;
 
-export function passLabel(tape: Tape, beginEventIndex: number): string | null {
+const GENERIC_PASS_LABELS = new Set(['kernel-compute-pass', 'kernel-raster-pass']);
+
+function pipelineLabelFromTape(tape: Tape, pipelineHandleId: string): string | null {
+  for (const res of tape.bootstrap) {
+    if (res.handleId !== pipelineHandleId) continue;
+    const desc =
+      typeof res.create.desc === 'object' && res.create.desc !== null
+        ? (res.create.desc as { readonly label?: unknown })
+        : undefined;
+    if (typeof desc?.label === 'string' && desc.label.length > 0) return desc.label;
+  }
+  for (const ev of tape.events) {
+    if (
+      (ev.kind === 'createRenderPipeline' || ev.kind === 'createComputePipeline') &&
+      ev.handleId === pipelineHandleId &&
+      typeof ev.desc?.label === 'string' &&
+      ev.desc.label.length > 0
+    ) {
+      return ev.desc.label;
+    }
+  }
+  return null;
+}
+
+function firstPipelineLabelInPass(
+  tape: Tape,
+  beginEventIndex: number,
+  index: TapeIndex | undefined,
+): string | null {
+  if (index === undefined) return null;
+  const pass = index.passes.find((entry) => entry.beginEventIndex === beginEventIndex);
+  if (pass === undefined) return null;
+  const end = pass.endEventIndex ?? tape.events.length - 1;
+  const begin = tape.events[beginEventIndex] as PassBegin | undefined;
+  const passHandleId = begin?.passHandleId;
+  if (passHandleId === undefined) return null;
+  for (let i = beginEventIndex + 1; i <= end; i++) {
+    const ev = tape.events[i];
+    if (
+      ev === undefined ||
+      (ev.kind !== 'setPipeline' && ev.kind !== 'setComputePipeline') ||
+      ev.passHandleId !== passHandleId
+    )
+      continue;
+    const label = pipelineLabelFromTape(tape, ev.pipelineHandleId);
+    if (label !== null) return label;
+  }
+  return null;
+}
+
+export function passLabel(tape: Tape, beginEventIndex: number, index?: TapeIndex): string | null {
   const event = tape.events[beginEventIndex] as PassBegin | undefined;
-  return event?.desc?.label ?? null;
+  const raw = event?.desc?.label ?? null;
+  if (raw !== null && raw.length > 0 && !GENERIC_PASS_LABELS.has(raw)) return raw;
+  return firstPipelineLabelInPass(tape, beginEventIndex, index) ?? raw;
 }
 
 /**
@@ -54,7 +106,7 @@ export function planReplaySkip(
   const events = new Set<number>();
   const passIndices: number[] = [];
   for (const pass of closed) {
-    const name = passLabel(tape, pass.beginEventIndex);
+    const name = passLabel(tape, pass.beginEventIndex, index);
     const byLabel = label.value !== undefined && name !== null && label.value.test(name);
     if (!byLabel && !wanted.has(pass.passIndex)) continue;
     passIndices.push(pass.passIndex);

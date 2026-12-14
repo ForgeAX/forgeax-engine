@@ -1,7 +1,6 @@
-import type { Texture } from '@forgeax/engine-rhi';
-import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
+import { attachGpuDeviceRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
 import { readbackTexturePixels } from '../readback';
-import * as webgpu from '../webgpu-adapter/index';
+import { requestRealGpuAdapter } from './helpers/real-gpu-device';
 
 const FORMATS = ['rgba16float', 'r32uint', 'r32uint', 'r32uint', 'r32uint', 'rgba32uint'] as const;
 const SOURCE = `
@@ -30,43 +29,42 @@ struct Output {
 
 /** Six attachments exercise the aligned 48-byte/sample layout and exact last-target reads. */
 export async function verifyUint4Readback() {
-  const recorder = attachRecorder(webgpu).unwrap();
-  const adapter = (await recorder.backend.rhi.requestAdapter()).unwrap();
-  if ((adapter.limits.maxColorAttachmentBytesPerSample ?? 32) < 48) {
-    (await recorder.dispose()).unwrap();
+  const adapter = await requestRealGpuAdapter();
+  const maxBytes = (
+    adapter.limits as { readonly maxColorAttachmentBytesPerSample?: number } | undefined
+  )?.maxColorAttachmentBytesPerSample;
+  if (typeof maxBytes === 'number' && maxBytes < 48) {
     return { status: 'unavailable' as const, reason: 'maxColorAttachmentBytesPerSample < 48' };
   }
   const request = { requiredLimits: { maxColorAttachmentBytesPerSample: 48 } };
-  const device = (await adapter.requestDevice(request)).unwrap();
-  const textures: Texture[] = [];
+  const device = await adapter.requestDevice(request);
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
+  const textures: GPUTexture[] = [];
+  let fresh: GPUDevice | undefined;
   try {
-    const shader = (await recorder.backend.createShaderModule(device, { code: SOURCE })).unwrap();
+    const shader = device.createShaderModule({ code: SOURCE });
     for (const format of FORMATS)
       textures.push(
-        device
-          .createTexture({
-            label: `six-target-${format}`,
-            size: { width: 4, height: 2 },
-            format,
-            usage: 0x11,
-          })
-          .unwrap(),
+        device.createTexture({
+          label: `six-target-${format}`,
+          size: { width: 4, height: 2 },
+          format,
+          usage: 0x11,
+        }),
       );
-    const views = textures.map((texture) => device.createTextureView(texture, {}).unwrap());
-    const pipeline = device
-      .createRenderPipeline({
-        layout: 'auto',
-        vertex: { module: shader, entryPoint: 'vs', buffers: [] },
-        fragment: {
-          module: shader,
-          entryPoint: 'fs',
-          targets: FORMATS.map((format) => ({ format })),
-        },
-      })
-      .unwrap();
+    const views = textures.map((texture) => texture.createView({}));
+    const pipeline = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: shader, entryPoint: 'vs', buffers: [] },
+      fragment: {
+        module: shader,
+        entryPoint: 'fs',
+        targets: FORMATS.map((format) => ({ format })),
+      },
+    });
     const pending = recorder.captureFrame();
     (await recorder.frameBoundary()).unwrap();
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const encoder = device.createCommandEncoder({});
     const pass = encoder.beginRenderPass({
       colorAttachments: views.map((view) => ({
         view,
@@ -80,7 +78,7 @@ export async function verifyUint4Readback() {
     pass.setScissorRect(2, 0, 2, 1);
     pass.draw(3, 1, 0, 1);
     pass.end();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
     (await recorder.frameBoundary()).unwrap();
     const captured = (await pending).unwrap();
@@ -92,32 +90,26 @@ export async function verifyUint4Readback() {
     const resource = model.works[0]?.attachments?.colorViewHandleIds[5];
     if (resource === undefined || model.works.length !== 2)
       throw new Error('missing six-target work');
-    const fresh = (
-      await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice(request)
-    ).unwrap();
-    {
-      const opened = await openReplay(tape, {
-        device: fresh,
-        createShaderModule: webgpu.createShaderModule,
-      });
-      const replay = opened.unwrap();
-      try {
-        const before = (await replay.readResourceAtWork(resource, 0)).unwrap();
-        const after = (await replay.readResourceAtWork(resource, 1)).unwrap();
-        return {
-          status: 'available' as const,
-          captured,
-          live,
-          before,
-          after,
-          workCount: model.works.length,
-        };
-      } finally {
-        (await replay.dispose()).unwrap();
-      }
+    fresh = await (await requestRealGpuAdapter()).requestDevice(request);
+    const replay = (await openReplay(tape, fresh)).unwrap();
+    try {
+      const before = (await replay.readResourceAtWork(resource, 0)).unwrap();
+      const after = (await replay.readResourceAtWork(resource, 1)).unwrap();
+      return {
+        status: 'available' as const,
+        captured,
+        live,
+        before,
+        after,
+        workCount: model.works.length,
+      };
+    } finally {
+      (await replay.dispose()).unwrap();
     }
   } finally {
-    for (const texture of textures) device.destroyTexture(texture).unwrap();
+    for (const texture of textures) texture.destroy();
     (await recorder.dispose()).unwrap();
+    fresh?.destroy();
+    device.destroy();
   }
 }

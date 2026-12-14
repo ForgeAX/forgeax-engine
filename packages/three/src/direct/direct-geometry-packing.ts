@@ -17,6 +17,21 @@ import {
 } from 'three/src/Three.Core.js';
 
 import type { DirectMeshRefToken } from './direct-asset-cache-gc';
+import {
+  type CompressedFiveStreamResult,
+  type CompressThreeGeometryOptions,
+  extractLinearRgbaColors,
+  packGeometryFiveStreamsCompressed,
+  resolveNativeQuantizedVertexFormat,
+} from './direct-geometry-compressed';
+
+export {
+  type CompressedFiveStreamResult,
+  type CompressThreeGeometryOptions,
+  extractLinearRgbaColors,
+  packGeometryFiveStreamsCompressed,
+  resolveNativeQuantizedVertexFormat,
+};
 
 export type ThreeAttribute = BufferAttribute | InterleavedBufferAttribute;
 
@@ -42,6 +57,15 @@ export interface DirectMeshEntry {
   stagingSplitVertices?: Float32Array | undefined;
   splitStreamCount?: number | undefined;
   sharedAttrs?: readonly unknown[] | undefined;
+  geoAttrSigId?: number | undefined;
+}
+
+export function computeMeshSub0TriCount(record: DirectMeshEntry['record']): number {
+  const sub0 = record.submeshes[0];
+  const indexCount = sub0 !== undefined ? sub0.indexCount : record.indexCount;
+  const triVerts =
+    indexCount > 0 ? indexCount : sub0 !== undefined ? sub0.vertexCount : record.vertexCount;
+  return (triVerts / 3) | 0;
 }
 
 export interface PackedGeometryVerticesResult {
@@ -51,6 +75,7 @@ export interface PackedGeometryVerticesResult {
   readonly boundsMax: [number, number, number];
   readonly splitVertexData?: Float32Array;
   readonly vertexStreams?: readonly KernelMeshVertexStreamDesc[];
+  readonly vertexLayoutId?: number | undefined;
 }
 
 function encodeVertexColorAlphaW(alpha: number): number {
@@ -119,13 +144,19 @@ export function resolveInPlaceVertexUpdatePayload(
   return packed.vertices;
 }
 
-export function splitMeshInputFields(
-  packed: PackedGeometryVerticesResult,
-): Pick<KernelStandardMeshInput, 'splitVertexData' | 'vertexStreams'> | undefined {
+export function splitMeshInputFields(packed: PackedGeometryVerticesResult):
+  | (Pick<KernelStandardMeshInput, 'splitVertexData' | 'vertexStreams'> & {
+      readonly vertexLayoutId?: number;
+    })
+  | undefined {
   if (packed.splitVertexData === undefined || packed.vertexStreams === undefined) {
     return undefined;
   }
-  return { splitVertexData: packed.splitVertexData, vertexStreams: packed.vertexStreams };
+  return {
+    splitVertexData: packed.splitVertexData,
+    vertexStreams: packed.vertexStreams,
+    ...(packed.vertexLayoutId === undefined ? {} : { vertexLayoutId: packed.vertexLayoutId }),
+  };
 }
 
 export interface DirectMorphMeshState {
@@ -1713,6 +1744,7 @@ export function packGeometryVertices(
   uvChannel = 0,
   allowSplitStreams = true,
   reuseSplitBuffer?: Float32Array,
+  allowCompressedStreams = false,
 ): PackedGeometryVerticesResult {
   const pos = geometry.getAttribute('position') as ThreeAttribute | undefined;
   const stride = skinned ? 20 : 12;
@@ -1773,6 +1805,24 @@ export function packGeometryVertices(
       skinIdx,
       skinWgt,
     );
+  if (
+    allowCompressedStreams &&
+    allowSplitStreams &&
+    primitiveTopology === 'triangle-list' &&
+    !isDynamicGeometryForSplitStreams(geometry) &&
+    packed.vertexCount > 0
+  ) {
+    const compressed = packGeometryFiveStreamsCompressed(geometry, skinned, {
+      uvChannel,
+      preserveQuantizedStreams: true,
+    });
+    return {
+      ...packed,
+      splitVertexData: compressed.float32View,
+      vertexStreams: compressed.vertexStreams,
+      vertexLayoutId: compressed.vertexLayoutId,
+    };
+  }
   return finalizePackedGeometry(packed, emitSplit, triCol, reuseSplitBuffer);
 }
 

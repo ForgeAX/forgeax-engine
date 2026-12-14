@@ -38,10 +38,7 @@ export function sharedShaderInputFingerprint(root, engineEntries) {
     })) {
       // This edge resolves the VFX manifest and reads WGSL, never its runtime.
       // Other compiler consumers of VFX retain their executable dependencies.
-      if (
-        name === '@forgeax/engine-vite-plugin-shader' &&
-        dependency === '@forgeax/engine-vfx-render'
-      )
+      if (name === '@forgeax/engine-vite-plugin-shader' && dependency === '@forgeax/engine-vfx')
         continue;
       if (packages.has(dependency) || version.startsWith('workspace:')) visit(dependency);
     }
@@ -71,19 +68,19 @@ export function sharedShaderInputFingerprint(root, engineEntries) {
     JSON.stringify({
       bytes: hashFiles(root, [
         ...packageInputs,
-        // Naga's compiler binary is owned by wgpu-wasm. Runtime codec payloads
+        // Naga's compiler binary is owned by render-wasm. Runtime codec payloads
         // can differ between producer and consumer without changing shaders.
         // wasm-pack emits .gitignore, docs and declarations which Actions
         // intentionally omits from archives or which do not execute. Bind the
         // actual compiler binary/glue and module mode, not packaging metadata.
-        ...walkFiles(join(root, 'packages/wgpu-wasm/pkg')).filter(
+        ...walkFiles(join(root, 'packages/render-wasm/pkg')).filter(
           (path) =>
             /\.(?:[cm]?js|wasm)$/.test(path) ||
-            path === join(root, 'packages/wgpu-wasm/pkg/package.json'),
+            path === join(root, 'packages/render-wasm/pkg/package.json'),
         ),
         ...shaderSources,
-        join(root, 'packages/vfx-render/package.json'),
-        ...walkFiles(join(root, 'packages/vfx-render/src/shaders')),
+        join(root, 'packages/vfx/package.json'),
+        ...walkFiles(join(root, 'packages/vfx/src/shaders')),
         join(root, 'package.json'),
         join(root, 'pnpm-lock.yaml'),
         join(root, 'scripts/build-shared-inputs.mjs'),

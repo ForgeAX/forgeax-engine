@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
-import type { EngineWorkspaceProvider } from '@forgeax/engine-app';
-import { createBackendHost } from '@forgeax/engine-host/backend';
+import type { EngineWorkspaceProvider } from '@forgeax/engine-app/workspace';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
 import { describe, expect, it } from 'vitest';
 import { WORKSPACE_MODELING_OPERATIONS } from '../workspace-modeling-tools.js';
 import { devKitWorkspacePlugin } from '../workspace-plugin.js';

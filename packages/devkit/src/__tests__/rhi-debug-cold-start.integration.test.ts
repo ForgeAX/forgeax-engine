@@ -1,5 +1,4 @@
 import { encodeTape, tapeDigest, type V7Tape } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { ok } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -8,6 +7,7 @@ import {
   runRhiDebugOperation,
 } from '../index.js';
 import type { RhiDebugOperationContext } from '../rhi-debug/operations';
+import { createStubReplayDevice } from './helpers/stub-gpu-device';
 
 const emptyTape: V7Tape = {
   header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
@@ -31,12 +31,8 @@ const computeTape: V7Tape = {
   blobs: [],
 };
 
-async function nullReplayBackend() {
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) throw new Error(adapter.error.hint);
-  const device = await adapter.value.requestDevice();
-  if (!device.ok) throw new Error(device.error.hint);
-  return ok({ device: device.value, createShaderModule, release: () => {} });
+async function stubReplayBackend() {
+  return ok({ device: createStubReplayDevice([]), release: () => {} });
 }
 
 function artifactContext(bytes: Uint8Array): RhiDebugOperationContext {
@@ -68,6 +64,7 @@ describe('DevKit RHI debug cold start', () => {
       'rhi.inspect',
       'rhi.read',
       'rhi.timing',
+      'rhi.diff',
     ]);
     const context = {
       captureFrame: async () => ok({ ...artifact, bytes: encoded.value }),
@@ -137,7 +134,7 @@ describe('DevKit RHI debug cold start', () => {
     if (!capabilityBytes.ok) return;
     const capabilityContext: RhiDebugOperationContext = {
       ...artifactContext(capabilityBytes.value),
-      createReplayBackend: nullReplayBackend,
+      createReplayBackend: stubReplayBackend,
     };
     const capability = await runRhiDebugOperation(
       'rhi.inspect',
@@ -160,7 +157,7 @@ describe('DevKit RHI debug cold start', () => {
     if (!encoded.ok) return;
     const readbackContext: RhiDebugOperationContext = {
       ...artifactContext(encoded.value),
-      createReplayBackend: nullReplayBackend,
+      createReplayBackend: stubReplayBackend,
     };
     const readback = await runRhiDebugOperation(
       'rhi.inspect',
@@ -177,5 +174,36 @@ describe('DevKit RHI debug cold start', () => {
     );
     expect(readback.ok).toBe(false);
     if (!readback.ok) expect(readback.error.code).toBe('readback-unsupported');
+  });
+
+  it('rejects Ray Query tape replay when FORGEAX_RHI_REPLAY_PROVIDER=dawn explicitly forces Dawn', async () => {
+    const rayQueryTape: V7Tape = {
+      header: { formatVersion: 7, rhiCaps: {}, eventCount: 1, blobCount: 0 },
+      bootstrap: [],
+      events: [
+        {
+          kind: 'createBlas',
+          handleId: 'blas:1',
+          desc: { geometries: [] },
+        },
+      ],
+      blobs: [],
+    };
+    const previous = process.env.FORGEAX_RHI_REPLAY_PROVIDER;
+    process.env.FORGEAX_RHI_REPLAY_PROVIDER = 'dawn';
+    try {
+      const cli = createCliRhiDebugOperationContext();
+      const backend = await cli.createReplayBackend?.(rayQueryTape);
+      expect(backend).toMatchObject({
+        ok: false,
+        error: {
+          code: 'replay-backend-unavailable',
+          hint: expect.stringContaining('Dawn has no acceleration structures'),
+        },
+      });
+    } finally {
+      if (previous === undefined) delete process.env.FORGEAX_RHI_REPLAY_PROVIDER;
+      else process.env.FORGEAX_RHI_REPLAY_PROVIDER = previous;
+    }
   });
 });

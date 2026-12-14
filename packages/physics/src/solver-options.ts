@@ -8,6 +8,18 @@ export interface PhysicsOptions {
   readonly asyncResultsInterpolation?: boolean;
   /** Permit Rapier native step timing leases; the native profiler is enabled only while a lease exists. Defaults to false. */
   readonly profileNativeStepTimings?: boolean;
+  /** FXP1 batching policy: 'fxp1' (default O(1) batched FFI) or 'fine-grained' (L4 per-item FFI ablation). */
+  readonly batchMode?: 'fxp1' | 'fine-grained';
+  /** Force single-thread deterministic solver execution order. Defaults to false. */
+  readonly deterministic?: boolean;
+  /** Native SIMD width selection ('auto' | 'scalar' | 'simd4' | 'simd8') for L1/L2 ablation. */
+  readonly simdMode?: 'auto' | 'scalar' | 'simd4' | 'simd8';
+  /** Enable 4-wide SIMD soft-body constraint quads in native backend. Defaults to true. */
+  readonly softSimdQuads?: boolean;
+  /** Bounded Rayon worker thread count (0 = platform default, 1 = single-thread, 2/4/8 = L3 scaling). */
+  readonly parallelThreads?: number;
+  /** Minimum awake dynamic body threshold before waking Rayon threads. Defaults to 96. */
+  readonly parallelBodyThreshold?: number;
 }
 
 function validateBooleanOption(

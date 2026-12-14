@@ -3,6 +3,7 @@ import motionBlur from './motion-blur.wgsl?raw';
 import motionBlurCompute from './motion-blur-compute.wgsl?raw';
 import temporal from './scene-temporal.wgsl?raw';
 import reconstruction from './scene-velocity-reconstruction.wgsl?raw';
+import { skinDualQuaternionWgsl } from './skin-dual-quaternion';
 
 export const SCENE_VELOCITY_WITH_DEPTH_OVERRIDE = '64009';
 
@@ -104,6 +105,12 @@ struct SceneVelocityDrawParams {
   flags : vec4<f32>,
   // x: isOrtho (0 or 1), y: invViewportW (0 => centered fallback), z: invViewportH, w: alphaCutoff
   projInfo : vec4<f32>,
+  // UV 2x2 matrix columns matching kernelWgslTransformUv: (m0, m1, m2, m3)
+  uvXform0 : vec4<f32>,
+  // x: uvOffset.x, y: uvOffset.y, z: surfaceMipBias, w: baseColorAlpha
+  uvXform1 : vec4<f32>,
+  // x: flipY (1 or 0), y: hasAlphaTex (1 or 0), z: alphaChannel (0..3), w: reserved
+  maskFlags : vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u_vel : SceneVelocityDrawParams;
@@ -276,16 +283,26 @@ fn vs_scene_velocity(in : VelocitySkinnedVsIn) -> VelocityVsOut {
   let hasWeights = wSum > 1e-6;
   let w = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), in.weights / max(wSum, 1e-6), hasWeights);
   let localPos = vec4<f32>(in.position, 1.0);
-  let currSkinned =
+  var currSkinned =
     (u_curr_joints[j0] * localPos) * w.x +
     (u_curr_joints[j1] * localPos) * w.y +
     (u_curr_joints[j2] * localPos) * w.z +
     (u_curr_joints[j3] * localPos) * w.w;
-  let prevSkinned =
+${skinDualQuaternionWgsl(
+  ['u_curr_joints[j0]', 'u_curr_joints[j1]', 'u_curr_joints[j2]', 'u_curr_joints[j3]'],
+  'w',
+  (matrix) => `currSkinned = ${matrix} * localPos;`,
+)}
+  var prevSkinned =
     (u_prev_joints[j0] * localPos) * w.x +
     (u_prev_joints[j1] * localPos) * w.y +
     (u_prev_joints[j2] * localPos) * w.z +
     (u_prev_joints[j3] * localPos) * w.w;
+${skinDualQuaternionWgsl(
+  ['u_prev_joints[j0]', 'u_prev_joints[j1]', 'u_prev_joints[j2]', 'u_prev_joints[j3]'],
+  'w',
+  (matrix) => `prevSkinned = ${matrix} * localPos;`,
+)}
   let currWorld = u_vel.currModel * select(localPos, vec4<f32>(currSkinned.xyz, 1.0), hasWeights);
   let prevWorld = u_vel.prevModel * select(localPos, vec4<f32>(prevSkinned.xyz, 1.0), hasWeights);
   let currentClip = u_vel.currViewProj * currWorld;
@@ -306,13 +323,14 @@ export const SCENE_VELOCITY_SKINNED_WGSL = buildSkinnedSceneVelocityWgsl(false);
 /** WebGL2-compatible skinned scene velocity writer using dual 128-joint uniform palettes (`currJoints` & `prevJoints`, single-varying `clipDelta`). */
 export const SCENE_VELOCITY_SKINNED_UNIFORM_WGSL = buildSkinnedSceneVelocityWgsl(true);
 
-/** Alpha-masked scene velocity writer with UV cutout discard and single-varying `clipDelta`. */
+/** Alpha-masked scene velocity writer with forward-opaque parity UV cutout discard and single-varying `clipDelta`. */
 export const SCENE_VELOCITY_MASKED_WGSL = [
   SCENE_VELOCITY_TEMPORAL_BODY,
   SCENE_VELOCITY_DRAW_COMMON_WGSL,
   /* wgsl */ `
-@group(0) @binding(1) var u_alpha_tex : texture_2d<f32>;
+@group(0) @binding(1) var u_albedo_tex : texture_2d<f32>;
 @group(0) @binding(2) var u_alpha_sampler : sampler;
+@group(0) @binding(3) var u_alpha_tex : texture_2d<f32>;
 
 struct VelocityMaskedVsIn {
   @location(0) position : vec3<f32>,
@@ -324,6 +342,30 @@ struct VelocityMaskedVsOut {
   @location(0) clipDelta : vec4<f32>,
   @location(1) uv : vec2<f32>,
 };
+
+fn sceneVelocityTransformUv(uv : vec2<f32>) -> vec2<f32> {
+  return vec2<f32>(
+    u_vel.uvXform0.x * uv.x + u_vel.uvXform0.z * uv.y + u_vel.uvXform1.x,
+    u_vel.uvXform0.y * uv.x + u_vel.uvXform0.w * uv.y + u_vel.uvXform1.y,
+  );
+}
+
+fn sceneVelocityEvalMaskedAlpha(uv : vec2<f32>) -> f32 {
+  let matUv = sceneVelocityTransformUv(uv);
+  let flipY = u_vel.maskFlags.x > 0.5;
+  let sampleUv = select(matUv, vec2<f32>(matUv.x, 1.0 - matUv.y), flipY);
+  let mipBias = clamp(u_vel.uvXform1.z, -16.0, 15.99);
+  let tex = textureSampleBias(u_albedo_tex, u_alpha_sampler, sampleUv, mipBias);
+  let indTex = textureSampleBias(u_alpha_tex, u_alpha_sampler, sampleUv, mipBias);
+  let alphaCh = u32(u_vel.maskFlags.z + 0.5) & 3u;
+  let indAlpha = select(
+    select(indTex.r, indTex.g, alphaCh == 1u),
+    select(indTex.b, indTex.a, alphaCh == 3u),
+    alphaCh >= 2u,
+  );
+  let effTexA = select(tex.a, tex.a * indAlpha, u_vel.maskFlags.y > 0.5);
+  return clamp(effTexA * u_vel.uvXform1.w, 0.0, 1.0);
+}
 
 @vertex
 fn vs_scene_velocity_masked(in : VelocityMaskedVsIn) -> VelocityMaskedVsOut {
@@ -340,16 +382,16 @@ fn vs_scene_velocity_masked(in : VelocityMaskedVsIn) -> VelocityMaskedVsOut {
 
 @fragment
 fn fs_scene_depth_masked(in : VelocityMaskedVsOut) {
-  let alpha = textureSample(u_alpha_tex, u_alpha_sampler, in.uv).a;
-  if (u_vel.projInfo.w > 0.0 && alpha < u_vel.projInfo.w) {
+  let alpha = sceneVelocityEvalMaskedAlpha(in.uv);
+  if (u_vel.projInfo.w > 0.0 && alpha <= u_vel.projInfo.w) {
     discard;
   }
 }
 
 @fragment
 fn fs_scene_velocity_masked(in : VelocityMaskedVsOut) -> @location(0) vec2<u32> {
-  let alpha = textureSample(u_alpha_tex, u_alpha_sampler, in.uv).a;
-  if (u_vel.projInfo.w > 0.0 && alpha < u_vel.projInfo.w) {
+  let alpha = sceneVelocityEvalMaskedAlpha(in.uv);
+  if (u_vel.projInfo.w > 0.0 && alpha <= u_vel.projInfo.w) {
     discard;
   }
   let currClip = sceneVelocityCurrentClip(in.position);
@@ -366,8 +408,8 @@ fn fs_scene_velocity_masked(in : VelocityMaskedVsOut) -> @location(0) vec2<u32> 
 
 @fragment
 fn fs_scene_coverage_masked(in : VelocityMaskedVsOut) -> @location(0) vec4<f32> {
-  let alpha = textureSample(u_alpha_tex, u_alpha_sampler, in.uv).a;
-  if (u_vel.projInfo.w > 0.0 && alpha < u_vel.projInfo.w) {
+  let alpha = sceneVelocityEvalMaskedAlpha(in.uv);
+  if (u_vel.projInfo.w > 0.0 && alpha <= u_vel.projInfo.w) {
     discard;
   }
   return sceneVelocityTemporalFromDelta(in.position, in.clipDelta);
@@ -375,8 +417,8 @@ fn fs_scene_coverage_masked(in : VelocityMaskedVsOut) -> @location(0) vec4<f32> 
 
 @fragment
 fn fs_temporal_depth_masked(in : VelocityMaskedVsOut) -> @location(0) vec4<f32> {
-  let alpha = textureSample(u_alpha_tex, u_alpha_sampler, in.uv).a;
-  if (u_vel.projInfo.w > 0.0 && alpha < u_vel.projInfo.w) {
+  let alpha = sceneVelocityEvalMaskedAlpha(in.uv);
+  if (u_vel.projInfo.w > 0.0 && alpha <= u_vel.projInfo.w) {
     discard;
   }
   return sceneVelocityTemporalFromDelta(in.position, in.clipDelta);

@@ -6,7 +6,7 @@
 // Release, content-keyed so a bundle is uploaded once per unique source state
 // and fetched deterministically.
 //
-// Like @forgeax/engine-wgpu-wasm and @forgeax/engine-codec (and unlike the old
+// Like @forgeax/engine-render-wasm and @forgeax/engine-codec (and unlike the old
 // lone-.wasm scheme), the fbx pkg/ carries TWO files that emcc emits together —
 // the .wasm binary plus its self-loading .mjs glue (MODULARIZE + EXPORT_ES6).
 // src/wasm.ts imports the .mjs glue at runtime, so a fetch that grabs only the

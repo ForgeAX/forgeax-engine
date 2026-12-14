@@ -1,9 +1,9 @@
 import type { Result } from '@forgeax/engine-types';
-import { booleanSolids } from '../../src/brep/boolean';
+import { booleanSolids } from '../../src/brep/ops';
 import { cylinder } from '../../src/brep/build';
-import { loft } from '../../src/brep/loft';
-import { type ProfileSegment, revolveProfile } from '../../src/brep/revolve-profile';
-import { sweep } from '../../src/brep/sweep';
+import { loft } from '../../src/brep/build';
+import { type ProfileSegment, revolveProfile } from '../../src/brep/build';
+import { sweep } from '../../src/brep/build';
 import type { Frame, Shape } from '../../src/brep/types';
 import type { P2, P3 } from '../../src/brep/vec';
 import { cos, sin } from '../../src/dmath';

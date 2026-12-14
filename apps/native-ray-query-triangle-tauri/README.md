@@ -1,9 +1,9 @@
 # Native Ray Query triangle Tauri spike
 
-This app is the thin desktop consumer of `packages/rhi-wgpu-native`. It creates a WebView control
+This app is the thin desktop consumer of `packages/render-kernel/rust/crates/wgpu-ray-query`. It creates a WebView control
 window and a separate native viewport window. The viewport is rendered by a Rust-owned wgpu device
 using Metal on macOS, DX12 on Windows or Vulkan on Linux; it never uses `navigator.gpu`, an HTML canvas, or
-`wgpu-wasm`.
+`render-wasm`.
 
 ## Commands
 

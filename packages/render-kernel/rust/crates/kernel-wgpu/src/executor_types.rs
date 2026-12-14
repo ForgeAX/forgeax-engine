@@ -186,6 +186,8 @@ pub(crate) struct NativeMesh {
     pub(crate) vb: wgpu::Buffer,
     pub(crate) ib: Option<wgpu::Buffer>,
     pub(crate) vertex_count: u32,
+    /// Byte offset of `@location(0)` position within `vb` (0 for interleaved and Stream-0 planar).
+    pub(crate) vertex_pos_offset: u64,
     /// Stride in bytes between consecutive vertex positions in `vb` (Stream 0 stride when split-stream).
     pub(crate) vertex_stride: u64,
     /// Original total vertex bytes per vertex across all streams (`vb_bytes / vertex_count`).
@@ -644,7 +646,7 @@ pub(super) fn stream_uses_swapchain(phys_cmds: &[u32]) -> bool {
                     }
                 }
             }
-            PHYS_RASTER_NATIVE_UI if word_len == 3 => {
+            PHYS_RASTER_NATIVE_UI if word_len == 3 || word_len == 4 => {
                 if phys_cmds[cursor + 1] == SURFACE_SWAPCHAIN_HANDLE {
                     return true;
                 }

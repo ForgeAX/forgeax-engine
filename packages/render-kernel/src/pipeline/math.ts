@@ -8,7 +8,27 @@ export function kernelMat4Perspective(
   near: number,
   far: number,
   out: Float32Array,
+): Float32Array;
+export function kernelMat4Perspective(
+  out: Float32Array,
+  fovYRad: number,
+  aspect: number,
+  near: number,
+  far: number,
+): Float32Array;
+export function kernelMat4Perspective(
+  a0: number | Float32Array,
+  a1: number,
+  a2: number,
+  a3: number,
+  a4: number | Float32Array,
 ): Float32Array {
+  const outFirst = typeof a0 !== 'number';
+  const fovYRad = outFirst ? a1 : a0;
+  const aspect = outFirst ? a2 : a1;
+  const near = outFirst ? a3 : a2;
+  const far = outFirst ? (a4 as number) : a3;
+  const out = outFirst ? a0 : (a4 as Float32Array);
   const f = 1.0 / Math.tan(fovYRad * 0.5);
   const nf = 1.0 / (far - near);
   out.fill(0, 0, 16);
@@ -169,7 +189,24 @@ export function kernelMat4LookAt(
   target: readonly [number, number, number],
   up: readonly [number, number, number],
   out: Float32Array,
+): Float32Array;
+export function kernelMat4LookAt(
+  out: Float32Array,
+  eye: readonly [number, number, number],
+  target: readonly [number, number, number],
+  up: readonly [number, number, number],
+): Float32Array;
+export function kernelMat4LookAt(
+  a0: readonly [number, number, number] | Float32Array,
+  a1: readonly [number, number, number],
+  a2: readonly [number, number, number],
+  a3: readonly [number, number, number] | Float32Array,
 ): Float32Array {
+  const outFirst = a0 instanceof Float32Array && a0.length >= 16;
+  const eye = (outFirst ? a1 : a0) as readonly [number, number, number];
+  const target = (outFirst ? a2 : a1) as readonly [number, number, number];
+  const up = (outFirst ? a3 : a2) as readonly [number, number, number];
+  const out = (outFirst ? a0 : a3) as Float32Array;
   let zx = eye[0] - target[0];
   let zy = eye[1] - target[1];
   let zz = eye[2] - target[2];
@@ -228,11 +265,32 @@ function writeViewBasis(
 }
 
 /** Column-major 4x4 matrix multiply (`out = a * b`). */
+function isAllZeroMat4(m: ArrayLike<number>): boolean {
+  for (let i = 0; i < 16; i++) {
+    if ((m[i] ?? 0) !== 0) return false;
+  }
+  return true;
+}
+
 export function kernelMat4Multiply(
   a: ArrayLike<number>,
   b: ArrayLike<number>,
   out: Float32Array,
+): Float32Array;
+export function kernelMat4Multiply(
+  out: Float32Array,
+  a: ArrayLike<number>,
+  b: ArrayLike<number>,
+): Float32Array;
+export function kernelMat4Multiply(
+  m0: ArrayLike<number> | Float32Array,
+  m1: ArrayLike<number>,
+  m2: ArrayLike<number> | Float32Array,
 ): Float32Array {
+  const outFirst = m0 instanceof Float32Array && isAllZeroMat4(m0) && !isAllZeroMat4(m2);
+  const a = outFirst ? m1 : m0;
+  const b = outFirst ? m2 : m1;
+  const out = (outFirst ? m0 : m2) as Float32Array;
   for (let c = 0; c < 4; c++) {
     const b0 = b[c * 4] as number;
     const b1 = b[c * 4 + 1] as number;

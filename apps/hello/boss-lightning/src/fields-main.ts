@@ -1,10 +1,10 @@
-import { createBrowserPlatform } from '@forgeax/engine/platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine/platform/browser';
 import { configureRuntimeAssetCatalog, createRuntimeAssetImportTransport, runtimeBinding } from '@forgeax/apps-shared/asset-runtime-config';
 import { createApp, type CreateAppOptions } from '@forgeax/engine-app';
 import { createApp as createBrowserApp } from '@forgeax/engine-app/browser';
 import { scenePlugin } from '@forgeax/engine-scene';
 import { ParticleEffectPlayer } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { FIELD_DT, fieldCamera, populateFieldScene } from './field-scene.ts';
 

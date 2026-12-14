@@ -6,7 +6,7 @@ import {
   audioContribution,
   audioPlugin,
 } from '@forgeax/engine/audio';
-import { webAudioPlugin } from '@forgeax/engine/audio-webaudio';
+import { webAudioPlugin } from '@forgeax/engine/audio/webaudio';
 import { createWorldContext, World } from '@forgeax/engine/ecs';
 import { scenePlugin } from '@forgeax/engine/scene';
 import { CheckList, defineFeature } from '../../lab/feature';

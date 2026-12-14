@@ -1,5 +1,5 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { rustFxemDirectedHausdorff } from '@forgeax/modeling-kernel';
+import { rustFxemDirectedHausdorff } from '@forgeax/modeling-kernel/poly';
 import type { ModelingError } from './errors';
 import { decodeSnapshot, encodeSnapshot } from './fxem';
 import {

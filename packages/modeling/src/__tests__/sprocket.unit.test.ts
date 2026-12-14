@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
 import { recipes } from '../recipes';
-import { arcSegments, chainClosure, chainDrive, chainPlacements } from '../recipes/sprocket';
+import { arcSegments, chainClosure, chainDrive, chainPlacements } from '../recipes/gear';
 import { corners, expectClean } from './recipe-contract';
 
 type SprocketDims = {

@@ -44,12 +44,18 @@ describe('w7 type-level - 5 component schemas yield exact data shapes via ShapeO
   it('MeshRenderer data shape carries materials, lighting, culling and pipeline preparation', () => {
     type Data = ShapeOf<SchemaOf<typeof MeshRenderer>>;
     expectTypeOf<keyof Data>().toEqualTypeOf<
-      'materials' | 'lightingChannels' | 'preparePipelines' | 'renderLayers' | 'frustumCulled'
+      | 'materials'
+      | 'lightingChannels'
+      | 'tint'
+      | 'preparePipelines'
+      | 'renderLayers'
+      | 'frustumCulled'
     >();
     expectTypeOf<Data['materials']>().toEqualTypeOf<readonly AssetHandle<'material'>[]>();
     expectTypeOf<Data['lightingChannels']>().toEqualTypeOf<number>();
     expectTypeOf<Data['renderLayers']>().toEqualTypeOf<number>();
     expectTypeOf<Data['frustumCulled']>().toEqualTypeOf<boolean>();
+    expectTypeOf<Data['tint']>().toEqualTypeOf<Float32Array>();
     expectTypeOf<Data['preparePipelines']>().toEqualTypeOf<boolean>();
   });
 
@@ -219,7 +225,12 @@ describe('w7 type-level - component name literal types are preserved', () => {
     // `switch (mat.shadingModel)` in the canonical dispatch site.
     expectTypeOf<typeof MeshRenderer.name>().toEqualTypeOf<'MeshRenderer'>();
     expectTypeOf<keyof SchemaOf<typeof MeshRenderer>>().toEqualTypeOf<
-      'materials' | 'lightingChannels' | 'preparePipelines' | 'renderLayers' | 'frustumCulled'
+      | 'materials'
+      | 'lightingChannels'
+      | 'tint'
+      | 'preparePipelines'
+      | 'renderLayers'
+      | 'frustumCulled'
     >();
   });
 

@@ -8,7 +8,7 @@ import {
   goldenCase,
   goldenReport,
   goldenTexels,
-} from '../tools/golden';
+} from './helpers/golden';
 
 /**
  * Golden bake harness (U40, R7 3.6 / BK9): bakes of analytic shapes measured in object

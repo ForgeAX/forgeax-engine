@@ -2,6 +2,7 @@
 //! Consumes the exact same `PHYS_*` resolved command stream produced by `kernel-core`.
 
 pub mod android_policy;
+pub mod env_pmrem;
 pub mod executor;
 pub mod hzb_occlusion;
 pub mod pass_timing;
@@ -228,6 +229,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
                     is_uint32_index: false,
                     topology: 0,
                     submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
                     label: Some("quad-tri".to_owned()),
                 },
                 vbytes,
@@ -609,6 +611,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     is_uint32_index: false,
                     topology: 0,
                     submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
                     label: Some("lit-quad".to_owned()),
                 },
                 vbytes,
@@ -1188,6 +1191,7 @@ fn cs_main() {
                     is_uint32_index: false,
                     topology: 0,
                     submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
                     label: Some("rt-tri".to_owned()),
                 },
                 vbytes,
@@ -1207,6 +1211,7 @@ fn cs_main() {
                     update_texture_id: None,
                     sample_count: 1,
                     label: Some("rt-red-tex".to_owned()),
+                    ..Default::default()
                 },
                 Some(vec![204, 0, 0, 255, 204, 0, 0, 255, 204, 0, 0, 255, 204, 0, 0, 255]),
             )
@@ -1542,6 +1547,7 @@ fn cs_main() {
                     is_uint32_index: false,
                     topology: 0,
                     submeshes: Vec::new(),
+            vertex_streams: Vec::new(),
                     label: Some("gi-wall".to_owned()),
                 },
                 verts.iter().flat_map(|f| f.to_le_bytes()).collect(),
@@ -1674,5 +1680,115 @@ fn cs_main() {
             shadowed[3] < 0.1 && shadowed[0] < 0.05,
             "expected secondary HWRT shadow ray to occlude GI bounce, got rgba={shadowed:?}"
         );
+    }
+
+    #[test]
+    fn surface_host_wgsl_with_tsl_eval_surface_validates_in_naga_and_msl() {
+        use wgpu::naga::front::wgsl as naga_wgsl;
+        use wgpu::naga::valid::{Capabilities, ValidationFlags, Validator};
+
+        let host = include_str!("../../../../../shader/src/surface-host.wgsl");
+        let hook = "const FORGEAX_SURFACE_EVAL_HOOK_SENTINEL: u32 = 0u;";
+        assert!(host.contains(hook), "surface-host.wgsl missing hook sentinel");
+
+        // Real WGSLNodeBuilder-lowered TSL surface snippet (`mix(uTint, texture(tex, uv), sin(time + uv.x))`).
+        let tsl_surface = r#"
+@binding( 1 ) @group( 1 ) var nodeUniform1 : texture_2d<f32>;
+
+struct objectStruct {
+    nodeUniform0 : vec3<f32>,
+    nodeUniform3 : f32,
+    nodeUniform4 : f32,
+    nodeUniform5 : f32,
+    nodeUniform8 : vec3<f32>,
+    nodeUniform9 : f32,
+};
+@binding( 0 ) @group( 1 )
+var<uniform> object : objectStruct;
+
+struct renderStruct {
+    nodeUniform2 : f32,
+};
+@binding( 0 ) @group( 0 )
+var<uniform> render : renderStruct;
+
+var<private> DiffuseColor : vec4<f32>;
+var<private> nodeVar0 : vec4<f32>;
+var<private> nodeVar1 : vec2<u32>;
+var<private> Metalness : f32;
+var<private> Roughness : f32;
+var<private> normalViewGeometry : vec3<f32>;
+var<private> EmissiveColor : vec3<f32>;
+
+fn tsl_clampWrapping_float( coord: f32 ) -> f32 { return clamp( coord, 0.0, 1.0 ); }
+fn tsl_coord_clampS_clampT_2d( coord : vec2f ) -> vec2f {
+    return vec2f( tsl_clampWrapping_float( coord.x ), tsl_clampWrapping_float( coord.y ) );
+}
+
+fn eval_surface(in_v: SurfaceVertexInput) -> SurfaceOutput {
+    let v_normalViewGeometry: vec3<f32> = in_v.world_normal;
+    let nodeVarying5: vec2<f32> = in_v.uv0;
+    nodeVar1 = textureDimensions( nodeUniform1, u32( 0 ) );
+    nodeVar0 = textureLoad( nodeUniform1, vec2<u32>( clamp( floor( tsl_coord_clampS_clampT_2d( nodeVarying5 ) * vec2<f32>( nodeVar1 ) ), vec2<f32>( 0 ), vec2<f32>( nodeVar1 - vec2<u32>( 1, 1 ) ) ) ), u32( 0 ) );
+    DiffuseColor = vec4<f32>( mix( object.nodeUniform0, nodeVar0.xyz, ( ( sin( ( render.nodeUniform2 + nodeVarying5.x ) ) * 0.5 ) + 0.5 ) ), 1.0 );
+    DiffuseColor.w = ( DiffuseColor.w * object.nodeUniform3 );
+    Metalness = object.nodeUniform4;
+    normalViewGeometry = normalize( v_normalViewGeometry );
+    let nodeConst0 = max( abs( dpdx( normalViewGeometry ) ), abs( - dpdy( normalViewGeometry ) ) );
+    Roughness = min( ( max( object.nodeUniform5, 0.045 ) + max( max( nodeConst0.x, nodeConst0.y ), nodeConst0.z ) ), 1.0 );
+    EmissiveColor = ( object.nodeUniform8 * vec3<f32>( object.nodeUniform9 ) );
+    var s = default_surface_output(in_v);
+    s.base_color = DiffuseColor.rgb;
+    s.alpha = DiffuseColor.a;
+    s.roughness = Roughness;
+    s.metalness = Metalness;
+    s.emissive = EmissiveColor;
+    s.normal_ws = normalize(normalViewGeometry);
+    return s;
+}
+"#;
+        let entry = r#"
+@fragment
+fn fs_main(
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv0: vec2<f32>,
+    @builtin(front_facing) front_facing: bool,
+) -> @location(0) vec4<f32> {
+    var in_v: SurfaceVertexInput;
+    in_v.world_pos = world_pos;
+    in_v.world_normal = world_normal;
+    in_v.world_tangent = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+    in_v.uv0 = uv0;
+    in_v.uv1 = uv0;
+    in_v.vertex_color = vec4<f32>(1.0);
+    in_v.front_facing = front_facing;
+    let surf = eval_surface(in_v);
+    if (surface_should_discard(surf)) {
+        discard;
+    }
+    return shade_surface_direct_ldr(surf, vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.4, 0.8, 0.3), vec3<f32>(1.0), vec3<f32>(0.15), 1.0);
+}
+"#;
+        let linked = format!("{}{}", host.replace(hook, tsl_surface), entry);
+        let module = naga_wgsl::parse_str(&linked).expect("WGSL parse must succeed");
+        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::all());
+        let info = validator
+            .validate(&module)
+            .expect("naga validation must succeed");
+        assert_eq!(module.entry_points.len(), 1);
+
+        #[cfg(target_os = "macos")]
+        {
+            use wgpu::naga::back::msl;
+            let (msl_src, _) = msl::write_string(
+                &module,
+                &info,
+                &msl::Options::default(),
+                &msl::PipelineOptions::default(),
+            )
+            .expect("Apple Metal MSL codegen must succeed");
+            assert!(msl_src.contains("fs_main"));
+        }
     }
 }

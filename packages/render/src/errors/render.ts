@@ -1,5 +1,5 @@
-import type { RhiError } from '@forgeax/engine-rhi';
 import type { AssetError } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import type { Antialias } from '../components/camera';
 import type { DeviceResourceKind, DeviceScopeReceipt } from '../device/resource-types';
 import type { SunCardinalityError } from '../environment/frame';

@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { create, globals } from '@forgeax/engine-dawn-node';
+import { create, globals } from 'upstream-webgpu';
 import {
   createMaterialPackCooker,
   compileShader,
@@ -15,7 +15,7 @@ import {
 const execFileAsync = promisify(execFile);
 const APP_ROOT = resolve(new URL('..', import.meta.url).pathname);
 const ROOT = resolve(APP_ROOT, '../../..');
-const WASM_PROVENANCE_PATH = resolve(ROOT, 'packages/wgpu-wasm/pkg/provenance.json');
+const WASM_PROVENANCE_PATH = resolve(ROOT, 'packages/render-wasm/pkg/provenance.json');
 const FRAME_TARGET = 60;
 const mode = process.argv[2];
 const channel = process.argv[3] ?? 'dawn';

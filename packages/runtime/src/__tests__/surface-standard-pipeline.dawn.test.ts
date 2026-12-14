@@ -14,9 +14,7 @@ import {
   type Renderer,
   type RenderFrameInput,
 } from '@forgeax/engine-render';
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import { attachRecorder, type RecorderAttachment } from '@forgeax/engine-rhi-debug';
-import * as captureWebgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import {
@@ -26,6 +24,8 @@ import {
 import { createServer, loadConfigFromFile } from 'vite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as captureWebgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createDevImportTransport } from '../dev-import-transport';
 import {
   constructRuntimeRendererHost,
@@ -49,6 +49,7 @@ import {
   SURFACE_PIXEL_EPSILON,
   SURFACE_WIDTH,
 } from './surface-standard-pipeline.runtime-fixture';
+import type { RhiDevice } from './test-rhi-types.fixture';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
 const EVIDENCE_SOURCE_SHA = execFileSync('git', ['rev-parse', 'HEAD'], {

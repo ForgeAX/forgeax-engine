@@ -31,7 +31,7 @@ export const AREAS = [
   { id: 'vfx', title: 'VFX', section: 'GPU, RHI and VFX' },
   { id: 'types-math', title: 'Types and math', section: 'Core and ECS' },
   { id: 'ecs', title: 'ECS World', section: 'Core and ECS' },
-  { id: 'state', title: 'State machine', section: 'Core and ECS' },
+  { id: 'state', title: 'Navigation and paths', section: 'Core and ECS' },
   { id: 'app-execution', title: 'App and execution tiers', section: 'App, input and plugins' },
   { id: 'input', title: 'Input', section: 'App, input and plugins' },
   { id: 'plugin-project', title: 'Plugin and Project', section: 'App, input and plugins' },

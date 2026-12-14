@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { createNativeCookCache } from '@forgeax/engine-ddc';
 import { ImporterRegistry } from '@forgeax/engine-import';
+import { createNativeCookCache } from '@forgeax/engine-pack/ddc';
 import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import { copyPackData } from '@forgeax/engine-pack/runtime';
 import {

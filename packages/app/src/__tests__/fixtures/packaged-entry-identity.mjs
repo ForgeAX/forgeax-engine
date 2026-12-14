@@ -1,17 +1,17 @@
 import assert from 'node:assert/strict';
-import { create, globals } from '@forgeax/engine-dawn-node';
 import { Camera } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
 import { publishShaderManifest } from '@forgeax/engine-vite-plugin-shader';
+import { create, globals } from 'upstream-webgpu';
 import { createApp } from '../../../dist/browser.mjs';
 import {
   AppError,
-  engineWorkspaceTargetToolsPlugin,
   FORGEAX_FRAME_SUBMITTED_EVENT,
   isAppError,
   resetBrowserFrameProgress,
 } from '../../../dist/index.mjs';
+import { engineWorkspaceTargetToolsPlugin } from '../../../dist/workspace-entry.mjs';
 
 if (process.argv[2] === 'errors') {
   const result = await createApp({ isConnected: false });

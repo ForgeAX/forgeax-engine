@@ -1,57 +1,52 @@
 import { createApp } from '@forgeax/engine/app/browser';
-import { defineSystem, Update, type World } from '@forgeax/engine/ecs';
-import { createBoxGeometry } from '@forgeax/engine/geometry';
-import { MeshFilter } from '@forgeax/engine/render';
-import { Transform } from '@forgeax/engine/scene';
-import {
-  addOnEnter,
-  defineState,
-  despawnOnExit,
-  getState,
-  inState,
-  setNextState,
-  setNextStateForce,
-} from '@forgeax/engine/state';
+import { createWorldScope, defineResource, defineSystem, Update } from '@forgeax/engine/ecs';
 
-export const LevelId = defineState('ExampleLevelId', ['main-menu', 'tutorial', 'street-a'] as const);
-export const GamePhase = defineState('ExampleGamePhase', ['loading', 'playing', 'paused'] as const);
+// A plain union describes game rules. The Level service owns the loaded scene.
+type Phase = 'loading' | 'playing' | 'paused';
+const Phase = defineResource<{ current: Phase }>('ExamplePhase');
+const Score = defineResource<{ value: number }>('ExampleScore');
 
-export async function runStateMachineExample(canvas: HTMLCanvasElement) {
+export async function runStateMachineExample(canvas: HTMLCanvasElement, sceneGuid: string) {
   const app = (await createApp(canvas)).unwrap();
-  const { world, assets } = app;
-  if (!assets) throw new Error('AssetRegistry unavailable');
-  const cube = assets.create(createBoxGeometry(1, 1, 1).unwrap()).unwrap();
+  const world = app.world;
+  const phase: { current: Phase } = { current: 'loading' };
+  world.insertResource(Phase, phase);
+  // One owner for what this run adds; closing it removes all of it in reverse order.
+  const run = createWorldScope(world);
+  run.insertResource(Score, { value: 0 }).unwrap();
+  run
+    .addSystem(
+      Update,
+      defineSystem({
+        name: 'example/gameplay',
+        queries: [],
+        runIf: (current) => current.getResource(Phase).current === 'playing',
+        fn() {},
+      }),
+    )
+    .unwrap();
+  app.start().unwrap();
+  const level = app.levels.create({ scene: sceneGuid }).unwrap();
+  (await level.request('active').unwrap().done).unwrap();
+  phase.current = 'playing';
 
-  function spawnTutorial(w: World): void {
-    const entity = w
-      .spawn(
-        { component: Transform, data: { pos: [0, 0, 0] } },
-        { component: MeshFilter, data: { assetHandle: cube } },
-      )
-      .unwrap();
-    despawnOnExit(w, entity, LevelId, 'tutorial');
-  }
-
-  const unsubscribeEnter = addOnEnter(LevelId, 'tutorial', (w) => {
-    spawnTutorial(w);
-  });
-
-  setNextState(world, LevelId, 'tutorial').unwrap();
-  setNextStateForce(world, LevelId, 'tutorial').unwrap();
-
-  const current = getState(world, LevelId);
-  if (current.ok) void current.value;
-
-  const gameplaySystem = defineSystem({
-    name: 'example/state-gated-gameplay',
-    queries: [{ with: [Transform] }],
-    runIf: inState(GamePhase, 'playing'),
-    fn: () => {},
-  });
-  world.addSystem(Update, gameplaySystem).unwrap();
-
-  return () => {
-    unsubscribeEnter();
-    world.removeSystem(Update, gameplaySystem).unwrap();
+  // A pause is a nested lifetime that owns a zero time scale.
+  const pause = () => {
+    const paused = createWorldScope(world);
+    const lease = world.acquireTimeScale(0).unwrap();
+    paused.defer(() => lease.release()).unwrap();
+    phase.current = 'paused';
+    return () => {
+      paused.close().unwrap();
+      phase.current = 'playing';
+    };
   };
+
+  const stop = async () => {
+    phase.current = 'loading';
+    run.close().unwrap();
+    (await level.request('unloaded').unwrap().done).unwrap();
+    app.stop().unwrap();
+  };
+  return { pause, stop };
 }

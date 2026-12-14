@@ -231,7 +231,9 @@ own their pose after creation and write it back through the physics step.
 
 Negative scale is treated as its absolute magnitude; it does not mirror a
 Rapier collision shape. A parented Collider consumes the resolved world pose,
-not its local TRS. 2D projects the resolved Z-axis quaternion rotation to its
+not its local TRS. A dynamic body under a parent is simulated in world space and its
+solved pose is written back through the parent's inverse, so a prefab instance placed by
+its root keeps its bodies where physics put them. 2D projects the resolved Z-axis quaternion rotation to its
 Rapier angle; out-of-plane rotation is not represented by Rapier 2D.
 
 Rapier 3D suspends an ordinary static Collider's native shape while any axis of
@@ -326,6 +328,22 @@ last sync. A failed joint is retried each sync, so repairing the data or spawnin
 body is enough. `createManagedJoints` accepts the same six kinds for code that manages
 joint groups itself.
 
+The 2D backend reads the same component; `PhysicsWorld2D` has the same two status methods.
+Author anchors and a slider `axis` in the XY plane (z = 0). A 2D hinge turns about the screen
+normal whatever its `axis`, an unlimited one spins freely (a wheel), and `ball` is the same
+hinge without limits.
+
+```ts
+// A lift on a vertical rail, raised two metres by a motor.
+world.addComponent(lift, {
+  component: Joint,
+  data: {
+    kind: JointKindValue.slider, connectedTo: rail, axis: [0, 1, 0],
+    drive: JointDriveValue.position, driveTarget: 2, driveStiffness: 400, driveDamping: 60,
+  },
+});
+```
+
 ## Scene queries
 
 Probe `inspectPhysicsCapabilities(world).sceneQueries`. Every query takes an optional
@@ -342,6 +360,35 @@ hits carry the owning entity, including deformables.
 `collisionLayers(['world', 'player', 'enemy'])` names up to 16 layers once:
 `layers.groups('player', ['world', 'enemy'])` is the value for `Collider.collisionGroups`,
 and `layers.query(['enemy'])` is the `groups` filter that only sees enemies.
+
+`PhysicsWorld2D` offers `castShape` and `overlapShape` with the same filter and `Result`;
+positions and directions are `[x, y]`, `pose.rotation` is an angle in radians, and a
+`sphere` shape is a circle.
+
+```ts
+// Is there ground within 5 cm under a 0.6 x 0.9 m character?
+const feet = { kind: 'box', halfExtents: [0.3, 0.45] } as const;
+const ground = pw2d.castShape(feet, { position: [x, y] }, [0, -1], 0.05, {
+  excludeEntities: [player],
+});
+const grounded = ground.ok && ground.value !== undefined;
+```
+
+### Level colliders from a tile grid
+
+`mergeGridRectangles(columns, rows, solid)` covers every non-zero cell of a row-major grid
+exactly once with rectangles (in cell units, row 0 first), so a tile level becomes tens of
+static box colliders instead of one per tile, with no seams inside a run of tiles. The result
+is deterministic for a grid; it is small, not guaranteed minimal.
+
+```ts
+for (const r of mergeGridRectangles(columns, rows, solid))
+  world.spawn(
+    { component: Transform, data: { pos: [(r.column + r.columns / 2) * tile, -(r.row + r.rows / 2) * tile, 0] } },
+    { component: RigidBody, data: { type: RigidBodyTypeValue.static } },
+    { component: Collider, data: { halfExtents: [(r.columns * tile) / 2, (r.rows * tile) / 2, 0.5] } },
+  );
+```
 
 ## Debug draw
 
@@ -513,7 +560,7 @@ stability and accumulated scale edits.
 
 JSON trajectories and ray hits are native physics evidence. Rendering screenshots
 and frame-rate qualification belong to their separate consumers. The existing
-[performance probe](../physics-rapier3d/bench/mesh-collision.mjs) reports full World
+performance probe reports full World
 tick distributions as well as native admissions; do not infer a 60-FPS budget from
 zero shape rebuilds alone.
 
@@ -522,6 +569,34 @@ zero shape rebuilds alone.
 | Field | Type | Default | Description |
 |:--|:--|:--|:--|
 | `entities` | `array<entity>` | `[]` | Set of entities currently colliding with the holder |
+
+### Contact and trigger changes
+
+`CollidingEntities` answers who touches now. To react once when touching starts or
+stops (a pickup, a trigger volume, a landing sound), read the change records from the
+physics world. Solid contacts and sensors report the same way, in 2D and 3D.
+
+```ts
+let seen = 0; // one cursor per reader
+const pickups = defineSystem({
+  name: 'game/pickups',
+  queries: [],
+  fn(world) {
+    const physics = world.getResource(PhysicsWorldResource);
+    for (const event of physics.collisionEvents?.(seen) ?? []) {
+      seen = event.sequence;
+      if (event.type === 'started') collect(event.entityA, event.entityB);
+    }
+  },
+});
+```
+
+| Fact | Contract |
+|:--|:--|
+| Record | `{ type: 'started' \| 'stopped', entityA, entityB, sequence }`. A pair produces `started` when its first colliders touch and `stopped` when the last separate or one entity leaves physics. Entities may already be despawned when a `stopped` record is read. |
+| Reading | `collisionEvents(after)` returns records with `sequence > after`, oldest first, and changes nothing. Every reader keeps its own last sequence, so several systems in `Update` or `FixedUpdate` each see every record once. Without new records it returns a shared empty array. |
+| Retention | Records stay readable for `FixedTime.maxStepsPerUpdate` fixed steps, which covers a reader that runs every World update. A reader that skips updates can miss records; read `CollidingEntities` for the current state instead. |
+| Authority | Records are pushed where the pair set behind `CollidingEntities` changes, so the two cannot disagree. |
 
 ### CharacterController
 
@@ -548,6 +623,44 @@ component is used by 2D and 3D (every field is dimension-agnostic).
 > On a continuous slope Rapier reports `grounded === false` while sliding; the
 > snap-to-ground effect shows in the resolved position (the character stays on the
 > surface), not in the flag.
+
+### CharacterMotor
+
+Gravity, jump and ground handling for a 3D kinematic character. Spawn it beside
+`CharacterController` and call `stepCharacterMotor` once per fixed tick where a
+direct `moveAndSlide` call would go. The game supplies intent (planar velocity
+and a jump request) and keeps facing, speed rules and animation.
+
+| Field | Type | Default | Description |
+|:--|:--|:--|:--|
+| `gravity` | `f32` | `9.81` | Downward acceleration (m/s^2) |
+| `jumpSpeed` | `f32` | `5` | Upward speed given by a jump (m/s); apex height is `jumpSpeed^2 / (2 * gravity)` |
+| `coyoteSeconds` | `f32` | `0.1` | How long after leaving ground a jump is still accepted (`0` = off) |
+| `verticalVelocity` | `f32` | `0` | **Engine-written** vertical speed. Write `0` after a teleport. |
+| `airSeconds` | `f32` | `0` | **Engine-written** time since ground was lost |
+| `velocityX/Y/Z` | `f32` | `0` | **Engine-written** velocity the last step resolved to: applied displacement / `dt`. Use it for animation and HUD speed; it is zero against a wall while intent is not. |
+
+```ts
+import { CharacterMotor, stepCharacterMotor } from '@forgeax/engine-physics';
+
+// Spawn: ..., { component: CharacterController, data: {} },
+//             { component: CharacterMotor, data: { gravity: 17, jumpSpeed: 6.25 } }
+// Once per FixedUpdate:
+const physics = world.getResource(PhysicsWorldResource);
+stepCharacterMotor(world, physics, character, { velocityX, velocityZ, jump }, fixedDelta);
+```
+
+- `jump` is a request for this step; it is taken on ground or within
+  `coyoteSeconds` of leaving it, once per airtime. Pass an input edge for one
+  jump per press, or the held state to jump again on landing.
+- On ground the motor keeps one step of downward velocity so ground snap and
+  slopes keep contact; landing clears the fall speed; an upward move blocked by
+  geometry clears the upward speed.
+- Before physics has built the body the call does nothing and returns a zero
+  displacement, so no `hasBody` guard is needed.
+- A character that needs different vertical rules (swimming, ladders, custom
+  gravity direction) calls `moveAndSlide` directly instead; the two are not
+  combined on one entity in the same step.
 
 ## Teleport and same-tick movement
 

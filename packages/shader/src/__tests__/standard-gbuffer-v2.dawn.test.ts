@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { mat4 } from '@forgeax/engine/math';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 
 it('keeps depth-only and masked pixels invalid through the full six-target Deferred writer', async () => {
   const adapter = await navigator.gpu.requestAdapter();

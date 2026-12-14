@@ -24,7 +24,7 @@ import {
 } from '@forgeax/engine-rhi-debug';
 import { buildKernelVerticesFromMeshAsset } from '@forgeax/engine-render/kernel';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
-import { skinningPlugin } from '@forgeax/engine-skinning';
+import { skinningPlugin } from '@forgeax/engine-geometry/skinning';
 import { propagateTransforms, Transform, scenePlugin } from '@forgeax/engine-scene';
 import type { MeshAsset } from '@forgeax/engine-types';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';

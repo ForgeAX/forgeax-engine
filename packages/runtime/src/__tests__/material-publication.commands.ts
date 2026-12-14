@@ -9,6 +9,7 @@ import { startClippingPlanesServer } from './clipping-planes.server';
 import { CHANNEL_PHYSICAL_GUID } from './lighting-channels-material.fixture';
 import { startMaterialMrtServer } from './material-mrt.server';
 import { startVertexColorPublicationServer } from './vertex-color-publication.server';
+import { startWebgl2MaterialIsolationServer } from './webgl2-material-isolation.server';
 
 const mrtServers = new Map<string, Awaited<ReturnType<typeof startMaterialMrtServer>>>();
 
@@ -28,6 +29,10 @@ const clippingServers = new Map<string, Awaited<ReturnType<typeof startClippingP
 const vertexColorServers = new Map<
   string,
   Awaited<ReturnType<typeof startVertexColorPublicationServer>>
+>();
+const webgl2IsolationServers = new Map<
+  string,
+  Awaited<ReturnType<typeof startWebgl2MaterialIsolationServer>>
 >();
 export const materialPublicationCommands = {
   async startOrdinaryLitDepth(_context: unknown) {
@@ -56,6 +61,20 @@ export const materialPublicationCommands = {
   async stopVertexColorPublication(_context: unknown, url: string) {
     const server = vertexColorServers.get(url);
     vertexColorServers.delete(url);
+    await server?.close();
+  },
+  async startWebgl2MaterialIsolationPacks(_context: unknown) {
+    const server = await startWebgl2MaterialIsolationServer();
+    webgl2IsolationServers.set(server.packIndexUrl, server);
+    return {
+      packIndexUrl: server.packIndexUrl,
+      webgpuOnlyGuid: server.webgpuOnlyGuid,
+      portableGuid: server.portableGuid,
+    };
+  },
+  async stopWebgl2MaterialIsolationPacks(_context: unknown, packIndexUrl: string) {
+    const server = webgl2IsolationServers.get(packIndexUrl);
+    webgl2IsolationServers.delete(packIndexUrl);
     await server?.close();
   },
   async startClippingPlanes(_context: unknown) {

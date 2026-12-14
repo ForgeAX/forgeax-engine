@@ -84,13 +84,8 @@ export function collectRecoveryBaseline(): RecoveryBaseline {
     packageOwnership: [
       {
         packageName: '@forgeax/engine-net',
-        paths: ['packages/net/src/endpoint', 'packages/net/src/session', 'packages/net/src/replication'],
-        cohesion: 'file_count=13; max_file_loc=258; fan_in=11; root_file_sprawl=1; no findings',
-      },
-      {
-        packageName: '@forgeax/engine-net-websocket',
-        paths: ['packages/net-websocket/src/browser.ts', 'packages/net-websocket/src/node.ts', 'packages/net-websocket/src/websocket-client-core.ts', 'packages/net-websocket/src/event-queue.ts'],
-        cohesion: 'file_count=4; max_file_loc=204; fan_in=2; root_file_sprawl=4; no findings',
+        paths: ['packages/net/src/endpoint', 'packages/net/src/session', 'packages/net/src/replication', 'packages/net/src/websocket/browser.ts', 'packages/net/src/websocket/node.ts'],
+        cohesion: 'The session owns recovery. Optional WebSocket entries own socket transport.',
       },
       {
         packageName: '@forgeax/multiplayer-snake',
@@ -101,17 +96,13 @@ export function collectRecoveryBaseline(): RecoveryBaseline {
     publicExports: [
       {
         packageName: '@forgeax/engine-net',
-        entries: ['NetEndpoint', 'NetSession', 'defineReplication', 'AuthorityCoordinator', 'ReplicaCoordinator', 'NetError'],
-      },
-      {
-        packageName: '@forgeax/engine-net-websocket',
-        entries: ['./browser', './node'],
+        entries: ['NetEndpoint', 'NetSession', 'defineReplication', 'AuthorityCoordinator', 'ReplicaCoordinator', 'NetError', './websocket', './websocket/node'],
       },
     ],
     readmeRecoveryBoundaries: [
       sourceCheck('packages/net/README.md', 'Reconnect, ACK ledger, resync, packet-loss recovery'),
       sourceCheck('packages/net/README.md', 'Socket-specific retry or automatic recovery'),
-      sourceCheck('packages/net-websocket/README.md', 'retry, and gameplay remain in `@forgeax/engine-net`'),
+      sourceCheck('packages/net/src/websocket/README.md', 'retry, and gameplay remain in `@forgeax/engine-net`'),
     ],
     lifecycleFacts: [
       sourceCheck('packages/net/src/endpoint/endpoint.ts', 'poll(): EndpointEvent[]'),

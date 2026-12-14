@@ -4,12 +4,35 @@
   "private": false,
   "type": "module",
   "license": "Apache-2.0",
-  "sideEffects": false,
+  "sideEffects": [
+    "./wasm-node.mjs",
+    "./wasm-poly-node.mjs",
+    "./dist/wasm.mjs",
+    "./dist/wasm-poly.mjs"
+  ],
   "description": "Engine-agnostic procedural geometry and modeling kernel (Rust/WASM + switchable TS).",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.mjs"
+    },
+    "./poly": {
+      "types": "./dist/poly.d.ts",
+      "import": "./dist/poly.mjs"
+    },
+    "./geometry": {
+      "types": "./dist/geometry.d.ts",
+      "import": "./dist/geometry.mjs"
+    },
+    "./wasm": {
+      "types": "./dist/wasm.d.ts",
+      "node": "./wasm-node.mjs",
+      "import": "./dist/wasm.mjs"
+    },
+    "./wasm/poly": {
+      "types": "./dist/wasm-poly.d.ts",
+      "node": "./wasm-poly-node.mjs",
+      "import": "./dist/wasm-poly.mjs"
     },
     "./package.json": "./package.json"
   },
@@ -17,15 +40,24 @@
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
+    "wasm-node.mjs",
+    "wasm-poly-node.mjs",
+    "pkg/modeling_kernel.wasm",
+    "pkg/modeling_kernel.wasm.gz",
+    "pkg/modeling_kernel_poly.wasm",
+    "pkg/modeling_kernel_poly.wasm.gz",
+    "pkg/provenance.json",
+    "scripts",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
+    "build.sh",
     "README.md"
   ],
   "scripts": {
-    "build": "tsup",
+    "build:wasm": "bash ./build.sh",
+    "build": "tsup && node scripts/ensure-dist-wasm.mjs",
     "build:native": "node scripts/build-native-ext.mjs",
     "test": "vitest run"
-  },
-  "dependencies": {
-    "@forgeax/modeling-kernel-wasm": "workspace:*"
   },
   "devDependencies": {
     "tsup": "^9.0.0",

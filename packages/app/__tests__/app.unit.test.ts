@@ -17,7 +17,7 @@ import { testPlatform } from '../src/__tests__/platform-fixture';
 
 import { createRenderReadLease } from '@forgeax/engine-ecs/projection';
 import { World } from '@forgeax/engine-ecs';
-import { RhiError } from '@forgeax/engine-rhi/errors';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { err, ok, type Result } from '@forgeax/engine-types';
 import type { Plugin } from '@forgeax/engine-plugin';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';

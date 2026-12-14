@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { PluginRealmSchema } from '@forgeax/engine-project';
+import { PluginRealmSchema } from '@forgeax/engine-devkit/project';
 import {
   type ArtifactRef,
   defineCommand,
@@ -720,7 +720,7 @@ async function runAssetPreview(
     );
   return commandTerminal(
     await nativePreview.runNativePreviewTool(
-      owner[2] as ToolContribution<unknown, unknown>,
+      owner.tool,
       { guid: args.guid },
       {
         signal: context.signal,

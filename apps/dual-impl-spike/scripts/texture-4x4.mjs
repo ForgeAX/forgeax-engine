@@ -9,7 +9,7 @@
 // source Uint8Array on both sides.
 //
 // Raw GPU binding: dawn-node (`webgpu` npm package) — same pattern as
-// apps/hello/triangle/scripts/smoke-{dawn,wgpu-wasm}.mjs. Under dawn-node
+// apps/hello/triangle/scripts/smoke-{dawn,render-wasm}.mjs. Under dawn-node
 // both rhi shims route through `globalThis.navigator.gpu`, so the same
 // native Dawn backend services both code paths; ε=0 is expected because
 // the RHI surfaces are thin shims over the same queue.writeTexture path
@@ -100,7 +100,7 @@ function writeReport(payload) {
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   structuredFail(
     'dawn-node-import-failed',
@@ -220,7 +220,7 @@ async function runBackend(backendName, rhi, _internal_getRawDevice) {
 }
 
 // Run the WebGPU RHI backend.
-const { rhi: rhiWebgpu, _internal_getRawDevice: webgpuGetRaw } = await import('@forgeax/engine-rhi-debug/webgpu-adapter');
+const { rhi: rhiWebgpu, _internal_getRawDevice: webgpuGetRaw } = await import('../../../scripts/test/webgpu-test-harness.ts');
 
 const results = [];
 const webgpuResult = await runBackend('rhi-webgpu', rhiWebgpu, webgpuGetRaw);

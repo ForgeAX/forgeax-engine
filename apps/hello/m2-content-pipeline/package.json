@@ -18,7 +18,7 @@
       "id": "hello-m2-content-pipeline",
       "script": "smoke",
       "domains": ["Asset schemas, import, and delivery", "World and host contract", "Inspection, debugging, and development bridges"],
-      "packages": ["@forgeax/engine-codec", "@forgeax/engine-fbx", "@forgeax/engine-font", "@forgeax/engine-image", "@forgeax/engine-pack", "@forgeax/engine-project"],
+      "packages": ["@forgeax/engine-codec", "@forgeax/engine-fbx", "@forgeax/engine-font", "@forgeax/engine-image", "@forgeax/engine-pack", "@forgeax/engine-devkit"],
       "risks": ["baseline", "content", "build", "delivery", "fault", "recovery", "behavioral", "manifest-recovery"],
       "phaseInputs": ["baseline", "content", "build", "delivery", "fault", "recovery", "manifest-recovery"],
       "evidence": {
@@ -44,10 +44,9 @@
     "@forgeax/engine-image": "workspace:*",
     "@forgeax/engine-import": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
-    "@forgeax/engine-project": "workspace:*"
+    "@forgeax/engine-devkit": "workspace:*"
   },
   "devDependencies": {
-    "@forgeax/engine-devkit": "workspace:*",
     "@zappar/msdf-generator": "1.2.4",
     "playwright": "^1.50.0",
     "upng-js": "^2.1.0"

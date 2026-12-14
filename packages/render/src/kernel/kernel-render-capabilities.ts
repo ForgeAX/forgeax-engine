@@ -32,20 +32,15 @@ import {
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
-import type { RhiCaps, RhiRayQueryCaps } from '@forgeax/engine-rhi';
+import type { RhiCaps, RhiRayQueryCaps } from '@forgeax/engine-types/internal/rhi';
 
 const CLOUD_FEATURE_IDENTITY = 'kernel.cloud-layer';
 
 import type { RenderFeatureDiagnostics } from '../features/types';
 import { type GiDiagnostics, LUMEN_HWRT_FEATURE_IDENTITY } from '../inspection-types';
-import { WATER_FLUID_FEATURE_IDENTITY } from '../water/fluid-kernel-feature';
-import { WATER_OCEAN_FEATURE_IDENTITY } from '../water/ocean-fft-kernel-feature';
-import { WATER_INFO_FEATURE_IDENTITY } from '../water/water-info-publication-work';
 import type { SubsystemsSyncStatus } from './ecs-subsystems-sync';
-import type { WaterFluidSyncStatus } from './ecs-water-fluid-sync';
-import type { WaterInfoSyncStatus } from './ecs-water-info-sync';
-import type { WaterOceanSyncStatus } from './ecs-water-ocean-sync';
 import type { AdaptedRenderFeatureRuntime } from './feature-bridge';
+import type { KernelWater } from './kernel-water';
 
 const GPU_TO_KERNEL_TEXTURE_FORMAT: Readonly<Record<string, TextureFormatCode>> = {
   rgba8unorm: TEXTURE_FORMAT_RGBA8_UNORM,
@@ -223,9 +218,8 @@ export function resolveKernelCapabilities(
 }
 
 export interface KernelFeatureDiagnosticsInput {
-  readonly fluid: WaterFluidSyncStatus;
-  readonly ocean: WaterOceanSyncStatus;
-  readonly info: WaterInfoSyncStatus;
+  /** The rows of the host's water, listed first; empty without one. */
+  readonly water: ReturnType<KernelWater['diagnostics']>;
   readonly cloud: SubsystemsSyncStatus['volumetricCloud'];
   readonly gi: GiDiagnostics;
   readonly adaptedFeatures: Iterable<AdaptedRenderFeatureRuntime>;
@@ -234,44 +228,28 @@ export interface KernelFeatureDiagnosticsInput {
 export function buildKernelFeatureDiagnostics(
   input: KernelFeatureDiagnosticsInput,
 ): readonly RenderFeatureDiagnostics[] & { readonly gi: GiDiagnostics } {
-  const { fluid, ocean, info, cloud, gi, adaptedFeatures } = input;
-  const out: RenderFeatureDiagnostics[] = [
-    {
-      identity: WATER_FLUID_FEATURE_IDENTITY,
-      order: 0,
-      status: fluid.active ? 'active' : fluid.issues.length > 0 ? 'failed' : 'disabled',
+  const { water, cloud, gi, adaptedFeatures } = input;
+  const out: RenderFeatureDiagnostics[] = [];
+  for (const row of water)
+    out.push({
+      identity: row.identity,
+      order: out.length,
+      status: row.status,
       latestError: undefined,
-      inspection: fluid,
-    },
-    {
-      identity: WATER_OCEAN_FEATURE_IDENTITY,
-      order: 1,
-      status: ocean.active ? 'active' : ocean.issues.length > 0 ? 'failed' : 'disabled',
-      latestError: undefined,
-      inspection: ocean,
-    },
-    {
-      identity: WATER_INFO_FEATURE_IDENTITY,
-      order: 2,
-      status: info.active
-        ? 'active'
-        : info.issues.some((issue) => issue.kind !== 'source-retry')
-          ? 'failed'
-          : 'disabled',
-      latestError: undefined,
-      inspection: info,
-    },
+      inspection: row.inspection,
+    });
+  out.push(
     {
       // The layer's medium, trace facts and, when it cannot render, the reason.
       identity: CLOUD_FEATURE_IDENTITY,
-      order: 3,
+      order: out.length,
       status: cloud.active ? 'active' : cloud.issue !== undefined ? 'failed' : 'disabled',
       latestError: undefined,
       inspection: cloud,
     },
     {
       identity: LUMEN_HWRT_FEATURE_IDENTITY,
-      order: 4,
+      order: out.length + 1,
       status: gi.active
         ? 'active'
         : gi.fallbackReason === 'feature-init-failed'
@@ -280,7 +258,7 @@ export function buildKernelFeatureDiagnostics(
       latestError: undefined,
       inspection: gi,
     },
-  ];
+  );
   let order = out.length;
   for (const adapted of adaptedFeatures) {
     out.push(adapted.getDiagnostics(order++));
@@ -329,7 +307,7 @@ export interface OwnedKernelRenderHostLike<THost extends { dispose(): void }> {
 }
 
 export interface CanvasKernelBootstrapOptions {
-  /** The initialized `@forgeax/engine-wgpu-wasm` module that contains the kernel. */
+  /** The initialized `@forgeax/engine-render-wasm` module that contains the kernel. */
   readonly wgpuWasmModule: WasmWgpuKernelModule;
   /** The browser GPU implementation the kernel creates its device on. */
   readonly backend: 'webgpu' | 'webgl2';

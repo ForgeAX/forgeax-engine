@@ -55,16 +55,16 @@
     "@forgeax/engine-render": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
-    "@forgeax/engine-assets-runtime": "workspace:*"
+    "@forgeax/engine-assets-runtime": "workspace:*",
+    "@forgeax/engine-geometry": "workspace:*"
   },
   "devDependencies": {
     "@forgeax/engine-image": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "@forgeax/engine-rhi-debug": "workspace:*",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

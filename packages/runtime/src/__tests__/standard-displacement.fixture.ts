@@ -1,5 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { halfFloat } from '@forgeax/engine-math';
 import {
   Camera,
@@ -27,7 +28,6 @@ import {
 } from '@forgeax/engine-rhi-debug';
 import { Mobility, MobilityKindValue, propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { STANDARD_PIPELINE_PARAM_SCHEMA } from '@forgeax/engine-shader';
-import { Skin } from '@forgeax/engine-skinning';
 import { derive, type MeshAsset, type TextureAsset } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';

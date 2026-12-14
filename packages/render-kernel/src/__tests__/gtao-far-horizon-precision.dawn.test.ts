@@ -1,7 +1,5 @@
 /// <reference types="@webgpu/types" />
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import { decodeImage, readbackTexturePixels } from '@forgeax/engine-rhi-debug';
-import { _internal_getRawDevice, rhi as webgpuRhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { decodeImage } from '@forgeax/engine-rhi-debug';
 import { describe, expect, it } from 'vitest';
 import {
   buildGtaoHorizonWgsl,
@@ -18,6 +16,43 @@ import {
 } from '../pipeline/math.js';
 
 const SKIP_DAWN = process.env.FORGEAX_SKIP_DAWN === '1';
+
+async function readbackGpuTextureBytes(
+  device: GPUDevice,
+  tex: GPUTexture,
+  width: number,
+  height: number,
+  bytesPerTexel: number,
+): Promise<Uint8Array> {
+  const rowBytes = width * bytesPerTexel;
+  const bytesPerRow = Math.ceil(rowBytes / 256) * 256;
+  const staging = device.createBuffer({
+    size: bytesPerRow * height,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  const enc = device.createCommandEncoder();
+  enc.copyTextureToBuffer(
+    { texture: tex },
+    { buffer: staging, bytesPerRow, rowsPerImage: height },
+    { width, height, depthOrArrayLayers: 1 },
+  );
+  device.queue.submit([enc.finish()]);
+  await staging.mapAsync(GPUMapMode.READ);
+  const mapped = new Uint8Array(staging.getMappedRange());
+  const out = new Uint8Array(rowBytes * height);
+  for (let y = 0; y < height; y++) {
+    out.set(mapped.subarray(y * bytesPerRow, y * bytesPerRow + rowBytes), y * rowBytes);
+  }
+  staging.unmap();
+  staging.destroy();
+  return out;
+}
+
+async function acquireGpuDevice(): Promise<GPUDevice | undefined> {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) return undefined;
+  return adapter.requestDevice();
+}
 
 function packFloat16(val: number): number {
   const f32 = new Float32Array(1);
@@ -40,7 +75,6 @@ interface FarPlaneCaseSpec {
 }
 
 async function runFarPlaneCase(
-  rhiDevice: RhiDevice,
   device: GPUDevice,
   planePip: GPURenderPipeline,
   gtaoPip: GPURenderPipeline,
@@ -130,9 +164,7 @@ async function runFarPlaneCase(
     gtaoPass.end();
     device.queue.submit([enc.finish()]);
 
-    const bytes = await readbackTexturePixels(rhiDevice, rawAoTex, width, height, {
-      bytesPerTexel: 4,
-    });
+    const bytes = await readbackGpuTextureBytes(device, rawAoTex, width, height, 4);
     const img = decodeImage(bytes, { format: 'rg16float', width, height });
     expect(img.ok, spec.label).toBe(true);
     if (!img.ok) return { groundPixels: 0, blackDropouts: -1, minAo: 0, meanAo: 0 };
@@ -162,14 +194,7 @@ async function runFarPlaneCase(
 
 describe.skipIf(SKIP_DAWN)('GTAO far-horizon precision regression', () => {
   it('avoids self-texel FMA striping and viewport-edge wrap artifacts on distant flat planes (perspective + ortho)', async () => {
-    const adapterRes = await webgpuRhi.requestAdapter();
-    expect(adapterRes.ok).toBe(true);
-    if (!adapterRes.ok) return;
-    const rhiDeviceRes = await adapterRes.value.requestDevice();
-    expect(rhiDeviceRes.ok).toBe(true);
-    if (!rhiDeviceRes.ok) return;
-    const rhiDevice = rhiDeviceRes.value;
-    const device = _internal_getRawDevice(rhiDevice);
+    const device = await acquireGpuDevice();
     expect(device).toBeTruthy();
     if (!device) return;
 
@@ -305,7 +330,6 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
 
       for (const spec of cases) {
         const res = await runFarPlaneCase(
-          rhiDevice,
           device,
           spec.reverseZ ? planePipReverseZ : planePipStandardZ,
           gtaoPip,

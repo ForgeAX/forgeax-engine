@@ -5047,12 +5047,11 @@ impl CascadeData {
         // (Given that other sharing conditions are met), it is uncertain if elements with non-matching
         // results do not.
         for condition_id in 1..self.scope_conditions.len() {
-            let condition = &self.scope_conditions[condition_id];
-            let matches = if condition.is_trivial {
-                // Just ignore this condition - for style sharing candidates, guaranteed
-                // the same match result.
-                continue;
-            } else {
+            // Always revalidate scope conditions during style sharing: cousin elements may
+            // share parent `ComputedValues` even when one ancestor matches a scope root (e.g.
+            // `@scope ([data-economy-canvas])`) and the other does not.
+            let _ = &self.scope_conditions[condition_id];
+            let matches = {
                 let result = scope_root_candidates(
                     &self.scope_conditions,
                     ScopeConditionId(condition_id as u16),

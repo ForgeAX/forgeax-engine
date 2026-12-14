@@ -208,3 +208,5 @@ output directory to retain independent runs. Receipts include resolved runtime
 module URLs and SHA256; the source hash alone does not identify rebuilt upstream
 owners such as ECS. See validation evidence for observed budgets
 and the remaining full-delivery gates.
+
+See the [path entry](src/path/README.md) for `@forgeax/engine/navigation/path`.

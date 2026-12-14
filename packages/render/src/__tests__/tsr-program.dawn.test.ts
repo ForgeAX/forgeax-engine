@@ -1,5 +1,5 @@
-import { createShaderModuleImmediate } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { describe, expect, it } from 'vitest';
+import { createShaderModuleImmediate } from '../../../../scripts/test/webgpu-test-harness';
 import { nativeDeviceFixture } from './native-device-fixture';
 import { createTsrProgram, type RenderPipelineFrame, type TsrStage } from './tsr-program.fixture';
 

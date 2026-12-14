@@ -5,7 +5,7 @@ import type {
   VertexColorProducerIdentity,
   VertexColorSemanticFixture,
 } from '../contracts/types';
-import type { RhiCanvasSurfacePresentationProof } from '@forgeax/engine-rhi';
+import type { RhiCanvasSurfacePresentationProof } from '@forgeax/engine-types/internal/rhi';
 import type { RenderInspection } from '@forgeax/engine-render';
 import { VERTEX_COLOR_REQUIRED_CASES } from '../coverage/required-cases';
 import { createNamedCaptures, type CaptureConfig, type CaptureEnvelope } from '../capture/named-capture';

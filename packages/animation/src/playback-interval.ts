@@ -10,6 +10,8 @@ export interface PlaybackInterval {
   readonly to: number;
   readonly looping: boolean;
   readonly advance: number;
+  /** Graph clip reached through an `add` node's additive branch. */
+  readonly additive?: boolean;
 }
 
 export function playbackInterval(

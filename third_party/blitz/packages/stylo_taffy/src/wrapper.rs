@@ -23,6 +23,12 @@ bitflags! {
     pub struct StyleFlags: u8 {
         /// Whether the node is a replaced element (e.g. an image or form control)
         const IS_REPLACED = 1 << 0;
+        /// Whether the node is an HTML `<button>` (or button `<input>`):
+        /// - In flow/block layout, `align-content: normal` vertically centers content
+        ///   without overriding CSS Grid / Flexbox `align-content: normal` track stretching.
+        /// - In block containers, `width: auto` resolves to `fit-content` rather than
+        ///   stretching to the containing block (HTML §15.5.4).
+        const IS_BUTTON = 1 << 1;
     }
 }
 
@@ -327,10 +333,14 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
         let display = self.style.clone_display();
         let align_content =
             convert::content_alignment(self.style.get_position().align_content, display);
-        if align_content.keyword() == taffy::AlignContentKeyword::Normal
-            && display.inside() == stylo::DisplayInside::TableCell
-        {
-            convert::table_cell_vertical_align(&self.style).unwrap_or(align_content)
+        if align_content.keyword() == taffy::AlignContentKeyword::Normal {
+            if display.inside() == stylo::DisplayInside::TableCell {
+                convert::table_cell_vertical_align(&self.style).unwrap_or(align_content)
+            } else if self.flags.contains(StyleFlags::IS_BUTTON) {
+                taffy::AlignContent::CENTER
+            } else {
+                align_content
+            }
         } else {
             align_content
         }
@@ -445,6 +455,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     #[inline]
     fn is_table(&self) -> bool {
         convert::is_table(self.style.clone_display())
+    }
+
+    #[inline]
+    fn is_fit_content_in_block(&self) -> bool {
+        self.flags.contains(StyleFlags::IS_BUTTON)
     }
 
     #[inline]

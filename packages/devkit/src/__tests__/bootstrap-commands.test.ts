@@ -443,7 +443,7 @@ describe('newCommand', () => {
   });
 
   it('pins the supported package manager in shipped templates', async () => {
-    for (const template of ['empty', 'game-3d']) {
+    for (const template of ['empty', 'game-2d', 'game-3d']) {
       const packageJson = JSON.parse(
         await readFile(
           resolve(import.meta.dirname, '../../../../templates', template, 'package.json'),

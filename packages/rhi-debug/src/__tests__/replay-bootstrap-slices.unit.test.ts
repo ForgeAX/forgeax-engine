@@ -1,29 +1,32 @@
-import { ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
-import { createShaderModule, rhi } from '../null-adapter/index';
 import type { InitialDataSlice, Tape } from '../protocol/types';
 import { openReplay } from '../replay/session';
+import { createStubGpuDevice } from './helpers/stub-gpu-device';
 
 async function replay(kind: 'buffer' | 'texture', slice: InitialDataSlice) {
-  const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
+  const device = createStubGpuDevice();
   const storage = new ArrayBuffer(8);
   const unmap = vi.fn();
   const createBuffer = device.createBuffer.bind(device);
   vi.spyOn(device, 'createBuffer').mockImplementation((desc) => {
-    const result = createBuffer(desc);
-    if (result.ok) Object.assign(result.value, { getMappedRange: () => ok(storage), unmap });
-    return result;
+    const buf = createBuffer(desc);
+    buf.getMappedRange = () => storage;
+    buf.unmap = () => {
+      unmap();
+      return undefined;
+    };
+    return buf;
   });
   const written: number[][] = [];
   vi.spyOn(device.queue, 'writeTexture').mockImplementation((_destination, data) => {
     written.push(
       Array.from(
-        data instanceof ArrayBuffer
+        data instanceof ArrayBuffer || data instanceof SharedArrayBuffer
           ? new Uint8Array(data)
           : new Uint8Array(data.buffer, data.byteOffset, data.byteLength),
       ),
     );
-    return ok(undefined);
+    return undefined;
   });
   const events: Tape['events'] = [
     { kind: 'createCommandEncoder', cmdHandleId: 'encoder', desc: {} },
@@ -55,7 +58,7 @@ async function replay(kind: 'buffer' | 'texture', slice: InitialDataSlice) {
       },
     ],
   };
-  const session = (await openReplay(tape, { device, createShaderModule })).unwrap();
+  const session = (await openReplay(tape, device)).unwrap();
   try {
     const result = await session.inspectWork(0, []);
     return { result, storage: Array.from(new Uint8Array(storage)), written, unmap };

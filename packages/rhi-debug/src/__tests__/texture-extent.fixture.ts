@@ -1,21 +1,28 @@
-import type { TextureDescriptor } from '@forgeax/engine-rhi';
 import { expect } from 'vitest';
-import { attachRecorder, buildFrameModel, decodeTape, openReplay } from '../index';
-import * as webgpu from '../webgpu-adapter/index';
+import {
+  attachGpuDeviceRecorder,
+  buildFrameModel,
+  decodeTape,
+  openReplay,
+  requestReplayBackend,
+} from '../index';
+import { ambientGpu, requestRealGpuDevice } from './helpers/real-gpu-device';
 
 /** Snapshot and readback must agree with the GPU's omitted-height default. */
-export async function verifyTextureExtent(size: TextureDescriptor['size']) {
-  const recorder = attachRecorder(webgpu).unwrap();
-  const device = (
-    await (await recorder.backend.rhi.requestAdapter()).unwrap().requestDevice()
-  ).unwrap();
-  const source = device
-    .createTexture({ label: 'extent-source', size, format: 'rgba8unorm', usage: 6 })
-    .unwrap();
-  const target = device.createTexture({ size: [4, 1], format: 'rgba8unorm', usage: 6 }).unwrap();
+export async function verifyTextureExtent(size: GPUExtent3D) {
+  const device = await requestRealGpuDevice();
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
+  const source = device.createTexture({
+    label: 'extent-source',
+    size,
+    format: 'rgba8unorm',
+    usage: 6,
+  });
+  const target = device.createTexture({ size: [4, 1], format: 'rgba8unorm', usage: 6 });
   const pixels = Uint8Array.from({ length: 16 }, (_, i) => i * 13);
+  let freshBackend: Awaited<ReturnType<typeof requestReplayBackend>> | undefined;
   try {
-    device.queue.writeTexture({ texture: source }, pixels, {}, [4]).unwrap();
+    device.queue.writeTexture({ texture: source }, pixels, {}, [4]);
     await device.queue.onSubmittedWorkDone();
     const pending = recorder.captureFrame();
     const started = await recorder.frameBoundary();
@@ -23,18 +30,17 @@ export async function verifyTextureExtent(size: TextureDescriptor['size']) {
       await pending;
       throw started.error;
     }
-    const encoder = device.createCommandEncoder().unwrap();
+    const encoder = device.createCommandEncoder();
     encoder.copyTextureToTexture({ texture: source }, { texture: target }, [4]);
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     (await recorder.frameBoundary()).unwrap();
     const tape = decodeTape((await pending).unwrap().bytes).unwrap();
     const captured = tape.bootstrap.find((resource) => {
-      const desc = resource.create.desc;
+      const desc =
+        'desc' in resource.create ? (resource.create.desc as { label?: string }) : undefined;
       return (
         resource.create.kind === 'createTexture' &&
-        desc !== null &&
-        typeof desc === 'object' &&
-        'label' in desc &&
+        desc !== undefined &&
         desc.label === 'extent-source'
       );
     });
@@ -45,10 +51,8 @@ export async function verifyTextureExtent(size: TextureDescriptor['size']) {
       model.resourceLifecycle.resources.find((resource) => resource.handleId === captured.handleId)
         ?.byteEstimate,
     ).toMatchObject({ status: 'known', bytes: 16 });
-    const fresh = (await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-    const replay = (
-      await openReplay(tape, { device: fresh, createShaderModule: webgpu.createShaderModule })
-    ).unwrap();
+    freshBackend = await requestReplayBackend(tape, ambientGpu());
+    const replay = (await openReplay(tape, freshBackend.unwrap())).unwrap();
     try {
       const read = (await replay.readResource(captured.handleId)).unwrap();
       expect([...read.bytes]).toEqual([...pixels]);
@@ -57,8 +61,10 @@ export async function verifyTextureExtent(size: TextureDescriptor['size']) {
       (await replay.dispose()).unwrap();
     }
   } finally {
-    device.destroyTexture(source).unwrap();
-    device.destroyTexture(target).unwrap();
+    source.destroy();
+    target.destroy();
     (await recorder.dispose()).unwrap();
+    if (freshBackend?.ok) freshBackend.value.dispose();
+    device.destroy();
   }
 }

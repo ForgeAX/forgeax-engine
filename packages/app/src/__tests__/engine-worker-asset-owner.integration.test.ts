@@ -27,6 +27,7 @@ async function makeMockRendererHost() {
     featureHost: {},
     debugDrawHost: undefined,
     initialization: Promise.resolve(ok(undefined)),
+    kernelRenderer: { ownedGpuDevice: undefined },
     renderer: {
       state: () => 'alive',
       attach: () =>

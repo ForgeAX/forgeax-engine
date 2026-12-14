@@ -23,6 +23,7 @@ import type {
   WaterWaveSetAsset,
   WaterZoneAsset,
 } from './water-contracts.js';
+import type { WorldAsset } from './world-contracts.js';
 
 /** Asset-layer descriptor for an installable render pipeline. */
 export interface RenderPipelineAsset {
@@ -101,6 +102,7 @@ export type Asset =
   | ParticleEffectAsset
   | TerrainAsset
   | NavigationMeshAsset
+  | WorldAsset
   | WaterBodyAsset
   | WaterZoneAsset
   | WaterWaveSetAsset

@@ -1,3 +1,5 @@
+import { loadRapier3D } from '../wasm-loader.js';
+import { activateTestPhysicsBackend, shouldRunNativePhysicsTests } from './support/dual-backend.js';
 // The SIMD payload solves cloth constraints four at a time; the scalar payload one by one. Both
 // must leave the same state behind, including what the end-of-step write-back derives from the
 // last substep: plastic flow of the edge rest lengths and the tear load.
@@ -101,8 +103,11 @@ async function changingCloth(RAPIER: any) {
 describe('cloth solved four at a time matches cloth solved one by one', () => {
   it('plastic flow reads the edge lengths of the last substep', async () => {
     const { simd, scalar } = await bothPayloads();
-    // biome-ignore lint/suspicious/noExplicitAny: raw Rapier material
-    const plastic = (m: any) => {
+    const plastic = (m: {
+      edgePlasticYield?: number;
+      edgePlasticCreep?: number;
+      edgePlasticMax?: number;
+    }) => {
       m.edgePlasticYield = 0.002;
       m.edgePlasticCreep = 20;
       m.edgePlasticMax = 0.5;
@@ -140,5 +145,37 @@ describe('cloth solved four at a time matches cloth solved one by one', () => {
     expect(Math.max(...b.stress)).toBeGreaterThan(0);
     expect(gap(a.stress, b.stress)).toBe(0);
     expect(gap(a.positions, b.positions)).toBe(0);
+  });
+});
+
+describe.runIf(shouldRunNativePhysicsTests())('Native FXP1 cloth solver lane parity', () => {
+  it('supports plastic flow, live topology tearing, and tear stress on native FXP1', async () => {
+    activateTestPhysicsBackend('native');
+    try {
+      const nativeMod = await loadRapier3D();
+      if ('code' in nativeMod) throw nativeMod;
+      const plastic = (m: {
+        edgePlasticYield?: number;
+        edgePlasticCreep?: number;
+        edgePlasticMax?: number;
+      }) => {
+        m.edgePlasticYield = 0.002;
+        m.edgePlasticCreep = 20;
+        m.edgePlasticMax = 0.5;
+      };
+      const pRes = await hangingCloth(nativeMod, plastic);
+      const flowed = Array.from(pRes.rest).filter((r) => Math.abs(r - 0.1) > 1e-4).length;
+      expect(flowed).toBeGreaterThan(10);
+
+      const cRes = await changingCloth(nativeMod);
+      expect(cRes.torn).toBeGreaterThan(0);
+
+      const sRes = await hangingCloth(nativeMod, (m: { tearStrain?: number }) => {
+        m.tearStrain = 50;
+      });
+      expect(Math.max(...sRes.stress)).toBeGreaterThan(0);
+    } finally {
+      activateTestPhysicsBackend('wasm');
+    }
   });
 });

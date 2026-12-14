@@ -1,23 +1,25 @@
-// @forgeax/engine-rhi-debug/src/replay/gpu -- replay a tape on a device this package creates.
+// @forgeax/engine-rhi-debug/src/replay/gpu -- replay a tape on a fresh GPUDevice from a GPU provider.
 
 /// <reference types="@webgpu/types" />
 
 import { ok, type Result } from '@forgeax/engine-types';
 import { debugFailure, type RhiDebugError } from '../errors';
-import type { Tape } from '../protocol/types';
 import {
-  createShaderModule,
-  disposeDevice,
+  type GpuAdapterLike,
   type GpuLike,
-  requestAdapterFrom,
-} from '../webgpu-adapter/index';
+  normalizeDeviceDescriptor,
+  projectAdapterCapabilities,
+} from '../internal/webgpu-dictionaries';
+import type { Tape } from '../protocol/types';
 import { replayDeviceRequest } from './device-request';
+import { compileReplayShaderModule } from './execute-support';
 import { openReplay, type ReplayBackend, type ReplaySession } from './session';
+
+export type { GpuAdapterLike, GpuLike } from '../internal/webgpu-dictionaries';
 
 /**
  * A fresh WebGPU device for replay. Pass it to `openReplay` as its backend; several sessions
- * may share it. The caller names no RHI package: the adapter replay drives the device
- * through is private to this package.
+ * may share it.
  */
 export interface GpuReplayBackend extends ReplayBackend {
   /** The device itself, for readback or error scopes around replayed work. */
@@ -32,37 +34,48 @@ export async function requestReplayBackend(
   gpu: GpuLike,
   options: { readonly powerPreference?: GPUPowerPreference } = {},
 ): Promise<Result<GpuReplayBackend, RhiDebugError>> {
-  const adapter = await requestAdapterFrom(gpu, {
-    powerPreference: options.powerPreference ?? 'high-performance',
-  });
-  if (!adapter.ok) {
+  let adapter: GpuAdapterLike | null;
+  try {
+    adapter = await gpu.requestAdapter({
+      powerPreference: options.powerPreference ?? 'high-performance',
+    });
+  } catch (cause) {
     return debugFailure('replay-capability-mismatch', {
       stage: 'replay',
-      cause: `no WebGPU adapter: ${adapter.error.code}`,
+      cause: `no WebGPU adapter: ${cause instanceof Error ? cause.message : String(cause)}`,
     });
   }
-  const device = await adapter.value.requestDevice(
-    replayDeviceRequest(tape, adapter.value.features, adapter.value.limits),
+  if (adapter === null) {
+    return debugFailure('replay-capability-mismatch', {
+      stage: 'replay',
+      cause: 'no WebGPU adapter: adapter-unavailable',
+    });
+  }
+  const { features, limits } = projectAdapterCapabilities(
+    adapter.features,
+    adapter.limits as Readonly<Record<string, unknown>> | undefined,
   );
-  if (!device.ok) {
+  const request = normalizeDeviceDescriptor(limits, replayDeviceRequest(tape, features, limits));
+  let gpuDevice: GPUDevice;
+  try {
+    gpuDevice = await adapter.requestDevice(request);
+  } catch (cause) {
     return debugFailure('replay-capability-mismatch', {
       stage: 'replay',
-      cause: `the adapter refused the recorded device request: ${device.error.code}`,
+      cause: `the adapter refused the recorded device request: ${cause instanceof Error ? cause.message : String(cause)}`,
     });
   }
-  const native = device.value.nativeDevice();
-  if (!native.ok) {
-    disposeDevice(device.value);
-    return debugFailure('replay-capability-mismatch', {
-      stage: 'replay',
-      cause: `the device exposes no GPUDevice: ${native.error.code}`,
-    });
-  }
+  let destroyed = false;
+  const dispose = () => {
+    if (destroyed) return;
+    destroyed = true;
+    gpuDevice.destroy();
+  };
   return ok({
-    device: device.value,
-    createShaderModule,
-    gpuDevice: native.value,
-    dispose: () => disposeDevice(device.value),
+    device: gpuDevice,
+    createShaderModule: compileReplayShaderModule,
+    gpuDevice,
+    dispose,
   });
 }
 
@@ -80,7 +93,6 @@ export async function openReplayOnGpu(
   gpu: GpuLike,
   options: {
     readonly powerPreference?: GPUPowerPreference;
-    /** Runs on the new device before any taped call, e.g. to push an error scope. */
     readonly beforeReplay?: (device: GPUDevice) => void;
   } = {},
 ): Promise<Result<GpuReplay, RhiDebugError>> {

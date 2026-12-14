@@ -2,9 +2,9 @@ import { describe, expect, it } from 'vitest';
 import { type BakeOptions, bakeMaps } from '../bake';
 import { measureUv } from '../compute/uv-ts';
 import { EDGE_SEAM, EditMesh, FACE_MIRRORED } from '../mesh';
-import { mirrorPairs } from '../mirror-pairing';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
+import { mirrorPairs } from './helpers/mirror-pairing';
 
 /**
  * BK54: `uv.plan({ mirror: 'mirrored' })` plans the original half of a mirrored model and copies its

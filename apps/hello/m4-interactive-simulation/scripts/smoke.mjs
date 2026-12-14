@@ -77,13 +77,13 @@ try {
   ]);
   run('audio lifecycle tests', [
     '--filter',
-    '@forgeax/engine-audio-webaudio',
+    '@forgeax/engine-audio',
     'exec',
     'vitest',
     'run',
     '--config',
     'vitest.config.ts',
-    'src/__tests__/audio-webaudio.unit.test.ts',
+    'src/webaudio/__tests__/audio-webaudio.unit.test.ts',
     '--testNamePattern',
     'bus|routing|declarative playback|Entity despawn cleanup|listener getter|audioListenerSyncSystem|spatialBlend|edge detection|destroy then new backend|concurrent backends|F24',
     ...BOUNDED_VITEST_ARGS,

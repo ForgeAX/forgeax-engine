@@ -106,6 +106,8 @@ function describeOrdinaryAsset(
           case 'navigation-mesh':
           case 'terrain':
             return 'TerrainAsset';
+          case 'world':
+            return 'WorldAsset';
           case 'particle-effect':
             return 'ParticleEffectAsset';
           case 'water-body':

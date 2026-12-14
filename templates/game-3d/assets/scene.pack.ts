@@ -1,33 +1,18 @@
 import { quat } from '@forgeax/engine/math';
 import { definePack, definePackageId } from '@forgeax/engine/pack/source';
-import {
-  CharacterController,
-  Collider,
-  ColliderShapeValue,
-  RigidBody,
-  RigidBodyTypeValue,
-} from '@forgeax/engine/physics';
+import { ColliderShapeValue, RigidBodyTypeValue } from '@forgeax/engine/physics';
 import {
   ANTIALIAS_FXAA,
-  Atmosphere,
-  Camera,
-  DirectionalLight,
-  Fog,
-  MeshFilter,
-  MeshRenderer,
   perspective,
-  ReflectionProbe,
   REFLECTION_PROBE_UPDATE_ON_CHANGE,
-  Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine/render';
-import { ChildOf, Name, Transform } from '@forgeax/engine/scene';
-import { Skin } from '@forgeax/engine/skinning';
 import type { AssetGuid, SceneAsset, SceneEntity } from '@forgeax/engine/types';
 import { ok } from '@forgeax/engine/types';
 import { assetGuid, guidText, PACKAGE_IDS, SUN_OUTGOING_DIRECTION } from './shared/asset-refs.ts';
 import { PLAYER_COLLIDER, PLAYER_RIG } from './shared/player-rig.ts';
-import { CAMERA_DISTANCE, CAMERA_TARGET_HEIGHT, INITIAL_CAMERA_PITCH, orbitPosition } from './shared/third-person.ts';
+import { orbitPosition } from '@forgeax/engine/scene';
+import { CAMERA_DISTANCE, CAMERA_TARGET_HEIGHT, INITIAL_CAMERA_PITCH } from './shared/third-person.ts';
 
 function meshEntity(
   key: string,
@@ -101,7 +86,7 @@ function showcaseScene(): SceneAsset {
       ),
       // Delete this entry and sphere-reflection to remove the demo prop completely.
       // To hide only its mesh, add Visibility with state VisibilityStateValue.hidden
-      // to the extra components and include Visibility in sceneComponents below.
+      // to the extra components.
       meshEntity(
         'iron-sphere',
         'Rusted Iron Sphere',
@@ -200,6 +185,7 @@ function showcaseScene(): SceneAsset {
             autoStepMinWidth: 0.15,
             snapToGroundDist: 0.24,
           },
+          CharacterMotor: { gravity: 17, jumpSpeed: 6.25 },
         },
       }),
       meshEntity('player-body', 'Player Body', assetGuid(PACKAGE_IDS.character, 'mesh/player'), [0, 0, 0], [1, 1, 1], [0, 0, 0, 1], {
@@ -245,23 +231,6 @@ export default definePack({
         path: ['entities', 'sun', 'components', 'DirectionalLight', 'intensity'],
       },
     },
-  ],
-  sceneComponents: [
-    Atmosphere,
-    Camera,
-    CharacterController,
-    ChildOf,
-    Collider,
-    DirectionalLight,
-    Fog,
-    MeshFilter,
-    MeshRenderer,
-    Name,
-    ReflectionProbe,
-    RigidBody,
-    Skin,
-    Skylight,
-    Transform,
   ],
   build: () => ok({ 'scene/showcase': showcaseScene() }),
 });

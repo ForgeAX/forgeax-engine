@@ -64,7 +64,7 @@
   },
   {
     "file": "packages/devkit/src/__tests__/project-play.e2e.test.ts",
-    "reason": "Complete seven-case real-browser acceptance runs uninstrumented in existing View shard one. External browser/worker code does not contribute to parent V8 coverage; full-profile coverage retains this case."
+    "reason": "Complete eight-case real-browser acceptance runs uninstrumented in existing View shard one. External browser/worker code does not contribute to parent V8 coverage; full-profile coverage retains this case."
   },
   {
     "file": "packages/runtime/src/__tests__/clamp-to-last.e2e.dawn.test.ts",

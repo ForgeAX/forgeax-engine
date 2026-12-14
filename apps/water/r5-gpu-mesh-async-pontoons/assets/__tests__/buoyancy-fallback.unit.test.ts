@@ -9,13 +9,15 @@ import {
   type WaterBodyAsset,
   type WaterWaveSetAsset,
 } from '@forgeax/engine/types';
-import { buildWaterPhysicsCandidateInput, WaterSystem } from '@forgeax/engine/water';
 import { beforeAll, expect, it } from 'vitest';
+// `installWaterBuoyancy` is not a package entry, so the Water it drives is the same source build.
 import {
-  installWaterBuoyancy,
+  buildWaterPhysicsCandidateInput,
   WATER_BUOYANCY_RESOURCE,
   type WaterBuoyancyState,
-} from '../../../../../packages/runtime/src/water-buoyancy';
+  WaterSystem,
+} from '../../../../../packages/water/src/index';
+import { installWaterBuoyancy } from '../../../../../packages/water/src/scene/water-buoyancy';
 import pack from '../estuary.pack';
 
 let outputs: Awaited<ReturnType<typeof pack.build>>;

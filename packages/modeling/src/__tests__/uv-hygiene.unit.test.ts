@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { measureUv } from '../compute/uv-ts';
 import { type Model, model, type OpReport } from '../model';
 import { sel } from '../selectors';
+import { uvCheckerTexture, uvHeatmapTexture } from '../uv';
 import { uvOverlapPairs } from '../uv-overlap';
-import { uvCheckerTexture, uvHeatmapTexture } from '../uv-textures';
 
 function info(report: OpReport): Record<string, number> {
   const last = report.diagnostics?.filter((d) => d.severity === 'info').at(-1);

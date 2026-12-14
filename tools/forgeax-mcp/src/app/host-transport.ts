@@ -1,5 +1,5 @@
-import { HostAssemblyError } from '@forgeax/engine-host/protocol';
-import type { HostTransportClient } from '@forgeax/engine-host/transport';
+import { HostAssemblyError } from '@forgeax/engine-devkit/host/protocol';
+import type { HostTransportClient } from '@forgeax/engine-devkit/host/transport';
 
 /** Standard Host client methods cross MCP; the Engine wire protocol stays in its public adapter. */
 export async function connectMcpHost(

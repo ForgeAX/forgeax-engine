@@ -39,7 +39,7 @@ const rules = [
 const RHI_RAW_HANDLE_TOKENS = new Set(['rawDevice', 'rawQueue', 'rawEncoder']);
 const RHI_OWNER_PREFIXES = [
   'packages/rhi-debug/src/webgpu-adapter/',
-  'packages/wgpu-wasm/pkg/',
+  'packages/render-wasm/pkg/',
   'apps/hello/debug-draw/',
   'apps/hello/cube/scripts/',
   'apps/hello/triangle/scripts/',

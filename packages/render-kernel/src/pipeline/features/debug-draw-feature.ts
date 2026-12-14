@@ -23,7 +23,7 @@ export interface DebugDrawPackedBatch {
   readonly vertexCount: number;
 }
 
-/** Structural port satisfied by `@forgeax/engine-debug-draw`'s `DebugDrawSource`. */
+/** Structural port satisfied by `@forgeax/engine-render/debug-draw`'s `DebugDrawSource`. */
 export interface DebugDrawBatchSource {
   /** Non-destructive check for staged vertices so empty frames skip the raster pass. */
   hasPending?(): boolean;

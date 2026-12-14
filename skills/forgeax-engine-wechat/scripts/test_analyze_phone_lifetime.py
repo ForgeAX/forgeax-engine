@@ -176,7 +176,7 @@ const exports={memory,rhiwgpuqueue_writeBuffer(){},rhiwgpuqueue_submit(){gl.dele
 const owner={async instantiate(){return{module:{},instance:{exports}}}};
 const wasm=observeNativeWasmErrors(owner,{lifetime:true});
 const gpu=observeNativeGlErrors(wx,undefined,{lifetime:true,readSubmitDepth:wasm.submitDepth});
-wx.createCanvas().getContext('webgl2');const native=(await owner.instantiate('wgpu.wasm', {'./wgpu_wasm_bg.js':{}})).instance.exports;
+wx.createCanvas().getContext('webgl2');const native=(await owner.instantiate('wgpu.wasm', {'./render_wasm_bg.js':{}})).instance.exports;
 for(let i=0;i<3;i++){native.rhiwgpuqueue_submit();native.rhiwgputexture_createView();native.__wbg_rhiwgputextureview_free(-1,1);now+=1000;for(const tick of timers.splice(0))tick();}
 gl.getExtension=()=>null;gpu.release();wasm.release();
 console.log(JSON.stringify({startedAt:1000,finishedAt:now,nativeWasmErrors:wasm.report,nativeGlErrors:gpu.report}));

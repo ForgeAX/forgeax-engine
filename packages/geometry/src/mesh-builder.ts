@@ -21,7 +21,7 @@ import {
   PRIMITIVE_TOPOLOGIES,
   type RawMeshData,
   type VertexLayoutDeclaration,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/geometry';
 import { meshAttributeLayout } from './mesh-storage';
 import { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 import {

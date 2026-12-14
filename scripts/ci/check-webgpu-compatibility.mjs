@@ -15,9 +15,9 @@ const ignored = new Set([
   '.git',
 ]);
 const candidateRoots = /^(?:packages|apps|templates)\//;
-const owners = /^packages\/(?:rhi(?:-[^/]+)?|wgpu-wasm)\/src\//;
+const owners = /^packages\/(?:rhi-[^/]+|render-wasm)\/src\//;
 const webgpuGitlinks = new Set(['third_party/wgpu']);
-const typesManifests = new Set(['packages/rhi/package.json', 'pnpm-lock.yaml']);
+const typesManifests = new Set(['packages/rhi-debug/package.json', 'pnpm-lock.yaml']);
 const nativeToken =
   /\b(?:GPU[A-Z]\w*|navigator\.gpu|requestAdapter)\b|@(?:builtin|group|compute|fragment|vertex)\s*\(/;
 const reviewPrefix = 'WebGPU-Compatibility-Review:';

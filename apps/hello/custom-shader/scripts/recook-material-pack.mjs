@@ -28,7 +28,7 @@ const sourceSnapshot = alternate
       },
     })
   : undefined;
-const wasm = JSON.parse(await readFile(resolve(app, '../../../packages/wgpu-wasm/pkg/provenance.json'), 'utf8'));
+const wasm = JSON.parse(await readFile(resolve(app, '../../../packages/render-wasm/pkg/provenance.json'), 'utf8'));
 const cooker = createMaterialPackCooker([root], sourceSnapshot === undefined ? {} : { sourceSnapshot });
 const rows = [];
 const publications = [];

@@ -1,17 +1,11 @@
-import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
 /// <reference types="@webgpu/types" />
 
-import type { RhiInstance } from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
-import { err } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
+import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
+import { debugFailure } from '../errors';
 import type { BootstrapResource, Tape } from '../protocol/types';
 import { openReplay, type ReplayBackend } from '../replay/session';
-
-interface DawnPack {
-  readonly rhi: RhiInstance;
-  readonly createShaderModule: ReplayBackend['createShaderModule'];
-}
+import { requestRealGpuDevice } from './helpers/real-gpu-device';
 
 const SKIP_DAWN = process.env.FORGEAX_SKIP_DAWN === '1';
 const WIDTH = 32;
@@ -29,20 +23,6 @@ const FRAGMENT_SHADER = `
 fn main() -> @location(0) vec4<f32> {
   return vec4<f32>(1.0, 0.0, 0.0, 1.0);
 }`;
-
-async function loadDawn(): Promise<DawnPack> {
-  return (await import('../webgpu-adapter/index')) as unknown as DawnPack;
-}
-
-async function freshDevice(pack: DawnPack) {
-  const adapter = await pack.rhi.requestAdapter();
-  expect(adapter.ok).toBe(true);
-  if (!adapter.ok) throw new Error(`Dawn admission failed: ${adapter.error.code}`);
-  const device = await adapter.value.requestDevice();
-  expect(device.ok).toBe(true);
-  if (!device.ok) throw new Error(`Dawn device admission failed: ${device.error.code}`);
-  return device.value;
-}
 
 function bootstrap(
   handleId: string,
@@ -237,7 +217,6 @@ describe.skipIf(SKIP_DAWN)('ReplaySession Dawn contract', () => {
   it.each([
     0x84, 0x184, 0x06,
   ])('restores captured buffer bytes without COPY_DST (usage %i)', async (usage) => {
-    const pack = await loadDawn();
     const expected = new Uint8Array([17, 31, 63, 127, 5, 9, 13, 21]);
     const tape: Tape = {
       header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 1 },
@@ -256,12 +235,8 @@ describe.skipIf(SKIP_DAWN)('ReplaySession Dawn contract', () => {
       events: [],
       blobs: [{ hash: 'seed', bytes: expected, compression: 'none' }],
     };
-    const replay = (
-      await openReplay(tape, {
-        device: await freshDevice(pack),
-        createShaderModule: pack.createShaderModule,
-      })
-    ).unwrap();
+    const device = await requestRealGpuDevice();
+    const replay = (await openReplay(tape, device)).unwrap();
     try {
       expect(equalBytes((await replay.readResource('buffer:seed')).unwrap().bytes, expected)).toBe(
         true,
@@ -269,6 +244,7 @@ describe.skipIf(SKIP_DAWN)('ReplaySession Dawn contract', () => {
       expect(tape.bootstrap[0]?.create.desc).toEqual({ size: expected.length, usage });
     } finally {
       (await replay.dispose()).unwrap();
+      device.destroy();
     }
   });
 
@@ -276,59 +252,62 @@ describe.skipIf(SKIP_DAWN)('ReplaySession Dawn contract', () => {
     'explicit',
     'auto',
   ] as const)('replays a triangle with %s layout and returns attachment bytes through inspectWork', async (layout) => {
-    const pack = await loadDawn();
     const tape = triangleTape(layout);
-    const first = await openReplay(tape, {
-      device: await freshDevice(pack),
-      createShaderModule: pack.createShaderModule,
-    });
-    expect(first.ok).toBe(true);
-    if (!first.ok) throw new Error(first.error.hint);
-    const baseline = await first.value.inspectWork(0, ['pixels']);
-    expect(
-      baseline.ok,
-      baseline.ok ? undefined : `${baseline.error.code}: ${JSON.stringify(baseline.error.detail)}`,
-    ).toBe(true);
-    if (!baseline.ok) throw new Error(baseline.error.hint);
-    expect(baseline.value.attachment?.bytes.byteLength).toBe(WIDTH * HEIGHT * 4);
-    expect(
-      equalBytes(baseline.value.attachment?.bytes.slice(0, 4), new Uint8Array([23, 23, 23, 23])),
-    ).toBe(true);
-    expect(baseline.value.attachment?.provenance.resourceId).toBe('texture-view:rt');
-    expect(baseline.value.attachment?.provenance.selectedWorkIndex).toBe(0);
-    expect(baseline.value.attachment?.provenance.subresource).toBeNull();
+    const firstDevice = await requestRealGpuDevice();
+    const secondDevice = await requestRealGpuDevice();
+    try {
+      const first = await openReplay(tape, firstDevice);
+      expect(first.ok).toBe(true);
+      if (!first.ok) throw new Error(first.error.hint);
+      const baseline = await first.value.inspectWork(0, ['pixels']);
+      expect(
+        baseline.ok,
+        baseline.ok
+          ? undefined
+          : `${baseline.error.code}: ${JSON.stringify(baseline.error.detail)}`,
+      ).toBe(true);
+      if (!baseline.ok) throw new Error(baseline.error.hint);
+      expect(baseline.value.attachment?.bytes.byteLength).toBe(WIDTH * HEIGHT * 4);
+      expect(
+        equalBytes(baseline.value.attachment?.bytes.slice(0, 4), new Uint8Array([23, 23, 23, 23])),
+      ).toBe(true);
+      expect(baseline.value.attachment?.provenance.resourceId).toBe('texture-view:rt');
+      expect(baseline.value.attachment?.provenance.selectedWorkIndex).toBe(0);
+      expect(baseline.value.attachment?.provenance.subresource).toBeNull();
 
-    const selected = await first.value.readResourceAtWork('texture-view:rt', 0);
-    expect(
-      selected.ok,
-      selected.ok ? undefined : `${selected.error.code}: ${JSON.stringify(selected.error.detail)}`,
-    ).toBe(true);
-    if (!selected.ok) throw new Error(selected.error.hint);
-    expect(selected.value.provenance.selectedWorkIndex).toBe(0);
-    expect(equalBytes(selected.value.bytes, baseline.value.attachment?.bytes)).toBe(true);
-    const bootstrap = await first.value.readResource('texture-view:rt');
-    if (!bootstrap.ok) throw new Error(bootstrap.error.hint);
-    expect(bootstrap.value.provenance.selectedWorkIndex).toBeUndefined();
-    expect(equalBytes(selected.value.bytes, bootstrap.value.bytes)).toBe(false);
+      const selected = await first.value.readResourceAtWork('texture-view:rt', 0);
+      expect(
+        selected.ok,
+        selected.ok
+          ? undefined
+          : `${selected.error.code}: ${JSON.stringify(selected.error.detail)}`,
+      ).toBe(true);
+      if (!selected.ok) throw new Error(selected.error.hint);
+      expect(selected.value.provenance.selectedWorkIndex).toBe(0);
+      expect(equalBytes(selected.value.bytes, baseline.value.attachment?.bytes)).toBe(true);
+      const boot = await first.value.readResource('texture-view:rt');
+      if (!boot.ok) throw new Error(boot.error.hint);
+      expect(boot.value.provenance.selectedWorkIndex).toBeUndefined();
+      expect(equalBytes(selected.value.bytes, boot.value.bytes)).toBe(false);
 
-    const second = await openReplay(tape, {
-      device: await freshDevice(pack),
-      createShaderModule: pack.createShaderModule,
-    });
-    expect(second.ok).toBe(true);
-    if (!second.ok) throw new Error(second.error.hint);
-    const replay = await second.value.inspectWork(0, ['pixels']);
-    expect(replay.ok).toBe(true);
-    if (!replay.ok) throw new Error(replay.error.hint);
-    expect(equalBytes(replay.value.attachment?.bytes, baseline.value.attachment?.bytes)).toBe(true);
-    expect((await first.value.dispose()).ok).toBe(true);
-    expect((await second.value.dispose()).ok).toBe(true);
+      const second = await openReplay(tape, secondDevice);
+      expect(second.ok).toBe(true);
+      if (!second.ok) throw new Error(second.error.hint);
+      const replay = await second.value.inspectWork(0, ['pixels']);
+      expect(replay.ok).toBe(true);
+      if (!replay.ok) throw new Error(replay.error.hint);
+      expect(equalBytes(replay.value.attachment?.bytes, baseline.value.attachment?.bytes)).toBe(
+        true,
+      );
+      expect((await first.value.dispose()).ok).toBe(true);
+      expect((await second.value.dispose()).ok).toBe(true);
+    } finally {
+      firstDevice.destroy();
+      secondDevice.destroy();
+    }
   }, 60_000);
 
   it('executes command buffers submitted before the selected encoder, even when recorded later', async () => {
-    // A renderer may record a mip/upload encoder after the frame encoder but
-    // submit it first; the frame then loads the target that encoder wrote.
-    const pack = await loadDawn();
     const tape = triangleTape();
     const events = [...tape.events];
     const finishAt = events.findIndex((event) => event.kind === 'finish');
@@ -359,16 +338,16 @@ describe.skipIf(SKIP_DAWN)('ReplaySession Dawn contract', () => {
       { kind: 'frameMark', frameIdx: 0 },
     ] as unknown as Tape['events'];
     events.splice(finishAt, 3, ...later);
+    const device = await requestRealGpuDevice();
     const replay = (
       await openReplay(
         { ...tape, events, header: { ...tape.header, eventCount: events.length } },
-        { device: await freshDevice(pack), createShaderModule: pack.createShaderModule },
+        device,
       )
     ).unwrap();
     try {
       const inspected = (await replay.inspectWork(0, ['pixels'])).unwrap();
       const bytes = inspected.attachment?.bytes;
-      // The uncovered corner carries the earlier-submitted clear, not the seed.
       expect(equalBytes(bytes?.slice(0, 4), new Uint8Array([255, 0, 255, 255]))).toBe(true);
       const center = ((HEIGHT / 2) * WIDTH + WIDTH / 2) * 4;
       expect(equalBytes(bytes?.slice(center, center + 4), new Uint8Array([255, 0, 0, 255]))).toBe(
@@ -376,15 +355,13 @@ describe.skipIf(SKIP_DAWN)('ReplaySession Dawn contract', () => {
       );
     } finally {
       (await replay.dispose()).unwrap();
+      device.destroy();
     }
   }, 60_000);
 
   it('resolves an MSAA attachment for pixels and rejects direct MSAA readback', async () => {
-    const pack = await loadDawn();
-    const replayResult = await openReplay(msaaTriangleTape(), {
-      device: await freshDevice(pack),
-      createShaderModule: pack.createShaderModule,
-    });
+    const device = await requestRealGpuDevice();
+    const replayResult = await openReplay(msaaTriangleTape(), device);
     expect(replayResult.ok).toBe(true);
     if (!replayResult.ok) throw new Error(replayResult.error.hint);
 
@@ -422,35 +399,38 @@ describe.skipIf(SKIP_DAWN)('ReplaySession Dawn contract', () => {
       expect(directMsaa.error.detail).toMatchObject({ resourceId: 'texture:msaa' });
     } finally {
       expect((await replayResult.value.dispose()).ok).toBe(true);
+      device.destroy();
     }
   }, 60_000);
 
   it('reports the first shader factory failure on a real Dawn device', async () => {
-    const pack = await loadDawn();
-    const device = await freshDevice(pack);
-    const failingBackend: ReplayBackend = {
-      device,
-      createShaderModule: async () =>
-        err(
-          new RhiError({
-            code: 'shader-compile-failed',
-            expected: 'shader compilation succeeds',
-            hint: 'test factory failure',
+    const device = await requestRealGpuDevice();
+    try {
+      const failingBackend: ReplayBackend = {
+        device,
+        createShaderModule: async () =>
+          debugFailure('replay-event-failed', {
+            eventIndex: 0,
+            kind: 'createShaderModule',
+            stage: 'create',
+            cause: 'shader-compile-failed: test factory failure',
           }),
-        ),
-    };
-    const replay = await openReplay(triangleTape(), failingBackend);
-    expect(replay.ok).toBe(true);
-    if (!replay.ok) throw new Error(replay.error.hint);
-    const inspection = await replay.value.inspectWork(0);
-    expect(inspection.ok).toBe(false);
-    if (!inspection.ok) {
-      expect(inspection.error.code).toBe('replay-event-failed');
-      if (inspection.error.code === 'replay-event-failed') {
-        expect(inspection.error.detail?.kind).toBe('createShaderModule');
-        expect(inspection.error.detail?.stage).toBe('create');
+      };
+      const replay = await openReplay(triangleTape(), failingBackend);
+      expect(replay.ok).toBe(true);
+      if (!replay.ok) throw new Error(replay.error.hint);
+      const inspection = await replay.value.inspectWork(0);
+      expect(inspection.ok).toBe(false);
+      if (!inspection.ok) {
+        expect(inspection.error.code).toBe('replay-event-failed');
+        if (inspection.error.code === 'replay-event-failed') {
+          expect(inspection.error.detail?.kind).toBe('createShaderModule');
+          expect(inspection.error.detail?.stage).toBe('create');
+        }
       }
+      expect((await replay.value.dispose()).ok).toBe(true);
+    } finally {
+      device.destroy();
     }
-    expect((await replay.value.dispose()).ok).toBe(true);
   }, 60_000);
 });

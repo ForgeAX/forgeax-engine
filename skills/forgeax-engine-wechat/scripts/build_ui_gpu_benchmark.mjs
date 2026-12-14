@@ -77,9 +77,9 @@ if (reference) {
   )
     throw Error('Current UI native glue does not match the frozen reference WASM');
   if (values.backend === 'wgpu-webgl2') {
-    for (const name of ['wgpu_wasm_bg.wasm', 'wgpu_wasm.js', 'provenance.json']) {
+    for (const name of ['render_wasm_bg.wasm', 'render_wasm.js', 'provenance.json']) {
       if (
-        (await identity(join(engine, 'packages/wgpu-wasm/pkg', name))).sha256 !==
+        (await identity(join(engine, 'packages/render-wasm/pkg', name))).sha256 !==
         referenceInputs.files[`pkg/${name}`].sha256
       )
         throw Error(`Current wgpu native input does not match the reference: ${name}`);
@@ -91,7 +91,7 @@ await (
 ).verifyProvenance();
 if (values.backend === 'wgpu-webgl2')
   await (
-    await import(pathToFileURL(join(engine, 'packages/wgpu-wasm/scripts/provenance.mjs')).href)
+    await import(pathToFileURL(join(engine, 'packages/render-wasm/scripts/provenance.mjs')).href)
   ).verifyProvenance();
 await mkdir(out);
 if (reference && !interactive)
@@ -184,7 +184,7 @@ const aliases = {
       ? 'packages/rhi-debug/src/webgpu-adapter/index.ts'
       : 'packages/rhi-wgpu/src/index.ts',
   '@forgeax/engine-rhi-wgpu/wasm-runtime': 'packages/rhi-wgpu/src/wasm-browser.ts',
-  '@forgeax/engine-wgpu-wasm': 'packages/wgpu-wasm/src/index.ts',
+  '@forgeax/engine-render-wasm': 'packages/render-wasm/src/index.ts',
   '@probe/gpu-ui-raster': 'packages/render/src/assembly/gpu-ui-raster.ts',
   '@probe/ui-compositor': 'packages/render/src/assembly/ui-compositor.ts',
   '@probe/ui-blitz': 'packages/ui-blitz/src/index.ts',
@@ -206,7 +206,7 @@ if (values.host === 'wechat') {
   aliases['@forgeax/engine/platform-wechat/standards'] =
     'packages/platform-wechat/src/standards.ts';
   aliases['@forgeax/engine-platform'] = 'packages/platform/src/index.ts';
-  aliases['@forgeax/engine/wgpu-wasm/native-host'] = 'packages/wgpu-wasm/src/native-host.ts';
+  aliases['@forgeax/engine/render-wasm/native-host'] = 'packages/render-wasm/src/native-host.ts';
 }
 const alias = Object.fromEntries(
   Object.entries(aliases).map(([name, path]) => [name, join(engine, path)]),
@@ -221,7 +221,7 @@ try {
   if (values.host === 'wechat') {
     nativeTemporary = await mkdtemp(join(tmpdir(), 'forgeax-ui-benchmark-'));
     const { buildNativeWgpu } = await import(
-      pathToFileURL(join(engine, 'packages/wgpu-wasm/scripts/native-build.mjs')).href
+      pathToFileURL(join(engine, 'packages/render-wasm/scripts/native-build.mjs')).href
     );
     const built = await buildNativeWgpu({ out: join(nativeTemporary, 'binding') });
     nativeReceipt = built.receipt;
@@ -271,7 +271,7 @@ try {
   if (values.host === 'wechat') {
     for (const [source, target] of [
       [wasmPath, 'ui/ui.wasm.br'],
-      [join(engine, 'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm'), 'ui/wgpu.wasm.br'],
+      [join(engine, 'packages/render-wasm/pkg/render_wasm_bg.wasm'), 'ui/wgpu.wasm.br'],
     ]) {
       const bytes = await readFile(source);
       const compressed = brotliCompressSync(bytes, {
@@ -333,8 +333,8 @@ try {
     await copyFile(wasmPath, join(out, 'ui.wasm'));
     if (values.backend === 'wgpu-webgl2') {
       await mkdir(join(out, 'pkg'));
-      for (const name of ['wgpu_wasm_bg.wasm', 'wgpu_wasm.js', 'provenance.json']) {
-        await copyFile(join(engine, 'packages/wgpu-wasm/pkg', name), join(out, 'pkg', name));
+      for (const name of ['render_wasm_bg.wasm', 'render_wasm.js', 'provenance.json']) {
+        await copyFile(join(engine, 'packages/render-wasm/pkg', name), join(out, 'pkg', name));
         backendFiles.push(`pkg/${name}`);
       }
     }

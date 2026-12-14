@@ -1,0 +1,51 @@
+{
+  "name": "@forgeax/app-tower",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "pnpm@12.15.0",
+  "type": "module",
+  "description": "Astral Clocktower (Fading Light Sanctuary) — 100% procedural ForgeAX 3D Gothic boss sanctuary.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "check": "forgeax project engine use-local ../.. && forgeax project check",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "forgeax project build",
+    "dev": "forgeax dev start",
+    "preview": "forgeax project preview",
+    "play:release": "forgeax project play scripts/playthrough-player.mjs --release --require-ui",
+    "package": "forgeax project package --format web-zip"
+  },
+  "dependencies": {
+    "@forgeax/engine": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.40",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12"
+  },
+  "forgeax": {
+    "metrics": {
+      "bundle-size": {
+        "enabled": false,
+        "reason": "The browser build publishes multiple hashed files."
+      },
+      "fps": {
+        "enabled": false,
+        "reason": "Runtime acceptance uses the release playthrough."
+      },
+      "bench": {
+        "enabled": false,
+        "reason": "Covered by functional and gameplay acceptance."
+      },
+      "gate": {
+        "enabled": true,
+        "command": "pnpm --filter @forgeax/app-tower test"
+      },
+      "spike-report": {
+        "enabled": false,
+        "reason": "This workspace is a playable demo or its source library."
+      }
+    }
+  }
+}

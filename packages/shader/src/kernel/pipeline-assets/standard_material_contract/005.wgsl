@@ -1,0 +1,1 @@
+  @location(__FX_TPL_0__) v_color: vec4<f32>,

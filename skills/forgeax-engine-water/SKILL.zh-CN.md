@@ -8,6 +8,8 @@
 
 ForgeAX 的水体能力由 `@forgeax/engine/water`（核心资产/状态/查询/浮力/模拟协议）、`@forgeax/engine/scene`（场景实例与探针组件）、`@forgeax/engine/render`（WaterInfo、WaterMesh、Single-Layer Water、水下后处理与流体渲染特征）及 `@forgeax/engine/water/caustics` 协同提供。
 
+水体是 App 的可选附加项（自 0.8 起）。向 `createApp` 传入 `@forgeax/engine/water/app` 的 `water: appWater`，或在执行引导返回对象中给出 `water`；DevKit 项目改为在构建根中声明 `devkitAppOptions.water: true`。未提供时 App 不加载水体代码、不绘制水体，水体资产加载会报出缺失解码器的错误。
+
 不要用普通半透明几何体冒充真实水体；按需求从下表选择对应的引擎能力与入口：
 
 | 场景需求 | 选用的引擎能力 | 核心入口 / API |
@@ -143,7 +145,7 @@ Single-Layer Water 提供三条可按水体分支独立配置的泡沫通道：
 - **浮力物理**：为刚体根实体挂载 `WaterPontoonSet`（`configurationVersion: 1`，1~32 个浮筒点，支持相对局部坐标或 Socket 绑定）；启用 `WaterBuoyancy.asyncEnabled` 与根实体 `useAsyncPath` 可切至 Worker 异步求解；订阅 `WaterBuoyancy.splashWakeEvents` 驱动飞溅与尾迹 VFX。
 - **接触探针与局部流体**：给涉水石头、木桩、栈桥立柱和船体挂 `WaterContactProbeSet`，并通过 RenderFeature 注册 `createWaterFluidFeature({ contactFoam: { resolution, decayPerSecond, strengthPerMps } })`（DevKit 工程挂在 `devkitAppOptions.renderFeatures`）。动态涟漪与浅水场通过 `WaterFluidSimulation` 绑定 `water-simulation-recipe`（`system: 'fluid-simulation'`，推荐 `configurationVersion: 2`），用 `enqueueImpulse` 注入波纹并可选开启 `waveFoam`。
 - **高级浅水、River Bake 与 World Ocean FFT**：通过 `water-advanced` Pack Recipe 接入（`createAdvancedSimulation`、`prepareWaterRiverBake`、`requestOceanPatch`）。World Ocean Patch 支持 `ocean-spectrum-fft/2` 与 `mode-projected-gravity/1`（入水 `entryWaveMultiplier`、航行 `surfaceTransportMultiplier`、`enqueueWaveImpulse`、`configureOceanPatchQueries` 残差浮力及 `configurationVersion: 2` 的 `visualNormalDetailFft`），材质侧经 `renderFeatureTextureSource` 与独立静态开关绑定。
-- **焦散与共享 Gerstner 表面**：从 `@forgeax/engine/water/caustics` 引入 `createWaterGerstnerCausticsFeature` 与 `createWaterCausticsReceiverFeature`（追加焦散 Shader 根目录时保留 `...materialShaderSourceRoots()`）。自定义效果同步固定高度 Lake/Ocean 波面时，绑定 `waterGerstnerSurfaceSource` / `waterGerstnerSurfaceBindings` 并在 WGSL 中调用 `forgeax_material::water_waves::sampleWaterGerstnerSurface`。
+- **焦散与共享 Gerstner 表面**：从 `@forgeax/engine/water/caustics` 引入 `createWaterGerstnerCausticsFeature` 与 `createWaterCausticsReceiverFeature`（追加焦散 Shader 根目录时保留 `...materialShaderSourceRoots()`）。自定义效果同步固定高度 Lake/Ocean 波面时，绑定 `waterGerstnerSurfaceSource` / `waterGerstnerSurfaceBindings`（后者来自 `@forgeax/engine/water/render`）并在 WGSL 中调用 `forgeax_material::water_waves::sampleWaterGerstnerSurface`。
 
 ## WaterMesh 运行时、切换与降级
 

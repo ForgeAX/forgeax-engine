@@ -2,7 +2,7 @@ import { X } from 'lucide-react';
 import { IconButton } from '@forgeax/view-components';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from '../i18n/useTranslation';
-import { dirOfPath, fileSupportsDualPreview, resolveDualPreviewFile } from './format';
+import { fileSupportsDualPreview, parentFolderPath, resolveDualPreviewFile } from './format';
 import { itemIcon } from './icons';
 import { assetKindLabel, fileKindLabel } from './derived-view';
 import { FileContentPreview } from './preview/FileContentPreview';
@@ -158,17 +158,18 @@ export function CBPreviewPanel({
   }
 
   const Icon = itemIcon(previewItem, true);
-  const meta = previewItem.type === 'folder'
+  const baseMeta = previewItem.type === 'folder'
     ? t('contentBrowser.preview.folderMeta', { path: previewItem.path || projectLabel })
     : previewItem.type === 'file'
       ? t('contentBrowser.preview.fileMeta', { kind: previewItem.kindLabel, path: previewItem.path })
       : t('contentBrowser.preview.assetMeta', { kind: assetKindLabel(previewItem.kind, t), path: previewItem.packPath });
+  const meta = previewItem.readOnly ? `${baseMeta} · ${t('contentBrowser.readOnlyBadge')}` : baseMeta;
 
   let body;
   if (previewItem.type === 'folder') {
     const kids = [
-      ...foldersInPath.filter((folder) => dirOfPath(folder.path) === previewItem.path),
-      ...diskFiles.filter((entry) => dirOfPath(entry.path) === previewItem.path),
+      ...foldersInPath.filter((folder) => parentFolderPath(folder.path, folder.librarySpecifier) === previewItem.path),
+      ...diskFiles.filter((entry) => parentFolderPath(entry.path, entry.librarySpecifier) === previewItem.path),
     ].slice(0, 40);
     body = kids.length === 0 ? (
       <div className="cb-preview-note">{t('contentBrowser.preview.emptyFolder')}</div>

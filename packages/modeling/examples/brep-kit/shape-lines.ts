@@ -1,7 +1,7 @@
 // B-rep line layers: classified feature edges and per-face (u, v) iso-parameter lines.
 // Both read the exact Shape (curves, pcurves, surfaces), never the tessellation.
 
-import { curvePoint, curveTangent, pcurvePoint } from '../../src/brep/curves.ts';
+import { curvePoint, curveTangent, pcurvePoint } from '../../src/brep/surfaces.ts';
 import { surfaceNormal, surfacePoint } from '../../src/brep/surfaces.ts';
 import type { Face, Shape } from '../../src/brep/types.ts';
 import type { P2, P3 } from '../../src/brep/vec.ts';

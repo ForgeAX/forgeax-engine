@@ -13,7 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
-import { resolveAsset } from '../../../packages/wgpu-wasm/scripts/content-key.mjs';
+import { resolveAsset } from '../../../packages/render-wasm/scripts/content-key.mjs';
 import {
   projectSharedShader,
   reusableSharedShader,
@@ -36,7 +36,7 @@ function fixture() {
   write(join(root, 'pnpm-lock.yaml'), 'fixture');
   for (const [owner, manifest] of Object.entries({
     compiler: { name: '@fixture/compiler' },
-    'vfx-render': { name: '@forgeax/engine-vfx-render' },
+    vfx: { name: '@forgeax/engine-vfx' },
     'vite-plugin-shader': {
       name: '@forgeax/engine-vite-plugin-shader',
       dependencies: { '@fixture/compiler': 'workspace:*' },
@@ -45,7 +45,7 @@ function fixture() {
     write(join(root, 'packages', owner, 'package.json'), JSON.stringify(manifest));
   write(join(root, 'packages/compiler/dist/index.js'), 'compiler');
   write(join(root, 'packages/shader/src/surface.wgsl'), 'source');
-  write(join(root, 'packages/wgpu-wasm/pkg/compiler.wasm'), 'naga');
+  write(join(root, 'packages/render-wasm/pkg/compiler.wasm'), 'naga');
   for (const file of [
     'scripts/build-shared-inputs.mjs',
     'scripts/lib/shader-source-budget.mjs',
@@ -120,7 +120,7 @@ test('rejects source, compiler, profile, payload and receipt drift before publis
       ),
     (f) => f.write(join(f.root, 'packages/compiler/dist/index.js'), 'changed compiler'),
     (f) => f.write(join(f.root, 'packages/shader/src/surface.wgsl'), 'changed WGSL'),
-    (f) => f.write(join(f.root, 'packages/wgpu-wasm/pkg/compiler.wasm'), 'changed naga'),
+    (f) => f.write(join(f.root, 'packages/render-wasm/pkg/compiler.wasm'), 'changed naga'),
     (f) => {
       f.manifest.shaderBuild.inputFingerprint = sharedShaderInputFingerprint(f.root, {
         pointShadows: true,
@@ -230,8 +230,8 @@ for (const baseDirectory of [
 test('Core adoption pairs BASE with exact native bytes from its admitted producer', async () => {
   const f = fixture();
   try {
-    const producer = join(f.extracted, 'packages/wgpu-wasm/pkg');
-    const consumer = join(f.root, 'packages/wgpu-wasm/pkg');
+    const producer = join(f.extracted, 'packages/render-wasm/pkg');
+    const consumer = join(f.root, 'packages/render-wasm/pkg');
     await nativeBundle(f, producer, 'Core');
     rmSync(consumer, { recursive: true });
     cpSync(producer, consumer, { recursive: true });
@@ -244,9 +244,9 @@ test('Core adoption pairs BASE with exact native bytes from its admitted produce
     assert.throws(() => restoreCoreBaseShader(f.root, f.extracted), /identity mismatch/);
     await coreInputs.restoreCoreCompiler(f.root, f.extracted);
     restoreCoreBaseShader(f.root, f.extracted);
-    assert.equal(readFileSync(join(consumer, 'wgpu_wasm.js'), 'utf8'), 'Core glue');
+    assert.equal(readFileSync(join(consumer, 'render_wasm.js'), 'utf8'), 'Core glue');
     assert.equal(
-      readFileSync(join(f.root, 'packages/wgpu-wasm/dist/wgpu_wasm_glue.bytes'), 'utf8'),
+      readFileSync(join(f.root, 'packages/render-wasm/dist/render_wasm_glue.bytes'), 'utf8'),
       'Core glue',
     );
     assert.equal(readFileSync(join(f.root, 'packages/compiler/dist/index.js'), 'utf8'), 'compiler');
@@ -263,10 +263,10 @@ for (const drift of ['wasm', 'glue', 'source', 'revision']) {
   test(`Core native admission rejects ${drift} drift before publishing`, async () => {
     const f = fixture();
     try {
-      const producer = join(f.extracted, 'packages/wgpu-wasm/pkg');
+      const producer = join(f.extracted, 'packages/render-wasm/pkg');
       await nativeBundle(f, producer, 'Core');
-      if (drift === 'wasm') f.write(join(producer, 'wgpu_wasm_bg.wasm'), 'corrupted');
-      if (drift === 'glue') f.write(join(producer, 'wgpu_wasm.js'), 'corrupted');
+      if (drift === 'wasm') f.write(join(producer, 'render_wasm_bg.wasm'), 'corrupted');
+      if (drift === 'glue') f.write(join(producer, 'render_wasm.js'), 'corrupted');
       if (drift === 'source') {
         const path = join(producer, 'provenance.json');
         const manifest = JSON.parse(readFileSync(path));
@@ -281,10 +281,13 @@ for (const drift of ['wasm', 'glue', 'source', 'revision']) {
         );
       await assert.rejects(coreInputs.restoreCoreCompiler(f.root, f.extracted));
       assert.equal(
-        readFileSync(join(f.root, 'packages/wgpu-wasm/pkg/compiler.wasm'), 'utf8'),
+        readFileSync(join(f.root, 'packages/render-wasm/pkg/compiler.wasm'), 'utf8'),
         'naga',
       );
-      assert.equal(existsSync(join(f.root, 'packages/wgpu-wasm/dist/wgpu_wasm_glue.bytes')), false);
+      assert.equal(
+        existsSync(join(f.root, 'packages/render-wasm/dist/render_wasm_glue.bytes')),
+        false,
+      );
     } finally {
       rmSync(f.directory, { recursive: true, force: true });
     }
@@ -298,7 +301,7 @@ for (const mutation of ['none', 'revision', 'source', 'wasm', 'glue', 'fingerpri
       const { restoreCoreCompiler } = await import('../restore-core-shader-inputs.mjs');
       assert.equal(typeof restoreCoreCompiler, 'function');
       const hash = (value) => createHash('sha256').update(value).digest('hex');
-      const pkg = join(f.extracted, 'packages/wgpu-wasm/pkg');
+      const pkg = join(f.extracted, 'packages/render-wasm/pkg');
       const wasm = 'original producer wasm';
       const glue = 'original producer glue';
       const facts = {
@@ -316,12 +319,12 @@ for (const mutation of ['none', 'revision', 'source', 'wasm', 'glue', 'fingerpri
       facts.compilerFingerprint = `sha256-${hash(JSON.stringify(identity))}`;
       if (mutation === 'fingerprint') facts.compilerFingerprint = 'invalid';
       f.write(join(pkg, 'provenance.json'), JSON.stringify(facts));
-      f.write(join(pkg, 'wgpu_wasm_bg.wasm'), mutation === 'wasm' ? 'tampered' : wasm);
-      f.write(join(pkg, 'wgpu_wasm.js'), mutation === 'glue' ? 'tampered' : glue);
+      f.write(join(pkg, 'render_wasm_bg.wasm'), mutation === 'wasm' ? 'tampered' : wasm);
+      f.write(join(pkg, 'render_wasm.js'), mutation === 'glue' ? 'tampered' : glue);
       if (mutation === 'none') {
         // Construct the producer's original receipt before the consumer diverges.
-        rmSync(join(f.root, 'packages/wgpu-wasm/pkg'), { recursive: true });
-        cpSync(pkg, join(f.root, 'packages/wgpu-wasm/pkg'), { recursive: true });
+        rmSync(join(f.root, 'packages/render-wasm/pkg'), { recursive: true });
+        cpSync(pkg, join(f.root, 'packages/render-wasm/pkg'), { recursive: true });
         f.manifest.shaderBuild = sharedShaderReceipt(
           f.extracted,
           f.shader,
@@ -329,7 +332,7 @@ for (const mutation of ['none', 'revision', 'source', 'wasm', 'glue', 'fingerpri
         );
         f.write(f.receipt, JSON.stringify(f.manifest));
       }
-      f.write(join(f.root, 'packages/wgpu-wasm/pkg/wgpu_wasm.js'), 'independently built glue');
+      f.write(join(f.root, 'packages/render-wasm/pkg/render_wasm.js'), 'independently built glue');
       if (mutation === 'revision')
         f.write(
           join(f.extracted, 'engine-prerequisite-build-manifest.json'),
@@ -338,22 +341,22 @@ for (const mutation of ['none', 'revision', 'source', 'wasm', 'glue', 'fingerpri
       if (mutation !== 'none') {
         await assert.rejects(restoreCoreCompiler(f.root, f.extracted));
         assert.equal(
-          readFileSync(join(f.root, 'packages/wgpu-wasm/pkg/wgpu_wasm.js'), 'utf8'),
+          readFileSync(join(f.root, 'packages/render-wasm/pkg/render_wasm.js'), 'utf8'),
           'independently built glue',
         );
       } else {
         const receipt = readFileSync(f.receipt);
         await restoreCoreCompiler(f.root, f.extracted);
         assert.equal(
-          readFileSync(join(f.root, 'packages/wgpu-wasm/pkg/wgpu_wasm.js'), 'utf8'),
+          readFileSync(join(f.root, 'packages/render-wasm/pkg/render_wasm.js'), 'utf8'),
           glue,
         );
         assert.equal(
-          readFileSync(join(f.root, 'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm'), 'utf8'),
+          readFileSync(join(f.root, 'packages/render-wasm/pkg/render_wasm_bg.wasm'), 'utf8'),
           wasm,
         );
         assert.equal(
-          readFileSync(join(f.root, 'packages/wgpu-wasm/dist/wgpu_wasm_glue.bytes'), 'utf8'),
+          readFileSync(join(f.root, 'packages/render-wasm/dist/render_wasm_glue.bytes'), 'utf8'),
           glue,
         );
         assert.deepEqual(readFileSync(f.receipt), receipt);

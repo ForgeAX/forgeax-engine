@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BrowserFrameCompleted, ExecutionReport } from '@forgeax/engine-app';
 import { parseImage } from '@forgeax/engine-image/parse-image';
-import { vitePluginRhiDebug } from '@forgeax/engine-vite-plugin-rhi-debug';
+import { vitePluginRhiDebug } from '@forgeax/engine-rhi-debug/vite';
 import { type Browser, chromium, type Page } from 'playwright';
 import { createServer, type ViteDevServer } from 'vite';
 import { expect, it } from 'vitest';

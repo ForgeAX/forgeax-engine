@@ -1,15 +1,15 @@
-import type { RhiComputePipelineOps } from '@forgeax/engine-rhi';
 import { expect } from 'vitest';
 import {
-  attachRecorder,
+  attachGpuDeviceRecorder,
   buildFrameModel,
   decodeTape,
   depthImage,
   openReplay,
   readbackImage,
+  requestReplayBackend,
 } from '../index';
 import type { Tape } from '../protocol/types';
-import * as webgpu from '../webgpu-adapter/index';
+import { ambientGpu, requestRealGpuDevice } from './helpers/real-gpu-device';
 
 const BUFFER = { COPY_SRC: 0x04, COPY_DST: 0x08, UNIFORM: 0x40, STORAGE: 0x80 };
 const TEXTURE = {
@@ -26,7 +26,6 @@ const COMPUTE = `
 @compute @workgroup_size(4)
 fn main(@builtin(global_invocation_id) id: vec3u) {
   values[id.x] = id.x * scale.x + 1u;
-  // Exact UNORM codes keep this work-output test independent of half-code rounding.
   textureStore(image, vec2u(id.x, 0u), vec4f(f32(id.x * 64u) / 255.0, 128.0 / 255.0, 1.0, 1.0));
 }`;
 
@@ -36,65 +35,49 @@ const DEPTH_ONLY = `
   return vec4f(p[i], 0.25, 1);
 }`;
 
-async function replayDevice() {
-  return (await (await webgpu.rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-}
-
 async function openFresh(tape: Tape) {
-  return (
-    await openReplay(tape, {
-      device: await replayDevice(),
-      createShaderModule: webgpu.createShaderModule,
-    })
-  ).unwrap();
+  const backend = (await requestReplayBackend(tape, ambientGpu())).unwrap();
+  const replay = (await openReplay(tape, backend)).unwrap();
+  return { backend, replay };
 }
 
 /** A compute dispatch's storage buffer and storage texture are first-class work outputs. */
 export async function verifyComputeOutputs() {
-  const recorder = attachRecorder(webgpu).unwrap();
-  const device = (
-    await (await recorder.backend.rhi.requestAdapter()).unwrap().requestDevice()
-  ).unwrap();
-  const uniform = device
-    .createBuffer({ size: 16, usage: BUFFER.UNIFORM | BUFFER.COPY_DST })
-    .unwrap();
-  device.queue.writeBuffer(uniform, 0, new Uint32Array([3, 0, 0, 0])).unwrap();
-  const values = device
-    .createBuffer({ size: 16, usage: BUFFER.STORAGE | BUFFER.COPY_SRC })
-    .unwrap();
-  const texture = device
-    .createTexture({
-      size: { width: 4, height: 1 },
-      format: 'rgba8unorm',
-      usage: TEXTURE.STORAGE_BINDING | TEXTURE.COPY_SRC,
-    })
-    .unwrap();
-  const view = device.createTextureView(texture, {}).unwrap();
-  const shader = (await recorder.backend.createShaderModule(device, { code: COMPUTE })).unwrap();
-  const pipeline = device
-    .createComputePipeline({ layout: 'auto', compute: { module: shader, entryPoint: 'main' } })
-    .unwrap();
-  const group = device
-    .createBindGroup({
-      layout: (pipeline as unknown as RhiComputePipelineOps).getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { kind: 'buffer', value: { buffer: uniform } } },
-        { binding: 1, resource: { kind: 'buffer', value: { buffer: values } } },
-        { binding: 2, resource: { kind: 'textureView', value: view } },
-      ],
-    })
-    .unwrap();
+  const device = await requestRealGpuDevice();
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
+  const uniform = device.createBuffer({ size: 16, usage: BUFFER.UNIFORM | BUFFER.COPY_DST });
+  device.queue.writeBuffer(uniform, 0, new Uint32Array([3, 0, 0, 0]));
+  const values = device.createBuffer({ size: 16, usage: BUFFER.STORAGE | BUFFER.COPY_SRC });
+  const texture = device.createTexture({
+    size: { width: 4, height: 1 },
+    format: 'rgba8unorm',
+    usage: TEXTURE.STORAGE_BINDING | TEXTURE.COPY_SRC,
+  });
+  const view = texture.createView({});
+  const shader = device.createShaderModule({ code: COMPUTE });
+  const pipeline = device.createComputePipeline({
+    layout: 'auto',
+    compute: { module: shader, entryPoint: 'main' },
+  });
+  const group = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: uniform } },
+      { binding: 1, resource: { buffer: values } },
+      { binding: 2, resource: view },
+    ],
+  });
   try {
     await device.queue.onSubmittedWorkDone();
     const captured = recorder.captureFrame();
     (await recorder.frameBoundary()).unwrap();
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const encoder = device.createCommandEncoder({});
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
     pass.dispatchWorkgroups(1);
     pass.end();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
     (await recorder.frameBoundary()).unwrap();
     const tape = decodeTape((await captured).unwrap().bytes).unwrap();
@@ -104,7 +87,7 @@ export async function verifyComputeOutputs() {
       'read-write',
       'write',
     ]);
-    const replay = await openFresh(tape);
+    const { backend, replay } = await openFresh(tape);
     try {
       const inspection = (await replay.inspectWork(0, ['outputs', 'pixels'])).unwrap();
       const outputs = inspection.outputs ?? [];
@@ -123,51 +106,45 @@ export async function verifyComputeOutputs() {
       expect(pixels?.provenance.selectedWorkIndex).toBe(0);
     } finally {
       (await replay.dispose()).unwrap();
+      backend.dispose();
     }
   } finally {
-    device.destroyBuffer(uniform).unwrap();
-    device.destroyBuffer(values).unwrap();
-    device.destroyTexture(texture).unwrap();
+    uniform.destroy();
+    values.destroy();
+    texture.destroy();
     (await recorder.dispose()).unwrap();
+    device.destroy();
   }
 }
 
 /** A depth-only pass into one shadow-array layer reads back as a depth image of that layer. */
 export async function verifyDepthOnlyLayerOutput() {
-  const recorder = attachRecorder(webgpu).unwrap();
-  const device = (
-    await (await recorder.backend.rhi.requestAdapter()).unwrap().requestDevice()
-  ).unwrap();
-  const depth = device
-    .createTexture({
-      size: { width: 4, height: 4, depthOrArrayLayers: 2 },
-      format: 'depth32float',
-      usage: TEXTURE.RENDER_ATTACHMENT | TEXTURE.TEXTURE_BINDING | TEXTURE.COPY_SRC,
-    })
-    .unwrap();
+  const device = await requestRealGpuDevice();
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
+  const depth = device.createTexture({
+    size: { width: 4, height: 4, depthOrArrayLayers: 2 },
+    format: 'depth32float',
+    usage: TEXTURE.RENDER_ATTACHMENT | TEXTURE.TEXTURE_BINDING | TEXTURE.COPY_SRC,
+  });
   const layerView = (layer: number) =>
-    device
-      .createTextureView(depth, {
-        dimension: '2d',
-        baseArrayLayer: layer,
-        arrayLayerCount: 1,
-        aspect: 'depth-only',
-      })
-      .unwrap();
+    depth.createView({
+      dimension: '2d',
+      baseArrayLayer: layer,
+      arrayLayerCount: 1,
+      aspect: 'depth-only',
+    });
   const views = [layerView(0), layerView(1)];
-  const shader = (await recorder.backend.createShaderModule(device, { code: DEPTH_ONLY })).unwrap();
-  const pipeline = device
-    .createRenderPipeline({
-      layout: 'auto',
-      vertex: { module: shader, entryPoint: 'vs', buffers: [] },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
-    })
-    .unwrap();
+  const shader = device.createShaderModule({ code: DEPTH_ONLY });
+  const pipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shader, entryPoint: 'vs', buffers: [] },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
+  });
   try {
     await device.queue.onSubmittedWorkDone();
     const captured = recorder.captureFrame();
     (await recorder.frameBoundary()).unwrap();
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const encoder = device.createCommandEncoder({});
     for (const [layer, view] of views.entries()) {
       const pass = encoder.beginRenderPass({
         colorAttachments: [],
@@ -184,14 +161,14 @@ export async function verifyDepthOnlyLayerOutput() {
       }
       pass.end();
     }
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
     (await recorder.frameBoundary()).unwrap();
     const tape = decodeTape((await captured).unwrap().bytes).unwrap();
     const model = buildFrameModel(tape);
     const work = model.works.find((candidate) => candidate.drawCall !== null);
     if (work === undefined) throw new Error('missing depth-only draw');
-    const replay = await openFresh(tape);
+    const { backend, replay } = await openFresh(tape);
     try {
       const inspection = (await replay.inspectWork(work.workIndex, ['outputs', 'pixels'])).unwrap();
       expect(inspection.outputs?.map(({ name, role }) => ({ name, role }))).toEqual([
@@ -209,9 +186,11 @@ export async function verifyDepthOnlyLayerOutput() {
       expect(reversed.data[0]).toBeCloseTo(4, 5);
     } finally {
       (await replay.dispose()).unwrap();
+      backend.dispose();
     }
   } finally {
-    device.destroyTexture(depth).unwrap();
+    depth.destroy();
     (await recorder.dispose()).unwrap();
+    device.destroy();
   }
 }

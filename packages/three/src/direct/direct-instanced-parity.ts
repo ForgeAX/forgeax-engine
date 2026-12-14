@@ -2,7 +2,7 @@
 // for Three.js `InstancedMesh` synchronization in `ThreeDirectSceneSink`.
 
 import { type MaterialId, type MeshId, OBJ_FLAG_TRANSPARENT } from '@forgeax/engine-render-kernel';
-import type { InstancedMesh } from 'three/src/Three.Core.js';
+import type { BufferGeometry, InstancedMesh } from 'three/src/Three.Core.js';
 import type { DirectMaterialEntry } from './direct-asset-cache';
 
 export interface InstancedParityCacheState {
@@ -83,7 +83,7 @@ export function resolveInstancedParity(
 }
 
 export function matsDiffer16At(
-  buf: Float64Array,
+  buf: ArrayLike<number>,
   off: number,
   b: ArrayLike<number>,
   start = 0,
@@ -212,6 +212,7 @@ export const INSTANCE_PARENT = 4;
 export function syncInstanceAttributes(
   state: InstancedAttrCacheState,
   mesh: InstancedMesh,
+  skipParentCompare = false,
 ): number {
   const parentElems = mesh.matrixWorld.elements;
   state.instances ??= {
@@ -222,7 +223,9 @@ export function syncInstanceAttributes(
     colorVersion: -1,
   };
   const instances = state.instances;
-  const parentChanged = matsDiffer16At(instances.parentMatrix, 0, parentElems);
+  const parentChanged =
+    instances.matrixVersion === -1 ||
+    (!skipParentCompare && matsDiffer16At(instances.parentMatrix, 0, parentElems));
   const matricesDirty =
     instances.matrix !== mesh.instanceMatrix ||
     instances.matrixVersion !== mesh.instanceMatrix.version;
@@ -240,4 +243,61 @@ export function syncInstanceAttributes(
     (colorsDirty ? INSTANCE_COLORS : 0) |
     (parentChanged ? INSTANCE_PARENT : 0)
   );
+}
+
+let sharedIdentityInstanceMatrices = new Float32Array(0);
+let sharedIdentityInstanceCapacity = 0;
+
+export function getIdentityInstanceMatrices(count: number): Float32Array {
+  if (count > sharedIdentityInstanceCapacity) {
+    let nextCap = Math.max(16, sharedIdentityInstanceCapacity);
+    while (nextCap < count) nextCap *= 2;
+    const next = new Float32Array(nextCap * 16);
+    for (let i = 0; i < nextCap; i++) {
+      const o = i * 16;
+      next[o] = 1;
+      next[o + 5] = 1;
+      next[o + 10] = 1;
+      next[o + 15] = 1;
+    }
+    sharedIdentityInstanceMatrices = next;
+    sharedIdentityInstanceCapacity = nextCap;
+  }
+  return sharedIdentityInstanceMatrices.subarray(0, count * 16);
+}
+
+export function readGeometryInstanceCount(geometry: BufferGeometry): number | undefined {
+  const g = geometry as unknown as {
+    readonly indirect?: { readonly array?: ArrayLike<number> } | null;
+    readonly indirectOffset?: number;
+    readonly isInstancedBufferGeometry?: boolean;
+    readonly instanceCount?: number;
+  };
+  const arr = g.indirect?.array;
+  if (arr !== undefined && arr !== null) {
+    const u32Idx = ((g.indirectOffset ?? 0) >>> 2) + 1;
+    return Math.max(0, (arr[u32Idx] ?? 0) | 0);
+  }
+  if (g.isInstancedBufferGeometry !== true) return undefined;
+  let attributeCapacity = Number.POSITIVE_INFINITY;
+  for (const attr of Object.values(geometry.attributes)) {
+    const source = attr as {
+      readonly count: number;
+      readonly isInstancedBufferAttribute?: boolean;
+      readonly meshPerAttribute?: number;
+      readonly data?: {
+        readonly isInstancedInterleavedBuffer?: boolean;
+        readonly meshPerAttribute?: number;
+      };
+    };
+    const repeats = source.isInstancedBufferAttribute
+      ? (source.meshPerAttribute ?? 1)
+      : source.data?.isInstancedInterleavedBuffer
+        ? (source.data.meshPerAttribute ?? 1)
+        : 0;
+    if (repeats > 0) attributeCapacity = Math.min(attributeCapacity, source.count * repeats);
+  }
+  const count = g.instanceCount ?? Number.POSITIVE_INFINITY;
+  const available = Math.min(count, attributeCapacity);
+  return Number.isFinite(available) ? Math.max(0, available | 0) : 1;
 }

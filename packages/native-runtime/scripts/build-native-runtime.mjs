@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const codecRoot = join(root, '..', 'codec');
+const rapier3dRoot = join(root, '..', 'physics-rapier3d');
 const crateDir = join(root, 'rust');
 const outDir = join(root, 'native');
 const schemaPath = join(root, 'schema', 'native-abi.schema.json');
@@ -280,6 +281,20 @@ function ensureCodecVendors() {
   }
 }
 
+function ensureRapierSource() {
+  const prepScript = join(rapier3dRoot, 'scripts', 'prepare-rapier-source.mjs');
+  if (!existsSync(prepScript)) {
+    throw new Error(`Missing Rapier source preparation script at ${prepScript}`);
+  }
+  const res = spawnSync(process.execPath, [prepScript], {
+    cwd: rapier3dRoot,
+    stdio: 'inherit',
+  });
+  if (res.status !== 0) {
+    throw new Error('Failed to prepare patched Rapier/Parry sources for native-runtime');
+  }
+}
+
 function updateManifest(targetKey, spec, outputPath, featureList) {
   const { abiVersion, abiHash } = computeAbiMeta();
   const manifestPath = join(outDir, 'manifest.json');
@@ -329,7 +344,7 @@ function resolveCargoBuildPlan(cli, spec) {
     cargoArgs.push('--no-default-features', '--features', cli.features);
     featureList = cli.features.split(',').map((s) => s.trim()).filter(Boolean);
   } else {
-    featureList = ['render', 'ui', 'canvas2d', 'codec', 'video', 'window', 'io', 'napi-binding'];
+    featureList = ['render', 'rhi-debug', 'ui', 'canvas2d', 'codec', 'video', 'window', 'io', 'physics', 'napi-binding'];
   }
 
   const targetOutRoot = isHostBuild
@@ -380,7 +395,11 @@ function main() {
     throw new Error('Schema codegen drift detected; run `pnpm --filter @forgeax/engine-native-runtime codegen`.');
   }
 
-  ensureCodecVendors();
+  if (plan.features.includes('codec')) {
+    ensureCodecVendors();
+  }
+  // Cargo resolves all path dependencies in Cargo.toml even when optional physics features are disabled.
+  ensureRapierSource();
   const built = spawnSync('cargo', plan.cargoArgs, {
     cwd: crateDir,
     stdio: cli.json ? 'pipe' : 'inherit',

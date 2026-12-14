@@ -1,4 +1,4 @@
-import type { FrontendPlatform } from '@forgeax/engine-host/platform';
+import type { FrontendPlatform } from '@forgeax/engine-devkit/host/platform';
 import type { SlotRegistry, PanelClaim, PanelMount, Dispose, AssetPanelMount, PageTypeRegistry } from '@forgeax/view-workspace-core/frontend-contract';
 import { reportWorkspaceCommandError } from '@forgeax/view-workspace-core/command-error';
 import { registerViewLocaleSink, type ViewLocale } from '@forgeax/view-workspace-core/locale-bridge';

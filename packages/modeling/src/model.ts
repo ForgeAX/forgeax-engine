@@ -1,6 +1,6 @@
 import { AssetGuid, isValidPackSourceKey, type PackageId } from '@forgeax/engine-pack/guid';
 import { err, type MaterialAsset, type MeshAsset, ok, type Result } from '@forgeax/engine-types';
-import type { ModelingIntent, RustEditMesh } from '@forgeax/modeling-kernel';
+import type { ModelingIntent, RustEditMesh } from '@forgeax/modeling-kernel/poly';
 import type { ArrayOptions } from './array';
 import { maxOf, replaceAll } from './arrays';
 import { type BevelOptions, bevelOnRustStore, resolveWidthsOnRustStore } from './bevel';
@@ -21,23 +21,6 @@ import type {
 } from './compute/job';
 import type { FlowGuide } from './compute/line-field';
 import { growOutline } from './contour';
-import type { CutPlane, PlaneCutOptions, SupportLoopOptions } from './cut';
-import type {
-  BendOptions,
-  CageOptions,
-  CurveDeformOptions,
-  LatticeOptions,
-  SmoothOptions,
-  TaperOptions,
-  TwistOptions,
-} from './deform';
-import {
-  type ArapOptions,
-  describeHandles,
-  describePins,
-  type ImplicitSmoothOptions,
-} from './deform-solve';
-import type { ApplyDraftOptions } from './draft';
 import { type Contour, type Drawing, type ResolvedDrawing, resolveDrawing } from './drawing';
 import { ModelingError, modelingError } from './errors';
 import {
@@ -49,10 +32,7 @@ import {
 } from './finish';
 import { notePoisonedSnapshot } from './fxem';
 import { type Axis, axisIndex, newell, normalize, type SignedAxis, type Tuple3 } from './geom';
-import type { HoleCutOptions } from './hole';
 import { type Generations, invariantChecksEnabled } from './invariants';
-import type { KnifeOptions } from './knife';
-import type { LayerOptions } from './layer';
 import { type PatchLayoutSpec, resolveLayout } from './layout';
 import { type LowpolyOptions, lowpolyOnRustStore } from './lowpoly';
 import {
@@ -71,7 +51,7 @@ import {
   meshQuality,
   resolveFlowGuides,
 } from './mesh-quality';
-import type { EditMeshStore, MeshSnapshotToken } from './mesh-store';
+import type { EditMeshStore, MeshSnapshotToken } from './mesh-store-rust';
 import {
   createEditMeshStore,
   kernelErrorToModelingError,
@@ -104,6 +84,27 @@ import {
   shapeSize,
   type ThreeViewOptions,
 } from './model-helpers';
+import type {
+  BendOptions,
+  CageOptions,
+  CurveDeformOptions,
+  CutPlane,
+  HoleCutOptions,
+  KnifeOptions,
+  LatticeOptions,
+  LayerOptions,
+  PlaneCutOptions,
+  SmoothOptions,
+  SupportLoopOptions,
+  TaperOptions,
+  TwistOptions,
+} from './model-op-types';
+import {
+  type ArapOptions,
+  describeHandles,
+  describePins,
+  type ImplicitSmoothOptions,
+} from './model-op-types';
 import {
   debugValidateStore,
   generationsOfStore,
@@ -185,6 +186,7 @@ import {
   runValidationChecks,
   type ValidationInputs,
 } from './model-validation';
+import type { ApplyDraftOptions } from './shell';
 
 export {
   type Checkpoint,
@@ -203,6 +205,17 @@ export {
   type ThreeViewOptions,
 } from './model-helpers';
 
+import type {
+  PathExtrudeOptions,
+  PipeNetworkOptions,
+  RemeshOptions,
+  SimplifyOptions,
+  SoftOptions,
+  SpherizeOptions,
+  StrandsOptions,
+  TilingOptions,
+  WeightedTransform,
+} from './model-op-types';
 import {
   rustCage,
   rustHole,
@@ -217,6 +230,13 @@ import {
   rustSupportLoops,
   rustWeldEdgeSequence,
 } from './model-rust-ops';
+import {
+  poisonedReport,
+  STRICT_QUALITY_CODES,
+  type ValidateOptions,
+  type ValidationCounts,
+  type ValidationReport,
+} from './model-validation';
 import { checkCurve, type NurbsSurface } from './nurbs';
 import type {
   Attribution,
@@ -226,10 +246,7 @@ import type {
   RepairSink,
   RoleCounts,
 } from './ops';
-import { type PanelLineOptions, panelLineOnRustStore } from './panel';
 import { assignBakeGroupsOnRustStore, type BakeGroupsOptions } from './part-groups';
-import type { PathExtrudeOptions } from './path-extrude';
-import type { PipeNetworkOptions } from './pipe-network';
 import type { QuadOptions } from './planar';
 import type {
   BoxOptions,
@@ -242,7 +259,6 @@ import type {
   SphereOptions,
   TorusOptions,
 } from './primitives';
-import type { RemeshOptions, SimplifyOptions, TilingOptions } from './remesh';
 import type { SeamVisibilityOptions, SeamVisibilityReport } from './seam-visibility';
 import {
   type Domain,
@@ -255,12 +271,20 @@ import {
   type VertSelector,
 } from './selectors';
 import type { SheetMetalSpec } from './sheet';
-import { type ShellFlange, type ShellOptions, shellOnRustStore } from './shell';
-import type { ShrinkwrapOptions } from './shrinkwrap';
-import type { ShutLineOptions, ShutLineReport } from './shut-lines';
-import type { SoftOptions, WeightedTransform } from './soft';
-import type { SpherizeOptions } from './spherize';
-import type { StrandsOptions } from './strands';
+import type { ShrinkwrapOptions } from './shell';
+import {
+  type PanelLineOptions,
+  panelLineOnRustStore,
+  type ShellFlange,
+  type ShellOptions,
+  shellOnRustStore,
+} from './shell';
+import type {
+  ShutLineOptions,
+  ShutLineReport,
+  VisibilityAudit,
+  VisibilityOptions,
+} from './shut-lines';
 import type { LimitOptions, LimitSurface } from './subd-limit';
 import { type SubdivideOptions, subdivide, subdivideOnRustStore } from './subdivide';
 import {
@@ -274,19 +298,10 @@ import {
   inflectionRanges,
   type NamedSurface,
   type SurfaceSeam,
-} from './surface-quality';
+} from './surface-analysis';
 import { type LoftOptions, prepareLoft, prepareSweep, type SweepOptions } from './sweep';
-import type { UvContext } from './uv';
-import { type Carrier, carrierOverwriteNote } from './uv-channel';
-import {
-  poisonedReport,
-  STRICT_QUALITY_CODES,
-  type ValidateOptions,
-  type ValidationCounts,
-  type ValidationReport,
-} from './validate';
+import type { Carrier, UvContext } from './uv';
 import { fromView, ORTHO_VIEWS } from './views';
-import type { VisibilityAudit, VisibilityOptions } from './visibility-audit';
 import type { ProcessContext } from './voxel';
 
 /** A shell flange; `at` limits it to the open boundary edges of those faces (default all). */
@@ -2466,23 +2481,8 @@ export class Model {
     },
     carrier: () => this.carrier(),
     uvContext: () => this.uvContext(),
-    noteCarrierWrite: (op, mesh, ids, channel, diagnostics) =>
-      this.noteCarrierWrite(op, mesh, ids, channel, diagnostics),
     runRust: (op, args, placement, body) => this.runRust(op, args, placement as Placement, body),
-    runBridge: (op, faces, args, placement, body) =>
-      this.runEditMeshBridge(op, faces, args, placement as Placement, body),
   });
-
-  /** Warn when a UV operator's output channel holds the patch domain of the faces it rewrites. */
-  private noteCarrierWrite(
-    op: string,
-    mesh: EditMesh,
-    ids: readonly number[],
-    channel: CornerChannelName | undefined,
-    diagnostics: OpDiagnostic[],
-  ): void {
-    carrierOverwriteNote(op, mesh, ids, channel, this.carrier(), diagnostics);
-  }
 
   private carrier(): Carrier {
     return {

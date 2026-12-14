@@ -324,7 +324,7 @@ receipt admission and benchmarked GPU runner routing.
 ## PR CI repair workflow
 
 For RenderKernel Dawn failures while loading the kernel module, verify the Core artifact
-contains `packages/wgpu-wasm/pkg` with its `provenance.json`.
+contains `packages/render-wasm/pkg` with its `provenance.json`.
 The [Dawn guide](../../scripts/ci/README.md) describes its source build.
 
 Use the representative required lanes in the
@@ -1307,6 +1307,12 @@ CI success; unchanged main alone is insufficient after an early admin merge.
 Pending/failed/cancelled runs and missing API evidence retain full CI. Follow
 [post-merge qualification reuse](../../scripts/ci/README.md).
 
+Before an admin merge, run `pnpm ci:merge-candidate check --pr <number>` and merge
+only on `exact`: PR CI tests the head tree, so a head that lacks the base tip was
+never tested as `main` will hold it. On `drifted`, merge `main` into the branch and
+let CI run on the new head. After the merge, `verify --pr <number>` must report
+`verified`. See [merge candidate](../../scripts/ci/README.md#merge-candidate).
+
 For failed PR matrices, inspect the first failed child before cancelled siblings.
 Ordinary PR matrices release remaining runner capacity on failure. Explicit
 CI-repair iterations and push/manual runs retain independent sibling results for
@@ -1520,7 +1526,7 @@ complete-file checks retain the locked source fallback. Preserve the real FBX
 parse, Basis encode/transcode and all runtime owners. Follow
 [CI input recovery](../../scripts/ci/README.md).
 
-For UI Blitz or wgpu-wasm setup delayed by optional cache transport, verify the
+For UI Blitz or render-wasm setup delayed by optional cache transport, verify the
 current local/release payload before cache admission. Preserve source/byte
 verification, source-keyed cache fallback and the locked native build. Follow
 [CI input recovery](../../scripts/ci/README.md).
@@ -2444,8 +2450,7 @@ remove old releases; retain download/hash errors rather than bypassing setup.
 
 Basic source initialization and ordinary tests do not require Dawn. `pnpm test`
 retains its DevKit browser journeys. A frozen workspace install supplies the
-upstream Dawn prebuild for `pnpm test:dawn`. Follow the
-[provider contract](../../packages/dawn-node/README.md) for standalone games.
+upstream Dawn prebuild for `pnpm test:dawn`. Install `upstream-webgpu@npm:webgpu@0.6.2` as an optional devDependency in standalone games (see [`packages/rhi-debug/README.md`](../../packages/rhi-debug/README.md)).
 Report missing GPU evidence and keep the native wgpu Ray Query gate independent.
 
 On Windows, run `pnpm test:browser` / `pnpm test:dawn` through the
@@ -3388,7 +3393,7 @@ change. Localized ordinary README files remain permitted.
 
 | Symptom | Likely cause | Reference |
 |:--|:--|:--|
-| CPU profiling needed on a Linux/CI host without a GPU; `requestAdapter()` returns null or only a software adapter | No usable GPU; software WebGPU would spend the measured CPU on emulation. | [WebGPU stub](../forgeax-engine-rhi/SKILL.md#webgpu-stub-cpu-diagnostics-without-gpu-work) |
+| CPU profiling needed on a Linux/CI host without a GPU; `requestAdapter()` returns null or only a software adapter | No usable GPU; software WebGPU would spend the measured CPU on emulation. | [RHI Debug](../forgeax-engine-rhi-debug/SKILL.md) |
 | Textured demo shows a white square without texture or lighting gradient | Texture paramValues contain unresolved GUID strings instead of Handles. | White textures |
 | spawn-data-unknown-field or invisible/gray entities | Misspelled/stale data field, such as MeshRenderer.material instead of materials. | Spawn fields |
 | register MaterialAsset reports shader not registered | Stale shader identifier in pack.json. | Shader identifiers |

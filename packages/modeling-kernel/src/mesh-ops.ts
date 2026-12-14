@@ -3,7 +3,7 @@ import { textDecoder, textEncoder } from './ffi-codec';
 import { invokeModelingRpc, WireEncoder } from './protocol';
 import { err, KernelError, type KernelResult, ok } from './result';
 
-/** Stable op IDs shared between `packages/modeling-kernel-wasm/src/mesh_ops.rs` and TS callers. */
+/** Stable op IDs shared between `packages/modeling-kernel/rust/crates/kernel-wasm/src/mesh_ops.rs` and TS callers. */
 export const RUST_MESH_OP_IDS = {
   PING: 0,
   WELD_EDGES: 1,

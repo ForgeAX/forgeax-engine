@@ -31,7 +31,9 @@ export const FALLBACK_SCENE_CLUSTER_OFFSET = FALLBACK_SCENE_ATMO_OFFSET + 28;
 export const FALLBACK_SCENE_DIRECT_OFFSET = FALLBACK_SCENE_CLUSTER_OFFSET + 28;
 export const FALLBACK_SCENE_SSR_OFFSET = FALLBACK_SCENE_DIRECT_OFFSET + 4;
 export const FALLBACK_SCENE_PCSS_OFFSET = FALLBACK_SCENE_SSR_OFFSET + 24;
-export const FALLBACK_SCENE_UBO_FLOATS = FALLBACK_SCENE_PCSS_OFFSET + 4;
+export const FALLBACK_SCENE_CLIP_EXT_OFFSET = FALLBACK_SCENE_PCSS_OFFSET + 4;
+export const FALLBACK_SCENE_TRANSLATED_WORLD_OFFSET = FALLBACK_SCENE_CLIP_EXT_OFFSET + 20;
+export const FALLBACK_SCENE_UBO_FLOATS = FALLBACK_SCENE_TRANSLATED_WORLD_OFFSET + 4;
 export const CONTACT_SHADOW_UBO_FLOATS = 40;
 
 const EMPTY_U32 = new Uint32Array(0);
@@ -59,6 +61,52 @@ export function buildAsyncExternalReceipt(
     resolvedPhysicalCommands: EMPTY_U32,
     submittedBitmap: EMPTY_U32,
   };
+}
+
+export function populateFallbackLightingInto(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  dirOut: [number, number, number],
+  colorOut: [number, number, number, number],
+  ambientOut: [number, number, number, number],
+  fog0Out: [number, number, number, number],
+  fog1Out: [number, number, number, number],
+): void {
+  const lights = input.lights;
+  let primaryDir = lights[0];
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i];
+    if (l !== undefined && l.kind === 'directional') {
+      primaryDir = l;
+      break;
+    }
+  }
+  if (primaryDir?.direction !== undefined) {
+    dirOut[0] = primaryDir.direction[0];
+    dirOut[1] = primaryDir.direction[1];
+    dirOut[2] = primaryDir.direction[2];
+  } else {
+    dirOut[0] = -0.5;
+    dirOut[1] = -1;
+    dirOut[2] = -0.3;
+  }
+  colorOut[0] = primaryDir?.color[0] ?? 1;
+  colorOut[1] = primaryDir?.color[1] ?? 1;
+  colorOut[2] = primaryDir?.color[2] ?? 1;
+  colorOut[3] = primaryDir?.intensity ?? 2.5;
+  const sky = input.skylight;
+  ambientOut[0] = sky?.skyColor[0] ?? 0.2;
+  ambientOut[1] = sky?.skyColor[1] ?? 0.22;
+  ambientOut[2] = sky?.skyColor[2] ?? 0.25;
+  ambientOut[3] = sky?.intensity ?? 0.35;
+  const fog = input.fog;
+  fog0Out[0] = fog?.color[0] ?? 0;
+  fog0Out[1] = fog?.color[1] ?? 0;
+  fog0Out[2] = fog?.color[2] ?? 0;
+  fog0Out[3] = fogModeToCode(fog?.mode);
+  fog1Out[0] = fog?.density ?? 0.02;
+  fog1Out[1] = fog?.heightFalloff ?? 0;
+  fog1Out[2] = fog?.near ?? 10;
+  fog1Out[3] = fog?.far ?? 100;
 }
 
 export function buildFallbackLightingPayload(input: Omit<KernelStandardFrameInput, 'objects'>): {
@@ -132,13 +180,22 @@ function packFallbackAmbient(
   out[26] = 0.17;
 }
 
-function packFallbackFog(out: Float32Array, fog: KernelStandardFrameInput['fog']): void {
+function packFallbackFog(
+  out: Float32Array,
+  fog: KernelStandardFrameInput['fog'],
+  pvt?: readonly [number, number, number],
+): void {
   out[28] = fog?.color[0] ?? 0;
   out[29] = fog?.color[1] ?? 0;
   out[30] = fog?.color[2] ?? 0;
   out[31] = fogModeToCode(fog?.mode);
-  out[32] = fog?.density ?? 0.02;
-  out[33] = fog?.heightFalloff ?? 0;
+  const falloff = fog?.heightFalloff ?? 0;
+  const heightShift =
+    pvt !== undefined && fog?.mode === 'exp' && falloff !== 0
+      ? Math.exp(Math.max(-60, Math.min(60, falloff * pvt[1])))
+      : 1;
+  out[32] = (fog?.density ?? 0.02) * heightShift;
+  out[33] = falloff;
   out[34] = fog?.near ?? 10;
   out[35] = fog?.far ?? 100;
   out[36] = fog?.maxOpacity ?? 1.0;
@@ -409,6 +466,26 @@ export function packContactShadowUniform(
   out[39] = contactLight !== undefined ? 1.0 + (temporalActive ? temporalFrameIndex & 63 : 0) : 0.0;
 }
 
+function packFallbackSceneClipPlanes(
+  out: Float32Array,
+  camera: KernelStandardFrameInput['camera'],
+): void {
+  const extraCps = camera.clippingPlanes;
+  const cp = camera.clippingPlane ?? extraCps?.[0];
+  if (cp !== undefined) {
+    out[40] = cp[0];
+    out[41] = cp[1];
+    out[42] = cp[2];
+    out[43] = cp[3];
+  }
+  const cp1 = camera.clippingPlane1 ?? extraCps?.[1];
+  if (cp1 !== undefined) out.set(cp1, FALLBACK_SCENE_CLIP_EXT_OFFSET);
+  for (let ci = 1; ci < 5; ci++) {
+    const extP = extraCps?.[ci + 1];
+    if (extP !== undefined) out.set(extP, FALLBACK_SCENE_CLIP_EXT_OFFSET + ci * 4);
+  }
+}
+
 export function packFallbackSceneUniform(
   out: Float32Array,
   input: Omit<KernelStandardFrameInput, 'objects'>,
@@ -429,7 +506,7 @@ export function packFallbackSceneUniform(
 
   const lightCount = Math.min(input.lights.length, MAX_FALLBACK_LIGHTS);
   out[27] = lightCount;
-  packFallbackFog(out, input.fog);
+  packFallbackFog(out, input.fog, input.camera.preViewTranslation);
   out[37] =
     input.envCubeTextureId !== undefined ? (input.envCubePrefiltered === true ? 2.0 : 1.0) : 0.0;
   out[38] = Math.max(0, (input.envCubeMipCount ?? 1) - 1);
@@ -438,13 +515,7 @@ export function packFallbackSceneUniform(
       ? input.envCubeIntensity
       : (input.skylight?.intensity ?? 1.0);
 
-  const cp = input.camera.clippingPlane;
-  if (cp !== undefined) {
-    out[40] = cp[0];
-    out[41] = cp[1];
-    out[42] = cp[2];
-    out[43] = cp[3];
-  }
+  packFallbackSceneClipPlanes(out, input.camera);
 
   if (shadow?.hasShadow && (shadow.shadowVps !== undefined || shadow.shadowVp !== undefined)) {
     const dirCascadeCount = Math.max(0, Math.min(4, shadow.cascadeCount ?? 0));
@@ -558,6 +629,18 @@ export function packFallbackSceneUniform(
   out[ssrOff + 22] = camOrtho ? 1.0 : 0.0;
   out[ssrOff + 23] = shadow?.hasForwardSsaoMask === true ? 1.0 : 0.0;
   packFallbackShadowPcssParams(out, input, shadow);
+  packFallbackTranslatedWorldOrigin(out, input.camera.preViewTranslation);
+}
+
+function packFallbackTranslatedWorldOrigin(
+  out: Float32Array,
+  pvt: readonly [number, number, number] | undefined,
+): void {
+  if (pvt === undefined) return;
+  out[FALLBACK_SCENE_TRANSLATED_WORLD_OFFSET] = pvt[0];
+  out[FALLBACK_SCENE_TRANSLATED_WORLD_OFFSET + 1] = pvt[1];
+  out[FALLBACK_SCENE_TRANSLATED_WORLD_OFFSET + 2] = pvt[2];
+  out[FALLBACK_SCENE_TRANSLATED_WORLD_OFFSET + 3] = 1.0;
 }
 
 function packFallbackDirectOutputUniform(
@@ -578,6 +661,7 @@ function packFallbackDirectOutputUniform(
       input.premultipliedAlpha ??
       input.camera.premultipliedAlpha ??
       false,
+    honorMaterialToneMapped: input.camera.honorMaterialToneMapped === true,
   });
 }
 
@@ -646,6 +730,11 @@ export interface FallbackMaterialRecordLike {
   readonly emissiveTexId?: TextureId | undefined;
   readonly occlusionTexId?: TextureId | undefined;
   readonly samplerId?: SamplerId | undefined;
+  readonly params?: Float32Array | undefined;
+  readonly customBindingTexIds?: readonly (TextureId | undefined)[] | undefined;
+  readonly uniformFallbackSurface?:
+    | import('./types.js').KernelUniformFallbackSurfaceSpec
+    | undefined;
 }
 
 function isFallbackClipCapCandidate(mat: FallbackMaterialRecordLike): boolean {
@@ -655,6 +744,42 @@ function isFallbackClipCapCandidate(mat: FallbackMaterialRecordLike): boolean {
     mat.input.cullMode !== 'none' &&
     mat.input.doubleSided !== true
   );
+}
+
+function buildFallbackPhysicalLobeFields(mi: FallbackMaterialRecordLike['input']) {
+  const aniso = mi.anisotropy ?? mi.anisotropyStrength;
+  const cp0 = mi.clippingPlanes?.[0];
+  return {
+    ...(mi.hasBumpMap === true || mi.bumpTextureKey !== undefined ? { hasBumpMap: true } : {}),
+    ...(mi.bumpScale !== undefined ? { bumpScale: mi.bumpScale } : {}),
+    ...(mi.clearcoat !== undefined ? { clearcoat: mi.clearcoat } : {}),
+    ...(mi.clearcoatRoughness !== undefined ? { clearcoatRoughness: mi.clearcoatRoughness } : {}),
+    ...(mi.sheen !== undefined ? { sheen: mi.sheen } : {}),
+    ...(mi.sheenColor !== undefined ? { sheenColor: mi.sheenColor } : {}),
+    ...(mi.sheenRoughness !== undefined ? { sheenRoughness: mi.sheenRoughness } : {}),
+    ...(mi.ior !== undefined ? { ior: mi.ior } : {}),
+    ...buildFallbackIridescenceAndAnisoFields(mi, aniso, cp0),
+  };
+}
+
+function buildFallbackIridescenceAndAnisoFields(
+  mi: FallbackMaterialRecordLike['input'],
+  aniso: number | undefined,
+  cp0: readonly [number, number, number, number] | undefined,
+) {
+  return {
+    ...(mi.iridescence !== undefined ? { iridescence: mi.iridescence } : {}),
+    ...(mi.iridescenceIor !== undefined ? { iridescenceIor: mi.iridescenceIor } : {}),
+    ...(mi.iridescenceThicknessMin !== undefined
+      ? { iridescenceThicknessMin: mi.iridescenceThicknessMin }
+      : {}),
+    ...(mi.iridescenceThicknessMax !== undefined
+      ? { iridescenceThicknessMax: mi.iridescenceThicknessMax }
+      : {}),
+    ...(aniso !== undefined ? { anisotropy: aniso } : {}),
+    ...(mi.anisotropyRotation !== undefined ? { anisotropyRotation: mi.anisotropyRotation } : {}),
+    ...(cp0 !== undefined ? { clippingPlane: cp0 } : {}),
+  };
 }
 
 function buildFallbackMaterialDrawState(mat: FallbackMaterialRecordLike, clipCaps: boolean) {
@@ -669,6 +794,8 @@ function buildFallbackMaterialDrawState(mat: FallbackMaterialRecordLike, clipCap
     ...(mi.flatShading === true ? { flatShading: true } : {}),
     masked: mat.masked,
     alphaCutoff: mi.alphaCutoff,
+    ...(mi.alphaHash === true ? { alphaHash: true } : {}),
+    ...buildFallbackPhysicalLobeFields(mi),
     doubleSided: mi.doubleSided === true || capCandidate,
     cullMode: capCandidate ? ('none' as const) : mi.cullMode,
     depthWrite: mi.depthWrite,
@@ -702,6 +829,13 @@ function buildFallbackMaterialDrawState(mat: FallbackMaterialRecordLike, clipCap
     emissiveTexId: mat.emissiveTexId,
     occlusionTexId: mat.occlusionTexId,
     samplerId: mat.samplerId,
+    ...(mat.uniformFallbackSurface === undefined
+      ? {}
+      : {
+          customSurface: mat.uniformFallbackSurface,
+          customParams: mat.params,
+          customBindingTexIds: mat.customBindingTexIds,
+        }),
   };
 }
 

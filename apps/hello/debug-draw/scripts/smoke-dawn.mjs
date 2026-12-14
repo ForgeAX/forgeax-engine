@@ -17,7 +17,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createDebugDrawSource } from '@forgeax/engine-debug-draw';
+import { createDebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import { encodePng } from '@forgeax/engine-image/png';
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import {
@@ -33,7 +33,7 @@ const FRAMES = Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10);
 const FALSIFY = process.env.FALSIFY === 'skip-shapes';
 
 // --- dawn.node binding and a canvas that presents into a readable texture ---
-const { create, globals } = await import('@forgeax/engine-dawn-node');
+const { create, globals } = await import('upstream-webgpu');
 Object.assign(globalThis, globals);
 if (!('navigator' in globalThis) || globalThis.navigator === undefined)
   Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });

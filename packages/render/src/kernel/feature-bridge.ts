@@ -26,6 +26,7 @@ import type {
   RenderFeatureFullscreenProgramDeclaration,
   RenderFeaturePassDeclaration,
   RenderFeaturePlan,
+  RenderFeaturePlanContext,
   RenderFeatureResourceDeclaration,
   RenderFeatureWork,
 } from '../features/plan';
@@ -645,7 +646,7 @@ function buildFeatureFormatCaps(
 
 function buildFeaturePlanCaps(
   rhiCaps: AdaptRenderFeatureOptions['caps'],
-): import('@forgeax/engine-rhi').RhiCaps {
+): import('@forgeax/engine-types/internal/rhi').RhiCaps {
   const isWebGl2Fallback = rhiCaps?.backendKind === 'wgpu-webgl2';
   return {
     ...buildFeatureExecutionCaps(rhiCaps, isWebGl2Fallback),
@@ -656,6 +657,8 @@ function buildFeaturePlanCaps(
 interface WorldFeatureAssetLookupLike {
   readonly read?: (handle: number) => unknown;
   readonly resolveSourceAsset?: (handle: number, revision?: number) => unknown;
+  /** Installed by a publication receiver; see `createReceivedAssetTable`. */
+  readonly resolveMaterialTemplate?: RenderFeaturePlanContext['resolveMaterialTemplate'];
 }
 
 function resolveFeaturePlanAsset(
@@ -709,7 +712,7 @@ function buildFeaturePlanViews(
   frameNumber: number,
   deviceGen: number,
   views: readonly AdaptedFeatureBatchView[],
-  planCaps: import('@forgeax/engine-rhi').RhiCaps,
+  planCaps: import('@forgeax/engine-types/internal/rhi').RhiCaps,
   hdrFormat: GPUTextureFormat,
   depthFormat: GPUTextureFormat,
   outputFormat: GPUTextureFormat,
@@ -1266,6 +1269,9 @@ function adaptRenderFeatureToKernelImpl<FrameData>(
       ...renderMaterialContext(planCaps, deviceLimits),
       resolveAsset: (handle: number, revision?: number) =>
         resolveFeaturePlanAsset(extractedAssetVersions, worldAssets, handle, revision),
+      ...(worldAssets?.resolveMaterialTemplate === undefined
+        ? {}
+        : { resolveMaterialTemplate: worldAssets.resolveMaterialTemplate }),
       getFeatureShaderSource: resolveShader,
       materialShaderBindingContract: (shaderId: string) =>
         resolveMaterialShaderBindingContract(world, shaderId, resolveShader),

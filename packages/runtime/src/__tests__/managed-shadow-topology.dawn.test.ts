@@ -1,6 +1,6 @@
-import { rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { it } from 'vitest';
+import { rhi } from '../../../../scripts/test/webgpu-test-harness';
 import { offscreenCanvas } from './hdr-evidence.fixture';
 import {
   MANAGED_SHADOW_CANVAS_SIZE,

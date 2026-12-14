@@ -1,6 +1,6 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { GameProjectSchema } from '@forgeax/engine-project';
+import { GameProjectSchema } from '@forgeax/engine-devkit/project';
 import { resolveAssetLibraries } from './asset-libraries.js';
 import { isMissingPathError } from './filesystem-path.js';
 import { isValidStartupTimeoutMs } from './startup-budget.js';
@@ -172,7 +172,7 @@ export async function readProjectFacts(
   if (!parsedForge.success)
     return failCommand(
       'project-manifest-invalid',
-      'forge.json to satisfy @forgeax/engine-project GameProjectSchema',
+      'forge.json to satisfy @forgeax/engine-devkit/project GameProjectSchema',
       'Repair the fields reported by the authoritative project schema.',
       { root, issues: parsedForge.error.issues },
     );

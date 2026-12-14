@@ -1,7 +1,18 @@
 // Zero-allocation GPU-driven indirect batch table, HZB pyramid planner, persistent
 // incremental frustum cull cache, and persistent per-object bounds/history table for RenderKernel.
 
-import type { Buffer, RhiDevice } from '@forgeax/engine-rhi';
+export interface GpuIndirectBatchDevice {
+  createBuffer(descriptor: GPUBufferDescriptor): GPUBuffer;
+  readonly queue: {
+    writeBuffer(
+      buffer: GPUBuffer,
+      bufferOffset: number,
+      data: Uint8Array,
+      dataOffset?: number,
+      size?: number,
+    ): void;
+  };
+}
 
 const GPU_USAGE_COPY_DST = 0x0008;
 const GPU_USAGE_INDIRECT = 0x0100;
@@ -115,7 +126,7 @@ export class GpuDrivenIndirectBatchTable {
   private readonly bytes: Uint8Array;
   private readonly bucketMask: number;
   private readonly bucketSlots: Int32Array;
-  private gpuBuffer: Buffer | undefined;
+  private gpuBuffer: GPUBuffer | undefined;
   private activeCount = 0;
   private uploadedHighWater = 0;
   private dirtyMin = 0;
@@ -161,17 +172,20 @@ export class GpuDrivenIndirectBatchTable {
     this.dirtyMax = -1;
   }
 
-  ensureBuffer(device: RhiDevice): Buffer | undefined {
+  ensureBuffer(device: GpuIndirectBatchDevice): GPUBuffer | undefined {
     if (this.gpuBuffer !== undefined) return this.gpuBuffer;
-    const res = device.createBuffer({
-      label: 'kernel.gbuffer.indirect',
-      size: this.words.byteLength,
-      usage: GPU_USAGE_INDIRECT | GPU_USAGE_COPY_DST,
-    });
-    if (!res.ok) return undefined;
-    this.gpuBuffer = res.value;
-    this.uploadedHighWater = 0;
-    return res.value;
+    try {
+      const buf = device.createBuffer({
+        label: 'kernel.gbuffer.indirect',
+        size: this.words.byteLength,
+        usage: GPU_USAGE_INDIRECT | GPU_USAGE_COPY_DST,
+      });
+      this.gpuBuffer = buf;
+      this.uploadedHighWater = 0;
+      return buf;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -241,7 +255,7 @@ export class GpuDrivenIndirectBatchTable {
   }
 
   /** Uploads only the dirty contiguous slot range to the GPU buffer. Zero allocations. */
-  uploadBeforeSubmit(device: RhiDevice): number {
+  uploadBeforeSubmit(device: GpuIndirectBatchDevice): number {
     this.lastUploadedBytes = 0;
     if (this.gpuBuffer === undefined || this.activeCount === 0) {
       this.beginFrame();
@@ -263,10 +277,10 @@ export class GpuDrivenIndirectBatchTable {
   }
 
   /** Reclaims the GPU indirect buffer and resets resident tracking (hooked into `trimPoolTextures()`). */
-  trim(device: RhiDevice): number {
+  trim(_device?: GpuIndirectBatchDevice): number {
     const freed = this.gpuBuffer !== undefined ? this.words.byteLength : 0;
     if (this.gpuBuffer !== undefined) {
-      device.destroyBuffer(this.gpuBuffer);
+      this.gpuBuffer.destroy();
       this.gpuBuffer = undefined;
     }
     this.uploadedHighWater = 0;
@@ -275,7 +289,7 @@ export class GpuDrivenIndirectBatchTable {
     return freed;
   }
 
-  dispose(device: RhiDevice): void {
+  dispose(device?: GpuIndirectBatchDevice): void {
     this.trim(device);
   }
 }

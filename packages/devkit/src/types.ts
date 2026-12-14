@@ -1,5 +1,5 @@
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
-import type { GameProjectRoots } from '@forgeax/engine-project';
+import type { GameProjectRoots } from '@forgeax/engine-devkit/project';
 import type { ArtifactRef, JsonValue, ToolRuntimeError } from '@forgeax/engine-tool-runtime';
 import type { BrowserCarrierAdapter, BrowserCarrierRunIdentity } from './tools/display-carrier.js';
 

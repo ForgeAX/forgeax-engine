@@ -58,7 +58,7 @@ if (downEntry === undefined || upEntry === undefined || compositeEntry === undef
   throw new Error('cooked Bloom shader entries are incomplete');
 }
 
-const { create, globals } = await import('@forgeax/engine-dawn-node');
+const { create, globals } = await import('upstream-webgpu');
 Object.assign(globalThis, globals);
 let gpu = create([]);
 const adapter = await gpu.requestAdapter();

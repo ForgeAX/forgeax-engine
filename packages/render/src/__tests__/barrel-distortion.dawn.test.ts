@@ -1,7 +1,7 @@
-import type { RhiDevice } from '@forgeax/engine-rhi';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { BARREL_DISTORTION_WGSL } from '@forgeax/engine-shader';
 import { describe, expect, it } from 'vitest';
+import { createShaderModule, rhi } from '../../../../scripts/test/webgpu-test-harness';
+import type { RhiDevice } from './test-rhi-types.fixture';
 
 const BARREL_DISTORTION_POST_PROCESS_ID = 'forgeax:barrel-distortion';
 

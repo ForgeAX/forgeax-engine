@@ -32,7 +32,7 @@ import {
 import { Transform, worldDespawnScene } from '@forgeax/engine-scene';
 import { type UiAsset, uiAssetContribution } from '@forgeax/engine-ui';
 import { loadVfxGpuEffect, ParticleEffectPlayer } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import {
   BrotatoEnemy,
   BrotatoEnemyStats,

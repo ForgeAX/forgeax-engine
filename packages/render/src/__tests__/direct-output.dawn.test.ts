@@ -124,7 +124,10 @@ async function renderDawnShowcase(options: {
   const draw = async (domains?: readonly 'final-display'[]) => {
     world.update(1 / 60).unwrap();
     propagateTransforms(world).unwrap();
-    return drawReadyFrame(renderer, { source: lease }, domains);
+    return drawReadyFrame(renderer, { source: lease }, domains, {
+      stageTimeoutMs: 45_000,
+      timeoutMs: 90_000,
+    });
   };
   try {
     // Allow equirect-to-cubemap IBL projection and shadow maps to settle.

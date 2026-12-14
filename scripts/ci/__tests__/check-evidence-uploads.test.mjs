@@ -14,7 +14,7 @@ const checkScript = resolve(
 
 test('rejects generated evidence reports, raw measurements, logs and media', () => {
   for (const path of [
-    'packages/audio-webaudio/bench/music/evidence/current/raw.json',
+    'packages/audio/bench/music/evidence/current/raw.json',
     'scripts/ci/evidence/dawn.log',
     'packages/path/evidence/performance.csv',
     'apps/bevy/fog/evidence/fog-visual.png',
@@ -22,8 +22,8 @@ test('rejects generated evidence reports, raw measurements, logs and media', () 
     'apps/hello/taa/visual-evidence.json',
     'artifacts/format-tier1/final-gates.json',
     'artifacts/path-bench/performance.json',
-    'packages/audio-webaudio/bench/music/evidence/current/raw.bin',
-    'packages/audio-webaudio/bench/music/evidence/current/capture.unknown',
+    'packages/audio/bench/music/evidence/current/raw.bin',
+    'packages/audio/bench/music/evidence/current/capture.unknown',
     'apps/hello/taa/evidence/capture.ogg',
     'packages/render/bench/render-bundle-evidence/performance.json',
     'scripts/dev-verify/roi-24-spline-ik/public-evidence/skin.png',
@@ -48,7 +48,7 @@ test('allows evidence-producing source, schemas, tests and retained author input
 
 test('normal product and source files are not classified as evidence uploads', () => {
   for (const path of [
-    'packages/audio-webaudio/src/music-transport.ts',
+    'packages/audio/src/webaudio/music-transport.ts',
     'apps/hello/taa/scripts/capture-visual-evidence.mjs',
     'scripts/forgeax/visual-evidence.schema.json',
     'apps/hello/format-tier1/fixtures/meshopt-triangle-reference.json',

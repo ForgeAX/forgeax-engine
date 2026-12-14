@@ -8,9 +8,9 @@ import {
   AssetRegistry,
   createCatalogSource,
   defineAssetKind,
+  videoContribution,
 } from '@forgeax/engine-assets-runtime';
-import { videoContribution } from '@forgeax/engine-graphics-extras';
-import { videoImporter } from '@forgeax/engine-graphics-extras/video-importer';
+import { videoImporter } from '@forgeax/engine-assets-runtime/video-importer';
 import {
   createRuntimePackPublication,
   finalizePackageTransportSource,

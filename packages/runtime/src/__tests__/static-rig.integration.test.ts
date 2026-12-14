@@ -1,4 +1,4 @@
-import { resolveSkinJoints } from '@forgeax/engine-skinning';
+import { resolveSkinJoints } from '@forgeax/engine-geometry/skinning';
 import { describe, expect, it } from 'vitest';
 
 describe('static rig runtime path', () => {

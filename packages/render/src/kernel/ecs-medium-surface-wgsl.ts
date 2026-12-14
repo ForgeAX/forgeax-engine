@@ -1,3 +1,4 @@
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Single-Layer-Medium 4-BGL WGSL lowering for `surface: { model: 'single-layer-medium' }`
 // (`forgeax_material::single_layer_medium_surface_v1` and `_v2`) on `KernelStandardSceneRenderer`.
 // Consumes `PLANAR_REFLECTION_WGSL` directly from `@forgeax/engine-shader` (single WGSL authority)
@@ -47,21 +48,13 @@ export const MEDIUM_EXTRA_GROUP1_LAYOUT: readonly KernelCustomMaterialLayoutEntr
   { binding: MEDIUM_PLANAR_UNIFORM_BINDING, visibility: 'fragment', kind: 'uniform-buffer' },
 ];
 
-export const MEDIUM_EXTRA_GROUP1_WGSL = /* wgsl */ `
-@group(1) @binding(${MEDIUM_OPAQUE_DEPTH_BINDING}) var t_opaque_depth: texture_depth_2d;
-@group(1) @binding(${MEDIUM_DYN_RECORDS_BINDING}) var<storage, read> s_dyn_records: array<u32>;
-struct MediumFrameUniform {
-  inv_view_proj: mat4x4<f32>,
-  // x: frameTime, y: isOrtho (0 or 1), z: viewportWidth, w: viewportHeight
-  frame_meta: vec4<f32>,
-  // x: defaultRangeStart, y: defaultRangeCount, z: defaultInstanceIndex, w: hasDynamicInput
-  range_meta: vec4<u32>,
-};
-@group(1) @binding(${MEDIUM_FRAME_UNIFORM_BINDING}) var<uniform> u_medium_frame: MediumFrameUniform;
-@group(1) @binding(${MEDIUM_DYN_RANGES_BINDING}) var<storage, read> s_dyn_ranges: array<vec4<u32>>;
-@group(1) @binding(${MEDIUM_PLANAR_TEXTURE_BINDING}) var planarReflectionTexture: texture_2d<f32>;
-@group(1) @binding(${MEDIUM_PLANAR_UNIFORM_BINDING}) var<uniform> planarReflection: PlanarReflectionUniform;
-`;
+export const MEDIUM_EXTRA_GROUP1_WGSL = RENDER_WGSL_ASSETS['kernel__ecs_medium_surface_wgsl/001']
+  .replaceAll('__FX_RTPL_0__', String(MEDIUM_OPAQUE_DEPTH_BINDING))
+  .replaceAll('__FX_RTPL_1__', String(MEDIUM_DYN_RECORDS_BINDING))
+  .replaceAll('__FX_RTPL_2__', String(MEDIUM_FRAME_UNIFORM_BINDING))
+  .replaceAll('__FX_RTPL_3__', String(MEDIUM_DYN_RANGES_BINDING))
+  .replaceAll('__FX_RTPL_4__', String(MEDIUM_PLANAR_TEXTURE_BINDING))
+  .replaceAll('__FX_RTPL_5__', String(MEDIUM_PLANAR_UNIFORM_BINDING));
 
 interface MediumSurfaceAssetShape {
   readonly surface?: {
@@ -179,20 +172,19 @@ export function buildMediumDynamicInputStubWgsl(asset: MaterialAsset, rawWgsl: s
         readArgs.push(`${mapped.wgslType}(${comps.join(', ')})`);
       }
     }
-    return /* wgsl */ `struct ${structName} {
-${structFields.join('\n')}
-};
-fn read_${name}(_idx: u32) -> ${structName} {
-  let _stride = ${strideWords}u;
-  let _len = arrayLength(&s_dyn_records);
-  if (_len < _stride) {
-    return ${structName}(${derived.value.fields.map((f) => wgslTypeForDynamicField(f.type).zero).join(', ')});
-  }
-  let _max_idx = (_len / _stride) - 1u;
-  let _base = min(_idx, _max_idx) * _stride;
-  return ${structName}(${readArgs.join(', ')});
-}
-`;
+    return RENDER_WGSL_ASSETS['kernel__ecs_medium_surface_wgsl/002']
+      .replaceAll('__FX_RTPL_0__', String(structName))
+      .replaceAll('__FX_RTPL_1__', String(structFields.join('\n')))
+      .replaceAll('__FX_RTPL_2__', String(name))
+      .replaceAll('__FX_RTPL_3__', String(structName))
+      .replaceAll('__FX_RTPL_4__', String(strideWords))
+      .replaceAll('__FX_RTPL_5__', String(structName))
+      .replaceAll(
+        '__FX_RTPL_6__',
+        String(derived.value.fields.map((f) => wgslTypeForDynamicField(f.type).zero).join(', ')),
+      )
+      .replaceAll('__FX_RTPL_7__', String(structName))
+      .replaceAll('__FX_RTPL_8__', String(readArgs.join(', ')));
   }
   const structFields: string[] = [];
   const zeroArgs: string[] = [];
@@ -201,156 +193,22 @@ fn read_${name}(_idx: u32) -> ${structName} {
     structFields.push(`  ${f.name}: ${mapped.wgslType},`);
     zeroArgs.push(mapped.zero);
   }
-  return `struct ${structName} {\n${structFields.join('\n')}\n};\nfn read_${name}(_idx: u32) -> ${structName} {\n  return ${structName}(${zeroArgs.join(', ')});\n}\n`;
+  return RENDER_WGSL_ASSETS['kernel__ecs_medium_surface_wgsl/003']
+    .replaceAll('__FX_RTPL_0__', String(structName))
+    .replaceAll('__FX_RTPL_1__', String(structFields.join('\n')))
+    .replaceAll('__FX_RTPL_2__', String(name))
+    .replaceAll('__FX_RTPL_3__', String(structName))
+    .replaceAll('__FX_RTPL_4__', String(structName))
+    .replaceAll('__FX_RTPL_5__', String(zeroArgs.join(', ')));
 }
 
-const SINGLE_LAYER_MEDIUM_V1_PREAMBLE_WGSL = /* wgsl */ `
-struct SingleLayerMediumSurfaceInput {
-  positionOS: vec3<f32>,
-  positionWS: vec3<f32>,
-  geometricNormalWS: vec3<f32>,
-  tangentWS: vec4<f32>,
-  viewDirectionWS: vec3<f32>,
-  uv0: vec2<f32>,
-  uv1: vec2<f32>,
-  uv2: vec2<f32>,
-  uv3: vec2<f32>,
-  uv4: vec2<f32>,
-  uv5: vec2<f32>,
-  uv6: vec2<f32>,
-  uv7: vec2<f32>,
-  vertexColor: vec4<f32>,
-  frontFacing: bool,
-  frameTime: f32,
-  instanceIndex: u32,
-  eventRangeStart: u32,
-  eventRangeCount: u32,
-};
+const SINGLE_LAYER_MEDIUM_V1_PREAMBLE_WGSL =
+  RENDER_WGSL_ASSETS['kernel__ecs_medium_surface_wgsl/004'];
 
-struct SingleLayerMediumSurfaceData {
-  normalWS: vec3<f32>,
-  roughness: f32,
-  coverage: f32,
-  foam: f32,
-  absorption: vec3<f32>,
-  scattering: vec3<f32>,
-  ior: f32,
-  phaseG: f32,
-  maxDistanceMeters: f32,
-};
-`;
+const SINGLE_LAYER_MEDIUM_V2_PREAMBLE_WGSL =
+  RENDER_WGSL_ASSETS['kernel__ecs_medium_surface_wgsl/005'];
 
-const SINGLE_LAYER_MEDIUM_V2_PREAMBLE_WGSL = /* wgsl */ `
-struct SingleLayerMediumSurfaceInput {
-  positionOS: vec3<f32>,
-  positionWS: vec3<f32>,
-  geometricNormalWS: vec3<f32>,
-  tangentWS: vec4<f32>,
-  viewDirectionWS: vec3<f32>,
-  uv0: vec2<f32>,
-  uv1: vec2<f32>,
-  uv2: vec2<f32>,
-  uv3: vec2<f32>,
-  uv4: vec2<f32>,
-  uv5: vec2<f32>,
-  uv6: vec2<f32>,
-  uv7: vec2<f32>,
-  vertexColor: vec4<f32>,
-  frontFacing: bool,
-  frameTime: f32,
-  instanceIndex: u32,
-  eventRangeStart: u32,
-  eventRangeCount: u32,
-  pixelPosition: vec4<f32>,
-  backgroundDistanceMeters: f32,
-  backgroundValid: bool,
-};
-
-struct SingleLayerMediumSurfaceData {
-  normalWS: vec3<f32>,
-  roughness: f32,
-  coverage: f32,
-  foam: f32,
-  absorption: vec3<f32>,
-  scattering: vec3<f32>,
-  ior: f32,
-  phaseG: f32,
-  maxDistanceMeters: f32,
-  emission: vec3<f32>,
-  foamColor: vec3<f32>,
-  bodyAlbedo: vec3<f32>,
-  bodyDiffuse: f32,
-  waveHeight: f32,
-  sssStrength: f32,
-  glintStrength: f32,
-  sunSpecular: f32,
-  sunSpecularMax: f32,
-  reflectionStrength: f32,
-  transmissionEmission: vec3<f32>,
-  transmissionTint: vec3<f32>,
-  transmissionTintWeight: f32,
-};
-`;
-
-const MEDIUM_OPTICAL_HELPERS_WGSL = /* wgsl */ `
-const _SLM_SKY_MISS_DISTANCE: f32 = 1000.0;
-const _SLM_NEAREST_DEPTH_EPSILON: f32 = 0.0005;
-
-fn _slm_one_minus_exp_neg(x: f32) -> f32 {
-  let safeX = max(x, 0.0);
-  if (safeX < 0.001) {
-    let x2 = safeX * safeX;
-    return safeX * (1.0 - safeX * 0.5 + x2 / 6.0 - safeX * x2 / 24.0);
-  }
-  return 1.0 - exp(-safeX);
-}
-
-fn _slm_single_scatter_integral(sigmaS: f32, sigmaT: f32, dist: f32) -> f32 {
-  let safeS = max(sigmaS, 0.0);
-  let safeD = max(dist, 0.0);
-  let ext = max(sigmaT, 0.0);
-  if (ext <= 0.0) {
-    return safeS * safeD;
-  }
-  return safeS * _slm_one_minus_exp_neg(ext * safeD) / ext;
-}
-
-fn _slm_fresnel_weight(normal: vec3<f32>, viewDir: vec3<f32>, ior: f32) -> f32 {
-  let f = (ior - 1.0) / (ior + 1.0);
-  let f0 = f * f;
-  return clamp(f0 + (1.0 - f0) * pow(1.0 - max(dot(normal, viewDir), 0.0), 5.0), 0.0, 1.0);
-}
-
-fn _slm_sun_glint(
-  normal: vec3<f32>,
-  viewDir: vec3<f32>,
-  lightDir: vec3<f32>,
-  roughness: f32,
-  footprintVariance: f32,
-) -> f32 {
-  let mirrored = reflect(-lightDir, normal);
-  let cosine = max(dot(mirrored, viewDir), 0.0);
-  let shininess = clamp(2.0 / (roughness * roughness + footprintVariance) - 2.0, 1.0, 1000.0);
-  return 0.5 * pow(cosine, shininess);
-}
-
-fn _slm_reconstruct_world(uv: vec2<f32>, depth: f32) -> vec3<f32> {
-  let clip = vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth, 1.0);
-  let world = u_medium_frame.inv_view_proj * clip;
-  return world.xyz / max(abs(world.w), 1e-30);
-}
-
-fn _slm_view_dir(worldPos: vec3<f32>) -> vec3<f32> {
-  if (u_medium_frame.frame_meta.y >= 0.5) {
-    let nearH = u_medium_frame.inv_view_proj * vec4<f32>(0.0, 0.0, 1.0, 1.0);
-    let farH = u_medium_frame.inv_view_proj * vec4<f32>(0.0, 0.0, 0.5, 1.0);
-    let nearW = nearH.xyz / max(abs(nearH.w), 1e-30);
-    let farW = farH.xyz / max(abs(farH.w), 1e-30);
-    return normalize(nearW - farW);
-  }
-  return normalize(u_view.camera_pos_exposure.xyz - worldPos);
-}
-`;
+const MEDIUM_OPTICAL_HELPERS_WGSL = RENDER_WGSL_ASSETS['kernel__ecs_medium_surface_wgsl/006'];
 
 export function buildSingleLayerMedium4BglOptions(input: {
   readonly isV2: boolean;
@@ -382,7 +240,7 @@ export function buildSingleLayerMedium4BglOptions(input: {
   let _slm_a2 = _slm_a * _slm_a;
   let _slm_nh = max(dot(_slm_n, _slm_half), 0.0);
   let _slm_den = 1.0 + (_slm_a2 - 1.0) * _slm_nh * _slm_nh;
-  let _slm_dist = _slm_a2 / (3.14159265359 * _slm_den * _slm_den);
+  let _slm_dist = _slm_a2 / (3.141592654 * _slm_den * _slm_den);
   let _slm_f0_v2 = pow((_slm_ior - 1.0) / (_slm_ior + 1.0), 2.0);
   let _slm_schlick = _slm_f0_v2 + (1.0 - _slm_f0_v2) * pow(1.0 - max(dot(_slm_half, _slm_view), 0.0), 5.0);
   let _slm_spec = _slm_dist * _slm_schlick / (4.0 * _slm_ndotv + 0.1);

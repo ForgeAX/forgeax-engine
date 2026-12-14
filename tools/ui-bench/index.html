@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ForgeAX Engine UI Benchmark — ForgeAX 引擎 UI 渲染基准与跨端差分实验室</title>
+</head>
+<body>
+  <div class="st-ambient" aria-hidden="true"></div>
+
+  <div class="st-app">
+    <header class="st-topbar">
+      <div class="st-brand">
+        <div class="st-logo" aria-hidden="true">FX</div>
+        <div class="st-brand-text">
+          <div class="st-brand-title">ForgeAX Engine UI Benchmark <span id="wb-brand-version" class="st-version-pill">WebGPU RHI</span></div>
+          <div id="wb-coverage-badge" class="st-brand-sub">ForgeAX 引擎 UI 渲染基准与跨端差分实验室</div>
+        </div>
+      </div>
+
+      <nav class="st-mode-nav" id="wb-workspace-tabs" aria-label="Primary Workspaces">
+        <button type="button" data-ws="atlas" class="active"><span id="nav-lbl-atlas">HTML &amp; CSS Differential Atlas</span> <span id="nav-cnt-atlas" class="st-nav-count">116</span></button>
+        <button type="button" data-ws="matrix"><span id="nav-lbl-matrix">Compatibility Matrix</span> <span id="nav-cnt-matrix" class="st-nav-count">22</span></button>
+        <button type="button" data-ws="devices"><span id="nav-lbl-devices">Device &amp; Safe-Area Lab</span> <span class="st-nav-count">7</span></button>
+        <button type="button" data-ws="sandbox"><span id="nav-lbl-sandbox">Live HTML/CSS Diff Lab</span></button>
+        <button type="button" data-ws="stress"><span id="nav-lbl-stress">Game UI Stress Lab</span> <span class="st-nav-count">30</span></button>
+        <button type="button" data-ws="radar"><span id="nav-lbl-radar">Defect Radar &amp; Audit</span> <span id="wb-defect-count" class="st-nav-alert">0</span></button>
+      </nav>
+
+      <div class="st-actions">
+        <div class="st-pill-group st-seg-mini st-pipeline-pill" id="wb-pipeline-tabs" title="Engine Render Pipeline (Real WebGPU RHI vs CPU Reference)">
+          <button type="button" data-pipeline="webgpu" class="active">WebGPU RHI</button>
+          <button type="button" data-pipeline="cpu">CPU Ref</button>
+        </div>
+
+        <div class="st-pill-group st-seg-mini" id="wb-theme-tabs" title="Theme (Auto follows system prefers-color-scheme)">
+          <button type="button" data-theme-pref="system" class="active">Auto</button>
+          <button type="button" data-theme-pref="light">Light</button>
+          <button type="button" data-theme-pref="dark">Dark</button>
+        </div>
+
+        <div class="st-pill-group st-seg-mini" id="wb-lang-tabs" title="Language (Defaults to system language)">
+          <button type="button" data-lang="zh">中文</button>
+          <button type="button" data-lang="en">EN</button>
+        </div>
+
+        <label class="st-dpr-pill" title="Render pixel density">
+          <span id="wb-dpr-lbl">DPR</span>
+          <select id="wb-dpr">
+            <option value="2" selected>2x Retina</option>
+            <option value="1">1x Native</option>
+            <option value="3">3x Ultra</option>
+          </select>
+        </label>
+        <button type="button" id="wb-sweep-btn" class="st-btn-primary">Run Full Sweep</button>
+        <button type="button" id="wb-export-btn" class="st-btn-ghost">Export JSON</button>
+      </div>
+    </header>
+
+    <div id="wb-sweep-track" class="st-sweep-bar" hidden>
+      <div id="wb-sweep-fill" class="st-sweep-fill"></div>
+    </div>
+
+    <!-- WORKSPACE 1: SINGLE-TAG HTML & CSS DIFFERENTIAL ATLAS -->
+    <div id="ws-atlas" class="st-workspace">
+      <aside class="st-rail">
+        <div class="st-rail-search">
+          <input id="atlas-search" type="search" placeholder="Filter single tag (<img>, <td>, <input>) or CSS...">
+          <div class="st-pill-group st-pill-compact" id="atlas-dim-tabs">
+            <button type="button" data-adim="all" class="active">All (113)</button>
+            <button type="button" data-adim="html">HTML (97)</button>
+            <button type="button" data-adim="css">CSS/Drag (16)</button>
+          </div>
+        </div>
+        <div id="atlas-nav-list" class="st-rail-list"></div>
+      </aside>
+
+      <main class="st-atlas-main" id="atlas-scroll-host">
+        <div class="st-atlas-container">
+          <details class="st-jump-drawer">
+            <summary id="atlas-jump-summary">83 Single-Tag &amp; 14 Input-Type Direct Matrix</summary>
+            <div id="atlas-jump-matrix" class="st-jump-grid"></div>
+          </details>
+
+          <section class="st-hero-card">
+            <div class="st-hero-top">
+              <div>
+                <div class="st-hero-eyebrow">
+                  <span id="atlas-hero-badge" class="st-code-badge">&lt;img&gt;</span>
+                  <span id="atlas-hero-stats" class="st-stat-pill">Rendering specimens...</span>
+                </div>
+                <h1 id="atlas-hero-title" class="st-hero-title">Image &amp; Raster Media</h1>
+                <p id="atlas-hero-subtitle" class="st-hero-subtitle"></p>
+              </div>
+              <div class="st-pill-group" id="atlas-global-mode" title="Switch comparison mode across all blocks on this page">
+                <button type="button" data-amode="split" class="active">1:1 Side-by-Side</button>
+                <button type="button" data-amode="curtain">Curtain Wipe</button>
+                <button type="button" data-amode="heatmap">Pixel Heatmap</button>
+              </div>
+            </div>
+            <div id="atlas-hero-tags" class="st-token-row"></div>
+            <div id="atlas-mutator-bar" class="st-mutator-bar"></div>
+            <div id="atlas-axis-bar" class="st-axis-bar"></div>
+          </section>
+
+          <div id="atlas-specimens-list" class="st-specimens-stack"></div>
+        </div>
+      </main>
+    </div>
+
+    <!-- WORKSPACE 1B: COMPATIBILITY MATRIX (SUPPORTED / PARTIAL / UNSUPPORTED) -->
+    <div id="ws-matrix" class="st-workspace st-radar-ws" hidden>
+      <div id="matrix-mount-host"></div>
+    </div>
+
+    <!-- WORKSPACE 2: CROSS-PLATFORM DEVICE & SAFE-AREA LAB -->
+    <div id="ws-devices" class="st-workspace" hidden>
+      <div id="devices-mount-host" class="st-device-host"></div>
+    </div>
+
+    <!-- WORKSPACE 3: LIVE HTML/CSS DIFFERENTIAL SANDBOX -->
+    <div id="ws-sandbox" class="st-workspace st-single-ws" hidden>
+      <div id="sandbox-mount-host" class="st-sandbox-scroll"></div>
+    </div>
+
+    <!-- WORKSPACE 4: GAME UI STRESS LAB (30 SCENARIOS + C1-C8) -->
+    <div id="ws-stress" class="st-workspace" hidden>
+      <aside class="st-rail">
+        <div class="st-rail-search">
+          <input id="wb-search" type="search" placeholder="Search S01–S30, C1–C8, safe-area, drag...">
+          <div class="st-pill-group st-pill-compact" id="wb-filter-tabs">
+            <button type="button" data-filter="all" class="active">All (38)</button>
+            <button type="button" data-filter="scenario">Game UI (30)</button>
+            <button type="button" data-filter="catalog">Clusters (8)</button>
+          </div>
+          <div id="wb-health-strip" class="st-health-strip"></div>
+        </div>
+        <div id="wb-case-list" class="st-rail-list"></div>
+      </aside>
+
+      <main class="st-stress-main">
+        <div class="st-stress-container">
+          <section class="st-hero-card st-stress-header">
+            <div class="st-hero-top">
+              <div>
+                <div class="st-hero-eyebrow">
+                  <span id="wb-case-group" class="st-code-badge">ZA</span>
+                  <span id="wb-case-dims" class="st-dims-tag"></span>
+                  <span id="wb-backend-tag" class="st-stat-pill">WASM</span>
+                  <span id="wb-psnr-tag" class="st-stat-pill">Oracle</span>
+                </div>
+                <h1 id="wb-case-title" class="st-hero-title">Select a scenario</h1>
+                <p id="wb-case-summary" class="st-hero-subtitle"></p>
+              </div>
+              <div class="st-stress-btns">
+                <button type="button" id="wb-run-btn" class="st-btn-ghost">Re-Run Diff</button>
+                <button type="button" id="wb-stress-btn" class="st-btn-primary">▶ Run Stress Frames</button>
+              </div>
+            </div>
+
+            <div class="st-toolbar-strip">
+              <div class="st-pill-group" id="wb-view-tabs">
+                <button type="button" data-view="split" class="active">Side-by-Side</button>
+                <button type="button" data-view="curtain">Curtain Drag</button>
+                <button type="button" data-view="onion">Onion Skin</button>
+                <button type="button" data-view="pixel">Pixel Heatmap</button>
+                <button type="button" data-view="geometry">Wireframe Diff</button>
+                <button type="button" data-view="hit">Hit-Test Matrix</button>
+              </div>
+
+              <div id="wb-compare-controls" class="st-slider-pill" hidden>
+                <span id="wb-slider-label">Split</span>
+                <input id="wb-compare-slider" type="range" min="0" max="100" value="50">
+                <span id="wb-slider-value" class="st-mono">50%</span>
+              </div>
+            </div>
+
+            <div id="wb-toggles" class="st-toggles-row"></div>
+          </section>
+
+          <section id="wb-stage-grid" class="st-stage-grid">
+            <div class="st-viewport-card" id="wb-pane-browser">
+              <div class="st-vp-bar">
+                <span class="st-vp-label"><span class="st-dot-cyan"></span><span id="wb-stress-browser-lbl">HTML Native (Browser DOM)</span></span>
+                <span id="wb-stress-browser-meta" class="st-vp-meta">Ground Truth</span>
+              </div>
+              <div class="st-vp-well" id="wb-browser-well">
+                <div id="wb-browser-host" class="st-fit-target"></div>
+              </div>
+            </div>
+
+            <div class="st-viewport-card" id="wb-pane-blitz">
+              <div class="st-vp-bar">
+                <span class="st-vp-label"><span class="st-dot-emerald"></span><span id="wb-stress-blitz-lbl">ForgeAX Engine UI (Live Raster)</span></span>
+                <span id="wb-blitz-meta" class="st-vp-meta">Live Buffer</span>
+              </div>
+              <div class="st-vp-well" id="wb-blitz-well">
+                <div id="wb-blitz-wrap" class="st-fit-target">
+                  <canvas id="wb-blitz-canvas"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="st-viewport-card st-vp-wide" id="wb-pane-diff" hidden>
+              <div class="st-vp-bar">
+                <span class="st-vp-label"><span class="st-dot-amber"></span><span id="wb-overlay-title">Differential Oracle Overlay</span></span>
+                <span id="wb-diff-meta" class="st-vp-meta">8×8 Hotspot &amp; Probe Analysis</span>
+              </div>
+              <div class="st-vp-well" id="wb-diff-well">
+                <div class="st-fit-target">
+                  <canvas id="wb-diff-canvas"></canvas>
+                </div>
+              </div>
+            </div>
+
+            <div class="st-viewport-card st-vp-wide" id="wb-pane-compare" hidden>
+              <div class="st-vp-bar">
+                <span class="st-vp-label"><span class="st-dot-cyan"></span><span id="wb-compare-title">Interactive Layer Comparator</span></span>
+                <span id="wb-compare-meta" class="st-vp-meta">Grab Handle to Drag Curtain!</span>
+              </div>
+              <div class="st-vp-well" id="wb-compare-well">
+                <div id="wb-compare-stack" class="st-compare-stack st-fit-target">
+                  <div id="wb-compare-browser-slot" class="st-compare-base"></div>
+                  <div id="wb-compare-blitz-slot" class="st-compare-overlay">
+                    <canvas id="wb-compare-canvas"></canvas>
+                  </div>
+                  <div id="wb-curtain-line" class="st-curtain-divider"><span class="st-curtain-handle">⇔</span></div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <div class="st-loupe-strip">
+            <span id="wb-loupe-readout" class="st-mono">Hover ForgeAX UI or Overlay canvas to inspect exact pixel (x, y) RGBA &amp; #HEX</span>
+            <button type="button" id="wb-toggle-source" class="st-btn-mini">View Same-HTML Source</button>
+          </div>
+
+          <pre id="wb-source-view" class="st-code-drawer" hidden></pre>
+
+          <section class="st-bento-grid">
+            <div class="st-bento-card">
+              <h3 id="wb-bento-pacing-title">Frame Pacing &amp; 60fps Budget (16.67ms)</h3>
+              <canvas id="wb-sparkline" class="st-sparkline" width="380" height="82"></canvas>
+              <div id="wb-metrics" class="st-metrics-mini"></div>
+            </div>
+
+            <div class="st-bento-card">
+              <h3 id="wb-bento-hotspots-title">Pixel Mismatch Hotspots (8×8 Grid)</h3>
+              <div id="wb-hotspots" class="st-card-list"></div>
+            </div>
+
+            <div class="st-bento-card">
+              <h3 id="wb-bento-oracle-title">Assertions, Geometry &amp; Hit-Test Oracle</h3>
+              <div id="wb-assertions" class="st-card-list"></div>
+              <div id="wb-geom-list" class="st-card-list" style="margin-top:8px;"></div>
+              <div id="wb-hit-list" class="st-card-list" style="margin-top:8px;"></div>
+            </div>
+          </section>
+        </div>
+      </main>
+    </div>
+
+    <!-- WORKSPACE 4: DEFECT RADAR & PROFILE COVERAGE AUDIT -->
+    <div id="ws-radar" class="st-workspace st-radar-ws" hidden>
+      <div class="st-radar-container">
+        <section class="st-kpi-grid" id="radar-kpi-grid"></section>
+
+        <div class="st-radar-columns">
+          <section class="st-bento-card">
+            <div class="st-section-bar">
+              <h2 id="wb-radar-heading">Engine Defect Radar</h2>
+              <div class="st-pill-group st-pill-compact" id="wb-sev-filters">
+                <button type="button" data-sev="all" class="active">All</button>
+                <button type="button" data-sev="critical">Critical</button>
+                <button type="button" data-sev="high">High</button>
+                <button type="button" data-sev="medium">Medium</button>
+              </div>
+            </div>
+            <div id="wb-radar-list" class="st-card-list"></div>
+          </section>
+
+          <section class="st-bento-card">
+            <div class="st-section-bar">
+              <h2 id="wb-audit-heading">83-Element Authoring Profile Audit</h2>
+            </div>
+            <div id="wb-audit-list" class="st-card-list"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/workbench/main.ts"></script>
+</body>
+</html>

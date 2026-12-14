@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { draft } from '../draft';
 import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
 import { sel } from '../selectors';
+import { draft } from '../shell';
 import { expectContract } from './contract';
 
 const tan = (deg: number) => Math.tan((deg * Math.PI) / 180);

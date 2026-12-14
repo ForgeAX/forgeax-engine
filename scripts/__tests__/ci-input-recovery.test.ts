@@ -95,7 +95,7 @@ function recoveryFixture({ staleShared = false, failShard = false, corruptCore =
         break;
       default:
         expect(args[0]).toMatch(
-          /^(?:packages\/(?:wgpu-wasm|fbx|codec|ui-blitz)\/scripts\/ensure-wasm|scripts\/build|scripts\/ci\/materialize-app-shader-manifests)\.mjs$/,
+          /^(?:packages\/(?:render-wasm|fbx|codec|ui-blitz)\/scripts\/ensure-wasm|scripts\/build|scripts\/ci\/materialize-app-shader-manifests)\.mjs$/,
         );
     }
     return { status: 0 };

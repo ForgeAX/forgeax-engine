@@ -1,18 +1,18 @@
 import { mat4 } from '@forgeax/engine-math';
-import type {
-  BindGroupLayout,
-  Result,
-  RhiDevice,
-  RhiError,
-  ShaderModule,
-  ShaderModuleDescriptor,
-} from '@forgeax/engine-rhi';
+import type { Result } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { computeProjectionMatrix, computeViewMatrix } from '../camera-projection-matrix';
 import { LIGHTING_CHANNELS_DEFAULT } from '../components/lighting-channels';
 import { groundSolarTransmittance } from '../environment/ground-solar';
 import { type AtmosphereParameters, type FogFrame, fogIsActive } from '../extract/environment';
 import { GPU_SHADER_STAGE_COMPUTE, GPU_SHADER_STAGE_FRAGMENT } from '../gpu-stage';
 import type { CameraSnapshot } from '../render-contract';
+import type {
+  BindGroupLayout,
+  RhiDevice,
+  ShaderModule,
+  ShaderModuleDescriptor,
+} from './test-rhi-types.fixture';
 
 /** Matches `struct View` byte size in `packages/shader/src/common.wgsl`. */
 export const VIEW_UNIFORM_BYTES = 1408;

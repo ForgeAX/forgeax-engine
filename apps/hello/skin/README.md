@@ -31,7 +31,7 @@ the three independent `AnimationPlayer` handles.
 |:--|:--|
 | Standard PBR animated material | `toMaterialAsset(..., { skinned: true })` -> `forgeax::pbr-skin`; bridge route is covered by [`bridge-skin-shader-route.unit.test.ts`](../../../packages/gltf/src/__tests__/bridge-skin-shader-route.unit.test.ts) |
 | Persistent palette address | `SkinPaletteReceipt.customDataStart` remains stable for an unchanged generation |
-| Stable pose | allocator receipt reports `dirtyRanges=[]` and `uploadBytes=0`; see [`skin-palette-persistent.unit.test.ts`](../../../packages/render/src/__tests__/skin-palette-persistent.unit.test.ts) |
+| Stable pose | allocator receipt reports `dirtyRanges=[]` and `uploadBytes=0` |
 | Changed pose | changed joints are merged into one minimal dirty range and upload only that range; the same test proves `startJoint`/`jointCount` |
 | Missing producer bounds | the candidate stays on `cpu-deformation` with `reason=skin-bounds-missing`; the render integration regression covers this recovery lane |
 
@@ -64,7 +64,7 @@ an `asset-not-imported` runtime failure:
 
 ```bash
 git submodule update --init --recursive
-cp <main-tree>/packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm packages/wgpu-wasm/pkg/
+cp <main-tree>/packages/render-wasm/pkg/render_wasm_bg.wasm packages/render-wasm/pkg/
 pnpm install --frozen-lockfile
 pnpm build
 pnpm -F @forgeax/hello-skin dev --strictPort

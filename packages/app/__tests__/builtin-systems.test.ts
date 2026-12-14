@@ -14,7 +14,6 @@ import {
 } from '@forgeax/engine-physics-rapier3d';
 import { AdvanceAnimationPlayer, registerAdvanceAnimationPlayer } from '@forgeax/engine-animation';
 import { registerPropagateTransforms } from '@forgeax/engine-scene';
-import { registerStatesPlugin } from '@forgeax/engine-state';
 
 import { describe, expect, it } from 'vitest';
 
@@ -80,7 +79,6 @@ describe('builtin-systems.test.ts', () => {
       registerPropagateTransforms(world);
       registerAdvanceAnimationPlayer(world);
       world.addSystems(Update, InputSet, [InputFrameStartScan]);
-      registerStatesPlugin(world);
       registerPhysicsSystems(world);
       registerPhysicsSystems2D(world);
 
@@ -89,7 +87,6 @@ describe('builtin-systems.test.ts', () => {
         ['propagateTransforms', 'transform'],
         ['advanceAnimationPlayer', 'animation'],
         ['input-frame-start-scan', 'input'],
-        ['transitionStates', 'state'],
         ['physicsSyncBackend', PhysicsSet.name],
         ['physicsStepSimulation', PhysicsSet.name],
         ['physicsWriteback', PhysicsSet.name],

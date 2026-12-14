@@ -3,11 +3,11 @@ import type { Tuple3 } from '../geom';
 import {
   type NurbsSurface,
   nurbs,
+  offsetSurface,
   type SurfaceCurvature,
   surfaceCurvature,
   surfacePoint,
 } from '../nurbs';
-import { offsetSurface } from '../nurbs-offset';
 
 const unwrap = <T>(
   result: { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: Error },

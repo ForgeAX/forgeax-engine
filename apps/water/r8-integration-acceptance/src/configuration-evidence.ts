@@ -2,13 +2,12 @@ import type { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import type { EntityHandle } from '@forgeax/engine/ecs';
 import type { inspectPhysicsCapabilities, PhysicsWorld } from '@forgeax/engine/physics';
 import type { FrameReceipt, RenderInspection } from '@forgeax/engine/render';
-import { inspectWaterRenderCapabilities } from '@forgeax/engine/render';
-import type { inspectRhiDeviceFacts } from '@forgeax/engine/rhi';
-import type { WaterBuoyancyState, waterSceneZoneSnapshot } from '@forgeax/engine/runtime';
+import { inspectWaterRenderCapabilities } from '@forgeax/engine/water/render';
 import type { AssetHandle, MaterialAsset, MaterialValue } from '@forgeax/engine/types';
 import type {
   WaterBodySnapshot,
   WaterBudgetResource,
+  WaterBuoyancyState,
   WaterZoneSnapshot,
 } from '@forgeax/engine/water';
 import {
@@ -19,6 +18,7 @@ import {
   WaterQueryFlags,
   type WaterSystem,
 } from '@forgeax/engine/water';
+import type { waterSceneZoneSnapshot } from '@forgeax/engine/water/scene';
 import { requireDemoValue } from '../../runtime-input';
 
 export type ConfigurationSourceCandidate = {
@@ -738,13 +738,46 @@ export function updateVisibleWater(
   }
 }
 
+
+type DeviceObservationStatus = "supported" | "unsupported" | "unvalidated";
+
+export function inspectDeviceFacts(
+  caps: RenderInspection["capabilities"],
+  limits: Readonly<Record<string, number>>,
+) {
+  const status = (value: boolean | undefined): DeviceObservationStatus =>
+    value === undefined ? "unvalidated" : value ? "supported" : "unsupported";
+  return {
+    version: 1 as const,
+    compute: status(caps.compute),
+    storageBuffer: status(caps.storageBuffer),
+    indirectDraw: status(caps.indirectDrawing),
+    timestampQuery: status(caps.timestampQuery),
+    formats: {
+      rgba16float: {
+        renderSample: status(caps.rgba16floatRenderable),
+        arrayRenderSample: status(caps.rgba16floatArrayRenderable),
+        storageSample: status(caps.rgba16floatStorage),
+      },
+      rgba32float: {
+        renderSample: status(caps.rgba32floatRenderable),
+        arrayRenderSample: status(caps.rgba32floatArrayRenderable),
+        storageSample: status(caps.rgba32floatStorage),
+      },
+      depth32float: { renderSample: status(caps.depth32floatSampled) },
+      rg16float: { renderSample: status(caps.rg16floatRenderable) },
+    },
+    limits: { ...limits },
+  };
+}
+
 export function configurationCapabilityReport(
   mode: ConfigurationMode,
   selection: WaterCapabilitySelection,
   parameterIdentity: string,
   settings: WaterZoneSnapshot['asset'],
   solverExecution: WaterBuoyancyState['async']['execution'],
-  device: ReturnType<typeof inspectRhiDeviceFacts>,
+  device: ReturnType<typeof inspectDeviceFacts>,
   renderer: ReturnType<typeof configurationRendererFacts>,
   physics: ReturnType<typeof inspectPhysicsCapabilities>,
   localEnabled: boolean,
@@ -790,12 +823,12 @@ export function configurationCapabilityReport(
 }
 
 function waterObservationStatus(
-  status: ReturnType<typeof inspectRhiDeviceFacts>['compute'],
+  status: ReturnType<typeof inspectDeviceFacts>['compute'],
 ): WaterCapabilityStatus {
   return status === 'supported' || status === 'unsupported' ? status : 'unavailable';
 }
 
-function waterFormatFacts(format: ReturnType<typeof inspectRhiDeviceFacts>['formats']['rgba16float']) {
+function waterFormatFacts(format: ReturnType<typeof inspectDeviceFacts>['formats']['rgba16float']) {
   return {
     renderSample: waterObservationStatus(format.renderSample),
     arrayRenderSample: waterObservationStatus(format.arrayRenderSample),

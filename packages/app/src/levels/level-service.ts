@@ -115,6 +115,11 @@ export interface LevelRequest {
 
 export interface Level {
   request(target: LevelTarget): Result<LevelRequest, LevelError>;
+  /**
+   * Orders this Level's preparation and retirement work against other Levels: lower runs first.
+   * Levels start at 0. The order of participation changes at the boundary is unaffected.
+   */
+  prioritize(priority: number): void;
   inspect(): LevelStatus;
 }
 
@@ -185,8 +190,10 @@ interface CandidateLease {
 function candidatePhase(status: LevelCandidateStatus): LevelPhase {
   switch (status.phase) {
     case 'prepared':
+      return status.current ? 'prepared' : 'preparing';
     case 'active':
-      return status.current ? status.phase : 'preparing';
+      // Stale Views are refreshed in place; the Level keeps participating meanwhile.
+      return 'active';
     case 'activating':
     case 'deactivating':
     case 'failed':
@@ -329,6 +336,7 @@ class ManagedLevel implements Level {
   private failure: LevelError | undefined;
   private cleanupFailure: LevelError | undefined;
   private resetActivation = false;
+  private priority = 0;
 
   constructor(
     private readonly service: AppLevelService,
@@ -357,6 +365,11 @@ class ManagedLevel implements Level {
 
   inspect(): LevelStatus {
     return this.snapshot(this.candidate?.level.inspect());
+  }
+
+  prioritize(priority: number): void {
+    this.priority = priority;
+    this.candidate?.level.prioritize(priority);
   }
 
   private phase(state: LevelCandidateStatus | undefined): LevelPhase {
@@ -391,7 +404,7 @@ class ManagedLevel implements Level {
           state?.phase === 'reverting-activation'),
       renderAccepted:
         this.target === 'active' && !this.resetActivation && state?.phase === 'active',
-      collisionAccepted: current && state?.collisionAccepted === true,
+      collisionAccepted: state?.collisionAccepted === true,
       ...(current && state?.phase === 'active' && state.renderSelection?.active === true
         ? { picture: state.renderSelection }
         : {}),
@@ -468,7 +481,8 @@ class ManagedLevel implements Level {
       this.sendTarget(lease, 'unloaded');
       return;
     }
-    if (state.phase === 'active' && invalidated) this.resetActivation = true;
+    // A Level whose source is still valid keeps its participation while its Views are
+    // prepared again: only a request changes what participates.
     if (state.phase === 'prepared' && state.current) this.resetActivation = false;
     if (!this.sendTarget(lease, this.resetActivation ? 'prepared' : this.target)) return;
     if (!this.resetActivation && state.phase === this.target && state.current)
@@ -505,6 +519,7 @@ class ManagedLevel implements Level {
       });
       if (started.ok) {
         lease = { level: started.value, handle: result.value, stopping: false };
+        lease.level.prioritize(this.priority);
         this.candidate = lease;
         hold = undefined;
       } else {

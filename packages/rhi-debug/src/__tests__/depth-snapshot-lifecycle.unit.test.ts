@@ -1,20 +1,48 @@
-import { ok } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
-import { createShaderModule, rhi } from '../null-adapter/index';
 import { readbackDepthTexture } from '../readback-depth';
-import { wrap } from '../recorder';
+import { instrumentGpuDevice } from '../recorder';
+import { createStubGpuDevice } from './helpers/stub-gpu-device';
 
 it.each([
   'drain',
   'map',
 ] as const)('releases depth output and staging when %s is cancelled', async (stage) => {
-  const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-  const source = device
-    .createTexture({ size: [4, 4], format: 'depth32float', usage: 0x14 })
-    .unwrap();
-  const destroyBuffer = vi.spyOn(device, 'destroyBuffer');
-  const destroyTexture = vi.spyOn(device, 'destroyTexture');
+  const device = createStubGpuDevice();
+  const source = device.createTexture({ size: [4, 4], format: 'depth32float', usage: 0x14 });
+  const destroyedBuffers: GPUBuffer[] = [];
+  const destroyedTextures: GPUTexture[] = [];
   let cancelled = false;
+
+  const origCreateTexture = device.createTexture.bind(device);
+  vi.spyOn(device, 'createTexture').mockImplementation((desc) => {
+    const tex = origCreateTexture(desc);
+    const origDestroy = tex.destroy.bind(tex);
+    tex.destroy = () => {
+      destroyedTextures.push(tex);
+      origDestroy();
+      return undefined;
+    };
+    return tex;
+  });
+
+  const origCreateBuffer = device.createBuffer.bind(device);
+  vi.spyOn(device, 'createBuffer').mockImplementation((desc) => {
+    const buf = origCreateBuffer(desc);
+    const origDestroy = buf.destroy.bind(buf);
+    buf.destroy = () => {
+      destroyedBuffers.push(buf);
+      origDestroy();
+      return undefined;
+    };
+    if (stage === 'map') {
+      buf.mapAsync = async () => {
+        cancelled = true;
+        return new Promise<undefined>(() => {});
+      };
+    }
+    return buf;
+  });
+
   vi.spyOn(device.queue, 'onSubmittedWorkDone').mockImplementation(() => {
     if (stage === 'drain') {
       cancelled = true;
@@ -22,20 +50,7 @@ it.each([
     }
     return Promise.resolve(undefined);
   });
-  if (stage === 'map') {
-    const createBuffer = device.createBuffer.bind(device);
-    vi.spyOn(device, 'createBuffer').mockImplementation((desc) => {
-      const result = createBuffer(desc);
-      if (result.ok)
-        Object.defineProperty(result.value, 'mapAsync', {
-          value: () => {
-            cancelled = true;
-            return new Promise(() => {});
-          },
-        });
-      return result;
-    });
-  }
+
   const result = await readbackDepthTexture(
     device,
     source,
@@ -43,41 +58,45 @@ it.each([
     4,
     0,
     0,
-    createShaderModule,
     false,
     () => cancelled,
+    false,
   );
   expect(result.ok).toBe(false);
-  expect(destroyBuffer).toHaveBeenCalledTimes(1);
-  expect(destroyTexture).toHaveBeenCalledTimes(1);
-  expect(destroyTexture).not.toHaveBeenCalledWith(source);
+  expect(destroyedBuffers).toHaveLength(1);
+  expect(destroyedTextures).toHaveLength(1);
+  expect(destroyedTextures).not.toContain(source);
 });
 
 it.each(['shader', 'drain'] as const)('does not seed depth retired during %s', async (stage) => {
-  const device = (await (await rhi.requestAdapter()).unwrap().requestDevice()).unwrap();
-  const adapter = (await rhi.requestAdapter()).unwrap();
-  vi.spyOn(adapter, 'requestDevice').mockResolvedValue(ok(device));
+  const device = createStubGpuDevice();
   let retire = () => {};
-  const shader = async (...args: Parameters<typeof createShaderModule>) => {
-    const result = await createShaderModule(...args);
-    if (stage === 'shader') retire();
-    return result;
-  };
-  const recorder = wrap({ requestAdapter: async () => ok(adapter) }, shader);
-  const recordedDevice = (
-    await (await recorder.requestAdapter()).unwrap().requestDevice()
-  ).unwrap();
-  const source = recordedDevice
-    .createTexture({ size: [4, 4], format: 'depth32float', usage: 0x14 })
-    .unwrap();
-  retire = () => {
-    recordedDevice.destroyTexture(source).unwrap();
+  const origCreateShaderModule = device.createShaderModule.bind(device);
+  device.createShaderModule = (desc) => {
+    const mod = origCreateShaderModule(desc);
+    if (stage === 'shader') {
+      mod.getCompilationInfo = async () => {
+        retire();
+        return { __brand: 'GPUCompilationInfo', messages: [] };
+      };
+    }
+    return mod;
   };
   const submit = vi.spyOn(device.queue, 'submit');
   let drains = 0;
   vi.spyOn(device.queue, 'onSubmittedWorkDone').mockImplementation(async () => {
     if (++drains === 2 && stage === 'drain') retire();
+    return undefined;
   });
+
+  const recorder = instrumentGpuDevice(device);
+  const source = device.createTexture({ size: [4, 4], format: 'depth32float', usage: 0x14 });
+  for (const entry of recorder.descriptorTable().values()) {
+    (entry as { usage: number }).usage = 0x14;
+  }
+  retire = () => {
+    source.destroy();
+  };
   recorder.arm(1).unwrap();
   const result = await recorder.snapshotAllLiveResources();
   expect(result.ok).toBe(true);

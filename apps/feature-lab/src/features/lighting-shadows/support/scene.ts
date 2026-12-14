@@ -1,9 +1,9 @@
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine/ecs';
 import { createBoxGeometry, packInterleavedVertexAttributes } from '@forgeax/engine/geometry';
+import { Skin } from '@forgeax/engine/geometry/skinning';
 import { Materials, MeshFilter, MeshRenderer, PointLight, SpotLight } from '@forgeax/engine/render';
 import { Transform } from '@forgeax/engine/scene';
-import { Skin } from '@forgeax/engine/skinning';
 import type { EquirectAsset, MaterialAsset } from '@forgeax/engine/types';
 import type { Vec3 } from '../../../lab/stage';
 

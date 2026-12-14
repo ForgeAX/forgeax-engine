@@ -130,3 +130,70 @@ fn position_driven_kinematic_velocity_is_sampled_after_interpolation() {
     }
     assert!(count > 0);
 }
+
+
+#[test]
+fn soft_constraint_quads_matches_scalar_cloth_bit_for_bit() {
+    use rapier3d::dynamics::SoftBodyBuilder;
+
+    let run_sim = |use_simd_quads: bool| -> Vec<[f32; 3]> {
+        let mut world = PhysicsWorld::default();
+        world.gravity = Vector::new(0.4, -9.81, -0.3);
+        world.integration_parameters.soft_bodies.simd_quads = use_simd_quads;
+
+        // Rigid obstacle beneath the cloth
+        world.insert(
+            RigidBodyBuilder::fixed().translation(Vector::new(0.45, -0.35, 0.45)),
+            ColliderBuilder::ball(0.28).friction(0.4),
+        );
+
+        // 9x9 cloth with structural, shear, bend distance edges AND dihedral bending angles
+        let nu = 9usize;
+        let nv = 9usize;
+        let idx = |i: usize, j: usize| (i * nv + j) as u32;
+        let mut dihedrals = Vec::new();
+        for i in 0..nu.saturating_sub(1) {
+            for j in 0..nv.saturating_sub(1) {
+                // Interior quad diagonal dihedral: shared edge (p0, p1), wing vertices (p2, p3)
+                if (i + j) % 2 == 0 {
+                    dihedrals.push([idx(i, j), idx(i + 1, j + 1), idx(i + 1, j), idx(i, j + 1)]);
+                } else {
+                    dihedrals.push([idx(i + 1, j), idx(i, j + 1), idx(i, j), idx(i + 1, j + 1)]);
+                }
+            }
+        }
+        let builder = SoftBodyBuilder::cloth(
+            Vector::new(0.0, 0.2, 0.0),
+            Vector::new(0.11, 0.0, 0.0),
+            Vector::new(0.0, 0.0, 0.11),
+            nu,
+            nv,
+        )
+        .dihedrals(dihedrals)
+        .pinned_particles([idx(0, 0), idx(nu - 1, 0)]);
+        let sb = world.insert_soft_body(builder);
+
+        for _ in 0..24 {
+            world.step();
+        }
+        world.soft_bodies[sb]
+            .particle_positions()
+            .map(|p| [p.x, p.y, p.z])
+            .collect()
+    };
+
+    let scalar_pts = run_sim(false);
+    let simd_pts = run_sim(true);
+    assert_eq!(scalar_pts.len(), simd_pts.len());
+    for (idx, (a, b)) in scalar_pts.iter().zip(simd_pts.iter()).enumerate() {
+        assert!(
+            a[0].is_finite() && a[1].is_finite() && a[2].is_finite(),
+            "non-finite particle {idx}: {a:?}"
+        );
+        assert_eq!(
+            [a[0].to_bits(), a[1].to_bits(), a[2].to_bits()],
+            [b[0].to_bits(), b[1].to_bits(), b[2].to_bits()],
+            "particle {idx} diverged between scalar ({a:?}) and 4-wide SIMD quads ({b:?})"
+        );
+    }
+}

@@ -1,12 +1,12 @@
 import { mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import * as naga from '@forgeax/engine-naga';
 import {
   type MaterialShaderManifestEntry,
   readShaderManifestPublication,
 } from '@forgeax/engine-shader';
 import { MATERIAL_WGSL_PROFILE } from '@forgeax/engine-shader-compiler';
+import * as naga from '@forgeax/engine-shader-compiler/naga';
 import { afterEach, expect, it, vi } from 'vitest';
 import { forgeaxShader } from '../index.js';
 

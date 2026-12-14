@@ -336,7 +336,7 @@ recovery; View parameter tests must exercise those Engine capabilities.
 CI checks Engine out at the workspace root and overlays View at `tools/view`, so
 Engine's composite build actions resolve their nested actions and source paths.
 Node and pnpm versions come from Engine's `.nvmrc` and `.pnpm-version`. Build and
-browser lanes reuse Engine's `prepare-wgpu-wasm` and `prepare-rapier-wasm` actions
+browser lanes reuse Engine's `prepare-render-wasm` and `prepare-rapier-wasm` actions
 before building Engine. The wgpu action verifies the current source content key,
 reuses valid local/cache/release bytes, and compiles the pinned source when that
 artifact is unavailable. Its final provenance check remains required; an
@@ -1152,7 +1152,7 @@ CLI contribution metadata uses the actual operation ID without a second
 
 ## Frontend platform producers
 
-`@forgeax/engine-host/platform` owns `FrontendPlatform`: the frontend realm's document, fetch, authenticated Host connection, optional host navigation, clipboard and host appearance. Workspace browser navigation is explicitly imported from `@forgeax/view/workspace/document-navigation`; ordinary game platform namespaces do not contain it. This is distinct from the Engine's realm-neutral clocks/display primitives. `mountViewApplication` is the shared browser/embedded entry; product panels consume capabilities supplied by native Fibers. Browser behavior remains the default. An optional generic MCP Apps producer delivers isolated documents and bytes; the Codex producer adds only its supported conversation-draft capability. Source, design and evidence live in the unified platform contract.
+`@forgeax/engine-devkit/host/platform` owns `FrontendPlatform`: the frontend realm's document, fetch, authenticated Host connection, optional host navigation, clipboard and host appearance. Workspace browser navigation is explicitly imported from `@forgeax/view/workspace/document-navigation`; ordinary game platform namespaces do not contain it. This is distinct from the Engine's realm-neutral clocks/display primitives. `mountViewApplication` is the shared browser/embedded entry; product panels consume capabilities supplied by native Fibers. Browser behavior remains the default. An optional generic MCP Apps producer delivers isolated documents and bytes; the Codex producer adds only its supported conversation-draft capability. Source, design and evidence live in the unified platform contract.
 
 Public `view.start` and `view.status` publish `presentationId`, derived from the current native frontend admission lease without exposing its credential. Healthy repeated starts retain it; a replacement changes it even at the same URL. Embedded transports use that identity to retire stale resource caches and documents before admitting a replacement.
 

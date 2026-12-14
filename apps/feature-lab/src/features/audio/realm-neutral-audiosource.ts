@@ -68,9 +68,9 @@ export default defineFeature({
     lab.backend.setBusVolume('sfx', 0.5);
     checks.equal('intents after destroy are dropped', kinds(lab.drain()), []);
     checks.equal(
-      'disconnected intent backend reports suspended state',
+      'intent backend without Host feedback has no observed context state',
       lab.backend.getState().contextState,
-      'suspended',
+      'unavailable',
     );
     await lab.dispose();
   },

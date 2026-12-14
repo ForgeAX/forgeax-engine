@@ -1,4 +1,5 @@
 import { err, ok } from '@forgeax/engine-types';
+import { UiComment, UiElement, UiNode } from '@forgeax/engine-ui-blitz';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createNativeV8BuildDefaults,
@@ -181,10 +182,14 @@ describe('Web/DOM global shims', () => {
     expect(target.TouchEvent).toBe(NativeTouchEvent);
     expect(target.InputEvent).toBe(NativeInputEvent);
     expect(target.CustomEvent).toBe(NativeCustomEvent);
+    expect(target.Node).toBe(UiNode);
+    expect(target.Comment).toBe(UiComment);
+    expect(target.Element).toBe(UiElement);
   });
 
-  it('mounts standard DOM Event constructors on global target and host.window and dispatches KeyboardEvent', () => {
+  it('mounts standard DOM Event and Comment/Node constructors on global target and host.window and dispatches KeyboardEvent', () => {
     const target: Record<string, unknown> = {};
+    installWebDomShims({ target });
     const events = installNativeDomEventConstructors(target);
     const blitzDoc = new EventTarget();
     const shim = createNativeWindowShim({
@@ -208,6 +213,9 @@ describe('Web/DOM global shims', () => {
       imageBitmapCtor: NativeImageBitmap,
       imageCtor: class {},
     });
+
+    expect(shim.window.Comment).toBe(UiComment);
+    expect(shim.window.Node).toBe(UiNode);
 
     for (const name of [
       'UIEvent',
@@ -1732,6 +1740,7 @@ describe('@forgeax/engine-platform-native/vite plugins', () => {
       logicalHeight: 393,
       pixelRatio: 2.75,
     };
+    const onClose = vi.fn();
     const shim = createNativeWindowShim({
       target,
       spi: { platform: 'android', arch: 'arm64' },
@@ -1746,7 +1755,12 @@ describe('@forgeax/engine-platform-native/vite plugins', () => {
       createImageBitmapFn: () => Promise.resolve(null),
       imageBitmapCtor: NativeImageBitmap,
       imageCtor: class {},
+      onClose,
     });
+
+    (shim.window.close as () => void)();
+    (target.close as () => void)();
+    expect(onClose).toHaveBeenCalledTimes(2);
 
     const mm = shim.window.matchMedia as (q: string) => { matches: boolean };
     expect(mm('(pointer: coarse)').matches).toBe(true);

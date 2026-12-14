@@ -177,6 +177,7 @@ export function extractDirectCameraInput(
     readonly clippingPlane?: readonly [number, number, number, number] | undefined;
     readonly toneMapping: ToneMapping;
     readonly toneMappingExposure: number;
+    readonly honorMaterialToneMapped?: boolean | undefined;
     readonly sampleCount?: 1 | 4 | undefined;
     readonly ao?: KernelStandardCameraInput['ao'] | undefined;
     readonly bloom?: KernelStandardCameraInput['bloom'] | undefined;
@@ -235,6 +236,9 @@ export function extractDirectCameraInput(
         ? 1.0
         : options.toneMappingExposure,
     tonemap: options.isRenderTarget ? 'none' : mapThreeToneMapping(options.toneMapping),
+    ...(options.isRenderTarget !== true && options.honorMaterialToneMapped === true
+      ? { honorMaterialToneMapped: true }
+      : {}),
     cullMask: camera.layers.mask >>> 0,
     ...resolveOptionalCameraPostFields(options),
   };
@@ -1110,6 +1114,8 @@ function resolveDirectionalShadowAssignment(
   return { secondarySlot, shadowViewProj, castShadow, shadowMapSize };
 }
 
+// Map Reverse-Z clip depth back to Standard-Z [0, 1] on dir.shadow.matrix so external Three.js
+// TSL shaders (`reversedDepthBuffer: false`) keep consistent shadow projection coordinates.
 const tempShadowBiasMat4 = new Matrix4().set(
   0.5,
   0,
@@ -1121,8 +1127,8 @@ const tempShadowBiasMat4 = new Matrix4().set(
   0.5,
   0,
   0,
+  -1,
   1,
-  0,
   0,
   0,
   0,

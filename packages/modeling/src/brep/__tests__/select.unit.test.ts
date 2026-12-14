@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { box, cone, cylinder, extrude, sphere, torus } from '../build';
-import { faceReference, selectFace, selectFaces } from '../select';
 import type { Shape, SurfaceKind } from '../types';
+import { faceReference, selectFace, selectFaces } from '../types';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

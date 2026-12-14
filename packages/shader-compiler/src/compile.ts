@@ -4,22 +4,23 @@ import {
   scanDefineConflicts,
   shaderDirectiveLines,
 } from './conditionals.js';
+
 // @forgeax/engine-shader-compiler — compileShader implementation.
 //
 // Top-level surface (charter proposition 1 progressive disclosure / proposition 5 consistent abstraction):
 // - compileShader / CompileOptions / CompileResult — main API (pure function + Result)
-// - ShaderError / 4 factories + Result<T,E> — error model (re-exported from @forgeax/engine-naga;
+// - ShaderError / 4 factories + Result<T,E> — error model (re-exported from @forgeax/engine-shader-compiler/naga;
 //   feat-20260511-naga-rhi-wgpu-merge moved the ShaderError class + factories down to the
-//   @forgeax/engine-naga thin shell, this package now re-exports for backward compat).
+//   @forgeax/engine-shader-compiler/naga thin shell, this package now re-exports for backward compat).
 // - parseReflectionJson — internal module (re-exported for vite-plugin-shader to reuse)
 //
 // Form invariants (plan-strategy §S-5 + §S-7 + §S-9 + feat-20260511 D-P4):
-// - wasm initialisation is delegated to @forgeax/engine-naga (which itself awaits
-//   @forgeax/engine-wgpu-wasm.ensureReady()); this package does not own the wasm
+// - wasm initialisation is delegated to @forgeax/engine-shader-compiler/naga (which itself awaits
+//   @forgeax/engine-render-wasm.ensureReady()); this package does not own the wasm
 //   boundary plumbing.
 // - Pure function: same input always yields same output (research Finding 7 invariant);
 //   no dependency on mutable globals or filesystem state (except wasm loading inside
-//   @forgeax/engine-naga, which is deterministic after a single ensureReady).
+//   @forgeax/engine-shader-compiler/naga, which is deterministic after a single ensureReady).
 //
 // feat-20260512-naga-oil-composition-hmr M3 T-07 extension:
 // - CompileOptions gains `imports?: Record<string,string>` / `defines?: Record<string,boolean>`
@@ -34,14 +35,6 @@ import {
 //   5. naga parse/validate/emit_reflection (legacy path) on the canonical WGSL
 // - options.id missing -> fromModuleId placeholder `<anonymous-entry-<hash8>>` (D-11).
 
-import {
-  composeShader,
-  type PreparedNagaCompiler,
-  parse,
-  prepareNagaCompiler,
-  type ShaderReflection,
-  type ValidatedModule,
-} from '@forgeax/engine-naga';
 import type {
   BindGroupLayoutDescriptor,
   ManifestEntry,
@@ -59,6 +52,14 @@ import {
 import { hoistWgslEnables, isImportedWgslSymbol, lowerSurfaceSource } from './material/compose.js';
 import { buildMaterialSourceCatalog } from './material/source-catalog.js';
 import { detectCycle } from './module-path.js';
+import {
+  composeShader,
+  type PreparedNagaCompiler,
+  parse,
+  prepareNagaCompiler,
+  type ShaderReflection,
+  type ValidatedModule,
+} from './naga/index.js';
 import { parseReflection } from './reflection.js';
 import { canonicalizePortableWgsl } from './wgsl-compat.js';
 
@@ -724,7 +725,7 @@ function finishPreparedProgram(
     return err(
       manifestMalformed({
         message: 'reflection JSON parse failed',
-        hint: 'naga emit_reflection output is malformed; report as @forgeax/engine-naga bug',
+        hint: 'naga emit_reflection output is malformed; report as @forgeax/engine-shader-compiler/naga bug',
         reason: e instanceof Error ? e.message : String(e),
       }),
     );
@@ -1132,7 +1133,7 @@ export function mapWasmError(
     code: 'shader-compile-failed',
     message: msg,
     expected: 'naga_oil composition returns a composed WGSL string',
-    hint: 'ensure bash packages/wgpu-wasm/build.sh produced a fresh .wasm; rerun compileShader',
+    hint: 'ensure bash packages/render-wasm/build.sh produced a fresh .wasm; rerun compileShader',
   });
 }
 

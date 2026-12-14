@@ -15,9 +15,9 @@
 
 可选 host tools 经 App host adapter 提供。environment/HMR 解释留 DevKit/bundler adapter，App/Renderer/Animation 消费显式 capability/diagnostic subscription。新增 adapter 或边界 gate 失败见 [runtime boundary](../../scripts/ci/README.md)。
 
-内置 Water Scene plugin 在 backend sync/simulation 之间安装同步 WaterPontoonSet physics，仅 collision completion 后发布 splash/wake。完整数值证据读 runtime WaterBuoyancy，render tape 不证明力。saved relative/socket anchor、specified-body CPU particle DI 见 Water README。CPU DI 需要在系统位置 tick WaterParticleQueryInstance；particle query pins 独立选择 execution/depth/wave branches。检查导出 system/particle request position，不看 presentation transform。
+内置 Water Scene plugin 在 backend sync/simulation 之间安装同步 WaterPontoonSet physics，仅 collision completion 后发布 splash/wake。完整数值证据读 WATER_BUOYANCY_RESOURCE，render tape 不证明力。saved relative/socket anchor、specified-body CPU particle DI 见 Water README。CPU DI 需要在系统位置 tick WaterParticleQueryInstance；particle query pins 独立选择 execution/depth/wave branches。检查导出 system/particle request position，不看 presentation transform。
 
-Water 排序使用 Runtime 导出 WaterSceneReconcile、WaterContactProbes、WaterBuoyancy、WaterBuoyancyCompletion。fixed motion 两侧用 PhysicsSync/PhysicsSimulation，camera input 前用 InputFrameStartScan。注册/移除必须同 defineSystem token，diagnostic name 不标识 schedule edge。状态读 WATER_SCENE_STATUS_RESOURCE，Physics 读 PhysicsWorldResource，从 token 推导完整 owner types。
+Water 排序使用 `@forgeax/engine/water/scene` 导出的 WaterSceneReconcile、WaterContactProbes、WaterBuoyancy、WaterBuoyancyCompletion。fixed motion 两侧用 PhysicsSync/PhysicsSimulation，camera input 前用 InputFrameStartScan。注册/移除必须同 defineSystem token，diagnostic name 不标识 schedule edge。状态读 WATER_SCENE_STATUS_RESOURCE，Physics 读 PhysicsWorldResource，从 token 推导完整 owner types。
 
 App host 遵循 RenderScene -> Standard Pipeline -> DeviceScope -> FrameReceipt。Feature texture completion 带 receipt frame/device/graph identity，最终返回 draw receipt 拥有 credit/retirement。保留 host completion holds，不要求跨边界对象身份相同。createApp 后 host 执行 attach/draw，基于返回 receipt inspect/observe/recover。domain producer 各自拥有 assets/input/audio/plugin。
 
@@ -195,7 +195,7 @@ if (!created.ok) throw created.error;
 const renderer = created.value;
 ```
 
-host 从声明推导 opaque GPU resource/graph access，producer 只拥有 extracted facts，拿不到 device/encoder/queue/submit callback。恢复使用 inspect() 与唯一 subscribe() stream，按封闭 RenderError/detail 分支，不解析 console 或导入 private assembly。device loss 调 recover，disposed 终态，dispose 幂等。术语/公开 context 见 [Render](../../packages/render/README.md)、[feature plan](../../packages/render/src/features/plan.ts)；host 见 [Runtime](../../packages/runtime/README.md)，GPU particle 见 [VFX Render](../../packages/vfx-render/README.md)。
+host 从声明推导 opaque GPU resource/graph access，producer 只拥有 extracted facts，拿不到 device/encoder/queue/submit callback。恢复使用 inspect() 与唯一 subscribe() stream，按封闭 RenderError/detail 分支，不解析 console 或导入 private assembly。device loss 调 recover，disposed 终态，dispose 幂等。术语/公开 context 见 [Render](../../packages/render/README.md)、[feature plan](../../packages/render/src/features/plan.ts)；host 见 [Runtime](../../packages/runtime/README.md)，GPU particle 见 [VFX Render](../../packages/vfx/src/render/README.md)。
 
 ## 帧循环契约
 
@@ -288,8 +288,10 @@ pointer-lock FPS/mouse look 参考 templates/game-3d/assets/camera/camera.pack.t
 - Engine realm 经 gameHost.setPointerLockAllowed(allowed) 在变化时发 gate，如 phase===playing；Host 在下一 trusted canvas click 请求 lock，玩法不调 requestPointerLock/监听 DOM。
 - gate 默认允许。cursor game（俯视/RTS/塔防/UI）在插件 apply 一次关闭；最新命令在 backend 创建、Worker startup、canvas replacement 后均为生效状态。
 - 仅 input.mouse.pointerLocked 时消费 movementDelta/fire，取得 lock 的 click 不是 shot；已锁时左键开火安全，不失锁。
+- 第三人称 orbit 相机不必自写数学：@forgeax/engine/scene 导出 integratePointerLook、cameraRelativeMove、orbitClearDistance、stepOrbitFollow；传入 movementDelta、跟随目标和 physics ray，再用 setTransformLookAt 写入（见 packages/scene/README.md 的 Camera rigs）。
 - pointerLocked false（Esc/blur/tab hide）视为 pause，resume 要新 click；Esc 后浏览器短时拒 relock，loss 后约一秒关 gate，不依赖拒绝。
 - app-pointer-lock-failed 可恢复，游戏解锁继续，下一 click 重试，不能送 fatal handler。
+- 世界实体的悬停与点击：给实体（或模型根节点）添加 `@forgeax/engine/runtime/picking` 的 `Pickable`，并在 `after: [PointerTargetSet]` 的系统里读取 `PointerTargets` 资源。每个指针给出 `entity`、`held` 以及仅当前帧有效的 `entered`、`left`、`pressed`、`released`、`clicked`；不要再用 `pick` 和鼠标按键自行维护这份状态。光标类游戏必须先关闭锁定闸门，因为被锁定的光标不指向任何实体。见 [Pointer targets](../../packages/runtime/src/picking/README.md#pointer-targets)。
 - crosshair 也支持 touch gameplay，touch 不取 mouse lock。
 - desktop 的 look pad/virtual stick 不能挡 cursor 下 canvas，否则吞锁定 click；最后 pointer 非 touch 时隐藏。
 
@@ -340,6 +342,32 @@ stop 仅停调帧；dispose 先 drain Cordis realm，再释放 simulation/Host/r
 ## 模拟检查
 
 传入已创建且 ready 的 simulation participants，App 注册到 World，仅暴露一份只读 summary。app.simulationInspection() 提供 participant/readiness、baseline、trace、report、tolerance、结构化 error，schema 在 packages/app/schema/simulation-inspection.schema.json。App 不定义 record/schema/component state/restore policy。Preview/Remote 仅经 read/eval 消费 summary；restore/replay action、raw World/Rapier/Web Audio 不进 transport。
+
+## 无浏览器的玩法测试
+
+`createGameTest({ plugins })` 创建一个带场景层级、输入扫描和所传插件的 World，没有渲染器、窗口和资产。
+它与运行中的游戏使用同一套 World、调度和插件域，因此写成 system 或 `world` / `physics` 插件的规则无需改动即可运行。
+
+```ts
+import { createGameTest } from '@forgeax/engine/app';
+import physics3d from '@forgeax/engine/physics-rapier3d';
+
+const game = await createGameTest({ plugins: [physics3d, myGamePlugin] });
+game.input.press('d');
+game.step(60); // 60 fixed steps, the same on every machine
+expect(game.world.get(player, Transform).unwrap().pos[0]).toBeGreaterThan(3);
+await game.dispose();
+```
+
+| 成员 | 含义 |
+|:--|:--|
+| `world`、`context` | World 及其插件域（`context.plugin(...)` 可继续添加） |
+| `input` | 脚本输入：`press`、`release`、`setButton`、`addMovement`、`addWheel` |
+| `step(frames = 1)` | 运行相应次数的更新，每次恰好一个固定步；更新失败会抛出 |
+| `dispose()` | 逆序释放所有插件 |
+
+用 `pnpm test` 或 `forgeax project test` 运行。它只覆盖规则与模拟。需要 canvas、已加载资产、UI 或音频的插件不会被它激活；
+像素、加载和浏览器输入仍需 `project play` 与 `dev verify`，玩法测试通过不能替代它们。
 
 ## PluginAsset 创作
 

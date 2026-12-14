@@ -14,7 +14,7 @@ const WIDTH = 200, HEIGHT = 150;
 const TARGET_FRAMES = 60;
 
 let create, globals;
-({ create, globals } = await import('@forgeax/engine-dawn-node'));
+({ create, globals } = await import('upstream-webgpu'));
 Object.assign(globalThis, globals);
 if (!('navigator' in globalThis)) Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
 const gpu = create([]);

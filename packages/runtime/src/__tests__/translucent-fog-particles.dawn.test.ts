@@ -12,8 +12,8 @@ import {
 } from '@forgeax/engine-rhi-debug';
 import { createBuiltinMaterialAsset } from '@forgeax/engine-shader';
 import { ParticleEffectPlayer, VFX_GPU_RUNTIME_RESOURCE_KEY } from '@forgeax/engine-vfx';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { cookParticleCodeEffect } from '@forgeax/engine-vfx-compiler';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
 import { publishRuntimeAssets } from '../../../assets-runtime/src/__tests__/fixtures/runtime-publication';

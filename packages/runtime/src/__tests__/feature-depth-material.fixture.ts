@@ -8,8 +8,8 @@ import {
 } from '@forgeax/engine-shader';
 import { ok } from '@forgeax/engine-types';
 import { ParticleEffectPlayer, type ParticleRendererSourceV3 } from '@forgeax/engine-vfx';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { cookParticleCodeEffect } from '@forgeax/engine-vfx-compiler';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
 import {
   buildEngineShaderTemplateManifest,
   publishShaderManifest,

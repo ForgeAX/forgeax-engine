@@ -1,6 +1,6 @@
 import { type AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { World } from '@forgeax/engine-ecs';
-import { encodeTileBits } from '@forgeax/engine-graphics-extras';
+import { encodeTileBits } from '@forgeax/engine-geometry';
 import { Camera, CAMERA_PROJECTION_ORTHOGRAPHIC, MeshFilter, MeshRenderer } from '@forgeax/engine-render';
 import { Tilemap, TilemapSort, TransparentSort } from '@forgeax/engine-render/authoring';
 import { Transform } from '@forgeax/engine-scene';

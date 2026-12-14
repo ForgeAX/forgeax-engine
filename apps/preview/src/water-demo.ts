@@ -29,14 +29,15 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
+import { Transform, WaterBodyInstance, WaterZoneInstance } from '@forgeax/engine-scene';
+import type { AssetHandle, WaterBodyAsset } from '@forgeax/engine-types';
+import { WATER_SYSTEM_RESOURCE } from '@forgeax/engine-water';
+import { appWater } from '@forgeax/engine-water/app';
+import { requireWaterValue } from '@forgeax/engine-water/internal';
 import {
   registryWaterMaterialReference,
   WATER_SCENE_STATUS_RESOURCE,
-  WATER_SYSTEM_RESOURCE,
-} from '@forgeax/engine-runtime';
-import { Transform, WaterBodyInstance, WaterZoneInstance } from '@forgeax/engine-scene';
-import type { AssetHandle, WaterBodyAsset } from '@forgeax/engine-types';
-import { requireWaterValue } from '@forgeax/engine-water/internal';
+} from '@forgeax/engine-water/scene';
 import { surfaceEvidenceGuid } from './surface-standard-evidence-identity';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#water');
@@ -49,6 +50,7 @@ try {
   const created = await createApp(
     canvas,
     {
+      water: appWater,
       ...(r0Mode
         ? { input: attachBrowserInputBackend(canvas, { pointerLockAllowed: () => false }).backend }
         : {}),

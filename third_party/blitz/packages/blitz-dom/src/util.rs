@@ -72,6 +72,7 @@ pub enum ImageType {
     Image,
     Background(usize),
     Mask(usize),
+    Content,
 }
 
 /// A point
@@ -156,11 +157,43 @@ pub fn walk_tree(indent: usize, node: &Node) {
 /// Parse an SVG image.
 #[cfg(feature = "svg")]
 pub(crate) fn parse_svg_image(source: &[u8]) -> Result<crate::node::SvgImageData, usvg::Error> {
+    parse_svg_image_with_resolver(source, usvg::ImageHrefResolver::default())
+}
+
+/// Parse an SVG image with a custom `<image href>` resolver (used to resolve
+/// external URLs inside inline `<svg>` through the document's `NetProvider`).
+#[cfg(feature = "svg")]
+pub(crate) fn parse_svg_image_with_resolver(
+    source: &[u8],
+    image_href_resolver: usvg::ImageHrefResolver<'_>,
+) -> Result<crate::node::SvgImageData, usvg::Error> {
     let options = usvg::Options {
         fontdb: Arc::clone(&*FONT_DB),
+        image_href_resolver,
         ..Default::default()
     };
     crate::node::SvgImageData::from_data(source, &options)
+}
+
+/// Identify raw encoded image bytes for `usvg::ImageKind`.
+#[cfg(feature = "svg")]
+pub(crate) fn sniff_usvg_image_kind(
+    bytes: Arc<Vec<u8>>,
+    options: &usvg::Options,
+) -> Option<usvg::ImageKind> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(usvg::ImageKind::PNG(bytes))
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(usvg::ImageKind::JPEG(bytes))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(usvg::ImageKind::GIF(bytes))
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(usvg::ImageKind::WEBP(bytes))
+    } else {
+        usvg::Tree::from_data(&bytes, options)
+            .ok()
+            .map(usvg::ImageKind::SVG)
+    }
 }
 
 pub trait ToColorColor {

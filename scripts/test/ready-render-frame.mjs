@@ -136,8 +136,12 @@ export async function completeReadyFrame(submit, options = {}) {
     }
     // Native software drivers may finish their first-use pipeline work only
     // with this actual GPU completion. Keep it inside the existing owner budget.
-    const gpuBudget =
-      receipt.presentation === 'ready' && preparedColdScene ? timeoutMs : stageTimeoutMs;
+    // A renderer's first frame is the first use of every pipeline it draws,
+    // ready or still pending a prepared pass. Afterwards the first use is the
+    // ready picture that follows signalled preparation.
+    const firstUse =
+      receipt.frameId === 1 || (receipt.presentation === 'ready' && preparedColdScene);
+    const gpuBudget = firstUse ? timeoutMs : stageTimeoutMs;
     const completed = await bounded(() => receipt.completed, 'gpu-completion', gpuBudget);
     if (!completed.ok) throw completed.error;
     if (options.onCompleted !== undefined)

@@ -1,5 +1,6 @@
+/// <reference types="@webgpu/types" />
 // Android-only dual-policy browser/WebView backend admission (WebGPU/Vulkan vs
-// wgpu-wasm/WebGL2) with persistent crash watchdog and 1-frame offscreen self-test.
+// render-wasm/WebGL2) with persistent crash watchdog and 1-frame offscreen self-test.
 //
 // Non-Android platforms (macOS/iOS/Windows/Linux) bypass this module immediately
 // with zero adapter probes or storage access.
@@ -464,7 +465,7 @@ async function readAndroidGpuProfile(
 }
 
 /**
- * Resolves WebGPU vs wgpu-wasm/WebGL2 for Android browsers/WebViews.
+ * Resolves WebGPU vs render-wasm/WebGL2 for Android browsers/WebViews.
  * On non-Android platforms, returns `'webgpu'` immediately with zero GPU calls.
  */
 export async function resolveAndroidBrowserBackend(

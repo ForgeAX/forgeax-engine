@@ -1,11 +1,14 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Single-Authority Physical Spherical Atmosphere Sky KernelRenderFeature on KernelRenderGraph:
 //   - Consumes `@forgeax/engine-shader` atmosphere modules directly (zero inline WGSL)
 //   - Runs Transmittance (256x64), Multi-Scatter (32x32), Distant Sky Light (1x1),
 //     Sky-View (192x208), Aerial Perspective LUTs (3D compute on WebGPU; packed rgba32uint
-//     2D raster fallback on WebGL2), IBL cubemap + SH, and `atmosphere-background` pre-opaque
+//     2D raster fallback on WebGL2) and IBL cubemap + SH in `'before-opaque'`
 //   - Publishes LUT handles + `atmosphereCloudSources` + `atmosphere` bundle onto `targets.extras`
 //   - Uses `rgba16float` (never `rgba32float`) render targets on `!supportsCompute` (CAP-P0-11)
-//   - Emits `atmosphere-opaque-composition` post-opaque / pre-cloud without copying scene color.
+//   - Defaults `atmosphere-background` (depth-tested at Reverse-Z DeviceZ == 0.0) and
+//     `atmosphere-opaque-composition` to `'after-opaque'` post-opaque & post-`lumen-hwrt`
+//     (UE 5.8.1 DeferredShadingRenderer.cpp:2438, 3784; SkyAtmosphereRendering.cpp:2116-2119).
 
 import {
   ATMOSPHERE_BACKGROUND_MSAA_WGSL,
@@ -33,6 +36,7 @@ import { kernelMat4Invert } from '../math.js';
 import type {
   KernelStandardCloudShadow,
   KernelStandardCloudShadowSource,
+  KernelStandardLightInput,
   KernelStandardPipelineFrame,
 } from '../types.js';
 
@@ -148,45 +152,17 @@ function withAtmosphereCloudShadowVisibility(
   binding: number,
 ): string | undefined {
   if (!source.includes(ATMOSPHERE_VISIBILITY_STUB)) return undefined;
-  const impl = `
-@group(0) @binding(${binding}) var t_atmo_cloud_shadow: texture_2d<f32>;
-fn atmosphere_scene_visibility(m: AtmosphereMedium, p: vec3<f32>) -> f32 {
-  let strength = ${viewVar}.cloudShadowRight.w;
-  let extent = ${viewVar}.cloudShadowProjection.x;
-  if (strength <= 0.0 || extent <= 0.0) {
-    return 1.0;
-  }
-  let map_dir = normalize(cross(${viewVar}.cloudShadowRight.xyz, ${viewVar}.cloudShadowUp.xyz));
-  let sun_dir = normalize(-${viewVar}.lightDir);
-  if (dot(sun_dir, map_dir) < 0.999) {
-    return 1.0;
-  }
-  let world_m = (p - vec3<f32>(0.0, m.originRadius.w, 0.0) + m.originRadius.xyz) * 1000.0;
-  let offset = world_m - ${viewVar}.cloudShadowOrigin.xyz;
-  let uv = vec2<f32>(dot(offset, ${viewVar}.cloudShadowRight.xyz), dot(offset, ${viewVar}.cloudShadowUp.xyz))
-    / extent + vec2<f32>(0.5);
-  if (any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
-    return 1.0;
-  }
-  let dims = vec2<i32>(textureDimensions(t_atmo_cloud_shadow));
-  let texel = uv * vec2<f32>(dims) - vec2<f32>(0.5);
-  let base = vec2<i32>(floor(texel));
-  let frac = fract(texel);
-  let last = dims - vec2<i32>(1);
-  let a = textureLoad(t_atmo_cloud_shadow, clamp(base, vec2<i32>(0), last), 0).xyz;
-  let b = textureLoad(t_atmo_cloud_shadow, clamp(base + vec2<i32>(1, 0), vec2<i32>(0), last), 0).xyz;
-  let c = textureLoad(t_atmo_cloud_shadow, clamp(base + vec2<i32>(0, 1), vec2<i32>(0), last), 0).xyz;
-  let d = textureLoad(t_atmo_cloud_shadow, clamp(base + vec2<i32>(1, 1), vec2<i32>(0), last), 0).xyz;
-  // 65024 in the first lane marks a column the map could not encode: no occlusion known.
-  if (max(max(a.x, b.x), max(c.x, d.x)) >= 65024.0) {
-    return 1.0;
-  }
-  let column = mix(mix(a, b, frac.x), mix(c, d, frac.x), frac.y);
-  let depth_m = clamp(dot(offset, -map_dir), 0.0, max(${viewVar}.cloudShadowOrigin.w, 0.0));
-  let path_m = max(0.0, depth_m - column.x * 1000.0);
-  let tau = min(column.z, column.y * path_m);
-  return mix(1.0, exp(-tau), clamp(strength, 0.0, 1.0));
-}`;
+  const impl = PIPELINE_WGSL_ASSETS['features__atmosphere_sky_feature/001']
+    .replaceAll('__FX_TPL_0__', String(binding))
+    .replaceAll('__FX_TPL_1__', String(viewVar))
+    .replaceAll('__FX_TPL_2__', String(viewVar))
+    .replaceAll('__FX_TPL_3__', String(viewVar))
+    .replaceAll('__FX_TPL_4__', String(viewVar))
+    .replaceAll('__FX_TPL_5__', String(viewVar))
+    .replaceAll('__FX_TPL_6__', String(viewVar))
+    .replaceAll('__FX_TPL_7__', String(viewVar))
+    .replaceAll('__FX_TPL_8__', String(viewVar))
+    .replaceAll('__FX_TPL_9__', String(viewVar));
   return source
     .replace(ATMOSPHERE_VISIBILITY_STUB, impl)
     .replace(ATMOSPHERE_INTEGRATE_SOLAR_MULTI, ATMOSPHERE_INTEGRATE_CLOUD_ATTENUATED);
@@ -334,6 +310,10 @@ export function readGraphAtmosphereCloudSources(
   };
 }
 
+interface AtmosphereBackgroundAwareFeature<Frame> extends KernelRenderFeature<Frame> {
+  readonly drawsPreOpaqueBackground?: (() => boolean) | boolean | undefined;
+}
+
 /**
  * Returns `true` when an active `kernel.atmosphere-sky` feature is configured to draw
  * `atmosphere-background` pre-opaque (`stage === 'before-opaque'`), so `standard-graph.ts`
@@ -344,19 +324,30 @@ export function hasPreOpaqueAtmosphereBackground<Frame>(
   name = ATMOSPHERE_SKY_FEATURE_NAME,
 ): boolean {
   for (let i = 0; i < features.length; i++) {
-    const f = features[i];
-    if (f !== undefined && f.enabled !== false && f.name === name && f.stage === 'before-opaque') {
-      return true;
+    const f = features[i] as AtmosphereBackgroundAwareFeature<Frame> | undefined;
+    if (f === undefined || f.enabled === false || f.name !== name || f.stage !== 'before-opaque') {
+      continue;
     }
+    if (typeof f.drawsPreOpaqueBackground === 'function') {
+      if (f.drawsPreOpaqueBackground()) return true;
+      continue;
+    }
+    if (f.drawsPreOpaqueBackground === false) continue;
+    return true;
   }
   return false;
 }
 
 export interface AtmosphereSkyKernelFeatureOptions {
   readonly name?: string | undefined;
-  /** Stage for pre-opaque LUTs and `atmosphere-background` (default: `'before-opaque'`). */
+  /**
+   * Stage override for LUTs and `atmosphere-background`.
+   * When omitted (UE 5.8.1 default), LUTs run in `'before-opaque'` and sky background +
+   * aerial composition run in `'after-opaque'` (post-opaque & post-`lumen-hwrt`).
+   * Pass `'before-opaque'` explicitly to opt into legacy pre-opaque background drawing.
+   */
   readonly stage?: KernelRenderFeatureStage | undefined;
-  /** Stage for post-opaque `atmosphere-opaque-composition` (default: `'after-opaque'`). */
+  /** Stage for post-opaque sky background & `atmosphere-opaque-composition` (default: `'after-opaque'`). */
   readonly aerialStage?: KernelRenderFeatureStage | undefined;
   readonly hdrFormat?: GPUTextureFormat | undefined;
   readonly supportsCompute?: boolean | undefined;
@@ -367,8 +358,12 @@ export interface AtmosphereSkyKernelFeatureOptions {
   readonly ownsOpaqueFog?: boolean | undefined;
   /** Direction pointing TOWARD the sun. Defaults to the primary directional light in `frame.lights`. */
   readonly sunDirection?: readonly [number, number, number] | undefined;
+  /** Outer-space solar RGB color override. Defaults to the primary directional light's `color`. */
   readonly sunColor?: readonly [number, number, number] | undefined;
+  /** Outer-space solar illuminance override. Defaults to the primary directional light's `intensity`. */
   readonly sunIntensity?: number | undefined;
+  /** UE 5.8.1 `USkyAtmosphereComponent::SkyLuminanceFactor` RGB scale (default `[1, 1, 1]`). */
+  readonly skyLuminanceFactor?: readonly [number, number, number] | undefined;
   readonly turbidity?: number | undefined;
   readonly mieAnisotropy?: number | undefined;
   readonly groundColor?: readonly [number, number, number] | undefined;
@@ -387,6 +382,7 @@ export interface AtmosphereSkyKernelFeatureOptions {
   readonly absorptionHalfWidth?: number | undefined;
   readonly multipleScattering?: number | undefined;
   readonly aerialPerspectiveDistanceScale?: number | undefined;
+  readonly aerialPerspectiveStartDepth?: number | undefined;
   readonly aerialPerspectiveQuality?: 'rgb' | 'fast' | undefined;
   readonly backgroundOnly?: boolean | undefined;
   readonly enabled?: boolean | undefined;
@@ -420,38 +416,49 @@ export interface AtmosphereSkyKernelFeatureHandle {
   dispose(): void;
 }
 
+function findPrimaryDirectionalLight(
+  frame: KernelStandardPipelineFrame,
+): KernelStandardLightInput | undefined {
+  const lights = frame.lights;
+  if (lights === undefined) return undefined;
+  for (let i = 0; i < lights.length; i++) {
+    const l = lights[i];
+    if (l?.kind === 'directional') return l;
+  }
+  return undefined;
+}
+
 function resolveSunFromFrame(
   frame: KernelStandardPipelineFrame,
   explicitDir: readonly [number, number, number] | undefined,
   outDir: [number, number, number],
-): void {
+): KernelStandardLightInput | undefined {
+  const primaryLight = findPrimaryDirectionalLight(frame);
   if (explicitDir !== undefined) {
     outDir[0] = explicitDir[0];
     outDir[1] = explicitDir[1];
     outDir[2] = explicitDir[2];
-    return;
+    return primaryLight;
   }
-  const lights = frame.lights;
-  if (lights !== undefined) {
-    for (let i = 0; i < lights.length; i++) {
-      const l = lights[i];
-      if (l?.kind === 'directional' && l.direction !== undefined) {
-        outDir[0] = -l.direction[0];
-        outDir[1] = -l.direction[1];
-        outDir[2] = -l.direction[2];
-        return;
-      }
-    }
+  if (primaryLight?.direction !== undefined) {
+    outDir[0] = -primaryLight.direction[0];
+    outDir[1] = -primaryLight.direction[1];
+    outDir[2] = -primaryLight.direction[2];
+    return primaryLight;
   }
   outDir[0] = 0.45;
   outDir[1] = 0.65;
   outDir[2] = 0.6;
+  return primaryLight;
 }
 
 interface AtmosphereMutableState {
   explicitSunDir: readonly [number, number, number] | undefined;
+  explicitSunColor: readonly [number, number, number] | undefined;
+  explicitSunIntensity: number | undefined;
   sunColor: readonly [number, number, number];
   sunIntensity: number;
+  skyLuminanceFactor: readonly [number, number, number];
   turbidity: number;
   mieAnisotropy: number;
   groundColor: readonly [number, number, number];
@@ -470,37 +477,56 @@ interface AtmosphereMutableState {
   absorptionHalfWidth: number;
   multipleScattering: number;
   aerialPerspectiveDistanceScale: number;
+  aerialPerspectiveStartDepth: number;
   aerialPerspectiveQuality: 'rgb' | 'fast';
   backgroundOnly: boolean;
+}
+
+function createInitialAtmosphereSunState(options: AtmosphereSkyKernelFeatureOptions) {
+  return {
+    explicitSunDir: options.sunDirection,
+    explicitSunColor: options.sunColor,
+    explicitSunIntensity: options.sunIntensity,
+    sunColor: options.sunColor ?? ([1.0, 1.0, 1.0] as const),
+    sunIntensity: options.sunIntensity ?? 1.8,
+    skyLuminanceFactor: options.skyLuminanceFactor ?? ([1.0, 1.0, 1.0] as const),
+    turbidity: options.turbidity ?? 2.2,
+    mieAnisotropy: options.mieAnisotropy ?? 0.8,
+    groundColor: options.groundColor ?? ([0.4, 0.4, 0.4] as const),
+    exposureScale: options.exposureScale ?? 1.0,
+    sunAngularRadius: options.sunAngularRadius ?? 0.004675,
+    physical: options.physical !== false,
+    backgroundOnly: options.backgroundOnly === true,
+  };
+}
+
+function createInitialAtmosphereMediumState(options: AtmosphereSkyKernelFeatureOptions) {
+  return {
+    planetRadius: options.planetRadius ?? 6_360_000,
+    atmosphereHeight: options.atmosphereHeight ?? 60_000,
+    rayleighScattering: options.rayleighScattering ?? ([5.802e-6, 13.558e-6, 33.1e-6] as const),
+    rayleighScaleHeight: options.rayleighScaleHeight ?? 8_000,
+    mieScattering: options.mieScattering ?? 3.996e-6,
+    mieAbsorption: options.mieAbsorption ?? 0.444e-6,
+    mieScaleHeight: options.mieScaleHeight ?? 1_200,
+    absorption: options.absorption ?? ([0.65e-6, 1.881e-6, 0.085e-6] as const),
+    absorptionPeakHeight: options.absorptionPeakHeight ?? 25_000,
+    absorptionHalfWidth: options.absorptionHalfWidth ?? 15_000,
+    multipleScattering: options.multipleScattering ?? 1,
+    aerialPerspectiveDistanceScale: options.aerialPerspectiveDistanceScale ?? 1,
+    // UE 5.8.1 USkyAtmosphereComponent::AerialPerspectiveStartDepth = 0.1 km (100 m).
+    aerialPerspectiveStartDepth: options.aerialPerspectiveStartDepth ?? 100,
+    aerialPerspectiveQuality: options.aerialPerspectiveQuality ?? ('rgb' as const),
+  };
 }
 
 function createInitialAtmosphereState(
   options: AtmosphereSkyKernelFeatureOptions,
 ): AtmosphereMutableState {
+  // Defaults aligned to UE 5.8.1 USkyAtmosphereComponent (SkyAtmosphereComponent.cpp:95-137).
   return {
-    explicitSunDir: options.sunDirection,
-    sunColor: options.sunColor ?? [1.0, 0.94, 0.86],
-    sunIntensity: options.sunIntensity ?? 1.8,
-    turbidity: options.turbidity ?? 2.2,
-    mieAnisotropy: options.mieAnisotropy ?? 0.76,
-    groundColor: options.groundColor ?? [0.18, 0.16, 0.14],
-    exposureScale: options.exposureScale ?? 1.0,
-    sunAngularRadius: options.sunAngularRadius ?? 0.03,
-    physical: options.physical !== false,
-    planetRadius: options.planetRadius ?? 6_360_000,
-    atmosphereHeight: options.atmosphereHeight ?? 60_000,
-    rayleighScattering: options.rayleighScattering ?? [5.802e-6, 13.558e-6, 33.1e-6],
-    rayleighScaleHeight: options.rayleighScaleHeight ?? 8_000,
-    mieScattering: options.mieScattering ?? 3.996e-6,
-    mieAbsorption: options.mieAbsorption ?? 0.444e-6,
-    mieScaleHeight: options.mieScaleHeight ?? 1_200,
-    absorption: options.absorption ?? [0.65e-6, 1.881e-6, 0.085e-6],
-    absorptionPeakHeight: options.absorptionPeakHeight ?? 25_000,
-    absorptionHalfWidth: options.absorptionHalfWidth ?? 15_000,
-    multipleScattering: options.multipleScattering ?? 1,
-    aerialPerspectiveDistanceScale: options.aerialPerspectiveDistanceScale ?? 1,
-    aerialPerspectiveQuality: options.aerialPerspectiveQuality ?? 'rgb',
-    backgroundOnly: options.backgroundOnly === true,
+    ...createInitialAtmosphereSunState(options),
+    ...createInitialAtmosphereMediumState(options),
   };
 }
 
@@ -509,8 +535,15 @@ function applySunAndSurfaceParams(
   p: AtmosphereSkyRuntimeParams,
 ): void {
   if (p.sunDirection !== undefined) state.explicitSunDir = p.sunDirection;
-  if (p.sunColor !== undefined) state.sunColor = p.sunColor;
-  if (p.sunIntensity !== undefined) state.sunIntensity = p.sunIntensity;
+  if (p.sunColor !== undefined) {
+    state.explicitSunColor = p.sunColor;
+    state.sunColor = p.sunColor;
+  }
+  if (p.sunIntensity !== undefined) {
+    state.explicitSunIntensity = p.sunIntensity;
+    state.sunIntensity = p.sunIntensity;
+  }
+  if (p.skyLuminanceFactor !== undefined) state.skyLuminanceFactor = p.skyLuminanceFactor;
   if (p.turbidity !== undefined) state.turbidity = p.turbidity;
   if (p.mieAnisotropy !== undefined) state.mieAnisotropy = p.mieAnisotropy;
   if (p.groundColor !== undefined) state.groundColor = p.groundColor;
@@ -538,6 +571,9 @@ function applyMediumOpticsParams(
   if (p.aerialPerspectiveDistanceScale !== undefined) {
     state.aerialPerspectiveDistanceScale = p.aerialPerspectiveDistanceScale;
   }
+  if (p.aerialPerspectiveStartDepth !== undefined) {
+    state.aerialPerspectiveStartDepth = Math.max(0, p.aerialPerspectiveStartDepth);
+  }
   if (p.aerialPerspectiveQuality !== undefined) {
     state.aerialPerspectiveQuality = p.aerialPerspectiveQuality;
   }
@@ -548,6 +584,160 @@ function applyMediumOpticsParams(
  * `AtmosphereMedium` at floats `[292..315]` and `atmosphereControl` at `[316..319]`) so every
  * canonical atmosphere WGSL shader executes directly on the single View ABI.
  */
+function packAtmosphereCloudShadowUniform(
+  out: Float32Array,
+  cloudShadow: KernelStandardCloudShadow | undefined,
+  captureOriginZero: boolean,
+  pvt: readonly [number, number, number] | undefined,
+): void {
+  if (captureOriginZero || cloudShadow === undefined) return;
+  out[240] = cloudShadow.origin[0] + (pvt?.[0] ?? 0);
+  out[241] = cloudShadow.origin[1] + (pvt?.[1] ?? 0);
+  out[242] = cloudShadow.origin[2] + (pvt?.[2] ?? 0);
+  out[243] = cloudShadow.depthMeters;
+  out.set(cloudShadow.right, 244);
+  out[247] = cloudShadow.strength;
+  out.set(cloudShadow.up, 248);
+  out[252] = cloudShadow.extentMeters;
+  out[253] = cloudShadow.strength;
+  out[254] = 0;
+  out[255] = 2;
+}
+
+function packAtmosphereComposeFogUniform(
+  out: Float32Array,
+  frame: KernelStandardPipelineFrame,
+  captureOriginZero: boolean,
+  pvt: readonly [number, number, number] | undefined,
+): void {
+  const fog = frame.fog;
+  if (captureOriginZero || fog === undefined || fog.mode === 'none') {
+    out[289] = 0;
+    out[320] = 1;
+    out[321] = 1;
+    return;
+  }
+  const fogColor = fog.color;
+  out[284] = fogColor[0];
+  out[285] = fogColor[1];
+  out[286] = fogColor[2];
+  const maxOp = fog.maxOpacity ?? 1;
+  if (fog.mode === 'linear') {
+    out[287] = fog.far ?? 100;
+    out[288] = fog.near ?? 1;
+    out[289] = -maxOp;
+  } else if (fog.mode === 'exp2') {
+    out[287] = -(fog.density ?? 0);
+    out[288] = 0;
+    out[289] = maxOp;
+  } else {
+    const falloff = fog.heightFalloff ?? 0;
+    const heightShift =
+      pvt !== undefined && falloff !== 0
+        ? Math.exp(Math.max(-60, Math.min(60, falloff * pvt[1])))
+        : 1;
+    out[287] = (fog.density ?? 0) * heightShift;
+    out[288] = falloff;
+    out[289] = maxOp;
+  }
+  out[290] = 0;
+  out[291] = frame.elapsedSeconds ?? 0;
+  out[320] = fog.skyOpacity ?? 1;
+  // Standard opaque passes already applied height fog; restrict compose fog to sky (`depth <= 0`).
+  out[321] = 1;
+}
+
+function isOrthoAtmosphereProjection(
+  camera: KernelStandardPipelineFrame['camera'],
+  vp: Float32Array,
+  isOrthoRange: number,
+): boolean {
+  if (camera.projection === 'orthographic' || isOrthoRange > 0.5) return true;
+  if (vp.length < 16) return false;
+  return (
+    Math.abs(vp[3] ?? 0) < 1e-6 &&
+    Math.abs(vp[7] ?? 0) < 1e-6 &&
+    Math.abs(vp[11] ?? 0) < 1e-6 &&
+    Math.abs((vp[15] ?? 0) - 1) < 1e-4
+  );
+}
+
+function packAtmosphereSunAndCamera(
+  out: Float32Array,
+  frame: KernelStandardPipelineFrame,
+  state: AtmosphereMutableState,
+  sunDirScratch: [number, number, number],
+  captureOriginZero: boolean,
+): void {
+  const primaryLight = resolveSunFromFrame(frame, state.explicitSunDir, sunDirScratch);
+  const sl = Math.hypot(sunDirScratch[0], sunDirScratch[1], sunDirScratch[2]) || 1;
+  // View.lightDir points FROM the light TOWARD the scene (`-sunDir`).
+  out[16] = -sunDirScratch[0] / sl;
+  out[17] = -sunDirScratch[1] / sl;
+  out[18] = -sunDirScratch[2] / sl;
+  out[19] = 0;
+
+  // Couple outer-space illuminance & RGB color to the scene's primary directional light
+  // (UE 5.8.1 GetOuterSpaceIlluminance()) unless explicitly overridden by caller options.
+  const sunColor = state.explicitSunColor ?? primaryLight?.color ?? state.sunColor;
+  const sunIntensity = state.explicitSunIntensity ?? primaryLight?.intensity ?? state.sunIntensity;
+  const lumFactor = state.skyLuminanceFactor;
+  const scale = sunIntensity * (captureOriginZero ? 1.0 : state.exposureScale);
+  out[20] = sunColor[0] * scale * lumFactor[0];
+  out[21] = sunColor[1] * scale * lumFactor[1];
+  out[22] = sunColor[2] * scale * lumFactor[2];
+  out[23] = frame.width;
+
+  if (!captureOriginZero) {
+    out[24] = frame.camera.position[0];
+    out[25] = frame.camera.position[1];
+    out[26] = frame.camera.position[2];
+  }
+  out[27] = frame.height;
+}
+
+function packAtmosphereMediumAndControl(
+  out: Float32Array,
+  state: AtmosphereMutableState,
+  pvt: readonly [number, number, number] | undefined,
+  captureOriginZero: boolean,
+): void {
+  // Canonical `AtmosphereMedium` at floats `[292..315]` (SI m -> km / m^-1 -> km^-1).
+  const off = VIEW_ATMOSPHERE_OFFSET;
+  out[off + 0] = (pvt?.[0] ?? 0) * 0.001;
+  out[off + 1] = (pvt?.[1] ?? 0) * 0.001;
+  out[off + 2] = (pvt?.[2] ?? 0) * 0.001;
+  out[off + 3] = state.planetRadius * 0.001;
+  out[off + 4] = state.rayleighScattering[0] * 1000;
+  out[off + 5] = state.rayleighScattering[1] * 1000;
+  out[off + 6] = state.rayleighScattering[2] * 1000;
+  out[off + 7] = state.rayleighScaleHeight * 0.001;
+  out[off + 8] = state.mieScattering * 1000;
+  out[off + 9] = state.mieAbsorption * 1000;
+  out[off + 10] = state.mieScaleHeight * 0.001;
+  out[off + 11] = state.mieAnisotropy;
+  out[off + 12] = state.absorption[0] * 1000;
+  out[off + 13] = state.absorption[1] * 1000;
+  out[off + 14] = state.absorption[2] * 1000;
+  out[off + 15] = state.absorptionPeakHeight * 0.001;
+  out[off + 16] = state.groundColor[0];
+  out[off + 17] = state.groundColor[1];
+  out[off + 18] = state.groundColor[2];
+  out[off + 19] = state.absorptionHalfWidth * 0.001;
+  out[off + 20] = state.atmosphereHeight * 0.001;
+  out[off + 21] = state.multipleScattering;
+  out[off + 22] = Math.max(0, state.aerialPerspectiveStartDepth * 0.001);
+  out[off + 23] = state.aerialPerspectiveDistanceScale;
+
+  // `atmosphereControl` at floats `[316..319]`.
+  const isFast = state.aerialPerspectiveQuality === 'fast';
+  const aerialEnabled = !state.backgroundOnly && state.aerialPerspectiveDistanceScale > 0;
+  out[316] = isFast ? -2.0 : 0.0;
+  out[317] = captureOriginZero ? 0.0 : state.sunAngularRadius;
+  out[318] = 96.0;
+  out[319] = (aerialEnabled ? 1 : 0) | 2 | (isFast ? 16 : 0);
+}
+
 export function packAtmosphereViewUniform(
   out: Float32Array,
   frame: KernelStandardPipelineFrame,
@@ -568,123 +758,19 @@ export function packAtmosphereViewUniform(
     out[44] = out[49] = out[54] = out[59] = 1;
   }
 
-  resolveSunFromFrame(frame, state.explicitSunDir, sunDirScratch);
-  const sl = Math.hypot(sunDirScratch[0], sunDirScratch[1], sunDirScratch[2]) || 1;
-  // View.lightDir points FROM the light TOWARD the scene (`-sunDir`).
-  out[16] = -sunDirScratch[0] / sl;
-  out[17] = -sunDirScratch[1] / sl;
-  out[18] = -sunDirScratch[2] / sl;
-  out[19] = 0;
-
-  const scale = state.sunIntensity * (captureOriginZero ? 1.0 : state.exposureScale);
-  out[20] = state.sunColor[0] * scale;
-  out[21] = state.sunColor[1] * scale;
-  out[22] = state.sunColor[2] * scale;
-  out[23] = frame.width;
-
-  if (captureOriginZero) {
-    out[24] = 0;
-    out[25] = 0;
-    out[26] = 0;
-  } else {
-    out[24] = frame.camera.position[0];
-    out[25] = frame.camera.position[1];
-    out[26] = frame.camera.position[2];
-  }
-  out[27] = frame.height;
+  packAtmosphereSunAndCamera(out, frame, state, sunDirScratch, captureOriginZero);
 
   const projRange = extractProjectionNearFar(frame.camera);
-  const isOrtho =
-    frame.camera.projection === 'orthographic' ||
-    projRange.isOrtho > 0.5 ||
-    (vp.length >= 16 &&
-      Math.abs(vp[3] ?? 0) < 1e-6 &&
-      Math.abs(vp[7] ?? 0) < 1e-6 &&
-      Math.abs(vp[11] ?? 0) < 1e-6 &&
-      Math.abs((vp[15] ?? 0) - 1) < 1e-4);
+  const isOrtho = isOrthoAtmosphereProjection(frame.camera, vp, projRange.isOrtho);
   out[228] = projRange.near;
   out[229] = projRange.far;
-  out[230] = captureOriginZero ? 0 : isOrtho ? 1 : 0;
+  out[230] = captureOriginZero || !isOrtho ? 0 : 1;
   out[231] = 0;
 
-  if (!captureOriginZero && cloudShadow !== undefined) {
-    out.set(cloudShadow.origin, 240);
-    out[243] = cloudShadow.depthMeters;
-    out.set(cloudShadow.right, 244);
-    out[247] = cloudShadow.strength;
-    out.set(cloudShadow.up, 248);
-    out[252] = cloudShadow.extentMeters;
-    out[253] = cloudShadow.strength;
-    out[254] = 0;
-    out[255] = 2;
-  }
-
-  // Analytic height/exp2/linear fog matching `packages/shader/src/fog.wgsl`.
-  const fog = frame.fog;
-  if (!captureOriginZero && fog !== undefined && fog.mode !== 'none') {
-    const fogColor = fog.color;
-    out[284] = fogColor[0];
-    out[285] = fogColor[1];
-    out[286] = fogColor[2];
-    const maxOp = fog.maxOpacity ?? 1;
-    if (fog.mode === 'linear') {
-      out[287] = fog.far ?? 100;
-      out[288] = fog.near ?? 1;
-      out[289] = -maxOp;
-    } else if (fog.mode === 'exp2') {
-      out[287] = -(fog.density ?? 0);
-      out[288] = 0;
-      out[289] = maxOp;
-    } else {
-      out[287] = fog.density ?? 0;
-      out[288] = fog.heightFalloff ?? 0;
-      out[289] = maxOp;
-    }
-    out[290] = 0;
-    out[291] = frame.elapsedSeconds ?? 0;
-    out[320] = fog.skyOpacity ?? 1;
-    // Standard opaque passes already applied height fog; restrict compose fog to sky (`depth <= 0`).
-    out[321] = 1;
-  } else {
-    out[289] = 0;
-    out[320] = 1;
-    out[321] = 1;
-  }
-
-  // Canonical `AtmosphereMedium` at floats `[292..315]` (SI m -> km / m^-1 -> km^-1).
-  const off = VIEW_ATMOSPHERE_OFFSET;
-  out[off + 0] = 0;
-  out[off + 1] = 0;
-  out[off + 2] = 0;
-  out[off + 3] = state.planetRadius * 0.001;
-  out[off + 4] = state.rayleighScattering[0] * 1000;
-  out[off + 5] = state.rayleighScattering[1] * 1000;
-  out[off + 6] = state.rayleighScattering[2] * 1000;
-  out[off + 7] = state.rayleighScaleHeight * 0.001;
-  out[off + 8] = state.mieScattering * 1000;
-  out[off + 9] = state.mieAbsorption * 1000;
-  out[off + 10] = state.mieScaleHeight * 0.001;
-  out[off + 11] = state.mieAnisotropy;
-  out[off + 12] = state.absorption[0] * 1000;
-  out[off + 13] = state.absorption[1] * 1000;
-  out[off + 14] = state.absorption[2] * 1000;
-  out[off + 15] = state.absorptionPeakHeight * 0.001;
-  out[off + 16] = state.groundColor[0];
-  out[off + 17] = state.groundColor[1];
-  out[off + 18] = state.groundColor[2];
-  out[off + 19] = state.absorptionHalfWidth * 0.001;
-  out[off + 20] = state.atmosphereHeight * 0.001;
-  out[off + 21] = state.multipleScattering;
-  out[off + 22] = 0;
-  out[off + 23] = state.aerialPerspectiveDistanceScale;
-
-  // `atmosphereControl` at floats `[316..319]`.
-  const isFast = state.aerialPerspectiveQuality === 'fast';
-  const aerialEnabled = !state.backgroundOnly && state.aerialPerspectiveDistanceScale > 0;
-  out[316] = isFast ? -2.0 : 0.0;
-  out[317] = captureOriginZero ? 0.0 : state.sunAngularRadius;
-  out[318] = 96.0;
-  out[319] = (aerialEnabled ? 1 : 0) | 2 | (isFast ? 16 : 0);
+  const pvt = captureOriginZero ? undefined : frame.camera.preViewTranslation;
+  packAtmosphereCloudShadowUniform(out, cloudShadow, captureOriginZero, pvt);
+  packAtmosphereComposeFogUniform(out, frame, captureOriginZero, pvt);
+  packAtmosphereMediumAndControl(out, state, pvt, captureOriginZero);
 
   out[351] = frame.camera.fogStartsAtMirror === true ? 1 : 0;
 }
@@ -1527,6 +1613,7 @@ export function createAtmosphereSkyKernelFeature(
   let transmittanceTexId: TextureId | undefined;
   let multiscatterTexId: TextureId | undefined;
   let skyViewTexId: TextureId | undefined;
+  let iblSkyViewTexId: TextureId | undefined;
   let distantTexId: TextureId | undefined;
   let aerialLumRgbTexId: TextureId | undefined;
   let aerialExtRgbTexId: TextureId | undefined;
@@ -1538,6 +1625,7 @@ export function createAtmosphereSkyKernelFeature(
   let cachedTransmittanceSig: string | undefined;
   let cachedMultiscatterSig: string | undefined;
   let cachedSkyViewSig: string | undefined;
+  let cachedIblSkyViewSig: string | undefined;
   let cachedDistantSig: string | undefined;
   let cachedPackedMediumSig: string | undefined;
   let cachedAerialRgbSig: string | undefined;
@@ -1589,15 +1677,22 @@ export function createAtmosphereSkyKernelFeature(
   };
 
   const computeSkyViewSig = (frame: KernelStandardPipelineFrame): string =>
-    computeSkyViewSigAtAlt(frame, frame.camera.position[1]);
+    computeSkyViewSigAtAlt(
+      frame,
+      frame.camera.position[1] - (frame.camera.preViewTranslation?.[1] ?? 0),
+    );
 
   const computeAerialSig = (frame: KernelStandardPipelineFrame): string => {
     const vp = frame.camera.unjitteredViewProj ?? frame.camera.viewProj;
+    const pvt = frame.camera.preViewTranslation;
+    const wx = frame.camera.position[0] - (pvt?.[0] ?? 0);
+    const wy = frame.camera.position[1] - (pvt?.[1] ?? 0);
+    const wz = frame.camera.position[2] - (pvt?.[2] ?? 0);
     const vpKey =
       vp.length >= 16
         ? `${(vp[0] ?? 0).toFixed(4)},${(vp[5] ?? 0).toFixed(4)},${(vp[8] ?? 0).toFixed(4)},${(vp[10] ?? 0).toFixed(4)},${(vp[12] ?? 0).toFixed(3)},${(vp[13] ?? 0).toFixed(3)},${(vp[14] ?? 0).toFixed(3)}`
         : 'none';
-    return `${computeSunDirSig(frame)}|pos:${frame.camera.position[0].toFixed(2)},${frame.camera.position[1].toFixed(2)},${frame.camera.position[2].toFixed(2)}|vp:${vpKey}|ap:${state.aerialPerspectiveDistanceScale.toFixed(4)}|q:${state.aerialPerspectiveQuality}`;
+    return `${computeSunDirSig(frame)}|pos:${wx.toFixed(2)},${wy.toFixed(2)},${wz.toFixed(2)}|vp:${vpKey}|ap:${state.aerialPerspectiveDistanceScale.toFixed(4)}|q:${state.aerialPerspectiveQuality}`;
   };
 
   const ensureBaseLutResources = (): boolean => {
@@ -1863,14 +1958,26 @@ export function createAtmosphereSkyKernelFeature(
       () => multiscatterTexId,
     );
     if (!msRes.ok) return msRes;
-    const capSvRes = resolveSharedLut(
-      builder,
-      targets.extras?.[ATMOSPHERE_LUT_SKY_VIEW_SLOT],
-      `${prefix}.ibl-sky-view`,
-      192,
-      208,
-      () => skyViewTexId,
-    );
+    if (iblSkyViewTexId === undefined && typeof assets.createTexture === 'function') {
+      const created = assets.createTexture({
+        width: 192,
+        height: 208,
+        format: TEXTURE_FORMAT_RGBA16_FLOAT,
+        usage: lut2dUsage,
+        mipLevelCount: 1,
+        arrayLayerCount: 1,
+        label: `${prefix}.ibl-lut-sky-view`,
+      });
+      if (created.ok) iblSkyViewTexId = created.value;
+    }
+    const capSvRes =
+      iblSkyViewTexId !== undefined
+        ? builder.importTexture(
+            `${prefix}.ibl-sky-view`,
+            { format: 'rgba16float', width: 192, height: 208 },
+            () => iblSkyViewTexId as TextureId,
+          )
+        : ok(undefined);
     if (!capSvRes.ok) return capSvRes;
     if (transRes.value === undefined || msRes.value === undefined || capSvRes.value === undefined) {
       return ok(undefined);
@@ -1983,9 +2090,7 @@ export function createAtmosphereSkyKernelFeature(
 
       let capSvBg = 0;
       const capSvPass = builder.addRasterPass(`${prefix}.ibl-lut-sky-view`, {
-        when: (frame) =>
-          iblDirty &&
-          (cachedSkyViewHadCloudShadow || computeSkyViewSigAtAlt(frame, 0) !== cachedSkyViewSig),
+        when: (frame) => iblDirty && computeSkyViewSigAtAlt(frame, 0) !== cachedIblSkyViewSig,
         reads: [transHandle, msHandle],
         colorAttachments: [
           {
@@ -2011,8 +2116,7 @@ export function createAtmosphereSkyKernelFeature(
           res.bindTexture(b, 2, msHandle);
           b.bindSampler(3, frame.postSampler);
           capSvBg = b.finish();
-          cachedSkyViewSig = computeSkyViewSigAtAlt(frame, 0);
-          cachedSkyViewHadCloudShadow = false;
+          cachedIblSkyViewSig = computeSkyViewSigAtAlt(frame, 0);
         },
         encode: (passEnc) => {
           if (capSvBg === 0) return;
@@ -2899,10 +3003,24 @@ export function createAtmosphereSkyKernelFeature(
     });
   };
 
+  // UE 5.8.1 (DeferredShadingRenderer.cpp:2438, 3784; SkyAtmosphereRendering.cpp:2116-2119):
+  // Atmosphere LUT generation stays in `'before-opaque'`, while sky background draw defaults
+  // to `'after-opaque'` (in `aerialFeature`, post-opaque & post-`lumen-hwrt`, depth-tested
+  // against Reverse-Z DeviceZ == 0.0) so `main`/`g-buffer` keeps `loadOp: 'clear'`.
+  // Explicit `options.stage === 'before-opaque'` preserves legacy pre-opaque sky drawing, and
+  // `backgroundOnly === true` (where ECS autowire disables `aerialFeature`) falls back to pre-opaque.
   const featureStage: KernelRenderFeatureStage = options.stage ?? 'before-opaque';
-  const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
+  const drawPostOpaqueBackgroundInAerial = options.stage === undefined;
+  const drawPostOpaqueBackgroundInFeature =
+    options.stage !== undefined && options.stage !== 'before-opaque';
+  const shouldDrawPreOpaqueBackground = (): boolean =>
+    options.stage === 'before-opaque' || (options.stage === undefined && state.backgroundOnly);
+  const cloudShadowExtraSlot = `${prefix}.cloud-shadow`;
+
+  const feature: AtmosphereBackgroundAwareFeature<KernelStandardPipelineFrame> = {
     name: prefix,
     stage: featureStage,
+    drawsPreOpaqueBackground: shouldDrawPreOpaqueBackground,
     ...(featureStage === 'before-opaque'
       ? { before: [`${prefix}.ibl`] }
       : {
@@ -2938,6 +3056,7 @@ export function createAtmosphereSkyKernelFeature(
         },
       );
       if (!cloudMap.ok) return cloudMap;
+      targets.setExtra?.(cloudShadowExtraSlot, cloudMap.value);
 
       let ranComputeBase = false;
       if (supportsCompute && !state.backgroundOnly) {
@@ -2998,9 +3117,13 @@ export function createAtmosphereSkyKernelFeature(
       };
       publishGraphAtmosphereExtras(targets, bundle);
 
-      return featureStage === 'before-opaque'
-        ? installPreOpaqueBackgroundPass(builder, targets, luts, cloudMap.value)
-        : installPostOpaqueBackgroundPass(builder, targets, luts, cloudMap.value);
+      if (shouldDrawPreOpaqueBackground()) {
+        return installPreOpaqueBackgroundPass(builder, targets, luts, cloudMap.value);
+      }
+      if (drawPostOpaqueBackgroundInFeature) {
+        return installPostOpaqueBackgroundPass(builder, targets, luts, cloudMap.value);
+      }
+      return ok(undefined);
     },
   };
 
@@ -3023,12 +3146,102 @@ export function createAtmosphereSkyKernelFeature(
       : undefined;
   };
 
+  const resolveAerialBaseLuts = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: KernelPipelineTargets,
+  ): Result<
+    | {
+        readonly transHandle: KernelGraphTextureHandle;
+        readonly msHandle: KernelGraphTextureHandle;
+        readonly distHandle: KernelGraphTextureHandle;
+      }
+    | undefined,
+    KernelError
+  > => {
+    const transRes = resolveSharedLut(
+      builder,
+      targets.extras?.[ATMOSPHERE_LUT_TRANSMITTANCE_SLOT],
+      `${prefix}.aerial-ref-transmittance`,
+      256,
+      64,
+      () => transmittanceTexId,
+    );
+    if (!transRes.ok || transRes.value === undefined) return transRes.ok ? ok(undefined) : transRes;
+    const msRes = resolveSharedLut(
+      builder,
+      targets.extras?.[ATMOSPHERE_LUT_MULTISCATTER_SLOT],
+      `${prefix}.aerial-ref-multiscatter`,
+      32,
+      32,
+      () => multiscatterTexId,
+    );
+    if (!msRes.ok || msRes.value === undefined) return msRes.ok ? ok(undefined) : msRes;
+    const distRes = resolveSharedLut(
+      builder,
+      targets.extras?.[ATMOSPHERE_LUT_DISTANT_SLOT],
+      `${prefix}.aerial-ref-distant`,
+      1,
+      1,
+      () => distantTexId,
+    );
+    if (!distRes.ok || distRes.value === undefined) return distRes.ok ? ok(undefined) : distRes;
+    return ok({
+      transHandle: transRes.value,
+      msHandle: msRes.value,
+      distHandle: distRes.value,
+    });
+  };
+
+  const installPostOpaqueAerialBackground = (
+    builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+    targets: KernelPipelineTargets,
+    baseLuts: {
+      readonly transHandle: KernelGraphTextureHandle;
+      readonly msHandle: KernelGraphTextureHandle;
+      readonly distHandle: KernelGraphTextureHandle;
+    },
+  ): Result<void, KernelError> => {
+    const svRes = resolveSharedLut(
+      builder,
+      targets.extras?.[ATMOSPHERE_LUT_SKY_VIEW_SLOT],
+      `${prefix}.aerial-ref-sky-view`,
+      192,
+      208,
+      () => skyViewTexId,
+    );
+    if (!svRes.ok || svRes.value === undefined) return svRes.ok ? ok(undefined) : svRes;
+    let cloudMapHandle = targets.extras?.[cloudShadowExtraSlot];
+    if (cloudMapHandle === undefined) {
+      const cloudMapRes = builder.importTexture(
+        `${prefix}.aerial-cloud-shadow`,
+        { format: 'rgba16float' },
+        (frame) => {
+          cloudShadow = cloudShadowSource?.(frame.camera.position);
+          return cloudShadow?.texture ?? frame.defaultWhiteTexture;
+        },
+      );
+      if (!cloudMapRes.ok) return cloudMapRes;
+      cloudMapHandle = cloudMapRes.value;
+    }
+    return installPostOpaqueBackgroundPass(
+      builder,
+      targets,
+      { ...baseLuts, svHandle: svRes.value },
+      cloudMapHandle,
+    );
+  };
+
   const aerialFeature: KernelRenderFeature<KernelStandardPipelineFrame> | undefined = {
     name: `${prefix}.aerial`,
     stage: options.aerialStage ?? 'after-opaque',
     after: [
       prefix,
+      'kernel.projected-decals',
+      'kernel.capsule-shadow',
+      'kernel.pcss-contact',
       'kernel.subsurface-scatter',
+      'lumen-hwrt',
+      'baked-field',
       'kernel.ssr',
       'kernel.planar-reflection',
       'kernel.opaque-fog',
@@ -3036,50 +3249,25 @@ export function createAtmosphereSkyKernelFeature(
     before: ['kernel.volumetric-cloud', 'kernel.water-advanced', 'kernel.points-lines'],
     enabled: options.backgroundOnly !== true && (options.enabled ?? true),
     install(builder, targets) {
+      if (state.backgroundOnly || targets.sceneDepth === undefined || !ensureBaseLutResources()) {
+        return ok(undefined);
+      }
+      const baseRes = resolveAerialBaseLuts(builder, targets);
+      if (!baseRes.ok || baseRes.value === undefined) return baseRes.ok ? ok(undefined) : baseRes;
+      const baseLuts = baseRes.value;
+
+      if (drawPostOpaqueBackgroundInAerial) {
+        const bgRes = installPostOpaqueAerialBackground(builder, targets, baseLuts);
+        if (!bgRes.ok) return bgRes;
+      }
+
       if (
-        state.backgroundOnly ||
-        targets.sceneDepth === undefined ||
         targets.extras?.[ATMOSPHERE_OPAQUE_FOG_HANDLED_EXTRA_SLOT] !== undefined ||
-        !ensureBaseLutResources() ||
         !ensureAerialLutResources()
       ) {
         return ok(undefined);
       }
 
-      const transRes = resolveSharedLut(
-        builder,
-        targets.extras?.[ATMOSPHERE_LUT_TRANSMITTANCE_SLOT],
-        `${prefix}.aerial-ref-transmittance`,
-        256,
-        64,
-        () => transmittanceTexId,
-      );
-      if (!transRes.ok || transRes.value === undefined)
-        return transRes.ok ? ok(undefined) : transRes;
-      const msRes = resolveSharedLut(
-        builder,
-        targets.extras?.[ATMOSPHERE_LUT_MULTISCATTER_SLOT],
-        `${prefix}.aerial-ref-multiscatter`,
-        32,
-        32,
-        () => multiscatterTexId,
-      );
-      if (!msRes.ok || msRes.value === undefined) return msRes.ok ? ok(undefined) : msRes;
-      const distRes = resolveSharedLut(
-        builder,
-        targets.extras?.[ATMOSPHERE_LUT_DISTANT_SLOT],
-        `${prefix}.aerial-ref-distant`,
-        1,
-        1,
-        () => distantTexId,
-      );
-      if (!distRes.ok || distRes.value === undefined) return distRes.ok ? ok(undefined) : distRes;
-
-      const baseLuts = {
-        transHandle: transRes.value,
-        msHandle: msRes.value,
-        distHandle: distRes.value,
-      };
       const existingAerial = readExistingAerialLuts(targets);
       if (existingAerial !== undefined) {
         return installAerialComposePass(
@@ -3130,6 +3318,11 @@ export function createAtmosphereSkyKernelFeature(
             }),
         sunColor: [state.sunColor[0], state.sunColor[1], state.sunColor[2]] as const,
         sunIntensity: state.sunIntensity,
+        skyLuminanceFactor: [
+          state.skyLuminanceFactor[0],
+          state.skyLuminanceFactor[1],
+          state.skyLuminanceFactor[2],
+        ] as const,
         turbidity: state.turbidity,
         mieAnisotropy: state.mieAnisotropy,
         groundColor: [state.groundColor[0], state.groundColor[1], state.groundColor[2]] as const,
@@ -3184,6 +3377,7 @@ export function createAtmosphereSkyKernelFeature(
       cloudShadowSource = source;
       if (source === undefined) cloudShadow = undefined;
       cachedSkyViewSig = undefined;
+      cachedIblSkyViewSig = undefined;
     },
     dispose() {
       const destroyTex = (id: TextureId | undefined) => {
@@ -3197,6 +3391,8 @@ export function createAtmosphereSkyKernelFeature(
       multiscatterTexId = undefined;
       destroyTex(skyViewTexId);
       skyViewTexId = undefined;
+      destroyTex(iblSkyViewTexId);
+      iblSkyViewTexId = undefined;
       destroyTex(distantTexId);
       distantTexId = undefined;
       destroyTex(aerialLumRgbTexId);
@@ -3218,6 +3414,7 @@ export function createAtmosphereSkyKernelFeature(
       cachedTransmittanceSig = undefined;
       cachedMultiscatterSig = undefined;
       cachedSkyViewSig = undefined;
+      cachedIblSkyViewSig = undefined;
       cachedSkyViewHadCloudShadow = false;
       cachedDistantSig = undefined;
       cachedPackedMediumSig = undefined;

@@ -87,7 +87,6 @@ const JSON_ROOTS = [
   'packages/app',
   'packages/remote',
   'packages/devkit',
-  'packages/vite-plugin-rhi-debug',
   'apps/rhi-debug-viewer',
   'apps/preview',
   'apps/shared',

@@ -154,6 +154,7 @@ describe('Opt9: TSL envMap reuse fix, fast PMREM equirect bake, and TSL template
 
     // Attach envMap -> rebuild
     stdMat.envMap = procEnv;
+    stdMat.needsUpdate = true;
     assets.beginFrameEpoch();
     const s2 = assets.ensureMaterial(stdMat, false, 'triangle-list', geo);
     expect(s2).not.toBe(s1);
@@ -169,6 +170,7 @@ describe('Opt9: TSL envMap reuse fix, fast PMREM equirect bake, and TSL template
     // Attach alphaMap -> rebuild
     const alphaTex = makeSolidU8Tex(200, 200, 200);
     stdMat.alphaMap = alphaTex;
+    stdMat.needsUpdate = true;
     assets.beginFrameEpoch();
     const s3 = assets.ensureMaterial(stdMat, false, 'triangle-list', geo);
     expect(s3).not.toBe(s2);

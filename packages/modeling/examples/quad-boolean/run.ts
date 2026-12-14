@@ -1,11 +1,11 @@
 // M2 quad examples on boolean results: run the existing B-rep quad path on the e1c boolean shapes and report
 // per-case quad count, open edges, folded pairs, minimum scaled Jacobian, and fail-closed faces with reasons.
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { box, cylinder } from '../../src/brep/build.ts';
-import { housing } from '../../src/brep/housing.ts';
+import { housing } from '../../src/brep/build.ts';
 import { type QuadSource, quadrangulate } from '../../src/brep/quad.ts';
-import { IDENTITY_PLACEMENT, transformShape } from '../../src/brep/transform.ts';
+import { IDENTITY_PLACEMENT, transformShape } from '../../src/brep/build.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { renderShape } from '../brep-kit/render.ts';
 

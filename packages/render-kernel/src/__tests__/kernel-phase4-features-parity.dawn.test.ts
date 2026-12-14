@@ -125,7 +125,7 @@ const BACKENDS: readonly {
   readonly label: string;
   readonly create: () => Promise<FeatureHarness | undefined>;
 }[] = [
-  { label: 'dawn-wgpu-wasm', create: createDawnHarness },
+  { label: 'dawn-render-wasm', create: createDawnHarness },
   { label: 'native-rust-wgpu', create: createNativeHarness },
 ];
 
@@ -362,6 +362,7 @@ for (const backend of BACKENDS) {
           })
           .unwrap();
         renderer.registerFeature(atmo.feature);
+        if (atmo.aerialFeature !== undefined) renderer.registerFeature(atmo.aerialFeature);
 
         const cam = buildCamera([0, 0.5, 4], [0, 0.5, 0], 60);
         renderer

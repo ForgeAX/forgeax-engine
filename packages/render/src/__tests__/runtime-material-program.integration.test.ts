@@ -7,11 +7,11 @@ import {
   createMaterialProgramSetDigest,
   type MaterialCookRayContext,
 } from '@forgeax/engine-pack';
-import { RhiNullAdapter } from '@forgeax/engine-rhi-debug/null-adapter';
 import { Transform } from '@forgeax/engine-scene';
 import { ShaderRegistry } from '@forgeax/engine-shader';
 import type { MaterialAsset } from '@forgeax/engine-types';
 import { expect, it, vi } from 'vitest';
+import { RhiNullAdapter } from '../../../../scripts/test/structural-rhi-stub';
 import {
   MATERIAL_CONTEXT,
   materialRecordFixture,

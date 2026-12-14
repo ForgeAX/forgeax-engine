@@ -26,13 +26,13 @@ import {
   Skylight,
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine/render';
+import { WATER_SYSTEM_RESOURCE, type WaterSystem } from '@forgeax/engine/water';
 import {
   WATER_SCENE_STATUS_RESOURCE,
-  WATER_SYSTEM_RESOURCE,
   type WaterSceneStatus,
   waterSceneMeshView,
   waterSceneSnapshot,
-} from '@forgeax/engine/runtime';
+} from '@forgeax/engine/water/scene';
 import {
   Transform,
   WaterBodyInstance,
@@ -41,7 +41,6 @@ import {
 } from '@forgeax/engine/scene';
 import { Terrain } from '@forgeax/engine/terrain';
 import { type AssetHandle, err, ok } from '@forgeax/engine/types';
-import type { WaterSystem } from '@forgeax/engine/water';
 import {
   type WaterCausticsMode as CausticsMode,
   createWaterCausticsReceiverFeature,
@@ -64,6 +63,7 @@ import { causticsTextureWaveSet, createCausticsTextureClock } from './caustics-t
 import { WATER_R3_PACKAGE } from './identity';
 import { createMaterialPanel } from './material-panel';
 import { createSceneControls } from './scene-controls';
+import { appWater } from '@forgeax/engine/water/app';
 import './style.css';
 import '../../settings-panel.css';
 
@@ -152,6 +152,7 @@ async function main() {
     createApp(
       canvas,
       {
+        water: appWater,
         plugins: [physics3d],
         features: [caustics.feature, causticsReceivers.feature],
         standardProfile: { ...DEFAULT_STANDARD_PROFILE, renderPath },

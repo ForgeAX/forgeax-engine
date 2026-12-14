@@ -142,6 +142,25 @@ export function validJointDrive(drive: JointDrive | undefined): boolean {
   );
 }
 
+/** Apply or remove the motor of a native Rapier hinge or slider. */
+export function applyJointDrive(
+  joint: {
+    configureMotorPosition(target: number, stiffness: number, damping: number): void;
+    configureMotorVelocity(target: number, factor: number): void;
+    setMotorMaxForce?(maxForce: number): void;
+  },
+  drive: JointDrive | undefined,
+): void {
+  if (drive === undefined) {
+    joint.configureMotorVelocity(0, 0);
+    return;
+  }
+  joint.setMotorMaxForce?.(drive.maxForce ?? Number.MAX_VALUE);
+  if (drive.mode === 'position')
+    joint.configureMotorPosition(drive.target, drive.stiffness, drive.damping);
+  else joint.configureMotorVelocity(drive.target, drive.damping);
+}
+
 function validJointShape(input: ManagedJointInput): boolean {
   switch (input.kind) {
     case 'hinge':

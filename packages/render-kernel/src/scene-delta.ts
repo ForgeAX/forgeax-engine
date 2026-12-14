@@ -424,6 +424,20 @@ export class SceneDeltaWriter {
     return this;
   }
 
+  /**
+   * Zero-loop bulk transfer of a contiguous chunked transform slab (`objectIds` + `matrices`)
+   * directly into `OP_SET_TRANSFORMS`. Free slots (`objectId === 0`) and unchanged 64-byte
+   * matrices are skipped on the Rust side.
+   */
+  setTransformSlab(objectIds: Uint32Array, matrices: Float32Array, count: number): this {
+    if (count <= 0) return this;
+    const p = this.beginObjectRows(OP_SET_TRANSFORMS, count, 68);
+    const idBytes = count * 4;
+    this.u8.set(new Uint8Array(objectIds.buffer, objectIds.byteOffset, idBytes), p);
+    this.u8.set(new Uint8Array(matrices.buffer, matrices.byteOffset, count * 64), p + idBytes);
+    return this;
+  }
+
   /** Streams packed column-major mat4x4 joint matrices (`matrices.length >= jointCount * 16`). */
   setSkinJoints(
     jointOffset: number,

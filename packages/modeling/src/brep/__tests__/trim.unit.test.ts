@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { facePoints, meshVolume } from '../../geom';
 import type { EditMesh } from '../../mesh';
 import type { NurbsSurface } from '../../nurbs';
-import { type LoopEdge, ShapeAssembler } from '../assembler';
 import { measure } from '../measure';
 import { MAX_TRIM_POINTS, tessellate } from '../tessellate';
 import type { Coedge, PCurve, Shape } from '../types';
 import { validate } from '../validate';
+import { type LoopEdge, ShapeAssembler } from './helpers/assembler';
 import { boundaryEdges, inTrim, meshEuler } from './support';
 import { linearPCurve, nurbsCube, nurbsTube, obliqueCylinder } from './trim-support';
 

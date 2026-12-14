@@ -1,11 +1,14 @@
-import { decodeToRgba8, type RhiDebugError } from '@forgeax/engine-rhi-debug';
+import type { RhiDebugError } from '@forgeax/engine-rhi-debug';
 import { Button, EmptyState, Field, Select, Spinner, TextInput } from '@forgeax/view-components';
 import {
+  type Dispatch,
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
+  type SetStateAction,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -22,6 +25,14 @@ import {
 } from '../selectors';
 import {
   DEFAULT_TEXTURE_VIEW_STATE,
+  type DecodedTextureReadback,
+  MAX_EXPOSURE_EV,
+  MIN_EXPOSURE_EV,
+  type ProjectedTexturePreview,
+  projectTexturePreview,
+  summarizeImageStats,
+  type TextureChannel,
+  type TextureTonemap,
   type TextureViewState,
   textureAspectOptions,
   textureDescriptorFacts,
@@ -48,12 +59,6 @@ function pixelStatusText(status: PixelStatus, t: Translate): string {
   }
 }
 
-interface PixelPreview {
-  readonly width: number;
-  readonly height: number;
-  readonly rgba: Uint8ClampedArray<ArrayBuffer>;
-}
-
 interface TexturePan {
   readonly x: number;
   readonly y: number;
@@ -75,6 +80,415 @@ function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, value));
 }
 
+function parsePositiveInt(raw: string, fallback: number): number {
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseNonNegativeInt(raw: string, fallback: number): number {
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function TextureDisplayControls(props: {
+  readonly t: Translate;
+  readonly viewState: TextureViewState;
+  readonly setViewState: Dispatch<SetStateAction<TextureViewState>>;
+}) {
+  const { t, viewState, setViewState } = props;
+  const evText =
+    viewState.exposureEv > 0
+      ? `+${viewState.exposureEv.toFixed(1)}`
+      : viewState.exposureEv.toFixed(1);
+  return (
+    <div className="forgeax-texture-controls border-b border-border py-fx-8">
+      <Field label={t('tonemap')} htmlFor="rhi-texture-tonemap">
+        <Select
+          id="rhi-texture-tonemap"
+          value={viewState.tonemap}
+          onChange={(event) =>
+            setViewState((state) => ({
+              ...state,
+              tonemap: event.target.value as TextureTonemap,
+            }))
+          }
+        >
+          <option value="clamp">{t('tonemapClamp')}</option>
+          <option value="auto">{t('tonemapAuto')}</option>
+          <option value="reinhard">{t('tonemapReinhard')}</option>
+        </Select>
+      </Field>
+      <Field label={`${t('exposureEv')} (${evText})`} htmlFor="rhi-texture-exposure">
+        <input
+          id="rhi-texture-exposure"
+          aria-label={t('exposureEv')}
+          type="range"
+          min={MIN_EXPOSURE_EV}
+          max={MAX_EXPOSURE_EV}
+          step={0.5}
+          value={viewState.exposureEv}
+          onChange={(event) => {
+            const value = Number(event.target.value);
+            if (!Number.isFinite(value)) return;
+            setViewState((state) => ({
+              ...state,
+              exposureEv: clamp(value, MIN_EXPOSURE_EV, MAX_EXPOSURE_EV),
+            }));
+          }}
+        />
+      </Field>
+      <Field label={t('channel')} htmlFor="rhi-texture-channel">
+        <Select
+          id="rhi-texture-channel"
+          value={viewState.channel}
+          onChange={(event) =>
+            setViewState((state) => ({
+              ...state,
+              channel: event.target.value as TextureChannel,
+            }))
+          }
+        >
+          <option value="rgb">{t('channelRgb')}</option>
+          <option value="r">{t('channelR')}</option>
+          <option value="g">{t('channelG')}</option>
+          <option value="b">{t('channelB')}</option>
+          <option value="a">{t('channelA')}</option>
+          <option value="luma">{t('channelLuma')}</option>
+          <option value="velocity-r32u">{t('channelVelocity')}</option>
+        </Select>
+      </Field>
+      <label className="flex items-center gap-fx-4 text-caption text-muted-foreground">
+        <input
+          id="rhi-texture-nan"
+          type="checkbox"
+          checked={viewState.highlightNonFinite}
+          onChange={(event) =>
+            setViewState((state) => ({
+              ...state,
+              highlightNonFinite: event.target.checked,
+            }))
+          }
+        />
+        <span>{t('highlightNonFinite')}</span>
+      </label>
+      <label className="flex items-center gap-fx-4 text-caption text-muted-foreground">
+        <input
+          id="rhi-texture-tile"
+          type="checkbox"
+          checked={viewState.tileEnabled}
+          onChange={(event) =>
+            setViewState((state) => ({
+              ...state,
+              tileEnabled: event.target.checked,
+            }))
+          }
+        />
+        <span>{t('atlasTile')}</span>
+      </label>
+      {viewState.tileEnabled && (
+        <>
+          <Field label={t('tileWidth')} htmlFor="rhi-texture-tile-w">
+            <TextInput
+              id="rhi-texture-tile-w"
+              aria-label={t('tileWidth')}
+              className="font-mono"
+              size={3}
+              value={viewState.tileWidth}
+              onChange={(event) =>
+                setViewState((state) => ({
+                  ...state,
+                  tileWidth: parsePositiveInt(event.target.value, state.tileWidth),
+                }))
+              }
+            />
+          </Field>
+          <Field label={t('tileHeight')} htmlFor="rhi-texture-tile-h">
+            <TextInput
+              id="rhi-texture-tile-h"
+              aria-label={t('tileHeight')}
+              className="font-mono"
+              size={3}
+              value={viewState.tileHeight}
+              onChange={(event) =>
+                setViewState((state) => ({
+                  ...state,
+                  tileHeight: parsePositiveInt(event.target.value, state.tileHeight),
+                }))
+              }
+            />
+          </Field>
+          <Field label={t('tileIndex')} htmlFor="rhi-texture-tile-index">
+            <TextInput
+              id="rhi-texture-tile-index"
+              aria-label={t('tileIndex')}
+              className="font-mono"
+              size={4}
+              value={viewState.tileIndex}
+              onChange={(event) =>
+                setViewState((state) => ({
+                  ...state,
+                  tileIndex: parseNonNegativeInt(event.target.value, state.tileIndex),
+                }))
+              }
+            />
+          </Field>
+        </>
+      )}
+    </div>
+  );
+}
+
+function TextureStatusOverlay(props: {
+  readonly pixelStatus: PixelStatus;
+  readonly readbackError: RhiDebugError | null;
+  readonly t: Translate;
+}) {
+  const { pixelStatus, readbackError, t } = props;
+  if (pixelStatus === 'ok') return null;
+  return (
+    <div className="forgeax-texture-overlay" data-forgeax-texture-overlay={pixelStatus}>
+      {pixelStatus === 'no-webgpu' ? (
+        <div className="max-w-md space-y-fx-4">
+          <strong>{t('pixelsUnavailable')}</strong>
+          <p className="text-muted-foreground">{t('structureAvailable')}</p>
+          {readbackError !== null && (
+            <div
+              className="text-danger space-y-fx-4"
+              data-forgeax-readback-error={readbackError.code}
+            >
+              <strong>{readbackError.code}</strong>
+              <p data-forgeax-readback-detail>{JSON.stringify(readbackError.detail)}</p>
+              <p data-forgeax-readback-expected>{readbackError.expected}</p>
+              <p data-forgeax-readback-hint>{readbackError.hint}</p>
+            </div>
+          )}
+        </div>
+      ) : pixelStatus === 'no-rt' ? (
+        <div className="text-muted-foreground">
+          <p className="font-medium text-foreground">{t('replayReady')}</p>
+          <p className="mt-fx-4">{t('chooseTexture')}</p>
+        </div>
+      ) : pixelStatus === 'loading' ? (
+        <div data-forgeax-texture-loading-overlay="">
+          <Spinner label={t('replaying')} />
+          <p className="mt-fx-12 font-medium text-foreground">{t('replaying')}</p>
+          <p className="mt-fx-4 text-muted-foreground">{t('keepViewport')}</p>
+        </div>
+      ) : (
+        <div
+          className="text-danger max-w-md space-y-fx-4"
+          data-forgeax-readback-error={readbackError?.code ?? 'readback-failed'}
+        >
+          <strong>{readbackError?.code ?? 'readback-failed'}</strong>
+          <p data-forgeax-readback-detail>
+            {readbackError === null ? t('pixelFailed') : JSON.stringify(readbackError.detail)}
+          </p>
+          <p data-forgeax-readback-expected>{readbackError?.expected ?? t('successfulReadback')}</p>
+          <p data-forgeax-readback-hint>{readbackError?.hint ?? t('retryReadback')}</p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TextureReadout(props: {
+  readonly preview: ProjectedTexturePreview | null;
+  readonly pixelStatus: PixelStatus;
+  readonly t: Translate;
+}) {
+  const { preview, pixelStatus, t } = props;
+  const statsSummary = preview?.stats ? summarizeImageStats(preview.stats) : null;
+  return (
+    <div className="flex flex-wrap items-center gap-x-fx-12 gap-y-fx-4 text-caption text-muted-foreground">
+      <span {...{ [texelInfoAnchor()]: '' }}>
+        {preview === null
+          ? pixelStatus === 'loading'
+            ? t('automaticReadback')
+            : t('noTexels')
+          : t('firstTexel', {
+              width: preview.width,
+              height: preview.height,
+              values: Array.from(preview.rgba.slice(0, 4)).join(', '),
+            })}
+      </span>
+      {statsSummary !== null && (
+        <span className="font-mono">
+          {t('textureStats', {
+            min: statsSummary.min,
+            mean: statsSummary.mean,
+            max: statsSummary.max,
+            nonFinite: statsSummary.nonFinite,
+          })}
+        </span>
+      )}
+      {preview?.tileError !== null && preview?.tileError !== undefined && (
+        <span className="text-danger">{preview.tileError}</span>
+      )}
+    </div>
+  );
+}
+
+function TextureSubresourceControls(props: {
+  readonly t: Translate;
+  readonly viewState: TextureViewState;
+  readonly setViewState: Dispatch<SetStateAction<TextureViewState>>;
+  readonly resetViewTransform: (zoom: TextureViewState['zoom']) => void;
+  readonly mipLevelCount: number;
+  readonly arrayLayerCount: number;
+  readonly aspectOptions: readonly GPUTextureAspect[];
+  readonly effectiveAspect: GPUTextureAspect;
+}) {
+  const {
+    t,
+    viewState,
+    setViewState,
+    resetViewTransform,
+    mipLevelCount,
+    arrayLayerCount,
+    aspectOptions,
+    effectiveAspect,
+  } = props;
+  return (
+    <div className="forgeax-texture-controls border-y border-border py-fx-8">
+      <div className="forgeax-texture-presets">
+        <Button size="compact" onClick={() => resetViewTransform('fit')}>
+          {t('fit')}
+        </Button>
+        <Button size="compact" onClick={() => resetViewTransform(100)}>
+          1:1
+        </Button>
+      </div>
+      <Field label={t('zoom')} htmlFor="rhi-texture-zoom">
+        <TextInput
+          id="rhi-texture-zoom"
+          aria-label={t('textureZoom')}
+          className="font-mono"
+          size={6}
+          value={viewState.zoom === 'fit' ? t('fitValue') : viewState.zoom}
+          onChange={(event) => {
+            const value = Number(event.target.value);
+            resetViewTransform(
+              Number.isFinite(value)
+                ? clamp(Math.round(value), MIN_TEXTURE_ZOOM, MAX_TEXTURE_ZOOM)
+                : 'fit',
+            );
+          }}
+          {...{
+            [textureZoomAnchor()]: viewState.zoom === 'fit' ? 'fit' : String(viewState.zoom),
+          }}
+        />
+      </Field>
+      <Field label={t('mip')} htmlFor="rhi-texture-mip">
+        <Select
+          id="rhi-texture-mip"
+          className="font-mono"
+          value={viewState.mipLevel}
+          onChange={(event) =>
+            setViewState((state) => ({ ...state, mipLevel: Number(event.target.value) }))
+          }
+        >
+          {Array.from({ length: mipLevelCount }, (_, value) => ({
+            key: `mip-${value}`,
+            value,
+          })).map((option) => (
+            <option key={option.key} value={option.value}>
+              {option.value}
+            </option>
+          ))}
+        </Select>
+      </Field>
+      <Field label={t('slice')} htmlFor="rhi-texture-slice">
+        <Select
+          id="rhi-texture-slice"
+          className="font-mono"
+          value={viewState.arrayLayer}
+          onChange={(event) =>
+            setViewState((state) => ({ ...state, arrayLayer: Number(event.target.value) }))
+          }
+          {...{ [textureSliceAnchor()]: String(viewState.arrayLayer) }}
+        >
+          {Array.from({ length: arrayLayerCount }, (_, value) => ({
+            key: `layer-${value}`,
+            value,
+          })).map((option) => (
+            <option key={option.key} value={option.value}>
+              {option.value}
+            </option>
+          ))}
+        </Select>
+      </Field>
+      <Field label={t('aspect')} htmlFor="rhi-texture-aspect">
+        <Select
+          id="rhi-texture-aspect"
+          value={effectiveAspect}
+          onChange={(event) =>
+            setViewState((state) => ({
+              ...state,
+              aspect: event.target.value as TextureViewState['aspect'],
+            }))
+          }
+        >
+          {aspectOptions.map((aspect) => (
+            <option key={aspect} value={aspect}>
+              {t(
+                aspect === 'depth-only'
+                  ? 'depthOnly'
+                  : aspect === 'stencil-only'
+                    ? 'stencilOnly'
+                    : 'all',
+              )}
+            </option>
+          ))}
+        </Select>
+      </Field>
+    </div>
+  );
+}
+
+function TextureResourceList(props: {
+  readonly t: Translate;
+  readonly textures: readonly { readonly resourceId: string }[];
+  readonly explicitResourceId: string | undefined;
+  readonly onSelect: (resourceId: string) => void;
+}) {
+  const { t, textures, explicitResourceId, onSelect } = props;
+  return (
+    <div className="space-y-fx-4">
+      <div className="flex items-center justify-between">
+        <div className="text-caption font-medium text-muted-foreground">{t('drawTextures')}</div>
+        <span className="text-caption text-muted-foreground">{textures.length}</span>
+      </div>
+      {textures.length === 0 ? (
+        <p className="text-muted-foreground">{t('noTextures')}</p>
+      ) : (
+        <div className="grid max-h-44 grid-cols-2 gap-fx-4 overflow-auto pr-fx-4">
+          {textures.map((resource, index) => (
+            <button
+              type="button"
+              key={resource.resourceId}
+              className={
+                explicitResourceId === resource.resourceId
+                  ? 'rounded border border-border bg-muted px-fx-8 py-fx-6 text-left text-code text-foreground'
+                  : 'rounded border border-border px-fx-8 py-fx-6 text-left text-code text-muted-foreground hover:bg-muted hover:text-foreground'
+              }
+              onClick={() => onSelect(resource.resourceId)}
+              data-forgeax-texture-thumbnail={String(index)}
+            >
+              {resource.resourceId}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function pixelStatusClass(pixelStatus: PixelStatus): string {
+  if (pixelStatus === 'ok') return 'text-caption text-success';
+  if (pixelStatus === 'error') return 'text-caption text-danger';
+  return 'text-caption text-muted-foreground';
+}
+
 export function DrawCallViewer(_props?: { readonly className?: string }) {
   const t = useViewerTranslation();
   const model = useViewModel();
@@ -84,7 +498,7 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
   const { selectedWorkIndex, selectedResourceId, selectResource } = useSelection();
   const [status, setStatus] = useState<PixelStatus | null>(null);
   const [readbackError, setReadbackError] = useState<RhiDebugError | null>(null);
-  const [pixels, setPixels] = useState<PixelPreview | null>(null);
+  const [rawReadback, setRawReadback] = useState<DecodedTextureReadback | null>(null);
   const [viewState, setViewState] = useState<TextureViewState>(DEFAULT_TEXTURE_VIEW_STATE);
   const [pan, setPan] = useState<TexturePan>(ZERO_TEXTURE_PAN);
   const [dragging, setDragging] = useState(false);
@@ -111,6 +525,11 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
   const pixelStatus = !selected
     ? 'no-rt'
     : (status ?? (capability.kind === 'webgpu' ? 'loading' : 'no-webgpu'));
+
+  const pixels = useMemo(
+    () => (rawReadback === null ? null : projectTexturePreview(rawReadback, viewState)),
+    [rawReadback, viewState],
+  );
 
   useLayoutEffect(() => {
     if (pixels === null || canvasRef.current === null) return;
@@ -227,7 +646,7 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
       const noWebGpu = capability.kind === 'no-webgpu';
       if (result === null) return;
       if (!result.ok) {
-        setPixels(null);
+        setRawReadback(null);
         setReadbackError(result.error);
         setStatus(noWebGpu ? 'no-webgpu' : 'error');
         return;
@@ -240,7 +659,7 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
         attachment.width === undefined ||
         attachment.height === undefined
       ) {
-        setPixels(null);
+        setRawReadback(null);
         setReadbackError({
           code: 'readback-failed',
           expected: 'a texture attachment with format, width, height, and bytes',
@@ -253,15 +672,15 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
         setStatus('error');
         return;
       }
-      const rgba = decodeToRgba8(
-        attachment.bytes,
-        attachment.format,
-        attachment.width,
-        attachment.height,
-        effectiveAspect,
-      );
-      if (rgba === null) {
-        setPixels(null);
+      const nextReadback: DecodedTextureReadback = {
+        format: attachment.format,
+        width: attachment.width,
+        height: attachment.height,
+        bytes: attachment.bytes,
+        aspect: effectiveAspect,
+      };
+      if (projectTexturePreview(nextReadback, DEFAULT_TEXTURE_VIEW_STATE) === null) {
+        setRawReadback(null);
         setReadbackError({
           code: 'readback-failed',
           expected: 'a decodable color texture readback',
@@ -274,7 +693,7 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
         setStatus('error');
         return;
       }
-      setPixels({ width: attachment.width, height: attachment.height, rgba });
+      setRawReadback(nextReadback);
       setStatus('ok');
     },
     [
@@ -313,13 +732,7 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
                 : t('selectedResource')}
             </span>
             <span
-              className={
-                pixelStatus === 'ok'
-                  ? 'text-caption text-success'
-                  : pixelStatus === 'error'
-                    ? 'text-caption text-danger'
-                    : 'text-caption text-muted-foreground'
-              }
+              className={pixelStatusClass(pixelStatus)}
               {...{ [rtStatusAnchor()]: pixelStatus }}
             >
               {pixelStatusText(pixelStatus, t)}
@@ -341,99 +754,17 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
               </details>
             </div>
           )}
-          <div className="forgeax-texture-controls border-y border-border py-fx-8">
-            <div className="forgeax-texture-presets">
-              <Button size="compact" onClick={() => resetViewTransform('fit')}>
-                {t('fit')}
-              </Button>
-              <Button size="compact" onClick={() => resetViewTransform(100)}>
-                1:1
-              </Button>
-            </div>
-            <Field label={t('zoom')} htmlFor="rhi-texture-zoom">
-              <TextInput
-                id="rhi-texture-zoom"
-                aria-label={t('textureZoom')}
-                className="font-mono"
-                size={6}
-                value={viewState.zoom === 'fit' ? t('fitValue') : viewState.zoom}
-                onChange={(event) => {
-                  const value = Number(event.target.value);
-                  resetViewTransform(
-                    Number.isFinite(value)
-                      ? clamp(Math.round(value), MIN_TEXTURE_ZOOM, MAX_TEXTURE_ZOOM)
-                      : 'fit',
-                  );
-                }}
-                {...{
-                  [textureZoomAnchor()]: viewState.zoom === 'fit' ? 'fit' : String(viewState.zoom),
-                }}
-              />
-            </Field>
-            <Field label={t('mip')} htmlFor="rhi-texture-mip">
-              <Select
-                id="rhi-texture-mip"
-                className="font-mono"
-                value={viewState.mipLevel}
-                onChange={(event) =>
-                  setViewState((state) => ({ ...state, mipLevel: Number(event.target.value) }))
-                }
-              >
-                {Array.from({ length: textureFacts.mipLevelCount }, (_, value) => ({
-                  key: `mip-${value}`,
-                  value,
-                })).map((option) => (
-                  <option key={option.key} value={option.value}>
-                    {option.value}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label={t('slice')} htmlFor="rhi-texture-slice">
-              <Select
-                id="rhi-texture-slice"
-                className="font-mono"
-                value={viewState.arrayLayer}
-                onChange={(event) =>
-                  setViewState((state) => ({ ...state, arrayLayer: Number(event.target.value) }))
-                }
-                {...{ [textureSliceAnchor()]: String(viewState.arrayLayer) }}
-              >
-                {Array.from({ length: textureFacts.arrayLayerCount }, (_, value) => ({
-                  key: `layer-${value}`,
-                  value,
-                })).map((option) => (
-                  <option key={option.key} value={option.value}>
-                    {option.value}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label={t('aspect')} htmlFor="rhi-texture-aspect">
-              <Select
-                id="rhi-texture-aspect"
-                value={effectiveAspect}
-                onChange={(event) =>
-                  setViewState((state) => ({
-                    ...state,
-                    aspect: event.target.value as TextureViewState['aspect'],
-                  }))
-                }
-              >
-                {aspectOptions.map((aspect) => (
-                  <option key={aspect} value={aspect}>
-                    {t(
-                      aspect === 'depth-only'
-                        ? 'depthOnly'
-                        : aspect === 'stencil-only'
-                          ? 'stencilOnly'
-                          : 'all',
-                    )}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-          </div>
+          <TextureSubresourceControls
+            t={t}
+            viewState={viewState}
+            setViewState={setViewState}
+            resetViewTransform={resetViewTransform}
+            mipLevelCount={textureFacts.mipLevelCount}
+            arrayLayerCount={textureFacts.arrayLayerCount}
+            aspectOptions={aspectOptions}
+            effectiveAspect={effectiveAspect}
+          />
+          <TextureDisplayControls t={t} viewState={viewState} setViewState={setViewState} />
           <div
             className="forgeax-status-card space-y-fx-8"
             {...{ [rtStatusAnchor()]: pixelStatus }}
@@ -455,7 +786,7 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
                   ref={canvasRef}
                   className="image-pixelated"
                   style={
-                    pixels === null || viewState.zoom === 'fit'
+                    viewState.zoom === 'fit'
                       ? {
                           width: '100%',
                           height: '100%',
@@ -474,96 +805,16 @@ export function DrawCallViewer(_props?: { readonly className?: string }) {
                   }
                 />
               )}
-              {pixelStatus !== 'ok' && (
-                <div className="forgeax-texture-overlay" data-forgeax-texture-overlay={pixelStatus}>
-                  {pixelStatus === 'no-webgpu' ? (
-                    <div className="max-w-md space-y-fx-4">
-                      <strong>{t('pixelsUnavailable')}</strong>
-                      <p className="text-muted-foreground">{t('structureAvailable')}</p>
-                      {readbackError !== null && (
-                        <div
-                          className="text-danger space-y-fx-4"
-                          data-forgeax-readback-error={readbackError.code}
-                        >
-                          <strong>{readbackError.code}</strong>
-                          <p data-forgeax-readback-detail>{JSON.stringify(readbackError.detail)}</p>
-                          <p data-forgeax-readback-expected>{readbackError.expected}</p>
-                          <p data-forgeax-readback-hint>{readbackError.hint}</p>
-                        </div>
-                      )}
-                    </div>
-                  ) : pixelStatus === 'no-rt' ? (
-                    <div className="text-muted-foreground">
-                      <p className="font-medium text-foreground">{t('replayReady')}</p>
-                      <p className="mt-fx-4">{t('chooseTexture')}</p>
-                    </div>
-                  ) : pixelStatus === 'loading' ? (
-                    <div data-forgeax-texture-loading-overlay="">
-                      <Spinner label={t('replaying')} />
-                      <p className="mt-fx-12 font-medium text-foreground">{t('replaying')}</p>
-                      <p className="mt-fx-4 text-muted-foreground">{t('keepViewport')}</p>
-                    </div>
-                  ) : (
-                    <div
-                      className="text-danger max-w-md space-y-fx-4"
-                      data-forgeax-readback-error={readbackError?.code ?? 'readback-failed'}
-                    >
-                      <strong>{readbackError?.code ?? 'readback-failed'}</strong>
-                      <p data-forgeax-readback-detail>
-                        {readbackError === null
-                          ? t('pixelFailed')
-                          : JSON.stringify(readbackError.detail)}
-                      </p>
-                      <p data-forgeax-readback-expected>
-                        {readbackError?.expected ?? t('successfulReadback')}
-                      </p>
-                      <p data-forgeax-readback-hint>{readbackError?.hint ?? t('retryReadback')}</p>
-                    </div>
-                  )}
-                </div>
-              )}
+              <TextureStatusOverlay pixelStatus={pixelStatus} readbackError={readbackError} t={t} />
             </div>
           </div>
-          <span className="text-caption text-muted-foreground" {...{ [texelInfoAnchor()]: '' }}>
-            {pixels === null
-              ? pixelStatus === 'loading'
-                ? t('automaticReadback')
-                : t('noTexels')
-              : t('firstTexel', {
-                  width: pixels.width,
-                  height: pixels.height,
-                  values: Array.from(pixels.rgba.slice(0, 4)).join(', '),
-                })}
-          </span>
-          <div className="space-y-fx-4">
-            <div className="flex items-center justify-between">
-              <div className="text-caption font-medium text-muted-foreground">
-                {t('drawTextures')}
-              </div>
-              <span className="text-caption text-muted-foreground">{textures.length}</span>
-            </div>
-            {textures.length === 0 ? (
-              <p className="text-muted-foreground">{t('noTextures')}</p>
-            ) : (
-              <div className="grid max-h-44 grid-cols-2 gap-fx-4 overflow-auto pr-fx-4">
-                {textures.map((resource, index) => (
-                  <button
-                    type="button"
-                    key={resource.resourceId}
-                    className={
-                      explicitTexture?.resourceId === resource.resourceId
-                        ? 'rounded border border-border bg-muted px-fx-8 py-fx-6 text-left text-code text-foreground'
-                        : 'rounded border border-border px-fx-8 py-fx-6 text-left text-code text-muted-foreground hover:bg-muted hover:text-foreground'
-                    }
-                    onClick={() => selectResource(resource.resourceId)}
-                    data-forgeax-texture-thumbnail={String(index)}
-                  >
-                    {resource.resourceId}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
+          <TextureReadout preview={pixels} pixelStatus={pixelStatus} t={t} />
+          <TextureResourceList
+            t={t}
+            textures={textures}
+            explicitResourceId={explicitTexture?.resourceId}
+            onSelect={selectResource}
+          />
         </div>
       )}
     </section>

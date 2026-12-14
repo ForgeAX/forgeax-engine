@@ -12,7 +12,7 @@ The default `before-consume` policy prepares Meta imports before Catalog admissi
 consumed. Both use the same strict publication and recovery checks. Invalid
 settings fail through the Import owner's structured parser. The contributor CI
 recovery route is documented in the
-[CI guide](../../scripts/ci/README.md#failure-recovery).
+[CI guide](../../scripts/ci/README.md).
 
 Preview passes `FORGEAX_DEV_PACK_READINESS` through the Import owner's readiness
 parser into its Pack producer. The accepted values are `before-consume` (the

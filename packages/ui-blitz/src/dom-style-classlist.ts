@@ -1,5 +1,5 @@
 import { UI_AUTHORING_PROFILE } from '@forgeax/engine-ui/authoring';
-import { parseStyleDeclarations, type UiElement, validateClassToken } from './dom.js';
+import { type UiElement, validateClassToken } from './dom.js';
 
 export const TRANSFORM_STYLE_PROPS = new Set<string>([
   'transform',
@@ -673,4 +673,65 @@ for (let i = 0; i < 32; i++) {
       return this.item(i) ?? undefined;
     },
   });
+}
+
+export function parseStyleDeclarations(
+  cssText: string,
+): Array<{ readonly name: string; readonly important: boolean }> {
+  if (!cssText) return [];
+  const out: Array<{ readonly name: string; readonly important: boolean }> = [];
+  const len = cssText.length;
+  let i = 0;
+  let quote = 0;
+  let parenDepth = 0;
+  let declStart = 0;
+
+  const pushDecl = (end: number) => {
+    let s = declStart;
+    while (s < end && cssText.charCodeAt(s) <= 32) s++;
+    let e = end;
+    while (e > s && cssText.charCodeAt(e - 1) <= 32) e--;
+    if (s >= e) return;
+    const colon = cssText.indexOf(':', s);
+    if (colon === -1 || colon >= e) return;
+    let nameEnd = colon;
+    while (nameEnd > s && cssText.charCodeAt(nameEnd - 1) <= 32) nameEnd--;
+    const rawName = cssText.slice(s, nameEnd);
+    if (!rawName) return;
+    const name = rawName.startsWith('--') ? rawName : rawName.toLowerCase();
+    const valPart = cssText.slice(colon + 1, e);
+    const important = /!\s*important$/i.test(valPart);
+    out.push({ name, important });
+  };
+
+  while (i < len) {
+    const c = cssText.charCodeAt(i);
+    if (quote !== 0) {
+      if (c === 92 /* \ */) {
+        i += 2;
+        continue;
+      }
+      if (c === quote) quote = 0;
+      i++;
+      continue;
+    }
+    if (c === 47 /* / */ && i + 1 < len && cssText.charCodeAt(i + 1) === 42 /* * */) {
+      const close = cssText.indexOf('*/', i + 2);
+      i = close === -1 ? len : close + 2;
+      continue;
+    }
+    if (c === 34 /* " */ || c === 39 /* ' */) {
+      quote = c;
+    } else if (c === 40 /* ( */) {
+      parenDepth++;
+    } else if (c === 41 /* ) */ && parenDepth > 0) {
+      parenDepth--;
+    } else if (c === 59 /* ; */ && parenDepth === 0) {
+      pushDecl(i);
+      declStart = i + 1;
+    }
+    i++;
+  }
+  pushDecl(len);
+  return out;
 }

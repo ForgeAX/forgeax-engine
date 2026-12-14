@@ -6,7 +6,7 @@ import {
   morphPositionExtent,
 } from '@forgeax/engine-animation/animated-bounds';
 import { skinWeightDenominator } from '@forgeax/engine-geometry';
-import { fitShadowCapsules } from '@forgeax/engine-skinning';
+import { fitShadowCapsules } from '@forgeax/engine-geometry/skinning';
 import type { MeshAsset, SkeletonPod } from '@forgeax/engine-types';
 import { buildNodeParentMap, resolveNamedNodePath } from './node-path';
 import type { GltfDoc, GltfMeshIr } from './parse-gltf';

@@ -23,9 +23,9 @@ import {
   ok,
 } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
-import { DdcEntryStore } from '../../../ddc/src/entry-store';
 import { importedMesh } from '../../../import/src/__tests__/fixtures/runtime-import';
 import { meshAssetDataProducer } from '../../../import/src/scriptable-pack-output-producers';
+import { DdcEntryStore } from '../../../pack/src/ddc/entry-store';
 import { gltfImporter } from '../gltf-importer';
 
 const GUID = '11111111-1111-4111-8111-111111111111';

@@ -1,5 +1,4 @@
 import { encodeTape, tapeDigest, type V7Tape } from '@forgeax/engine-rhi-debug';
-import { createShaderModule, rhi } from '@forgeax/engine-rhi-debug/null-adapter';
 import { ok, type Result } from '@forgeax/engine-types';
 import { describe, expect, it } from 'vitest';
 import {
@@ -11,6 +10,7 @@ import {
   runRhiDebugOperation,
 } from '../rhi-debug/operations';
 import type { CommandResult } from '../types';
+import { createStubReplayDevice } from './helpers/stub-gpu-device';
 
 const tape: V7Tape = {
   header: { formatVersion: 7, rhiCaps: {}, eventCount: 0, blobCount: 0 },
@@ -72,34 +72,9 @@ function makeContext(bytes: Uint8Array): {
 const leases = { opened: 0, released: 0 };
 
 async function createReplayBackend(): Promise<CommandResult<ReplayBackendLease>> {
-  const adapter = await rhi.requestAdapter();
-  if (!adapter.ok) {
-    return {
-      ok: false as const,
-      error: {
-        code: adapter.error.code,
-        expected: adapter.error.expected,
-        hint: adapter.error.hint,
-        detail: { cause: adapter.error.detail ?? null },
-      },
-    };
-  }
-  const device = await adapter.value.requestDevice();
-  if (!device.ok) {
-    return {
-      ok: false as const,
-      error: {
-        code: device.error.code,
-        expected: device.error.expected,
-        hint: device.error.hint,
-        detail: { cause: device.error.detail ?? null },
-      },
-    };
-  }
   leases.opened += 1;
   return ok({
-    device: device.value,
-    createShaderModule,
+    device: createStubReplayDevice([]),
     release: () => {
       leases.released += 1;
     },
@@ -125,13 +100,14 @@ describe('DevKit RHI debug operations', () => {
     expect(result).toMatchObject({ ok: true, value: { artifact: fixture.artifact } });
   });
 
-  it('discovers only the five canonical operations from an empty context', () => {
+  it('discovers only the six canonical operations from an empty context', () => {
     expect(discoverRhiDebugOperations().map((operation) => operation.name)).toEqual([
       'rhi.capture',
       'rhi.summary',
       'rhi.inspect',
       'rhi.read',
       'rhi.timing',
+      'rhi.diff',
     ]);
   });
 
@@ -172,7 +148,7 @@ describe('DevKit RHI debug operations', () => {
     expect(invalid.error.code).toBe('artifact-kind-invalid');
   });
 
-  it('inspects a workIndex through a real fresh rhi-null replay backend', async () => {
+  it('inspects a workIndex through a fresh stub GPUDevice replay backend', async () => {
     const encoded = encodeTape(workTape);
     expect(encoded.ok).toBe(true);
     if (!encoded.ok) return;
@@ -282,7 +258,7 @@ describe('DevKit RHI debug operations', () => {
             if (!backend.ok) return backend;
             const device = new Proxy(backend.value.device, {
               get(target, key, receiver) {
-                if (key === 'caps') throw error;
+                if (key === 'features') throw error;
                 return Reflect.get(target, key, receiver);
               },
             });
@@ -315,5 +291,47 @@ describe('DevKit RHI debug operations', () => {
     );
     expect(badLabel.ok).toBe(false);
     expect(leases.opened - before.opened).toBe(0);
+  });
+
+  it('runs rhi.diff across candidate and baseline tapes, validates options, and releases both leases', async () => {
+    const bytes = encodeTape(workTape).unwrap();
+    const { context, artifact } = makeContext(bytes);
+    const leased = { ...context, createReplayBackend };
+
+    const badRegex = await runRhiDebugOperation(
+      'rhi.diff',
+      { artifact, compare: artifact, label: '(' },
+      leased,
+    );
+    expect(badRegex).toMatchObject({ ok: false, error: { code: 'label-invalid' } });
+
+    const badThreshold = await runRhiDebugOperation(
+      'rhi.diff',
+      { artifact, compare: artifact, maeThreshold: -0.1 },
+      leased,
+    );
+    expect(badThreshold).toMatchObject({ ok: false, error: { code: 'diff-input-invalid' } });
+
+    const noWriter = await runRhiDebugOperation(
+      'rhi.diff',
+      { artifact, compare: artifact, heatmapDir: '/tmp/heatmaps' },
+      leased,
+    );
+    expect(noWriter).toMatchObject({ ok: false, error: { code: 'artifact-write-failed' } });
+
+    const before = { ...leases };
+    const diff = await runRhiDebugOperation('rhi.diff', { artifact, compare: artifact }, leased);
+    expect(diff.ok).toBe(true);
+    if (diff.ok) {
+      expect(diff.value.artifact).toEqual(artifact);
+      expect(diff.value.baseline).toEqual(artifact);
+      expect(diff.value.summary.matchedPassCount).toBe(1);
+      expect(diff.value.summary.comparedPassCount).toBe(0);
+      expect(diff.value.summary.divergedPassCount).toBe(0);
+      expect(diff.value.passes[0]?.status).toBe('no-readable-output');
+      expect(diff.value.table).toContain('matched 1 passes');
+    }
+    expect(leases.opened - before.opened).toBe(2);
+    expect(leases.released - before.released).toBe(2);
   });
 });

@@ -1,15 +1,14 @@
-import type { RenderPipeline, RhiDevice } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   readbackTexturePixels,
 } from '@forgeax/engine-rhi-debug';
-import * as backend from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import type { MaterialRenderState, Result } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
+import * as backend from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import {
   materialColorTarget,
   materialDepthStencil,
@@ -18,6 +17,7 @@ import {
 } from '../material-render-state';
 import { Materials } from '../materials';
 import { pipelineRenderState } from '../render-system-extract';
+import type { RenderPipeline, RhiDevice } from './test-rhi-types.fixture';
 
 function value<T>(result: Result<T, { readonly hint: string }>): T {
   if (!result.ok) throw new Error(result.error.hint);

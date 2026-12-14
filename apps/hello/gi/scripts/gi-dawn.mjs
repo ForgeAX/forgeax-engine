@@ -18,16 +18,10 @@ export const monorepoRoot = resolve(appRoot, '..', '..', '..');
 export const shaderSourceDir = resolve(monorepoRoot, 'packages/shader/src');
 
 /**
- * Install the Node `navigator.gpu`: dawn.node by default, or the native wgpu GPU with
- * hardware Ray Query when `FORGEAX_WEBGPU_NODE=wgpu-native`
- * (`FORGEAX_WGPU_NATIVE_RAY_QUERY=off` withholds Ray Query on that same device).
+ * Install the Node `navigator.gpu` via upstream Dawn (`dawn.node`).
  */
 export async function installDawn() {
-  if (process.env.FORGEAX_WEBGPU_NODE === 'wgpu-native') {
-    const { installNavigatorGpu } = await import('@forgeax/engine-rhi-wgpu-native');
-    return installNavigatorGpu().unwrap();
-  }
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  const { create, globals } = await import('upstream-webgpu');
   Object.assign(globalThis, globals);
   if (!globalThis.navigator)
     Object.defineProperty(globalThis, 'navigator', {

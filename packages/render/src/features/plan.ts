@@ -1,6 +1,7 @@
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
-import type { RhiCaps, TextureFormat } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-types';
 import { type Asset, type BindGroupLayoutEntry, err, ok, type Result } from '@forgeax/engine-types';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { deformationRasterExtent } from '../deformation/raster-layout';
 import type { RenderError } from '../errors/render';
 import type { GraphBufferAccess, GraphTextureAccess } from '../graph-types';
@@ -365,8 +366,11 @@ export interface RenderFeatureWorkPlan {
   readonly submission?: 'atomic';
   /** Override the feature placement for this resource scope. */
   readonly placement?: import('./types').RenderFeaturePlacement;
-  /** @internal Source-selected water state; dynamic content is outside plan identity. */
-  readonly waterView?: import('../water/view-projection').WaterRenderView;
+  /**
+   * @internal The water state the source selected for this view, as the water package's
+   * underwater feature declares it; dynamic content is outside plan identity.
+   */
+  readonly waterView?: unknown;
   readonly resources: readonly RenderFeatureResourceDeclaration[];
   readonly passes: readonly RenderFeaturePassDeclaration[];
 }
@@ -395,7 +399,6 @@ export interface RenderFeaturePlanView {
     readonly width?: number;
     readonly height?: number;
     readonly extent?: import('../pipeline/render-extent').RenderExtent;
-    readonly waterFoamMaterials?: readonly import('../water/fluid-foam').WaterFluidFoamMaterial[];
   };
   readonly selectedView?: import('./types').RenderFeatureExtractView['selectedView'];
   readonly targets: readonly RenderFeatureLogicalTarget[];

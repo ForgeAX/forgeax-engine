@@ -1,4 +1,3 @@
-import { semanticBuildKey } from '@forgeax/engine-ddc';
 import {
   canonicalScriptableSourcePath,
   finalizeImportProducts,
@@ -15,6 +14,7 @@ import {
   type TerminalImportProduct,
 } from '@forgeax/engine-import';
 import { type CatalogBuildResult, RUNTIME_PACK_SUFFIX } from '@forgeax/engine-pack/build';
+import { semanticBuildKey } from '@forgeax/engine-pack/ddc';
 import type { NativeCooker } from '@forgeax/engine-pack/native-cooker';
 import type {
   CookProduct,

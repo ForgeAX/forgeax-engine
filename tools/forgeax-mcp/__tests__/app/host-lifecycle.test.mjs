@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { WebSocketServer } from 'ws';
-import { createHostTransport, attachHostWebSocketServer } from '@forgeax/engine-host/transport';
+import { createHostTransport, attachHostWebSocketServer } from '@forgeax/engine-devkit/host/transport';
 import { createNetworkBroker, DEFAULT_HOST_IDLE_MS } from '../../src/app/broker.mjs';
 
 test('a vanished App reader retires its Node socket while another App keeps polling', async () => {

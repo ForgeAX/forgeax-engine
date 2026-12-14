@@ -1,4 +1,4 @@
-import type { TextureFormat } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-types';
 import type { VolumeRecoveryState, VolumeSelectedLightFacts } from './recovery';
 import type { VolumetricFogResourceFacts } from './resources';
 

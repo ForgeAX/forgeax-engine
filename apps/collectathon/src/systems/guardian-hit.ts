@@ -99,7 +99,7 @@ export function admitHits(
  * from the descriptor fn (world only).
  *
  * Two guards keep the early-frame window safe: a missing GameProgress resource
- * (before OnEnter inserts it) and a missing CollidingEntities component (before
+ * (before the run starts) and a missing CollidingEntities component (before
  * the first physics tick writes it) both no-op rather than throw.
  */
 export function createGuardianHitSystem(player: EntityHandle): System<readonly []> {

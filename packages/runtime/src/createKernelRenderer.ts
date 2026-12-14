@@ -23,9 +23,10 @@ import {
   type KernelRenderWorldOptions,
   type OwnedKernelRenderHost,
 } from '@forgeax/engine-render/kernel';
-import type { RhiCanvasTarget, RhiCaps, TextureFormat } from '@forgeax/engine-rhi';
-import { RhiError } from '@forgeax/engine-rhi';
+import type { TextureFormat } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
+import type { RhiCanvasTarget, RhiCaps } from '@forgeax/engine-types/internal/rhi';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { installDefaultAssetDecoders } from './asset-contributions';
 import type { RendererBackendKind } from './backend-selection';
 import {
@@ -159,6 +160,8 @@ export interface CreateKernelRendererOptions {
   readonly gi?: StandardGiProfile | undefined;
   /** Optional declarative Lumen HWRT auto-wire configuration. */
   readonly lumenHwrt?: KernelRenderHostOptions['lumenHwrt'];
+  /** The water the host renders: `kernelWater` of `@forgeax/engine/water/render`. */
+  readonly water?: KernelRenderHostOptions['water'];
   /** Optional Specular AA WGSL override forwarded to `KernelRenderHost`. */
   readonly specularAaWgsl?: string | undefined;
   /** Optional environment multi-scattering WGSL override forwarded to `KernelRenderHost`. */
@@ -391,6 +394,7 @@ function createExplicitKernelRenderer(
     autoSyncEcsFeatures: options.autoSyncEcsFeatures,
     ...(options.gi === undefined ? {} : { gi: options.gi }),
     ...(options.lumenHwrt === undefined ? {} : { lumenHwrt: options.lumenHwrt }),
+    ...(options.water === undefined ? {} : { water: options.water }),
     ...(options.specularAaWgsl === undefined ? {} : { specularAaWgsl: options.specularAaWgsl }),
     ...(options.environmentMultiScatteringWgsl === undefined
       ? {}
@@ -579,6 +583,7 @@ function ownedKernelHostOptions(
     autoSyncEcsFeatures: options.autoSyncEcsFeatures,
     ...(options.gi === undefined ? {} : { gi: options.gi }),
     ...(options.lumenHwrt === undefined ? {} : { lumenHwrt: options.lumenHwrt }),
+    ...(options.water === undefined ? {} : { water: options.water }),
     ...(options.specularAaWgsl === undefined ? {} : { specularAaWgsl: options.specularAaWgsl }),
     ...(options.environmentMultiScatteringWgsl === undefined
       ? {}
@@ -623,7 +628,7 @@ async function createCanvasKernelRenderer(
   if (!loadedKernelModule.ok) {
     return err(
       new EngineEnvironmentError(
-        `the wgpu-wasm kernel module is unavailable: ${loadedKernelModule.reason}`,
+        `the render-wasm kernel module is unavailable: ${loadedKernelModule.reason}`,
       ),
     );
   }

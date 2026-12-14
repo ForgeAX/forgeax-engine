@@ -1,14 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { blendSurfaces } from '../blend';
 import type { Tuple3 } from '../geom';
-import type { HighlightOptions } from '../highlight-lines';
 import { type NurbsSurface, nurbs } from '../nurbs';
+import type { HighlightOptions } from '../surface-analysis';
 import {
   checkSurfaceQuality,
   type FeatureLine,
   isoparm,
   type NamedSurface,
-} from '../surface-quality';
+} from '../surface-analysis';
 import { halves, panel, split } from './fixtures/crowned-panel';
 
 // Audit B16 A1/A7: highlight lines across patch joints, dicing and run-outs.

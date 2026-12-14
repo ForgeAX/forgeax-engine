@@ -29,7 +29,6 @@
       ],
       "packages": [
         "audio",
-        "audio-webaudio",
         "app",
         "runtime"
       ],
@@ -96,7 +95,6 @@
     "@forgeax/engine-app": "workspace:*",
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-audio": "workspace:*",
-    "@forgeax/engine-audio-webaudio": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
@@ -114,11 +112,11 @@
     "@forgeax/apps-shared": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "pngjs": "^7.0.0",
     "typescript": "~5.8.3",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "@forgeax/engine-rhi-debug": "workspace:*",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

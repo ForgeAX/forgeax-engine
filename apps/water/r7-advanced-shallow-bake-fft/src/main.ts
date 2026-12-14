@@ -37,12 +37,24 @@ import {
   VisibilityStateValue,
 } from '@forgeax/engine/render';
 import {
-  publishWaterRiverBake,
+  decodeWaterRiverBake,
+  prepareWaterRiverBake,
   WATER_SYSTEM_RESOURCE,
+  type WaterAdvancedRecipe,
+  type WaterAdvancedSimulation,
+  type WaterAdvancedTextureReadback,
+  type WaterOceanPatchTextureReadback,
+  WaterQueryFlags,
+  type WaterSystem,
+  waterAdvancedOutputNames,
+  waterOceanPatchOutputNames,
+} from '@forgeax/engine/water';
+import {
+  publishWaterRiverBake,
   WaterBuoyancy,
   WaterSceneReconcile,
   waterSceneSnapshot,
-} from '@forgeax/engine/runtime';
+} from '@forgeax/engine/water/scene';
 import {
   Transform,
   WaterBodyInstance,
@@ -57,18 +69,6 @@ import type {
   AssetPublicationEnvelope,
   WaterAdvancedSimulationSource,
 } from '@forgeax/engine/types';
-import {
-  decodeWaterRiverBake,
-  prepareWaterRiverBake,
-  type WaterAdvancedRecipe,
-  type WaterAdvancedSimulation,
-  type WaterAdvancedTextureReadback,
-  type WaterOceanPatchTextureReadback,
-  WaterQueryFlags,
-  type WaterSystem,
-  waterAdvancedOutputNames,
-  waterOceanPatchOutputNames,
-} from '@forgeax/engine/water';
 import { createWaterCameraControls } from '../../camera-controls';
 import { dressWaterMuseum } from '../../museum-presentation';
 import { dressWaterStage, stageRuntimePanel } from '../../presentation';
@@ -78,6 +78,7 @@ import { arrangeWaterSettings, waterQualityControl } from '../../settings-panel'
 import { waterStageNavigation } from '../../stage-catalog';
 import { WATER_R7_BAKE_PACKAGE, WATER_R7_PACKAGE, WATER_R7_SCOPE } from './identity';
 import { loadBakeContent, saveBakeContent } from './storage';
+import { appWater } from '@forgeax/engine/water/app';
 import './style.css';
 import '../../settings-panel.css';
 
@@ -156,6 +157,7 @@ async function main() {
     await createApp(
       canvas,
       {
+        water: appWater,
         // The accepted 249-observation 64² River + 128² FFT roster is
         // 17,629,184 aligned bytes per flight. Reserve for at most four overlapping
         // retained flights; no roster may allocate before this aggregate cap.

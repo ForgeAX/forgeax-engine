@@ -8,8 +8,8 @@ import type { DecoderRegistry } from './decoder-registry';
 
 interface RuntimeAssetOwner {
   readonly records: AssetRecords;
-  readonly sources: ReadonlyMap<string, AssetHandle>;
-  readonly origins: ReadonlyMap<number, AdoptedAssetSource>;
+  readonly sources: Map<string, AssetHandle>;
+  readonly origins: Map<number, AdoptedAssetSource>;
   readonly decoders: DecoderRegistry;
   materialDeclaration(payload: object): object | undefined;
   source(): AssetSource | undefined;
@@ -17,25 +17,48 @@ interface RuntimeAssetOwner {
 }
 
 const key = Symbol.for('forgeax.assets.runtime-records');
+const unwrapOwnerSymbol = Symbol.for('forgeax.assets.unwrap-runtime-owner');
 const realm = globalThis as typeof globalThis & { [key: symbol]: unknown };
 if (realm[key] === undefined) realm[key] = new WeakMap<object, RuntimeAssetOwner>();
 const owners = realm[key] as WeakMap<object, RuntimeAssetOwner>;
 
+function resolveRuntimeOwnerObject(owner: AssetReferenceOwner | undefined): object | undefined {
+  if (owner === undefined) return undefined;
+  if (owners.has(owner)) return owner;
+  const unwrap = (owner as unknown as Record<symbol, (() => object) | undefined>)[
+    unwrapOwnerSymbol
+  ];
+  if (typeof unwrap === 'function') {
+    const raw = unwrap.call(owner);
+    if (raw !== undefined && owners.has(raw)) return raw;
+  }
+  return undefined;
+}
+
+function getRuntimeOwner(owner: AssetReferenceOwner | undefined): RuntimeAssetOwner | undefined {
+  const raw = resolveRuntimeOwnerObject(owner);
+  return raw === undefined ? undefined : owners.get(raw);
+}
+
 export function installRuntimeAssets(owner: object, runtime: RuntimeAssetOwner): void {
   if (owners.has(owner)) throw new TypeError('runtime asset owner is already installed');
   owners.set(owner, runtime);
+  Object.defineProperty(owner, unwrapOwnerSymbol, {
+    value: () => owner,
+    configurable: true,
+  });
 }
 
 /** Fixed publication preparation uses the same installed domain decoders as ordinary loads. */
 export function runtimeAssetDecoders(owner: AssetReferenceOwner): DecoderRegistry {
-  const decoders = owners.get(owner)?.decoders;
+  const decoders = getRuntimeOwner(owner)?.decoders;
   if (decoders === undefined) throw new TypeError('a runtime asset owner is required');
   return decoders;
 }
 
 /** Package-internal borrowed reads. Public Registry reads always return owned copies. */
 export function runtimeAssets(owner: AssetReferenceOwner | undefined): AssetRecords {
-  const records = owner === undefined ? undefined : owners.get(owner)?.records;
+  const records = getRuntimeOwner(owner)?.records;
   if (records === undefined) throw new TypeError('a runtime asset owner is required');
   return records;
 }
@@ -45,7 +68,7 @@ export function runtimeMaterialDeclaration(
   owner: AssetReferenceOwner,
   payload: object,
 ): object | undefined {
-  return owners.get(owner)?.materialDeclaration(payload);
+  return getRuntimeOwner(owner)?.materialDeclaration(payload);
 }
 
 /** Commit admitted mesh content ranges with a producer's existing asset adoption. */
@@ -70,25 +93,67 @@ export function runtimeAssetReference(
   owner: AssetReferenceOwner,
   guid: string,
 ): AssetHandle | undefined {
-  return owners.get(owner)?.sources.get(guid.toLowerCase());
+  return getRuntimeOwner(owner)?.sources.get(guid.toLowerCase());
 }
 
 /** Narrow the World reference seam to its installed runtime service for domain work. */
 export function runtimeAssetRegistry(owner: AssetReferenceOwner | undefined): AssetRegistry {
-  if (owner === undefined || !owners.has(owner))
-    throw new TypeError('a runtime asset owner is required');
-  return owner as AssetRegistry;
+  const raw = resolveRuntimeOwnerObject(owner);
+  if (raw === undefined) throw new TypeError('a runtime asset owner is required');
+  return raw as AssetRegistry;
 }
 
 export function runtimeAssetSource(owner: AssetReferenceOwner, handle: number): string | undefined {
-  return owners.get(owner)?.origins.get(handle)?.guid;
+  return getRuntimeOwner(owner)?.origins.get(handle)?.guid;
+}
+
+/**
+ * Give a handle received from another registry the GUID it has at its source, so a reference by
+ * GUID resolves here. A handle this registry loaded itself keeps the origin it was loaded with.
+ */
+export function bindReceivedAsset(
+  owner: AssetReferenceOwner,
+  handle: AssetHandle,
+  guid: string,
+  kind: string,
+): void {
+  const runtime = getRuntimeOwner(owner);
+  if (runtime === undefined) return;
+  const key = guid.toLowerCase();
+  runtime.sources.set(key, handle);
+  const origin = runtime.origins.get(handle as number);
+  if (origin !== undefined && origin.received !== true) return;
+  runtime.origins.set(handle as number, {
+    guid: key,
+    kind,
+    revision: 0,
+    source: undefined,
+    publication: undefined,
+    contentKey: undefined,
+    received: true,
+  });
+}
+
+/** Withdraw the identity `bindReceivedAsset` gave a handle. */
+export function unbindReceivedAsset(
+  owner: AssetReferenceOwner,
+  handle: AssetHandle,
+  guid: string,
+): void {
+  const runtime = getRuntimeOwner(owner);
+  if (runtime === undefined) return;
+  const key = guid.toLowerCase();
+  if (runtime.sources.get(key) === handle) runtime.sources.delete(key);
+  if (runtime.origins.get(handle as number)?.received === true) {
+    runtime.origins.delete(handle as number);
+  }
 }
 
 /** The accepted Catalog owner, without taking a directory snapshot. */
 export function runtimeAssetCatalog(
   owner: AssetReferenceOwner,
 ): AssetSource['catalog'] | undefined {
-  return owners.get(owner)?.source()?.catalog;
+  return getRuntimeOwner(owner)?.source()?.catalog;
 }
 
 /** Ask the installed owner, even when this package entry has its own class copy. */

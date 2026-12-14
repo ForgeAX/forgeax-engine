@@ -99,3 +99,72 @@ describe('look fails when the requested view cannot be captured', () => {
     expect(await outcome(closed)).toBe(closed);
   });
 });
+
+describe('look waits for first reflection probe captures', () => {
+  const captureReached = new Error('capture reached');
+  /** Ends at the first frame wait of the capture itself, after the probe wait has returned. */
+  const probeDriver = (outputDir: string, pending: number[], log: string[]): LookDriver =>
+    ({
+      execution: {
+        kind: 'page',
+        realm: { waitForFunction: () => Promise.resolve() },
+        ownerPage: {
+          viewportSize: () => {
+            log.push('capture');
+            return { width: 320, height: 200 };
+          },
+        },
+      },
+      outputDir,
+      nextFrame: () => {
+        if (log.includes('capture')) return Promise.reject(captureReached);
+        log.push('frame');
+        return Promise.resolve();
+      },
+      cameraControl: () => Promise.resolve('game'),
+      setCamera: () => Promise.resolve(),
+      releaseCamera: () => Promise.resolve(),
+      pendingReflectionProbes: () => {
+        const value = pending.shift() ?? 0;
+        log.push(`pending:${value}`);
+        return Promise.resolve(value);
+      },
+    }) as unknown as LookDriver;
+  const run = async (pending: number[], reflectionWaitMs: number) => {
+    const log: string[] = [];
+    const outputDir = await mkdtemp(join(tmpdir(), 'look-probes-'));
+    const outcome = await lookAtLive(
+      probeDriver(outputDir, pending, log),
+      {},
+      60_000,
+      90_000,
+      reflectionWaitMs,
+    ).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(outcome).toBe(captureReached);
+    return log;
+  };
+
+  it('polls on fresh frames until every accepted probe has a capture', async () => {
+    expect(await run([2, 1, 0], 30_000)).toEqual([
+      'pending:2',
+      'frame',
+      'frame',
+      'pending:1',
+      'frame',
+      'frame',
+      'pending:0',
+      'capture',
+    ]);
+  });
+
+  it('captures without waiting when no probe is pending', async () => {
+    expect(await run([0], 30_000)).toEqual(['pending:0', 'capture']);
+  });
+
+  it('captures after its budget instead of holding the look on a probe that never completes', async () => {
+    expect(await run([1, 1, 1], 0)).toEqual(['pending:1', 'capture']);
+  });
+});

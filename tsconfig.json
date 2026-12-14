@@ -6,9 +6,6 @@
       "path": "./packages/platform"
     },
     {
-      "path": "./packages/platform-browser"
-    },
-    {
       "path": "./packages/platform-wechat"
     },
     {
@@ -24,13 +21,10 @@
       "path": "./packages/math"
     },
     {
-      "path": "./packages/debug-draw"
+      "path": "./packages/render"
     },
     {
       "path": "./packages/ecs"
-    },
-    {
-      "path": "./packages/modeling-kernel-wasm"
     },
     {
       "path": "./packages/modeling-kernel"
@@ -39,10 +33,10 @@
       "path": "./packages/geometry"
     },
     {
-      "path": "./packages/graphics-extras"
+      "path": "./packages/assets-runtime"
     },
     {
-      "path": "./packages/assets-runtime"
+      "path": "./packages/font"
     },
     {
       "path": "./packages/input"
@@ -54,22 +48,13 @@
       "path": "./packages/runtime"
     },
     {
-      "path": "./packages/render"
-    },
-    {
       "path": "./packages/render-kernel"
     },
     {
       "path": "./packages/scene"
     },
     {
-      "path": "./packages/skinning"
-    },
-    {
       "path": "./packages/animation"
-    },
-    {
-      "path": "./packages/picking"
     },
     {
       "path": "./packages/remote"
@@ -84,19 +69,13 @@
       "path": "./packages/vite-plugin-pack"
     },
     {
-      "path": "./packages/naga"
-    },
-    {
       "path": "./packages/shader-compiler"
-    },
-    {
-      "path": "./packages/state"
     },
     {
       "path": "./packages/vite-plugin-shader"
     },
     {
-      "path": "./packages/wgpu-wasm"
+      "path": "./packages/render-wasm"
     },
     {
       "path": "./packages/gltf"
@@ -114,16 +93,10 @@
       "path": "./packages/tool-runtime"
     },
     {
-      "path": "./packages/preview"
-    },
-    {
       "path": "./packages/content"
     },
     {
       "path": "./packages/plugin"
-    },
-    {
-      "path": "./packages/host"
     },
     {
       "path": "./packages/devkit"
@@ -132,13 +105,7 @@
       "path": "./packages/codec"
     },
     {
-      "path": "./packages/ddc"
-    },
-    {
       "path": "./packages/audio"
-    },
-    {
-      "path": "./packages/audio-webaudio"
     },
     {
       "path": "./packages/physics"
@@ -153,31 +120,16 @@
       "path": "./packages/physics-rapier2d"
     },
     {
-      "path": "./packages/font"
-    },
-    {
       "path": "./packages/rhi-debug"
     },
     {
-      "path": "./packages/rhi-wgpu-native"
-    },
-    {
-      "path": "./packages/vite-plugin-rhi-debug"
-    },
-    {
       "path": "./packages/net"
-    },
-    {
-      "path": "./packages/net-websocket"
     },
     {
       "path": "./packages/vfx"
     },
     {
       "path": "./packages/vfx-compiler"
-    },
-    {
-      "path": "./packages/vfx-render"
     },
     {
       "path": "./packages/profiler"
@@ -195,9 +147,6 @@
       "path": "./packages/navigation"
     },
     {
-      "path": "./packages/path"
-    },
-    {
       "path": "./packages/ui-blitz"
     },
     {
@@ -208,6 +157,15 @@
     },
     {
       "path": "./packages/water/tsconfig.caustics.json"
+    },
+    {
+      "path": "./packages/water/tsconfig.scene.json"
+    },
+    {
+      "path": "./packages/water/tsconfig.render.json"
+    },
+    {
+      "path": "./packages/water/tsconfig.app.json"
     }
   ]
 }

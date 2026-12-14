@@ -443,7 +443,7 @@ flowchart LR
 
 ### ScriptablePack build bridge
 
-`buildScriptablePack` decorates a host-provided Asset snapshot source with the ordinary `AssetReader`. Each GUID is fixed to one generation/digest and cloned for the current Build. The adapter validates the exact output-key/kind closure, stamps descriptor identity, dispatches each Asset to the reusable `AssetOutputProducerRegistry`, and derives external usage from actual reads plus serialized refs. Scene output pre-registers built-in Engine ECS component schemas (`BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS`) and extends them with the source definition's `sceneComponents` for custom components; it never consults a mutable runtime ECS world registry.
+`buildScriptablePack` decorates a host-provided Asset snapshot source with the ordinary `AssetReader`. Each GUID is fixed to one generation/digest and cloned for the current Build. The adapter validates the exact output-key/kind closure, stamps descriptor identity, dispatches each Asset to the reusable `AssetOutputProducerRegistry`, and derives external usage from actual reads plus serialized refs. Scene output pre-registers built-in Engine ECS component schemas (`BUILTIN_SCRIPTABLE_PACK_SCENE_COMPONENTS`) and extends them with the source definition's `sceneComponents` for custom components; it never consults a mutable runtime ECS world registry. The built-in table is generated from the component schemas that Engine packages export: after adding or changing a component, run `pnpm build:engine`, then `node packages/import/scripts/builtin-scene-components.mjs`, and commit `src/generated/builtin-scene-components.ts`. The same script with `--check` fails when the tracked table differs.
 
 | Derived usage | Input fingerprint | Runtime ref |
 |:--|:--|:--|
@@ -560,7 +560,7 @@ outputs.register(meshAssetOutputProducer);
 
 ### Mesh binary producer contract
 
-The Mesh producer calls [`packMeshBin`](src/mesh-bin.ts), which delegates
+The Mesh producer calls [`packMeshBin`](../geometry/src/mesh-data.ts), which delegates
 projection facts to geometry and records one stable digest, mask, stride,
 cardinality, and payload length in the artifact header. Material defaults are
 references into the producer refs table; GUID strings are not duplicated in the
@@ -1077,7 +1077,7 @@ remain on this production route. Player queries use the
 
 ## Streamed audio import
 
-Audio Meta `importSettings.playback` selects `buffer` (default) or `stream`. The audio producer owns the PCM16 index and codec admission. `ImportedArtifactBody.delivery` is retained in the product descriptor and package finalizer, so Cook/Catalog/GUID loading can defer the complete artifact body. Authored Pack audio keeps its artifact-owned bytes; a runtime HTTP locator cannot be serialized as authored source. See [the format and delivery contract](../audio-webaudio/README.md#long-audio-through-source-meta-and-guid).
+Audio Meta `importSettings.playback` selects `buffer` (default) or `stream`. The audio producer owns the PCM16 index and codec admission. `ImportedArtifactBody.delivery` is retained in the product descriptor and package finalizer, so Cook/Catalog/GUID loading can defer the complete artifact body. Authored Pack audio keeps its artifact-owned bytes; a runtime HTTP locator cannot be serialized as authored source. See [the format and delivery contract](../audio/src/webaudio/README.md#long-audio-through-source-meta-and-guid).
 
 ## Mesh collision cooking
 

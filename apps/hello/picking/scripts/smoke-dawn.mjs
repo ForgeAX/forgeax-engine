@@ -33,7 +33,7 @@ const HEIGHT = 150;
 let create;
 let globals;
 try {
-  ({ create, globals } = await import('@forgeax/engine-dawn-node'));
+  ({ create, globals } = await import('upstream-webgpu'));
 } catch (err) {
   console.error(`[smoke] FAIL - dawn.node import failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
@@ -115,7 +115,7 @@ const mockCanvas = {
   const { World } = await import('@forgeax/engine-ecs');
   const { createKernelCompatRenderer } = await import('@forgeax/engine-runtime');
   const { createBoxGeometry } = await import('@forgeax/engine-geometry');
-  const { pick } = await import('@forgeax/engine-picking');
+  const { pick } = await import('@forgeax/engine-runtime/picking');
 const { Materials } = await import('@forgeax/engine-render');
   const {
     Camera,
@@ -212,7 +212,7 @@ console.log(`[picking] cornerMiss=${cornerMiss === undefined ? 'undefined' : `en
 
 // --- 7. M18 live vertex recovery contract ---
 
-const { pickVertex, pickVertexOnEntity } = await import('@forgeax/engine-picking');
+const { pickVertex, pickVertexOnEntity } = await import('@forgeax/engine-runtime/picking');
 const centerX = WIDTH / 2;
 const centerY = HEIGHT / 2;
 const m18Failures = [];

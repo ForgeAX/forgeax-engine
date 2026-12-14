@@ -453,7 +453,7 @@ export class KernelShadowCacheController {
     for (let c = 0; c < slotCount; c++) {
       const req = (cascadeLayerMasks[c] ?? 0xffff_ffff) >>> 0;
       const cached = (this.lastLayerMasks[c] ?? 0) >>> 0;
-      if ((cached & req) !== req) return false;
+      if ((cached & req) >>> 0 !== req) return false;
     }
     return true;
   }

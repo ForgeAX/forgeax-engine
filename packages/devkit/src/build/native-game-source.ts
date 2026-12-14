@@ -16,8 +16,25 @@ export async function emitNativeUiFonts(emit: (fileName: string, bytes: Uint8Arr
     emit(`ui-fonts/${file}`, await readFile(resolve(root, file)));
 }
 
-export function nativeWasmPackages(physics: readonly ('2' | '3')[]) {
+export function nativeWasmPackages(
+  physics: readonly ('2' | '3')[],
+  target: 'wechat' | 'desktop' | 'player' = 'wechat',
+) {
   const packageName = '@forgeax/engine-physics-rapier';
+  const physicsWasm =
+    target === 'wechat'
+      ? physics.map((dimension) => {
+          const name = `wasm/rapier${dimension}d`;
+          return {
+            module: `${packageName}${dimension}d`,
+            wasm: ['pkg/rapier.wasm', `${name}.wasm`] as const,
+            evidence: [
+              ['pkg/provenance.json', `${name}.provenance.json`],
+              ['pkg/LICENSE', `${name}.LICENSE`],
+            ] as const,
+          };
+        })
+      : [];
   return [
     {
       module: '@forgeax/engine-ui-blitz',
@@ -32,17 +49,7 @@ export function nativeWasmPackages(physics: readonly ('2' | '3')[]) {
       wasm: ['pkg/basis_transcoder.wasm', 'wasm/basis_transcoder.wasm'],
       evidence: [['dist/basis-native-factory.provenance.json', 'wasm/basis.provenance.json']],
     },
-    ...physics.map((dimension) => {
-      const name = `wasm/rapier${dimension}d`;
-      return {
-        module: `${packageName}${dimension}d`,
-        wasm: ['pkg/rapier.wasm', `${name}.wasm`] as const,
-        evidence: [
-          ['pkg/provenance.json', `${name}.provenance.json`],
-          ['pkg/LICENSE', `${name}.LICENSE`],
-        ] as const,
-      };
-    }),
+    ...physicsWasm,
   ] as const;
 }
 
@@ -55,20 +62,19 @@ export function nativeGameSource(
   return `import { activateExecutionRoot, gameHostPlugin } from '@forgeax/engine/app';
 import { AssetRegistry } from '@forgeax/engine/assets-runtime';
 import { scenePlugin } from '@forgeax/engine/scene';
-import { skinningPlugin } from '@forgeax/engine/skinning';
+import { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 import { renderComponentsPlugin } from '@forgeax/engine/render';
 import { animationPlugin } from '@forgeax/engine/animation';
-import { statePlugin } from '@forgeax/engine/state';
 import { root as engineRoot } from 'virtual:forgeax/plugin-programs/engine';
 import { createPrograms as frontendPrograms, root as frontendRoot } from 'virtual:forgeax/plugin-programs/frontend';
 import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
 ${target === 'wechat' ? "import { createWechatWasmHost } from '@forgeax/engine/platform-wechat';" : ''}
 import { initBasisTranscoder } from '@forgeax/engine/codec';
 ${physics.map((dimension) => `import { initializeNativeRapier${dimension}D } from '@forgeax/engine/physics-rapier${dimension}d/native';`).join('\n')}
-export async function activate({ app, graphics, ui, canvas, gameProjection, generation, signal, active, wasm, input, saves, files, audio, fullscreen, caseCapture }) {
+export async function activate({ app, graphics, ui, canvas, gameProjection, generation, signal, active, wasm, input, virtualControls, saves, files, audio, fullscreen, caseCapture }) {
   const wasmHost = ${target === 'wechat' ? "name => createWechatWasmHost({ wx, WXWebAssembly }, 'payload/wasm/' + name + '.wasm.br').unwrap()" : 'wasm'};
   await initBasisTranscoder(wasmHost('basis_transcoder'));
-  ${physics.map((dimension) => `const physics${dimension} = await initializeNativeRapier${dimension}D(wasmHost('rapier${dimension}d')); if (physics${dimension}.code) throw physics${dimension};`).join('\n')}
+  ${physics.map((dimension) => (target === 'wechat' ? `const physics${dimension} = await initializeNativeRapier${dimension}D(wasmHost('rapier${dimension}d')); if (physics${dimension}.code) throw physics${dimension};` : `const physics${dimension} = await initializeNativeRapier${dimension}D(); if (physics${dimension}.code) throw physics${dimension};`)).join('\n')}
   const lifetime = new AbortController(), abort = () => lifetime.abort();
   signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort();
   const fibers = [], channel = new MessageChannel(), assets = graphics.assets;
@@ -81,7 +87,7 @@ export async function activate({ app, graphics, ui, canvas, gameProjection, gene
     if (failures.length) throw new AggregateError(failures, ${JSON.stringify(`${target} game cleanup failed`)});
   };
   try {
-    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), statePlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}), ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: options => app.execution.inspectRenderer(options) } : {}), setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed) })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
+    for (const plugin of [renderComponentsPlugin(), scenePlugin(), skinningPlugin(), animationPlugin(), gameHostPlugin({ app, assets, canvas, drawingBufferSize: () => ({ width: canvas.width, height: canvas.height }), renderer: app.renderer, port: channel.port1, uiRoot: ui.document.querySelector('#game-ui'), gameProjection, startupTimeoutMs: ${startupTimeout}, ...(saves === undefined ? {} : { saves }), ...(files === undefined ? {} : { files }), ...(audio === undefined ? {} : { audio }), ...(fullscreen === undefined ? {} : { fullscreen }), ...(caseCapture === undefined ? {} : { caseCapture }), controlMode: ${target === 'wechat' ? "{ read: () => 'touch', subscribe: () => () => {} }" : 'input.controlMode'}, ...(typeof app.execution?.readGiDiagnostics === 'function' ? { readGiDiagnostics: () => app.execution.readGiDiagnostics() } : {}), ...(typeof app.execution?.inspectRenderer === 'function' ? { inspectRenderer: options => app.execution.inspectRenderer(options) } : {}), setPointerLockAllowed: allowed => input?.setPointerLockAllowed?.(allowed), virtualControls })]) { const fiber = app.pluginContext.plugin(plugin); fibers.push(fiber); await fiber.await(); }
     if (engineRoot !== null) fibers.push((await activateExecutionRoot(app.pluginContext, { guid: engineRoot }, { signal: lifetime.signal, timeoutMs: ${startupTimeout} })).fiber);
     if (frontendRoot !== null && active()) {
       const frontend = app.pluginContext.isolate('assets').isolate('gameHost').isolate('pluginPrograms');
@@ -139,9 +145,7 @@ export function nativeHostSource(
       ? platform.rhiDebug
         ? "renderBackend: 'webgl2', gpuDeviceObserver: recording.observer,"
         : "renderBackend: 'webgl2',"
-      : desktop
-        ? ''
-        : 'kernel, outputFormat,';
+      : 'kernel, outputFormat,';
   const readShaderManifest = native
     ? `async url => {
       const response = await fetcher(url);
@@ -149,7 +153,7 @@ export function nativeHostSource(
       return value(await decodeDocumentText(new Uint8Array(await response.arrayBuffer())));
     }`
     : 'async url => (await fetcher(url)).text()';
-  const inputPlugins = 'inputBackendPlugin(input), inputPlugin()';
+  const inputPlugins = 'inputBackendPlugin(gameInput), inputPlugin()';
   const audioPlugins = desktop
     ? 'webAudioPlugin(audio, plan.settings.audio)'
     : 'audioBackendPlugin(audio)';
@@ -168,11 +172,11 @@ import { World } from '@forgeax/engine/ecs';
 import { PHYSICS_STARTUP_OPTIONS } from '@forgeax/engine/physics';
 import { animationPlugin } from '@forgeax/engine/animation';
 import { err, ok } from '@forgeax/engine/types';
-import { inputBackendPlugin } from '@forgeax/engine/input';
+import { inputBackendPlugin, makeCompositeBackend } from '@forgeax/engine/input';
 import { createCatalogSource } from '@forgeax/engine/assets-runtime';
 import { createBlitzUi, gpuShaders } from '@forgeax/engine/ui-blitz';
 import { createKernelCompatRenderer } from '@forgeax/engine/runtime';
-import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
+${options.water === true ? "import { kernelWater } from '@forgeax/engine/water/render';\n" : ''}import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { createPrograms as enginePrograms } from 'virtual:forgeax/plugin-programs/engine';
 import { runtimeBinding } from 'virtual:forgeax/pack-runtime';
 import { authored, imports, programHost } from './${platform.target}-programs.ts';
@@ -191,6 +195,7 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
     outputColorSpace: configured.outputColorSpace,
     featureTextureReadbackBudgetBytes: configured.featureTextureReadbackBudgetBytes,
     features: [gameVfx.feature, ...gameFeatures.features],
+    ${options.water === true ? 'water: kernelWater,' : ''}
     ${platform.target === 'wechat' && platform.cpuProfile ? 'profiler,' : ''}
     ui: { kind: 'sparse-strips', shaders: gpuShaders, paint: time => ui.paintGpu(time) },
     bundler: {
@@ -198,7 +203,9 @@ const value = result => { if (!result.ok) throw result.error; return result.valu
       readShaderManifest: ${readShaderManifest},
     },
   }));`,
-    world: `const world = new World({ time: configured.time });
+    // On-screen controls merge into the one sample the World scans.
+    world: `const gameInput = makeCompositeBackend(input);
+  const world = new World({ time: configured.time });
   if (plan.settings.simulation?.physics !== undefined)
     world.insertResource(PHYSICS_STARTUP_OPTIONS, plan.settings.simulation.physics);`,
     catalog: `const catalog = createCatalogSource({ url: ${packageUrl} + 'pack-index.json', fetch: fetcher });`,

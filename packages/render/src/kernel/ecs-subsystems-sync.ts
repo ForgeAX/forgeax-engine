@@ -7,6 +7,7 @@
 //   - Shadow-Map PCSS state tracking (`DirectionalLight.shadowFilter` pcssMedium / pcssHigh)
 
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   classifyOitTransparentDraw,
   type KernelAssetApi,
@@ -38,14 +39,12 @@ import {
   type WaterAdvancedKernelFeatureHandle,
   type WaterAdvancedKernelFeatureOptions,
 } from '@forgeax/engine-render-kernel';
-import { RhiError } from '@forgeax/engine-rhi';
 import {
   GlobalTransform,
   Transform,
   WaterBodyInstance,
   WaterZoneInstance,
 } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import type {
   AssetHandle,
   MaterialAsset,
@@ -53,6 +52,7 @@ import type {
   WaterBodyAsset,
   WaterZoneAsset,
 } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import {
   ANTIALIAS_MSAA,
   ANTIALIAS_MSAA_FXAA,
@@ -529,7 +529,15 @@ function subsurfaceRadiusByte(radius: number): number {
   return Math.floor(Math.fround(0.5 + Math.fround(255 * Math.fround(Math.fround(radius) / 12))));
 }
 
-function readSubsurfaceMaterialKey(mat: MaterialAsset):
+export interface SubsurfaceProfileEntry {
+  readonly id: number;
+  readonly key: number;
+  readonly radiusPx: number;
+  readonly profileRgb: readonly [number, number, number];
+  readonly strength: number;
+}
+
+export function readSubsurfaceMaterialKey(mat: MaterialAsset):
   | {
       readonly key: number;
       readonly radiusPx: number;
@@ -538,62 +546,79 @@ function readSubsurfaceMaterialKey(mat: MaterialAsset):
     }
   | 'invalid-values'
   | undefined {
-  const raw = mat as unknown as {
-    readonly shadingModel?: string;
-    readonly values?: Record<string, unknown>;
-  };
-  const vals = raw.values;
-  const sssOpacity = typeof vals?.subsurfaceOpacity === 'number' ? vals.subsurfaceOpacity : 0;
+  const vals = (mat as unknown as { readonly values?: Record<string, unknown> }).values;
   const scatterMask = typeof vals?.scatterMask === 'number' ? vals.scatterMask : 0;
   const shape = vals?.profileShapeMm as ArrayLike<number> | undefined;
   if (shape !== undefined) {
-    if (
-      shape.length < 3 ||
-      !Number.isFinite(Number(shape[0])) ||
-      !Number.isFinite(Number(shape[1])) ||
-      !Number.isFinite(Number(shape[2])) ||
-      Number(shape[0]) < 0 ||
-      Number(shape[0]) > 12 ||
-      Number(shape[1]) < 0 ||
-      Number(shape[1]) > 12 ||
-      Number(shape[2]) < 0 ||
-      Number(shape[2]) > 12 ||
-      !Number.isFinite(scatterMask) ||
-      scatterMask < 0 ||
-      scatterMask > 1
-    ) {
+    const r0 = Number(shape[0]);
+    const r1 = Number(shape[1]);
+    const r2 = Number(shape[2]);
+    const validShape =
+      shape.length >= 3 &&
+      Number.isFinite(r0) &&
+      Number.isFinite(r1) &&
+      Number.isFinite(r2) &&
+      r0 >= 0 &&
+      r0 <= 12 &&
+      r1 >= 0 &&
+      r1 <= 12 &&
+      r2 >= 0 &&
+      r2 <= 12;
+    const validMask = Number.isFinite(scatterMask) && scatterMask >= 0 && scatterMask <= 1;
+    if (!validShape || !validMask) {
       return 'invalid-values';
     }
   }
-  const sr = shape !== undefined && shape.length >= 3 ? Number(shape[0]) : 0;
-  const sg = shape !== undefined && shape.length >= 3 ? Number(shape[1]) : 0;
-  const sb = shape !== undefined && shape.length >= 3 ? Number(shape[2]) : 0;
+  if (shape === undefined || shape.length < 3) return undefined;
+  const sr = Number(shape[0]);
+  const sg = Number(shape[1]);
+  const sb = Number(shape[2]);
   const maxShape = Math.max(sr, sg, sb);
   const key =
-    shape !== undefined && maxShape > 0
+    maxShape > 0
       ? subsurfaceRadiusByte(sr) |
         (subsurfaceRadiusByte(sg) << 8) |
         (subsurfaceRadiusByte(sb) << 16)
       : 0;
-  const hasProfile = scatterMask > 0.1 && key !== 0;
-  const hasLegacy = shape === undefined && (raw.shadingModel === 'subsurface' || sssOpacity > 0.01);
-  if (!hasProfile && !hasLegacy) {
+  if (!(scatterMask > 0.1 && key !== 0)) {
     return undefined;
   }
-  const effectiveKey =
-    key !== 0
-      ? key
-      : subsurfaceRadiusByte(4.0) |
-        (subsurfaceRadiusByte(1.8) << 8) |
-        (subsurfaceRadiusByte(1.0) << 16);
-  const radiusPx = maxShape > 0 ? Math.min(12, Math.max(1, maxShape * 1.5)) : 4.0;
-  const profileRgb: readonly [number, number, number] =
-    maxShape > 0 ? [sr / maxShape, sg / maxShape, sb / maxShape] : [1.0, 0.45, 0.25];
-  const strength = Math.min(
-    1,
-    Math.max(0.15, scatterMask > 0.1 ? scatterMask : sssOpacity || 0.45),
-  );
-  return { key: effectiveKey, radiusPx, profileRgb, strength };
+  const radiusPx = Math.min(12, Math.max(1, maxShape * 1.5));
+  const profileRgb: readonly [number, number, number] = [
+    sr / maxShape,
+    sg / maxShape,
+    sb / maxShape,
+  ];
+  const strength = Math.min(1, Math.max(0.15, scatterMask));
+  return { key, radiusPx, profileRgb, strength };
+}
+
+export function extractWorldSubsurfaceProfiles(world: World): readonly SubsurfaceProfileEntry[] {
+  const registry = getWorldRegistry(world);
+  if (registry === undefined) return [];
+  const q = world.query({ read: [MeshRenderer], optional: [Visibility] });
+  if (!q.ok) return [];
+  const entries: SubsurfaceProfileEntry[] = [];
+  const byKey = new Set<number>();
+  q.value.forEach((row) => {
+    if (row.get(Visibility)?.state === VisibilityStateValue.hidden) return;
+    const mats = row.get(MeshRenderer).materials;
+    for (let i = 0; i < mats.length; i++) {
+      const h = mats[i];
+      if (h === undefined || Number(h) <= 0) continue;
+      const mat = readAsset<MaterialAsset>(registry, h as unknown as AssetHandle);
+      if (mat === undefined) continue;
+      const parsed = readSubsurfaceMaterialKey(mat);
+      if (parsed === undefined || parsed === 'invalid-values') continue;
+      if (!byKey.has(parsed.key)) {
+        byKey.add(parsed.key);
+        if (entries.length < 16) {
+          entries.push({ id: entries.length + 1, ...parsed });
+        }
+      }
+    }
+  });
+  return entries;
 }
 
 type WaterBodyWaves = NonNullable<ReturnType<NonNullable<SubsystemsHostAdapter['waterBodyWaves']>>>;
@@ -744,19 +769,33 @@ export class EcsSubsystemsSync {
   private msaaSampleCount: 1 | 4 = 1;
 
   private readonly matScratch = new Float32Array(16);
-  private readonly frameMaterialCache = new Map<number, MaterialAsset | undefined>();
+  /**
+   * Materials read by this sync, kept across frames while their asset revision holds: reading a
+   * MaterialAsset copies it, so a frame reads only materials that changed or newly came into use.
+   * Entries a frame did not read are dropped at its end.
+   */
+  private readonly materialReads = new Map<
+    number,
+    { revision: number | undefined; value: MaterialAsset | undefined; frame: number }
+  >();
+  private materialFrame = 0;
 
   private readFrameMaterial(
     registry: AssetRegistryLike,
     handle: AssetHandle,
   ): MaterialAsset | undefined {
     const key = Number(handle);
-    if (this.frameMaterialCache.has(key)) {
-      return this.frameMaterialCache.get(key);
+    const cached = this.materialReads.get(key);
+    if (cached?.frame === this.materialFrame) return cached.value;
+    const current = registry.revision?.(handle);
+    const revision = current?.ok === true ? current.value : undefined;
+    if (cached !== undefined && revision !== undefined && cached.revision === revision) {
+      cached.frame = this.materialFrame;
+      return cached.value;
     }
-    const mat = readAsset<MaterialAsset>(registry, handle);
-    this.frameMaterialCache.set(key, mat);
-    return mat;
+    const value = readAsset<MaterialAsset>(registry, handle);
+    this.materialReads.set(key, { revision, value, frame: this.materialFrame });
+    return value;
   }
 
   /**
@@ -769,7 +808,7 @@ export class EcsSubsystemsSync {
     host: SubsystemsHostAdapter,
     ctx: SubsystemsFrameContext,
   ): KernelStandardCameraInput {
-    this.frameMaterialCache.clear();
+    this.materialFrame++;
     try {
       const registry = getWorldRegistry(world);
       const sun = extractPrimarySun(world);
@@ -793,7 +832,8 @@ export class EcsSubsystemsSync {
           : ctx.camera;
       return this.syncStereo(world, assets, host, { ...ctx, camera: camWithMsaa });
     } finally {
-      this.frameMaterialCache.clear();
+      for (const [key, read] of this.materialReads)
+        if (read.frame !== this.materialFrame) this.materialReads.delete(key);
     }
   }
 

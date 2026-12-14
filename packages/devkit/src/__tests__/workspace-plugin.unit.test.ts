@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { EngineWorkspaceError, type EngineWorkspaceProvider } from '@forgeax/engine-app';
-import { createBackendHost } from '@forgeax/engine-host/backend';
+import { EngineWorkspaceError, type EngineWorkspaceProvider } from '@forgeax/engine-app/workspace';
+import { createBackendHost } from '@forgeax/engine-devkit/host/backend';
 import { describe, expect, it, vi } from 'vitest';
 import { createWorkspaceSelection } from '../backend-lifetime.js';
 import { createOperationHistoryStore } from '../operation-history.js';
@@ -11,7 +11,7 @@ import { devKitWorkspacePlugin } from '../workspace-plugin.js';
 
 const opened = (
   root: string,
-  target?: import('@forgeax/engine-app').EngineWorkspaceTarget,
+  target?: import('@forgeax/engine-app/workspace').EngineWorkspaceTarget,
   handle?: unknown,
 ) => {
   const sessionId = target?.sessionId ?? `session:${root}`;

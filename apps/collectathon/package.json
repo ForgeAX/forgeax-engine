@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
-  "description": "3D third-person collectathon showcase game \u2014 11 forgeax engine capabilities combined in a single level",
+  "description": "3D third-person collectathon showcase game — 11 forgeax engine capabilities combined in a single level",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
@@ -50,12 +50,8 @@
     "@forgeax/engine-physics": "workspace:*",
     "@forgeax/engine-physics-rapier3d": "workspace:*",
     "@forgeax/engine-audio": "workspace:*",
-    "@forgeax/engine-audio-webaudio": "workspace:*",
-    "@forgeax/engine-state": "workspace:*",
     "@forgeax/engine-font": "workspace:*",
-    "@forgeax/engine-debug-draw": "workspace:*",
     "@forgeax/engine-animation": "workspace:*",
-    "@forgeax/engine-skinning": "workspace:*",
     "@forgeax/engine-scene": "workspace:*",
     "@forgeax/engine-render": "workspace:*"
   },
@@ -71,6 +67,6 @@
     "@types/node": "^25.8.0",
     "@webgpu/types": "^0.1.74",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*"
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

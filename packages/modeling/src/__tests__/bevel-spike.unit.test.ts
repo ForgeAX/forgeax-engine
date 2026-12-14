@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { booleanSetOutcomes, runSpikeVariant, spikeReport, spikeVariants } from './bevel-spike';
 
-const REPORT = new URL('../../reports/bevel-spike.json', import.meta.url);
+const REPORT = new URL('../../baselines/bevel-spike.json', import.meta.url);
 
 describe('bevel spike set (design 16)', () => {
   it('replaces every selected edge in at least 95% of the parametric hard-surface variants', {

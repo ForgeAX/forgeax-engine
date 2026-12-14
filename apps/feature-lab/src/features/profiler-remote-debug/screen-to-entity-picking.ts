@@ -1,4 +1,4 @@
-import { PickError, pick } from '@forgeax/engine/picking';
+import { PickError, pick } from '@forgeax/engine/runtime/picking';
 import { defineFeature } from '../../lab/feature';
 import { makePickScene, VIEWPORT, worldFingerprint } from './_shared/pick-scene';
 

@@ -42,7 +42,7 @@ test('core family admission keeps native paths mandatory and does not replace fu
   const root = tmpExtraction(
     {
       'packages/fixture/dist': null,
-      'packages/wgpu-wasm/pkg': null,
+      'packages/render-wasm/pkg': null,
     },
     (contract) => {
       contract.artifactClasses['engine-dist'].transferArtifact = 'core-build';
@@ -87,7 +87,7 @@ function tmpExtraction(files, mutateContract = () => {}) {
     extractionRoot: '.',
     artifactClasses: {
       'engine-dist': { fileClasses: ['packages/*/dist'] },
-      'wasm-runtime': { fileClasses: ['packages/wgpu-wasm/pkg'] },
+      'wasm-runtime': { fileClasses: ['packages/render-wasm/pkg'] },
       'wasm-fbx': { fileClasses: ['packages/fbx/pkg'] },
       'wasm-codec': { fileClasses: ['packages/codec/pkg'] },
       'app-dist': {
@@ -140,11 +140,11 @@ test('shared Browser source recovery needs no app Pack before its own executable
   const root = tmpExtraction(
     {
       'packages/runtime/dist/index.mjs': 'export {}',
-      'packages/preview/assets/canonical-kit/present': 'source kit',
+      'packages/devkit/assets/canonical-kit/present': 'source kit',
       'packages/ui-blitz/pkg/ui_blitz_bg.wasm': 'UI payload',
       'packages/physics-rapier2d/pkg/rapier.wasm': '2D payload',
       'packages/physics-rapier3d/pkg/rapier.mjs': 'WASM payload',
-      'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+      'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
       'shared-app-inputs/shaders/manifest.json': '{}',
       'apps/hello/multithreaded-execution/dist/shaders/manifest.json': '{}',
     },
@@ -178,8 +178,8 @@ test('t3: consumer with all declared paths present exits 0', async () => {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
     'packages/runtime/dist/index.d.ts': 'export {}',
-    'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
-    'packages/wgpu-wasm/pkg/wgpu_wasm.js': 'export {}',
+    'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
+    'packages/render-wasm/pkg/render_wasm.js': 'export {}',
     'apps/hello-triangle/dist/shaders/manifest.json': '{}',
   });
   try {
@@ -204,7 +204,7 @@ test('t3: consumer with all declared paths present exits 0', async () => {
 test('t3: consumer missing a required path exits non-zero with structured error', async () => {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
-    // 'packages/wgpu-wasm/pkg/...' is MISSING
+    // 'packages/render-wasm/pkg/...' is MISSING
   });
   try {
     const r = runVerifier([
@@ -276,11 +276,11 @@ test('t3: consumer with no files produces error if required classes exist', asyn
 test('t3: consumer with only engine-dist but needs wasm-runtime fails', async () => {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
-    'packages/preview/assets/canonical-kit/example.json': '{}',
+    'packages/devkit/assets/canonical-kit/example.json': '{}',
     'packages/ui-blitz/pkg/ui_blitz_bg.wasm': 'UI payload',
     'packages/physics-rapier2d/pkg/rapier.wasm': '2D payload',
     'packages/physics-rapier3d/pkg/rapier.mjs': 'WASM payload',
-    // missing packages/wgpu-wasm/pkg
+    // missing packages/render-wasm/pkg
   });
   try {
     const r = runVerifier(['--consumer', 'vitest-dawn', '--root', root]);
@@ -300,7 +300,7 @@ test('t3: consumer with only engine-dist but needs wasm-runtime fails', async ()
 test('t8: primary-pnpm with all declared classes present exits 0', async () => {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
-    'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+    'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
     'apps/hello-triangle/dist/shaders/manifest.json': '{}',
   });
   try {
@@ -326,7 +326,7 @@ test('t8: app artifact globs match nested body and Pack sidecars', async () => {
   const root = tmpExtraction(
     {
       'packages/runtime/dist/index.mjs': 'export {}',
-      'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+      'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
       'apps/learn-render/6.pbr/2.ibl-irradiance/dist/shaders/manifest.json': '{}',
       [`${appDistRoot}/pack-index.json`]: '[]',
       [`${appAssetRoot}/${guid}-body.bin`]: 'body',
@@ -360,7 +360,7 @@ test('t8: app artifact globs match nested body and Pack sidecars', async () => {
 test('t8: vitest-dawn with engine-dist + wasm-runtime only exits 0', async () => {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
-    'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+    'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
   });
   try {
     const r = runVerifier([
@@ -392,7 +392,7 @@ test('t8: publish-fbx-wasm-release with only wasm-fbx exits 0', async () => {
 test('t8: primary-pnpm missing app-dist fails with structured error', async () => {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
-    'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+    'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
     // missing apps/**/dist/shaders/manifest.json
   });
   try {
@@ -416,7 +416,7 @@ test('t8: primary-pnpm missing app-dist fails with structured error', async () =
 test('t8: consumer with extra undeclared class still passes (contract only enforces minimum)', async () => {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
-    'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+    'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
     'packages/fbx/pkg/fbx-wasm.wasm': 'extra',
     'packages/codec/pkg/encode/basis_encoder.wasm': 'extra',
     'apps/hello-triangle/dist/shaders/manifest.json': 'extra',
@@ -438,7 +438,7 @@ test('t8: consumer with extra undeclared class still passes (contract only enfor
 
 test('t8: vitest-dawn missing engine-dist fails with structured error', async () => {
   const root = tmpExtraction({
-    'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+    'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
     // missing packages/*/dist
   });
   try {
@@ -456,7 +456,7 @@ test('t8: vitest-dawn missing engine-dist fails with structured error', async ()
 test('t12a: core shard input requires all four core artifact classes', async () => {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
-    'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+    'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
     'packages/fbx/pkg/fbx-wasm.wasm': 'binary',
     'packages/codec/pkg/basis_transcoder.wasm': 'binary',
   });
@@ -499,7 +499,7 @@ test('t12a: core shard input requires all four core artifact classes', async () 
 function sharedInputFixture(mutate = () => {}) {
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
-    'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+    'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
     'packages/fbx/pkg/fbx-wasm.wasm': 'binary',
     'packages/codec/pkg/basis_transcoder.wasm': 'binary',
     'shared-app-inputs/assets/catalog.json': '{}',
@@ -815,10 +815,10 @@ test('real core admission rejects missing native and browser outputs even when p
   const root = tmpExtraction({
     'packages/runtime/dist/index.mjs': 'export {}',
     'packages/render-kernel/dist/index.mjs': 'RenderKernel JavaScript',
-    'packages/preview/assets/canonical-kit/present': 'source kit',
+    'packages/devkit/assets/canonical-kit/present': 'source kit',
     'packages/ui-blitz/pkg/ui_blitz_bg.wasm': 'UI payload',
     'packages/physics-rapier2d/pkg/rapier.wasm': '2D payload',
-    'packages/wgpu-wasm/pkg/wgpu_wasm_bg.wasm': 'binary',
+    'packages/render-wasm/pkg/render_wasm_bg.wasm': 'binary',
   });
   const args = [
     '--consumer',
@@ -838,10 +838,10 @@ test('real core admission rejects missing native and browser outputs even when p
     writeFileSync(join(root, 'packages/physics-rapier3d/pkg/rapier.mjs'), 'WASM payload');
     const present = runVerifier(args);
     assert.equal(present.exitCode, 0, present.stdout || present.stderr);
-    rmSync(join(root, 'packages/preview/assets/canonical-kit'), { recursive: true });
+    rmSync(join(root, 'packages/devkit/assets/canonical-kit'), { recursive: true });
     const missingKit = runVerifier(args);
     assert.notEqual(missingKit.exitCode, 0);
-    assert.match(JSON.parse(missingKit.stdout).expected, /preview\/assets\/canonical-kit/);
+    assert.match(JSON.parse(missingKit.stdout).expected, /devkit\/assets\/canonical-kit/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

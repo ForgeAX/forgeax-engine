@@ -1,14 +1,14 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import {
-  attachRecorder,
+  attachGpuDeviceRecorder,
   buildFrameModel,
   decodeTape,
   type FrameModel,
   openReplay,
-  replayDeviceRequest,
+  type RecorderAttachment,
+  requestReplayBackend,
   summarizeFrame,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { propagateTransforms } from '@forgeax/engine-scene';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { expect, it } from 'vitest';
@@ -66,15 +66,10 @@ async function save(name: string, data: unknown) {
 it('captures actual Blitz GPU UI draws and replays dynamic and retained composition on fresh devices', {
   timeout: 180_000,
 }, async () => {
-  const recorder = attachRecorder(webgpu).unwrap();
   const surface = offscreenCanvas(size);
   const context = surface.canvas.getContext();
-  const configure = context.configure;
+  let attachedRecorder: RecorderAttachment | undefined;
   let native: GPUDevice | undefined;
-  context.configure = (options: GPUCanvasConfiguration) => {
-    native = options.device;
-    configure(options);
-  };
   const canvas = { ...surface.canvas, getContext: () => context };
   let restorePipelines = () => {};
   const errors: unknown[] = [];
@@ -90,7 +85,16 @@ it('captures actual Blitz GPU UI draws and replays dynamic and retained composit
     await constructRuntimeRendererHost(
       canvas,
       {
-        rhi: recorder.backend.rhi,
+        gpuDeviceObserver: {
+          async deviceCreated(createdDevice: GPUDevice) {
+            native = createdDevice;
+            attachedRecorder = (
+              await attachGpuDeviceRecorder(createdDevice, {
+                surface: context as unknown as GPUCanvasContext,
+              })
+            ).unwrap();
+          },
+        },
         ui: {
           kind: 'sparse-strips',
           shaders: gpuShaders,
@@ -105,6 +109,7 @@ it('captures actual Blitz GPU UI draws and replays dynamic and retained composit
     ),
   );
   value(await host.initialization);
+  const recorder = required(attachedRecorder);
   const renderer = host.renderer;
   const device = required(native);
   const createPipeline = device.createRenderPipelineAsync;
@@ -192,26 +197,9 @@ it('captures actual Blitz GPU UI draws and replays dynamic and retained composit
             .initialData.length,
         ).toBeGreaterThan(0);
       }
-      const nativeAdapter = required(await navigator.gpu.requestAdapter());
-      const adapter = (
-        await webgpu.requestAdapterFrom({
-          requestAdapter: async () => ({
-            features: nativeAdapter.features,
-            limits: nativeAdapter.limits,
-            async requestDevice(descriptor) {
-              const device = await nativeAdapter.requestDevice(descriptor);
-              replayDevices.push(device);
-              return device;
-            },
-          }),
-        })
-      ).unwrap();
-      const device = (
-        await adapter.requestDevice(replayDeviceRequest(tape, adapter.features, adapter.limits))
-      ).unwrap();
-      const replay = (
-        await openReplay(tape, { device, createShaderModule: webgpu.createShaderModule })
-      ).unwrap();
+      const replayBackend = (await requestReplayBackend(tape, navigator.gpu)).unwrap();
+      replayDevices.push(replayBackend.gpuDevice);
+      const replay = (await openReplay(tape, replayBackend)).unwrap();
       try {
         const inspected = [];
         for (const work of uiWorks) {

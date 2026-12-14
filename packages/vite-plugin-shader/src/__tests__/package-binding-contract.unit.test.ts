@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { loadPackageMaterialShaderEntries } from '../engine-inputs/load-engine-shader-entries';
 
 it('loads the VFX owner declarations for depth, View-only and Standard programs', async () => {
-  const entries = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx-render');
+  const entries = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx');
   for (const [name, bindings, sceneDepth] of [
     ['billboard', 'view-and-scene-depth', 'before-pass'],
     ['billboard-inputs', 'view-and-scene-depth', 'before-pass'],

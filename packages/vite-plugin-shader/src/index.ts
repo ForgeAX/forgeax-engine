@@ -236,7 +236,7 @@ export async function buildEngineShaderTemplateManifest(
   } = {},
 ): Promise<ShaderTemplateManifest> {
   const engine = await loadEngineShaderEntries();
-  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx-render');
+  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx');
   const roles = new Map<EngineShaderFile, ShaderBuiltinRole>([
     [engine.defaultStandardPbr, 'pbr'],
     [engine.defaultStandardPbrSkin, 'pbrSkin'],
@@ -705,7 +705,7 @@ async function buildEngineShaderManifestUncached(
         );
   const pointShadows = options.pointShadows === true;
   const eng = await loadEngineShaderEntries();
-  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx-render');
+  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx');
   const state = {
     entries: new Map<string, ManifestEntryValue>(),
     compiledEngine: createCompiledEnginePublication(),
@@ -2809,9 +2809,7 @@ export function forgeaxShader(options: ForgeAXShaderOptions = {}): ForgeAXShader
       if (sharedManifest !== undefined || usablePackagedEngineInputs !== null) return;
       if (loadedEngineShaderState) return;
       if (eng === null) throw new Error('engine shader source inputs are unavailable');
-      const packageMaterialShaders = await loadPackageMaterialShaderEntries(
-        '@forgeax/engine-vfx-render',
-      );
+      const packageMaterialShaders = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx');
       await visitViteEngineShaders(
         eng,
         packageMaterialShaders,

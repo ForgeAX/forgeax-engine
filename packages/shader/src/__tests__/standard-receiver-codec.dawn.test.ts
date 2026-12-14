@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 
 it('receiver X12/Y11 codec preserves all terrain layers, DFG modes and receiver channels', async () => {
   const adapter = await navigator.gpu.requestAdapter();

@@ -2,28 +2,24 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { createToolPreviewRecipe, toolPreviewSubjectDrawn } from '@forgeax/engine-app';
 import {
-  Context,
-  createContextCapabilityResolver,
-  createToolApiPlugin,
-  startNativePlugin,
-} from '@forgeax/engine-plugin';
-import {
-  bindPreviewHost,
   createPreviewHost,
   type PreviewHostMechanisms,
   type PreviewRenderRuntime,
+  previewHostCapability,
   RESOURCE_PREVIEW_DEFAULT_SIZE,
-} from '@forgeax/engine-preview';
-import type {
-  ArtifactRef,
-  JsonValue,
-  SnapshotRef,
-  ToolApi,
-  ToolContribution,
-  ToolRunOptions,
-  ToolTerminal,
+} from '@forgeax/engine-devkit/preview';
+import {
+  type ArtifactRef,
+  createCapabilityResolver,
+  createToolRuntime,
+  domainFailureError,
+  type JsonValue,
+  type SnapshotRef,
+  type ToolCapability,
+  type ToolContribution,
+  type ToolRunOptions,
+  type ToolTerminal,
 } from '@forgeax/engine-tool-runtime';
-import { domainFailureError } from '@forgeax/engine-tool-runtime';
 import { assetInspectCommand, readProjectCatalog } from '../assets.js';
 import { readProjectFacts } from '../project.js';
 import { beforeDeadline } from '../startup-budget.js';
@@ -131,7 +127,7 @@ function failed(
 }
 
 type NativePreviewOwner = NonNullable<ReturnType<typeof nativePreviewOwner>>;
-type NativePreviewKind = NativePreviewOwner[0];
+type NativePreviewKind = NativePreviewOwner['kind'];
 type NativePreviewResource = NonNullable<PreviewHostResult['resource']>;
 
 /** One native preview run: its operation, subject and the identity its artifacts carry. */
@@ -430,7 +426,7 @@ export async function runNativePreviewTool(
   const operationId = contribution.descriptor.id;
   const owner = nativePreviewOwner(operationId);
   if (owner === undefined) throw new Error(`unsupported native preview operation ${operationId}`);
-  const [kind, plugin] = owner;
+  const { kind, tool: previewTool } = owner;
   const parsed = contribution.descriptor.argsSchema.parse(args);
   if (!parsed.ok)
     return failToolRun(
@@ -504,14 +500,14 @@ export async function runNativePreviewTool(
     return timedOutPreview(previewController, browserPromise, guid, timeoutMs);
   const capture = admittedCapture(browserRace.value);
   if (capture === undefined) return browserBootstrapFailure(browserRace.value.value);
-  return executeNativePreview(run, capture, plugin, args, options);
+  return executeNativePreview(run, capture, previewTool, args, options);
 }
 
 /** Run the selected native preview executor over the captured resource and publish its report. */
 async function executeNativePreview(
   run: NativePreviewRun,
   capture: NativePreviewCapture,
-  plugin: NativePreviewOwner[1],
+  previewTool: NativePreviewOwner['tool'],
   args: unknown,
   options: ToolRunOptions,
 ): Promise<ToolTerminal<unknown>> {
@@ -533,58 +529,31 @@ async function executeNativePreview(
       },
       await publishFailureEvidence(run, capture),
     );
-  const ctx = new Context();
-  try {
-    await ctx.plugin(createToolApiPlugin());
-    const api = ctx.get('toolApi', false) as ToolApi | undefined;
-    if (api === undefined) throw new Error('native preview owner did not install ToolApi');
-    const host = createPreviewHost({
-      runId: `${run.operationId}:native`,
-      snapshot: run.snapshot,
-      projectRoot: run.projectRoot,
-      backend: 'webgpu',
-      signal: options.signal ?? new AbortController().signal,
-      subject: previewSubject(run.guid, capture.asset, capture.resource),
-      renderer: previewRendererFacts(run.kind, browser, capture.resource),
-      artifacts: browser.artifacts,
-    });
-    const installed = await startNativePlugin(ctx, bindPreviewHost(plugin, host));
-    if (!installed.ok) throw installed.error;
-    const provider = api
-      .list()
-      .find(
-        (record) =>
-          record.descriptor.id === run.operationId &&
-          record.callable &&
-          record.providerState === 'active',
-      );
-    if (provider === undefined)
-      return failed(
-        {
-          code: 'tool-preview-provider-unavailable',
-          expected: `the native preview provider for ${run.operationId} to activate`,
-          hint: 'Inspect the preview plugin Fiber and retry after it reports Callable.',
-        },
-        await publishFailureEvidence(run, capture),
-      );
-    const terminal = await api.run(run.operationId, args, {
-      ...options,
-      snapshot: run.snapshot,
-      providerId: provider.owner.providerId,
-      sourceId: provider.owner.sourceId,
-      capabilityResolver: createContextCapabilityResolver(ctx),
-    }).terminal;
-    if (terminal.outcome !== 'succeeded') {
-      const evidence = await publishFailureEvidence(run, capture);
-      return {
-        ...terminal,
-        artifacts: evidence.length === 0 ? terminal.artifacts : evidence,
-      };
-    }
-    return await publishSucceededPreview(run, capture, terminal);
-  } finally {
-    await ctx.fiber.dispose();
+  const host = createPreviewHost({
+    runId: `${run.operationId}:native`,
+    snapshot: run.snapshot,
+    projectRoot: run.projectRoot,
+    backend: 'webgpu',
+    signal: options.signal ?? new AbortController().signal,
+    subject: previewSubject(run.guid, capture.asset, capture.resource),
+    renderer: previewRendererFacts(run.kind, browser, capture.resource),
+    artifacts: browser.artifacts,
+  });
+  const terminal = await createToolRuntime([previewTool]).run(previewTool, args, {
+    ...options,
+    snapshot: run.snapshot,
+    capabilityResolver: createCapabilityResolver(<T>(capability: ToolCapability<T>) =>
+      capability.id === previewHostCapability.id ? (host as unknown as T) : undefined,
+    ),
+  }).terminal;
+  if (terminal.outcome !== 'succeeded') {
+    const evidence = await publishFailureEvidence(run, capture);
+    return {
+      ...terminal,
+      artifacts: evidence.length === 0 ? terminal.artifacts : evidence,
+    };
   }
+  return publishSucceededPreview(run, capture, terminal);
 }
 
 /** Publish the domain report with every capture artifact atomically, then attach host lane facts. */

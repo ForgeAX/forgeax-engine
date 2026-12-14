@@ -12,7 +12,7 @@ import { processShaderManifestUrl } from '../../../../scripts/lib/shader-manifes
 const FRAMES = Math.max(Number.parseInt(process.env.SMOKE_MIN_FRAMES ?? '60', 10), 60);
 const WIDTH = testQuality.viewport.width;
 const HEIGHT = testQuality.viewport.height;
-const { create, globals } = await import('@forgeax/engine-dawn-node');
+const { create, globals } = await import('upstream-webgpu');
 Object.assign(globalThis, globals);
 if (!globalThis.navigator) Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
 const gpu = create([]);

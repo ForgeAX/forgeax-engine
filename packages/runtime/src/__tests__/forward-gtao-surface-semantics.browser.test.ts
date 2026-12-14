@@ -16,16 +16,16 @@ import type {
   RendererLegacyHostAdapter,
 } from '@forgeax/engine-render/internal/construct-renderer';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   type EncodedTape,
   summarizeFrame,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { reverseZDeviceDepth } from '../../../render/src/__tests__/gtao-reference';
 import { GPU_BUFFER_USAGE_COPY_SRC, GPU_BUFFER_USAGE_STORAGE } from '../../../render/src/gpu-usage';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';

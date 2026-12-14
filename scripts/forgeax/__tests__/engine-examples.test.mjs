@@ -29,14 +29,14 @@ test('checkConsumerSkillCodeBlocks rejects unverified and drifted blocks, accept
   try {
     mkdirSync(join(dir, 'packages/engine/examples'), { recursive: true });
     mkdirSync(join(dir, 'skills/forgeax-engine-sample'), { recursive: true });
-    mkdirSync(join(dir, 'skills/forgeax-engine-rhi'), { recursive: true });
+    mkdirSync(join(dir, 'skills/forgeax-engine-debug'), { recursive: true });
 
     const exampleSource = 'export const answer = 42;\n';
     writeFileSync(join(dir, 'packages/engine/examples/sample.ts'), exampleSource);
 
     // Contributor-only excluded skill is ignored by the consumer gate.
     writeFileSync(
-      join(dir, 'skills/forgeax-engine-rhi/SKILL.md'),
+      join(dir, 'skills/forgeax-engine-debug/SKILL.md'),
       '# rhi\n\n```ts\nconst internal = true;\n```\n',
     );
 

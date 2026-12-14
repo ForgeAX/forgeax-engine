@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 import { hasPositiveLightRadiance } from './math.js';
 // Route B Fused Forward Screen Pass (#5368): `forward-screen-data` 2x2 `rgba16float` tiled atlas.
 // Pre-opaque pass chain (mutually exclusive with Route A `forward-directional-shadow`):
@@ -186,79 +187,9 @@ export function packForwardScreenComposeParams(
   outU32[7] = 0;
 }
 
-const FULLSCREEN_TRIANGLE_WGSL = /* wgsl */ `
-struct FullscreenOutput {
-  @builtin(position) position : vec4<f32>,
-  @location(0) uv : vec2<f32>,
-};
+const FULLSCREEN_TRIANGLE_WGSL = PIPELINE_WGSL_ASSETS['forward_screen_data/001'];
 
-fn fullscreen_triangle(vertex_index : u32) -> FullscreenOutput {
-  var x : f32 = -1.0;
-  var y : f32 = -1.0;
-  if (vertex_index == 1u) { x = 3.0; }
-  if (vertex_index == 2u) { y = 3.0; }
-  let u : f32 = (x + 1.0) * 0.5;
-  let v : f32 = 1.0 - (y + 1.0) * 0.5;
-  var out : FullscreenOutput;
-  out.position = vec4<f32>(x, y, 0.0, 1.0);
-  out.uv = vec2<f32>(u, v);
-  return out;
-}
-`;
-
-const DEPTH_SURFACE_RECONSTRUCT_WGSL = /* wgsl */ `
-struct ReconstructedDepthSurface {
-  position : vec3<f32>,
-  normal : vec3<f32>,
-};
-
-fn depthSurfaceCameraFacing(worldViewProj : mat4x4<f32>, orthographic : bool) -> vec3<f32> {
-  let perspective = -vec3<f32>(worldViewProj[0].w, worldViewProj[1].w, worldViewProj[2].w);
-  let parallel = vec3<f32>(worldViewProj[0].z, worldViewProj[1].z, worldViewProj[2].z);
-  return normalize(select(perspective, parallel, orthographic));
-}
-
-fn depthSurfacePosition(pixel : vec2<f32>, inverseExtent : vec2<f32>, deviceZ : f32,
-    inverseProjection : mat4x4<f32>) -> vec3<f32> {
-  let ndc = (pixel + 0.5) * inverseExtent * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
-  let p = inverseProjection * vec4<f32>(ndc, deviceZ, 1.0);
-  return p.xyz / p.w;
-}
-
-fn depthSurfaceSlope(source : texture_depth_2d, pixel : vec2<i32>, axis : vec2<i32>,
-    extent : vec2<i32>, center : f32) -> f32 {
-  let previous = pixel - axis;
-  let next = pixel + axis;
-  let previousDepth = textureLoad(source, clamp(previous, vec2<i32>(0), extent - 1), 0);
-  let nextDepth = textureLoad(source, clamp(next, vec2<i32>(0), extent - 1), 0);
-  let previousValid = all(previous >= vec2<i32>(0)) && previousDepth > 0.0;
-  let nextValid = all(next < extent) && nextDepth > 0.0;
-  let d0 = center - previousDepth;
-  let d1 = nextDepth - center;
-  return select(
-    select(0.0, d1, nextValid), d0,
-    previousValid && (!nextValid || abs(d0) <= abs(d1)),
-  );
-}
-
-fn reconstructDepthSurface(source : texture_depth_2d, pixel : vec2<i32>, deviceZ : f32,
-    inverseProjection : mat4x4<f32>, fallbackNormal : vec3<f32>) -> ReconstructedDepthSurface {
-  let extent = vec2<i32>(textureDimensions(source));
-  let inverseExtent = 1.0 / vec2<f32>(extent);
-  let dx = depthSurfaceSlope(source, pixel, vec2<i32>(1, 0), extent, deviceZ);
-  let dy = depthSurfaceSlope(source, pixel, vec2<i32>(0, 1), extent, deviceZ);
-  let centerPixel = vec2<f32>(pixel);
-  let center = depthSurfacePosition(centerPixel, inverseExtent, deviceZ, inverseProjection);
-  let right = depthSurfacePosition(centerPixel + vec2<f32>(1.0, 0.0), inverseExtent,
-    max(deviceZ + dx, 1e-8), inverseProjection);
-  let down = depthSurfacePosition(centerPixel + vec2<f32>(0.0, 1.0), inverseExtent,
-    max(deviceZ + dy, 1e-8), inverseProjection);
-  let normal = cross(down - center, right - center);
-  let length2 = dot(normal, normal);
-  return ReconstructedDepthSurface(center,
-    select(fallbackNormal, normal * inverseSqrt(max(length2, 1e-20)), length2 > 1e-20));
-}
-`;
+const DEPTH_SURFACE_RECONSTRUCT_WGSL = PIPELINE_WGSL_ASSETS['forward_screen_data/002'];
 
 /**
  * Authoritative Route B `forward-contact-shadow` WGSL (`7122a08ab8~1:forward-contact-shadow.wgsl`
@@ -266,261 +197,25 @@ fn reconstructDepthSurface(source : texture_depth_2d, pixel : vec2<i32>, deviceZ
  * Writes `r8unorm` (1 B/px) fusing `capsuleShadow * traceDirectionalContactShadow` with a single
  * depth-surface reconstruction and infinite Reverse-Z safe depth linearizer (`DTL-P0-6`).
  */
-export const WGSL_FORWARD_CONTACT_SHADOW = /* wgsl */ `
-${FULLSCREEN_TRIANGLE_WGSL}
-${DEPTH_SURFACE_RECONSTRUCT_WGSL}
-${CAPSULE_SHADOW_WGSL}
-
-struct ForwardContactView {
-  worldViewProj : mat4x4<f32>,
-  inverseViewProj : mat4x4<f32>,
-  lightDirRayLen : vec4<f32>, // xyz = directional light dir, w = contact ray length
-  temporalProjection : vec4<f32>, // x = near, y = far, z = orthographic, w = unused
-};
-
-@group(0) @binding(0) var<uniform> view : ForwardContactView;
-@group(1) @binding(0) var sceneDepth : texture_depth_2d;
-@group(1) @binding(1) var<uniform> frame : vec4<f32>;
-@group(1) @binding(3) var capsules : texture_2d<f32>;
-@group(1) @binding(4) var capsuleTiles : texture_2d<u32>;
-
-const CONTACT_SHADOW_MAX_STEPS : f32 = 8.0;
-
-fn contactShadowLinearDepth(value : f32, near : f32, far : f32, orthographic : bool) -> f32 {
-  return select(near / max(value + (1.0 - value) * (near / far), 1e-7), far - value * (far - near), orthographic);
-}
-
-struct ContactShadowHit {
-  pixel : vec2<i32>,
-  visibility : f32,
-};
-
-fn traceDirectionalContactShadow(
-  position : vec3<f32>,
-  normal : vec3<f32>,
-  originPixel : vec2<i32>,
-  temporalPhase : f32,
-) -> ContactShadowHit {
-  let miss = ContactShadowHit(vec2<i32>(0), 1.0);
-  let rayLength = view.lightDirRayLen.w;
-  if (rayLength <= 0.0) { return miss; }
-  let toLight = normalize(-view.lightDirRayLen.xyz);
-  if (dot(normal, toLight) <= 0.0) { return miss; }
-  let near = view.temporalProjection.x;
-  let far = view.temporalProjection.y;
-  let orthographic = view.temporalProjection.z > 0.5;
-  let origin = position + normal * (0.001 * abs((view.worldViewProj * vec4<f32>(position, 1.0)).w));
-  let clipStart = view.worldViewProj * vec4<f32>(origin, 1.0);
-  var clipEnd = view.worldViewProj * vec4<f32>(origin + toLight * rayLength, 1.0);
-  let minW = near * 0.5;
-  if (!orthographic && clipEnd.w < minW) {
-    clipEnd = mix(clipStart, clipEnd, (clipStart.w - minW) / max(clipStart.w - clipEnd.w, 1e-6));
-  }
-  let dims = vec2<f32>(textureDimensions(sceneDepth));
-  let screenStart = clipStart.xy / clipStart.w;
-  let screenEnd = clipEnd.xy / clipEnd.w;
-  let pixelSpan = length((screenEnd - screenStart) * dims * 0.5);
-  if (pixelSpan < 1.5) { return miss; }
-  let steps = clamp(ceil(pixelSpan / 4.0), 3.0, CONTACT_SHADOW_MAX_STEPS);
-  let noiseCoord = vec2<f32>(originPixel) + 5.588238 * temporalPhase;
-  let jitter = fract(52.9829189 * fract(dot(noiseCoord, vec2<f32>(0.06711056, 0.00583715))));
-  let startDistance = select(clipStart.w, contactShadowLinearDepth(clipStart.z / clipStart.w, near, far, true), orthographic);
-  let endDistance = select(clipEnd.w, contactShadowLinearDepth(clipEnd.z / clipEnd.w, near, far, true), orthographic);
-  let thickness = max(abs(endDistance - startDistance) / steps * 2.0, rayLength * 0.25) + startDistance * 0.002;
-  for (var i = 0.0; i < steps; i += 1.0) {
-    let t = (i + jitter) / steps;
-    let clip = mix(clipStart, clipEnd, t);
-    let ndc = clip.xyz / clip.w;
-    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-    if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) { break; }
-    let pixel = vec2<i32>(uv * dims);
-    if (all(pixel == originPixel)) { continue; }
-    let sceneDepthValue = textureLoad(sceneDepth, pixel, 0);
-    if (sceneDepthValue <= 0.0) { continue; }
-    let sceneDistance = contactShadowLinearDepth(sceneDepthValue, near, far, orthographic);
-    let rayDistance = select(clip.w, contactShadowLinearDepth(ndc.z, near, far, true), orthographic);
-    let delta = rayDistance - sceneDistance;
-    if (delta > 0.0 && delta < thickness) {
-      return ContactShadowHit(pixel, t * t);
-    }
-  }
-  return miss;
-}
-
-fn capsuleTexel(index : u32) -> vec4<f32> {
-  let width = textureDimensions(capsules).x;
-  return textureLoad(capsules, vec2<i32>(i32(index % width), i32(index / width)), 0);
-}
-
-fn capsuleTileWord(index : u32) -> u32 {
-  let width = textureDimensions(capsuleTiles).x;
-  let texel = index / 4u;
-  return textureLoad(capsuleTiles, vec2<i32>(i32(texel % width), i32(texel / width)), 0)[index % 4u];
-}
-
-fn capsuleShadow(position : vec3<f32>, pixel : vec2<i32>) -> f32 {
-  if (frame.z <= 0.0) { return 1.0; }
-  let tile = vec2<u32>(pixel) / 16u;
-  let header = capsuleTileWord(tile.y * u32(frame.w) + tile.x);
-  let count = min(header & 63u, 32u);
-  let offset = header >> 6u;
-  let toLight = normalize(-view.lightDirRayLen.xyz);
-  var visibility = 1.0;
-  for (var i = 0u; i < count; i++) {
-    let index = capsuleTileWord(offset + i) * 2u;
-    let start = capsuleTexel(index);
-    let end = capsuleTexel(index + 1u);
-    visibility *= capsuleVisibility(position, toLight, start.xyz, start.w, end.xyz, end.w, frame.z);
-    if (visibility <= 0.001) { break; }
-  }
-  return visibility;
-}
-
-@vertex fn vs_main(@builtin(vertex_index) index : u32) -> FullscreenOutput {
-  return fullscreen_triangle(index);
-}
-
-@fragment fn fs_main(input : FullscreenOutput) -> @location(0) vec4<f32> {
-  let pixel = vec2<i32>(input.position.xy);
-  let depth = textureLoad(sceneDepth, pixel, 0);
-  if (depth <= 0.0) { return vec4<f32>(1.0); }
-  if (frame.y > 0.0) {
-    let fallback = depthSurfaceCameraFacing(view.worldViewProj, view.temporalProjection.z > 0.5);
-    let surface = reconstructDepthSurface(sceneDepth, pixel, depth, view.inverseViewProj, fallback);
-    let contact = traceDirectionalContactShadow(surface.position, surface.normal, pixel, frame.x);
-    return vec4<f32>(capsuleShadow(surface.position, pixel) * contact.visibility);
-  }
-  let position = depthSurfacePosition(vec2<f32>(pixel),
-    1.0 / vec2<f32>(textureDimensions(sceneDepth)), depth, view.inverseViewProj);
-  return vec4<f32>(capsuleShadow(position, pixel));
-}
-`;
+export const WGSL_FORWARD_CONTACT_SHADOW = PIPELINE_WGSL_ASSETS['forward_screen_data/003']
+  .replaceAll('__FX_TPL_0__', String(FULLSCREEN_TRIANGLE_WGSL))
+  .replaceAll('__FX_TPL_1__', String(DEPTH_SURFACE_RECONSTRUCT_WGSL))
+  .replaceAll('__FX_TPL_2__', String(CAPSULE_SHADOW_WGSL));
 
 /**
  * Authoritative Route B `forward-screen-compose` WGSL (`7122a08ab8~1:forward-screen-compose.wgsl`).
  * Packs AO, fused contact*capsule shadow, and premultiplied DBuffer decals into a 2x2 `rgba16float` atlas.
  */
-export const WGSL_FORWARD_SCREEN_COMPOSE = /* wgsl */ `
-${FULLSCREEN_TRIANGLE_WGSL}
-
-struct ScreenParameters {
-  size : vec4<u32>,
-  enabled : vec4<u32>,
-};
-
-@group(0) @binding(0) var<uniform> params : ScreenParameters;
-@group(0) @binding(1) var ambientOcclusion : texture_2d<f32>;
-@group(0) @binding(2) var contactVisibility : texture_2d<f32>;
-@group(0) @binding(3) var decalColor : texture_2d<f32>;
-@group(0) @binding(4) var decalNormal : texture_2d<f32>;
-@group(0) @binding(5) var decalRoughness : texture_2d<f32>;
-
-fn bilinear(source : texture_2d<f32>, uv : vec2<f32>) -> vec4<f32> {
-  let dimensions = vec2<i32>(textureDimensions(source));
-  let coordinate = clamp(uv * vec2<f32>(dimensions) - 0.5, vec2<f32>(0.0), vec2<f32>(dimensions - 1));
-  let low = vec2<i32>(floor(coordinate));
-  let high = min(low + 1, dimensions - 1);
-  let weight = fract(coordinate);
-  return mix(
-    mix(textureLoad(source, low, 0), textureLoad(source, vec2<i32>(high.x, low.y), 0), weight.x),
-    mix(textureLoad(source, vec2<i32>(low.x, high.y), 0), textureLoad(source, high, 0), weight.x),
-    weight.y,
-  );
-}
-
-@vertex fn vs_main(@builtin(vertex_index) index : u32) -> FullscreenOutput {
-  return fullscreen_triangle(index);
-}
-
-@fragment fn fs_main(input : FullscreenOutput) -> @location(0) vec4<f32> {
-  let coordinate = vec2<u32>(input.position.xy);
-  let tile = coordinate / params.size.xy;
-  let pixel = coordinate % params.size.xy;
-  let uv = (vec2<f32>(pixel) + 0.5) / vec2<f32>(params.size.xy);
-  let layer = tile.x + tile.y * 2u;
-  if (layer == 0u) {
-    var ao = 1.0;
-    var contact = 1.0;
-    if (params.enabled.x != 0u) { ao = bilinear(ambientOcclusion, uv).r; }
-    if (params.enabled.y != 0u) { contact = textureLoad(contactVisibility, vec2<i32>(pixel), 0).r; }
-    return vec4<f32>(0.0, contact, 0.0, ao);
-  }
-  if (params.enabled.z == 0u) { return vec4<f32>(0.0); }
-  if (layer == 1u) { return textureLoad(decalColor, vec2<i32>(pixel), 0); }
-  if (layer == 2u) { return textureLoad(decalNormal, vec2<i32>(pixel), 0); }
-  return textureLoad(decalRoughness, vec2<i32>(pixel), 0);
-}
-`;
+export const WGSL_FORWARD_SCREEN_COMPOSE = PIPELINE_WGSL_ASSETS[
+  'forward_screen_data/004'
+].replaceAll('__FX_TPL_0__', String(FULLSCREEN_TRIANGLE_WGSL));
 
 /**
  * Authoritative Route B BasePass sampling helpers (`7122a08ab8~1:standard-cluster.wgsl:76-115`)
  * exported for Phase 2 BCD-Core `shared-shaders.ts` integration (`fs_forward_screen`).
  */
-export const WGSL_FORWARD_SCREEN_DATA_BASEPASS_HELPERS = /* wgsl */ `
-fn standardScreenCoordinate(
-  worldPosition : vec3<f32>,
-  worldViewProjection : mat4x4<f32>,
-  screenSize : vec2<u32>,
-  layer : u32,
-) -> vec2<u32> {
-  let clip = worldViewProjection * vec4<f32>(worldPosition, 1.0);
-  let uv = clip.xy / clip.w * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
-  let pixel = vec2<u32>(clamp(uv * vec2<f32>(screenSize), vec2<f32>(0.0), vec2<f32>(screenSize - 1u)));
-  return pixel + vec2<u32>(layer % 2u, layer / 2u) * screenSize;
-}
-
-fn sampleStandardScreenData(
-  worldPosition : vec3<f32>,
-  worldViewProjection : mat4x4<f32>,
-  screenSize : vec2<u32>,
-  layer : u32,
-  data : texture_2d<f32>,
-) -> vec4<f32> {
-  return textureLoad(data, vec2<i32>(standardScreenCoordinate(worldPosition, worldViewProjection, screenSize, layer)), 0);
-}
-
-fn sampleStandardContactShadow(
-  worldPosition : vec3<f32>,
-  worldViewProjection : mat4x4<f32>,
-  screenSize : vec2<u32>,
-  data : texture_2d<f32>,
-) -> f32 {
-  return sampleStandardScreenData(worldPosition, worldViewProjection, screenSize, 0u, data).g;
-}
-
-fn sampleStandardScreenAo(
-  worldPosition : vec3<f32>,
-  worldViewProjection : mat4x4<f32>,
-  screenSize : vec2<u32>,
-  data : texture_2d<f32>,
-) -> f32 {
-  return sampleStandardScreenData(worldPosition, worldViewProjection, screenSize, 0u, data).a;
-}
-
-struct StandardDecalSurface {
-  baseColor : vec3<f32>,
-  normalWS : vec3<f32>,
-  roughness : f32,
-};
-
-fn applyStandardScreenDecals(
-  baseColor : vec3<f32>,
-  normalWS : vec3<f32>,
-  baseRoughness : f32,
-  color : vec4<f32>,
-  normal : vec4<f32>,
-  roughness : vec4<f32>,
-) -> StandardDecalSurface {
-  var finalNormal = normalWS;
-  let normalSum = normal.xyz + normalWS * (1.0 - normal.a);
-  if (dot(normalSum, normalSum) > 0.000001) { finalNormal = normalize(normalSum); }
-  return StandardDecalSurface(
-    color.rgb + baseColor * (1.0 - color.a),
-    finalNormal,
-    roughness.r + baseRoughness * (1.0 - roughness.a),
-  );
-}
-`;
+export const WGSL_FORWARD_SCREEN_DATA_BASEPASS_HELPERS =
+  PIPELINE_WGSL_ASSETS['forward_screen_data/005'];
 
 export interface ForwardScreenDataShaders {
   readonly forwardContact: ShaderProgramId;

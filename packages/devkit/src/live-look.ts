@@ -78,6 +78,8 @@ export interface LookView {
 
 export interface LookResult {
   readonly views: readonly LookView[];
+  /** Reflection probes still without a first capture when the views were taken; absent when none. */
+  readonly pendingReflectionProbes?: number;
 }
 
 /** Live-owner operations a look needs; the owner keeps the bridge and revision checks. */
@@ -89,6 +91,8 @@ export interface LookDriver {
   cameraControl(): Promise<'game' | 'observer'>;
   setCamera(camera: LookCamera): Promise<void>;
   releaseCamera(): Promise<void>;
+  /** Reflection probes the Renderer accepted that have no completed capture yet. */
+  pendingReflectionProbes?(): Promise<number>;
   /** Classify the next presented frame's HDR luminance (`simulation.observation.luminance()`). */
   luminance?(): Promise<LuminanceObservation>;
   /** HDR value and frontmost surface under one pixel of the current view (`simulation.observation.pick()`). */
@@ -256,6 +260,25 @@ async function awaitFreshFrames(driver: LookDriver): Promise<void> {
   }
 }
 
+export const LOOK_REFLECTION_WAIT_MS = 30_000;
+
+/**
+ * A reflection probe spreads its first capture over frames, and until it completes
+ * glossy surfaces reflect the skylight alone. Give those captures a budget of their
+ * own. A probe the Renderer cannot complete would hold every look, so an exhausted
+ * budget returns the number still missing instead of failing.
+ */
+async function awaitReflectionProbes(driver: LookDriver, waitMs: number): Promise<number> {
+  if (driver.pendingReflectionProbes === undefined) return 0;
+  const deadline = Date.now() + waitMs;
+  let pending = await driver.pendingReflectionProbes();
+  while (pending > 0 && Date.now() < deadline) {
+    await awaitFreshFrames(driver);
+    pending = await driver.pendingReflectionProbes();
+  }
+  return pending;
+}
+
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10] as const;
 
 /** Pixel size from the PNG header: the capture is in device pixels, not the CSS viewport. */
@@ -414,10 +437,12 @@ export async function lookAtLive(
   request: LookRequest,
   timeoutMs = 60_000,
   startupWaitMs = LOOK_STARTUP_WAIT_MS,
+  reflectionWaitMs = LOOK_REFLECTION_WAIT_MS,
 ): Promise<LookResult> {
   await assertLookAdmissible(driver, request);
   await mkdir(driver.outputDir, { recursive: true });
   await awaitStartupOverlayGone(driver, startupWaitMs);
+  const pendingReflectionProbes = await awaitReflectionProbes(driver, reflectionWaitMs);
   const deadline = Date.now() + timeoutMs;
   const page = driver.execution.ownerPage;
   // Headed native windows (viewport null) are only captured at their own size.
@@ -449,7 +474,7 @@ export async function lookAtLive(
     if (request.viewports !== undefined)
       await page.setViewportSize(original).catch(() => undefined);
   }
-  return { views };
+  return { views, ...(pendingReflectionProbes === 0 ? {} : { pendingReflectionProbes }) };
 }
 
 async function currentViewport(page: BrowserExecutionTarget['ownerPage']): Promise<LookViewport> {

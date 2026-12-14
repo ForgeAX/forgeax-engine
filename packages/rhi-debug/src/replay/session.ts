@@ -1,13 +1,24 @@
-import type { MappedBuffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { err, ok, type Result, textureCompressionFeature } from '@forgeax/engine-types';
-import { RECORDED_CAPABILITY_KEYS } from '../capabilities';
+import {
+  deriveGpuDeviceCapabilitiesSync,
+  probeGpuTextureUsage,
+  RECORDED_CAPABILITY_KEYS,
+  type RecordedDeviceCapabilities,
+} from '../capabilities';
 import { createRhiDebugError, debugFailure, type RhiDebugError } from '../errors';
 import { buildFrameModel, type WorkEntry, type WorkPipeline } from '../frame-model';
 import { buildTapeIndex } from '../protocol/tape-index';
 import type { BootstrapResource, RhiCallEvent, Tape } from '../protocol/types';
-import type { CreateShaderModuleFn } from '../recorder';
+import {
+  type RecordableGPUCommandEncoder,
+  type RecordableGPUDevice,
+  webgpuRayQueryCaps,
+} from '../ray-query';
 import { computeTextureLayout, projectTextureExtent, type TextureLayout } from '../texel-layout';
 import {
+  type BatchHost,
   type BatchReadRequest,
   type BatchReadResults,
   bindingReadRequest,
@@ -25,7 +36,11 @@ import {
   executeEvent,
   type ReplayExecutionContext,
 } from './execute';
-import { bootstrapBlob } from './execute-support';
+import {
+  bootstrapBlob,
+  compileReplayShaderModule,
+  type ReplayShaderCompiler,
+} from './execute-support';
 import { isCommandClosureEvent, replayThroughWork } from './prefix';
 import {
   type ReadbackSubresource,
@@ -55,18 +70,15 @@ import {
   withSteadyCopyUsage,
 } from './timing-steady';
 
+export type { ReplayShaderCompiler, ReplayShaderCompilerError } from './execute-support';
+
 export interface ReplayBackend {
-  readonly device: RhiDevice;
-  readonly createShaderModule: CreateShaderModuleFn;
+  readonly device: GPUDevice;
+  readonly createShaderModule?: ReplayShaderCompiler | undefined;
 }
 
-/**
- * `pixels` reads the work's first color output, else its depth attachment,
- * else its first writable storage texture. `outputs` reads every output.
- */
 export type InspectField = 'bindings' | 'pipeline' | 'pixels' | 'outputs';
 
-/** One `workOutputs` entry read from the post-work state; failures stay per slot. */
 export interface WorkOutputRead extends Omit<WorkOutput, 'request'> {
   readonly result: Result<ReplayReadbackResult, RhiDebugError>;
 }
@@ -94,48 +106,21 @@ export interface ReplaySession {
     subresource?: ReadbackSubresource,
     signal?: AbortSignal,
   ): Promise<Result<ReplayReadbackResult, RhiDebugError>>;
-  /**
-   * Replay the captured stream through one indexed work item, then read the
-   * resource from that exact post-work state.  Unlike readResource(), this is
-   * not a bootstrap-only read and therefore can inspect compute/storage
-   * outputs produced by the selected work without creating a second tape.
-   */
   readResourceAtWork(
     resourceId: string,
     workIndex: number,
     subresource?: ReadbackSubresource,
     signal?: AbortSignal,
   ): Promise<Result<ReplayReadbackResult, RhiDebugError>>;
-  /**
-   * Read several resources at several works in one call. Reads at the same
-   * work share one replay; ascending works share one forward replay split at
-   * each requested work. A request without `workIndex` reads bootstrap state.
-   * Per-request failures stay in their slot; the outer Result fails only when
-   * the replay itself cannot advance.
-   */
   readAtWorks(
     requests: readonly BatchReadRequest[],
     signal?: AbortSignal,
   ): Promise<Result<BatchReadResults, RhiDebugError>>;
-  /**
-   * Replay the whole frame once with replay-owned timestamps around every pass.
-   * Needs a replay device with `timestamp-query`; times rank passes on the
-   * replay device and do not restate the capture device's frame time.
-   */
   timePasses(signal?: AbortSignal): Promise<Result<FrameTiming, RhiDebugError>>;
-  /**
-   * Replay the frame `warmup + repeat` times and report per-pass and
-   * whole-frame (sum, union, envelope) GPU time over the measured replays,
-   * optionally isolated per pass or with work skipped for a cost estimate.
-   */
   benchmarkPasses(
     options?: ReplayBenchmarkOptions,
     signal?: AbortSignal,
   ): Promise<Result<ReplayBenchmark, RhiDebugError>>;
-  /**
-   * Time this session's tape (the baseline) against `candidate`, another open
-   * session, in alternating chunks; see `compareReplays`.
-   */
   compareWith(
     candidate: ReplaySession,
     options?: ReplayComparisonOptions,
@@ -144,9 +129,36 @@ export interface ReplaySession {
   dispose(): Promise<Result<void, RhiDebugError>>;
 }
 
+function unwrapGpuDevice(device: unknown): RecordableGPUDevice {
+  if (typeof device === 'object' && device !== null && '_nativeGpuDevice' in device) {
+    return (device as { readonly _nativeGpuDevice: RecordableGPUDevice })._nativeGpuDevice;
+  }
+  return device as RecordableGPUDevice;
+}
+
+function resolveReplayBackend(input: ReplayBackend | GPUDevice): {
+  readonly device: RecordableGPUDevice;
+  readonly createShaderModule: ReplayShaderCompiler;
+} {
+  if ('device' in input && typeof input.device === 'object' && input.device !== null) {
+    const compiler = input.createShaderModule;
+    return {
+      device: unwrapGpuDevice(input.device),
+      createShaderModule:
+        compiler === undefined
+          ? compileReplayShaderModule
+          : (dev, desc) => compiler(unwrapGpuDevice(dev), desc),
+    };
+  }
+  return {
+    device: unwrapGpuDevice(input),
+    createShaderModule: compileReplayShaderModule,
+  };
+}
+
 export async function openReplay(
   tape: Tape,
-  backend: ReplayBackend,
+  backendOrDevice: ReplayBackend | GPUDevice,
 ): Promise<Result<ReplaySession, RhiDebugError>> {
   if (tape.header.formatVersion !== 7) {
     return debugFailure('tape-version-unsupported', {
@@ -154,16 +166,16 @@ export async function openReplay(
       expectedVersion: 7,
     });
   }
-  const capabilityFailure = checkCapabilities(tape, backend.device);
+  const backend = resolveReplayBackend(backendOrDevice);
+  const capabilityFailure = await checkCapabilities(tape, backend.device);
   if (capabilityFailure !== undefined) return err(capabilityFailure);
 
   const index = buildTapeIndex(tape);
   const model = buildFrameModel(tape);
   const retained = retainedReplayHandles(tape);
-  const table = new ResourceTable(backend.device, 0);
+  const table = new ResourceTable(0);
   let disposed = false;
   let prepared = false;
-  // Steady replay keeps every bootstrap resource and restores mutable bytes by GPU copy.
   let kept: Set<string> | undefined;
   let steady: SteadySnapshot | undefined;
 
@@ -183,31 +195,31 @@ export async function openReplay(
   };
 
   const leaveSteady = (): Result<void, RhiDebugError> => {
-    if (steady !== undefined) destroySteadySnapshot(backend.device, steady);
+    if (steady !== undefined) destroySteadySnapshot(steady);
     steady = undefined;
     kept = undefined;
     prepared = false;
-    // Drop the copy-usage variants so later reads replay the recorded descriptors.
     return table.reset(retained);
   };
 
   const prepare = async (): Promise<Result<void, RhiDebugError>> => {
     if (prepared) return ok(undefined);
-    for (let index = 0; index < tape.bootstrap.length; index++) {
-      const resource = tape.bootstrap[index];
+    for (let idx = 0; idx < tape.bootstrap.length; idx++) {
+      const resource = tape.bootstrap[idx];
       if (resource === undefined) continue;
-      if ((kept ?? retained).has(resource.handleId) && table.get(resource.handleId) !== undefined)
+      if ((kept ?? retained).has(resource.handleId) && table.get(resource.handleId) !== undefined) {
         continue;
-      const created = await executeBootstrapResource(context, resource, index, kept !== undefined);
+      }
+      const created = await executeBootstrapResource(context, resource, idx, kept !== undefined);
       if (!created.ok) return created;
-      const seeded = await seedBootstrapResource(context, resource, index);
+      const seeded = await seedBootstrapResource(context, resource, idx);
       if (!seeded.ok) return seeded;
     }
     prepared = true;
     return ok(undefined);
   };
 
-  const host: TimingHost = {
+  const host: TimingHost & BatchHost = {
     context,
     index,
     get retained() {
@@ -259,8 +271,9 @@ export async function openReplay(
       if (disposed || signal?.aborted) return positionError(workIndex, index.works.length);
       const work = index.works[workIndex];
       const modelWork = model.works[workIndex];
-      if (work === undefined || modelWork === undefined)
+      if (work === undefined || modelWork === undefined) {
         return positionError(workIndex, index.works.length);
+      }
       const ready = await resetAndPrepare();
       if (!ready.ok) return ready;
       const replayed = await replayThroughWork(context, index, work, retained, signal);
@@ -271,12 +284,14 @@ export async function openReplay(
         : undefined;
       if (attachment !== undefined && !attachment.ok) return attachment;
       const outputReads: WorkOutputRead[] = [];
-      if (fields?.includes('outputs'))
-        for (const { request, ...output } of outputs)
+      if (fields?.includes('outputs')) {
+        for (const { request, ...output } of outputs) {
           outputReads.push({
             ...output,
             result: withWork(await readOutput(context, request), work.workIndex),
           });
+        }
+      }
       return ok({
         workIndex: work.workIndex,
         eventIndex: work.eventIndex,
@@ -299,25 +314,28 @@ export async function openReplay(
     },
     async readResource(resourceId, subresource, signal) {
       if (disposed) return positionError(-1, 0);
-      if (signal?.aborted)
+      if (signal?.aborted) {
         return debugFailure('readback-failed', {
           stage: 'readback',
           cause: 'readback was aborted',
         });
+      }
       const ready = await resetAndPrepare();
       if (!ready.ok) return ready;
       return readOutput(context, { resourceId, ...(subresource ? { subresource } : {}) });
     },
     async readResourceAtWork(resourceId, workIndex, subresource, signal) {
       if (disposed) return positionError(workIndex, index.works.length);
-      if (signal?.aborted)
+      if (signal?.aborted) {
         return debugFailure('readback-failed', {
           stage: 'readback',
           cause: 'readback was aborted',
         });
+      }
       const work = index.works[workIndex];
-      if (work === undefined || model.works[workIndex] === undefined)
+      if (work === undefined || model.works[workIndex] === undefined) {
         return positionError(workIndex, index.works.length);
+      }
       const ready = await resetAndPrepare();
       if (!ready.ok) return ready;
       const replayed = await replayThroughWork(context, index, work, retained, signal);
@@ -345,7 +363,7 @@ export async function openReplay(
     },
     async dispose() {
       if (disposed) return ok(undefined);
-      if (steady !== undefined) destroySteadySnapshot(backend.device, steady);
+      if (steady !== undefined) destroySteadySnapshot(steady);
       steady = undefined;
       const result = table.dispose();
       disposed = true;
@@ -358,16 +376,27 @@ export async function openReplay(
   return ok(session);
 }
 
-function checkCapabilities(tape: Tape, device: RhiDevice): RhiDebugError | undefined {
-  const rayQuery = device.caps.rayQuery;
+const FLOAT_PROBE_SPECS = {
+  rgba16floatRenderable: ['rgba16float', 0x14],
+  rgba32floatRenderable: ['rgba32float', 0x14],
+  rgba16floatStorage: ['rgba16float', 0x0c],
+  rgba32floatStorage: ['rgba32float', 0x0c],
+} as const;
+
+async function checkCapabilities(
+  tape: Tape,
+  device: RecordableGPUDevice,
+): Promise<RhiDebugError | undefined> {
+  const rayQuery = webgpuRayQueryCaps(device);
   if (!rayQuery.supported && usesAccelerationStructures(tape)) {
     return createRhiDebugError('replay-capability-mismatch', {
       stage: 'replay',
       cause: `tape builds acceleration structures; replay device caps.rayQuery is unsupported (${rayQuery.reason})`,
     });
   }
+  const features = (device.features ?? new Set<string>()) as ReadonlySet<string>;
   const missingFeatures = [...requiredReplayDescriptorFeatures(tape)].filter(
-    (feature) => !device.features.has(feature),
+    (feature) => !features.has(feature),
   );
   if (missingFeatures.length > 0) {
     return createRhiDebugError('replay-capability-mismatch', {
@@ -377,14 +406,26 @@ function checkCapabilities(tape: Tape, device: RhiDevice): RhiDebugError | undef
   }
   const recorded = tape.header.rhiCaps;
   const required = requiredReplayCapabilities(tape);
+  const derived: Record<string, unknown> = {
+    ...deriveGpuDeviceCapabilitiesSync(device),
+    ...((device as { readonly __replayCapabilities?: Partial<RecordedDeviceCapabilities> })
+      .__replayCapabilities ?? {}),
+  };
+  const overrides = (
+    device as { readonly __replayCapabilities?: Partial<RecordedDeviceCapabilities> }
+  ).__replayCapabilities;
+  for (const [key, [format, usage]] of Object.entries(FLOAT_PROBE_SPECS)) {
+    if (
+      required.has(key) &&
+      (recorded as Record<string, unknown>)[key] === true &&
+      overrides?.[key as keyof RecordedDeviceCapabilities] === undefined
+    ) {
+      derived[key] = await probeGpuTextureUsage(device, format, usage);
+    }
+  }
   const missing = Object.entries(recorded).filter(([key, value]) => {
-    // A recorder snapshots the device's available capabilities, but replay
-    // only needs to require a capability when the captured workload can use
-    // it. Otherwise a device-wide optional feature (for example ASTC support)
-    // makes an unrelated RGBA tape non-portable.
     if (value !== true || (!required.has(key) && RECORDED_CAPABILITY_KEYS.has(key))) return false;
-    const target = device.caps[key as keyof typeof device.caps];
-    return target !== true;
+    return derived[key] !== true;
   });
   if (missing.length === 0) return undefined;
   return createRhiDebugError('replay-capability-mismatch', {
@@ -454,15 +495,11 @@ async function executeBootstrapResource(
 ): Promise<Result<void, RhiDebugError>> {
   const recorded = resource.create as unknown as RhiCallEvent;
   const event = steadyUsage ? withSteadyCopyUsage(recorded) : recorded;
-  // Captured GPU-written buffers need not allow COPY_DST. Restore their
-  // initial bytes through creation mapping, which is legal for every usage
-  // (including MAP_WRITE, where adding COPY_DST would itself be invalid).
   const replayEvent =
-    event.kind === 'createBuffer' && resource.initialData.length > 0
-      ? { ...event, desc: { ...event.desc, mappedAtCreation: true } }
+    event.kind === 'createBuffer'
+      ? { ...event, desc: { ...event.desc, mappedAtCreation: resource.initialData.length > 0 } }
       : event;
-  const result = await executeEvent(context, replayEvent, -bootstrapIndex - 1);
-  return result;
+  return executeEvent(context, replayEvent, -bootstrapIndex - 1);
 }
 
 async function seedBootstrapResource(
@@ -495,18 +532,8 @@ async function seedBootstrapResource(
       'bootstrap initialData requires a buffer or supported texture resource',
     );
   }
-  // executeBootstrapResource created this buffer mapped specifically for
-  // restoration. It must be unmapped before any recorded work can consume it.
-  const mapped = entry.resource.value as MappedBuffer;
-  // RhiNull deliberately exposes opaque structural handles rather than a
-  // CPU-visible mapping implementation. Its replay bytes have no observable
-  // storage, so there is nothing to seed; real backends always provide the
-  // MappedBuffer methods below and still take the strict mapping path.
-  if (
-    typeof (mapped as Partial<MappedBuffer>).getMappedRange !== 'function' ||
-    typeof (mapped as Partial<MappedBuffer>).unmap !== 'function'
-  ) {
-    if (context.device.caps.backendKind === 'null') return ok(undefined);
+  const buffer = entry.resource.value;
+  if (typeof buffer.getMappedRange !== 'function' || typeof buffer.unmap !== 'function') {
     return eventFailure(
       -bootstrapIndex - 1,
       event,
@@ -515,9 +542,8 @@ async function seedBootstrapResource(
     );
   }
   try {
-    const range = mapped.getMappedRange();
-    if (!range.ok) return eventFailure(-bootstrapIndex - 1, event, 'write', range.error);
-    const target = new Uint8Array(range.value);
+    const range = buffer.getMappedRange();
+    const target = new Uint8Array(range);
     for (const slice of resource.initialData) {
       const bytes = bootstrapBlob(context.tape, slice, event, -bootstrapIndex - 1);
       if (!bytes.ok) return bytes;
@@ -526,29 +552,37 @@ async function seedBootstrapResource(
       }
       target.set(bytes.value);
     }
+  } catch (cause) {
+    return eventFailure(-bootstrapIndex - 1, event, 'write', cause);
   } finally {
-    mapped.unmap();
+    try {
+      buffer.unmap();
+    } catch {
+      // Ignore unmap errors on lost/destroyed buffers.
+    }
   }
   return ok(undefined);
 }
 
-/**
- * Restore an acceleration structure's capture-start build. Topological
- * bootstrap order has already created and seeded its geometry buffers and BLAS.
- */
 function rebuildBootstrapAccelerationStructure(
   context: ReplayExecutionContext,
   event: Extract<RhiCallEvent, { kind: 'createBlas' | 'createTlas' }>,
   bootstrapIndex: number,
 ): Result<void, RhiDebugError> {
   const eventIndex = -bootstrapIndex - 1;
-  const encoder = context.device.createCommandEncoder({ label: 'rhi-debug:bootstrap-as-build' });
-  if (!encoder.ok) return eventFailure(eventIndex, event, 'encode', encoder.error);
+  let encoder: RecordableGPUCommandEncoder;
+  try {
+    encoder = context.device.createCommandEncoder({
+      label: 'rhi-debug:bootstrap-as-build',
+    }) as RecordableGPUCommandEncoder;
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'encode', cause);
+  }
   const encoded =
     event.kind === 'createBlas'
       ? encodeAccelerationStructureBuild(
           context,
-          encoder.value,
+          encoder,
           event.build === undefined ? [] : [{ blasHandleId: event.handleId, ...event.build }],
           [],
           event,
@@ -556,34 +590,38 @@ function rebuildBootstrapAccelerationStructure(
         )
       : encodeAccelerationStructureBuild(
           context,
-          encoder.value,
+          encoder,
           [],
           event.build === undefined ? [] : [{ tlasHandleId: event.handleId, ...event.build }],
           event,
           eventIndex,
         );
   if (!encoded.ok) return encoded;
-  const finished = encoder.value.finish();
-  if (!finished.ok) return eventFailure(eventIndex, event, 'finish', finished.error);
-  const submitted = context.queue.submit([finished.value]);
-  return submitted.ok ? ok(undefined) : eventFailure(eventIndex, event, 'submit', submitted.error);
+  try {
+    const finished = encoder.finish();
+    context.queue.submit([finished]);
+    return ok(undefined);
+  } catch (cause) {
+    return eventFailure(eventIndex, event, 'submit', cause);
+  }
 }
 
 async function seedTextureInitialData(
   context: ReplayExecutionContext,
-  texture: import('@forgeax/engine-rhi').Texture,
+  texture: GPUTexture,
   event: Extract<RhiCallEvent, { kind: 'createTexture' }>,
   resource: BootstrapResource,
   bootstrapIndex: number,
 ): Promise<Result<void, RhiDebugError>> {
   const extent = projectTextureExtent(event.desc.size);
-  if (extent === undefined)
+  if (extent === undefined) {
     return eventFailure(
       -bootstrapIndex - 1,
       event,
       'lookup',
       'the texture descriptor has invalid dimensions',
     );
+  }
   const layout = computeTextureLayout(
     event.desc.format,
     extent.width,
@@ -631,23 +669,24 @@ async function seedTextureInitialData(
         subresource.byteOffset,
         subresource.byteOffset + subresource.byteLength,
       );
-      const written = context.queue.writeTexture(
-        {
-          texture,
-          mipLevel: subresource.mip,
-          origin: { x: 0, y: 0, z: subresource.layer },
-          aspect: 'all',
-        } as never,
-        subresourceBytes,
-        { offset: 0, bytesPerRow: rowBytes, rowsPerImage: rowCount },
-        {
-          width: Math.ceil(subresource.width / layout.blockWidth) * layout.blockWidth,
-          height: Math.ceil(subresource.height / layout.blockHeight) * layout.blockHeight,
-          depthOrArrayLayers: 1,
-        },
-      );
-      if (!written.ok) {
-        return eventFailure(-bootstrapIndex - 1, event, 'write', written.error);
+      try {
+        context.queue.writeTexture(
+          {
+            texture,
+            mipLevel: subresource.mip,
+            origin: { x: 0, y: 0, z: subresource.layer },
+            aspect: 'all',
+          },
+          subresourceBytes as Uint8Array<ArrayBuffer>,
+          { offset: 0, bytesPerRow: rowBytes, rowsPerImage: rowCount },
+          {
+            width: Math.ceil(subresource.width / layout.blockWidth) * layout.blockWidth,
+            height: Math.ceil(subresource.height / layout.blockHeight) * layout.blockHeight,
+            depthOrArrayLayers: 1,
+          },
+        );
+      } catch (cause) {
+        return eventFailure(-bootstrapIndex - 1, event, 'write', cause);
       }
     }
   }
@@ -666,7 +705,7 @@ const SEED_DEPTH_WGSL = `
 
 async function seedDepthInitialData(
   context: ReplayExecutionContext,
-  texture: Texture,
+  texture: GPUTexture,
   event: Extract<RhiCallEvent, { kind: 'createTexture' }>,
   extent: { readonly width: number; readonly height: number; readonly layerCount: number },
   bytes: Uint8Array,
@@ -674,71 +713,61 @@ async function seedDepthInitialData(
   bootstrapIndex: number,
 ): Promise<Result<void, RhiDebugError>> {
   const { device } = context;
-  let upload: Texture | undefined;
+  let upload: GPUTexture | undefined;
   try {
-    upload = device
-      .createTexture({
-        size: { width: extent.width, height: extent.height, depthOrArrayLayers: extent.layerCount },
-        format: 'r32float',
-        mipLevelCount: event.desc.mipLevelCount ?? 1,
-        usage: 0x06,
-      })
-      .unwrap();
-    const groupLayout = device
-      .createBindGroupLayout({
-        entries: [
-          {
-            binding: 0,
-            visibility: 2,
-            texture: { sampleType: 'unfilterable-float', viewDimension: '2d', multisampled: false },
-          },
-        ],
-      })
-      .unwrap();
-    const pipelineLayout = device
-      .createPipelineLayout({ bindGroupLayouts: [groupLayout] })
-      .unwrap();
-    const shader = (
-      await context.createShaderModule(device, {
-        code: SEED_DEPTH_WGSL,
-        label: 'rhi-debug-seed-depth',
-      })
-    ).unwrap();
-    const pipeline = device
-      .createRenderPipeline({
-        layout: pipelineLayout,
-        vertex: { module: shader, entryPoint: 'vs', buffers: [] },
-        fragment: { module: shader, entryPoint: 'fs', targets: [] },
-        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
-      })
-      .unwrap();
-    const encoder = device.createCommandEncoder({ label: 'rhi-debug-seed-depth' }).unwrap();
+    upload = device.createTexture({
+      size: { width: extent.width, height: extent.height, depthOrArrayLayers: extent.layerCount },
+      format: 'r32float',
+      mipLevelCount: event.desc.mipLevelCount ?? 1,
+      usage: 0x06,
+    });
+    const groupLayout = device.createBindGroupLayout({
+      entries: [
+        {
+          binding: 0,
+          visibility: 2,
+          texture: { sampleType: 'unfilterable-float', viewDimension: '2d', multisampled: false },
+        },
+      ],
+    });
+    const pipelineLayout = device.createPipelineLayout({ bindGroupLayouts: [groupLayout] });
+    const compiled = await context.createShaderModule(device, {
+      code: SEED_DEPTH_WGSL,
+      label: 'rhi-debug-seed-depth',
+    });
+    if (!compiled.ok) {
+      return eventFailure(-bootstrapIndex - 1, event, 'write', compiled.error);
+    }
+    const pipeline = device.createRenderPipeline({
+      layout: pipelineLayout,
+      vertex: { module: compiled.value, entryPoint: 'vs', buffers: [] },
+      fragment: { module: compiled.value, entryPoint: 'fs', targets: [] },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
+    });
+    const encoder = device.createCommandEncoder({ label: 'rhi-debug-seed-depth' });
     for (const slice of layout.slices) {
-      device.queue
-        .writeTexture(
-          { texture: upload, mipLevel: slice.mip, origin: { x: 0, y: 0, z: slice.layer } },
-          bytes.subarray(slice.byteOffset, slice.byteOffset + slice.byteLength),
-          { bytesPerRow: slice.width * 4, rowsPerImage: slice.height },
-          { width: slice.width, height: slice.height, depthOrArrayLayers: 1 },
-        )
-        .unwrap();
-      const view = {
-        dimension: '2d' as const,
+      device.queue.writeTexture(
+        { texture: upload, mipLevel: slice.mip, origin: { x: 0, y: 0, z: slice.layer } },
+        bytes.subarray(
+          slice.byteOffset,
+          slice.byteOffset + slice.byteLength,
+        ) as Uint8Array<ArrayBuffer>,
+        { bytesPerRow: slice.width * 4, rowsPerImage: slice.height },
+        { width: slice.width, height: slice.height, depthOrArrayLayers: 1 },
+      );
+      const view: GPUTextureViewDescriptor = {
+        dimension: '2d',
         baseMipLevel: slice.mip,
         mipLevelCount: 1,
         baseArrayLayer: slice.layer,
         arrayLayerCount: 1,
       };
-      const source = device.createTextureView(upload, view).unwrap();
-      const destination = device
-        .createTextureView(texture, { ...view, aspect: 'depth-only' })
-        .unwrap();
-      const group = device
-        .createBindGroup({
-          layout: groupLayout,
-          entries: [{ binding: 0, resource: { kind: 'textureView', value: source } }],
-        })
-        .unwrap();
+      const source = upload.createView(view);
+      const destination = texture.createView({ ...view, aspect: 'depth-only' });
+      const group = device.createBindGroup({
+        layout: groupLayout,
+        entries: [{ binding: 0, resource: source }],
+      });
       const pass = encoder.beginRenderPass({
         colorAttachments: [],
         depthStencilAttachment: {
@@ -753,13 +782,13 @@ async function seedDepthInitialData(
       pass.draw(3);
       pass.end();
     }
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
     return ok(undefined);
   } catch (cause) {
     return eventFailure(-bootstrapIndex - 1, event, 'write', cause);
   } finally {
-    if (upload !== undefined) device.destroyTexture(upload);
+    upload?.destroy();
   }
 }
 
@@ -791,13 +820,7 @@ function readOutput(
   context: ReplayExecutionContext,
   request: WorkOutput['request'],
 ): Promise<Result<ReplayReadbackResult, RhiDebugError>> {
-  return readReplayResource(
-    context.device,
-    context.table,
-    request.resourceId,
-    request.subresource,
-    context.createShaderModule,
-  );
+  return readReplayResource(context.device, context.table, request.resourceId, request.subresource);
 }
 
 function withWork(
@@ -817,7 +840,6 @@ export interface WorkOutput {
   readonly request: BatchReadRequest;
 }
 
-/** Every resource the work can write, as reads of its post-work state. */
 export function workOutputs(work: WorkEntry): readonly WorkOutput[] {
   const outputs: WorkOutput[] = [];
   const attachments = work.attachments;
@@ -835,7 +857,7 @@ export function workOutputs(work: WorkEntry): readonly WorkOutput[] {
     });
   }
   const depth = attachments?.depthStencilViewHandleId ?? null;
-  if (depth !== null)
+  if (depth !== null) {
     outputs.push({
       name: 'depth',
       role: 'depth',
@@ -845,6 +867,7 @@ export function workOutputs(work: WorkEntry): readonly WorkOutput[] {
         subresource: { mipLevel: 0, arrayLayer: 0, aspect: 'depth-only' },
       },
     });
+  }
   for (const binding of work.bindings) {
     if (binding.access !== 'write' && binding.access !== 'read-write') continue;
     const request = bindingReadRequest(work, binding.groupIndex, binding.binding);
@@ -879,8 +902,9 @@ const MUTATING_KINDS = new Set<RhiCallEvent['kind']>([
 function collectStrings(value: unknown, into: Set<string>): void {
   if (typeof value === 'string') into.add(value);
   else if (Array.isArray(value)) for (const item of value) collectStrings(item, into);
-  else if (value !== null && typeof value === 'object')
+  else if (value !== null && typeof value === 'object') {
     for (const item of Object.values(value)) collectStrings(item, into);
+  }
 }
 
 function collectRetainedBootstrap(tape: Tape, touched: ReadonlySet<string>): Set<string> {
@@ -913,12 +937,12 @@ function collectRetainedBootstrap(tape: Tape, touched: ReadonlySet<string>): Set
   return retained;
 }
 
-/** Replay objects whose content no recorded event can change; survive replay resets. */
 export function retainedReplayHandles(tape: Tape): ReadonlySet<string> {
   const touched = new Set<string>();
   for (const event of tape.events) {
-    if (MUTATING_KINDS.has(event.kind) || isCommandClosureEvent(event))
+    if (MUTATING_KINDS.has(event.kind) || isCommandClosureEvent(event)) {
       collectStrings(event, touched);
+    }
   }
   const retained = collectRetainedBootstrap(tape, touched);
   for (const event of tape.events) {
@@ -932,8 +956,9 @@ export function retainedReplayHandles(tape: Tape): ReadonlySet<string> {
   ]) {
     if (event.kind !== 'createBindGroup' || touched.has(event.handleId)) continue;
     if (!retained.has(event.layoutHandleId)) continue;
-    if (event.resourceHandleIds.every((id) => id !== undefined && retained.has(id)))
+    if (event.resourceHandleIds.every((id) => id !== undefined && retained.has(id))) {
       retained.add(event.handleId);
+    }
   }
   return retained;
 }

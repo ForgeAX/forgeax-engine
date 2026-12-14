@@ -2,7 +2,7 @@
 // directions so equivalent intersection representations retain exact contracts.
 // Compile-time contracts: closed codes, correlated detail, and exhaustive consumption.
 
-import type { RhiError } from '@forgeax/engine-rhi/errors';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { EngineEnvironmentError } from '@forgeax/engine-runtime';
 import { describe, expectTypeOf, it } from 'vitest';
 

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -7,6 +7,7 @@ import {
   publicEngineFacadeSubpaths,
   publicEngineMembers,
 } from '../../packages/engine/scripts/public-facades.mjs';
+import { checkDocLinks } from '../check-doc-links.mjs';
 import { checkConsumerSkillCodeBlocks, typecheckEngineExamples } from './check-engine-examples.mjs';
 import { checkApiIndex } from './engine-api-index.mjs';
 import { CONSUMER_EXCLUDED_SKILLS } from './engine-package-lib.mjs';
@@ -14,7 +15,6 @@ import { CONSUMER_EXCLUDED_SKILLS } from './engine-package-lib.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const skillsRoot = resolve(root, 'skills');
 const failures = [];
-const headingCache = new Map();
 const execFileAsync = promisify(execFile);
 
 const publicFacadeSubpaths = publicEngineFacadeSubpaths(await publicEngineMembers(root));
@@ -61,65 +61,6 @@ async function markdownFiles(directory, insideReferences = false) {
     }
   }
   return files;
-}
-
-async function headingSlugs(file) {
-  const cached = headingCache.get(file);
-  if (cached) return cached;
-  const slugs = new Set();
-  const counts = new Map();
-  const source = await readFile(file, 'utf8');
-  for (const match of source.matchAll(/^#{1,6}\s+(.+)$/gm)) {
-    const base = match[1]
-      .replace(/<[^>]*>/g, '')
-      .replace(/[`*~]/g, '')
-      .toLocaleLowerCase('en-US')
-      .trim()
-      .replace(/[^\p{Letter}\p{Number}\p{Mark}\s_-]/gu, '')
-      .replace(/\s/g, '-');
-    const count = counts.get(base) ?? 0;
-    counts.set(base, count + 1);
-    slugs.add(count === 0 ? base : `${base}-${count}`);
-  }
-  headingCache.set(file, slugs);
-  return slugs;
-}
-
-async function checkLinks(file, source) {
-  for (const match of source.matchAll(/\]\(([^)\s]+)(?:\s+['"][^)]*['"])?\)/g)) {
-    const raw = match[1].replace(/^<|>$/g, '');
-    // These references are generated from the Engine source into each distribution.
-    if (
-      /^(?:\.\.\/forgeax-engine-authoring\/)?references\/(?:api-index|feature-catalog|api\/play)\.md$/.test(
-        raw,
-      ) &&
-      /forgeax-engine-(?:authoring|cli)[/\\]SKILL/.test(file)
-    )
-      continue;
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/)/i.test(raw)) continue;
-    const [pathAndQuery, fragment] = raw.split('#', 2);
-    const pathText = pathAndQuery.split('?', 1)[0];
-    let decoded;
-    try {
-      decoded = decodeURIComponent(pathText);
-    } catch {
-      fail(file, `invalid encoded link: ${raw}`);
-      continue;
-    }
-    const target = decoded === '' ? file : resolve(dirname(file), decoded);
-    try {
-      await stat(target);
-    } catch {
-      fail(file, `broken relative link: ${raw}`);
-      continue;
-    }
-    if (fragment && target.endsWith('.md')) {
-      const decodedFragment = decodeURIComponent(fragment).toLocaleLowerCase('en-US');
-      if (!(await headingSlugs(target)).has(decodedFragment)) {
-        fail(file, `broken heading link: ${raw}`);
-      }
-    }
-  }
 }
 
 function checkPublicFacadeImports(file, source) {
@@ -199,7 +140,6 @@ for (const entry of skillDirectories) {
 
 for (const file of await markdownFiles(skillsRoot)) {
   const source = await readFile(file, 'utf8');
-  await checkLinks(file, source);
   checkPublicFacadeImports(file, source);
   checkGameExamples(file, source);
   const skillId = relative(skillsRoot, file).split(/[\\/]/)[0];
@@ -224,7 +164,7 @@ try {
 
 const projectDocumentation = [
   resolve(root, 'AGENTS.md'),
-  resolve(root, 'packages/project/README.md'),
+  resolve(root, 'packages/devkit/src/project/README.md'),
   resolve(root, 'packages/plugin/README.md'),
   resolve(root, 'packages/devkit/README.md'),
   resolve(root, 'packages/pack/README.md'),
@@ -233,7 +173,6 @@ const projectDocumentation = [
 ];
 for (const file of projectDocumentation) {
   const source = await readFile(file, 'utf8');
-  await checkLinks(file, source);
   checkPublicFacadeImports(file, source);
   checkDocumentationImports(file, source);
 }
@@ -244,6 +183,9 @@ for (const file of [resolve(root, 'templates/AGENTS.md')]) {
   checkGameExamples(file, source);
 }
 
+// Skill, reference and project documents are tracked Markdown: one link check covers them.
+for (const { file, target, reason } of checkDocLinks(root))
+  failures.push(`${file}: doc-link-${reason}: ${target}`);
 failures.push(...checkApiIndex());
 failures.push(...typecheckEngineExamples(root));
 failures.push(...checkConsumerSkillCodeBlocks(root));

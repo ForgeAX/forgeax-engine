@@ -3,13 +3,13 @@ import {
   AnimationTargetId,
   bindAnimationTargets,
 } from '../../../packages/animation/dist/index.mjs';
+import { Skin } from '../../../packages/geometry/dist/skinning/index.mjs';
 import {
   Name,
   Transform,
   worldDespawnScene,
   worldGetSceneInstanceState,
 } from '../../../packages/scene/dist/index.mjs';
-import { Skin } from '../../../packages/skinning/dist/index.mjs';
 import { groundHeight, roadX } from './level-streaming-landscape.mjs';
 
 const herdSites = [

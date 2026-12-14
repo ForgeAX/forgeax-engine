@@ -83,7 +83,7 @@ Express world terrain/layout as pure deterministic functions of `(x, z)` and a s
 |:--|:--|:--|
 | Key sun | `DirectionalLight { direction, color, intensity, castShadow: true }` at 20–40° elevation | `castShadow` defaults to `false` |
 | Shadows | `cascadeCount: 3–4`, `shadowDistance`, `shadowFilter: DirectionalShadowFilterValue.pcssMedium`, `contactShadowLength: 0.3` | Set `ShadowParticipation: { cast: false }` on dense grass/pebbles |
-| Sky & ambient | `Atmosphere {}` + asset-less `Skylight {}` | Ambient follows the sun; use `dev look --samples` to keep sun:shade ratio near 6:1–8:1 (raise `Skylight.intensity` if shadows crush black) |
+| Sky & ambient | `Atmosphere {}` + asset-less `Skylight {}` | Ambient is the visible sky. Measure sunlit:shaded ground with `dev look --samples`: the defaults give about 4:1 under a 50° sun. Lower `Skylight.intensity` for harder shadows (0.5 gives about 6:1; sky reflections dim with it) |
 | Camera | `tonemap: TONEMAP_ACES_FILMIC`, `antialias: ANTIALIAS_TAA` (or `FXAA`/`SMAA` for lighter cost) | Set `far` beyond distant horizon meshes |
 | Bloom | `bloom: BLOOM_ENABLED, bloomThreshold: 1, bloomIntensity: 0.2–0.3` | Default threshold blooms too broadly |
 | Atmosphere fog | Keep `Fog.color` near black under `Atmosphere` | Under `Atmosphere`, `Fog.color` adds light; bright fog color washes out the distance |

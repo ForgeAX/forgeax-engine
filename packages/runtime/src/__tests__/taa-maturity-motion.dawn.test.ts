@@ -1,7 +1,7 @@
-import { attachRecorder } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { downsample, error, json, quantile, save, scene } from './taa-maturity.fixture';
 
 const WIDTH = 256,

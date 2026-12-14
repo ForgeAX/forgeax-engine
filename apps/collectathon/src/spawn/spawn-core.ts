@@ -62,7 +62,7 @@ export const CORE_POSITIONS: ReadonlyArray<{ readonly x: number; readonly z: num
 
 /**
  * Spawn one Core at a planar position. Returns the Core entity so main.ts can
- * mark it state-scoped (despawnOnExit).
+ * mark it owned by the current Play run.
  */
 export function spawnCore(
   world: World,

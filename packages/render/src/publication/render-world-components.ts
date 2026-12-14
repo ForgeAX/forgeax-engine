@@ -6,6 +6,7 @@
 // process-local GPU resources), and the derived light and shadow rows the frontend rebuilds.
 
 import { type Component, Disabled } from '@forgeax/engine-ecs';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   ChildOf,
   GlobalTransform,
@@ -19,7 +20,6 @@ import {
   WaterTerrainProvider,
   WaterZoneInstance,
 } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import { Terrain } from '@forgeax/engine-terrain';
 import { AmbientOcclusion } from '../components/ambient-occlusion';
 import { Atmosphere } from '../components/atmosphere';

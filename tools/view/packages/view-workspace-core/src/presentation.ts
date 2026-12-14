@@ -1,4 +1,4 @@
-import type { HostTransportClient, HostTransportServer } from '@forgeax/engine-host/transport';
+import type { HostTransportClient, HostTransportServer } from '@forgeax/engine-devkit/host/transport';
 import type { ToolCallerIdentity } from '@forgeax/engine-tool-runtime';
 import type { WorkspaceSummary } from './contract.ts';
 import type { ViewFileOpenRequest } from './frontend-contract.ts';

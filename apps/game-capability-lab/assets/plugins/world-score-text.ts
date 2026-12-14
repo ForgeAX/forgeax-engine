@@ -1,10 +1,10 @@
 import type { AssetHandle } from '@forgeax/engine-types';
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import { type EntityHandle, type World } from '@forgeax/engine-ecs';
+import type { World } from '@forgeax/engine-ecs';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
 import { MeshFilter } from '@forgeax/engine-render';
 import { GlyphText } from '@forgeax/engine-render/authoring';
-import { Transform } from '@forgeax/engine-scene';
+import { Timer, Transform, Tween, TweenEase, timerFinished } from '@forgeax/engine-scene';
 
 /** The legacy baked font remains the default compatibility/reference source. */
 export const GAME_DEFAULT_FONT_GUID = '0172daac-227f-5a3b-b6ae-313f9fd52081';
@@ -35,7 +35,6 @@ export interface WorldScoreTextSnapshot {
 
 export interface WorldScoreTextHandle {
   readonly show: (text: string, position: readonly [number, number, number]) => void;
-  readonly step: (delta: number, camera: EntityHandle) => void;
   readonly toggleFontSource: () => WorldScoreFontSource;
   readonly reset: () => void;
   readonly snapshot: () => WorldScoreTextSnapshot;
@@ -56,6 +55,10 @@ export function worldScoreFontPresentation(source: WorldScoreFontSource): {
  * Build one reusable world-space score label from the public FontAsset ->
  * GlyphText path. The label is deliberately pooled: hit feedback changes one
  * authoring component instead of spawning a new mesh every hit.
+ *
+ * GlyphText faces the camera by itself. The label's life is a Timer: its own
+ * Tween fades the colour out over that time, and a second entity's Tween lifts
+ * the label, so nothing here steps per frame.
  */
 export async function createWorldScoreText(
   world: World,
@@ -88,43 +91,59 @@ export async function createWorldScoreText(
   let activeFont = defaultFont;
   let presentation = worldScoreFontPresentation(activeFont.source);
   let toggles = 0;
+  const parked = [0, -100, 0] as const;
+  const fade = (alpha: number): number[] => [presentation.color[0], presentation.color[1], presentation.color[2], alpha];
+  // A timer already at its end rests, so the parked label neither fades nor moves until `show`.
+  const spent = { seconds: WORLD_SCORE_LIFETIME, elapsed: WORLD_SCORE_LIFETIME };
   const entity = world.spawn(
-    { component: Transform, data: { pos: [0, -100, 0], quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
+    { component: Transform, data: { pos: parked, quat: [0, 0, 0, 1], scale: [1, 1, 1] } },
     // A non-empty seed gives the renderer a resident mesh before the first hit;
     // the label is parked off-world until `show` supplies the real score.
     { component: GlyphText, data: { fontHandle: activeFont.handle, text: '+0', fontSize: presentation.fontSize, color: presentation.color } },
+    { component: Timer, data: spent },
+    { component: Tween, data: { component: 'GlyphText', field: 'color', from: fade(1), to: fade(0), ease: TweenEase.cubicIn } },
+  ).unwrap();
+  const lift = world.spawn(
+    { component: Timer, data: spent },
+    { component: Tween, data: { target: entity, component: 'Transform', field: 'pos', from: [...parked, 0], to: [...parked, 0], ease: TweenEase.cubicOut } },
   ).unwrap();
 
-  let active = false;
   let text = '';
-  let age = 0;
-  let basePosition: [number, number, number] = [0, -100, 0];
   let disposed = false;
-
+  const active = (): boolean => {
+    const timer = world.get(entity, Timer);
+    return text.length > 0 && timer.ok && !timerFinished(timer.value);
+  };
+  const present = (): void => {
+    world.set(entity, GlyphText, { fontHandle: activeFont.handle, fontSize: presentation.fontSize, color: presentation.color });
+    world.set(entity, Tween, { from: fade(1), to: fade(0) });
+  };
   const clear = (): void => {
-    active = false;
     text = '';
-    age = 0;
-    world.set(entity, GlyphText, { text: '+0' });
-    world.set(entity, Transform, { pos: [0, -100, 0] });
+    world.set(entity, Timer, spent);
+    world.set(lift, Timer, spent);
+    world.set(lift, Tween, { from: [...parked, 0], to: [...parked, 0] });
+    world.set(entity, GlyphText, { text: '+0', color: presentation.color });
+    world.set(entity, Transform, { pos: parked });
   };
   const reset = (): void => {
-    clear();
     activeFont = defaultFont;
     toggles = 0;
     presentation = worldScoreFontPresentation(activeFont.source);
-    world.set(entity, GlyphText, { fontHandle: activeFont.handle, fontSize: presentation.fontSize, color: presentation.color });
+    present();
+    clear();
   };
 
   return {
     show: (nextText, position) => {
       if (disposed || nextText.length === 0) return;
-      active = true;
       text = nextText;
-      age = 0;
-      basePosition = [position[0] ?? 0, position[1] ?? 0, position[2] ?? 0];
-      world.set(entity, GlyphText, { text: nextText });
-      world.set(entity, Transform, { pos: basePosition });
+      const [x = 0, y = 0, z = 0] = position;
+      world.set(entity, GlyphText, { text: nextText, color: presentation.color });
+      world.set(entity, Transform, { pos: [x, y, z] });
+      world.set(entity, Timer, { elapsed: 0 });
+      world.set(lift, Tween, { from: [x, y, z, 0], to: [x, y + WORLD_SCORE_LIFETIME * WORLD_SCORE_RISE, z, 0] });
+      world.set(lift, Timer, { elapsed: 0 });
     },
     toggleFontSource: () => {
       if (loadedFonts.length < 2 || disposed) return activeFont.source;
@@ -132,52 +151,36 @@ export async function createWorldScoreText(
       activeFont = loadedFonts[nextIndex]!;
       toggles += 1;
       presentation = worldScoreFontPresentation(activeFont.source);
-      world.set(entity, GlyphText, { fontHandle: activeFont.handle, fontSize: presentation.fontSize, color: presentation.color });
+      present();
       return activeFont.source;
-    },
-    step: (delta, camera) => {
-      if (disposed) return;
-      const cameraTransform = world.get(camera, Transform);
-      if (cameraTransform.ok) {
-        world.set(entity, Transform, {
-          quat: [
-            cameraTransform.value.quat[0] ?? 0,
-            cameraTransform.value.quat[1] ?? 0,
-            cameraTransform.value.quat[2] ?? 0,
-            cameraTransform.value.quat[3] ?? 1,
-          ],
-          ...(active ? { pos: [basePosition[0], basePosition[1] + age * WORLD_SCORE_RISE, basePosition[2]] } : {}),
-        });
-      }
-      if (!active) return;
-      age += Math.max(0, delta);
-      if (age >= WORLD_SCORE_LIFETIME) clear();
     },
     reset,
     snapshot: () => {
       const transform = world.get(entity, Transform);
       const glyphText = world.get(entity, GlyphText);
+      const timer = world.get(entity, Timer);
+      const shown = active();
       return {
         available: !disposed,
         baked: world.get(entity, MeshFilter).ok,
-        active,
-        text,
-        age,
+        active: shown,
+        text: shown ? text : '',
+        age: shown && timer.ok ? timer.value.elapsed : 0,
         position: transform.ok
           ? [transform.value.pos[0] ?? 0, transform.value.pos[1] ?? 0, transform.value.pos[2] ?? 0]
           : [0, 0, 0],
         fontSource: activeFont.source,
         fontGuid: activeFont.guid,
         fontSize: glyphText.ok ? glyphText.value.fontSize : presentation.fontSize,
-        color: glyphText.ok
-          ? [glyphText.value.color[0] ?? 0, glyphText.value.color[1] ?? 0, glyphText.value.color[2] ?? 0, glyphText.value.color[3] ?? 1]
-          : presentation.color,
+        // The authored colour; the live alpha is the fade.
+        color: presentation.color,
         toggles,
       };
     },
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      world.despawn(lift);
       world.despawn(entity);
       for (const font of loadedFonts) assets.release(font.handle);
     },

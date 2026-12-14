@@ -8009,7 +8009,7 @@ dependencies = [
 [[package]]
 name = "taffy"
 version = "0.14.0"
-source = "git+https://github.com/ForgeaXGame/taffy?rev=b88fca6fbafd1f37563e196100bc1e146e2e073a#b88fca6fbafd1f37563e196100bc1e146e2e073a"
+source = "git+https://github.com/ForgeaXGame/taffy?rev=b72770a7d9509f461e6ed9d863bf554cbfbbbcbb#b72770a7d9509f461e6ed9d863bf554cbfbbbcbb"
 dependencies = [
  "serde",
  "slotmap",

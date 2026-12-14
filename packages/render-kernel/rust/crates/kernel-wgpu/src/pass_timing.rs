@@ -1,6 +1,7 @@
 //! GPU pass timing: one timestamp pair per executed pass, resolved once per frame into a
 //! mappable buffer. A frame's result is identified by a ticket and polled like a readback.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 type MapStatus = Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>;
@@ -222,4 +223,228 @@ impl PassTiming {
             slot.ticket = 0;
         }
     }
+}
+
+/// Render-thread tracker that recycles async `PassTiming` tickets across pipelined frames
+/// and serializes the latest resolved frame into the exact `gpu.mjs timing` schema `1.0` JSON.
+/// Zero-cost when `capacity == 0` (disabled by default).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub struct NativePassTimingTracker {
+    labels: Vec<String>,
+    capacity: u32,
+    pending: VecDeque<(u32, u64)>,
+    latest_json: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl NativePassTimingTracker {
+    pub fn set_labels(&mut self, labels: Vec<String>) {
+        self.labels = labels;
+    }
+
+    pub fn enable(
+        &mut self,
+        executor: &mut crate::executor::WgpuKernelExecutor,
+        max_passes: u32,
+        max_frames: u32,
+    ) -> bool {
+        self.pending.clear();
+        self.latest_json = None;
+        if max_passes == 0 {
+            self.capacity = 0;
+            executor.disable_pass_timing();
+            return false;
+        }
+        if executor.enable_pass_timing(max_passes, max_frames.clamp(1, 8)) {
+            self.capacity = max_passes.clamp(1, 2048);
+            true
+        } else {
+            self.capacity = 0;
+            false
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.latest_json = None;
+        self.capacity = 0;
+    }
+
+    pub fn on_frame_executed(
+        &mut self,
+        executor: &mut crate::executor::WgpuKernelExecutor,
+        frame_id: u64,
+        device_generation: u64,
+        backend_kind: &str,
+    ) {
+        if self.capacity == 0 {
+            return;
+        }
+        let ticket = executor.take_pass_timing_ticket();
+        if ticket != 0 {
+            while self.pending.len() >= 8 {
+                if let Some((old_ticket, _)) = self.pending.pop_front() {
+                    executor.release_pass_timing(old_ticket);
+                }
+            }
+            self.pending.push_back((ticket, frame_id));
+        }
+        self.poll_pending(executor, device_generation, backend_kind);
+    }
+
+    pub fn take_latest_json(
+        &mut self,
+        executor: &mut crate::executor::WgpuKernelExecutor,
+        device_generation: u64,
+        backend_kind: &str,
+    ) -> String {
+        if self.capacity == 0 {
+            return String::new();
+        }
+        self.poll_pending(executor, device_generation, backend_kind);
+        if self.latest_json.is_none() && !self.pending.is_empty() {
+            executor.poll_device_sync();
+            self.poll_pending(executor, device_generation, backend_kind);
+        }
+        self.latest_json.take().unwrap_or_default()
+    }
+
+    fn poll_pending(
+        &mut self,
+        executor: &mut crate::executor::WgpuKernelExecutor,
+        device_generation: u64,
+        backend_kind: &str,
+    ) {
+        let Some(period_ns) = executor.timestamp_period_ns() else {
+            return;
+        };
+        if !(period_ns.is_finite() && period_ns > 0.0) {
+            return;
+        }
+        while let Some(&(ticket, frame_id)) = self.pending.front() {
+            match executor.poll_pass_timing(ticket) {
+                Ok(None) => break,
+                Ok(Some(raw)) => {
+                    self.pending.pop_front();
+                    if let Some(json) = format_pass_timing_frame_json(
+                        &self.labels,
+                        self.capacity,
+                        frame_id,
+                        device_generation,
+                        backend_kind,
+                        period_ns,
+                        &raw,
+                    ) {
+                        self.latest_json = Some(json);
+                    }
+                }
+                Err(_) => {
+                    self.pending.pop_front();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn format_pass_timing_frame_json(
+    labels: &[String],
+    pass_capacity: u32,
+    frame_id: u64,
+    device_generation: u64,
+    backend_kind: &str,
+    period_ns: f32,
+    raw: &[u64],
+) -> Option<String> {
+    use std::fmt::Write as _;
+    let dropped_pass_count = *raw.first()? as u32;
+    let period_f64 = f64::from(period_ns);
+    let mut passes_json = String::with_capacity(512);
+    passes_json.push('[');
+    let mut pass_count = 0u32;
+    let mut measured_count = 0u32;
+    let mut measured_sum_ns = 0.0f64;
+    for (idx, chunk) in raw[1..].chunks_exact(4).enumerate() {
+        if pass_count > 0 {
+            passes_json.push(',');
+        }
+        pass_count += 1;
+        let label_id = chunk[0] as usize;
+        let kind = chunk[1] as u32;
+        let begin_tick = chunk[2];
+        let end_tick = chunk[3];
+        let pass_name = labels
+            .get(label_id)
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                if kind == PASS_KIND_COMPUTE {
+                    format!("compute-pass-{label_id}")
+                } else {
+                    format!("raster-pass-{label_id}")
+                }
+            });
+        let pass_kind = if kind == PASS_KIND_COMPUTE {
+            "compute"
+        } else {
+            "raster"
+        };
+        passes_json.push_str("{\"passName\":");
+        push_json_str(&mut passes_json, &pass_name);
+        let _ = write!(
+            passes_json,
+            ",\"passKind\":\"{pass_kind}\",\"executionIndex\":{idx}"
+        );
+        if end_tick >= begin_tick {
+            let duration_ns = ((end_tick - begin_tick) as f64) * period_f64;
+            if duration_ns.is_finite() {
+                measured_count += 1;
+                measured_sum_ns += duration_ns;
+                let _ = write!(
+                    passes_json,
+                    ",\"status\":\"measured\",\"measurementSource\":\"pass-boundary\",\"beginningTick\":\"{begin_tick}\",\"endTick\":\"{end_tick}\",\"durationNanoseconds\":{duration_ns}}}"
+                );
+                continue;
+            }
+        }
+        passes_json.push_str(
+            ",\"status\":\"unmeasured\",\"reason\":{\"code\":\"inverted-or-nonfinite-ticks\"}}",
+        );
+    }
+    passes_json.push(']');
+    let executed_pass_count = pass_count.saturating_add(dropped_pass_count);
+    let mut doc = String::with_capacity(passes_json.len() + 256);
+    let _ = write!(
+        doc,
+        "{{\"schemaVersion\":\"1.0\",\"frameId\":{frame_id},\"deviceGeneration\":{device_generation},\"graphGeneration\":0,\"backendKind\":"
+    );
+    push_json_str(&mut doc, backend_kind);
+    let _ = write!(
+        doc,
+        ",\"timestampPeriodNanoseconds\":{period_f64},\"passCapacity\":{pass_capacity},\"executedPassCount\":{executed_pass_count},\"measuredPassCount\":{measured_count},\"droppedPassCount\":{dropped_pass_count},\"measuredPassNanoseconds\":{measured_sum_ns},\"passes\":{passes_json}}}"
+    );
+    Some(doc)
 }

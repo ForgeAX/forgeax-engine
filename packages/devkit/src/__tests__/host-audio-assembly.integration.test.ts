@@ -170,7 +170,7 @@ it('projects the current Host audio consumer and resolves the native factory on 
 
 it('projects the main-realm audio engine used by the native backend into GameHost', async () => {
   const { createHostAudioConsumer, WebAudioEngine, webAudioPlugin } = await import(
-    '@forgeax/engine-audio-webaudio'
+    '@forgeax/engine-audio/webaudio'
   );
   const root = await mkdtemp(resolve(tmpdir(), 'forgeax-main-audio-'));
   const context = new Context();

@@ -1,6 +1,7 @@
 import { type BrowserFrameCompleted, FORGEAX_FRAME_COMPLETED_EVENT } from '@forgeax/engine-app';
 import { createApp } from '@forgeax/engine-app/browser';
 import { createStandaloneRuntimeAssetBinding } from '@forgeax/engine-types';
+import { appWater } from '@forgeax/engine-water/app';
 import { expect, it } from 'vitest';
 import { waterTiersPlugin } from './water-tiers.fixture';
 
@@ -40,7 +41,11 @@ async function stepsRipplingWater(tier: Tier): Promise<void> {
   const local =
     tier === 'local'
       ? (
-          await createApp(canvas, { plugins: [waterTiersPlugin], assetRuntimeBinding }, bundler)
+          await createApp(
+            canvas,
+            { plugins: [waterTiersPlugin], water: appWater, assetRuntimeBinding },
+            bundler,
+          )
         ).unwrap()
       : undefined;
   const remote =

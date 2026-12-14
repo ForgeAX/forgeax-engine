@@ -7,7 +7,6 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { halfFloat } from '@forgeax/engine/math';
-import { create, globals } from '@forgeax/engine-dawn-node';
 import { World } from '@forgeax/engine-ecs';
 import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { encodePng } from '@forgeax/engine-image/png';
@@ -42,6 +41,7 @@ import { summarizeGpuPassTimingIntervals } from '@forgeax/engine-render/internal
 import { createKernelCompatRenderer } from '@forgeax/engine-runtime';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { ok } from '@forgeax/engine-types';
+import { create, globals } from 'upstream-webgpu';
 
 import {
   buildFrameModel,

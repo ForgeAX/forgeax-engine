@@ -4,7 +4,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { composeShader } from '../../naga/dist/index.mjs';
+import { composeShader } from '../../shader-compiler/dist/naga/index.mjs';
 import { directDfgLutBytes } from '@forgeax/engine-shader';
 import { runDirectDfgWebgpu } from './direct-dfg-webgpu.mjs';
 

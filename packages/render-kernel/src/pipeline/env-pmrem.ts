@@ -653,6 +653,17 @@ export interface PrefilteredEnvCubemapResult {
   readonly data: Uint8Array;
 }
 
+/** Computes the exact power-of-two base face size and PMREM mip count (`>= 4`). */
+export function computeEnvPmremMipCount(faceSize: number): {
+  readonly faceSize: number;
+  readonly mipCount: number;
+} {
+  const dim = Math.max(4, 1 << Math.floor(Math.log2(Math.max(4, Math.floor(faceSize)))));
+  const maxFullMips = Math.floor(Math.log2(dim)) + 1;
+  const mipCount = dim >= 16 ? Math.max(3, maxFullMips - 2) : Math.max(2, maxFullMips);
+  return { faceSize: dim, mipCount };
+}
+
 function prefilterSanitizedCubemapRgb(
   baseRgb: Float32Array,
   dim: number,

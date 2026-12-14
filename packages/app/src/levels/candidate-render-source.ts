@@ -7,6 +7,9 @@ import type {
 import type { SceneRosterObservation } from '@forgeax/engine-scene/internal';
 import type { Result } from '@forgeax/engine-types';
 
+/** Members one Level preparation step makes resident, so a step stays a bounded share of a frame. */
+export const PREPARED_MEMBERS_PER_STEP = 16;
+
 export interface LevelRenderSelection {
   readonly active: boolean;
   readonly frameId: number;

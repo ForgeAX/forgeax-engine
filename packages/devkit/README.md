@@ -3,6 +3,8 @@
 
 # @forgeax/engine-devkit
 
+DevKit owns the [project manifest](src/project/README.md), [frontend and backend hosts](src/host/README.md), and [resource previews](src/preview/README.md). Each has a focused subpath.
+
 Workspace project status optionally includes `preparation`: project and Vite
 setup, Shader input/variant compilation, Pack stages, bounded active sources,
 recent completed sources and host timestamps. Shader counts describe one source,
@@ -77,6 +79,9 @@ closures, WGSL and imported data participate in the source admission identity.
 Factories must not return GPU objects shared across Renderers or hide resource
 creation in a World. A source plugin may provide its exact typed installer through
 Context, preserving resource-token identity across compiled Pack boundaries.
+`devkitAppOptions.water: true` makes every App DevKit generates for the project, its
+execution bootstraps and native Hosts install `appWater` from `@forgeax/engine/water/app`;
+without it the game loads no water module and refuses water content.
 `vfxDependencies` declares selected feature identities whose managed outputs the
 stock particle feature samples; omitted dependencies remain empty. Resource and
 workspace previews do not implicitly install the project's scene features.
@@ -460,7 +465,7 @@ generation (a fixed-input snapshot run logs the count only).
 The normal project commands remain available through the `forgeax` CLI:
 
 ```text
-forgeax project new [directory] --template empty|game-3d
+forgeax project new [directory] --template empty|game-2d|game-3d
 forgeax project init
 forgeax project check --json
 forgeax project skill install
@@ -606,8 +611,10 @@ an observation camera, get reports `control`, and release returns control to
 the game. These operations do not save scene edits.
 
 `dev look` is the look-dev loop over the same owner page. Its route admits like
-`capture` (it waits for an edited revision), waits for the startup overlay and two
-fresh submissions, and captures each `--viewports` x `--cameras` view, restoring the
+`capture` (it waits for an edited revision), waits for the startup overlay, for the
+first capture of every reflection probe the Renderer accepted (up to 30 s; probes still
+missing are counted in `pendingReflectionProbes`) and for two fresh submissions, and
+captures each `--viewports` x `--cameras` view, restoring the
 viewport and releasing the observation camera afterwards. Each view returns its
 PNG and pixel size and nothing about the picture; a look whose frame loop submits no new
 frame fails with `live-look-frame-stalled`. `--samples '[[x,y],...]'` adds, per view, the
@@ -767,7 +774,7 @@ or install the addon for a source checkout. A Windows x64 SDK can supply an
 admitted prebuilt addon through its artifact inventory.
 
 ```sh
-pnpm --filter @forgeax/engine-rhi-wgpu-native build:native
+node packages/native-runtime/scripts/build-native-runtime.mjs
 forgeax project build --root templates/game-3d --target native --out-dir dist/native
 node templates/game-3d/dist/native/game.mjs
 ```
@@ -1109,11 +1116,7 @@ the recorded source and import identities; Tauri does not require an HTTP
 ServiceWorker to execute the ordinary vase generator. Unpublished source remains
 an explicit program-admission failure.
 This target does not assemble a native JavaScript runtime with
-the TypeScript World/Renderer and a Rust presentation Surface. The contributor-only
-[Tauri native host fixture](scripts/fixtures/tauri-native-host/README.md) validates
-that composition separately on Linux: Node's ordinary TypeScript World/Renderer,
-the existing native RHI Surface, Tauri's event loop and an HTML/CSS WebView in one
-top-level window. It is not the generated `--target tauri` distribution.
+the TypeScript World/Renderer and a Rust presentation Surface.
 
 ## Generated asset host
 
@@ -2408,7 +2411,7 @@ that frames all of them, as `step-NNN.png` frames and a captioned `strip.png`; e
 reports its operation, label, author source line, size and coverage.
 
 The GPU is the shared Node provider (`src/node-gpu.ts`, also used by RHI replay): Dawn
-by default, `FORGEAX_WEBGPU_NODE=wgpu-native` for the native addon. Failures are
+by default, `FORGEAX_RHI_REPLAY_PROVIDER=native` for native Rust `.rhitape` v7 replay. Failures are
 `model-render-backend-unavailable` (no provider or Renderer start),
 `model-render-gpu-error` (any Renderer error event or uncaptured device/validation
 error during the views; detail lists them), `model-render-empty` (a state differs

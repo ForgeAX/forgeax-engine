@@ -5,7 +5,7 @@ import { checkLayout } from '../layout';
 import { model } from '../model';
 import { type NurbsSurface, nurbs } from '../nurbs';
 import type { SurfacePatch } from '../surface';
-import { checkSurfaceQuality, measureEdge } from '../surface-quality';
+import { checkSurfaceQuality, measureEdge } from '../surface-analysis';
 
 /** A bilinear patch through four corners: [u0v0, u0v1], [u1v0, u1v1]. */
 function quad(a: Tuple3, b: Tuple3, c: Tuple3, d: Tuple3): NurbsSurface {

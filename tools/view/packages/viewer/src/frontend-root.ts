@@ -87,4 +87,4 @@ export function createViewFrontendRoot(browserConfig: ViewFrontendConfig = {}) {
 
 export default createViewFrontendRoot();
 import buildRevision from './build-identity.ts';
-import type { HostRootDescriptor } from '@forgeax/engine-host/protocol';
+import type { HostRootDescriptor } from '@forgeax/engine-devkit/host/protocol';

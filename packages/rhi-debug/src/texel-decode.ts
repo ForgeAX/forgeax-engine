@@ -37,6 +37,42 @@ function smallUFloatToFloat(bits: number, mantissaBits: number): number {
 
 const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
 
+const UINT32_INVALID_SENTINEL = 0xffff_ffff;
+const UINT32_USED_SENTINEL = 0xffff_fffe;
+
+function writeR32UintPreview(out: Uint8ClampedArray, di: number, v: number): void {
+  if (v === UINT32_INVALID_SENTINEL) {
+    out[di] = 24;
+    out[di + 1] = 24;
+    out[di + 2] = 30;
+    out[di + 3] = 255;
+    return;
+  }
+  if (v === UINT32_USED_SENTINEL) {
+    out[di] = 245;
+    out[di + 1] = 200;
+    out[di + 2] = 40;
+    out[di + 3] = 255;
+    return;
+  }
+  if (v >= 0 && v <= 255) {
+    const g = Math.round(v);
+    out[di] = g;
+    out[di + 1] = g;
+    out[di + 2] = g;
+    out[di + 3] = 255;
+    return;
+  }
+  // Hash large integer pool IDs (>255) into distinct mid-to-bright RGB values instead of clipping white.
+  let h = Math.imul(v >>> 0, 0x9e37_79b1) >>> 0;
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85eb_ca6b) >>> 0;
+  out[di] = 64 + ((h >>> 0) & 0xbf);
+  out[di + 1] = 64 + ((h >>> 8) & 0xbf);
+  out[di + 2] = 64 + ((h >>> 16) & 0xbf);
+  out[di + 3] = 255;
+}
+
 /** Map one decoded channel value to a 0..255 display byte by channel type. */
 function toByte(v: number, channelType: FormatInfo['channelType']): number {
   // uint/sint: small integer ids stay visible (clamp 0..255, no normalize).
@@ -165,11 +201,15 @@ export function decodeToRgba8(
     const [c0, c1, c2, c3] = readTexel(view, i * texBytes, info, channelBytes);
     const di = i * 4;
     if (info.channels === 1) {
-      const g = toByte(c0, info.channelType);
-      out[di] = g;
-      out[di + 1] = g;
-      out[di + 2] = g;
-      out[di + 3] = 255;
+      if (format === 'r32uint') {
+        writeR32UintPreview(out, di, c0);
+      } else {
+        const g = toByte(c0, info.channelType);
+        out[di] = g;
+        out[di + 1] = g;
+        out[di + 2] = g;
+        out[di + 3] = 255;
+      }
     } else if (info.channels === 2) {
       out[di] = toByte(c0, info.channelType);
       out[di + 1] = toByte(c1, info.channelType);

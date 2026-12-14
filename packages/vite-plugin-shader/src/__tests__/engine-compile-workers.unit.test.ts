@@ -1,6 +1,6 @@
 import { Worker } from 'node:worker_threads';
-import * as naga from '@forgeax/engine-naga';
 import { compileShader, prepareEngineShaderSource } from '@forgeax/engine-shader-compiler';
+import * as naga from '@forgeax/engine-shader-compiler/naga';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   compileMaterialSources,

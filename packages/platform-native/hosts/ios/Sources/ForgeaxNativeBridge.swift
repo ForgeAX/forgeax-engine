@@ -327,6 +327,7 @@ public final class URLSessionNetworkPlugin: NSObject, ForgeaxBridgePlugin, URLSe
                 "statusText": HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
                 "headers": responseHeaders,
                 "bodyBase64": bodyData.base64EncodedString(),
+                "url": http.url?.absoluteString ?? urlStr,
             ]
             guard let json = encodeJsonObject(resultDict) else {
                 completion(false, nil, "bridge-method-failed", "Failed to serialize HTTP response JSON")

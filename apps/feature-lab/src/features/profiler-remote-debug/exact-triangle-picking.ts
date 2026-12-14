@@ -1,5 +1,5 @@
-import { pickTriangle } from '@forgeax/engine/picking';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine/render';
+import { pickTriangle } from '@forgeax/engine/runtime/picking';
 import { propagateTransforms, Transform } from '@forgeax/engine/scene';
 import type { MeshAsset } from '@forgeax/engine/types';
 import { defineFeature } from '../../lab/feature';

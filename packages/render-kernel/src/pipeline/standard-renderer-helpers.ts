@@ -1,3 +1,5 @@
+import type { StandardRendererPassHost } from './standard-renderer-pass-host.js';
+import type { CachedMaterialRecord } from './standard-renderer-resources.js';
 // Internal pure packing, topology, texture-upload, and culling helpers for KernelStandardSceneRenderer.
 
 import { TONEMAP_SHADER_MODE } from '@forgeax/engine-shader';
@@ -17,7 +19,13 @@ import {
 } from '../dynamic-texture.js';
 import { type KernelError, ok, type Result } from '../errors.js';
 import type { KernelRenderFeature } from '../graph/types.js';
-import type { CullId, MaterialId, TextureId, TextureOrTempId } from '../handles.js';
+import type {
+  CullId,
+  MaterialId,
+  ShaderProgramId,
+  TextureId,
+  TextureOrTempId,
+} from '../handles.js';
 import { SCENE_DELTA_HEADER_BYTES, type SceneDeltaWriter } from '../scene-delta.js';
 import { quantizeDistSqU16 } from '../scene-objects.js';
 import { resolveBloomQualityLevel } from './bloom-kernels.js';
@@ -40,6 +48,18 @@ import {
   writeKernelMaterialUniform,
 } from './shared-shaders.js';
 import type { KernelStandardGraphTopology, KernelStandardPrepassMode } from './standard-graph.js';
+import {
+  computePreViewTranslationF64,
+  encodeKernelShadingModelCode,
+  getCachedBufferI32View,
+  getCachedBufferU32View,
+  KERNEL_VIEW_FLAG_IS_ORTHO,
+  VIEW_UNIFORM_CLIP_PLANES_EXT_FLOAT_OFFSET,
+  VIEW_UNIFORM_FRAME_TIME_VIEWPORT_FLOAT_OFFSET,
+  VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET,
+  VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET,
+  VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET,
+} from './standard-material-contract.js';
 import { MAX_SPOT_SHADOW_SLOTS } from './standard-renderer-resources.js';
 import type {
   KernelStandardAtmosphereAerialInput,
@@ -86,11 +106,20 @@ export function writeMaterialUvTransform(
 export function encodeFeatureTopologyKey(
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
 ): string {
-  const parts: string[] = [];
-  for (const f of features) {
-    if (f.enabled !== false) parts.push(`${f.stage}:${f.name}`);
+  const len = features.length;
+  if (len === 0) return '';
+  if (len === 1) {
+    const f = features[0];
+    return f !== undefined && f.enabled !== false ? `${f.stage}:${f.name}` : '';
   }
-  return parts.join(',');
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    const f = features[i];
+    if (f !== undefined && f.enabled !== false) {
+      out = out.length === 0 ? `${f.stage}:${f.name}` : `${out},${f.stage}:${f.name}`;
+    }
+  }
+  return out;
 }
 
 export function isFloat32FormatCode(code: TextureFormatCode): boolean {
@@ -256,6 +285,7 @@ type StandardTopologyBaseInput = {
   readonly hasDebugLines: boolean;
   readonly hasUiOverlay: boolean;
   readonly directTargetOutput: boolean;
+  readonly directNeedsPresentBlit?: boolean | undefined;
   readonly outputColorFormats: readonly GPUTextureFormat[];
   readonly hasExternalOutputTarget: boolean;
   readonly hasExternalDepthTarget: boolean;
@@ -269,6 +299,7 @@ type StandardTopologyBaseInput = {
   readonly hasSingleLayerMedium?: boolean | undefined;
   readonly waterUnderwater?: boolean | undefined;
   readonly hasForwardOnlyDeferred?: boolean | undefined;
+  readonly hasFullDeferredContextY?: boolean | undefined;
   readonly forwardScreenShadow?:
     | { readonly format: 'r8unorm' | 'rgba8unorm'; readonly neutral: boolean }
     | undefined;
@@ -385,7 +416,8 @@ function resolveDeferredTopology(
   const deferredSsr = deferredPath && input.deferredSsr?.enabled === true;
   const deferredSubsurface =
     deferredPath &&
-    features.some((f) => f.enabled !== false && f.name === 'kernel.subsurface-scatter');
+    (features.some((f) => f.enabled !== false && f.name === 'kernel.subsurface-scatter') ||
+      (input.compactGbuffer !== true && base.hasFullDeferredContextY === true));
   const hasForwardOnlyDeferred = deferredPath && base.hasForwardOnlyDeferred === true;
   const hasDeferredSceneData =
     hasForwardOnlyDeferred &&
@@ -628,118 +660,120 @@ function resolvePrepassTopology(params: {
   };
 }
 
+function topologyPostVariantKey(topology: KernelStandardGraphTopology): string {
+  const gtaoDownsample =
+    topology.deferredGtao === true ? (topology.deferredGtaoDownsample ?? 0) : 0;
+  const lensFlare =
+    topology.hasLensFlare === true ? (topology.lensFlareConsumerKind ?? 'grade') : '';
+  return `${gtaoDownsample}:${topology.forwardScreenShadow?.format ?? ''}:${lensFlare}`;
+}
+
+function topologyShadowArrayKey(topology: KernelStandardGraphTopology): string {
+  return `${topology.csmArrayLayers ?? 0}:${topology.spotArrayLayers ?? 0}:${topology.pointCubeArrayLayers ?? 0}`;
+}
+
 function formatTopologyKeyString(
   topology: KernelStandardGraphTopology,
   base: StandardTopologyBaseInput,
   features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
 ): string {
-  return [
-    topology.hdrFormat,
-    topology.outputFormat,
-    Number(topology.headless),
-    Number(topology.compositeOnly === true),
-    Number(topology.supportsCompute === true),
-    Number(topology.forwardPrepass === true),
-    topology.prepassMode,
-    Number(topology.msaaTemporal === true),
-    Number(topology.needsMsaaDepthResolve === true),
-    Number(topology.hasVelocityFeature === true),
-    Number(base.hasExternalOutputTarget),
-    Number(base.directTargetOutput),
-    Number(topology.directOutputMergedPass === true),
-    base.outputColorFormats.join('+'),
-    Number(base.hasExternalDepthTarget),
-    Number(base.hasBackgroundTexture),
-    Number(base.hasStencil),
-    Number(base.supportsDepth32FloatStencil8),
-    Number(base.hasTransmission),
-    Number(topology.hasContactShadow === true),
-    Number(base.hasOpaqueDepthSnapshot),
-    Number(base.hasOpaqueColorSnapshot),
-    Number(topology.supportsScene4Bgl),
-    topology.hasShadowLight ? `1:${Number(base.hasStaticShadowLayer === true)}` : 0,
-    topology.bloomFormat ?? topology.hdrFormat,
-    Number(topology.bloomPrefilter === true),
-    Number(topology.hasSkybox),
-    Number(topology.hasTransparent),
-    topology.sampleCount,
-    Number(topology.aoEnabled === true),
-    Number(topology.mrtGBuffer === true),
-    Number(topology.compactGbuffer === true),
-    Number(topology.compactGbufferChannels === true),
-    Number(topology.deferredPath === true),
-    Number(topology.deferredAo === true),
-    Number(topology.deferredGtao === true),
-    topology.deferredGtao === true
-      ? `${Number(topology.deferredGtaoSpatialFilter)}:${Number(topology.deferredGtaoTemporalFilter)}:${Number(topology.deferredGtaoDownsample)}:${Number(topology.deferredGtaoUseNormals)}:${Number(topology.deferredGtaoCompute)}`
-      : 0,
-    Number(topology.deferredSsr === true),
-    Number(topology.forwardPrepassDepth === true),
-    Number(topology.forwardInlineSsr === true),
-    Number(topology.forwardFullDepthSsao === true),
-    topology.hzbMipCount,
-    Number(topology.deferredSubsurface === true),
-    Number(topology.hasForwardOnlyDeferred === true),
-    Number(topology.hasDeferredSceneData === true),
-    Number(topology.hasLabeledSceneDepth === true),
-    Number(topology.deferredVisibleSurface === true),
-    Number(topology.deferredVisibleSurfaceTwoPhase === true),
-    Number(topology.opaqueHzbTwoPhase === true),
-    topology.forwardScreenShadow === undefined
-      ? 0
-      : `${topology.forwardScreenShadow.format}:${Number(topology.forwardScreenShadow.neutral)}`,
-    Number(topology.hasWaterSlw === true),
-    Number(base.hasSingleLayerMedium === true),
-    Number(base.waterUnderwater === true),
-    Number(topology.hasUnderwaterPostProcess === true),
-    Number(base.forwardPositionOnlyDepth !== false),
-    topology.renderScale ?? 1,
-    Number(topology.bloomEnabled),
-    Number(topology.fxaaEnabled),
-    Number(topology.hasChromaticAberration === true),
-    Number(topology.hasLensEffectsOutput === true),
-    Number(topology.hasBarrelDistortion === true),
-    Number(topology.hasMotionBlur === true),
-    topology.hasLensFlare === true
-      ? `${topology.lensFlareConsumerKind ?? 'grade'}:${Number(topology.lensFlarePortable === true)}`
-      : 0,
-    Number(topology.hasDebugLines),
-    Number(topology.hasUiOverlay),
-    Number(topology.hasReadback),
-    Number(topology.hasLdrReadback === true),
-    topology.snapshotCopyCount ?? 0,
-    topology.extraReadbackFormats?.join(',') ?? '',
-    formatWaveBcdTopologyKeySuffix(topology),
-    encodeFeatureTopologyKey(features),
-  ].join(':');
-}
-
-function formatWaveBcdTopologyKeySuffix(topology: KernelStandardGraphTopology): string {
-  const bcd = [
-    topology.outputContract ?? 'v2',
-    Number(topology.outputDither !== false),
-    topology.outputColorSpace ?? 'srgb',
-    Number(topology.premultipliedAlpha === true),
-    Number(topology.hasColorLut === true),
-    topology.bloomQuality ?? 5,
-    topology.forwardScreenRoute ?? 'none',
-    Number(topology.hasOpaqueFog === true),
-    Number(topology.unfoggedOpaque === true),
-    Number(topology.oitEnabled === true),
-    Number(topology.hasPartialViewport === true),
-    Number(topology.hasTypedShadowArrays === true),
-    topology.csmArrayLayers ?? 0,
-    topology.spotArrayLayers ?? 0,
-    topology.pointCubeArrayLayers ?? 0,
-    Number(topology.supportsCubeArrayDepth !== false),
-    Number(topology.float16Filterable !== false),
-    Number(topology.r16floatRenderable !== false),
-    Number(topology.rg16floatRenderable !== false),
-    Number(topology.rgba16floatRenderable !== false),
-    Number(topology.supportsStorageTexture !== false),
-    Number(topology.hasPlanarReflectionInline === true),
-  ];
-  return bcd.join('.');
+  const b0 =
+    Number(topology.headless === true) |
+    (Number(topology.compositeOnly === true) << 1) |
+    (Number(topology.supportsCompute === true) << 2) |
+    (Number(topology.forwardPrepass === true) << 3) |
+    (Number(topology.msaaTemporal === true) << 4) |
+    (Number(topology.needsMsaaDepthResolve === true) << 5) |
+    (Number(topology.hasVelocityFeature === true) << 6) |
+    (Number(base.hasExternalOutputTarget) << 7) |
+    (Number(base.directTargetOutput) << 8) |
+    (Number(topology.directOutputMergedPass === true) << 9) |
+    (Number(topology.directNeedsPresentBlit === true) << 10) |
+    (Number(base.hasExternalDepthTarget) << 11) |
+    (Number(base.hasBackgroundTexture) << 12) |
+    (Number(base.hasStencil) << 13) |
+    (Number(base.supportsDepth32FloatStencil8) << 14) |
+    (Number(base.hasTransmission) << 15) |
+    (Number(topology.hasContactShadow === true) << 16) |
+    (Number(base.hasOpaqueDepthSnapshot) << 17) |
+    (Number(base.hasOpaqueColorSnapshot) << 18) |
+    (Number(topology.supportsScene4Bgl) << 19) |
+    (Number(topology.hasShadowLight) << 20) |
+    (Number(topology.hasShadowLight && base.hasStaticShadowLayer === true) << 21) |
+    (Number(topology.bloomPrefilter === true) << 22) |
+    (Number(topology.hasSkybox) << 23) |
+    (Number(topology.hasTransparent) << 24) |
+    (Number(topology.aoEnabled === true) << 25) |
+    (Number(topology.mrtGBuffer === true) << 26) |
+    (Number(topology.compactGbuffer === true) << 27) |
+    (Number(topology.compactGbufferChannels === true) << 28) |
+    (Number(topology.deferredPath === true) << 29) |
+    (Number(topology.deferredAo === true) << 30);
+  const b1 =
+    Number(topology.deferredGtao === true) |
+    (Number(topology.deferredSsr === true) << 1) |
+    (Number(topology.forwardPrepassDepth === true) << 2) |
+    (Number(topology.forwardInlineSsr === true) << 3) |
+    (Number(topology.forwardFullDepthSsao === true) << 4) |
+    (Number(topology.deferredSubsurface === true) << 5) |
+    (Number(topology.hasForwardOnlyDeferred === true) << 6) |
+    (Number(topology.hasDeferredSceneData === true) << 7) |
+    (Number(topology.hasLabeledSceneDepth === true) << 8) |
+    (Number(topology.deferredVisibleSurface === true) << 9) |
+    (Number(topology.deferredVisibleSurfaceTwoPhase === true) << 10) |
+    (Number(topology.opaqueHzbTwoPhase === true) << 11) |
+    (Number(topology.hasWaterSlw === true) << 12) |
+    (Number(base.hasSingleLayerMedium === true) << 13) |
+    (Number(base.waterUnderwater === true) << 14) |
+    (Number(topology.hasUnderwaterPostProcess === true) << 15) |
+    (Number(base.forwardPositionOnlyDepth !== false) << 16) |
+    (Number(topology.bloomEnabled) << 17) |
+    (Number(topology.fxaaEnabled) << 18) |
+    (Number(topology.hasChromaticAberration === true) << 19) |
+    (Number(topology.hasLensEffectsOutput === true) << 20) |
+    (Number(topology.hasBarrelDistortion === true) << 21) |
+    (Number(topology.hasMotionBlur === true) << 22) |
+    (Number(topology.hasDebugLines) << 23) |
+    (Number(topology.hasUiOverlay) << 24) |
+    (Number(topology.hasReadback) << 25) |
+    (Number(topology.hasLdrReadback === true) << 26) |
+    (Number(topology.outputDither !== false) << 27) |
+    (Number(topology.premultipliedAlpha === true) << 28) |
+    (Number(topology.hasColorLut === true) << 29) |
+    (Number(topology.hasOpaqueFog === true) << 30);
+  const b2 =
+    Number(topology.unfoggedOpaque === true) |
+    (Number(topology.oitEnabled === true) << 1) |
+    (Number(topology.hasPartialViewport === true) << 2) |
+    (Number(topology.hasTypedShadowArrays === true) << 3) |
+    (Number(topology.supportsCubeArrayDepth !== false) << 4) |
+    (Number(topology.float16Filterable !== false) << 5) |
+    (Number(topology.r16floatRenderable !== false) << 6) |
+    (Number(topology.rg16floatRenderable !== false) << 7) |
+    (Number(topology.rgba16floatRenderable !== false) << 8) |
+    (Number(topology.supportsStorageTexture !== false) << 9) |
+    (Number(topology.hasPlanarReflectionInline === true) << 10) |
+    (topology.deferredGtao === true
+      ? (Number(topology.deferredGtaoSpatialFilter) << 11) |
+        (Number(topology.deferredGtaoTemporalFilter) << 12) |
+        (Number(topology.deferredGtaoUseNormals) << 13) |
+        (Number(topology.deferredGtaoCompute) << 14)
+      : 0) |
+    (Number(topology.hasLensFlare === true && topology.lensFlarePortable === true) << 15) |
+    (Number(topology.forwardScreenShadow?.neutral === true) << 16);
+  const outFmts =
+    base.outputColorFormats.length === 0
+      ? ''
+      : base.outputColorFormats.length === 1
+        ? base.outputColorFormats[0]
+        : base.outputColorFormats.join('+');
+  const rbFmts =
+    topology.extraReadbackFormats === undefined || topology.extraReadbackFormats.length === 0
+      ? ''
+      : topology.extraReadbackFormats.length === 1
+        ? topology.extraReadbackFormats[0]
+        : topology.extraReadbackFormats.join(',');
+  return `${topology.hdrFormat}:${topology.outputFormat}:${topology.prepassMode}:${outFmts}:${topology.bloomFormat ?? topology.hdrFormat}:${topology.sampleCount}:${topology.hzbMipCount}:${topology.renderScale ?? 1}:${topology.snapshotCopyCount ?? 0}:${rbFmts}:${topologyPostVariantKey(topology)}:${topology.outputContract ?? 'v2'}:${topology.outputColorSpace ?? 'srgb'}:${topology.bloomQuality ?? 5}:${topology.forwardScreenRoute ?? 'none'}:${topologyShadowArrayKey(topology)}:${b0}:${b1}:${b2}:${encodeFeatureTopologyKey(features)}`;
 }
 
 function resolveForwardScreenRouteTopology(
@@ -1026,7 +1060,7 @@ export function packSpotShadowUniforms(
   const rSafe = Math.max(1, atlasRows);
   const wScale = 1 / cSafe;
   const hScale = 1 / rSafe;
-  const i32 = new Int32Array(f.buffer, f.byteOffset, f.length);
+  const i32 = getCachedBufferI32View(f);
   for (let s = 0; s < MAX_SPOT_SHADOW_SLOTS; s++) {
     i32[SPOT_SHADOW_LIGHTS_FLOAT_OFFSET + s] = -1;
     const vpBase = SPOT_SHADOW_VP_FLOAT_OFFSET + s * 16;
@@ -1084,6 +1118,9 @@ export function encodeStandardViewRenderFlags(
   }
   if (externalOpaqueFog) flags |= KERNEL_VIEW_FLAG_EXTERNAL_OPAQUE_FOG;
   if (solarTransmittance) flags |= KERNEL_VIEW_FLAG_SOLAR_TRANSMITTANCE;
+  if (isCameraProjOrtho(input.camera.proj) || input.camera.projection === 'orthographic') {
+    flags |= KERNEL_VIEW_FLAG_IS_ORTHO;
+  }
   flags |= (temporalFrameIndex & 0xffff) << 16;
   return flags >>> 0;
 }
@@ -1397,15 +1434,14 @@ export function packStandardViewTailUniforms(
   f[viewMatOffset + 20] = input.camera.clipIntersection === true ? 1.0 : 0.0;
   f[viewMatOffset + 21] = shadowNormalBias;
   const clipCapsActive =
-    input.camera.clipCaps === true &&
-    (input.camera.clippingPlane !== undefined || input.camera.clippingPlane1 !== undefined);
+    input.camera.clipCaps === true && (hasAnyViewClippingPlane(input.camera) || cp1 !== undefined);
   f[viewMatOffset + 22] = clipCapsActive ? 1.0 : 0.0;
   f[viewMatOffset + 23] = isCameraProjOrtho(input.camera.proj) ? 1.0 : 0.0;
   const viewportPacked =
     ((Math.max(1, input.width | 0) & 0xffff) | ((Math.max(1, input.height | 0) & 0xffff) << 16)) >>>
     0;
-  // view_flags: [render flags, packed viewport, bitcast(surfaceMipBias), 0] at 180..183.
-  const u32 = new Uint32Array(f.buffer, f.byteOffset, f.length);
+  // view_flags: [render flags, packed viewport, bitcast(surfaceMipBias), clip plane metadata] at 180..183.
+  const u32 = getCachedBufferU32View(f);
   u32[viewMatOffset + 24] = encodeStandardViewRenderFlags(
     input,
     shadowLight,
@@ -1418,7 +1454,7 @@ export function packStandardViewTailUniforms(
   );
   u32[viewMatOffset + 25] = viewportPacked >>> 0;
   writeStandardViewMipBias(f, u32, input, tailExtras?.surfaceMipBias);
-  u32[viewMatOffset + 27] = 0;
+  u32[viewMatOffset + 27] = applyExtendedViewClippingPlanes(f, viewMatOffset, input.camera);
   packPointShadowBiasUniform(f, viewMatOffset + 28, input.lights, pointShadows);
   packSpotShadowUniforms(f, spotShadows, activeCascadeVps, atlasCols, atlasRows);
   // Floats 356..371 are cloud_shadow_origin/right/up/dir (packed by renderer when active).
@@ -1469,6 +1505,7 @@ export function packStandardViewTailUniforms(
   }
   packForwardSsrViewUniform(f, 452, input, forwardSsrUniform);
   packShadowPcssViewUniform(f, 476, shadowLight);
+  packStandardViewWaveETail(f, u32, input, temporalActive, temporalFrameIndex, tailExtras);
 }
 
 function writeStandardViewMipBias(
@@ -1509,6 +1546,7 @@ function packViewDirectOutputUniform(
       input.premultipliedAlpha ??
       input.camera.premultipliedAlpha ??
       false,
+    honorMaterialToneMapped: input.camera.honorMaterialToneMapped === true,
   });
 }
 
@@ -1537,8 +1575,15 @@ function packForwardSsrViewUniform(
   f[offset + 19] = forwardSsrUniform?.maxRoughness ?? 0.65;
   const camNear =
     input.camera.near !== undefined && input.camera.near > 0 ? input.camera.near : 0.1;
+  const rawFar = input.camera.far;
   const camFar =
-    input.camera.far !== undefined && input.camera.far > camNear ? input.camera.far : 100;
+    rawFar === undefined
+      ? 100
+      : !Number.isFinite(rawFar) || rawFar <= 0
+        ? 0
+        : rawFar > camNear
+          ? rawFar
+          : 100;
   const camOrtho =
     isCameraProjOrtho(input.camera.proj) || input.camera.projection === 'orthographic';
   f[offset + 20] = camNear;
@@ -1689,8 +1734,54 @@ export function runStandardFrameCulls(
   return ok({ mainCullId: mc.value.cullId, shadowCullIds, planarCullIds });
 }
 
+function clampUnit(v: number): number {
+  return Math.min(1, Math.max(0, v));
+}
+
+function packMaterialSubsurfaceUniform(
+  input: KernelStandardMaterialInput,
+  out: Float32Array,
+): void {
+  if (input.shadingModel === 'subsurface' || input.shadingModel === 'preintegrated-skin') {
+    out[76] = clampUnit(input.subsurfaceColor?.[0] ?? 0.9);
+    out[77] = clampUnit(input.subsurfaceColor?.[1] ?? 0.25);
+    out[78] = clampUnit(input.subsurfaceColor?.[2] ?? 0.15);
+    out[79] = clampUnit(input.subsurfaceOpacity ?? 0.5);
+    return;
+  }
+  const sssMm = input.subsurfaceProfileMm;
+  const sssMask = input.subsurfaceScatterMask ?? 0.0;
+  if (sssMm !== undefined && sssMask > 0.1) {
+    out[76] = clampUnit((sssMm[0] ?? 0) / 12);
+    out[77] = clampUnit((sssMm[1] ?? 0) / 12);
+    out[78] = clampUnit((sssMm[2] ?? 0) / 12);
+    out[79] = clampUnit(sssMask);
+    return;
+  }
+  packFoliageOrZeroSubsurfaceUniform(input, out);
+}
+
+function packFoliageOrZeroSubsurfaceUniform(
+  input: KernelStandardMaterialInput,
+  out: Float32Array,
+): void {
+  const isFoliage =
+    input.shadingModel === 'two-sided-foliage' ||
+    input.twoSidedFoliage === true ||
+    (input.diffuseTransmission ?? 0) > 0;
+  if (isFoliage) {
+    out[76] = clampUnit(input.diffuseTransmissionColor?.[0] ?? 1);
+    out[77] = clampUnit(input.diffuseTransmissionColor?.[1] ?? 1);
+    out[78] = clampUnit(input.diffuseTransmissionColor?.[2] ?? 1);
+    out[79] = 0;
+    return;
+  }
+  out[76] = out[77] = out[78] = out[79] = 0;
+}
+
 function packPhysicalMaterialParams(input: KernelStandardMaterialInput, out: Float32Array): void {
-  out[15] = input.sheen ?? 0.0;
+  const sc = input.sheenColor;
+  out[15] = input.sheen ?? (sc !== undefined && (sc[0] > 0 || sc[1] > 0 || sc[2] > 0) ? 1.0 : 0.0);
   out[24] = input.clearcoat ?? 0.0;
   out[25] = input.clearcoatRoughness ?? 0.0;
   out[26] = input.sheenRoughness ?? 1.0;
@@ -1699,7 +1790,7 @@ function packPhysicalMaterialParams(input: KernelStandardMaterialInput, out: Flo
   out[29] = input.sheenColor?.[1] ?? 0.0;
   out[30] = input.sheenColor?.[2] ?? 0.0;
   out[31] = input.transmission ?? 0.0;
-  out[32] = input.anisotropy ?? 0.0;
+  out[32] = input.anisotropy ?? input.anisotropyStrength ?? 0.0;
   out[33] = input.anisotropyRotation ?? 0.0;
   out[34] = input.specularIntensity ?? 1.0;
   out[35] = input.bumpScale ?? 0.0;
@@ -1707,35 +1798,32 @@ function packPhysicalMaterialParams(input: KernelStandardMaterialInput, out: Flo
     out[36] = input.specularColor?.[0] ?? 1.0;
     out[37] = input.specularColor?.[1] ?? 1.0;
     out[38] = input.specularColor?.[2] ?? 1.0;
-    out[39] = 0.0;
+    out[39] = input.iridescence ?? (input.shadingModel === 'iridescence' ? 1.0 : 0.0);
   }
-  if (out.length >= 76) {
-    out[68] = input.thickness ?? 0.0;
-    const attenDist = input.attenuationDistance;
-    out[69] =
-      attenDist !== undefined && Number.isFinite(attenDist) && attenDist > 0 ? attenDist : 0.0;
-    out[70] = input.transmissionTextureScale ?? 1.0;
-    out[71] = input.thicknessTextureScale ?? 1.0;
-    out[72] = input.attenuationColor?.[0] ?? 1.0;
-    out[73] = input.attenuationColor?.[1] ?? 1.0;
-    out[74] = input.attenuationColor?.[2] ?? 1.0;
-    out[75] = 0.0;
-  }
-  if (out.length >= 80) {
-    const sssMm = input.subsurfaceProfileMm;
-    const sssMask = input.subsurfaceScatterMask ?? 0.0;
-    if (sssMm !== undefined && sssMask > 0.1) {
-      out[76] = Math.min(1, Math.max(0, (sssMm[0] ?? 0) / 12));
-      out[77] = Math.min(1, Math.max(0, (sssMm[1] ?? 0) / 12));
-      out[78] = Math.min(1, Math.max(0, (sssMm[2] ?? 0) / 12));
-      out[79] = Math.min(1, Math.max(0, sssMask));
-    } else {
-      out[76] = 0;
-      out[77] = 0;
-      out[78] = 0;
-      out[79] = 0;
-    }
-  }
+  if (out.length >= 76) packMaterialTransmissionAndIridescenceWords(input, out);
+  if (out.length >= 80) packMaterialSubsurfaceUniform(input, out);
+}
+
+function packMaterialTransmissionAndIridescenceWords(
+  input: KernelStandardMaterialInput,
+  out: Float32Array,
+): void {
+  out[68] = input.thickness ?? 0.0;
+  const attenDist = input.attenuationDistance;
+  out[69] =
+    attenDist !== undefined && Number.isFinite(attenDist) && attenDist > 0 ? attenDist : 0.0;
+  out[70] = input.transmissionTextureScale ?? 1.0;
+  out[71] = input.thicknessTextureScale ?? 1.0;
+  out[72] = input.attenuationColor?.[0] ?? 1.0;
+  out[73] = input.attenuationColor?.[1] ?? 1.0;
+  out[74] = input.attenuationColor?.[2] ?? 1.0;
+  const irIor =
+    Math.round(Math.min(1, Math.max(0, (input.iridescenceIor ?? 1.3) - 1.0)) * 255) & 0xff;
+  const irMax =
+    Math.round(Math.min(2040, Math.max(0, input.iridescenceThicknessMax ?? 400)) / 8) & 0xff;
+  const irMin =
+    Math.round(Math.min(2040, Math.max(0, input.iridescenceThicknessMin ?? 100)) / 8) & 0xff;
+  out[75] = (irIor | (irMax << 8) | (irMin << 16)) >>> 0;
 }
 
 function packMaterialExtraFlags(input: KernelStandardMaterialInput): number {
@@ -1753,10 +1841,56 @@ function packMaterialExtraFlags(input: KernelStandardMaterialInput): number {
     (input.noBlending === true ? 2048 : 0) |
     (input.mirroredFrontFace === true ? 4096 : 0) |
     (input.additive === true ? 8192 : 0) |
-    (input.hasBumpMap === true ? 16384 : 0) |
+    (input.hasBumpMap === true || input.bumpTextureKey !== undefined ? 16384 : 0) |
     (input.hasAlphaTexture === true ? 32768 : 0) |
-    (alphaCh << 16)
+    (alphaCh << 16) |
+    (input.toneMapped === false ? 262144 : 0)
   );
+}
+
+function packShadingModelMetaWord(input: KernelStandardMaterialInput): number {
+  const shAlpha =
+    input.shadowAlphaMode === 'opaque' ? 2 : input.shadowAlphaMode === 'texture' ? 1 : 0;
+  const thinStg =
+    input.thinTranslucentStage === 'filter' ? 1 : input.thinTranslucentStage === 'radiance' ? 2 : 0;
+  const profileId =
+    (input.compactSubsurfaceProfileId ?? input.subsurfaceCompactProfileId ?? 1) & 0xff;
+  return (
+    (encodeKernelShadingModelCode(input.shadingModel) |
+      (profileId << 8) |
+      ((shAlpha & 3) << 16) |
+      ((thinStg & 3) << 18)) >>>
+    0
+  );
+}
+
+function resolveDiffuseTransmissionFactor(input: KernelStandardMaterialInput): number {
+  if (input.diffuseTransmission !== undefined) return input.diffuseTransmission;
+  return input.shadingModel === 'two-sided-foliage' || input.twoSidedFoliage === true ? 0.5 : 0.0;
+}
+
+function packMaterialLocalClippingPlanes(
+  input: KernelStandardMaterialInput,
+  out: Float32Array,
+): void {
+  const clipPlanes = input.clippingPlanes;
+  const diffTrans = resolveDiffuseTransmissionFactor(input);
+  if (clipPlanes !== undefined && clipPlanes.length > 0 && out.length >= 68) {
+    const cnt = Math.min(6, clipPlanes.length);
+    out[40] = cnt;
+    out[41] = input.clippingIntersection === true ? 1.0 : 0.0;
+    out[42] = input.clipShadows === true ? 1.0 : 0.0;
+    out[43] = diffTrans;
+    for (let i = 0; i < cnt; i++) {
+      const p = clipPlanes[i];
+      if (p !== undefined) out.set(p, 44 + i * 4);
+    }
+    return;
+  }
+  if (out.length >= 44) {
+    out[40] = out[41] = out[42] = 0;
+    out[43] = diffTrans;
+  }
 }
 
 export function packMaterialParams(input: KernelStandardMaterialInput, out: Float32Array): void {
@@ -1774,29 +1908,10 @@ export function packMaterialParams(input: KernelStandardMaterialInput, out: Floa
   out[13] = input.normalScaleY ?? nsX;
   out[14] = input.envMapIntensity ?? 1.0;
   writeMaterialUvTransform(out, input.uvTransform);
+  out[22] = input.flipYSlotMask ?? 0;
+  out[23] = packShadingModelMetaWord(input);
   packPhysicalMaterialParams(input, out);
-  const clipPlanes = input.clippingPlanes;
-  if (clipPlanes !== undefined && clipPlanes.length > 0 && out.length >= 68) {
-    const cnt = Math.min(6, clipPlanes.length);
-    out[40] = cnt;
-    out[41] = input.clippingIntersection === true ? 1.0 : 0.0;
-    out[42] = input.clipShadows === true ? 1.0 : 0.0;
-    out[43] = 0.0;
-    for (let i = 0; i < cnt; i++) {
-      const p = clipPlanes[i];
-      if (p !== undefined) {
-        out[44 + i * 4] = p[0];
-        out[44 + i * 4 + 1] = p[1];
-        out[44 + i * 4 + 2] = p[2];
-        out[44 + i * 4 + 3] = p[3];
-      }
-    }
-  } else if (out.length >= 44) {
-    out[40] = 0;
-    out[41] = 0;
-    out[42] = 0;
-    out[43] = 0;
-  }
+  packMaterialLocalClippingPlanes(input, out);
   if (input.extraParams !== undefined && input.extraParams.length > 0) {
     out.set(input.extraParams, MATERIAL_UBO_FLOATS);
   }
@@ -2312,6 +2427,10 @@ export function buildKernelTextureDesc(
       ? {}
       : { textureBindingViewDimension: input.textureBindingViewDimension }),
     usage: cfg.usage,
+    ...(input.prefilterEnvCubemap ? { prefilterEnvCubemap: true } : {}),
+    ...(input.prefilterBlurSigma !== undefined && input.prefilterBlurSigma > 0
+      ? { prefilterBlurSigma: input.prefilterBlurSigma }
+      : {}),
     ...(updateTextureId === undefined ? {} : { updateTextureId }),
     ...(input.label === undefined ? {} : { label: input.label }),
   };
@@ -2405,4 +2524,489 @@ export class PendingMaterialParamQueue<TRec extends { readonly params: Float32Ar
     publication.accept(writer);
     return ok(undefined);
   }
+}
+
+function hasAnyViewClippingPlane(camera: KernelStandardCameraInput): boolean {
+  return camera.clippingPlane !== undefined || (camera.clippingPlanes?.length ?? 0) > 0;
+}
+
+function applyExtendedViewClippingPlanes(
+  f: Float32Array,
+  viewMatOffset: number,
+  camera: KernelStandardCameraInput,
+): number {
+  const extra = camera.clippingPlanes;
+  const cp0 = camera.clippingPlane ?? extra?.[0];
+  if (camera.clippingPlane === undefined && cp0 !== undefined) {
+    f.set(cp0, 132);
+  }
+  const cp1 = camera.clippingPlane1 ?? extra?.[1];
+  if (camera.clippingPlane1 === undefined && cp1 !== undefined) {
+    f.set(cp1, viewMatOffset + 16);
+  }
+  return packActiveClipPlaneMeta(cp0, cp1, extra);
+}
+
+function packActiveClipPlaneMeta(
+  cp0: readonly [number, number, number, number] | undefined,
+  cp1: readonly [number, number, number, number] | undefined,
+  extra: readonly (readonly [number, number, number, number])[] | undefined,
+): number {
+  let mask = 0;
+  if (cp0 !== undefined) mask |= 1;
+  if (cp1 !== undefined) mask |= 2;
+  if (extra !== undefined) {
+    for (let i = 2; i < Math.min(6, extra.length); i++) {
+      if (extra[i] !== undefined) mask |= 1 << i;
+    }
+  }
+  let count = 0;
+  for (let i = 0; i < 6; i++) {
+    if ((mask & (1 << i)) !== 0) count = i + 1;
+  }
+  return ((count & 0xff) | ((mask & 0x3f) << 8)) >>> 0;
+}
+
+function packStandardViewExtraClipPlanes(
+  f: Float32Array,
+  extraPlanes: readonly (readonly [number, number, number, number])[] | undefined,
+): void {
+  for (let idx = 0; idx < 4; idx++) {
+    const plane = extraPlanes?.[idx + 2];
+    const base = VIEW_UNIFORM_CLIP_PLANES_EXT_FLOAT_OFFSET + idx * 4;
+    f[base] = plane?.[0] ?? 0;
+    f[base + 1] = plane?.[1] ?? 0;
+    f[base + 2] = plane?.[2] ?? 0;
+    f[base + 3] = plane?.[3] ?? 0;
+  }
+}
+
+function applyPreViewTranslationToStandardExpFog(
+  f: Float32Array,
+  fog: KernelStandardFrameInput['fog'],
+  pvt: readonly [number, number, number] | undefined,
+): void {
+  if (pvt === undefined || fog?.mode !== 'exp') return;
+  const falloff = fog.heightFalloff ?? 0;
+  if (falloff === 0) return;
+  f[124] = (fog.density ?? 0.02) * Math.exp(Math.max(-60, Math.min(60, falloff * pvt[1])));
+}
+
+function resolveStandardViewMipBias(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  tailExtras?: { readonly surfaceMipBias?: number | undefined },
+): number {
+  const mipBias =
+    tailExtras?.surfaceMipBias ?? input.surfaceMipBias ?? input.camera.surfaceMipBias ?? 0;
+  return Number.isFinite(mipBias) ? mipBias : 0;
+}
+
+function packStandardViewWaveETail(
+  f: Float32Array,
+  u32: Uint32Array,
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  temporalActive: boolean,
+  temporalFrameIndex: number,
+  tailExtras?: { readonly surfaceMipBias?: number | undefined },
+): void {
+  // VIEW_UNIFORM_BYTES = 2048 (VIEW_UNIFORM_FLOATS = 512, including translated_world_origin)
+  if (f.length < 512) return;
+  packStandardViewExtraClipPlanes(f, input.camera.clippingPlanes);
+  f[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET] = resolveStandardViewMipBias(input, tailExtras);
+  f[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 1] =
+    ((temporalFrameIndex & 0xff) * ((Math.sqrt(5) - 1) * 0.5)) % 1;
+  f[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 2] = temporalActive ? 1 : 0;
+  f[VIEW_UNIFORM_SURFACE_MIP_BIAS_VEC_FLOAT_OFFSET + 3] =
+    input.camera.fogStartsAtMirror === true ? 1 : 0;
+  const vp = input.camera.viewport;
+  const elapsedSeconds = input.elapsedSeconds ?? 0;
+  const timeSec = Number.isFinite(elapsedSeconds) ? elapsedSeconds : 0;
+  f[VIEW_UNIFORM_FRAME_TIME_VIEWPORT_FLOAT_OFFSET] = timeSec;
+  f[VIEW_UNIFORM_FRAME_TIME_VIEWPORT_FLOAT_OFFSET + 1] = timeSec;
+  f[VIEW_UNIFORM_FRAME_TIME_VIEWPORT_FLOAT_OFFSET + 2] = vp?.[0] ?? 0;
+  f[VIEW_UNIFORM_FRAME_TIME_VIEWPORT_FLOAT_OFFSET + 3] = vp?.[1] ?? 0;
+  const rawPvt = input.camera.preViewTranslation;
+  const pvt = rawPvt ?? computePreViewTranslationF64(input.camera.position);
+  f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET] = pvt[0];
+  f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 1] = pvt[1];
+  f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 2] = pvt[2];
+  f[VIEW_UNIFORM_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET + 3] =
+    input.camera.sunSourceRadius ?? 0.00465;
+  u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET] = 0;
+  u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 1] = input.compactGbuffer === true ? 1 : 0;
+  u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 2] = rawPvt !== undefined ? 1 : 0;
+  u32[VIEW_UNIFORM_SUBSURFACE_PROFILE_META_U32_OFFSET + 3] = 0;
+  applyPreViewTranslationToStandardExpFog(f, input.fog, rawPvt);
+}
+
+const FORWARD_ONLY_SHADING_MODELS = new Set<string>([
+  'unlit',
+  'clear-coat',
+  'sheen',
+  'cloth',
+  'anisotropy',
+  'iridescence',
+  'thin-translucent',
+  'hair',
+  'eye',
+  'phong',
+  'toon',
+  'matcap',
+  'depth',
+  'distance',
+  'shadow-catcher',
+]);
+
+const FORWARD_ONLY_EXTENDED_SLOTS = new Set<string>([
+  'clearcoatTexture',
+  'clearcoatRoughnessTexture',
+  'clearcoatNormalTexture',
+  'sheenColorTexture',
+  'sheenRoughnessTexture',
+  'iridescenceTexture',
+  'iridescenceThicknessTexture',
+  'anisotropyTexture',
+  'transmissionTexture',
+  'thicknessTexture',
+  'gradientMapTexture',
+  'matcapTexture',
+]);
+
+function hasForwardOnlyPhysicalScalars(input: KernelStandardMaterialInput): boolean {
+  if (input.clearcoatEnabled === true || (input.clearcoat ?? 0) > 0) return true;
+  if ((input.sheen ?? 0) > 0 || (input.clothWeight ?? 0) > 0) return true;
+  const sc = input.sheenColor;
+  if (sc !== undefined && (sc[0] > 0 || sc[1] > 0 || sc[2] > 0)) return true;
+  if (Math.abs(input.anisotropy ?? input.anisotropyStrength ?? 0) > 0) return true;
+  return (input.iridescence ?? 0) > 0 || (input.transmission ?? 0) > 0;
+}
+
+function hasForwardOnlyCoatOrSheenTextures(input: KernelStandardMaterialInput): boolean {
+  return (
+    input.clearcoatTextureKey !== undefined ||
+    input.clearcoatRoughnessTextureKey !== undefined ||
+    input.clearcoatNormalTextureKey !== undefined ||
+    input.sheenColorTextureKey !== undefined ||
+    input.sheenRoughnessTextureKey !== undefined
+  );
+}
+
+function hasForwardOnlySpecOrLobeTextures(input: KernelStandardMaterialInput): boolean {
+  return (
+    input.iridescenceTextureKey !== undefined ||
+    input.iridescenceThicknessTextureKey !== undefined ||
+    input.anisotropyTextureKey !== undefined ||
+    input.transmissionTextureKey !== undefined ||
+    input.thicknessTextureKey !== undefined ||
+    input.gradientMapTextureKey !== undefined ||
+    input.matcapTextureKey !== undefined
+  );
+}
+
+function hasForwardOnlyPhysicalLayer(input: KernelStandardMaterialInput): boolean {
+  return (
+    hasForwardOnlyPhysicalScalars(input) ||
+    hasForwardOnlyCoatOrSheenTextures(input) ||
+    hasForwardOnlySpecOrLobeTextures(input)
+  );
+}
+
+export function needsForwardInDeferred(input: KernelStandardMaterialInput): boolean {
+  if (input.forwardOnlyInDeferred === true) return true;
+  if (input.unlit === true) return true;
+  if (input.shadingModel !== undefined && FORWARD_ONLY_SHADING_MODELS.has(input.shadingModel)) {
+    return true;
+  }
+  if (hasForwardOnlyPhysicalLayer(input)) return true;
+  if (input.customDeferredGbufferShaderKey !== undefined) return false;
+  if (input.customShaderKey !== undefined) return true;
+  if (
+    input.surfaceModuleWgsl !== undefined &&
+    /\bfn\s+finish_surface\s*\(/.test(input.surfaceModuleWgsl)
+  ) {
+    return true;
+  }
+  if (input.extendedMaps !== undefined) {
+    for (const [k, v] of Object.entries(input.extendedMaps)) {
+      if (v !== undefined && FORWARD_ONLY_EXTENDED_SLOTS.has(k)) return true;
+    }
+  }
+  return false;
+}
+
+type BackgroundFormatShader =
+  | 'envBg'
+  | 'envBgDepth'
+  | 'envBgCube'
+  | 'envBgCubeDepth'
+  | 'skybox'
+  | 'skyboxDepth'
+  | 'presentBlit';
+
+export function resolveSceneFormatShaderOverrides(
+  directTargetOutput: boolean,
+  directMergedPass: boolean,
+  sceneFormat: GPUTextureFormat,
+  hdrFormat: GPUTextureFormat,
+  outputFormat: GPUTextureFormat,
+  getShader: (kind: BackgroundFormatShader) => ShaderProgramId,
+): Partial<KernelStandardPipelineFrame['shaders']> {
+  const useDepthBackground = directTargetOutput && directMergedPass;
+  const overrides: Partial<KernelStandardPipelineFrame['shaders']> = {};
+  if (useDepthBackground || sceneFormat !== hdrFormat) {
+    const envDepth = getShader('envBgDepth');
+    const envCubeDepth = getShader('envBgCubeDepth');
+    const skyboxDepth = getShader('skyboxDepth');
+    Object.assign(overrides, {
+      envBackground: useDepthBackground ? envDepth : getShader('envBg'),
+      envBackgroundCube: useDepthBackground ? envCubeDepth : getShader('envBgCube'),
+      skybox: useDepthBackground ? skyboxDepth : getShader('skybox'),
+      envBackgroundDepth: envDepth,
+      envBackgroundCubeDepth: envCubeDepth,
+      skyboxDepth,
+    });
+  }
+  if (directTargetOutput && sceneFormat !== outputFormat) {
+    Object.assign(overrides, { presentBlitOutput: getShader('presentBlit') });
+  }
+  return overrides;
+}
+
+export function overlayFrameShaders<T extends object>(base: T, overrides: Partial<T>): T {
+  return Object.defineProperties(
+    Object.create(base),
+    Object.getOwnPropertyDescriptors(overrides),
+  ) as T;
+}
+
+export function destroyShaderIdRecord(
+  destroyShaderProgram: (id: ShaderProgramId) => void,
+  shaders: object,
+): void {
+  const seen = new Set<ShaderProgramId>();
+  for (const id of Object.values(shaders)) {
+    if (typeof id === 'number' && id !== 0 && !seen.has(id as ShaderProgramId)) {
+      seen.add(id as ShaderProgramId);
+      destroyShaderProgram(id as ShaderProgramId);
+    }
+  }
+}
+
+export function recordPreviousUnjitteredViewProj(
+  dst: Float32Array,
+  camera: {
+    readonly unjitteredViewProj?: Float32Array | undefined;
+    readonly viewProj: Float32Array;
+  },
+): void {
+  const prevVpSrc = camera.unjitteredViewProj ?? camera.viewProj;
+  if (prevVpSrc.length >= 16) {
+    dst.set(prevVpSrc.subarray(0, 16));
+  }
+}
+
+export interface MaterialPredicateEntry {
+  readonly transparent: boolean;
+  readonly queue: number;
+  readonly input: KernelStandardMaterialInput;
+  readonly baseColorTexId?: unknown;
+  readonly normalTexId?: unknown;
+  readonly metallicRoughnessTexId?: unknown;
+  readonly emissiveTexId?: unknown;
+  readonly occlusionTexId?: unknown;
+}
+
+export function hasAnyFullDeferredContextYMaterial(
+  materials: ReadonlyMap<unknown, MaterialPredicateEntry>,
+): boolean {
+  for (const mat of materials.values()) {
+    if (mat.transparent) continue;
+    const sm = mat.input.shadingModel;
+    if (
+      sm === 'subsurface' ||
+      sm === 'preintegrated-skin' ||
+      sm === 'two-sided-foliage' ||
+      (mat.input.diffuseTransmission ?? 0) > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasAnyForwardOnlyDeferredMaterial(
+  materials: ReadonlyMap<unknown, MaterialPredicateEntry>,
+): boolean {
+  for (const mat of materials.values()) {
+    if (!mat.transparent && needsForwardInDeferred(mat.input)) return true;
+  }
+  return false;
+}
+
+export function hasAnyDeferredGbufferMaterial(
+  materials: ReadonlyMap<unknown, MaterialPredicateEntry>,
+): boolean {
+  for (const mat of materials.values()) {
+    if (!mat.transparent && !needsForwardInDeferred(mat.input)) return true;
+  }
+  return false;
+}
+
+export function hasUncoveredForwardScreenShadowMaterial(
+  materials: ReadonlyMap<unknown, MaterialPredicateEntry>,
+): boolean {
+  for (const mat of materials.values()) {
+    if (mat.transparent) continue;
+    const inp = mat.input;
+    if (inp.customShaderKey !== undefined && inp.customScreenShadowShaderKey === undefined) {
+      return true;
+    }
+    if (
+      (inp.clearcoat ?? 0) > 0 ||
+      (inp.sheen ?? 0) > 0 ||
+      (inp.anisotropy ?? 0) > 0 ||
+      (inp.transmission ?? 0) > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasAnyCustomOpaqueMaterial(
+  materials: ReadonlyMap<unknown, MaterialPredicateEntry>,
+): boolean {
+  for (const mat of materials.values()) {
+    if (!mat.transparent && mat.input.customShaderKey !== undefined) return true;
+  }
+  return false;
+}
+
+export function hasAnyCustomMaskedMaterial(
+  materials: ReadonlyMap<unknown, MaterialPredicateEntry>,
+): boolean {
+  for (const mat of materials.values()) {
+    if (
+      !mat.transparent &&
+      mat.input.customShaderKey !== undefined &&
+      (mat.queue === 2346 || mat.queue === 2450 || mat.queue === 2489 || mat.queue === 2490)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasAnyTexturedMaterial(
+  materials: ReadonlyMap<unknown, MaterialPredicateEntry>,
+): boolean {
+  for (const mat of materials.values()) {
+    if (
+      mat.baseColorTexId !== undefined ||
+      mat.normalTexId !== undefined ||
+      mat.metallicRoughnessTexId !== undefined ||
+      mat.emissiveTexId !== undefined ||
+      mat.occlusionTexId !== undefined
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function syncHostVisibleAndTemporalFrame(
+  host: {
+    readonly supportsScene4Bgl: boolean;
+    syncVisibleSurfaceFrame(
+      vs: KernelStandardFrameInput['visibleSurface'],
+      deferredPath: boolean,
+      geometryLane: 'automatic' | 'direct' | undefined,
+      width: number,
+      height: number,
+      camera?: KernelStandardCameraInput | undefined,
+      needsTemporalUpload?: boolean | undefined,
+    ): void;
+  },
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  directTargetOutput: boolean,
+  topology: {
+    readonly deferredSsr?: boolean | undefined;
+    readonly deferredVisibleSurface?: boolean | undefined;
+    readonly hasDeferredSceneData?: boolean | undefined;
+    readonly msaaTemporal?: boolean | undefined;
+  },
+  width: number,
+  height: number,
+): void {
+  const canUse4Bgl = host.supportsScene4Bgl && !directTargetOutput;
+  const needsTemporalUpload =
+    canUse4Bgl &&
+    (topology.deferredSsr === true ||
+      topology.deferredVisibleSurface === true ||
+      topology.hasDeferredSceneData === true ||
+      topology.msaaTemporal === true);
+  host.syncVisibleSurfaceFrame(
+    input.visibleSurface,
+    input.deferredPath === true && canUse4Bgl,
+    input.geometryLane,
+    width,
+    height,
+    input.camera,
+    needsTemporalUpload,
+  );
+}
+
+export function hasBoundStandardTexture(material: CachedMaterialRecord): boolean {
+  return (
+    material.baseColorTexId !== undefined ||
+    material.normalTexId !== undefined ||
+    material.metallicRoughnessTexId !== undefined ||
+    material.emissiveTexId !== undefined ||
+    material.occlusionTexId !== undefined
+  );
+}
+
+export function isMaskedCustomMaterial(material: CachedMaterialRecord): boolean {
+  return (
+    material.masked ||
+    material.canDiscard ||
+    material.queue === 2346 ||
+    material.queue === 2450 ||
+    material.queue === 2489 ||
+    material.queue === 2490
+  );
+}
+
+export function lacksForwardScreenShadow(input: KernelStandardMaterialInput): boolean {
+  return (
+    (input.customShaderKey !== undefined && input.customScreenShadowShaderKey === undefined) ||
+    (input.clearcoat ?? 0) > 0 ||
+    (input.sheen ?? 0) > 0 ||
+    (input.anisotropy ?? 0) > 0 ||
+    (input.transmission ?? 0) > 0
+  );
+}
+
+export function hasRenderableDebugLines(host: StandardRendererPassHost): boolean {
+  return host.debugLineVertexCount > 0 && host.debugLineBuffer !== undefined;
+}
+
+export function canMergeDirectForwardOutput(
+  input: Omit<KernelStandardFrameInput, 'objects'>,
+  output: {
+    readonly directTargetOutput: boolean;
+    readonly outputColorFormats: readonly GPUTextureFormat[];
+  },
+  host: StandardRendererPassHost,
+): boolean {
+  return (
+    output.directTargetOutput &&
+    input.directOutput === true &&
+    output.outputColorFormats.length <= 1 &&
+    input.outputDepthTextureId === undefined &&
+    input.camera.hasTransmission !== true &&
+    input.needOpaqueDepthSnapshot !== true &&
+    input.needOpaqueColorSnapshot !== true &&
+    !hasRenderableDebugLines(host)
+  );
 }

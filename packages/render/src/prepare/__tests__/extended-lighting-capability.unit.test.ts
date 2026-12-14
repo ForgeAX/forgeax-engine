@@ -1,5 +1,6 @@
-import type { RhiCaps, RhiDevice } from '@forgeax/engine-rhi';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { describe, expect, it } from 'vitest';
+import type { RhiDevice } from '../../__tests__/test-rhi-types.fixture';
 import { deriveExtendedLightingCapability } from '../extended-lighting/resources';
 
 const device = {

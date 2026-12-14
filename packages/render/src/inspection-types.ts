@@ -1200,6 +1200,30 @@ export interface CameraViewInspection {
   readonly visibility: { readonly explicitlyHidden: number };
 }
 
+/** Renderer-owned facts about `Skin` palette publication. */
+export interface SkinningInspection {
+  /** Skinned entities with a published palette. */
+  readonly skinned: number;
+  /** Distinct palettes: entities with the same skeleton, joint list and blend share one. */
+  readonly palettes: number;
+  /** Entities whose palette is published as dual quaternions. */
+  readonly dualQuaternion: number;
+  /**
+   * `Skin.dualQuaternion` entities blended linearly because a joint has shear,
+   * reflection or non-uniform scale; `joint` is the first such skin joint index.
+   */
+  readonly linearFallback: readonly { readonly entity: number; readonly joint: number }[];
+  /**
+   * Work of the last sync: joint world matrices read, palettes rebuilt and palettes
+   * uploaded. A frame in which no joint moved reads and uploads nothing.
+   */
+  readonly lastSync: {
+    readonly jointReads: number;
+    readonly paletteBuilds: number;
+    readonly uploads: number;
+  };
+}
+
 /** Why a `Cloth` / `Flesh` entity is drawn in its rest mesh instead of its pose. */
 export type DeformationRejection =
   | 'binding-asset-unavailable'

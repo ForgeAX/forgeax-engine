@@ -5,7 +5,7 @@ import { createBoxGeometry, packInterleavedVertexAttributes } from '@forgeax/eng
 import { definePack } from '@forgeax/engine/pack/source';
 import { Materials, MeshFilter, MeshRenderer } from '@forgeax/engine/render';
 import { ChildOf, Name, Transform } from '@forgeax/engine/scene';
-import { Skin } from '@forgeax/engine/skinning';
+import { Skin } from '@forgeax/engine/geometry/skinning';
 import type {
   AnimationClip,
   MaterialAsset,

@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createNativeCookCache } from '@forgeax/engine-ddc';
+import { createNativeCookCache } from '@forgeax/engine-pack/ddc';
 import { NativeCookerRegistry } from '@forgeax/engine-pack/native-cooker';
 import { afterEach, expect, it } from 'vitest';
 

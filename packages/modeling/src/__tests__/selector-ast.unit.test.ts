@@ -1,12 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
-import {
-  decodeSelectorAst,
-  encodeSelectorAst,
-  evaluateSelectorAst,
-  Selector,
-  sel,
-} from '../selectors';
+import { encodeSelectorAst, evaluateSelectorAst, Selector, sel } from '../selectors';
+import { decodeSelectorAst } from './helpers/selector-ast-decoder';
 
 describe('SelectorAst pure-data representation and FXSL binary codec', () => {
   it('marks all built-in sel.* expressions as pure AST without JS closures', () => {

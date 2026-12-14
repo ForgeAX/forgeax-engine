@@ -34,13 +34,12 @@ import {
   unregisterBakeSessionFinalizer,
 } from '@forgeax/modeling-kernel';
 import { maxOf, minOf } from '../arrays';
-import { fromBase64 } from '../base64';
 import { cos, sin } from '../dmath';
 import { type ModelingError, type ModelingErrorCode, modelingError } from '../errors';
 import { exportMesh, type NormalMode } from '../finish';
 import { decodeSnapshot, encodeSnapshot } from '../fxem';
 import { length, newell, sub, type Tuple3 } from '../geom';
-import { EditMesh, NONE } from '../mesh';
+import { EditMesh, FACE_FLOAT, NONE } from '../mesh';
 import {
   adoptRustMesh,
   kernelErrorToModelingError,
@@ -48,7 +47,6 @@ import {
 } from '../mesh-store-rust';
 import { canExportInRust, rustStoreExportMesh } from '../rust-mesh-export';
 import { decodeSrgb } from '../texture';
-import type { BaseTriangles } from './bake-cage';
 import { TS_BACKEND_IDENTITY } from './boolean-ts';
 import type {
   BackendOutput,
@@ -1066,7 +1064,7 @@ export function resolveBakeCagePlan(
     toRustSurface(detailSurface) as RustBakeSurfaceInput,
     rustParams,
   );
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error));
   return ok(cagePlan(res.value.value));
 }
@@ -1093,7 +1091,7 @@ function attachAnalyticToSession(
     verify: req.verify,
     budgetLimit: remaining,
   });
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const attached = res.value.value;
   if (!work.spend(attached.workUnits)) return err(work.failure as ModelingError);
@@ -1120,7 +1118,7 @@ export function prepareBake(
     rustParams,
     remaining,
   );
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const session = res.value.value;
   if (!work.spend(session.workUnits)) {
@@ -1145,7 +1143,7 @@ export function computeAnalyticOverrides(
   const analytic = prepared.analytic;
   if (analytic === undefined || !analytic.active.some((a) => a === 1)) return ok([]);
   const solved = rustBakeAnalyticSolveSamplesFull(prepared.baker.handle, { kind: 'rows', rows });
-  if (!solved.ok) return err(modelingError('model-internal', solved.error.reason));
+  if (!solved.ok) return err(kernelErrorToModelingError(solved.error));
   if (!solved.value.ok) return err(mapRustBakeError(solved.value.error));
   return ok(solved.value.value);
 }
@@ -1168,7 +1166,7 @@ export function bakeRows(
     analyticNeedRay: prepared.analytic?.needRay === true,
     wantOcclusionGroups: occlusionGroups !== undefined,
   });
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const out = res.value.value;
   if (!work.spend(out.workUnits)) return err(work.failure as ModelingError);
@@ -1494,7 +1492,7 @@ export function finishBake(
   if (params.target === 'vertex') {
     const remaining = Math.max(0, work.budget - work.units);
     const vRes = rustBakeVerticesFull(baker.handle, remaining);
-    if (!vRes.ok) return err(modelingError('model-internal', vRes.error.reason));
+    if (!vRes.ok) return err(kernelErrorToModelingError(vRes.error));
     if (!vRes.value.ok) return err(mapRustBakeError(vRes.value.error, work));
     const vout = vRes.value.value;
     if (!work.spend(vout.workUnits)) return err(work.failure as ModelingError);
@@ -1531,7 +1529,7 @@ export function finishBake(
       counts[i] = (counts[i] as number) + (part.counts[i] as number);
   }
   const clustered = rustBakeClusterFindingsFull(baker.handle, counts, concatFindings(parts));
-  if (!clustered.ok) return err(modelingError('model-internal', clustered.error.reason));
+  if (!clustered.ok) return err(kernelErrorToModelingError(clustered.error));
   const analytic = analyticReport(prepared, counts);
   return ok(
     assembleBakeOutput({
@@ -1573,7 +1571,7 @@ function runSingleShotRustBake(
     rustParams,
     remaining,
   );
-  if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+  if (!res.ok) return err(kernelErrorToModelingError(res.error));
   if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
   const out = res.value.value;
   if (!work.spend(out.workUnits)) return err(work.failure as ModelingError);
@@ -1813,7 +1811,7 @@ export function resolveBakeCagePlanMeshes(
       detailSurface: toRustSurface(detailSurface.value) as RustBakeSurfaceInput,
       params: rustParams,
     });
-    if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+    if (!res.ok) return err(kernelErrorToModelingError(res.error));
     if (!res.value.ok) return err(mapRustBakeError(res.value.error));
     return ok(cagePlan(res.value.value));
   } finally {
@@ -1881,7 +1879,7 @@ function attachAnalyticMeshAndFinish(
       verify: req.verify,
       budgetLimit: Math.max(0, work.budget - work.units),
     });
-    if (!aRes.ok) return err(modelingError('model-internal', aRes.error.reason));
+    if (!aRes.ok) return err(kernelErrorToModelingError(aRes.error));
     if (!aRes.value.ok) return err(mapRustBakeError(aRes.value.error, work));
     if (!work.spend(aRes.value.value.workUnits)) return err(work.failure as ModelingError);
     const withAnalytic: PreparedBake = { ...prepared, analytic: aRes.value.value };
@@ -1962,7 +1960,7 @@ export function runBakeJobMeshes(
       params: rustParams,
       budgetLimit: Math.max(0, work.budget - work.units),
     });
-    if (!res.ok) return err(modelingError('model-internal', res.error.reason));
+    if (!res.ok) return err(kernelErrorToModelingError(res.error));
     if (!res.value.ok) return err(mapRustBakeError(res.value.error, work));
     const session = res.value.value;
     if (!work.spend(session.workUnits)) {
@@ -2072,3 +2070,84 @@ export const tsBakeBackend: ComputeBackend = {
     return runBakeJob(request as ComputeJobRequest<'bake'>, work) as never;
   },
 };
+
+/**
+ * Shared bake cage constants, base triangle metadata shape, and floater-face helper.
+ * Cage resolution, hard-edge blending, direction-field interpolation, steep-wall estimation,
+ * and hovering stray analysis live in the Rust kernel (`bake/full_cage.rs`, `bake/full.rs`).
+ */
+
+/** Floater faces of a detail: the floater tag's faces and floating detail shells. */
+export function floaterFaces(mesh: EditMesh, tag: string | undefined): Uint8Array {
+  const out = new Uint8Array(mesh.faceHighWater);
+  const t = tag === undefined ? -1 : mesh.tagNames.indexOf(tag);
+  for (const f of mesh.faces()) {
+    const floating = ((mesh.fFlags[f] as number) & FACE_FLOAT) !== 0;
+    if (floating || (t >= 0 && mesh.hasTag(f, t))) out[f] = 1;
+  }
+  return out;
+}
+
+export interface BaseTriangles {
+  readonly position: ArrayLike<number>;
+  readonly indices: ArrayLike<number>;
+  /** Per triangle: group index. */
+  readonly group: Int32Array;
+  readonly averaged: Float64Array;
+  readonly shading: Float64Array;
+  readonly face: Float64Array;
+  /** Per triangle: its face carries the group's `{ face: tag }` direction tag. */
+  readonly tagged: Uint8Array;
+}
+
+/** Smallest cosine between a corresponding detail triangle and the ray direction. */
+export const FACING_MIN = 0.1;
+
+/** Base64 of FXEM snapshots in JSON transports (cook sources, transfer normals). */
+
+const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+/** Bytes per encoded chunk: a multiple of 3, and 4/3 of it stays under the argument limit of String.fromCharCode. */
+const BASE64_CHUNK = 3 * 8192;
+const PAD = '='.charCodeAt(0);
+
+/**
+ * Encodes in chunks joined once: appending one character at a time builds a rope of one
+ * V8 cons-string node per character, about 32 bytes each, so a 10 MB snapshot would hold
+ * hundreds of MB until the string is flattened (the Pack Worker heap is 256 MB).
+ */
+export function toBase64(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  const codes = new Array<number>((BASE64_CHUNK / 3) * 4);
+  for (let start = 0; start < bytes.length; start += BASE64_CHUNK) {
+    const end = Math.min(bytes.length, start + BASE64_CHUNK);
+    let c = 0;
+    for (let i = start; i < end; i += 3) {
+      const n = ((bytes[i] as number) << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+      codes[c++] = ALPHABET.charCodeAt((n >> 18) & 63);
+      codes[c++] = ALPHABET.charCodeAt((n >> 12) & 63);
+      codes[c++] = i + 1 < bytes.length ? ALPHABET.charCodeAt((n >> 6) & 63) : PAD;
+      codes[c++] = i + 2 < bytes.length ? ALPHABET.charCodeAt(n & 63) : PAD;
+    }
+    chunks.push(String.fromCharCode(...codes.slice(0, c)));
+  }
+  return chunks.join('');
+}
+
+export function fromBase64(text: string): Uint8Array | undefined {
+  if (text.length % 4 !== 0) return undefined;
+  const pad = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array((text.length / 4) * 3 - pad);
+  let o = 0;
+  for (let i = 0; i < text.length; i += 4) {
+    let n = 0;
+    for (let k = 0; k < 4; k++) {
+      const ch = text[i + k] as string;
+      const v = ch === '=' ? 0 : ALPHABET.indexOf(ch);
+      if (v < 0) return undefined;
+      n = (n << 6) | v;
+    }
+    for (const shift of [16, 8, 0]) if (o < out.length) out[o++] = (n >> shift) & 255;
+  }
+  return out;
+}

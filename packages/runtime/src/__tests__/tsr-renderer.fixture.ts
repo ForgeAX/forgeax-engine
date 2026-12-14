@@ -18,7 +18,6 @@ import {
 } from '@forgeax/engine-render';
 import type { RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import {
-  type attachRecorder,
   buildFrameModel,
   decodeTape,
   kernelDeviceRecorder,
@@ -28,9 +27,10 @@ import {
   summarizePasses,
   tapeDigest,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
+import type { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../internal-renderer-host-shim';
 import { checkPixels, createDisplayP3Scene } from './display-p3.fixture';
 

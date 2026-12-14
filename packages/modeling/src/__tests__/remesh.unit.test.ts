@@ -1,8 +1,8 @@
 import { rustSoupSurfaceDeviation } from '@forgeax/modeling-kernel';
 import { describe, expect, it, vi } from 'vitest';
+import { segmentDistance2 } from '../compute/boolean-ts';
 import { TriangleBvh } from '../compute/bvh';
 import { runComputeJob } from '../compute/job';
-import { segmentDistance2 } from '../compute/mesh-query';
 import { tsProcessBackend } from '../compute/process-backend';
 import { faceNormal, meshVolume, type Tuple3 } from '../geom';
 import { checkInvariants, invariantChecksEnabled } from '../invariants';

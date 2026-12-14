@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { model } from '../model';
 import { type NurbsSurface, nurbs } from '../nurbs';
-import { checkSurfaceQuality, D09_CLASSES } from '../surface-quality';
+import { checkSurfaceQuality, D09_CLASSES } from '../surface-analysis';
 
 const S = (n: number) => Array.from({ length: n + 1 }, (_, i) => i / n);
 const grid = (f: (a: number, b: number) => [number, number, number]): NurbsSurface => {

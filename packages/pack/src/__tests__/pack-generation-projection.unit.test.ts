@@ -25,6 +25,19 @@ function project(text: string) {
 }
 
 describe('live generation isolation imports', () => {
+  it('admits only the Skin schema at the exact geometry skinning entry points', () => {
+    for (const specifier of [
+      '@forgeax/engine/geometry/skinning',
+      '@forgeax/engine-geometry/skinning',
+    ]) {
+      const text = source(specifier).replace('model, sel', 'Skin');
+      expect(() => project(text)).not.toThrow();
+      expect(() => project(text.replace('Skin', 'skinningPlugin as Skin'))).toThrow();
+      expect(() => project(text.replace(specifier, `${specifier}/plugin`))).toThrow();
+      expect(() => project(text.replace(specifier, `${specifier}?raw`))).toThrow();
+    }
+  });
+
   it('admits reflection probe authoring without admitting renderer execution', () => {
     for (const specifier of ['@forgeax/engine/render', '@forgeax/engine-render']) {
       const text = source(specifier).replace(
@@ -59,6 +72,35 @@ describe('live generation isolation imports', () => {
     );
     expect(() => project(sceneWater)).not.toThrow();
     expect(() => project(sceneWater.replace('waterMaterialFamilySlots', 'waterPlugin'))).toThrow();
+  });
+
+  it('admits authored timers and tweens while rejecting their systems', () => {
+    const timed = source('@forgeax/engine/scene').replace(
+      "import { model, sel } from '@forgeax/engine/scene';",
+      "import { Timer, TimerFinish, Tween, TweenEase } from '@forgeax/engine/scene';",
+    );
+    expect(() => project(timed)).not.toThrow();
+    expect(() => project(timed.replace('TweenEase', 'AdvanceTimers'))).toThrow();
+  });
+
+  it('admits the pointer-target marker while rejecting its plugin', () => {
+    for (const specifier of [
+      '@forgeax/engine/runtime/picking',
+      '@forgeax/engine-runtime/picking',
+    ]) {
+      const text = source(specifier).replace('model, sel', 'Pickable');
+      expect(() => project(text)).not.toThrow();
+      expect(() => project(text.replace('Pickable', 'pointerTargetsPlugin'))).toThrow();
+    }
+  });
+
+  it('admits the pure camera placement function while rejecting scene runtime helpers', () => {
+    const placed = source('@forgeax/engine/scene').replace(
+      "import { model, sel } from '@forgeax/engine/scene';",
+      "import { orbitPosition, Transform } from '@forgeax/engine/scene';",
+    );
+    expect(() => project(placed)).not.toThrow();
+    expect(() => project(placed.replace('orbitPosition', 'stepOrbitFollow'))).toThrow();
   });
 
   it('keeps rejecting packages outside the pure generation surface', () => {

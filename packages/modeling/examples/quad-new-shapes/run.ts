@@ -5,7 +5,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { cylinder } from '../../src/brep/build.ts';
 import { measure } from '../../src/brep/measure.ts';
-import { applyPattern, circularPattern } from '../../src/brep/pattern.ts';
+import { applyPattern, circularPattern } from '../../src/brep/build.ts';
 import { quadrangulate } from '../../src/brep/quad.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import type { P3 } from '../../src/brep/vec.ts';

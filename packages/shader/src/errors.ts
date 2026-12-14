@@ -8,7 +8,7 @@
 //   @forgeax/engine-types; `.detail` narrows by its own `code`.
 //
 // This runtime package owns the class so build-time producers
-// (@forgeax/engine-naga, @forgeax/engine-shader-compiler) construct the same
+// (@forgeax/engine-shader-compiler/naga, @forgeax/engine-shader-compiler) construct the same
 // class and `instanceof ShaderError` holds on every path. Dependency direction
 // stays build-time -> runtime; this file imports no build-core package.
 
@@ -44,7 +44,7 @@ interface ShaderErrorInit {
  *
  * **Do not `new` this directly** — construct via the factory helpers here
  * (`manifestMalformed` / `shaderNotFound` / `materialShaderNotFound`) or the
- * build-time ones in `@forgeax/engine-naga` (`compileFailed` / `initFailed`).
+ * build-time ones in `@forgeax/engine-shader-compiler/naga` (`compileFailed` / `initFailed`).
  */
 export class ShaderError extends Error {
   override readonly name: 'ShaderError' = 'ShaderError';
@@ -136,10 +136,10 @@ export function materialShaderNotFound(args: {
 
 // === Result<T, E> ====================================================================
 //
-// Round 3 fix-up F-P0-1: Result is re-exported from @forgeax/engine-rhi so the
+// Round 3 fix-up F-P0-1: Result is re-exported from @forgeax/engine-types so the
 // `.unwrap()` / `.unwrapOr()` method-chain surface (AGENTS.md §Adapter /
 // Device IDE-friendly template + 50+ JSDoc @example anchors) is identical
-// across the @forgeax/engine-rhi + @forgeax/engine-shader public surfaces (charter
+// across the @forgeax/engine-types + @forgeax/engine-shader public surfaces (charter
 // proposition 5: consistent abstraction). The previous local duplicate
 // (plain field-only Result) caused TS structural-mismatch when ShaderRegistry
 // values flowed into RHI-typed signatures.
@@ -150,4 +150,4 @@ export {
   type Result,
   type ResultErr,
   type ResultOk,
-} from '@forgeax/engine-rhi';
+} from '@forgeax/engine-types';

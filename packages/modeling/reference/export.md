@@ -122,7 +122,7 @@ sockets, merged weights renormalised and a reported pose displacement.
 bend, bevel, a boolean, subdivision, sweep, array, revolve and the hinge, gear and spring
 recipes, support loops on a crease; boolean spike parts, voxel union, remesh, `uv.auto` and a G2 surface blend with isoparm export offline).
 `src/__tests__/perf-tiers.unit.test.ts` gates every case's p90 against its tier budget and,
-with `FORGEAX_UPDATE_GOLDEN=1`, rewrites `reports/perf-tiers.json` and `.md` (median, p90,
+with `FORGEAX_UPDATE_GOLDEN=1`, rewrites `baselines/perf-tiers.json` and `.md` (median, p90,
 `finish()` time and per-operation `durationMs`). The gate measures the CPU time of its
 thread where Node reports it (wall time otherwise), so a loaded host rarely fails it, and
 measures an over-budget case up to three times; the budgets are absolute, the report numbers
@@ -130,7 +130,7 @@ host-dependent. `npx vitest bench bench/perf-tiers.bench.ts` runs the same cases
 
 `bench/scale-f1.mjs` measures large-assembly scale: it appends `--parts` (default 400) bevelled
 cylinders into one session (606 k triangles at the defaults), exports it and runs Import LOD
-generation plus `lodTopologyReport`, then writes `reports/scale-<date>.json` with faces,
+generation plus `lodTopologyReport`, then writes `baselines/scale-<date>.json` with faces,
 triangles, per-phase milliseconds (build, export, lod, lodTopology), `peakRssMb`
 (`process.resourceUsage().maxRSS`), `peakHeapUsedMb` (sampled at phase boundaries; add
 `--expose-gc` to start from a collected heap), per-LOD triangles and a linear extrapolation to

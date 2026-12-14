@@ -46,10 +46,10 @@
     "./pack-authoring": "./src/pack-authoring.ts"
   },
   "dependencies": {
-    "@forgeax/engine-host": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
     "@forgeax/engine-tool-runtime": "workspace:*",
-    "ws": "^8.21.0"
+    "ws": "^8.21.0",
+    "@forgeax/engine-devkit": "workspace:*"
   },
   "engines": {
     "node": ">=22"

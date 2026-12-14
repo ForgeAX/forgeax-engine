@@ -1,5 +1,13 @@
-import { defineComponent } from '@forgeax/engine-ecs';
+import { defineComponent, defineResource } from '@forgeax/engine-ecs';
 import { WATER_BUOYANCY_DEFAULTS as B } from '@forgeax/engine-types';
+
+/**
+ * Engine-owned: the WaterInfo output generation a World's water install last accepted for a
+ * body entity. The water Scene install provides it; renderer inspection reads it.
+ */
+export const WaterInfoOutputGenerations = defineResource<
+  (bodyEntity: number) => number | undefined
+>('WaterInfoOutputGenerations');
 
 /** Scene bindings keep stable asset identity; all vector fields use m/Y-up. */
 export const WaterBodyInstance = defineComponent('WaterBodyInstance', {

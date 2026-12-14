@@ -1,9 +1,9 @@
 // Hero-blaster faces that kept triangles after the rounded-rectangle caps (#671), rebuilt standalone (centimetres).
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import { box, cylinder, extrude } from '../../src/brep/build.ts';
-import { filletPrism } from '../../src/brep/fillet.ts';
-import { applyPattern, circularPattern } from '../../src/brep/pattern.ts';
-import { transformShape } from '../../src/brep/transform.ts';
+import { filletPrism } from '../../src/brep/ops.ts';
+import { applyPattern, circularPattern } from '../../src/brep/build.ts';
+import { transformShape } from '../../src/brep/build.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import type { P3 } from '../../src/brep/vec.ts';
 import { cos, sin } from '../../src/dmath.ts';

@@ -16,7 +16,7 @@ import {
   createVfxRuntimeHost,
   type VfxRuntimeHost,
   type VfxRuntimeHostControl,
-} from '@forgeax/engine/vfx-render';
+} from '@forgeax/engine/vfx/render';
 import { spawnCamera, type Vec3 } from '../../../lab/stage';
 import { installMemoryPack } from '../../asset-formats/fixtures/memory-pack';
 import {

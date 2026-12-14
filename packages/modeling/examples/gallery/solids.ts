@@ -1,5 +1,5 @@
 // The planar-boolean solids of the gallery, each with the element size used for every quad mode.
-import { booleanSolids } from '../../src/brep/boolean.ts';
+import { booleanSolids } from '../../src/brep/ops.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { block, buildBracket } from '../planar-boolean/bracket.ts';
 import { must } from './common.ts';

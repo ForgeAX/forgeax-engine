@@ -12,7 +12,7 @@ export { Camera, MeshFilter, renderComponentsPlugin } from '@forgeax/engine/rend
 export { kernelDeviceRecorder } from '@forgeax/engine/rhi-debug';
 export { createKernelCompatRenderer } from '@forgeax/engine/runtime';
 export { scenePlugin, Transform, PropagateTransforms, PropagateTransformsFixed } from '@forgeax/engine/scene';
-export { skinningPlugin } from '@forgeax/engine/skinning';
+export { skinningPlugin } from '@forgeax/engine/geometry/skinning';
 export { loadSkeletalMotionScene } from './skeletal-motion-scene';
 
 export { default as physics3d } from '@forgeax/engine/physics-rapier3d';

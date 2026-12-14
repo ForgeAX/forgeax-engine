@@ -18,6 +18,13 @@ export { decodeReplicationPacket, encodeReplicationPacket } from './replication/
 export * from './replication/constants';
 export * from './replication/errors';
 export type {
+  ReplicaFieldBlend,
+  ReplicaInterpolation,
+  ReplicaInterpolationSpec,
+  ReplicaPresentedValue,
+} from './replication/interpolation';
+export { defineReplicaInterpolation } from './replication/interpolation';
+export type {
   DefineReplicationOptions,
   ReplicationLimits,
   ReplicationProfile,

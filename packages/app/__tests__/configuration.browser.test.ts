@@ -1,6 +1,6 @@
 import { page } from 'vitest/browser';
 import { createApp } from '@forgeax/engine-app/browser';
-import { createHostAudioConsumer } from '@forgeax/engine-audio-webaudio';
+import { createHostAudioConsumer } from '@forgeax/engine-audio/webaudio';
 import { expect, it } from 'vitest';
 
 it.each([

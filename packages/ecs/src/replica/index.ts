@@ -5,9 +5,18 @@
 // are translated by field plan; no consumer-specific shaping happens on either side.
 //
 // The delta is plain data (numbers, arrays, typed arrays, strings) and survives structured clone.
+// Fixed-size numeric array fields (positions, rotations, matrices) cross as one array per field
+// and section, so a moved entity adds elements to a clone, not objects.
 
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { type Component, componentDefinition } from '../component';
+import {
+  type Component,
+  componentDefinition,
+  isScalarFieldType,
+  type ScalarFieldType,
+  type ScalarLayout,
+  type TypedArrayFor,
+} from '../component';
 import type { EntityHandle } from '../entity-handle';
 import {
   createStateProjection,
@@ -16,6 +25,7 @@ import {
 } from '../projection/state-projection';
 import { isRelationshipTarget } from '../relationship-index';
 import type { EcsError, World } from '../world';
+import { worldRead } from '../world-read';
 
 const SLOT_MASK = 0x00ff_ffff;
 const NONE = -1;
@@ -26,9 +36,18 @@ const COMPONENT_RADIX = 4096;
 export interface WorldReplicaSection {
   /** Index into the declared component list. */
   readonly component: number;
-  /** Source entity handles that carry a new value, parallel to `values`. */
+  /** Source entity handles that carry a new value. */
   readonly entities: number[];
-  readonly values: Record<string, unknown>[];
+  /**
+   * One object per entity with the fields that are not packed; present when the component has
+   * such fields.
+   */
+  readonly values?: Record<string, unknown>[];
+  /**
+   * Each fixed-size numeric array field of the component: the entities' values in `entities`
+   * order, field length elements each. Present when the component has such fields.
+   */
+  packed?: Record<string, TypedArrayFor<ScalarFieldType>>;
   /** Source entity handles whose membership changed and that do not hold this component. */
   readonly absent: number[];
   /**
@@ -85,6 +104,35 @@ function replicableFields(component: Component): readonly string[] {
   return componentDefinition(component).fieldNames.filter((name) => !local.has(name));
 }
 
+interface PackedField {
+  readonly name: string;
+  readonly arity: number;
+  readonly ctor: ScalarLayout['viewCtor'];
+}
+
+/** Fixed-size arrays of numbers: no references, so they cross as plain elements. */
+function packedFields(component: Component): readonly PackedField[] {
+  const plans = componentDefinition(component).plan.fields;
+  const out: PackedField[] = [];
+  for (const name of replicableFields(component)) {
+    const plan = plans[name];
+    if (
+      plan?.kind !== 'fixed-array' ||
+      plan.reference !== undefined ||
+      !isScalarFieldType(plan.array.elementType)
+    )
+      continue;
+    out.push({ name, arity: plan.arity, ctor: plan.element.viewCtor });
+  }
+  return out;
+}
+
+/** Replicable fields that cross inside each row's object. */
+function rowFields(component: Component): readonly string[] {
+  const packed = new Set(packedFields(component).map((field) => field.name));
+  return replicableFields(component).filter((name) => !packed.has(name));
+}
+
 function isBound(value: unknown): boolean {
   if (value === null || value === undefined || value === 0) return false;
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
@@ -115,14 +163,17 @@ class ReplicaReadWork {
   readonly emptied: boolean[] = [];
   private readonly bySection: (WorldReplicaSection | undefined)[];
 
-  constructor(componentCount: number) {
-    this.bySection = new Array(componentCount);
+  constructor(private readonly rows: readonly (readonly string[])[]) {
+    this.bySection = new Array(rows.length);
   }
 
   section(component: number): WorldReplicaSection {
     let section = this.bySection[component];
     if (section === undefined) {
-      section = { component, entities: [], values: [], absent: [] };
+      section =
+        (this.rows[component] as readonly string[]).length > 0
+          ? { component, entities: [], values: [], absent: [] }
+          : { component, entities: [], absent: [] };
       this.bySection[component] = section;
       this.sections.push(section);
     }
@@ -145,8 +196,12 @@ class ReplicaReadWork {
 class ReplicaSource implements WorldReplicaSource {
   private readonly declared: readonly Component[];
   private readonly fields: readonly (readonly string[])[];
+  private readonly packed: readonly (readonly PackedField[])[];
   private readonly localFields: readonly (readonly string[])[];
   private readonly indexOf: Map<Component, number>;
+  /** Per component and packed field: the column being filled by a read, and one value's scratch. */
+  private readonly columns: TypedArrayFor<ScalarFieldType>[][];
+  private readonly cells: readonly (readonly TypedArrayFor<ScalarFieldType>[])[];
   private readonly projection: StateProjection;
   // Source handle last published per entity slot; NONE when the replica holds nothing for it.
   // Handle 0 is a real entity, so the column is wider than a handle.
@@ -161,9 +216,12 @@ class ReplicaSource implements WorldReplicaSource {
     components: readonly Component[],
   ) {
     this.declared = declaredComponents(components);
-    this.fields = this.declared.map(replicableFields);
+    this.fields = this.declared.map(rowFields);
+    this.packed = this.declared.map(packedFields);
     this.localFields = this.declared.map(processLocalFields);
     this.indexOf = new Map(this.declared.map((component, index) => [component, index]));
+    this.columns = this.packed.map((fields) => fields.map((field) => new field.ctor(field.arity)));
+    this.cells = this.packed.map((fields) => fields.map((field) => new field.ctor(field.arity)));
     this.projection = createStateProjection(world, this.declared);
   }
 
@@ -175,11 +233,12 @@ class ReplicaSource implements WorldReplicaSource {
   read(): WorldReplicaRead {
     const baseline = this.invalid;
     const batch = this.projection.read();
-    const work = new ReplicaReadWork(this.declared.length);
+    const work = new ReplicaReadWork(this.fields);
     for (let cursor = 0; cursor < batch.indices.length; cursor++) {
       this.readSlot(batch.indices[cursor] as number, batch, baseline, work);
     }
     if (!baseline) this.retireDespawnedEmpties(work);
+    this.closePacked(work);
     const delta: WorldReplicaDelta = baseline
       ? {
           baseline,
@@ -259,22 +318,67 @@ class ReplicaSource implements WorldReplicaSource {
   }
 
   private pushValue(entity: EntityHandle, component: number, work: ReplicaReadWork): void {
-    const row = this.world.get(entity, this.declared[component] as Component);
-    if (!row.ok) throw row.error;
-    const source = row.value as Record<string, unknown>;
-    const value: Record<string, unknown> = {};
-    for (const name of this.fields[component] as readonly string[]) {
-      value[name] = copyFieldValue(source[name]);
-    }
+    const declared = this.declared[component] as Component;
     const section = work.section(component);
-    for (const name of this.localFields[component] as readonly string[]) {
-      if (!isBound(source[name])) continue;
-      section.local ??= [];
-      section.local.push(section.entities.length);
-      break;
+    const row = section.entities.length;
+    const packed = this.packed[component] as readonly PackedField[];
+    const columns = this.columns[component] as TypedArrayFor<ScalarFieldType>[];
+    const cells = this.cells[component] as readonly TypedArrayFor<ScalarFieldType>[];
+    for (let index = 0; index < packed.length; index++) {
+      const field = packed[index] as PackedField;
+      const cell = cells[index] as TypedArrayFor<ScalarFieldType>;
+      if (this.world[worldRead].copyArray(entity, declared, field.name, cell) !== field.arity) {
+        const read = this.world.get(entity, declared);
+        if (!read.ok) throw read.error;
+        throw new Error(
+          `[replica] ${declared.name}.${field.name} is not a ${field.arity}-element array`,
+        );
+      }
+      let column = columns[index] as TypedArrayFor<ScalarFieldType>;
+      if (column.length < (row + 1) * field.arity) {
+        const grown = new field.ctor(column.length * 2);
+        grown.set(column);
+        columns[index] = column = grown;
+      }
+      column.set(cell, row * field.arity);
+    }
+    const names = this.fields[component] as readonly string[];
+    const locals = this.localFields[component] as readonly string[];
+    if (names.length > 0 || locals.length > 0) {
+      const read = this.world.get(entity, declared);
+      if (!read.ok) throw read.error;
+      const source = read.value as Record<string, unknown>;
+      if (names.length > 0) {
+        const value: Record<string, unknown> = {};
+        for (const name of names) value[name] = copyFieldValue(source[name]);
+        section.values?.push(value);
+      }
+      for (const name of locals) {
+        if (!isBound(source[name])) continue;
+        section.local ??= [];
+        section.local.push(row);
+        break;
+      }
     }
     section.entities.push(entity);
-    section.values.push(value);
+  }
+
+  /** Give each section its packed fields, cut to its rows; the columns stay for the next read. */
+  private closePacked(work: ReplicaReadWork): void {
+    for (const section of work.sections) {
+      const packed = this.packed[section.component] as readonly PackedField[];
+      if (packed.length === 0) continue;
+      const columns = this.columns[section.component] as TypedArrayFor<ScalarFieldType>[];
+      const out: Record<string, TypedArrayFor<ScalarFieldType>> = {};
+      for (let index = 0; index < packed.length; index++) {
+        const field = packed[index] as PackedField;
+        out[field.name] = (columns[index] as TypedArrayFor<ScalarFieldType>).slice(
+          0,
+          section.entities.length * field.arity,
+        );
+      }
+      section.packed = out;
+    }
   }
 
   private commit(work: ReplicaReadWork, baseline: boolean): void {
@@ -306,7 +410,10 @@ export function createWorldReplicaSource(
   return new ReplicaSource(world, components);
 }
 
-export type WorldReplicaErrorCode = 'replica-component-set-mismatch' | 'replica-write-failed';
+export type WorldReplicaErrorCode =
+  | 'replica-component-set-mismatch'
+  | 'replica-section-shape'
+  | 'replica-write-failed';
 
 export class WorldReplicaError extends Error {
   readonly expected: string;
@@ -356,6 +463,13 @@ export interface WorldReplica {
   entity(source: number): EntityHandle | undefined;
   /** The source entity handle a replicated entity of this World stands for. */
   source(entity: EntityHandle): number | undefined;
+  /** Original non-zero source asset handle when a replicated reference is still unresolved (0). */
+  unresolvedAsset?(
+    entity: EntityHandle,
+    component: Component,
+    field: string,
+    index?: number,
+  ): number | undefined;
   /** Visit each held source entity handle with its entity in this World. */
   forEach(visit: (source: number, entity: EntityHandle) => void): void;
   /**
@@ -374,6 +488,8 @@ interface DeferredReferences {
   readonly component: number;
   /** Original source handles of the row's reference fields, by position in its field list. */
   readonly originals: unknown[];
+  /** This World's values last written for those fields; a retry that changes none writes nothing. */
+  written: unknown[];
 }
 
 interface ReferenceField {
@@ -418,6 +534,11 @@ class Replica implements WorldReplica {
   private readonly declared: readonly Component[];
   private readonly names: readonly string[];
   private readonly references: readonly (readonly ReferenceField[])[];
+  private readonly rows: readonly (readonly string[])[];
+  private readonly packed: readonly (readonly PackedField[])[];
+  /** One value per packed field, and the row object written for a component without row fields. */
+  private readonly cells: readonly (readonly TypedArrayFor<ScalarFieldType>[])[];
+  private readonly packedRows: readonly Record<string, unknown>[];
   private readonly localBySlot = new Map<number, EntityHandle>();
   private readonly sourceBySlot = new Map<number, number>();
   private readonly sourceByLocal = new Map<EntityHandle, number>();
@@ -425,6 +546,8 @@ class Replica implements WorldReplica {
   // resend the referring row when the target appears, so the original references are kept
   // until they resolve or the row is written again.
   private readonly deferred = new Map<number, DeferredReferences>();
+  /** Scratch for one deferred row's translated reference fields. */
+  private readonly patchValues: unknown[] = [];
   private unresolved = false;
   private readonly remapAsset: ((handle: number, target: string) => number) | undefined;
   private readonly bindLocal: WorldReplicaOptions['bindLocal'];
@@ -439,6 +562,10 @@ class Replica implements WorldReplica {
     this.references = this.declared.map((component) =>
       referenceFields(component, replicableFields(component)),
     );
+    this.rows = this.declared.map(rowFields);
+    this.packed = this.declared.map(packedFields);
+    this.cells = this.packed.map((fields) => fields.map((field) => new field.ctor(field.arity)));
+    this.packedRows = this.declared.map(() => ({}));
     this.remapAsset = options.remapAsset;
     this.bindLocal = options.bindLocal;
   }
@@ -454,6 +581,31 @@ class Replica implements WorldReplica {
 
   source(entity: EntityHandle): number | undefined {
     return this.sourceByLocal.get(entity);
+  }
+
+  unresolvedAsset(
+    entity: EntityHandle,
+    component: Component,
+    field: string,
+    index?: number,
+  ): number | undefined {
+    const source = this.sourceByLocal.get(entity);
+    if (source === undefined) return undefined;
+    const compIdx = this.declared.indexOf(component);
+    if (compIdx < 0) return undefined;
+    const deferred = this.deferred.get((source & SLOT_MASK) * COMPONENT_RADIX + compIdx);
+    const fields = this.references[compIdx];
+    if (deferred === undefined || fields === undefined) return undefined;
+    const fieldIdx = fields.findIndex((f) => f.name === field && f.kind === 'asset');
+    if (fieldIdx < 0) return undefined;
+    const orig = deferred.originals[fieldIdx];
+    const writ = deferred.written[fieldIdx];
+    if (index !== undefined) {
+      if (!Array.isArray(orig) || !Array.isArray(writ) || writ[index] !== 0) return undefined;
+      const raw = orig[index];
+      return typeof raw === 'number' && raw > 0 ? raw : undefined;
+    }
+    return writ === 0 && typeof orig === 'number' && orig > 0 ? orig : undefined;
   }
 
   forEach(visit: (source: number, entity: EntityHandle) => void): void {
@@ -520,10 +672,21 @@ class Replica implements WorldReplica {
         continue;
       }
       this.unresolved = false;
+      let gained = false;
+      for (let index = 0; index < fields.length; index++) {
+        const translated = this.translateField(
+          fields[index] as ReferenceField,
+          entry.originals[index],
+        );
+        if (!sameReference(translated, entry.written[index])) gained = true;
+        this.patchValues[index] = translated;
+      }
+      // Still waiting on the same references: the row already holds these values.
+      if (!gained) continue;
       const patch: Record<string, unknown> = {};
       for (let index = 0; index < fields.length; index++) {
-        const field = fields[index] as ReferenceField;
-        patch[field.name] = this.translateField(field, entry.originals[index]);
+        patch[(fields[index] as ReferenceField).name] = this.patchValues[index];
+        entry.written[index] = this.patchValues[index];
       }
       const written = this.world.set(local, component as never, patch as never);
       if (!written.ok) return writeFailed('a deferred reference write', written.error, component);
@@ -575,15 +738,24 @@ class Replica implements WorldReplica {
         ),
       );
     }
+    if (!this.wellShaped(section)) {
+      return err(
+        new WorldReplicaError(
+          'replica-section-shape',
+          `a ${component.name} section with one value per entity for each field`,
+          { component: component.name },
+        ),
+      );
+    }
     let written = 0;
     let localCursor = 0;
     for (let row = 0; row < section.entities.length; row++) {
       const source = section.entities[row] as number;
       const local = this.entity(source);
-      const value = section.values[row];
       const bindsLocal = section.local?.[localCursor] === row;
       if (bindsLocal) localCursor++;
-      if (local === undefined || value === undefined) continue;
+      if (local === undefined) continue;
+      const value = this.rowValue(section, row, bindsLocal);
       if (bindsLocal) {
         const bound = this.bindLocal?.(component, source, value);
         if (bound === undefined) {
@@ -611,6 +783,45 @@ class Replica implements WorldReplica {
       if (!result.ok) return writeFailed('a replicated component removal', result.error, component);
     }
     return ok(written);
+  }
+
+  /** One object per entity when the component has row fields, and every packed field whole. */
+  private wellShaped(section: WorldReplicaSection): boolean {
+    const rows = section.entities.length;
+    const hasRows = (this.rows[section.component] as readonly string[]).length > 0;
+    if (hasRows ? section.values?.length !== rows : section.values !== undefined) return false;
+    for (const field of this.packed[section.component] as readonly PackedField[]) {
+      const column = section.packed?.[field.name];
+      if (!(column instanceof field.ctor) || column.length !== rows * field.arity) return false;
+    }
+    return true;
+  }
+
+  /**
+   * The object written for one entity: its row fields, with each packed field in a scratch value
+   * the World copies on write. A bound row gains fields from its owner, so it never reuses the
+   * shared object of a component without row fields.
+   */
+  private rowValue(
+    section: WorldReplicaSection,
+    row: number,
+    bindsLocal: boolean,
+  ): Record<string, unknown> {
+    const value =
+      section.values?.[row] ??
+      (bindsLocal ? {} : (this.packedRows[section.component] as Record<string, unknown>));
+    const packed = this.packed[section.component] as readonly PackedField[];
+    const cells = this.cells[section.component] as readonly TypedArrayFor<ScalarFieldType>[];
+    for (let index = 0; index < packed.length; index++) {
+      const field = packed[index] as PackedField;
+      const column = section.packed?.[field.name] as TypedArrayFor<ScalarFieldType>;
+      const cell = cells[index] as TypedArrayFor<ScalarFieldType>;
+      const start = row * field.arity;
+      for (let element = 0; element < field.arity; element++)
+        cell[element] = column[start + element] as number;
+      value[field.name] = cell;
+    }
+    return value;
   }
 
   private translateEntity = (value: unknown): unknown => {
@@ -645,6 +856,7 @@ class Replica implements WorldReplica {
     this.deferred.delete(key);
     this.unresolved = false;
     const originals: unknown[] = [];
+    const written: unknown[] = [];
     for (const field of fields) {
       const current = value[field.name];
       const original =
@@ -652,10 +864,20 @@ class Replica implements WorldReplica {
           ? Array.from(current as unknown as ArrayLike<unknown>)
           : current;
       originals.push(original);
-      value[field.name] = this.translateField(field, original);
+      const translated = this.translateField(field, original);
+      value[field.name] = translated;
+      written.push(translated);
     }
-    if (this.unresolved) this.deferred.set(key, { source, component, originals });
+    if (this.unresolved) this.deferred.set(key, { source, component, originals, written });
   }
+}
+
+/** Whether two translations of one reference field hold the same handles. */
+function sameReference(a: unknown, b: unknown): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b)) return a === b;
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index++) if (a[index] !== b[index]) return false;
+  return true;
 }
 
 export function createWorldReplica(

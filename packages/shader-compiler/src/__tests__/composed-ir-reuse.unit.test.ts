@@ -1,8 +1,8 @@
 import { expect, it, vi } from 'vitest';
 
 const phases = vi.hoisted(() => ({ parse: 0 }));
-vi.mock('@forgeax/engine-naga', async (load) => {
-  const actual = await load<typeof import('@forgeax/engine-naga')>();
+vi.mock('../naga/index.js', async (load) => {
+  const actual = await load<typeof import('../naga/index.js')>();
   return {
     ...actual,
     prepareNagaCompiler: async () => {

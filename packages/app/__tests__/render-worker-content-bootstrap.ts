@@ -15,7 +15,7 @@ import {
   type Renderer,
 } from '@forgeax/engine-render';
 import { GlyphText, Tilemap } from '@forgeax/engine-render/authoring';
-import { VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-graphics-extras';
+import { VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-assets-runtime';
 import { Transform } from '@forgeax/engine-scene';
 import { ok, type FontAsset, type TextureAsset } from '@forgeax/engine-types';
 import type { ExecutionBootstrapEntry } from '../src/execution/bootstrap-entry';

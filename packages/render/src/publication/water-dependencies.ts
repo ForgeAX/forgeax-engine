@@ -1,7 +1,7 @@
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { runtimeAssetReference } from '@forgeax/engine-assets-runtime/internal';
 import type { World } from '@forgeax/engine-ecs';
-import { WATER_SYSTEM_RESOURCE } from '@forgeax/engine-water';
+import { WaterRenderSource } from '@forgeax/engine-scene/internal';
 
 const NONE: readonly number[] = Object.freeze([]);
 
@@ -23,21 +23,20 @@ export class WaterPublicationDependencies {
 
   /** Rebuilt when the water scene changes, or while a named dependency is still loading. */
   handles(): readonly number[] {
-    if (!this.world.hasResource(WATER_SYSTEM_RESOURCE)) {
+    if (!this.world.hasResource(WaterRenderSource)) {
       this.generation = -1;
       this.held = NONE;
       return NONE;
     }
-    const water = this.world.getResource(WATER_SYSTEM_RESOURCE);
+    const water = this.world.getResource(WaterRenderSource);
     if (water.sceneGeneration === this.generation && !this.unresolved) return this.held;
     const handles = new Set<number>();
     let unresolved = false;
-    for (const body of water.snapshots())
-      for (const dependency of body.dependencies) {
-        const handle = runtimeAssetReference(this.assets, dependency.guid);
-        if (handle !== undefined && this.assets.validate(handle).ok) handles.add(handle as number);
-        else unresolved = true;
-      }
+    for (const guid of water.dependencyGuids()) {
+      const handle = runtimeAssetReference(this.assets, guid);
+      if (handle !== undefined && this.assets.validate(handle).ok) handles.add(handle as number);
+      else unresolved = true;
+    }
     this.generation = water.sceneGeneration;
     this.unresolved = unresolved;
     this.held = [...handles];

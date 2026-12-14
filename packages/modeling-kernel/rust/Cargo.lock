@@ -19,3 +19,11 @@ version = "0.1.0"
 dependencies = [
  "forgeax-modeling-kernel",
 ]
+
+[[package]]
+name = "forgeax-modeling-kernel-wasm"
+version = "0.1.0"
+dependencies = [
+ "forgeax-modeling-kernel",
+ "forgeax-modeling-kernel-protocol",
+]

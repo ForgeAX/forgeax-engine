@@ -423,24 +423,29 @@ impl NetProvider for Resources {
         }
         let url = request.url.to_string();
         let cacheable = request.method == Method::GET && matches!(request.body, Body::Empty);
+        let accepts_decoded_raster = handler.accepts_decoded_raster();
         let mut queue = self.queue.lock().unwrap();
         if cacheable {
-            // 1. Pre-decoded raster image hit: zero PNG re-decode!
-            if let Some(decoded_img) = queue.decoded_image_cache.get(&url).cloned() {
-                if !request.signal.as_ref().is_some_and(|s| s.aborted()) {
-                    let epoch = self.scene_epoch.load(Ordering::Acquire);
-                    queue.ready_images.push(ReadyDecodedImage {
-                        epoch,
-                        url,
-                        width: decoded_img.width,
-                        height: decoded_img.height,
-                        rgba: decoded_img.rgba,
-                    });
-                    self.async_ready_deliveries.store(true, Ordering::Release);
+            // 1. Pre-decoded raster image hit: zero PNG re-decode for HTML/CSS image handlers.
+            // Handlers that require raw encoded bytes (e.g. inline `<svg><image href>`) must
+            // bypass decoded RGBA cache and receive the original encoded payload.
+            if accepts_decoded_raster {
+                if let Some(decoded_img) = queue.decoded_image_cache.get(&url).cloned() {
+                    if !request.signal.as_ref().is_some_and(|s| s.aborted()) {
+                        let epoch = self.scene_epoch.load(Ordering::Acquire);
+                        queue.ready_images.push(ReadyDecodedImage {
+                            epoch,
+                            url,
+                            width: decoded_img.width,
+                            height: decoded_img.height,
+                            rgba: decoded_img.rgba,
+                        });
+                        self.async_ready_deliveries.store(true, Ordering::Release);
+                    }
+                    drop(queue);
+                    drop(handler);
+                    return;
                 }
-                drop(queue);
-                drop(handler);
-                return;
             }
             // 2. Persistent cross-scene font cache hit: survives `clear_cache()`!
             if let Some(cached_font) = queue.font_cache.get(&url).cloned() {
@@ -451,7 +456,7 @@ impl NetProvider for Resources {
                 }
                 return;
             }
-            // 3. Transient raw resource cache hit (CSS / HTML / SVG).
+            // 3. Transient raw resource cache hit (CSS / HTML / SVG / raw image bytes).
             if let Some(cached) = queue.cache.get(&url).cloned() {
                 drop(queue);
                 if !request.signal.as_ref().is_some_and(|s| s.aborted()) {
@@ -460,10 +465,13 @@ impl NetProvider for Resources {
                 }
                 return;
             }
-            // 4. Coalesce with an in-flight background raster decode for the same URL.
-            if let Some(async_inflight) = queue.async_decoding_by_url.get_mut(&url) {
-                async_inflight.waiters.push(Waiter { request, handler });
-                return;
+            // 4. Coalesce with an in-flight background raster decode for the same URL
+            //    only when this handler accepts pre-decoded RGBA delivery.
+            if accepts_decoded_raster {
+                if let Some(async_inflight) = queue.async_decoding_by_url.get_mut(&url) {
+                    async_inflight.waiters.push(Waiter { request, handler });
+                    return;
+                }
             }
             // 5. Coalesce with an in-flight host transport request for the same URL.
             if let Some(&existing_id) = queue.in_flight_by_url.get(&url) {
@@ -803,6 +811,21 @@ impl Resources {
 }
 
 impl crate::UiDocument {
+    /// Returns `true` iff every waiter on pending request `id` can be satisfied by
+    /// out-of-band pre-decoded RGBA delivery (`ImageHandler`). Requests that include
+    /// any raw-byte consumer (such as inline `<svg><image href>`) return `false` so
+    /// callers deliver the original encoded bytes via `resource_response`.
+    pub fn pending_accepts_async_raster(&self, id: u32) -> bool {
+        let queue = self.resources.queue.lock().unwrap();
+        queue.pending.get(&id).is_some_and(|pending| {
+            !pending.waiters.is_empty()
+                && pending
+                    .waiters
+                    .iter()
+                    .all(|w| w.handler.accepts_decoded_raster())
+        })
+    }
+
     /// Claims pending resource request `id` for off-thread raster image decoding and scaling.
     /// Returns `(resolved_url, is_cancelled_check, completion_sink)` using pure `std` types.
     #[allow(clippy::type_complexity)]
@@ -1208,5 +1231,58 @@ mod tests {
         let scene2_px = (30 * 160 + 10) * 4;
         assert_eq!(&pixels[scene1_px..scene1_px + 4], &[0, 0, 0, 0], "cancelled scene-1 image must stay unpainted");
         assert_eq!(&pixels[scene2_px..scene2_px + 4], &[20, 140, 240, 255], "scene-2 direct RGBA image must paint");
+    }
+
+    #[test]
+    fn inline_svg_external_image_bypasses_async_decoded_raster_cache_and_paints() {
+        // 1x1 solid red PNG
+        let red_png: Vec<u8> = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
+            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        // Warm the same URL first through HTML `<img>` + `begin_async_raster_response`,
+        // populating `decoded_image_cache`.
+        let mut doc = test_doc(
+            "<style>body{margin:0;background:#000}img{display:block;width:20px;height:20px}svg{display:block;width:40px;height:40px}</style><img src='sheet.png'><div id='host'></div>",
+        );
+        let img_req = doc.resource_requests()[0];
+        assert!(
+            doc.pending_accepts_async_raster(img_req),
+            "HTML <img> request must accept pre-decoded async raster delivery"
+        );
+        let (_url, _cancel, complete) = doc.begin_async_raster_response(img_req).unwrap();
+        complete(Ok((1, 1, Arc::new(vec![255, 0, 0, 255]))));
+        assert!(doc.poll_async_resources());
+
+        // Now mount an inline `<svg>` referencing the exact same URL via `<image href>`.
+        // `SvgExternalImageHandler` requires raw encoded bytes and must bypass `decoded_image_cache`.
+        let host = doc.query(doc.root(), "#host").unwrap()[0];
+        doc.set_inner_html(
+            host,
+            r#"<svg viewBox="0 0 40 40"><svg width="40" height="40" overflow="hidden" viewBox="0 0 40 40"><image href="sheet.png" width="40" height="40"/></svg></svg>"#,
+        )
+        .unwrap();
+        doc.resolve();
+        let svg_reqs = doc.resource_requests();
+        assert_eq!(
+            svg_reqs.len(),
+            1,
+            "inline <svg><image href> must enqueue raw-byte fetch even when decoded_image_cache holds the URL"
+        );
+        assert!(
+            !doc.pending_accepts_async_raster(svg_reqs[0]),
+            "inline <svg><image href> must NOT be claimed by async pre-decoded raster delivery"
+        );
+        doc.resource_response(svg_reqs[0], red_png).unwrap();
+        let pixels = doc.paint().unwrap();
+        // Sample inside the `<svg>` below the 20px-tall `<img>` (y=40, x=20 on 160px wide doc).
+        let px = &pixels[(40 * 160 + 20) * 4..(40 * 160 + 20) * 4 + 4];
+        assert!(
+            px[0] > 200 && px[1] < 30 && px[2] < 30,
+            "inline <svg><image href> must paint red pixels, got rgba={px:?}"
+        );
     }
 }

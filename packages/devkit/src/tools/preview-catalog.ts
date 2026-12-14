@@ -1,22 +1,25 @@
-import materialPreviewPlugin, { materialPreview } from '@forgeax/engine-preview/material';
-import meshPreviewPlugin, { meshPreview } from '@forgeax/engine-preview/mesh';
-import texturePreviewPlugin, { texturePreview } from '@forgeax/engine-preview/texture';
-import vfxPreviewPlugin, { vfxPreview } from '@forgeax/engine-preview/vfx';
+import { materialPreview } from '@forgeax/engine-devkit/preview/material';
+import { meshPreview } from '@forgeax/engine-devkit/preview/mesh';
+import { texturePreview } from '@forgeax/engine-devkit/preview/texture';
+import { vfxPreview } from '@forgeax/engine-devkit/preview/vfx';
 import type { ToolContribution } from '@forgeax/engine-tool-runtime';
 
-const nativePreviewPlugins = [
-  ['material', materialPreviewPlugin, materialPreview],
-  ['mesh', meshPreviewPlugin, meshPreview],
-  ['vfx', vfxPreviewPlugin, vfxPreview],
-  ['texture', texturePreviewPlugin, texturePreview],
+const previewEntries = [
+  ['material', materialPreview],
+  ['mesh', meshPreview],
+  ['vfx', vfxPreview],
+  ['texture', texturePreview],
 ] as const;
 
-export const nativePreviewTools = nativePreviewPlugins.map(
-  ([, , tool]) => tool as ToolContribution,
+export const nativePreviewTools: readonly ToolContribution[] = previewEntries.map(
+  ([, tool]) => tool as ToolContribution,
 );
 
 const previewByOperation = new Map(
-  nativePreviewPlugins.map((entry) => [entry[2].descriptor.id, entry]),
+  previewEntries.map(([kind, tool]) => [
+    tool.descriptor.id,
+    { kind, tool: tool as ToolContribution<unknown, unknown> } as const,
+  ]),
 );
 
 export function nativePreviewOwner(operation: string) {

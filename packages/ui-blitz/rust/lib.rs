@@ -85,6 +85,12 @@ pub struct UiPaintProfile {
     pub paint_attempts: u64,
 }
 
+/// Wire-format `borderRadius` sentinel emitted by `element_layer_rect` / `batch_geometry`
+/// when a `<canvas>` is visible (`CanvasPromotionState::Inline`) but must demote to inline
+/// UI painting because an opaque ancestor background, opacity < 1, filter, blend mode,
+/// clip-path, or transform prevents independent background-layer promotion.
+const CANVAS_LAYER_INLINE_BORDER_RADIUS: f64 = -1.0;
+
 #[cfg_attr(feature = "wasm", wasm_bindgen)]
 pub struct UiDocument {
     document: HtmlDocument,
@@ -1317,15 +1323,16 @@ impl UiDocument {
         let has_box = rect_opt.is_some_and(|r| r.width != 0.0 || r.height != 0.0);
         let (pad_l, pad_t, pad_r, pad_b, brd_l, brd_r, brd_t, brd_b) = if has_box && node.has_boxes() {
             let fl = node.final_layout();
+            let zoom = f64::from(node.effective_zoom());
             (
-                f64::from(fl.padding.left),
-                f64::from(fl.padding.top),
-                f64::from(fl.padding.right),
-                f64::from(fl.padding.bottom),
-                f64::from(fl.border.left),
-                f64::from(fl.border.right),
-                f64::from(fl.border.top),
-                f64::from(fl.border.bottom),
+                f64::from(fl.padding.left) / zoom,
+                f64::from(fl.padding.top) / zoom,
+                f64::from(fl.padding.right) / zoom,
+                f64::from(fl.padding.bottom) / zoom,
+                f64::from(fl.border.left) / zoom,
+                f64::from(fl.border.right) / zoom,
+                f64::from(fl.border.top) / zoom,
+                f64::from(fl.border.bottom) / zoom,
             )
         } else {
             (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -1371,18 +1378,36 @@ impl UiDocument {
             let resize = self.compute_resize_box_metrics_with_rect(id, rect_opt);
             out.extend_from_slice(&resize);
             if let Some(rect) = rect_opt.filter(|r| r.width > 0.0 && r.height > 0.0) {
-                let br_css = self
-                    .document
-                    .resolved_border_top_left_radius_px(node_id, rect.width as f32);
-                out.extend_from_slice(&[
-                    rect.x * scale,
-                    rect.y * scale,
-                    rect.width * scale,
-                    rect.height * scale,
-                    br_css * scale,
-                    viewport_w,
-                    viewport_h,
-                ]);
+                match self.document.canvas_promotion_state(node_id) {
+                    blitz_dom::CanvasPromotionState::Hidden => {
+                        out.extend_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, viewport_w, viewport_h])
+                    }
+                    blitz_dom::CanvasPromotionState::Inline => out.extend_from_slice(&[
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        CANVAS_LAYER_INLINE_BORDER_RADIUS,
+                        viewport_w,
+                        viewport_h,
+                    ]),
+                    blitz_dom::CanvasPromotionState::Promotable => {
+                        let br_css = self.document.resolved_promoted_canvas_radius_px(
+                            node_id,
+                            rect.width as f32,
+                            rect.height as f32,
+                        );
+                        out.extend_from_slice(&[
+                            rect.x * scale,
+                            rect.y * scale,
+                            rect.width * scale,
+                            rect.height * scale,
+                            br_css * scale,
+                            viewport_w,
+                            viewport_h,
+                        ]);
+                    }
+                }
             } else {
                 out.extend_from_slice(&[0.0, 0.0, 0.0, 0.0, 0.0, viewport_w, viewport_h]);
             }
@@ -1399,7 +1424,7 @@ impl UiDocument {
         let offset = if id == self.document_element() {
             self.document.viewport_scroll()
         } else {
-            node.scroll_position()
+            node.scroll_position_css()
         };
         Ok(vec![
             offset.x,
@@ -2131,27 +2156,41 @@ impl UiDocument {
     /// physical width and height of the UI viewport that owns that box.
     pub fn element_layer_rect(&mut self, id: u64) -> Result<Vec<f64>, String> {
         self.element(id)?;
+        if self.dirty {
+            self.resolve();
+        }
         let viewport = self.document.get_viewport();
         let scale = f64::from(viewport.scale());
         let (viewport_width, viewport_height) = viewport.window_size;
         let node_id = NodeId::from_u64(id);
-        let rect_opt = match self.document.get_client_bounding_rect(node_id) {
-            Some(r) if r.width > 0.0 && r.height > 0.0 => Some(r),
-            _ if self.dirty => {
-                self.resolve();
-                self.document.get_client_bounding_rect(node_id)
-            }
-            other => other,
-        };
-        let Some(rect) = rect_opt else {
+        let Some(rect) = self.document.get_client_bounding_rect(node_id) else {
             return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, viewport_width.into(), viewport_height.into()]);
         };
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, viewport_width.into(), viewport_height.into()]);
         }
-        let br_css = self
-            .document
-            .resolved_border_top_left_radius_px(node_id, rect.width as f32);
+        match self.document.canvas_promotion_state(node_id) {
+            blitz_dom::CanvasPromotionState::Hidden => {
+                return Ok(vec![0.0, 0.0, 0.0, 0.0, 0.0, viewport_width.into(), viewport_height.into()]);
+            }
+            blitz_dom::CanvasPromotionState::Inline => {
+                return Ok(vec![
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    CANVAS_LAYER_INLINE_BORDER_RADIUS,
+                    viewport_width.into(),
+                    viewport_height.into(),
+                ]);
+            }
+            blitz_dom::CanvasPromotionState::Promotable => {}
+        }
+        let br_css = self.document.resolved_promoted_canvas_radius_px(
+            node_id,
+            rect.width as f32,
+            rect.height as f32,
+        );
         Ok(vec![
             rect.x * scale,
             rect.y * scale,

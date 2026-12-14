@@ -128,3 +128,27 @@ export type { TerrainHeightRange } from './runtime-terrain';
 // structural SceneAsset reconstruction; component references bind at instantiate.
 export { parseScenePayload } from './scene-payload.js';
 export { validateAssetPublication } from './validate-publication.js';
+export * from './video-frame-host';
+export * from './video-frame-worker';
+export {
+  closeFrameSource,
+  type DomVideoSourceOptions,
+  type DomVideoSourceProvider,
+  installDomVideoSourceProvider,
+  isBrowserResolvableVideoUrl,
+  isVideoFrameNotice,
+  isVideoFrameRequest,
+  probeVideoHighPerfUpload,
+  VIDEO_SOURCE_PROVIDER_KEY,
+  type VideoDomUnavailableError,
+  type VideoFrameBridgeError,
+  type VideoFrameBridgeErrorCode,
+  type VideoFrameNotice,
+  type VideoFramePort,
+  type VideoFrameRequest,
+  VideoPlayer,
+  type VideoSourceProvider,
+  videoContribution,
+  videoFrameBridgeError,
+  videoSourceExtent,
+} from './video-source-provider';

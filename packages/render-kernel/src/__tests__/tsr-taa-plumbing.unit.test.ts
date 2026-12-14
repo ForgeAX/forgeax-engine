@@ -143,7 +143,12 @@ describe('TSR & TAA plumbing fixes (A1–A7)', () => {
     }).unwrap();
 
     expect(tsr.opaqueFeature.stage).toBe('after-opaque');
-    expect(tsr.opaqueFeature.after).toEqual(['baked-field', 'kernel.subsurface-scatter']);
+    expect(tsr.opaqueFeature.after).toEqual([
+      'baked-field',
+      'kernel.subsurface-scatter',
+      'lumen-hwrt',
+      'kernel.atmosphere-sky',
+    ]);
     expect(tsr.opaqueFeature.before).toEqual([
       'kernel.ssr',
       'kernel.planar-reflection',

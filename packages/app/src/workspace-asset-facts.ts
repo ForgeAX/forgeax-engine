@@ -1,11 +1,11 @@
 import { deriveVertexCount, deriveVertexLayoutProjection } from '@forgeax/engine-geometry';
-import { textureViewSource } from '@forgeax/engine-preview';
 import {
   type Asset,
   isMaterialTextureParameterType,
   type MaterialDomain,
   type MeshAsset,
 } from '@forgeax/engine-types';
+import { textureViewSource } from './texture-view.js';
 
 const MATERIAL_DOMAINS: ReadonlySet<MaterialDomain> = new Set([
   'surface',

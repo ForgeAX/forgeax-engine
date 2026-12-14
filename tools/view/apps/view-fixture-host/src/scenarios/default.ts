@@ -1,4 +1,4 @@
-import type { EngineWorkspaceAsset } from '@forgeax/engine/app';
+import type { EngineWorkspaceAsset } from '@forgeax/engine/app/workspace';
 
 type FixtureAsset = EngineWorkspaceAsset & { sourcePath: string; sourceKey?: string };
 

@@ -3,7 +3,7 @@ import {
   type RustSweepDrawingErrorPayload,
   rustLoftPrepareRows,
   rustSweepOverlapCheck,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import {
   type Frame,
   type FrameMode,

@@ -37,7 +37,7 @@
 //   dawn-adapter-unavailable class of extreme environments (not a fail-fast
 //   safety net).
 
-import { rhi, createShaderModule } from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import { rhi, createShaderModule } from '../../../scripts/test/webgpu-test-harness';
 import { describe, expect, it } from 'vitest';
 
 describe('webgpu-backend.dawn - RHI surface command recording + queue.submit end-to-end (AC-06 / AC-RSC-06)', () => {

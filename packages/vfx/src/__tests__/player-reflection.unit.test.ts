@@ -56,6 +56,8 @@ describe('ParticleEffectPlayer ECS contract', () => {
       playing: false,
       preparePipelines: false,
       seed: 42,
+      renderLayers: 1,
+      parameters: '',
       timeScale: 0.5,
     };
     const roundTrip: unknown = JSON.parse(JSON.stringify(payload));

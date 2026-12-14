@@ -1,11 +1,11 @@
 import { createPlatformClock, type PlatformError, platformError } from '@forgeax/engine-platform';
-import { ok, type Result } from '@forgeax/engine-types';
 import type {
   NativeWgpuCanvas,
   NativeWgpuHost,
   NativeWgpuImports,
   NativeWgpuInstance,
-} from '@forgeax/engine-wgpu-wasm/native-host';
+} from '@forgeax/engine-render-wasm/native-host';
+import { ok, type Result } from '@forgeax/engine-types';
 import type { WechatPackageSource } from './remote-fetch.js';
 
 /** Only the native Mini Game operations consumed by the platform owner. */
@@ -84,11 +84,11 @@ export function createWechatWgpuHost(
     ...binding.value,
     surfaces: Object.freeze([...surfaces]),
     instantiate(imports) {
-      const bindings = imports['./wgpu_wasm_bg.js'];
+      const bindings = imports['./render_wasm_bg.js'];
       if (!bindings) return binding.value.instantiate(imports);
       return binding.value.instantiate({
         ...imports,
-        './wgpu_wasm_bg.js': Object.fromEntries(
+        './render_wasm_bg.js': Object.fromEntries(
           Object.entries(bindings).map(([name, original]) => {
             if (typeof original !== 'function') return [name, original];
             if (name.startsWith('__wbg_getProgramParameter_')) {

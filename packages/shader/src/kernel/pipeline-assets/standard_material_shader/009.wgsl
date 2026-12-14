@@ -1,0 +1,1 @@
+  @location(__FX_TPL_0__) uv__FX_TPL_1___in: vec2<f32>,

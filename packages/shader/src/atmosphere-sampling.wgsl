@@ -66,7 +66,7 @@ fn atmosphere_aerial_coordinate(v:View, worldPosition:vec3<f32>, dimensions:vec3
   if footprint>0.0 {
     exactWeight=max(exactWeight,1.0-smoothstep(footprint,2.0*footprint,abs(dot(up,ray.direction)-horizonCos)));
   }
-  return AtmosphereAerialCoordinate(origin,ray.direction,vec3<f32>(uv,sqrt(max((distance-start)/range,0.0))),distance,min(1.0,(distance-start)/(first-start)),exactWeight);
+  return AtmosphereAerialCoordinate(origin,ray.direction,vec3<f32>(uv,sqrt(max((distance-start)/range,0.0))),distance,clamp((distance-start)/max(first-start,1e-6),0.0,1.0),exactWeight);
 }
 fn atmosphere_aerial_finish(v:View, point:AtmosphereAerialCoordinate, sampled:AtmosphereTransport, exact:AtmosphereTransport)->AtmosphereTransport {
   let luminance=sampled.luminance*atmosphere_sun_luminance(v.lightColor)*point.nearWeight;

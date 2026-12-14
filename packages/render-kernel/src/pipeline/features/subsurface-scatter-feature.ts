@@ -66,6 +66,7 @@ export interface SubsurfaceScatterRuntimeParams {
 }
 
 export interface SubsurfaceScatterKernelFeatureHandle {
+  readonly name: string;
   readonly feature: KernelRenderFeature<KernelStandardPipelineFrame>;
   readonly featureName: string;
   setParams(params: SubsurfaceScatterRuntimeParams): void;
@@ -237,7 +238,11 @@ export function createSubsurfaceScatterKernelFeature(
     const key = `${compact ? 'c2' : 'f1'}:${targetFormat}`;
     const existing = shaderCache.get(key);
     if (existing !== undefined) return existing;
-    const res = assets.registerShaderProgram({
+    const registerFn =
+      assets.registerShaderProgram ??
+      (assets as { readonly createShaderProgram?: KernelAssetApi['registerShaderProgram'] })
+        .createShaderProgram;
+    const res = registerFn({
       code: compact ? SUBSURFACE_DIFFUSION_COMPACT_WGSL : SUBSURFACE_DIFFUSION_WGSL,
       vertexEntryPoint: 'vs_subsurface',
       fragmentEntryPoint: 'fs_subsurface',
@@ -365,6 +370,7 @@ export function createSubsurfaceScatterKernelFeature(
   };
 
   return ok({
+    name: featureName,
     feature,
     featureName,
     setParams(next) {

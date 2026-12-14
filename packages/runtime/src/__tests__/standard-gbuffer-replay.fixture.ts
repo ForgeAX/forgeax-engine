@@ -341,6 +341,7 @@ export async function verifyStandardGBufferReplay(
           renderer,
           { source: lease, ...(mode === 'direct' ? { geometryLane: 'direct' as const } : {}) },
           observe ? ['linear-hdr'] : undefined,
+          { stageTimeoutMs: 45_000, timeoutMs: 90_000 },
         );
       };
       for (let frame = 0; frame < 8; frame++) await draw();

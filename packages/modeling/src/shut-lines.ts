@@ -3,8 +3,10 @@ import {
   type RustAnalysisErrorPayload,
   type RustEditMesh,
   type RustPreResolvedBreak,
+  type RustTriBvhVisibilityBatchResult,
+  type RustTriBvhVisibilityQuery,
   rustMeshShutLines,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { drawingBaseView, drawingViewFrame, type ResolvedDrawing } from './drawing';
 import {
   MODELING_ERROR_HINTS,
@@ -13,7 +15,7 @@ import {
   modelingError,
 } from './errors';
 import type { Tuple3 } from './geom';
-import type { EditMesh } from './mesh';
+import type { EditMesh, PartRole } from './mesh';
 import { kernelErrorToModelingError, syncTsToRust } from './mesh-store-rust';
 
 /**
@@ -377,3 +379,67 @@ export function measureShutLines(
     store.dispose();
   }
 }
+
+export interface VisibilityOptions {
+  /** Viewpoints on a Fibonacci sphere around the bounding box (default 96). */
+  readonly views?: number;
+  /** Roles that block sight (default form and detail: a tool is never part of the asset). */
+  readonly occluders?: readonly PartRole[];
+  /** Sample points per face: the centroid, or the centroid and three points toward its corners (default 1). */
+  readonly samples?: 1 | 4;
+  /** Exposure under which a part counts as hidden (default 0.02). */
+  readonly minVisible?: number;
+}
+
+export const VISIBILITY_FINDINGS = ['detail-seen', 'tool-seen', 'form-hidden'] as const;
+export type VisibilityFindingCode = (typeof VISIBILITY_FINDINGS)[number];
+
+export interface PartVisibility {
+  readonly part: number;
+  readonly role: PartRole;
+  readonly faces: number;
+  readonly area: number;
+  /** Area-weighted share of the viewpoints facing a face that see it (0 hidden, 1 fully exposed). */
+  readonly visible: number;
+  /** Viewpoints that see any face of the part. */
+  readonly views: number;
+  readonly tags: readonly string[];
+}
+
+export interface VisibilityFinding {
+  readonly code: VisibilityFindingCode;
+  readonly part: number;
+  readonly role: PartRole;
+  readonly visible: number;
+  readonly faces: readonly number[];
+  readonly hint: string;
+}
+
+export interface VisibilityAudit {
+  readonly views: number;
+  readonly parts: readonly PartVisibility[];
+  readonly findings: readonly VisibilityFinding[];
+  readonly byRole: Readonly<Record<PartRole, { parts: number; area: number; visibleArea: number }>>;
+}
+
+export interface VisibilitySceneSampler {
+  (
+    point: Tuple3,
+    face: number,
+    normal: Tuple3,
+    exposure: { facing: number; seen: number },
+    seenViews?: Uint8Array,
+    otherFace?: number,
+    otherNormal?: Tuple3,
+  ): void;
+  /** Vectorized batch visibility query over all eyes in a single Rust FFI call. */
+  sampleBatch(
+    queries: readonly RustTriBvhVisibilityQuery[],
+    recordSeen?: boolean,
+  ): RustTriBvhVisibilityBatchResult;
+  /** Release the underlying Rust BVH handle early (also freed on GC). */
+  dispose(): void;
+}
+
+export const DEFAULT_VIEWS = 96;
+export const MAX_VIEWS = 4096;

@@ -27,8 +27,8 @@ details, deletion steps, packs, UI realms, lighting, materials and coordinates a
 | `assets/materials.pack.ts`, `assets/shaders/` | Materials and one import-first Surface shader. |
 | `assets/geometry.pack.ts` | Primitive meshes for the level. |
 | `assets/ui/` | HUD and touch controls (frontend realm). |
-| `assets/shared/` | Ids, port messages and math shared by features. |
-| `scripts/*.mjs` | Optional `project play` journeys (`playthrough.mjs`, `checkpoint-playthrough.mjs`, `convoy-playthrough.mjs`); PlayContext API in [`api/play.md`](skills/forgeax-engine-authoring/references/api/play.md). |
+| `assets/shared/` | Ids, port messages and tuning shared by features. |
+| `scripts/*.mjs` | Optional `project play` journeys (`playthrough.mjs`, `checkpoint-playthrough.mjs`, `convoy-playthrough.mjs`, `sound-playthrough.mjs`); PlayContext API in [`api/play.md`](skills/forgeax-engine-authoring/references/api/play.md). |
 
 ## Shortest paths
 
@@ -54,7 +54,7 @@ While iterating, `project play` takes `--from <step>` for a top-level step with 
 `--time-scale` runs game time in lockstep (faster), so tune difficulty and pass/fail in
 real time; final acceptance runs without either.
 
-Use **Save checkpoint** after moving. The same game restores position and view on its next launch. Music starts when the Host has an audio output, and a chime follows a committed save.
+Use **Save checkpoint** after moving. The same game restores position and view on its next launch. Music starts when the Host has an audio output; jumping, landing and a committed save play sound cues from the Engine Content starter set (`assets/player/player-sounds.ts`).
 
 ## Optional View
 

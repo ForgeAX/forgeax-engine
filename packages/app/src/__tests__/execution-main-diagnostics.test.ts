@@ -552,4 +552,4 @@ it.each([
   }
 });
 
-vi.mock('@forgeax/engine-platform-browser', () => import('./platform-fixture'));
+vi.mock('@forgeax/engine-platform/browser', () => import('./platform-fixture'));

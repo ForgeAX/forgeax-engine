@@ -118,7 +118,7 @@ uses actual particle inputs, the production kernel and fresh-device RHI replay.
 The author signature keeps scalar radius, restitution and friction. The private
 sweep receives these response values as one vector to retain independent
 derived radii across mixed literal and field-derived calls. The unchanged
-[seven-case Browser/Dawn fixture](../render/src/__tests__/scene-sdf.fixture.ts)
+seven-case Browser/Dawn fixture
 guards this boundary, including the separate exhausted-work query.
 
 The build host reuses exact managed WGSL through the shader compiler's existing

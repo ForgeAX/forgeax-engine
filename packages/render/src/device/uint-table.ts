@@ -1,5 +1,4 @@
-import type { Result, RhiDevice, RhiError, Texture } from '@forgeax/engine-rhi';
-import { ok } from '@forgeax/engine-rhi';
+import { ok, type Result } from '@forgeax/engine-types';
 
 const TEXEL_BYTES = 16;
 
@@ -39,23 +38,4 @@ export function writeUintTableRangeWithWriter<E>(
     texel += rows > 1 ? rows * rowWidth : width;
   }
   return ok((end - first) * TEXEL_BYTES);
-}
-
-/** Upload a byte range from the complete CPU image of an RGBA32Uint lookup table. */
-export function writeUintTableRange(
-  device: RhiDevice,
-  texture: Texture,
-  rowWidth: number,
-  source: ArrayBuffer,
-  offset: number,
-  size: number,
-): Result<number, RhiError> {
-  return writeUintTableRangeWithWriter(
-    (data, layout, origin, extent) =>
-      device.queue.writeTexture({ texture, origin }, data, layout, extent),
-    rowWidth,
-    source,
-    offset,
-    size,
-  );
 }

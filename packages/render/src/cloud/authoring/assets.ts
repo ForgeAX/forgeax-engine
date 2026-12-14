@@ -4,6 +4,7 @@ import type {
   NativeCookDraft,
   NativeCooker,
 } from '@forgeax/engine-pack/native-cooker';
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 import {
   type AssetDecoderContribution,
   type AssetDecoderInput,
@@ -189,20 +190,7 @@ function validCloudBindings(
 
 /** Fixed Standard reference programs only use this owner-provided ABI adapter. */
 const REFERENCE_PROBE_MARKER = '// ForgeaX canonical reference density probe.';
-const REFERENCE_PROBE_WGSL = `
-#import forgeax_cloud::medium::{CloudDensityPoint, CloudDensityControls, evaluate_reference_conservative, evaluate_reference_medium}
-fn evaluateCloudMedium(context: CloudMediumContext, params: CloudParameters) -> CloudMediumSample {
-  let point = CloudDensityPoint(context.positionMeters, context.cameraRelativeMeters,
-    context.heightFraction, context.windOffsetMeters);
-  let controls = CloudDensityControls(params.layoutScaleMeters, params.coverageBias,
-    params.extinctionPerMeter, params.albedo, params.layoutWeight, params.maskWeight,
-    params.profileWeight, params.bodyWeight, params.erosionWeight);
-  let conservative = evaluate_reference_conservative(point, controls, layoutPattern, layoutMask,
-    heightProfile, bodyNoise, cloudWrapSampler, useDetail);
-  let result = evaluate_reference_medium(point, controls, conservative);
-  return CloudMediumSample(result.extinctionPerMeter, result.albedo, result.emissivePerMeter,
-    result.materialAO);
-}`;
+const REFERENCE_PROBE_WGSL = RENDER_WGSL_ASSETS['cloud__authoring__assets/001'];
 
 function referenceProbeParameters(parameters: Readonly<Record<string, CloudParameter>>): boolean {
   const scalars = [

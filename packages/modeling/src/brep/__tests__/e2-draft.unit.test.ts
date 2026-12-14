@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { draftedPrism } from '../draft';
+import { draftedPrism } from '../build';
 import { measure } from '../measure';
 import { tessellate } from '../tessellate';
 import type { P2 } from '../vec';

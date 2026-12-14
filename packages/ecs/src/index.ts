@@ -91,4 +91,10 @@ export {
 export type { EcsError } from './world';
 export { type ComponentData, World } from './world.js';
 export { deferFixedStep, fixedStepIsDeferred } from './world-scheduling';
+export {
+  createWorldScope,
+  type WorldScope,
+  type WorldScopeClosedError,
+  type WorldScopeCloseError,
+} from './world-scope';
 export { Disabled, Entity };

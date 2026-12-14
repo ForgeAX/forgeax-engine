@@ -1,11 +1,11 @@
 import type { World } from '@forgeax/engine-ecs';
-import { displayToScenePixel } from '@forgeax/engine-picking';
 import {
   type EditorAssistanceOptions,
   editorAssistance,
   pickSubmittedEditorAssistance,
   readEditorAssistance,
 } from '@forgeax/engine-render';
+import { displayToScenePixel } from '@forgeax/engine-runtime/picking';
 import {
   type BrowserFrameRetentionRequest,
   type BrowserFrameSubmitted,

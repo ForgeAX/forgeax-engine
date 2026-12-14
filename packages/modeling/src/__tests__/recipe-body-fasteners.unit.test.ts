@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { ModelingError } from '../errors';
 import { massProperties } from '../mass';
+import { METRIC_SIZES, metric } from '../recipes/fasteners';
+import { sel } from '../selectors';
 import {
   BLIND_RIVET_RANGES,
   type BlindRivetOptions,
@@ -14,9 +16,7 @@ import {
   WELD_NUT_RANGES,
   type WeldNutOptions,
   weldNut,
-} from '../recipes/body-fasteners';
-import { METRIC_SIZES, metric } from '../recipes/fasteners';
-import { sel } from '../selectors';
+} from './helpers/recipe-body-fasteners';
 import { expectClean } from './recipe-contract';
 
 const clip: PushClipOptions = {

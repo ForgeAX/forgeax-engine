@@ -36,12 +36,12 @@ import { worldRead } from '@forgeax/engine-ecs/world-read';
 
 import type { SkinJointResolver } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
-import { collectSubtree, Name } from '@forgeax/engine-scene';
 import {
   Skin,
   SkinAssetUnresolvedError,
   SkinJointPathUnresolvedError,
-} from '@forgeax/engine-skinning';
+} from '@forgeax/engine-geometry/skinning';
+import { collectSubtree, Name } from '@forgeax/engine-scene';
 
 // feat-20260705-runtime-tier2-decomposition M1 / w6 (D-1): SkinJointResolver
 // relocated to registry/instantiate.ts so the hook contract travels with the

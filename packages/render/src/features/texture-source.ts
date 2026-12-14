@@ -1,5 +1,4 @@
-import type { TextureFormat } from '@forgeax/engine-rhi';
-import type { RenderTextureSourceToken } from '@forgeax/engine-types';
+import type { RenderTextureSourceToken, TextureFormat } from '@forgeax/engine-types';
 
 export interface RenderFeatureTextureReference {
   readonly kind: 'feature-texture';

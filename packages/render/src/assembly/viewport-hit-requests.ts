@@ -1,4 +1,3 @@
-import type { RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
 import { type BarrelDistortionMapping, mapDisplayToScene } from '../barrel-distortion';
 import type { FrameReceipt } from '../render-contract';
 import type { ViewportHitRequest, ViewportHitResult } from '../viewport-hit';
@@ -20,29 +19,36 @@ interface HitFrame {
 interface Request {
   readonly input: ViewportHitRequest;
   readonly finish: (result: ViewportHitResult) => void;
-  readonly device: RhiDevice;
+  readonly device: GPUDevice;
   readonly pass: ReturnType<typeof createViewportHitProxy>;
-  shader?: ShaderModule;
+  shader?: GPUShaderModule;
   pipelinePending?: boolean;
+}
+
+function isSupportedHitDevice(device: GPUDevice | undefined): device is GPUDevice {
+  if (device === undefined) return false;
+  const legacyCaps = (device as { readonly caps?: { readonly backendKind?: string } }).caps;
+  if (legacyCaps !== undefined && legacyCaps.backendKind !== 'webgpu') return false;
+  return true;
 }
 
 /** Shared only by the renderer and its view recorders. A frame context never survives draw. */
 export function createViewportHitRequests(options: {
   readonly warmup?: boolean;
-  device(): RhiDevice;
+  device(): GPUDevice | undefined;
   generation(): number;
-  shader(device: RhiDevice, code: string): Promise<ShaderModule>;
+  shader(device: GPUDevice, code: string): Promise<GPUShaderModule>;
   trackMeshes(completion: Promise<unknown>): void;
 }) {
   let pending: Request | undefined;
   let inFlight: Request | undefined;
   let frame: HitFrame | undefined;
-  let cached: { device: RhiDevice; pass: ReturnType<typeof createViewportHitProxy> } | undefined;
+  let cached: { device: GPUDevice; pass: ReturnType<typeof createViewportHitProxy> } | undefined;
 
   let warmupPending = options.warmup === true;
   let warmupRun: AbortController | undefined;
 
-  function passFor(device: RhiDevice) {
+  function passFor(device: GPUDevice) {
     if (cached?.device !== device) {
       cached = {
         device,
@@ -67,6 +73,7 @@ export function createViewportHitRequests(options: {
     )
       return;
     const device = options.device();
+    if (!isSupportedHitDevice(device)) return;
     const pass = passFor(device);
     const { recipes } = capture;
     const run = new AbortController();
@@ -102,7 +109,7 @@ export function createViewportHitRequests(options: {
     )
       return Promise.resolve(unavailable('invalid-pixel'));
     const device = options.device();
-    if (device.caps.backendKind !== 'webgpu') return Promise.resolve(unavailable('backend'));
+    if (!isSupportedHitDevice(device)) return Promise.resolve(unavailable('backend'));
     if (input.deviceGeneration !== options.generation())
       return Promise.resolve(stale('device-generation'));
     const pass = passFor(device);
@@ -257,7 +264,7 @@ export function createViewportHitRequests(options: {
       if (collectingDraws()) return true;
       if (!warmupPending) return false;
       const device = options.device();
-      return device.caps.backendKind === 'webgpu' && device.createRenderPipelineAsync !== undefined;
+      return isSupportedHitDevice(device) && device.createRenderPipelineAsync !== undefined;
     },
     get collectingDraws() {
       return collectingDraws();

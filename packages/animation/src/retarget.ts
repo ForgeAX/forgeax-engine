@@ -24,7 +24,7 @@ export function createSkeletonRetargeter(
           compiled.target.read();
           if (weight === 0) return ok(undefined);
           compiled.transfer(weight);
-          compiled.target.write(compiled.targetIndices, options.rootTranslationScale !== undefined);
+          compiled.target.write(compiled.targetIndices, compiled.translates);
           return ok(undefined);
         } catch (failure) {
           return err(solverFailure(failure));

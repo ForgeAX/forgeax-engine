@@ -453,4 +453,84 @@ describe('DrawCallViewer and ResourceInspector facts', () => {
     expect(viewer.queryByRole('option', { name: 'all' })).toBeNull();
     expect(viewer.getByRole('option', { name: 'stencil-only' })).toBeTruthy();
   });
+
+  it('re-projects HDR tonemap, channel, NaN highlight, and tile controls on CPU without re-reading GPU', async () => {
+    const floatBuffer = new ArrayBuffer(16 * 8 * 4 * 4);
+    const view = new DataView(floatBuffer);
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 16; x++) {
+        const base = (y * 16 + x) * 16;
+        const isSecondTile = x >= 8;
+        view.setFloat32(base, isSecondTile ? 4.0 : 2.0, true);
+        view.setFloat32(base + 4, 0.5, true);
+        view.setFloat32(base + 8, 0.0, true);
+        view.setFloat32(base + 12, 1.0, true);
+      }
+    }
+    const inspectWork = vi.fn().mockResolvedValue(
+      ok({
+        workIndex: 0,
+        eventIndex: 1,
+        passIndex: 0,
+        attachment: {
+          resourceId: 'texture:hdr',
+          kind: 'texture' as const,
+          format: 'rgba32float',
+          width: 16,
+          height: 8,
+          bytes: new Uint8Array(floatBuffer),
+          provenance: {
+            generation: 1,
+            resourceId: 'texture:hdr',
+            subresource: null,
+            selectedWorkIndex: 0,
+          },
+        },
+      }),
+    );
+
+    const { container } = render(
+      <ViewerPanels
+        model={model()}
+        inspectWork={inspectWork}
+        capability={{ kind: 'webgpu', message: 'ready' }}
+      />,
+    );
+    fireEvent.click(container.querySelector('[data-forgeax-work-index="0"]') as HTMLElement);
+    const viewer = within(
+      container.querySelector('[data-forgeax-draw-call-viewer]') as HTMLElement,
+    );
+
+    await waitFor(() =>
+      expect(container.querySelector('[data-forgeax-texel-info]')?.textContent).toContain(
+        '16×8 · first texel 255, 128, 0, 255',
+      ),
+    );
+    expect(viewer.getByText(/min 0 · mean .* · max 4\.000 · NaN 0/)).toBeTruthy();
+
+    fireEvent.change(viewer.getByRole('combobox', { name: 'Tonemap' }), {
+      target: { value: 'reinhard' },
+    });
+    expect(container.querySelector('[data-forgeax-texel-info]')?.textContent).toContain(
+      '16×8 · first texel 170, 85, 0, 255',
+    );
+
+    fireEvent.change(viewer.getByRole('combobox', { name: 'Channel' }), {
+      target: { value: 'g' },
+    });
+    expect(container.querySelector('[data-forgeax-texel-info]')?.textContent).toContain(
+      '16×8 · first texel 85, 85, 85, 255',
+    );
+
+    fireEvent.click(viewer.getByRole('checkbox', { name: 'Tile' }));
+    fireEvent.change(viewer.getByLabelText('Tile #'), { target: { value: '1' } });
+    fireEvent.change(viewer.getByRole('combobox', { name: 'Channel' }), {
+      target: { value: 'rgb' },
+    });
+    // Tile 1 is 8x8 with R=4.0; Reinhard(4.0) = 0.8 -> 204
+    expect(container.querySelector('[data-forgeax-texel-info]')?.textContent).toContain(
+      '8×8 · first texel 204, 85, 0, 255',
+    );
+    expect(inspectWork).toHaveBeenCalledTimes(1);
+  });
 });

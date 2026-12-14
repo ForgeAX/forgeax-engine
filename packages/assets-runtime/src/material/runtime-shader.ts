@@ -171,16 +171,90 @@ export function adoptReceivedMaterialTemplatePrograms(
   }
 }
 
+const WAVE_E_RUNTIME_SURFACE_SWITCHES: ReadonlySet<string> = new Set([
+  'normalMapping',
+  'displacement',
+  'clearcoat',
+  'sheen',
+  'anisotropy',
+  'iridescence',
+  'diffuseTransmission',
+  'twoSidedFoliage',
+  'cloth',
+  'hair',
+  'eye',
+  'subsurface',
+  'preintegratedSkin',
+  'transmission',
+  'subsurfaceDiffusion',
+  'alphaClipping',
+  'alphaHash',
+  'triplanarProjection',
+  'objectSpaceNormal',
+  'directMultiscattering',
+  'environmentBrdfApprox',
+]);
+
+const DEFAULT_RUNTIME_SURFACE_MODULES: ReadonlySet<string> = new Set([
+  '',
+  'forgeax::standard_surface',
+  'forgeax_material::standard_surface',
+  'forgeax::default_standard_surface',
+  'forgeax_material::default_standard_surface',
+  'forgeax::default-standard-pbr',
+]);
+
+type StaticSelectionMaterialLike = {
+  readonly domain?: string;
+  readonly surface?: { readonly module?: string };
+  readonly passes?: readonly {
+    readonly program: {
+      readonly module: string;
+      readonly moduleSlots?: Readonly<Record<string, string>>;
+    };
+  }[];
+};
+
+function hasCustomProjectSurfaceModule(asset: StaticSelectionMaterialLike): boolean {
+  const direct = asset.surface?.module;
+  if (typeof direct === 'string' && !DEFAULT_RUNTIME_SURFACE_MODULES.has(direct)) return true;
+  return (asset.passes ?? []).some((p) => {
+    const slot = p.program?.moduleSlots?.surface;
+    return typeof slot === 'string' && !DEFAULT_RUNTIME_SURFACE_MODULES.has(slot);
+  });
+}
+
+function isWaveERuntimeSynthesizedSurface(
+  asset: StaticSelectionMaterialLike | undefined,
+  names: readonly string[],
+): boolean {
+  if (
+    asset?.domain !== 'surface' ||
+    !Array.isArray(asset.passes) ||
+    asset.passes.length === 0 ||
+    hasCustomProjectSurfaceModule(asset)
+  ) {
+    return false;
+  }
+  const usesStandardRuntimeRoot = asset.passes.some(
+    (p) =>
+      p.program.module === 'forgeax_material::standard' || p.program.module === 'forgeax::pbr-skin',
+  );
+  return usesStandardRuntimeRoot && names.every((n) => WAVE_E_RUNTIME_SURFACE_SWITCHES.has(n));
+}
+
 /** Static author choices require their exact admitted publication, including children. */
 export function assertMaterialStaticSelection(
   switches: MaterialStaticSwitches | undefined,
   projection: MaterialRenderProjection | undefined,
   material = '<unpublished-static-material>',
+  asset?: StaticSelectionMaterialLike,
 ): void {
   if (switches === undefined) return;
   const names = Object.keys(switches) as (keyof MaterialStaticSwitches)[];
   if (
     names.length === 0 ||
+    (projection === undefined && isWaveERuntimeSynthesizedSurface(asset, names)) ||
     (projection !== undefined &&
       names.every((name) =>
         projection.staticSelection.includes(`static-switch:${name}=${switches[name]}`),

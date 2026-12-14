@@ -4,7 +4,7 @@ import {
   type Continuity,
   type ContinuityReport,
   measureContinuity,
-} from '../../src/brep/continuity.ts';
+} from '../../src/brep/validate.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { must } from '../brep-heal/damage.ts';

@@ -40,7 +40,7 @@ async function fixture(
     }),
     mkdir(resolve(engine, 'packages', 'engine-render', 'pkg'), { recursive: true }),
     mkdir(resolve(engine, 'packages', 'engine-render', 'assets'), { recursive: true }),
-    mkdir(resolve(engine, 'packages', 'net-websocket', 'dist'), { recursive: true }),
+    mkdir(resolve(engine, 'packages', 'fixture-transports', 'dist'), { recursive: true }),
     writeFile(resolve(engine, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n'),
     writeFile(resolve(game, 'main.ts'), 'export default {};\n'),
   ]);
@@ -100,8 +100,8 @@ async function fixture(
       '{}\n',
     ),
   ]);
-  await writeJson(resolve(engine, 'packages', 'net-websocket', 'package.json'), {
-    name: '@forgeax/engine-net-websocket',
+  await writeJson(resolve(engine, 'packages', 'fixture-transports', 'package.json'), {
+    name: '@forgeax/engine-fixture-transports',
     version: '0.1.7',
     type: 'module',
     exports: {
@@ -111,8 +111,11 @@ async function fixture(
     },
   });
   await Promise.all([
-    writeFile(resolve(engine, 'packages', 'net-websocket', 'dist/browser.mjs'), 'export {};\n'),
-    writeFile(resolve(engine, 'packages', 'net-websocket', 'dist/node.mjs'), 'export {};\n'),
+    writeFile(
+      resolve(engine, 'packages', 'fixture-transports', 'dist/browser.mjs'),
+      'export {};\n',
+    ),
+    writeFile(resolve(engine, 'packages', 'fixture-transports', 'dist/node.mjs'), 'export {};\n'),
   ]);
   return { game, engine };
 }

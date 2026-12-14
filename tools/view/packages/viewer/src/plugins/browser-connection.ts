@@ -1,4 +1,4 @@
-import type { HostTransportClient } from '@forgeax/engine-host';
+import type { HostTransportClient } from '@forgeax/engine-devkit/host';
 import type { HostConnection } from '../shell/HostConnectionIndicator';
 import { workspaceDiagnosticRecord } from '@forgeax/view-workspace-core/command-error';
 type BrowserSession = { transport: Pick<HostTransportClient, 'onDisconnect' | 'connected'>; dispose: (reason?: string) => Promise<unknown> };

@@ -1624,6 +1624,7 @@ describe('worker-renderer-host construction', () => {
       debugDrawHost: {},
       initialization: Promise.resolve(ok(undefined)),
       host: { tag: 'kernel-host' },
+      kernelRenderer: {},
     };
     const timing = { enabled: true } as never;
     const profiler = { beginFrame: vi.fn() } as never;
@@ -1632,6 +1633,7 @@ describe('worker-renderer-host construction', () => {
       canvas,
       rendererOptions: {
         renderBackend: 'auto',
+        outputColorSpace: 'display-p3',
         gpuPassTiming: timing,
         profiler,
       },
@@ -1645,6 +1647,7 @@ describe('worker-renderer-host construction', () => {
       width: 320,
       height: 180,
       renderBackend: 'auto',
+      outputColorSpace: 'display-p3',
       gpuPassTiming: timing,
       profiler,
       pickViewportHit: expect.any(Function),
@@ -1677,8 +1680,9 @@ describe('worker-renderer-host construction', () => {
       createRenderPipelineAsync: vi.fn(),
       createCommandEncoder: vi.fn(),
     };
+    // The device is the one the kernel reported through its own observer contract.
     hostMocks.createKernelCompatRenderer.mockResolvedValueOnce(
-      ok({ ...fakeKernel, device: { createBuffer: vi.fn(), nativeDevice } }),
+      ok({ ...fakeKernel, kernelRenderer: { ownedGpuDevice: nativeDevice } }),
     );
     const nativeResult = await constructWorkerRendererHost({
       canvas,

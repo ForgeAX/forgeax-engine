@@ -15,11 +15,7 @@ const REPOSITORY_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..'
 
 /** Internal runtime workspace packages bundled inside `@forgeax/engine` (never published standalone). */
 export function isBundledEngineMemberName(name) {
-  return (
-    name.startsWith('@forgeax/engine-') ||
-    name === '@forgeax/modeling-kernel' ||
-    name === '@forgeax/modeling-kernel-wasm'
-  );
+  return name.startsWith('@forgeax/engine-') || name === '@forgeax/modeling-kernel';
 }
 
 /** Discover distributable templates from their required template.json files. */
@@ -95,14 +91,13 @@ export const ENGINE_SOURCE_GIT_DEPENDENCIES = Object.freeze([
   'third_party/wgpu',
   'third_party/blitz',
   'tools/view',
-  'packages/modeling',
 ]);
 
 export const ENGINE_RESOURCE_ALLOWLIST = Object.freeze([
   Object.freeze({
     id: 'preview-canonical-kit',
-    package: '@forgeax/engine-preview',
-    sourceRoot: 'packages/preview/assets/canonical-kit',
+    package: '@forgeax/engine-devkit',
+    sourceRoot: 'packages/devkit/assets/canonical-kit',
     packageRoot: 'assets/canonical-kit',
     files: Object.freeze(['cook-receipt.json', 'sky.hdr', 'sky.hdr.meta.json']),
   }),
@@ -149,16 +144,16 @@ export const ENGINE_SOURCE_WASM = Object.freeze([
     ]),
   }),
   Object.freeze({
-    package: '@forgeax/engine-wgpu-wasm',
-    root: 'packages/wgpu-wasm/pkg',
+    package: '@forgeax/engine-render-wasm',
+    root: 'packages/render-wasm/pkg',
     files: Object.freeze([
       'package.json',
       'provenance.json',
       'README.md',
-      'wgpu_wasm.d.ts',
-      'wgpu_wasm.js',
-      'wgpu_wasm_bg.wasm',
-      'wgpu_wasm_bg.wasm.d.ts',
+      'render_wasm.d.ts',
+      'render_wasm.js',
+      'render_wasm_bg.wasm',
+      'render_wasm_bg.wasm.d.ts',
     ]),
   }),
   Object.freeze({
@@ -177,8 +172,8 @@ export const ENGINE_SOURCE_WASM = Object.freeze([
     ]),
   }),
   Object.freeze({
-    package: '@forgeax/modeling-kernel-wasm',
-    root: 'packages/modeling-kernel-wasm/dist',
+    package: '@forgeax/modeling-kernel',
+    root: 'packages/modeling-kernel/dist',
     postinstallScripts: Object.freeze([]),
     files: Object.freeze(['modeling_kernel.wasm', 'provenance.json']),
   }),
@@ -583,7 +578,6 @@ export const CONSUMER_EXCLUDED_SKILLS = new Set([
   'forgeax-engine-debug',
   'forgeax-engine-evolve',
   'forgeax-engine-performance',
-  'forgeax-engine-rhi',
   'forgeax-scriptable-pack-review',
 ]);
 

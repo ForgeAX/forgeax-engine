@@ -9,9 +9,9 @@ import {
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
+import { ensureReady } from '@forgeax/engine-render-wasm';
 import { Transform } from '@forgeax/engine-scene';
 import { RenderQueue } from '@forgeax/engine-types';
-import { ensureReady } from '@forgeax/engine-wgpu-wasm';
 import { describe, expect, it } from 'vitest';
 import { MeshFilter } from '../components/mesh-filter';
 import { MeshRenderer } from '../components/mesh-renderer';

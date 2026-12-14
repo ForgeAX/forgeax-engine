@@ -43,7 +43,11 @@ export async function openLevelRuntimeFixture() {
   origin = `http://127.0.0.1:${server.address().port}`;
   const close = async () => {
     releaseDownload();
-    await new Promise((resolve) => server.close(resolve));
+    await new Promise((resolve) => {
+      server.close(resolve);
+      // A browser can hold a connection it never sent a request on; close() alone waits for it.
+      server.closeAllConnections();
+    });
     await fixture?.producer.dispose();
   };
   try {

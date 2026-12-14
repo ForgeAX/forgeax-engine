@@ -91,7 +91,7 @@ const ssrIdentity = temporal
     }
   : undefined;
 const req = createRequire(`${root}/package.json`);
-const { create, globals } = req('@forgeax/engine-dawn-node');
+const { create, globals } = req('upstream-webgpu');
 Object.assign(globalThis, globals);
 const { patchDawnAdapterPrototype } = await import(
   pathToFileURL(`${root}/scripts/ci/normalize-dawn-device-limits.mjs`)

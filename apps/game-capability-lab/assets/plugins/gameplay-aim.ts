@@ -1,5 +1,5 @@
 import type { EntityHandle } from '@forgeax/engine-ecs';
-import type { PickHit } from '@forgeax/engine-picking';
+import type { PickHit } from '@forgeax/engine-runtime/picking';
 
 export type GameplayAimPlayer = { readonly x: number; readonly z: number };
 

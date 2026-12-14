@@ -15,11 +15,11 @@
     "./input": "./src/input.ts"
   },
   "dependencies": {
-    "@forgeax/engine-host": "workspace:*",
     "@forgeax/view-components": "workspace:*",
     "@forgeax/view-workspace-core": "workspace:*",
     "react": "^19.2.8",
-    "react-dom": "^19.2.8"
+    "react-dom": "^19.2.8",
+    "@forgeax/engine-devkit": "workspace:*"
   },
   "forgeax": {
     "metrics": {

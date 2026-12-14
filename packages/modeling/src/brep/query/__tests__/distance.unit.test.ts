@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { curvePoint } from '../../curves';
-import { surfacePoint } from '../../surfaces';
+import { type Closest, closestOnEdge, closestOnFace, closestOnShape } from '../../query';
+import { curvePoint, surfacePoint } from '../../surfaces';
 import type { Shape, Surface } from '../../types';
 import { dist3, type P3 } from '../../vec';
-import { type Closest, closestOnEdge, closestOnFace, closestOnShape } from '../distance';
 import { probes, specimens } from './corpus';
 import { bruteForce } from './oracle';
 

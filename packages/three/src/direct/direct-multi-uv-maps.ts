@@ -458,7 +458,13 @@ export function buildStandardShadowCullWgsl(skinned = false): string {
       blended_aff[3].w = 1.0;
       skin_mat = obj.world * blended_aff;
     } else {
-      skin_mat = blended;
+      // Match the standard skinning position when Three restores local position.w to 1.
+      let translation = obj.world[3].xyz;
+      skin_mat = mat4x4<f32>(
+        vec4<f32>(blended[0].xyz - translation * blended[0].w, 0.0),
+        vec4<f32>(blended[1].xyz - translation * blended[1].w, 0.0),
+        vec4<f32>(blended[2].xyz - translation * blended[2].w, 0.0),
+        vec4<f32>(blended[3].xyz + translation * (1.0 - blended[3].w), 1.0));
     }
   }`
     : '';

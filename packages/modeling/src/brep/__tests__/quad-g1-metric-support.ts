@@ -2,9 +2,9 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { maxOf, minOf } from '../../arrays';
 import { atan2 } from '../../dmath';
 import type { ModelingError } from '../../errors';
-import { measureContinuity } from '../continuity';
 import type { QuadResult } from '../quad';
 import type { Shape } from '../types';
+import { measureContinuity } from '../validate';
 import { cross3, dot3, len3, type P3, sub3 } from '../vec';
 
 function groupMembers<K, V>(groups: Map<K, V[]>, key: K): V[] {

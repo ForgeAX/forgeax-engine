@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { tub } from '../build';
 import { measure } from '../measure';
 import { tessellate } from '../tessellate';
-import { tub } from '../tub';
 import { boundaryEdges } from './support';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {

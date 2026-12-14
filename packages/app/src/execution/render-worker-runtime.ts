@@ -1535,6 +1535,7 @@ async function receiveInit(message: InitMessage): Promise<void> {
     rhiCapture: message.rhiCapture,
     bundler,
     ...(recorderDeviceObserver === undefined ? {} : { gpuDeviceObserver: recorderDeviceObserver }),
+    water: prepared.value.water,
   });
   let activeRenderer = constructed.renderer;
   let levelHost: PublishedLevelHost | undefined;
@@ -1546,6 +1547,7 @@ async function receiveInit(message: InitMessage): Promise<void> {
       dynamicGeometryMeshBudgetBytes: message.dynamicGeometryMeshBudgetBytes,
       gpuDevice: constructed.gpuDevice,
       features: prepared.value.features,
+      water: prepared.value.water,
     });
     activeRenderer = adapted.renderer;
     levelHost = adapted.levelHost;

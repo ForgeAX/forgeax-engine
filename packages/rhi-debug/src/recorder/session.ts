@@ -1,12 +1,11 @@
-import type { RenderPipeline, RhiDevice } from '@forgeax/engine-rhi';
+// @forgeax/engine-rhi-debug/src/recorder/session -- frame capture session owner.
+
+/// <reference types="@webgpu/types" />
+
 import { err, ok, type Result } from '@forgeax/engine-types';
 import { createRhiDebugError, debugFailure, type RhiDebugError } from '../errors';
-import type { DebugRhiInstance } from '../recorder';
 import { assembleTape, type EncodedTape } from './assemble';
-import { snapshotResourceBytes } from './core';
-import { createRecorderProxy, type RecordableBackend, type RecorderBackend } from './proxy';
-
-const KERNEL_DEVICE_OBSERVER_FACTORY = Symbol.for('forgeax.rhiDebug.createKernelDeviceObserver');
+import { type DebugGpuRecorder, snapshotResourceBytes } from './core';
 
 export interface CaptureFrameOptions {
   readonly snapshotTimeoutMs?: number;
@@ -25,17 +24,16 @@ export interface RecorderOptions {
 }
 
 export interface RecorderAttachment {
-  readonly backend: RecorderBackend;
   /** Existing request generation; loss and a new capture invalidate old references. */
   readonly captureGeneration: number;
   isRecordingCapture(generation: number): boolean;
   readPipelineReference(
-    device: RhiDevice,
-    pipeline: RenderPipeline,
+    device: GPUDevice,
+    pipeline: GPURenderPipeline,
     generation: number,
   ): { readonly captureGeneration: number; readonly handleId: string } | undefined;
   captureFrame(options?: CaptureFrameOptions): Promise<Result<EncodedTape, RhiDebugError>>;
-  /** Capture 1–8 consecutive frames on the same recorder and seed boundary. */
+  /** Capture 1-8 consecutive frames on the same recorder and seed boundary. */
   captureFrames?(
     frames: number,
     options?: CaptureFrameOptions,
@@ -47,12 +45,10 @@ export interface RecorderAttachment {
 
 type Phase = 'idle' | 'armed' | 'snapshotting' | 'recording' | 'disposed';
 
-export function attachRecorder(
-  backend: RecordableBackend,
+export function createRecorderSession(
+  recorder: DebugGpuRecorder,
   options: RecorderOptions = {},
-): Result<RecorderAttachment, RhiDebugError> {
-  const proxy = createRecorderProxy(backend);
-  let kernelDelegate: RecorderAttachment | undefined;
+): RecorderAttachment {
   let phase: Phase = 'idle';
   let generation = 0;
   let active:
@@ -76,14 +72,14 @@ export function attachRecorder(
     active = undefined;
     if (!result.ok) generation += 1;
     request.signal?.removeEventListener('abort', abort);
-    if (!result.ok && proxy.recorder.getState() === 'error') proxy.recorder.disposeError();
+    if (!result.ok && recorder.getState() === 'error') recorder.disposeError();
     phase = phase === 'disposed' ? 'disposed' : 'idle';
     request.resolve(result);
   };
 
   const abort = (): void => {
     if (active === undefined) return;
-    proxy.recorder.transitionToError();
+    recorder.transitionToError();
     settle(fail('capture-unavailable', 'capture request was aborted'));
   };
 
@@ -91,17 +87,21 @@ export function attachRecorder(
     frames: number,
     captureOptions: CaptureFrameOptions = {},
   ): Promise<Result<EncodedTape, RhiDebugError>> => {
-    if (!Number.isInteger(frames) || frames < 1 || frames > 8)
+    if (!Number.isInteger(frames) || frames < 1 || frames > 8) {
       return Promise.resolve(
         fail('capture-unavailable', 'capture frames must be an integer from 1 to 8'),
       );
-    if (phase === 'disposed')
+    }
+    if (phase === 'disposed') {
       return Promise.resolve(fail('capture-unavailable', 'recorder is disposed'));
-    if (active !== undefined)
+    }
+    if (active !== undefined) {
       return Promise.resolve(fail('capture-busy', 'another capture is active'));
+    }
     const signal = captureOptions.signal;
-    if (signal?.aborted)
+    if (signal?.aborted) {
       return Promise.resolve(fail('capture-unavailable', 'capture request was aborted'));
+    }
     phase = 'armed';
     generation += 1;
     return new Promise<Result<EncodedTape, RhiDebugError>>((resolve) => {
@@ -116,71 +116,28 @@ export function attachRecorder(
     });
   };
 
-  Object.defineProperty(proxy.backend.rhi, KERNEL_DEVICE_OBSERVER_FACTORY, {
-    configurable: true,
-    enumerable: false,
-    value: (getSurface?: () => unknown) => ({
-      async deviceCreated(device: unknown): Promise<void> {
-        const previous = kernelDelegate;
-        kernelDelegate = undefined;
-        if (previous !== undefined) {
-          previous.deviceLost();
-          await previous.dispose();
-        }
-        const { attachGpuDeviceRecorder } = await import('./gpu-device');
-        const surface = getSurface?.();
-        const attached = await attachGpuDeviceRecorder(
-          device as Parameters<typeof attachGpuDeviceRecorder>[0],
-          (surface === undefined
-            ? options
-            : {
-                ...options,
-                surface,
-              }) as Parameters<typeof attachGpuDeviceRecorder>[1],
-        );
-        if (!attached.ok) throw attached.error;
-        kernelDelegate = attached.value;
-      },
-    }),
-  });
-
   const attachment: RecorderAttachment = {
-    backend: proxy.backend,
     get captureGeneration() {
-      return kernelDelegate !== undefined ? kernelDelegate.captureGeneration : generation;
+      return generation;
     },
     isRecordingCapture(expected) {
-      if (kernelDelegate !== undefined) return kernelDelegate.isRecordingCapture(expected);
       return phase === 'recording' && active?.generation === expected && generation === expected;
     },
     readPipelineReference(device, pipeline, expected) {
-      if (kernelDelegate !== undefined) {
-        return kernelDelegate.readPipelineReference(device, pipeline, expected);
-      }
       if (!attachment.isRecordingCapture(expected)) return undefined;
-      const handleId = proxy.recorder.lookupPipeline(device, pipeline as object);
+      const handleId = recorder.lookupPipeline(device, pipeline);
       return handleId === undefined
         ? undefined
         : Object.freeze({ captureGeneration: expected, handleId });
     },
-    captureFrame: (captureOptions) =>
-      kernelDelegate !== undefined
-        ? kernelDelegate.captureFrame(captureOptions)
-        : capture(1, captureOptions),
-    captureFrames: (frames, captureOptions) =>
-      kernelDelegate !== undefined
-        ? (kernelDelegate.captureFrames?.(frames, captureOptions) ??
-          kernelDelegate.captureFrame(captureOptions))
-        : capture(frames, captureOptions),
+    captureFrame: (captureOptions) => capture(1, captureOptions),
+    captureFrames: (frames, captureOptions) => capture(frames, captureOptions),
     async frameBoundary() {
-      if (kernelDelegate !== undefined) return kernelDelegate.frameBoundary();
       if (phase === 'disposed' || active === undefined) return ok(undefined);
       const request = active;
       if (request.generation !== generation) return ok(undefined);
       if (phase === 'armed') {
-        // Requests may arrive between frames. Start recording only at this
-        // snapshot boundary; work preceding it belongs to the previous frame.
-        const arm = proxy.recorder.arm(request.frames);
+        const arm = recorder.arm(request.frames);
         if (!arm.ok) {
           const error = createRhiDebugError('capture-busy', {
             stage: 'capture',
@@ -190,17 +147,15 @@ export function attachRecorder(
           return err(error);
         }
         phase = 'snapshotting';
-        const result = await snapshotFrame(proxy.recorder, {
+        const result = await snapshotFrame(recorder, {
           snapshotTimeoutMs:
             request.options.snapshotTimeoutMs ?? options.snapshotTimeoutMs ?? 30_000,
           byteBudget: request.options.byteBudget ?? options.byteBudget ?? Number.MAX_SAFE_INTEGER,
           maxResourceBytes: request.options.seed?.maxResourceBytes ?? Number.POSITIVE_INFINITY,
         });
-        // Abort/disposal/device loss may have settled this request while GPU
-        // readback was pending. Its completion cannot alter a newer capture.
         if (active !== request || request.generation !== generation) return ok(undefined);
         if (!result.ok) {
-          proxy.recorder.transitionToError();
+          recorder.transitionToError();
           settle(err(result.error));
           return err(result.error);
         }
@@ -208,21 +163,17 @@ export function attachRecorder(
         return ok(undefined);
       }
       if (phase !== 'recording') return ok(undefined);
-      proxy.recorder.onFrameEnd();
-      if (proxy.recorder.getState() !== 'idle') return ok(undefined);
-      const result = assembleTape(proxy.recorder);
-      proxy.recorder.releaseTape();
+      recorder.onFrameEnd();
+      if (recorder.getState() !== 'idle') return ok(undefined);
+      const result = assembleTape(recorder);
+      recorder.releaseTape();
       settle(result);
       return result.ok ? ok(undefined) : err(result.error);
     },
     deviceLost() {
-      if (kernelDelegate !== undefined) {
-        kernelDelegate.deviceLost();
-        return;
-      }
       generation += 1;
-      proxy.recorder.transitionToError();
-      proxy.recorder.resetForDeviceLoss();
+      recorder.transitionToError();
+      recorder.resetForDeviceLoss();
       if (active !== undefined) {
         phase = 'idle';
         settle(fail('capture-unavailable', 'device loss invalidated the active generation'));
@@ -231,28 +182,23 @@ export function attachRecorder(
       }
     },
     async dispose() {
-      if (kernelDelegate !== undefined) {
-        const delegate = kernelDelegate;
-        kernelDelegate = undefined;
-        phase = 'disposed';
-        return delegate.dispose();
-      }
       if (phase === 'disposed') return ok(undefined);
       if (active !== undefined) {
-        proxy.recorder.transitionToError();
+        recorder.transitionToError();
         settle(fail('capture-unavailable', 'recorder was disposed during capture'));
       }
-      proxy.recorder.disposeError();
+      recorder.disposeError();
+      recorder.unhook();
       generation += 1;
       phase = 'disposed';
       return ok(undefined);
     },
   };
-  return ok(attachment);
+  return attachment;
 }
 
 export function estimateSnapshotBytes(
-  recorder: DebugRhiInstance,
+  recorder: DebugGpuRecorder,
   maxResourceBytes = Infinity,
 ): number {
   let total = 0;
@@ -264,7 +210,7 @@ export function estimateSnapshotBytes(
 }
 
 export async function snapshotFrame(
-  recorder: DebugRhiInstance,
+  recorder: DebugGpuRecorder,
   options: {
     readonly snapshotTimeoutMs: number;
     readonly byteBudget: number;
@@ -289,6 +235,4 @@ export async function snapshotFrame(
   }
 }
 
-export type { CreateShaderModuleFn, CreateShaderModuleImmediateFn } from '../recorder';
 export { type EncodedTape, type TapeArtifact, tapeArtifact } from './assemble';
-export type { RecordableBackend, RecorderBackend } from './proxy';

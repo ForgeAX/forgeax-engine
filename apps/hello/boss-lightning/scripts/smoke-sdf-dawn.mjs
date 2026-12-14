@@ -35,7 +35,7 @@ import {
   VFX_PARTICLE_CORE_LAYOUT,
   vfxParticleCoreField,
 } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { teardownDawnInstance } from '../../../../scripts/lib/dawn-teardown.mjs';
 
 import { emitSmokeReceipt, smokeFrameBudget } from '../../../shared/scripts/smoke-receipt.mjs';

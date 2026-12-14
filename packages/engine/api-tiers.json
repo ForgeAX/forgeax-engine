@@ -4,45 +4,66 @@
     "assets-runtime",
     "content",
     "ecs",
+    "geometry",
     "input",
     "math",
     "plugin",
     "render",
     "runtime",
     "scene",
-    "state",
     "types"
   ],
   "addon": [
     "animation",
     "audio",
-    "audio-webaudio",
-    "debug-draw",
-    "geometry",
     "modeling",
     "navigation",
     "net",
-    "net-websocket",
-    "path",
     "physics",
     "physics-rapier2d",
     "physics-rapier3d",
-    "picking",
-    "skinning",
     "terrain",
     "ui",
     "vfx",
     "water",
     "xr"
   ],
-  "compat": ["three"],
+  "addonDependencies": {
+    "app": [
+      "animation",
+      "audio",
+      "physics",
+      "physics-rapier2d",
+      "physics-rapier3d"
+    ],
+    "assets-runtime": [
+      "terrain",
+      "ui"
+    ],
+    "content": [
+      "water"
+    ],
+    "render": [
+      "physics",
+      "terrain"
+    ],
+    "runtime": [
+      "animation",
+      "audio",
+      "navigation",
+      "physics",
+      "terrain",
+      "vfx"
+    ]
+  },
+  "compat": [
+    "three"
+  ],
   "tools": [
-    "ddc",
     "devkit",
     "fbx",
     "font",
     "gltf",
-    "host",
     "image",
     "import",
     "mesh-io",
@@ -50,31 +71,21 @@
     "platform",
     "platform-native",
     "platform-wechat",
-    "preview",
     "profiler",
-    "project",
     "remote",
     "rhi-debug",
     "tool-runtime",
     "vite-plugin-pack",
-    "vite-plugin-rhi-debug",
     "vite-plugin-shader"
   ],
   "internal": [
     "codec",
-    "dawn-node",
-    "graphics-extras",
-    "naga",
     "native-runtime",
-    "platform-browser",
     "render-kernel",
-    "rhi",
-    "rhi-wgpu-native",
+    "render-wasm",
     "shader",
     "shader-compiler",
     "ui-blitz",
-    "vfx-compiler",
-    "vfx-render",
-    "wgpu-wasm"
+    "vfx-compiler"
   ]
 }

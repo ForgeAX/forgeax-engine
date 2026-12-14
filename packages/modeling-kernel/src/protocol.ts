@@ -1,9 +1,6 @@
-import {
-  ensureModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
 import { getNativeModelingExtensionRegistry } from './native-host';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { ensureModelingKernelWasm, type ModelingKernelWasmExports } from './wasm-state';
 
 /** Extension name registered in ForgeAX `NativeExtensionRegistry` (`forgeax_ext_abi.h`). */
 export const MODELING_EXTENSION_NAME = 'forgeax.modeling';

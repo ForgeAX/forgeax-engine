@@ -1510,7 +1510,7 @@ test('production Dawn profiles conserve ordinary files and reserve the observed 
         if (process.env.FORGEAX_CI_CORE_VALIDATION === '1') {
           assert.equal(dawnSplitSmokeOwnerCosts().size, 0);
           for (const file of [
-            'packages/render/src/__tests__/advanced-shallow-history.dawn.test.ts',
+            'packages/water/src/render/__tests__/advanced-shallow-history.dawn.test.ts',
             'packages/render/src/__tests__/level-initial-view.dawn.test.ts',
             'packages/render/src/__tests__/raytracing/screen-probe-reconstruction.dawn.test.ts',
           ]) {

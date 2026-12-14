@@ -1,5 +1,4 @@
-import { err, ok } from '@forgeax/engine-rhi';
-import { AssetError, type CatalogDelta, type CatalogEntry } from '@forgeax/engine-types';
+import { AssetError, type CatalogDelta, type CatalogEntry, err, ok } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { AssetRegistry, type CatalogReconcileResult } from '../index.js';
 

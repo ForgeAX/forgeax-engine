@@ -12,7 +12,7 @@
 
 use crate::types::{NativeCustomMaterialBinding, NativeCustomMaterialLayoutEntry};
 use forgeax_render_kernel_core::light_bvh::LightGpuTable;
-use forgeax_render_kernel_core::pso::{VIEW_UNIFORM_BYTES, VIEW_UNIFORM_SLOT_STRIDE};
+use forgeax_render_kernel_core::pso::VIEW_UNIFORM_SLOT_STRIDE;
 use forgeax_render_kernel_core::scene::RetainedRenderScene;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -38,6 +38,9 @@ pub use scene_gpu_layouts::{
     SKYLIGHT_UNIFORM_BYTES, SKY_SH_UNIFORM_BYTES, VIEW_UNIFORM_ENV_SKY_SH_OFFSET,
 };
 const VIEW_BINDING_SIZE: u64 = VIEW_UNIFORM_SLOT_STRIDE as u64;
+/// Wave E `ViewUniform.translated_world_origin` float offset and `vertex_stream_mask` selector re-export.
+pub const VIEW_TRANSLATED_WORLD_ORIGIN_FLOAT_OFFSET: usize = 504;
+pub const SCENE_4BGL_DEFAULT_VERTEX_STREAM_MASK: u32 = 0;
 
 /// Packed 96-byte per-object GPU row (`world` + `params0` + `params1`).
 #[repr(C)]
@@ -124,7 +127,7 @@ impl SceneBoundsGpu {
     }
 
     fn create(device: &wgpu::Device, cap_rows: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
+        crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.scene-bounds"),
             size: (SCENE_BOUNDS_HEADER_BYTES + cap_rows * SCENE_BOUNDS_STRIDE_BYTES) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -194,7 +197,7 @@ pub(super) struct OcclusionDrawsGpu {
 
 impl OcclusionDrawsGpu {
     fn args(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
+        crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.occlusion-args"),
             size: (cap * OCCLUSION_ARG_STRIDE_BYTES) as u64,
             usage: wgpu::BufferUsages::STORAGE
@@ -205,7 +208,7 @@ impl OcclusionDrawsGpu {
     }
 
     fn words(device: &wgpu::Device, label: &str, cap: usize) -> wgpu::Buffer {
-        device.create_buffer(&wgpu::BufferDescriptor {
+        crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some(label),
             size: (cap * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -231,11 +234,43 @@ fn grown_capacity(current: usize, needed: usize, floor: usize) -> usize {
     }
 }
 
-fn pack_object_row(scene: &RetainedRenderScene, row: usize) -> SceneObjectGpu {
+#[inline]
+fn translate_world_mat4_f64(
+    mut world: [f32; 16],
+    origin_f64: Option<[f64; 3]>,
+    pre_view_translation: [f64; 3],
+) -> [f32; 16] {
+    if pre_view_translation != [0.0, 0.0, 0.0] {
+        let base = origin_f64.unwrap_or([world[12] as f64, world[13] as f64, world[14] as f64]);
+        world[12] = (base[0] + pre_view_translation[0]) as f32;
+        world[13] = (base[1] + pre_view_translation[1]) as f32;
+        world[14] = (base[2] + pre_view_translation[2]) as f32;
+    } else if let Some(base) = origin_f64 {
+        world[12] = base[0] as f32;
+        world[13] = base[1] as f32;
+        world[14] = base[2] as f32;
+    }
+    world
+}
+
+fn pack_object_row_translated(
+    scene: &RetainedRenderScene,
+    row: usize,
+    pre_view_translation: [f64; 3],
+    origins_f64: &HashMap<u32, [f64; 3]>,
+) -> SceneObjectGpu {
     let dp = scene.draw_params[row];
     let skin_slot = scene.skin_slots[row];
+    let origin_f64 = if origins_f64.is_empty() {
+        None
+    } else {
+        scene
+            .object_ids
+            .get(row)
+            .and_then(|id| origins_f64.get(id).copied())
+    };
     SceneObjectGpu {
-        world: scene.transforms[row],
+        world: translate_world_mat4_f64(scene.transforms[row], origin_f64, pre_view_translation),
         params0: [dp[0], dp[1], dp[2], dp[3]],
         params1: [
             dp[4],
@@ -455,6 +490,9 @@ pub struct Scene4BglState {
     light_table: LightGpuTable,
     dirty_scratch: Vec<u32>,
     last_instance_rows: Vec<u32>,
+    pre_view_translation: [f64; 3],
+    pre_view_translation_dirty: bool,
+    object_world_origins_f64: HashMap<u32, [f64; 3]>,
 }
 
 impl Scene4BglState {
@@ -595,7 +633,7 @@ impl Scene4BglState {
         });
 
         let frame_uniform_cap = 4096u64;
-        let frame_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let frame_uniform_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.view-ring"),
             size: frame_uniform_cap,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -604,42 +642,42 @@ impl Scene4BglState {
         let view_bind_group = Self::make_view_bg(device, &bgl_view, &frame_uniform_buf);
 
         let scene_objects_cap_rows = 256usize;
-        let scene_objects_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let scene_objects_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.scene-objects"),
             size: (scene_objects_cap_rows * SCENE_OBJECT_STRIDE_BYTES) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let scene_lights_cap = 16usize;
-        let scene_lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let scene_lights_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.scene-lights"),
             size: (scene_lights_cap * SCENE_LIGHT_STRIDE_BYTES) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let scene_light_tree_cap_bytes = 32usize * 32;
-        let scene_light_tree_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let scene_light_tree_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.scene-light-tree"),
             size: scene_light_tree_cap_bytes as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let skin_joints_cap = 64usize;
-        let skin_joints_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let skin_joints_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.skin-joints"),
             size: (skin_joints_cap * 64) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let cluster_data_cap_words = 16usize;
-        let cluster_data_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let cluster_data_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.cluster-data"),
             size: (cluster_data_cap_words * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         queue.write_buffer(&cluster_data_buf, 0, &[0u8; 64]);
-        let default_white_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let default_white_tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
             label: Some("kernel.4bgl.default-white"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -681,7 +719,7 @@ impl Scene4BglState {
                 array_layer_count: Some(1),
                 ..Default::default()
             });
-        let default_white_3d_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let default_white_3d_tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
             label: Some("kernel.4bgl.default-white-3d"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -720,7 +758,7 @@ impl Scene4BglState {
         });
         // Half-float (0.5, 0.5, 1.0, 1.0) decodes exactly to tangent (0, 0, 1) without the
         // 128/255 bias of Rgba8Unorm when filterable float16 textures are supported.
-        let default_normal_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let default_normal_tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
             label: Some("kernel.4bgl.default-normal"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -790,10 +828,11 @@ impl Scene4BglState {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             address_mode_w: wgpu::AddressMode::Repeat,
+            anisotropy_clamp: 4,
             ..Default::default()
         });
 
-        let default_depth_2d_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let default_depth_2d_tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
             label: Some("kernel.4bgl.default-depth-2d"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -813,7 +852,7 @@ impl Scene4BglState {
         // Fallback 1x1x2 Depth32Float 2D-array for CSM (@binding(2)) and Spot (@binding(22))
         // shadows, cleared to 0.0 (Reverse-Z far -> CompareFunction::Greater evaluates to 1.0 lit).
         // Two layers prevent GLES/compat adapters from downgrading 2d-array views to 2d.
-        let default_shadow_array_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let default_shadow_array_tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
             label: Some("kernel.4bgl.default-shadow-array"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -838,7 +877,7 @@ impl Scene4BglState {
 
         // Fallback 1x1x6 Depth32Float cube-array for Point (@binding(23)) shadows when supported.
         let (default_shadow_point_tex, default_shadow_point_view) = if point_shadow {
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
+            let tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
                 label: Some("kernel.4bgl.default-shadow-point"),
                 size: wgpu::Extent3d {
                     width: 1,
@@ -924,7 +963,7 @@ impl Scene4BglState {
         });
 
         // Fallback 1x1 rgba16float identity LTC LUT (valid under filterable=filterable_f16).
-        let default_ltc_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let default_ltc_tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
             label: Some("kernel.4bgl.default-ltc"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -962,7 +1001,7 @@ impl Scene4BglState {
 
         // Fallback 1x1 black planar reflection texture (rgba16float when filterable, else rgba8unorm)
         // and zeroed 112-byte PlanarReflectionUniform (enabled = capture.x == 0.0).
-        let default_planar_reflection_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let default_planar_reflection_tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
             label: Some("kernel.4bgl.default-planar-reflection"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -1024,7 +1063,7 @@ impl Scene4BglState {
         }
         let default_planar_reflection_view =
             default_planar_reflection_tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let default_planar_reflection_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let default_planar_reflection_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.default-planar-reflection-ubo"),
             size: PLANAR_REFLECTION_UNIFORM_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1036,7 +1075,7 @@ impl Scene4BglState {
             &[0u8; PLANAR_REFLECTION_UNIFORM_BYTES as usize],
         );
 
-        let default_env_cube_tex = device.create_texture(&wgpu::TextureDescriptor {
+        let default_env_cube_tex = crate::executor::create_traceable_texture(device, &wgpu::TextureDescriptor {
             label: Some("kernel.4bgl.default-env-cube"),
             size: wgpu::Extent3d {
                 width: 1,
@@ -1086,7 +1125,7 @@ impl Scene4BglState {
             ..Default::default()
         });
 
-        let default_reflection_probes_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let default_reflection_probes_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.default-reflection-probes"),
             size: REFLECTION_PROBE_TABLE_UNIFORM_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1102,7 +1141,7 @@ impl Scene4BglState {
             fallback_view: default_white_view.clone(),
             fallback_array_view: default_white_array_view.clone(),
             fallback_sampler: default_sampler.clone(),
-            fallback_buf: device.create_buffer(&wgpu::BufferDescriptor {
+            fallback_buf: crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                 label: Some("kernel.4bgl.extended-lighting-fallback"),
                 size: 128,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -1152,7 +1191,7 @@ impl Scene4BglState {
         );
 
         let instance_rows_cap = 1024usize;
-        let instance_rows_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let instance_rows_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.instance-rows"),
             size: (instance_rows_cap * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -1160,7 +1199,7 @@ impl Scene4BglState {
         });
         let instances_bind_group =
             Self::make_instances_bg(device, &bgl_instances, &instance_rows_buf);
-        let default_storage_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        let default_storage_buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
             label: Some("kernel.4bgl.default-storage"),
             size: 64,
             usage: wgpu::BufferUsages::STORAGE
@@ -1295,6 +1334,9 @@ impl Scene4BglState {
             light_table: LightGpuTable::new(),
             dirty_scratch: Vec::with_capacity(256),
             last_instance_rows: Vec::with_capacity(1024),
+            pre_view_translation: [0.0, 0.0, 0.0],
+            pre_view_translation_dirty: false,
+            object_world_origins_f64: HashMap::new(),
         }
     }
 
@@ -2368,7 +2410,7 @@ impl Scene4BglState {
             let cap = (required * 2).max(4096);
             let old = std::mem::replace(
                 &mut self.frame_uniform_buf,
-                device.create_buffer(&wgpu::BufferDescriptor {
+                crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.4bgl.view-ring"),
                     size: cap,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -2385,7 +2427,7 @@ impl Scene4BglState {
         }
         staging.push(&self.frame_uniform_buf, 0, uniform_data);
         if !self.forward_screen_sky_sh_explicit
-            && uniform_data.len() >= VIEW_UNIFORM_BYTES as usize
+            && uniform_data.len() >= VIEW_UNIFORM_ENV_SKY_SH_OFFSET + SKY_SH_UNIFORM_BYTES
         {
             let src = &uniform_data
                 [VIEW_UNIFORM_ENV_SKY_SH_OFFSET..VIEW_UNIFORM_ENV_SKY_SH_OFFSET + SKY_SH_UNIFORM_BYTES];
@@ -2617,6 +2659,30 @@ impl Scene4BglState {
         self.dynamic_instance_rows_cap as u32
     }
 
+    pub fn set_pre_view_translation(&mut self, translation: [f64; 3]) {
+        if self.pre_view_translation != translation {
+            self.pre_view_translation = translation;
+            self.pre_view_translation_dirty = true;
+        }
+    }
+
+    #[inline]
+    pub fn pre_view_translation(&self) -> [f64; 3] {
+        self.pre_view_translation
+    }
+
+    pub fn set_object_world_origin_f64(&mut self, object_id: u32, origin: [f64; 3]) {
+        if self.object_world_origins_f64.insert(object_id, origin) != Some(origin) {
+            self.pre_view_translation_dirty = true;
+        }
+    }
+
+    pub fn remove_object_world_origin_f64(&mut self, object_id: u32) {
+        if self.object_world_origins_f64.remove(&object_id).is_some() {
+            self.pre_view_translation_dirty = true;
+        }
+    }
+
     /// Incrementally syncs coalesced dirty scene object rows, light table, and instance-row
     /// indirection buffer onto native GPU buffers with zero steady-state allocations.
     pub fn sync_scene_and_instances(
@@ -2650,7 +2716,7 @@ impl Scene4BglState {
             }
             let old = std::mem::replace(
                 &mut self.scene_objects_buf,
-                device.create_buffer(&wgpu::BufferDescriptor {
+                crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.4bgl.scene-objects"),
                     size: (total_cap * SCENE_OBJECT_STRIDE_BYTES) as u64,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -2673,11 +2739,14 @@ impl Scene4BglState {
             }
         }
 
-        // Full upload only on initial sync, epoch reset, or buffer growth.
-        // Appends, in-place edits, and swap-remove relocations are all tracked row-by-row
-        // in `scene.transform_dirty_rows` by `RetainedRenderScene`.
+        let translation_changed = std::mem::take(&mut self.pre_view_translation_dirty);
+        if translation_changed {
+            force_all_batches = true;
+        }
+        // Full upload on initial sync, epoch reset, buffer growth, or TranslatedWorld origin shift.
         let need_full_objects = obj_count > 0
             && (objects_reallocated
+                || translation_changed
                 || self.last_synced_epoch != scene.epoch
                 || self.last_synced_object_count == usize::MAX);
 
@@ -2701,7 +2770,7 @@ impl Scene4BglState {
             self.staging_objects.clear();
             self.staging_objects.reserve(obj_count);
             for row in 0..obj_count {
-                self.staging_objects.push(pack_object_row(scene, row));
+                self.staging_objects.push(pack_object_row_translated(scene, row, self.pre_view_translation, &self.object_world_origins_f64));
             }
             staging.push(&self.scene_objects_buf, 0, as_byte_slice(&self.staging_objects));
             stats.dirty_rows_uploaded += obj_count as u64;
@@ -2729,7 +2798,7 @@ impl Scene4BglState {
                     }
                     self.staging_objects.clear();
                     for row in start..end {
-                        self.staging_objects.push(pack_object_row(scene, row));
+                        self.staging_objects.push(pack_object_row_translated(scene, row, self.pre_view_translation, &self.object_world_origins_f64));
                     }
                     staging.push(
                         &self.scene_objects_buf,
@@ -2776,11 +2845,12 @@ impl Scene4BglState {
                 self.staging_objects.clear();
                 self.staging_objects.reserve(n);
                 for i in 0..n {
-                    let world = if multiply_parent {
+                    let raw_world = if multiply_parent {
                         mul_mat4_col_major(parent_world, &batch.matrices[i])
                     } else {
                         batch.matrices[i]
                     };
+                    let world = translate_world_mat4_f64(raw_world, None, self.pre_view_translation);
                     let params0 = if has_colors {
                         let c = batch.colors[i];
                         [c[0], c[1], c[2], 1.0]
@@ -2811,9 +2881,10 @@ impl Scene4BglState {
             }
         }
 
-        // Repack light rows and rebuild the light tree only when the light table changed.
-        if scene.lights_dirty || !self.lights_buf_initialized {
-            self.light_table.rebuild(&scene.lights);
+        // Repack light rows and rebuild the light tree when lights or TranslatedWorld origin changed.
+        if scene.lights_dirty || !self.lights_buf_initialized || translation_changed {
+            self.light_table
+                .rebuild_with_translation(&scene.lights, self.pre_view_translation);
             let light_count = scene.lights.len();
             if light_count > self.scene_lights_cap {
                 let mut cap = self.scene_lights_cap.max(16);
@@ -2822,7 +2893,7 @@ impl Scene4BglState {
                 }
                 let old = std::mem::replace(
                     &mut self.scene_lights_buf,
-                    device.create_buffer(&wgpu::BufferDescriptor {
+                    crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                         label: Some("kernel.4bgl.scene-lights"),
                         size: (cap * SCENE_LIGHT_STRIDE_BYTES) as u64,
                         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -2841,7 +2912,7 @@ impl Scene4BglState {
                 }
                 let old = std::mem::replace(
                     &mut self.scene_light_tree_buf,
-                    device.create_buffer(&wgpu::BufferDescriptor {
+                    crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                         label: Some("kernel.4bgl.scene-light-tree"),
                         size: cap as u64,
                         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -2869,7 +2940,7 @@ impl Scene4BglState {
             }
             let old = std::mem::replace(
                 &mut self.skin_joints_buf,
-                device.create_buffer(&wgpu::BufferDescriptor {
+                crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.4bgl.skin-joints"),
                     size: (cap * 64) as u64,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -2929,7 +3000,7 @@ impl Scene4BglState {
             }
             let old = std::mem::replace(
                 &mut self.cluster_data_buf,
-                device.create_buffer(&wgpu::BufferDescriptor {
+                crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.4bgl.cluster-data"),
                     size: (cap * 4) as u64,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -2973,7 +3044,7 @@ impl Scene4BglState {
             }
             let old = std::mem::replace(
                 &mut self.instance_rows_buf,
-                device.create_buffer(&wgpu::BufferDescriptor {
+                crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.4bgl.instance-rows"),
                     size: (total_cap * 4) as u64,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -3042,7 +3113,7 @@ impl Scene4BglState {
             }
             let old = std::mem::replace(
                 &mut self.skin_joints_buf,
-                device.create_buffer(&wgpu::BufferDescriptor {
+                crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.4bgl.skin-joints"),
                     size: (cap * 64) as u64,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,

@@ -2,8 +2,7 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { minOf } from './arrays';
 import { type ModelingError, modelingError } from './errors';
 import { dot, faceArea, faceCentroid, faceNormal, sub, type Tuple3 } from './geom';
-import { type EditMesh, NONE } from './mesh';
-import { type CornerSource, type FaceRewrite, faceCorners, rewriteFaces } from './rewrite';
+import { type CornerChannelName, type EditMesh, NONE } from './mesh';
 
 /** Corner values closer than this are equal (float32 storage of interpolated values). */
 const VALUE_TOLERANCE = 1e-5;
@@ -335,4 +334,176 @@ export interface QuadMetrics {
   /** Interior vertices with valence 3 to 6 over all interior vertices (1 without any). */
   readonly regularValence: number;
   readonly highValence: number;
+}
+
+type CornerSource =
+  | { readonly v: number; readonly corner: number }
+  | { readonly v: number; readonly from: number; readonly to: number; readonly t: number }
+  | { readonly v: number; readonly weights: readonly (readonly [number, number])[] };
+
+interface FaceRewrite {
+  readonly face: number;
+  readonly loops: readonly (readonly CornerSource[])[];
+}
+
+interface RewriteFaceAttributes {
+  readonly material: number;
+  readonly label: number;
+  readonly role: number;
+  readonly flags: number;
+  readonly tags: readonly number[];
+}
+
+const rewritePairKey = (a: number, b: number) => (a < b ? `${a},${b}` : `${b},${a}`);
+
+function captureRewriteSnapshot(mesh: EditMesh, rewrites: readonly FaceRewrite[]) {
+  const flags = new Map<string, number>();
+  const attributes = new Map<number, RewriteFaceAttributes>();
+  const before = new Map<CornerChannelName, Map<number, Float32Array | undefined>>();
+  for (const name of mesh.channels.keys()) before.set(name, new Map());
+  const keep = (h: number) => {
+    for (const [name, values] of before) {
+      if (!values.has(h)) values.set(h, mesh.corner(name, h)?.slice());
+    }
+  };
+  for (const { face, loops } of rewrites) {
+    for (const h of mesh.faceHalves(face)) {
+      const f = mesh.eFlags[h >> 1] as number;
+      if (f !== 0) {
+        flags.set(
+          rewritePairKey(mesh.hVert[h] as number, mesh.hVert[mesh.hNext[h] as number] as number),
+          f,
+        );
+      }
+    }
+    const tags: number[] = [];
+    for (let w = 0; w < mesh.tagWords; w++)
+      tags.push(mesh.fTags[face * mesh.tagWords + w] as number);
+    attributes.set(face, {
+      material: mesh.fMaterial[face] as number,
+      label: mesh.fLabel[face] as number,
+      role: mesh.fRole[face] as number,
+      flags: mesh.fFlags[face] as number,
+      tags,
+    });
+    for (const loop of loops) {
+      for (const c of loop) {
+        if ('corner' in c) keep(c.corner);
+        else if ('weights' in c) for (const [corner] of c.weights) keep(corner);
+        else {
+          keep(c.from);
+          keep(c.to);
+        }
+      }
+    }
+  }
+  return { flags, attributes, before };
+}
+
+function writeRewrittenCorner(
+  mesh: EditMesh,
+  name: CornerChannelName,
+  dim: number,
+  h: number,
+  c: CornerSource,
+  before: ReadonlyMap<CornerChannelName, ReadonlyMap<number, Float32Array | undefined>>,
+): void {
+  const map = before.get(name);
+  if (!map) return;
+  if ('corner' in c) {
+    const value = map.get(c.corner);
+    if (value !== undefined) mesh.setCorner(name, h, value);
+    return;
+  }
+  if ('weights' in c) {
+    const value = new Float32Array(dim);
+    for (const [corner, w] of c.weights) {
+      const source = map.get(corner);
+      if (source === undefined) return;
+      for (let k = 0; k < dim; k++) value[k] = (value[k] as number) + (source[k] as number) * w;
+    }
+    mesh.setCorner(name, h, value);
+    return;
+  }
+  const from = map.get(c.from);
+  const to = map.get(c.to);
+  if (from === undefined || to === undefined) return;
+  const value = new Float32Array(dim);
+  for (let k = 0; k < dim; k++) {
+    value[k] = (from[k] as number) + ((to[k] as number) - (from[k] as number)) * c.t;
+  }
+  mesh.setCorner(name, h, value);
+}
+
+function resolveRewrittenEdgeIntent(
+  a: number,
+  b: number,
+  flags: ReadonlyMap<string, number>,
+  parent: ReadonlyMap<number, readonly [number, number]>,
+  origin: ReadonlyMap<number, number>,
+): number {
+  const own = flags.get(rewritePairKey(origin.get(a) ?? a, origin.get(b) ?? b));
+  if (own !== undefined) return own;
+  const pa = parent.get(a);
+  const pb = parent.get(b);
+  const source =
+    pa !== undefined &&
+    (pb === undefined ? pa.includes(b) : rewritePairKey(...pa) === rewritePairKey(...pb))
+      ? pa
+      : pb?.includes(a)
+        ? pb
+        : undefined;
+  return source === undefined ? 0 : (flags.get(rewritePairKey(...source)) ?? 0);
+}
+
+function rewriteFaces(
+  mesh: EditMesh,
+  rewrites: readonly FaceRewrite[],
+  parent: ReadonlyMap<number, readonly [number, number]> = new Map(),
+  origin: ReadonlyMap<number, number> = new Map(),
+): Result<number[][], ModelingError> {
+  const { flags, attributes, before } = captureRewriteSnapshot(mesh, rewrites);
+  for (const { face } of rewrites) mesh.removeFace(face);
+  const created: number[][] = [];
+  for (const { face, loops } of rewrites) {
+    const faces: number[] = [];
+    const a = attributes.get(face) as RewriteFaceAttributes;
+    for (const loop of loops) {
+      const added = mesh.addFace(loop.map((c) => c.v));
+      if (!added.ok) return added;
+      const g = added.value;
+      mesh.fMaterial[g] = a.material;
+      mesh.fLabel[g] = a.label;
+      mesh.fRole[g] = a.role;
+      mesh.fFlags[g] = a.flags;
+      for (const [w, word] of a.tags.entries()) mesh.fTags[g * mesh.tagWords + w] = word;
+      const halves = mesh.faceHalves(g);
+      for (const [i, c] of loop.entries()) {
+        for (const [name, channel] of mesh.channels) {
+          writeRewrittenCorner(mesh, name, channel.dim, halves[i] as number, c, before);
+        }
+      }
+      faces.push(g);
+    }
+    created.push(faces);
+  }
+  for (const faces of created) {
+    for (const g of faces) {
+      for (const h of mesh.faceHalves(g)) {
+        const f = resolveRewrittenEdgeIntent(
+          mesh.hVert[h] as number,
+          mesh.hVert[mesh.hNext[h] as number] as number,
+          flags,
+          parent,
+          origin,
+        );
+        if (f !== 0) mesh.eFlags[h >> 1] = f;
+      }
+    }
+  }
+  return ok(created);
+}
+
+function faceCorners(mesh: EditMesh, f: number): CornerSource[] {
+  return mesh.faceHalves(f).map((h) => ({ v: mesh.hVert[h] as number, corner: h }));
 }

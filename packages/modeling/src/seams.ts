@@ -4,13 +4,13 @@ import {
   type RustUvPlanRespectSharp,
   type RustUvPlanResult,
   rustUvPlanMesh,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { DEFAULT_WORK_BUDGET } from './compute/job';
 import { invalidArgument, ModelingError } from './errors';
 import { isRespectSharp, type NormalMode } from './finish';
 import { length, sub } from './geom';
-import { EDGE_SEAM, type EditMesh, FACE_MIRRORED, NONE } from './mesh';
-import { type RustEditMeshStore, syncTsToRust } from './mesh-store-rust';
+import { FACE_MIRRORED } from './mesh';
+import type { RustEditMeshStore } from './mesh-store-rust';
 import {
   liveFaceIds,
   readRustJob,
@@ -84,7 +84,6 @@ export interface PlanSeamsOptions {
 
 /** Where a seam came from, strongest first: between equally long borders a merge gives up the last one first. */
 export const SEAM_SOURCES = ['part', 'patch', 'feature', 'curvature'] as const;
-export type SeamSourceKind = (typeof SEAM_SOURCES)[number];
 
 const MIN_WIDTH_FRACTION = 0.015;
 const AVOID_COST = 8;
@@ -207,18 +206,6 @@ function resolveEdgeConstraintOnStore(
   return resolveStoreSelector(store, selector);
 }
 
-function resolveEdgeConstraintOnMesh(
-  mesh: EditMesh,
-  name: string,
-  selector: EdgeSelector | undefined,
-): Result<number[], ModelingError> {
-  if (selector === undefined) return ok([]);
-  if (selector.domain !== 'edge') {
-    return invalidArgument(`${name} is an edge selector`, { [name]: selector.description });
-  }
-  return selector.resolve(mesh);
-}
-
 function emitPlanDiagnostics(
   res: RustUvPlanResult,
   validated: ValidatedPlanOptions,
@@ -337,98 +324,4 @@ export function planSeamsOnRustStore(
     context,
     diagnostics,
   );
-}
-
-function buildEdgeToRustMap(mesh: EditMesh): Map<number, number> {
-  const map = new Map<number, number>();
-  let destEdge = 0;
-  for (const e of mesh.edges()) {
-    const a = mesh.hVert[e * 2] as number;
-    const b = mesh.hVert[e * 2 + 1] as number;
-    if (a === NONE || b === NONE || a === b) continue;
-    map.set(e, destEdge++);
-  }
-  return map;
-}
-
-function copyPlanResultToMesh(
-  store: RustEditMeshStore,
-  mesh: EditMesh,
-  faceMap: readonly number[],
-  edgeMap: ReadonlyMap<number, number>,
-): void {
-  const views = store.views();
-  for (const [srcEdge, rustEdge] of edgeMap) {
-    const isSeam = ((views.eFlags[rustEdge] ?? 0) & EDGE_SEAM) !== 0;
-    const cur = mesh.eFlags[srcEdge] as number;
-    mesh.eFlags[srcEdge] = isSeam ? cur | EDGE_SEAM : cur & ~EDGE_SEAM;
-  }
-  const uv0 = store.channelViews('uv0');
-  if (uv0 === undefined) return;
-  for (const f of mesh.faces()) {
-    const rf = faceMap[f];
-    if (rf === undefined) continue;
-    const dstHalves = mesh.faceHalves(f);
-    const srcHalves = storeFaceHalves(views, rf);
-    const count = Math.min(dstHalves.length, srcHalves.length);
-    for (let i = 0; i < count; i++) {
-      const sh = srcHalves[i] as number;
-      if ((uv0.set[sh] ?? 0) !== 0) {
-        mesh.setCorner('uv0', dstHalves[i] as number, [
-          uv0.values[sh * 2] as number,
-          uv0.values[sh * 2 + 1] as number,
-        ]);
-      }
-    }
-  }
-}
-
-/**
- * Seam planner. Seams come from the surface's semantics first (marked seams, material and tag
- * borders, edges sharper than `hardAngle`), then from measurement: every island is unwrapped
- * and each one whose stretch exceeds `maxStretch` (or that flips, collapses or overlaps itself) is cut open
- * along a geodesic cone cut or a tree-cotree cut graph, and only the changed islands are
- * unwrapped again. The measurement loop is a safety net; the semantic seams do the work.
- * Seams are written as `markSeam` intent; the island layouts are left unpacked.
- */
-export function planSeams(
-  mesh: EditMesh,
-  faces: readonly number[],
-  options: PlanSeamsOptions,
-  context: UvContext,
-  diagnostics: OpDiagnostic[],
-): Result<RoleCounts, ModelingError> {
-  const force = resolveEdgeConstraintOnMesh(mesh, 'force', options.force);
-  if (!force.ok) return force;
-  const forbid = resolveEdgeConstraintOnMesh(mesh, 'forbid', options.forbid);
-  if (!forbid.ok) return forbid;
-  const avoid = resolveEdgeConstraintOnMesh(mesh, 'avoid', options.avoid);
-  if (!avoid.ok) return avoid;
-  const faceMap: number[] = [];
-  const synced = syncTsToRust(mesh, { domain: 'face', ids: faceMap });
-  if (!synced.ok) return synced;
-  const store = synced.value;
-  try {
-    const edgeMap = buildEdgeToRustMap(mesh);
-    const mapEdges = (list: readonly number[]) =>
-      list.map((e) => edgeMap.get(e)).filter((re): re is number => re !== undefined);
-    const rustFaces = faces.map((f) => faceMap[f]).filter((rf): rf is number => rf !== undefined);
-    const planned = executePlanOnRustStore(
-      store,
-      rustFaces,
-      options,
-      {
-        force: mapEdges(force.value),
-        forbid: mapEdges(forbid.value),
-        avoid: mapEdges(avoid.value),
-      },
-      context,
-      diagnostics,
-    );
-    if (!planned.ok) return planned;
-    copyPlanResultToMesh(store, mesh, faceMap, edgeMap);
-    return planned;
-  } finally {
-    store.dispose();
-  }
 }

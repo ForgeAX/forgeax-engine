@@ -3,8 +3,8 @@ import {
   type WasmWgpuKernelModule,
   WasmWgpuRenderKernel,
 } from '@forgeax/engine-render-kernel';
+import { ensureReady } from '@forgeax/engine-render-wasm';
 import { decodeTape, kernelDeviceRecorder } from '@forgeax/engine-rhi-debug';
-import { ensureReady } from '@forgeax/engine-wgpu-wasm';
 import { expect } from 'vitest';
 
 const BATCH_TEST_WGSL = /* wgsl */ `

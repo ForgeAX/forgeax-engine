@@ -32,13 +32,26 @@ export function cleanRetiredModelingSubmoduleCheckout(root = process.cwd(), env 
   if (repository.status !== 0 || realpathSync(repository.stdout.trim()) !== realpathSync(root))
     return false;
 
-  const tracked = git(root, ['ls-files', '--error-unmatch', retiredModelingSubmodulePath]);
-  if (tracked.status === 0) return false;
-
   const checkout = resolve(root, retiredModelingSubmodulePath);
-  if (!existsSync(checkout)) return false;
+  if (!existsSync(checkout) || lstatSync(checkout).isSymbolicLink()) return false;
+  if (!inside(realpathSync(root), realpathSync(checkout))) return false;
 
-  rmSync(checkout, { recursive: true, force: true });
+  const tracked = git(root, ['ls-files', '--error-unmatch', retiredModelingSubmodulePath]);
+  if (tracked.status === 0) {
+    const source = git(root, ['ls-tree', 'HEAD', '--', retiredModelingSubmodulePath]);
+    const metadata = resolve(checkout, '.git');
+    if (source.status !== 0 || !source.stdout.startsWith('040000 tree ') || !existsSync(metadata))
+      return false;
+    // Git checkout preserves old submodule files when it replaces a gitlink with a tree.
+    rmSync(metadata, { recursive: true, force: true });
+    const clean = git(root, ['clean', '-ffdx', '--', retiredModelingSubmodulePath]);
+    if (clean.status !== 0)
+      throw new Error(
+        clean.stderr || clean.error?.message || 'Unable to clean stale Modeling files',
+      );
+  } else {
+    rmSync(checkout, { recursive: true, force: true });
+  }
   const configured = git(root, [
     'config',
     '--local',
@@ -128,7 +141,7 @@ function pruneRetiredWorkspaceSubmodules(root) {
 
 export function preparePnpmWorkspace(root = process.cwd()) {
   if (cleanRetiredModelingSubmoduleCheckout(root))
-    console.error('[pnpm-workspace] removed stale retired submodule path=packages/modeling');
+    console.error('[pnpm-workspace] cleaned retired submodule files in packages/modeling');
   if (hasExpandedSource(root, viewPath, 'package.json'))
     return { path: viewPath, status: 'expanded' };
   const pin = git(root, ['rev-parse', `HEAD:${viewPath}`]);

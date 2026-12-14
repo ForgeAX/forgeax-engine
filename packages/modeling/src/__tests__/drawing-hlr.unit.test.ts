@@ -1,14 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import {
-  type DrawnLine,
-  drawingSvg,
-  lookFrame,
-  meshViewLines,
-  model,
-  type Point2,
-  resolveDrawing,
-  sel,
-} from '../index';
+import { type DrawnLine, drawingSvg, lookFrame, model, type Point2, resolveDrawing, sel } from '..';
+import { meshViewLines } from './helpers/drawing-hlr';
 
 const lines = (r: ReturnType<typeof meshViewLines>): DrawnLine[] => {
   if (!r.ok) throw new Error(r.error.code);

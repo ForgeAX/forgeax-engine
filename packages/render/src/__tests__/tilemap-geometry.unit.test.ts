@@ -1,4 +1,4 @@
-import { encodeTileBits } from '@forgeax/engine-graphics-extras';
+import { encodeTileBits } from '@forgeax/engine-geometry';
 import { mat4 } from '@forgeax/engine-math';
 import type { AssetHandle, TilesetAsset } from '@forgeax/engine-types';
 import { assert, expect, it } from 'vitest';

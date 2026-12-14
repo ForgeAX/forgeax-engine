@@ -249,7 +249,7 @@ test('Browser retains approximately eighty percent of measured work', () => {
 });
 
 test('WaterMesh visibility stays in the core Browser GPU roster', () => {
-  const file = 'packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts';
+  const file = 'packages/water/src/scene/__tests__/water-mesh-visibility.browser.test.ts';
   assert.ok(coreValidationFiles(browserTestFiles(), core).includes(file));
   const workflow = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   const evidence = workflow.jobs['vitest-browser-shard'].steps.find(

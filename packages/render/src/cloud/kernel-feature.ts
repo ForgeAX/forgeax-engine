@@ -1,3 +1,4 @@
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Cloud layer on the kernel render graph. The shell geometry, medium, lighting, Beer shadow map,
 // trace, reconstruction and upsample math are the Shader package's cloud kernels; this module owns
 // the passes, their resources and the frame uniform.
@@ -109,81 +110,18 @@ export function buildCloudDepthMinMaxHalfWgsl(msaaDepth: boolean): string {
     : `    let z = textureLoad(opaqueDepth, source_pixel(base, tap, last), 0);
     farZ = min(farZ, z);
     nearZ = max(nearZ, z);`;
-  return /* wgsl */ `
-@group(0) @binding(0) var opaqueDepth: ${depthType};
-
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-  let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
-  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
-}
-
-fn source_pixel(base: vec2i, tap: i32, last: vec2i) -> vec2i {
-  return min(base + vec2i(tap % 2, tap / 2), last);
-}
-
-@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec2f {
-  let base = vec2i(position.xy) * 2;
-  let last = ${dimsExpr} - vec2i(1);
-  var farZ = 1.0;
-  var nearZ = 0.0;
-  for (var tap = 0; tap < 4; tap += 1) {
-${sampleBody}
-  }
-  return vec2f(farZ, nearZ);
-}
-`;
+  return RENDER_WGSL_ASSETS['cloud__kernel_feature/001']
+    .replaceAll('__FX_RTPL_0__', String(depthType))
+    .replaceAll('__FX_RTPL_1__', String(dimsExpr))
+    .replaceAll('__FX_RTPL_2__', String(sampleBody));
 }
 
 /** Quarter-res Reverse-Z scene depth min/max reduction shader (`(farZ = minZ, nearZ = maxZ)`). */
-export const CLOUD_DEPTH_MINMAX_QUARTER_WGSL = /* wgsl */ `
-@group(0) @binding(1) var halfRange: texture_2d<f32>;
+export const CLOUD_DEPTH_MINMAX_QUARTER_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_feature/002'];
 
-@vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
-  let p = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
-  return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
-}
+const CLOUD_TRACE_EXTRA_BINDINGS_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_feature/003'];
 
-fn source_pixel(base: vec2i, tap: i32, last: vec2i) -> vec2i {
-  return min(base + vec2i(tap % 2, tap / 2), last);
-}
-
-@fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec2f {
-  let base = vec2i(position.xy) * 2;
-  let last = vec2i(textureDimensions(halfRange, 0)) - vec2i(1);
-  var farZ = 1.0;
-  var nearZ = 0.0;
-  for (var tap = 0; tap < 4; tap += 1) {
-    let z = textureLoad(halfRange, source_pixel(base, tap, last), 0).rg;
-    farZ = min(farZ, z.r);
-    nearZ = max(nearZ, z.g);
-  }
-  return vec2f(farZ, nearZ);
-}
-`;
-
-const CLOUD_TRACE_EXTRA_BINDINGS_WGSL = /* wgsl */ `
-@group(0) @binding(20) var t_depth_minmax: texture_2d<f32>;
-@group(0) @binding(21) var t_atmo_transmittance: texture_2d<f32>;
-@group(0) @binding(22) var t_atmo_distant_sky: texture_2d<f32>;
-
-fn cloud_minmax_z_to_meters(deviceZ: f32, uv: vec2f) -> f32 {
-  if deviceZ <= 0.0 { return CLOUD_UNTRACED_DEPTH_METERS; }
-  let ndc = uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
-  let world = cloud.inv_view_proj * vec4f(ndc, deviceZ, 1.0);
-  return distance(world.xyz / world.w, cloud.camera.xyz);
-}
-
-fn cloud_minmax_range_meters(deviceZ: vec2f, uv: vec2f) -> vec2f {
-  let nearMeters = cloud_minmax_z_to_meters(deviceZ.g, uv);
-  let farMeters = cloud_minmax_z_to_meters(deviceZ.r, uv);
-  return min(vec2f(nearMeters, farMeters) * 0.001, vec2f(65504.0)) * 1000.0;
-}
-`;
-
-const CLOUD_PROBE_ATMO_BINDINGS_WGSL = /* wgsl */ `
-@group(0) @binding(21) var t_atmo_transmittance: texture_2d<f32>;
-@group(0) @binding(22) var t_atmo_distant_sky: texture_2d<f32>;
-`;
+const CLOUD_PROBE_ATMO_BINDINGS_WGSL = RENDER_WGSL_ASSETS['cloud__kernel_feature/004'];
 
 const TRACE_4X4_LOOP_PATTERN =
   /var range = vec2f\(CLOUD_UNTRACED_DEPTH_METERS, 0\.0\);[\s\S]*?range = vec2f\(min\(range\.x, meters\), max\(range\.y, meters\)\);\s*\}\s*\}/;

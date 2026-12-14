@@ -8,7 +8,7 @@ import { createCylinderGeometry, createSphereGeometry } from '@forgeax/engine/ge
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '@forgeax/engine/input';
 import { quat } from '@forgeax/engine/math';
 import { studioEnvironment } from '@forgeax/engine-modeling';
-import { createPathSample, PathParameterization, type PreparedPath, preparePath } from '@forgeax/engine/path';
+import { createPathSample, PathParameterization, type PreparedPath, preparePath } from '@forgeax/engine/navigation/path';
 import {
   ANTIALIAS_FXAA,
   BLOOM_ENABLED,

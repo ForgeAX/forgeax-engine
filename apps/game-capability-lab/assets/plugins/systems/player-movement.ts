@@ -6,9 +6,8 @@ import { Transform } from '@forgeax/engine-scene';
 import type { InputSnapshot } from '@forgeax/engine-input';
 import { quat } from '@forgeax/engine-runtime';
 import { vec3 } from '@forgeax/engine-math';
-import { inState } from '@forgeax/engine-state';
 import { resetFreeCamera, stepFreeCamera, type FreeCameraState } from '../free-camera';
-import { GameState } from '../gameplay-state';
+import { isPlaying } from '../gameplay-state';
 import { FreeCameraMotion, GameplayInput, PlayerMotion } from '../components/gameplay';
 import { GAME_DEFAULT_GAMEPLAY_CONFIG } from '../resources/gameplay';
 
@@ -24,7 +23,7 @@ export type PlayerMovementSystemContext = {
 export function installPlayerMovementSystem(ctx: PlayerMovementSystemContext): void {
   const systemToken1 = defineSystem({ sets: [GamePlayerMovementOrder],
     name: 'game-player-movement',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     queries: [],
     fn: () => {
       const dt = ctx.world.getResource(FixedTime).delta;

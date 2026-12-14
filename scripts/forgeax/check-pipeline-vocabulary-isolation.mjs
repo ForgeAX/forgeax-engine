@@ -16,7 +16,7 @@
 // Banlist (engine-neutral; their src/ must have zero hits):
 //   types, ecs, rhi, render-graph, shader, console, pack, image, input,
 //   physics*, audio*, font, gltf, import, vite-plugin-*, shader-compiler,
-//   naga, wgpu-wasm, math.
+//   render-wasm, math.
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
@@ -51,7 +51,6 @@ function isAllowlisted(rel) {
 const BANLIST_PACKAGES = [
   'packages/types',
   'packages/ecs',
-  'packages/rhi',
   'packages/shader',
   'packages/console',
   'packages/pack',
@@ -61,15 +60,13 @@ const BANLIST_PACKAGES = [
   'packages/physics-rapier2d',
   'packages/physics-rapier3d',
   'packages/audio',
-  'packages/audio-webaudio',
   'packages/font',
   'packages/gltf',
   'packages/import',
   'packages/vite-plugin-pack',
   'packages/vite-plugin-shader',
   'packages/shader-compiler',
-  'packages/naga',
-  'packages/wgpu-wasm',
+  'packages/render-wasm',
   'packages/math',
 ];
 

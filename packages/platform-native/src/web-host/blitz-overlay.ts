@@ -74,6 +74,15 @@ export function createBlitzUiOverlayController(
   const prefix = options.passPrefix ?? 'forgeax-blitz';
   const isVelloGpuCompositor =
     typeof blitzUi.paintBackend === 'function' && blitzUi.paintBackend() === 'vello_gpu';
+  const supportsFusedNativeUiBg = (() => {
+    if (!isVelloGpuCompositor || typeof kernel.getThreadStats !== 'function') return false;
+    const statsRes = kernel.getThreadStats();
+    return (
+      statsRes.ok &&
+      (statsRes.value as { readonly supportsFusedNativeUiBg?: boolean }).supportsFusedNativeUiBg ===
+        true
+    );
+  })();
   const useNativeUiCompositor = (): boolean =>
     isVelloGpuCompositor &&
     (typeof blitzUi.isCompositorActive === 'function' ? blitzUi.isCompositorActive() : true);
@@ -202,46 +211,60 @@ export function createBlitzUiOverlayController(
   const feature: KernelRenderFeature<KernelStandardPipelineFrame> = {
     name: `${prefix}-ui-overlay`,
     stage: 'before-present',
+    ...(supportsFusedNativeUiBg ? { consumesUnblittedSceneColor: true } : {}),
     install(builder, targets) {
-      const target = targets.currentColor ?? targets.outputTarget;
+      const fusedBg =
+        supportsFusedNativeUiBg &&
+        targets.currentColor !== undefined &&
+        targets.currentColor.id !== targets.outputTarget.id
+          ? targets.currentColor
+          : undefined;
+      const target =
+        fusedBg !== undefined
+          ? targets.outputTarget
+          : (targets.currentColor ?? targets.outputTarget);
       const colorAttachments = [{ target, loadOp: 'load', storeOp: 'store' }] as const;
       const layerBgs: number[] = [];
       const externalCanvasLayers = (): readonly BlitzCanvasLayer[] =>
         useNativeUiCompositor()
           ? activeCanvasLayers.filter((layer) => !layer.compositedInNativeUi)
           : activeCanvasLayers;
-      const promoted = builder.addRasterPass(`${prefix}-promoted-canvases`, {
-        colorAttachments,
-        when: () => {
-          syncIfPendingForRender();
-          return externalCanvasLayers().length > 0;
-        },
-        prepare(frame, r) {
-          layerBgs.length = 0;
-          for (const layer of externalCanvasLayers()) {
-            layerUboF32.set(layer.viewportRect);
-            layerUboF32[4] = layer.width;
-            layerUboF32[5] = layer.height;
-            layerUboF32[6] = layer.borderRadius;
-            layerUboF32[7] = 1.0;
-            const u = r.writeUniform(layerUboBytes);
-            layerBgs.push(
-              r
-                .beginBindingSet()
-                .bindDynamicTexture(0, layer.texId as DynamicTextureId)
-                .bindSampler(1, frame.postSampler)
-                .bindUniformSlice(2, u.offset, u.length)
-                .finish(),
-            );
-          }
-        },
-        encode(pass, frame) {
-          for (const layerBg of layerBgs) {
-            pass.drawFullscreen(frame.shaders.uiLayerOutput, layerBg as never);
-          }
-        },
-      });
-      if (!promoted.ok) return promoted;
+      const addPromotedCanvasesPass = () =>
+        builder.addRasterPass(`${prefix}-promoted-canvases`, {
+          colorAttachments,
+          when: () => {
+            syncIfPendingForRender();
+            return externalCanvasLayers().length > 0;
+          },
+          prepare(frame, r) {
+            layerBgs.length = 0;
+            for (const layer of externalCanvasLayers()) {
+              layerUboF32.set(layer.viewportRect);
+              layerUboF32[4] = layer.width;
+              layerUboF32[5] = layer.height;
+              layerUboF32[6] = layer.borderRadius;
+              layerUboF32[7] = 1.0;
+              const u = r.writeUniform(layerUboBytes);
+              layerBgs.push(
+                r
+                  .beginBindingSet()
+                  .bindDynamicTexture(0, layer.texId as DynamicTextureId)
+                  .bindSampler(1, frame.postSampler)
+                  .bindUniformSlice(2, u.offset, u.length)
+                  .finish(),
+              );
+            }
+          },
+          encode(pass, frame) {
+            for (const layerBg of layerBgs) {
+              pass.drawFullscreen(frame.shaders.uiLayerOutput, layerBg as never);
+            }
+          },
+        });
+      if (fusedBg === undefined) {
+        const promoted = addPromotedCanvasesPass();
+        if (!promoted.ok) return promoted;
+      }
       const uiTexture = builder.importTexture(
         `${prefix}-ui-texture`,
         { format: 'rgba8unorm' },
@@ -252,8 +275,22 @@ export function createBlitzUiOverlayController(
         const uiPass = builder.addNativeUiPass(`${prefix}-ui-raster`, {
           backdrop: target,
           output: uiTexture.value,
+          ...(fusedBg !== undefined
+            ? {
+                background: fusedBg,
+                when: () => {
+                  syncIfPendingForRender();
+                  return true;
+                },
+              }
+            : {}),
         });
         if (!uiPass.ok) return uiPass;
+      }
+      if (fusedBg !== undefined) {
+        targets.setCurrentColor?.(target);
+        const promoted = addPromotedCanvasesPass();
+        if (!promoted.ok) return promoted;
       }
       let bg = 0;
       return builder.addRasterPass(`${prefix}-ui-composite`, {

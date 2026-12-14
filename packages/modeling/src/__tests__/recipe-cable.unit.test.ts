@@ -2,8 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { length, sub, type Tuple3 } from '../geom';
 import { massProperties } from '../mass';
 import { regionGroups } from '../ops';
-import { CABLE_RANGES, type CableOptions, cable, catenary } from '../recipes/cable';
 import { sel } from '../selectors';
+import { CABLE_RANGES, type CableOptions, cable, catenary } from './helpers/recipe-cable';
 import { expectClean } from './recipe-contract';
 
 function must<T>(

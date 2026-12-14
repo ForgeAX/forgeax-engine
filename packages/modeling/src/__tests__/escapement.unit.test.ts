@@ -5,10 +5,10 @@ import {
   type EscapementWheelOptions,
   escapementReleaseAngle,
   escapementStopAngle,
+  SEAT_TOLERANCE,
   STANDARD_GRAVITY,
   type SteelyardStopOptions,
-} from '../recipes/escapement';
-import { SEAT_TOLERANCE } from '../recipes/locking';
+} from '../recipes/locking';
 import { type Rig, rig } from '../rig';
 import { sel } from '../selectors';
 import { corners, expectClean } from './recipe-contract';

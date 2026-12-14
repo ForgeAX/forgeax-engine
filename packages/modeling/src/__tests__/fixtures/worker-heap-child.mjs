@@ -38,15 +38,15 @@ async function mesh() {
 async function bake() {
   const base = model();
   base.box({ size: [0.1, 0.1, 0.1], tag: 'bake:a' });
-  base.uv.auto({ resolution: 64, padding: 4 });
+  base.uv.auto({ resolution: 1024, padding: 4 });
   const detail = model();
-  detail.sphere({ radius: 0.07, widthSegments: 128, heightSegments: 128, tag: 'bake:a' });
+  detail.sphere({ radius: 0.07, widthSegments: 256, heightSegments: 256, tag: 'bake:a' });
   const result = await bakeMapsParallel(
     {
       base,
       detail,
-      maps: ['normal'],
-      resolution: 64,
+      maps: ['normal', 'ao', 'height'],
+      resolution: 1024,
       samples: 1,
       normals: { mode: 'autoSmooth', angle: 40 },
       detailNormals: { mode: 'weighted' },

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { exportMesh } from '../../finish';
 import { EDGE_SHARP } from '../../mesh';
 import { revolve } from '../build';
-import { filletBox, filletCylinder, filletPrism } from '../fillet';
+import { filletBox, filletCylinder, filletPrism } from '../ops';
 import { surfaceInverse, surfaceNormal } from '../surfaces';
 import { tessellateSampled } from '../tessellate';
 import type { Shape } from '../types';

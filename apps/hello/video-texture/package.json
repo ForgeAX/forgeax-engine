@@ -42,7 +42,6 @@
   "dependencies": {
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
-    "@forgeax/engine-graphics-extras": "workspace:*",
     "@forgeax/engine-math": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-runtime": "workspace:*",
@@ -57,7 +56,7 @@
     "playwright": "^1.55.0",
     "pngjs": "^7.0.0",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*",
-    "@webgpu/types": "^0.1.74"
+    "@webgpu/types": "^0.1.74",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

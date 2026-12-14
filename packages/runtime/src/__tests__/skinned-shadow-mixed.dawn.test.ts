@@ -12,6 +12,7 @@ import { shaderManifestUrl } from './shader-manifest-url.fixture';
 
 import { World } from '@forgeax/engine-ecs';
 import { packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import type { Renderer } from '@forgeax/engine-render';
 import {
   Camera,
@@ -22,7 +23,6 @@ import {
   MeshRenderer,
 } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import { describe, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import { createKernelCompatRenderer } from '../createKernelCompatRenderer';

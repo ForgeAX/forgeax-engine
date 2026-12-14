@@ -10,6 +10,8 @@
 
 #include <v8.h>
 
+#include "v8_profiler_bridge.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -186,6 +188,7 @@ class V8Host {
   void DrainExternalMemoryAdjustments();
   void SetPumpTraceThresholdMs(double threshold_ms);
   std::string GetPumpTraceSummaryJson() const;
+  V8ProfilerBridge& profiler_bridge() { return profiler_bridge_; }
 
   // Internal helpers exposed for V8 static callbacks.
   struct HostPostGate {
@@ -354,6 +357,7 @@ class V8Host {
   uint32_t current_pump_gc_count_ = 0;
   uint32_t current_pump_gc_mask_ = 0;
   PumpTraceSummary pump_trace_summary_{};
+  V8ProfilerBridge profiler_bridge_;
 };
 
 }  // namespace forgeax::v8host

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { evaluate } from '../../../scripts/quad-eval/metrics.ts';
-import { box, cylinder, quadrangulate, torus } from '../index';
+import { box, cylinder, quadrangulate, torus } from '..';
 import type { Shape } from '../types';
 
 type Built = { ok: true; value: Shape } | { ok: false; error: unknown };

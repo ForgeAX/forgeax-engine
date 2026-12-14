@@ -58,7 +58,9 @@ export function packFallbackMaterialFlags(draw: KernelUniformFallbackDraw): numb
   let flags = 0;
   if (draw.transparent === true) flags |= 1;
   if (draw.masked === true) flags |= 2;
-  if (draw.normalTexId !== undefined) flags |= 4;
+  if (draw.normalTexId !== undefined && draw.hasBumpMap !== true) flags |= 4;
+  if (draw.alphaHash === true) flags |= 256;
+  if (draw.hasBumpMap === true) flags |= 16384;
   if (draw.unlit === true) flags |= 8;
   if (draw.flipYBaseColor === true) flags |= 16;
   if (draw.vertexColors === true) flags |= 32;
@@ -71,6 +73,7 @@ export function packFallbackMaterialFlags(draw: KernelUniformFallbackDraw): numb
     flags |= 32768;
     flags |= ((draw.alphaTextureChannel ?? 3) & 3) << 16;
   }
+  if (draw.toneMapped === false) flags |= 262144;
   return flags;
 }
 

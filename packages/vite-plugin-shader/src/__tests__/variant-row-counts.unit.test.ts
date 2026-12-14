@@ -22,7 +22,7 @@ it('pins the published variant row count per engine material and program', async
   expect(
     cloudPrograms.some((identifier) => identifier?.startsWith('forgeax::cloud-atmosphere-')),
   ).toBe(false);
-  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx-render');
+  const particle = await loadPackageMaterialShaderEntries('@forgeax/engine-vfx');
   const rows: Record<string, number> = {};
   for (const file of engineManifestFiles(engine, particle)) {
     const variants = publishedVariantDefines(file.source);

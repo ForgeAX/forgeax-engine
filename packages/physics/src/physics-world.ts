@@ -7,6 +7,7 @@ import { defineResource } from '@forgeax/engine-ecs';
 
 import type { Vec2, Vec3 } from '@forgeax/engine-math';
 import type { Result } from '@forgeax/engine-types';
+import type { CollisionEventRecord } from './collision-event.js';
 import type {
   PhysicsContactNeighborsSnapshot,
   PhysicsContactNormalFilter,
@@ -38,6 +39,7 @@ import type {
   ManagedJointInput,
   ManagedPhysicsFailure,
 } from './managed-joints.js';
+import type { PhysicsSceneQueries2D } from './scene-query-2d.js';
 import type {
   SoftBodyClearKinematicTargetsDesc,
   SoftBodyClearKinematicTargetsInput,
@@ -203,6 +205,8 @@ export interface PhysicsWorld {
   raycastAll?: import('./scene-query.js').PhysicsSceneQueries['raycastAll'];
   /** First surface met by a moving box, sphere or capsule. */
   castShape?: import('./scene-query.js').PhysicsSceneQueries['castShape'];
+  /** Batched 3D shape casts sharing one shape and filter. */
+  castShapeBatch?: import('./scene-query.js').PhysicsSceneQueries['castShapeBatch'];
   /** Entities whose colliders intersect a resting box, sphere or capsule. */
   overlapShape?: import('./scene-query.js').PhysicsSceneQueries['overlapShape'];
   /** Nearest collider surface to a point. */
@@ -239,6 +243,14 @@ export interface PhysicsWorld {
   ) => Result<ManagedJointBinding, ManagedPhysicsFailure>;
   /** Detached world-space body evidence; no Rapier object escapes. */
   getBodyMotion?: (entity: number) => Result<BodyMotion, ManagedPhysicsFailure>;
+  /**
+   * Started/stopped changes of who touches whom, oldest first, with a `sequence`
+   * greater than `after` (default 0: every retained record). Keep the last sequence
+   * handled and pass it on the next read; each reader then sees every record once,
+   * from Update or FixedUpdate. Records stay readable for one World update's fixed steps.
+   * `CollidingEntities` remains the read for who touches now.
+   */
+  collisionEvents?: (after?: number) => readonly CollisionEventRecord[];
   /** Bounded current solid contacts after writeback; optional packed groups match raycast filters. */
   getCurrentContacts?: (
     entity: number,
@@ -394,6 +406,16 @@ export interface PhysicsWorld {
     options?: RaycastOptions,
   ): RaycastHit | undefined;
 
+  /** Batched 3D raycasts executed in a single FXPQ stream call when FXP1 batchMode is active. */
+  raycastBatch?(
+    queries: readonly {
+      readonly origin: Vec3;
+      readonly direction: Vec3;
+      readonly maxDist: number;
+      readonly filterMask?: number;
+    }[],
+  ): readonly (RaycastHit | undefined)[];
+
   /**
    * Place an existing body at a world-space position
    * before this call returns, zeroing velocity. The body, attached colliders,
@@ -546,9 +568,17 @@ export interface RaycastHit2D {
 }
 
 /** 2D PhysicsWorld Resource interface. */
-export interface PhysicsWorld2D {
+export interface PhysicsWorld2D extends PhysicsSceneQueries2D {
   /** Release backend-native resources. Called by the owning physics plugin. */
   dispose(): void;
+  /**
+   * Started/stopped changes of who touches whom, oldest first, with a `sequence`
+   * greater than `after` (default 0: every retained record). Keep the last sequence
+   * handled and pass it on the next read; each reader then sees every record once,
+   * from Update or FixedUpdate. Records stay readable for one World update's fixed steps.
+   * `CollidingEntities` remains the read for who touches now.
+   */
+  collisionEvents(after?: number): readonly CollisionEventRecord[];
   setGravity(gravity: Vec2): void;
   getGravity(): Vec2;
   raycast(
@@ -592,6 +622,10 @@ export interface PhysicsWorld2D {
    * follows the same semantics.
    */
   hasBody(entity: number): boolean;
+  /** Outcome of the entity's `Joint` at the last sync; undefined without an enabled `Joint`. */
+  getJointStatus(entity: number): import('./joint.js').JointStatus | undefined;
+  /** Every `Joint` failure of the last sync. */
+  getJointErrors(): readonly import('./joint.js').JointError[];
 }
 
 export const PhysicsWorldResource = defineResource<PhysicsWorld>('PhysicsWorld');

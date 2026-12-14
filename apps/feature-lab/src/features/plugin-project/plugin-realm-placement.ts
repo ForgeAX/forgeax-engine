@@ -2,7 +2,7 @@ import {
   GameProjectRootsSchema,
   loadGameProjectSync,
   PluginRealmSchema,
-} from '@forgeax/engine/project';
+} from '@forgeax/engine/devkit/project';
 import { defineFeature } from '../../lab/feature';
 
 const GUIDS = {

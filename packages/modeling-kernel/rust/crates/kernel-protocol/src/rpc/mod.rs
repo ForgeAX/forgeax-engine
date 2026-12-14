@@ -16,7 +16,7 @@ use crate::ProtocolRuntime;
 pub mod analysis;
 #[cfg(feature = "bake")]
 pub mod bake_jobs;
-#[cfg(feature = "rpc-mesh")]
+#[cfg(feature = "runtime-poly")]
 pub mod boolean_full_ops;
 #[cfg(feature = "brep")]
 pub mod brep;
@@ -50,11 +50,11 @@ pub mod nurbs;
 pub mod ops_ext_jobs;
 #[cfg(feature = "quad")]
 pub mod quad;
-#[cfg(feature = "rpc-mesh")]
+#[cfg(feature = "runtime-poly")]
 pub mod query_export;
 #[cfg(feature = "rpc-mesh")]
 pub mod sweep_drawing_ops;
-#[cfg(feature = "rpc-mesh")]
+#[cfg(feature = "runtime-poly")]
 pub mod texture_ops;
 #[cfg(feature = "rpc-mesh")]
 pub mod uv_jobs;
@@ -129,17 +129,17 @@ static RPC_ROUTES: &[(&str, RpcHandler)] = &[
     ("rpc.bake.", bake_jobs::dispatch),
     #[cfg(feature = "rpc-mesh")]
     ("rpc.compute.", compute_jobs::dispatch),
-    #[cfg(feature = "rpc-mesh")]
+    #[cfg(feature = "runtime-poly")]
     ("rpc.query.", query_export::dispatch),
     #[cfg(feature = "rpc-mesh")]
     ("rpc.ops_job.", ops_ext_jobs::dispatch),
     #[cfg(feature = "rpc-mesh")]
     ("rpc.intersect.", mesh_intersect::dispatch),
-    #[cfg(feature = "rpc-mesh")]
+    #[cfg(feature = "runtime-poly")]
     ("rpc.bool_full.", boolean_full_ops::dispatch),
     #[cfg(feature = "rpc-mesh")]
     ("rpc.mesh_ops.", mesh_ops::dispatch),
-    #[cfg(feature = "rpc-mesh")]
+    #[cfg(feature = "runtime-poly")]
     ("rpc.tex.", texture_ops::dispatch),
     #[cfg(feature = "rpc-mesh")]
     ("rpc.uv_trim.", uv_trim_ops::dispatch),

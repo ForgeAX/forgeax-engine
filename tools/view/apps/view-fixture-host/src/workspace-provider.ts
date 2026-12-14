@@ -3,8 +3,8 @@ import type {
   EngineWorkspacePreview,
   EngineWorkspaceProvider,
   EngineWorkspaceTarget,
-} from '@forgeax/engine/app';
-import { EngineWorkspaceError } from '@forgeax/engine/app';
+} from '@forgeax/engine/app/workspace';
+import { EngineWorkspaceError } from '@forgeax/engine/app/workspace';
 import type { EntityHandle } from '@forgeax/engine/ecs';
 import { PackAuthoringDraft, type PackDraftDocument } from '@forgeax/engine-pack/source';
 import { ASSETS, FIXTURE_SESSION_ID, SCENE_TARGET_ID, INSPECTIONS, PROJECT, PROJECT_ROOT, SCENE_NODES } from './scenarios/default.ts';

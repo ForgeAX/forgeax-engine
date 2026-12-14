@@ -2,10 +2,20 @@ import { ok, type Result } from '@forgeax/engine-types';
 import { acos } from '../brep/vec';
 import { atan2, cos, hypot2, sin } from '../dmath';
 import { invalidArgument, type ModelingError } from '../errors';
+import type { Tuple3 } from '../geom';
 import { type Model, model } from '../model';
 import type { Point2 } from '../primitives';
 import { sel } from '../selectors';
-import { checkRanges, circle, degrees, type Range, type RecipeNaming, scaled } from './common';
+import {
+  checkRanges,
+  circle,
+  degrees,
+  finishPart,
+  type Range,
+  type RecipeNaming,
+  type RecipePart,
+  scaled,
+} from './common';
 
 export { scaled };
 
@@ -393,4 +403,344 @@ export function leverModel(l: Locking, label: string): Model {
   m.union(boss);
   m.translate(sel.all(), [0, 0, -l.width / 2]);
   return m;
+}
+
+/** Standard gravity (m/s^2), the value used by the moment balance of `steelyardStop`. */
+export const STANDARD_GRAVITY = 9.80665;
+/** Default lever length, in tip radii: the middle of the declared 2.5 to 3.5 range. */
+const DEFAULT_LEVER_TIPS = 3;
+/** Rim wall between the spoke openings and the tooth roots, as a share of the tooth depth. */
+const RIM_WALL_SHARE = 0.5;
+/** Samples per spoke-opening arc. */
+const ARC_SAMPLES = 8;
+
+/** Declared ranges, relative to the tip radius. */
+export const ESCAPEMENT_RANGES = {
+  hubTips: [0.1, 0.8],
+  spokeWidthTips: [0.02, 0.4],
+  leverTips: [2.5, 3.5],
+} as const satisfies Record<string, Range>;
+
+export interface EscapementWheelOptions extends LockingOptions {
+  /** Hub radius where the spoke openings start, meters. */
+  readonly hubRadius: number;
+  /** Spoke width at mid radius, meters (the solid between two openings). */
+  readonly spokeWidth: number;
+}
+
+/** Drive hand: the wheel is driven ccw into the stop, which releases only for a cw turn. */
+const DRIVE_DIRECTION = 'cw';
+
+export interface SteelyardStopOptions extends LockingOptions {
+  /** Pivot to nose length, in tip radii (default 3). */
+  readonly leverTips?: number;
+  /** Driving torque the wheel applies at the nose, N*m. */
+  readonly torque: number;
+}
+
+/**
+ * Single-lever detent: the steelyard stop lifts, passes one tooth, and drops, so it locks and releases
+ * one tooth per lift. There are no pallets, and it does not time itself (the beat is the wheel pitch
+ * and the lever geometry).
+ *
+ * Escapement wheel about +Z: the locking-tooth outline shared with `ratchet`, plus spoke openings
+ * between the hub and the rim wall under the tooth roots. The stop is a separate recipe
+ * (`steelyardStop`) built in the same frame. Dimensions: teeth, pitch, rootRadius, tipRadius,
+ * toothDepth, toothLand, hubRadius, spokeWidth, width, bore. Anchor: `hub` (origin). Parts: `<name>`.
+ */
+export function escapementWheel(
+  options: EscapementWheelOptions,
+): Result<RecipePart, ModelingError> {
+  const name = options.name ?? 'escapement-wheel';
+  const o = wheelOutline({ direction: DRIVE_DIRECTION, ...options, name }, name);
+  if (!o.ok) return o;
+  const g = o.value;
+  const { hubRadius: hub, spokeWidth } = options;
+  const rimWall = g.root - RIM_WALL_SHARE * g.depth;
+  const checked = checkRanges([
+    ['hubRadius', hub, scaled(g.tip, ESCAPEMENT_RANGES.hubTips)],
+    ['spokeWidth', spokeWidth, scaled(g.tip, ESCAPEMENT_RANGES.spokeWidthTips)],
+  ]);
+  if (!checked.ok) return checked;
+  if (!(hub < rimWall)) {
+    return invalidArgument(
+      'the hub must lie inside the rim wall under the tooth roots',
+      { hubRadius: hub, rimWallRadius: rimWall },
+      'reduce the hub radius or the tooth depth',
+    );
+  }
+  const spokeHalf = spokeWidth / (2 * ((hub + rimWall) / 2));
+  // Each opening spans one half-pitch on either side of its tooth, less the spoke web.
+  const span = g.pitch / 2 - spokeHalf;
+  if (!(span > 0.02)) {
+    return invalidArgument(
+      'the spokes leave no room for the spoke openings',
+      { teeth: g.teeth, spokeWidth },
+      'use fewer teeth or a narrower spoke',
+    );
+  }
+  if (g.bore > 0 && !(g.bore / 2 < hub)) {
+    return invalidArgument(
+      'the bore reaches the spoke openings',
+      { bore: g.bore, hubRadius: hub },
+      'reduce the bore',
+    );
+  }
+  const holes: Point2[][] = [];
+  for (let k = 0; k < g.teeth; k++) {
+    const centre = g.pitch * (k + 0.5);
+    const opening: Point2[] = [];
+    for (let j = 0; j <= ARC_SAMPLES; j++) {
+      const phi = centre - span + (2 * span * j) / ARC_SAMPLES;
+      opening.push([rimWall * cos(phi), rimWall * sin(phi)]);
+    }
+    for (let j = ARC_SAMPLES; j >= 0; j--) {
+      const phi = centre - span + (2 * span * j) / ARC_SAMPLES;
+      opening.push([hub * cos(phi), hub * sin(phi)]);
+    }
+    holes.push(opening);
+  }
+  if (g.bore > 0) holes.push(circle(g.bore / 2, 32));
+  return finishPart(
+    wheelModel(g, name, holes),
+    name,
+    { hub: [0, 0, 0] },
+    {
+      teeth: g.teeth,
+      pitch: degrees(g.pitch),
+      rootRadius: g.root,
+      tipRadius: g.tip,
+      toothDepth: g.depth,
+      toothLand: degrees(g.landAngle),
+      hubRadius: hub,
+      spokeWidth,
+      width: g.width,
+      bore: g.bore,
+    },
+  );
+}
+
+/**
+ * Steelyard stop: a lever whose nose rests on the locking face of `escapementWheel`, built in the
+ * wheel's frame. Its pivot is `leverTips` tip radii from the nose (default 3). The trip mass
+ * balances the wheel torque T at the nose by `m * g * L = T`, so `tripMass = T / (g * L)` with
+ * g = `STANDARD_GRAVITY`. Zero joint angle is the built seat. Anchors: `pivot`, `nose`.
+ * Parts: `<name>`.
+ */
+export function steelyardStop(options: SteelyardStopOptions): Result<RecipePart, ModelingError> {
+  const name = options.name ?? 'steelyard-stop';
+  const leverTips = options.leverTips ?? DEFAULT_LEVER_TIPS;
+  const { torque } = options;
+  const checked = checkRanges([
+    ['leverTips', leverTips, ESCAPEMENT_RANGES.leverTips],
+    ['torque', torque, [1e-9, 100]],
+  ]);
+  if (!checked.ok) return checked;
+  const l = locking({ direction: DRIVE_DIRECTION, ...options, name }, leverTips, name);
+  if (!l.ok) return l;
+  const seat = checkSeat(l.value, options);
+  if (!seat.ok) return seat;
+  const g = l.value;
+  return finishPart(
+    leverModel(g, name),
+    name,
+    { pivot: [g.pivot[0], g.pivot[1], 0], nose: [g.nose[0], g.nose[1], 0] },
+    {
+      leverTips,
+      length: g.length,
+      width: g.width,
+      torque,
+      tripMass: torque / (STANDARD_GRAVITY * g.length),
+    },
+  );
+}
+
+/**
+ * Lever joint angle (degrees, zero at the built seat) that lifts the nose clear of the tooth tips,
+ * out to `tip * (1 + RELEASE_MARGIN)`. Closed form from the lever length and the pivot position.
+ */
+export function escapementReleaseAngle(
+  options: SteelyardStopOptions,
+): Result<number, ModelingError> {
+  const leverTips = options.leverTips ?? DEFAULT_LEVER_TIPS;
+  const l = locking(
+    { direction: DRIVE_DIRECTION, ...options, name: options.name ?? 'steelyard-stop' },
+    leverTips,
+    'steelyard-stop',
+  );
+  if (!l.ok) return l;
+  const beta = releaseAngle(l.value);
+  if (beta === undefined) {
+    return invalidArgument(
+      'the lever cannot be lifted clear of the tooth tips',
+      { teeth: options.teeth, leverTips },
+      'lengthen the lever or reduce the tooth depth',
+    );
+  }
+  return ok(degrees(beta));
+}
+
+/**
+ * Stop joint angle (degrees, zero at the built seat) at which the nose rests on the wheel turned by
+ * `wheelAngle` (degrees). Mirrors `ratchetPawlAngle` for the escapement stop.
+ */
+export function escapementStopAngle(
+  options: SteelyardStopOptions,
+  wheelAngle: number,
+): Result<number, ModelingError> {
+  const leverTips = options.leverTips ?? DEFAULT_LEVER_TIPS;
+  const l = locking(
+    { direction: DRIVE_DIRECTION, ...options, name: options.name ?? 'steelyard-stop' },
+    leverTips,
+    'steelyard-stop',
+  );
+  if (!l.ok) return l;
+  const beta = restingAngle(l.value, (wheelAngle * Math.PI) / 180);
+  if (beta === undefined) {
+    return invalidArgument(
+      'the stop finds no resting contact on the wheel at this angle',
+      { wheelAngle, teeth: options.teeth },
+      'use fewer teeth, a shallower tooth or a smaller land',
+    );
+  }
+  return ok(degrees(beta));
+}
+
+export interface PawlOptions extends RecipeNaming {
+  /** Pivot to tip distance, meters: the bar from the pivot boss to the engaging end. */
+  readonly length: number;
+  /** Bar width across its length, meters. */
+  readonly width: number;
+  /** Extrusion depth along Z, meters. */
+  readonly thickness: number;
+  /** Pivot boss radius, meters (default 0.6 width). */
+  readonly pivotRadius?: number;
+}
+
+/** Declared ranges, relative to the bar width (absolute for the width itself). */
+export const PAWL_RANGES = {
+  width: [0.0001, 0.2],
+  lengthWidths: [2, 50],
+  thicknessWidths: [0.1, 50],
+  pivotWidths: [0.6, 1.5],
+} as const satisfies Record<string, Range>;
+
+/**
+ * A pawl bar in its own frame: pivot boss at the origin, bar along +X to the engaging end at
+ * `length`, centred on Y and Z. Parts: `<name>`.
+ */
+export function pawl(options: PawlOptions): Result<RecipePart, ModelingError> {
+  const name = options.name ?? 'pawl';
+  const { length, width, thickness } = options;
+  const pivotRadius = options.pivotRadius ?? 0.6 * width;
+  const checked = checkRanges([
+    ['width', width, PAWL_RANGES.width],
+    ['length', length, scaled(width, PAWL_RANGES.lengthWidths)],
+    ['thickness', thickness, scaled(width, PAWL_RANGES.thicknessWidths)],
+    ['pivotRadius', pivotRadius, scaled(width, PAWL_RANGES.pivotWidths)],
+  ]);
+  if (!checked.ok) return checked;
+  const half = width / 2;
+  const bar: Point2[] = [
+    [0, -half],
+    [length, -half],
+    [length, half],
+    [0, half],
+  ];
+  const m = model();
+  m.extrudePolygon({ points: bar, holes: [], depth: thickness, label: name });
+  m.translate(sel.all(), [0, 0, -thickness / 2]);
+  const boss = model();
+  boss.extrudePolygon({
+    points: circle(pivotRadius, 32),
+    holes: [],
+    depth: thickness,
+    label: name,
+  });
+  boss.translate(sel.all(), [0, 0, -thickness / 2]);
+  m.union(boss);
+  return finishPart(
+    m,
+    name,
+    { pivot: [0, 0, 0], tip: [length, 0, 0] },
+    { length, width, thickness, pivotRadius },
+  );
+}
+
+/** A ratchet wheel and its pawl; the same options as the locking tooth geometry. */
+export type RatchetOptions = LockingOptions;
+
+/** Declared ranges, re-exported for the ratchet recipe. */
+export { LOCKING_RANGES as RATCHET_RANGES };
+
+/**
+ * Pawl joint angle (degrees, ccw about the pivot; zero is the built seat) at which the pawl rests
+ * on the wheel when the wheel is at `wheelAngle` (degrees, ccw).
+ */
+export function ratchetPawlAngle(
+  options: RatchetOptions,
+  wheelAngle: number,
+): Result<number, ModelingError> {
+  const l = locking(options, LEVER_TIPS, 'ratchet');
+  if (!l.ok) return l;
+  const beta = restingAngle(l.value, (wheelAngle * Math.PI) / 180);
+  if (beta === undefined) {
+    return invalidArgument(
+      'the pawl finds no resting contact on the wheel at this angle',
+      { wheelAngle, teeth: options.teeth, toothDepth: options.toothDepth },
+      'use fewer teeth, a shallower tooth or a smaller land',
+    );
+  }
+  return ok(degrees(beta));
+}
+
+/**
+ * A ratchet wheel and its pawl. The pawl hangs below tooth 0: its bearing face lies flush on the
+ * tooth's radial stop face and its pivot sits on the stop-face normal through the nose, so a turn
+ * against the free direction loads the pawl along its length and the pawl lifts out of the notch
+ * without crossing the tooth. `ratchet` proves that the built pose is the resting pose at wheel
+ * angle 0 and that every wheel angle across one pitch admits a resting contact; otherwise it
+ * returns `model-invalid-argument`. Parts: `<name>-wheel` (revolute about +Z at `hub`) and
+ * `<name>-pawl` (revolute about +Z at `pawlPivot`, built at the seat). They touch at the stop face.
+ */
+export function ratchet(options: RatchetOptions): Result<RecipePart, ModelingError> {
+  const l = locking(options, LEVER_TIPS, 'ratchet');
+  if (!l.ok) return l;
+  const g = l.value;
+  const seat = checkSeat(g, options);
+  if (!seat.ok) return seat;
+
+  const wheel = wheelModel(g, `${g.name}-wheel`, g.bore > 0 ? [circle(g.bore / 2, 32)] : []);
+  wheel.append(leverModel(g, `${g.name}-pawl`).snapshot(), { tag: `${g.name}-pawl` });
+
+  const pivot: Tuple3 = [g.pivot[0], g.pivot[1], 0];
+  const part = finishPart(
+    wheel,
+    g.name,
+    { hub: [0, 0, 0], pawlPivot: pivot, pawlNose: [g.nose[0], g.nose[1], 0] },
+    {
+      teeth: options.teeth,
+      pitch: degrees(g.pitch),
+      rootRadius: g.tip - g.depth,
+      tipRadius: g.tip,
+      toothDepth: g.depth,
+      toothLand: degrees(g.landAngle),
+      width: g.width,
+      bore: g.bore,
+      bearing: g.bearing,
+      pawlLength: g.length,
+    },
+  );
+  return part.ok
+    ? ok({
+        ...part.value,
+        contacts: [
+          {
+            parts: [`${g.name}-wheel`, `${g.name}-pawl`],
+            kind: 'seat' as const,
+            tolerance: SEAT_TOLERANCE,
+          },
+        ],
+      })
+    : part;
 }

@@ -1,27 +1,21 @@
 import { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
-import {
-  getState,
-  registerStatesPlugin,
-  setNextState,
-  setNextStateForce,
-} from '@forgeax/engine-state';
 import { expect, it, vi } from 'vitest';
+import { GameState } from '../game-phase';
 import type { HudHandles } from '../hud';
 import { GAME_PROGRESS_KEY } from '../resources';
-import { GameState, wireStates } from '../state-lifecycle';
+import { wireStates } from '../state-lifecycle';
 
 // The state owner and World execute unchanged. Visual/gameplay bodies are
 // irrelevant to installation lifetime; the actual HUD timer remains active.
 vi.mock('../spawn/spawn-player', async () => {
   const { ok } = await import('@forgeax/engine-types');
   return {
-    spawnPlayer: (world: World) =>
-      ok({
-        parent: world.spawn().unwrap(),
-        sceneRoot: world.spawn().unwrap(),
-        animationPlayer: world.spawn().unwrap(),
-      }),
+    spawnPlayer: (world: World) => {
+      // The animation player lives inside the scene instance, as in the real spawn.
+      const sceneRoot = world.spawn().unwrap();
+      return ok({ parent: world.spawn().unwrap(), sceneRoot, animationPlayer: sceneRoot });
+    },
   };
 });
 vi.mock('../spawn/spawn-level', () => ({ LEVEL_HALF: 10, spawnLevel: () => [] }));
@@ -98,7 +92,6 @@ vi.mock('../systems/audio-cue', async () => {
 it('retires each Play run through Win and Lose and starts one timer on replay', async () => {
   const assets = new AssetRegistry({ shaderRegistry: {} as never });
   const world = new World({ assets });
-  registerStatesPlugin(world);
   const hud = {
     container: { style: {} },
     scoreEl: {},
@@ -119,21 +112,23 @@ it('retires each Play run through Win and Lose and starts one timer on replay', 
   const pumpToPlay = () => {
     for (let index = 0; index < 8; index++) {
       world.update(1 / 60).unwrap();
-      const state = getState(world, GameState);
-      if (state.ok && state.value === 'Play') return;
+      if (world.getResource(GameState).current === 'Play') return;
     }
     throw new Error('state transitions did not reach Play');
   };
-  setNextStateForce(world, GameState, 'Title').unwrap();
   pumpToPlay();
   world.update(1 / 60).unwrap();
   const installed = world.inspect().systemCount;
+  const spawned = world.inspect().entityCount;
+  const resources = world.inspect().resourceKeys.length;
   for (const outcome of ['Win', 'Lose'] as const) {
-    setNextState(world, GameState, outcome).unwrap();
+    world.getResource(GameState).pending = outcome;
     world.update(1 / 60).unwrap();
     expect(world.inspect().systems.some((system) => system.name === 'hud-timer')).toBe(false);
     pumpToPlay();
     expect(world.inspect().systemCount).toBe(installed);
+    expect(world.inspect().entityCount).toBe(spawned);
+    expect(world.inspect().resourceKeys.length).toBe(resources);
     const before = world.getResource(GAME_PROGRESS_KEY).elapsed;
     world.update(1 / 60).unwrap();
     expect(world.getResource(GAME_PROGRESS_KEY).elapsed - before).toBeCloseTo(1 / 60, 12);

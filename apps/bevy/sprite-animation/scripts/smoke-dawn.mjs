@@ -14,7 +14,7 @@ const WIDTH = testQuality.viewport.width;
 const HEIGHT = testQuality.viewport.height;
 const DT = 5 / FRAMES;
 const here = dirname(fileURLToPath(import.meta.url));
-const { create, globals } = await import('@forgeax/engine-dawn-node');
+const { create, globals } = await import('upstream-webgpu');
 Object.assign(globalThis, globals);
 Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
 const gpu = create([]);

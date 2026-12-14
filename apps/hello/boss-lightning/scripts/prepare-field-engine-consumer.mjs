@@ -26,7 +26,7 @@ const assertExternalBuiltUse = path => {
 assert(!isInside(root, game), 'Engine consumption must run outside the contributor checkout');
 assertExternalBuiltUse(game);
 const entries = {};
-for (const subpath of ['app', 'assets-runtime', 'ecs', 'math', 'render', 'scene', 'pack/source', 'shader', 'shader-compiler', 'types', 'vfx-compiler', 'vfx', 'vfx-render', 'vite-plugin-pack', 'vite-plugin-shader']) {
+for (const subpath of ['app', 'assets-runtime', 'ecs', 'math', 'render', 'scene', 'pack/source', 'shader', 'shader-compiler', 'types', 'vfx-compiler', 'vfx', 'vfx/render', 'vite-plugin-pack', 'vite-plugin-shader']) {
   // Resolve under Node's import conditions from the actual installed project.
   // The public facade intentionally has no CommonJS require condition.
   const resolution = spawnSync(process.execPath, ['--input-type=module', '-e',

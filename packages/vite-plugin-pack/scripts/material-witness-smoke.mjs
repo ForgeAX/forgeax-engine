@@ -19,7 +19,7 @@ const PACKAGE_ROOT = resolve(new URL('..', import.meta.url).pathname);
 const REPO_ROOT = resolve(PACKAGE_ROOT, '../..');
 const SHADER_ROOT = resolve(REPO_ROOT, 'packages/shader/src');
 const FIXTURE_ROOT = resolve(REPO_ROOT, 'scripts/forgeax/material-witness-fixtures');
-const WASM_PROVENANCE_PATH = resolve(REPO_ROOT, 'packages/wgpu-wasm/pkg/provenance.json');
+const WASM_PROVENANCE_PATH = resolve(REPO_ROOT, 'packages/render-wasm/pkg/provenance.json');
 const FRAME_TARGET = 60;
 
 function materialParametersFromSchema(schema) {

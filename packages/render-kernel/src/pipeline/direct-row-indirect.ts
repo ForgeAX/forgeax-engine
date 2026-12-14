@@ -359,16 +359,13 @@ export class DirectRowIndirectDrawPool {
         opts.overrideShader !== undefined && opts.overrideShader !== 0
           ? opts.overrideShader
           : matMeta.shaderProgramId;
-      const directShaderId = this.getDirectRowShader(baseShaderId);
-      if (directShaderId === undefined) return false;
-
       let entry = this.prepared[this.preparedCount];
       if (entry === undefined) {
         entry = {
           sceneRow: 0,
           meshId: obj.meshId,
           materialId: obj.materialId,
-          shaderId: directShaderId,
+          shaderId: baseShaderId,
           renderStateBits: 0,
           vertexLayoutId: 1,
           isUint32Index: false,
@@ -382,7 +379,7 @@ export class DirectRowIndirectDrawPool {
       entry.sceneRow = sceneRow;
       entry.meshId = obj.meshId;
       entry.materialId = obj.materialId;
-      entry.shaderId = directShaderId;
+      entry.shaderId = baseShaderId;
       entry.renderStateBits = resolveIndirectRenderStateBits(
         matMeta.renderStateBits,
         opts.seededDepth === true,
@@ -397,8 +394,13 @@ export class DirectRowIndirectDrawPool {
 
     if (this.preparedCount === 0) return true;
 
+    // Shader registration can grow WASM memory and detach the borrowed scene rows.
+    // Finish reading them before resolving any cold shader in the slot pass.
     for (let i = 0; i < this.preparedCount; i++) {
       const entry = this.prepared[i] as PreparedIndirectDraw;
+      const directShaderId = this.getDirectRowShader(entry.shaderId);
+      if (directShaderId === undefined) return false;
+      entry.shaderId = directShaderId;
       entry.byteOffset = this.allocateDrawSlot(
         entry.indexCount,
         entry.firstIndex,

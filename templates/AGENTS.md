@@ -11,7 +11,7 @@ Look up only what the current task needs — no upfront plan or full read is req
 - **Engine map & defaults**: [Engine overview](skills/forgeax-engine-authoring/ENGINE-OVERVIEW.md)
 - **Imports & signatures**: [API index](skills/forgeax-engine-authoring/references/api-index.md)
 - **CLI commands & flags**: `pnpm exec forgeax help --tree --json` or `pnpm exec forgeax help <command> --json`
-- **Topic guides** (open only when needed): `forgeax-engine-app` (loop/input), `forgeax-engine-ecs` / `forgeax-engine-state`, `forgeax-engine-render-pipeline` (camera/lights/sky/post), `forgeax-engine-material` / `forgeax-engine-shader`, `forgeax-engine-modeling`, `forgeax-engine-physics`, `forgeax-engine-ui`, `forgeax-engine-vfx`, `forgeax-engine-water`, `forgeax-engine-audio`, `forgeax-engine-assets`, `forgeax-engine-cli`.
+- **Topic guides** (open only when needed): `forgeax-engine-app` (loop/input), `forgeax-engine-ecs`, `forgeax-engine-render-pipeline` (camera/lights/sky/post), `forgeax-engine-material` / `forgeax-engine-shader`, `forgeax-engine-modeling`, `forgeax-engine-physics`, `forgeax-engine-ui`, `forgeax-engine-vfx`, `forgeax-engine-water`, `forgeax-engine-audio`, `forgeax-engine-assets`, `forgeax-engine-cli`.
 
 ## Engine contracts
 

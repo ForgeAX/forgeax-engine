@@ -49,20 +49,20 @@ function run(scriptPath: string, args: string[] = []): RunResult {
 }
 
 describe('grep gates — fail-fast on banned patterns', () => {
-  it('(1) shader-runtime-deps-bad: @forgeax/engine-wgpu-wasm in shader deps -> exit 1', () => {
+  it('(1) shader-runtime-deps-bad: @forgeax/engine-render-wasm in shader deps -> exit 1', () => {
     const pkgPath = resolve(fixturesDir, 'shader-runtime-deps-bad/packages/shader/package.json');
     const r = run(scripts.runtimeDeps, [pkgPath]);
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/AC-06 \(b\) FAIL/);
-    expect(r.stderr).toMatch(/@forgeax\/wgpu-wasm/);
+    expect(r.stderr).toMatch(/@forgeax\/render-wasm/);
   });
 
-  it('(2) shader-no-compiler-import-bad: src imports @forgeax/engine-wgpu-wasm -> exit 1', () => {
+  it('(2) shader-no-compiler-import-bad: src imports @forgeax/engine-render-wasm -> exit 1', () => {
     const srcRoot = resolve(fixturesDir, 'shader-no-compiler-import-bad/packages/shader/src');
     const r = run(scripts.noCompilerImport, [srcRoot]);
     expect(r.status).toBe(1);
     expect(r.stderr).toMatch(/AC-06 \(c\) FAIL/);
-    expect(r.stderr).toMatch(/@forgeax\/wgpu-wasm/);
+    expect(r.stderr).toMatch(/@forgeax\/render-wasm/);
   });
 
   it('(3) shader-dist-bad: dist js leaks @forgeax/engine-naga -> exit 1', () => {

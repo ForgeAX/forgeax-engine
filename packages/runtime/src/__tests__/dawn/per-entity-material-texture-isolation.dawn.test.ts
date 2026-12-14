@@ -18,7 +18,7 @@ import { shaderManifestUrl } from '../shader-manifest-url.fixture';
 // orders (A first then B first) to prove no order-dependence (charter P4).
 //
 // AC-01 anchor: engine-level per-entity isolation invariant (requirements
-// section 4). Two-backend coverage: pnpm test:dawn exercises wgpu-wasm native
+// section 4). Two-backend coverage: pnpm test:dawn exercises render-wasm native
 // binding; browser path is covered by the browser test tier (M2 regressions).
 
 import { World } from '@forgeax/engine-ecs';

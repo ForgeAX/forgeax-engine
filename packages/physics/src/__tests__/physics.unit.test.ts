@@ -18,7 +18,6 @@ import {
   Collider,
   ColliderShapeValue,
   CollidingEntities,
-  CollisionEvent,
   colliderShapeFromF32,
   PHYSICS_ERROR_HINTS,
   PhysicsError,
@@ -73,10 +72,6 @@ import {
         expect(CollidingEntities.name).toBe('CollidingEntities');
         const schema = componentSchema(CollidingEntities);
         expect(schema).toHaveProperty('entities');
-      });
-
-      it('CollisionEvent is the expected constant value', () => {
-        expect(CollisionEvent).toBe('__CollisionEvent__');
       });
 
       it('PhysicsError is importable and constructable', () => {

@@ -1,15 +1,15 @@
 import type { Context } from '@forgeax/engine-plugin';
-import type { HostAssembly } from '@forgeax/engine-host/protocol';
-import type { FrontendHost } from '@forgeax/engine-host/frontend';
+import type { HostAssembly } from '@forgeax/engine-devkit/host/protocol';
+import type { FrontendHost } from '@forgeax/engine-devkit/host/frontend';
 import type { ViewFrontendConfig } from '../config.ts';
 export type ViewFrontendConnectionOptions = ViewFrontendConfig & {
   endpoint: string; token: string; frontendTicket?: string;
   WebSocket?: typeof globalThis.WebSocket; reload?: () => void | Promise<void>;
 };
-import { createFrontendPlatformPlugin } from '@forgeax/engine-host/platform';
-import { createFrontendHost } from '@forgeax/engine-host/frontend';
-import { createHostWebSocketClient } from '@forgeax/engine-host/transport';
-import { HOST_ASSEMBLY_CHANGED_TOPIC } from '@forgeax/engine-host/transport';
+import { createFrontendPlatformPlugin } from '@forgeax/engine-devkit/host/platform';
+import { createFrontendHost } from '@forgeax/engine-devkit/host/frontend';
+import { createHostWebSocketClient } from '@forgeax/engine-devkit/host/transport';
+import { HOST_ASSEMBLY_CHANGED_TOPIC } from '@forgeax/engine-devkit/host/transport';
 import { requireWorkspaceString } from '@forgeax/view-workspace-core/contract';
 import { workspaceBrowserEndpoint } from '@forgeax/view-workspace-core/client';
 

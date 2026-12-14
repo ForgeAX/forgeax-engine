@@ -10,6 +10,7 @@ import {
 } from '@forgeax/engine-ecs';
 import { type Vec3, vec3 } from '@forgeax/engine-math';
 import {
+  applyJointDrive,
   type BodyMotion,
   CharacterController,
   Collider,
@@ -19,6 +20,8 @@ import {
   createTerrainHeightfieldSync,
   DerivedPhysicsError,
   finitePhysicsVector,
+  type JointBodyPose,
+  JointManager,
   type ManagedJointBinding,
   type ManagedJointInput,
   ManagedPhysicsError,
@@ -73,6 +76,11 @@ import {
 } from '@forgeax/engine-physics';
 import {
   configureRapierRigidBodyDesc,
+  type Fxp1FfiCallCounters,
+  type Fxp1StepCounters,
+  isFxp1World,
+  type NativePhysicsCapabilities,
+  type PhysicsBatchMode,
   type PhysicsRigidBodyConfig,
   RapierCharacterControllers,
   rapierBodyTypeFromString,
@@ -83,6 +91,7 @@ import type { ColliderDesc, Collider as RapierCollider } from '../pkg/rapier.mjs
 import {
   type BodyMotionWriteback,
   localPositionForWorld3D,
+  type PackedPoseBuffer,
   translateAttachedColliders3D,
   validateBodyAxes,
   writeNativeBodyMotion,
@@ -95,12 +104,11 @@ import {
   readContactQuery,
 } from './contact-query.js';
 import { DeformableManager } from './deformable-manager.js';
-import { applyJointDrive, createManagedJointData } from './derived-admission-preflight.js';
+import { createManagedJointData } from './derived-admission-preflight.js';
 import type { DerivedBodyRecord } from './derived-candidate-records.js';
 import type { SourceOwnedTypeRejection } from './derived-collider.js';
 import { RapierDerivedWorld } from './derived-world.js';
 import { restoreStaticContactEvents, StaticContactTransitions } from './grouped-contact-events.js';
-import { type JointBodyPose, JointManager } from './joint-manager.js';
 import { EMPTY_OVERLAPS, fixedFailure, publishSensorExits } from './native-query-operations.js';
 import {
   errorMessage,
@@ -279,6 +287,8 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     };
   }
 
+  private currentBatchMode: PhysicsBatchMode = 'fxp1';
+
   constructor(rapier: Rapier3DModule, options: PhysicsOptions = {}) {
     super();
     const solverIterations = validateSolverIterations(options.solverIterations);
@@ -293,9 +303,85 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     this.raw = new (rapier as any).World({ x: 0, y: -9.81, z: 0 }) as RapierWorld;
     this.raw.integrationParameters.numSolverIterations = solverIterations;
     this.raw.profilerEnabled = false;
+    this.currentBatchMode = options.batchMode === 'fine-grained' ? 'fine-grained' : 'fxp1';
+    if (isFxp1World(this.raw)) {
+      this.raw.configureNativeOptions({
+        batchMode: this.currentBatchMode,
+        deterministic: options.deterministic,
+        simdMode: options.simdMode,
+        softSimdQuads: options.softSimdQuads,
+        parallelThreads: options.parallelThreads,
+        parallelBodyThreshold: options.parallelBodyThreshold,
+        solverIterations,
+      });
+    }
     // biome-ignore lint/suspicious/noExplicitAny: Rapier EventQueue constructor comes from a namespace module
     this.eventQueue = new (rapier as any).EventQueue(true) as RapierEventQueue;
     this.currentGravity = { x: 0, y: -9.81, z: 0 };
+  }
+
+  get batchMode(): PhysicsBatchMode {
+    return isFxp1World(this.raw) ? this.raw.batchMode : this.currentBatchMode;
+  }
+
+  set batchMode(mode: PhysicsBatchMode) {
+    this.currentBatchMode = mode;
+    if (isFxp1World(this.raw)) this.raw.batchMode = mode;
+  }
+
+  get ffiCallCount(): number {
+    return isFxp1World(this.raw) ? this.raw.ffiCallCount : 0;
+  }
+
+  get ffiCallCounters(): Fxp1FfiCallCounters | undefined {
+    return isFxp1World(this.raw) ? this.raw.ffiCallCounters : undefined;
+  }
+
+  resetFfiCallCount(): void {
+    if (isFxp1World(this.raw)) this.raw.resetFfiCallCount();
+  }
+
+  get lastStepCounters(): Fxp1StepCounters | undefined {
+    return isFxp1World(this.raw) ? this.raw.lastStepCounters : undefined;
+  }
+
+  getNativeCapabilities(): NativePhysicsCapabilities {
+    if (isFxp1World(this.raw)) return this.raw.getNativeCapabilities();
+    return {
+      backend: 'wasm-rapier',
+      dim: 3,
+      simdEnabled: true,
+      simdWidth: 4,
+      softSimdQuads: true,
+      parallelCompiled: false,
+      parallelEnabled: false,
+      poolThreads: 1,
+      parallelThreshold: 0,
+      deterministic: true,
+      lastStepUsedParallel: false,
+      fxp1Version: 1,
+      totalFfiExecCalls: 0,
+      totalFfiQueryCalls: 0,
+    };
+  }
+
+  takeNativeSnapshot(): Uint8Array {
+    this.assertActive('takeNativeSnapshot');
+    return this.raw.takeSnapshot();
+  }
+
+  restoreNativeSnapshot(bytes: Uint8Array): boolean {
+    this.assertActive('restoreNativeSnapshot');
+    if (isFxp1World(this.raw)) {
+      return this.raw.restoreFromSnapshotBytes(bytes);
+    }
+    const replacement = this.rapierModule.World.restoreSnapshot(bytes);
+    if (!replacement) return false;
+    const oldWorld = this.raw;
+    this.raw = replacement;
+    this.sharedGeometry?.rebindNative(replacement.colliders);
+    oldWorld.free();
+    return true;
   }
 
   observeNativeStepTiming(listener: (timing: NativePhysicsStepTiming) => void): () => void {
@@ -377,6 +463,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     workerEvents?: readonly (readonly [number, number, boolean])[],
   ): void {
     this.fixedStep = solveStep;
+    this.collisions.beginStep();
     this.completeSolverTime(timestampSeconds, deltaTime);
     if (workerEvents === undefined) {
       // Rapier user forces persist until explicitly reset. All admitted forces
@@ -1577,7 +1664,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
       const changed = started
         ? this.collisions.addPair(a, b)
         : this.collisions.hasPair(a, b) &&
-          !this.bodiesShareCollision(a, b) &&
+          !this.bodiesShareCollision(a, b, [handle1, handle2]) &&
           this.collisions.removePair(a, b);
       if (!changed) return;
       this.pushCollisionEvent({
@@ -1622,8 +1709,8 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
     return this.collisions.getPairs();
   }
 
-  getCollisionEventHistory(): readonly Rapier3DCollisionEvent[] {
-    return this.collisions.getHistory();
+  collisionEvents(after = 0): readonly Rapier3DCollisionEvent[] {
+    return this.collisions.eventsAfter(after);
   }
 
   private currentContactStepAvailable(): boolean {
@@ -1979,6 +2066,7 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   setMoveContext(world: World, transform: Component): void {
     this.assertActive('setMoveContext');
     this.moveContext = { world, transform };
+    this.collisions.retainSteps = world.getResource(FixedTime).maxStepsPerUpdate;
     this.bindWorldIdentity(world);
   }
 
@@ -2752,6 +2840,15 @@ export class RapierPhysicsWorld3D extends RapierDerivedWorld implements PhysicsW
   /** Detached dynamic poses; unchanged sleeping bodies need no native reads. */
   writebackDynamicBodies(): BodyMotionWriteback[] {
     return this.motionReadback.writeback(this.raw, this.entityMap, this.rapierModule.RigidBodyType);
+  }
+
+  /** Zero-allocation packed [u32 entityKey, f32 px..qw] view for direct ECS SoA writeback. */
+  writebackPackedPoses(): PackedPoseBuffer {
+    return this.motionReadback.writebackPacked(
+      this.raw,
+      this.entityMap,
+      this.rapierModule.RigidBodyType,
+    );
   }
 
   removeEntity(entity: number): void {

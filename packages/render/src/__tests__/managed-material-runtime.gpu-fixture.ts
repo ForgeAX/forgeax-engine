@@ -13,12 +13,12 @@ import {
   SPRITE_PREMULTIPLIED_ALPHA_BLEND,
 } from '@forgeax/engine-render';
 import { SpriteRegionOverride } from '@forgeax/engine-render/authoring';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import { prepareShaderProgramCompiler } from '@forgeax/engine-shader-compiler/program';
 import type { MaterialAsset, MeshAsset } from '@forgeax/engine-types';
 import { assert, expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { constructRuntimeRendererHost } from '../../../runtime/src/internal-renderer-host-shim';
 
 // Both backends run this complete cold Renderer-and-edit journey.

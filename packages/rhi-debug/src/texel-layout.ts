@@ -222,3 +222,29 @@ export function computeTextureLayout(
     totalBytes: offset,
   };
 }
+
+/**
+ * Compute tight byte size for a 3D texture across all mip levels (width, height, and depth
+ * each halve per mip level per WebGPU 3D mip sizing rules).
+ */
+export function computeTexture3dTotalBytes(
+  format: GPUTextureFormat | undefined,
+  width: number,
+  height: number,
+  depth: number,
+  mipLevelCount: number,
+): number | undefined {
+  const block = textureBlockLayout(format);
+  if (block === undefined) return undefined;
+  const mips = Math.max(1, mipLevelCount);
+  let total = 0;
+  for (let mip = 0; mip < mips; mip++) {
+    const mw = mipDimension(width, mip);
+    const mh = mipDimension(height, mip);
+    const md = mipDimension(depth, mip);
+    const blockCountX = Math.ceil(mw / block.blockWidth);
+    const blockCountY = Math.ceil(mh / block.blockHeight);
+    total += blockCountX * blockCountY * md * block.bytesPerBlock;
+  }
+  return total;
+}

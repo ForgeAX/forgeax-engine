@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { box } from '../build';
-import { boundarySites, splitFaceAlongChord } from '../face-chord';
 import type { Coedge, Face, Loop, Shape } from '../types';
 import { validate } from '../validate';
+import { boundarySites, splitFaceAlongChord } from './helpers/face-chord';
 
 function must(r: { ok: true; value: Shape } | { ok: false; error: unknown }): Shape {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

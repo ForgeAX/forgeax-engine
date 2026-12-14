@@ -44,7 +44,7 @@ describe('volumetric fog Dawn fixture source contract', () => {
 
   it('loads the public Fox asset through the existing glTF and Skin path in that fixture', () => {
     expect(smokeSource).toContain("'@forgeax/engine-gltf'");
-    expect(smokeSource).toContain("'@forgeax/engine-skinning'");
+    expect(smokeSource).toContain("'@forgeax/engine-geometry/skinning'");
     expect(smokeSource).toContain('useBuiltAssetSource(assets');
     expect(smokeSource).toContain("assets.load(foxSceneGuid.guid, 'scene')");
     expect(smokeSource).toContain('assets.instantiate(foxSceneHandle, world)');

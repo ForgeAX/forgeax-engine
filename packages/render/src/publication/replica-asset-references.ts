@@ -67,7 +67,8 @@ export class ReplicaAssetReferences {
           (entity & SLOT_MASK) * COMPONENT_RADIX + section.component,
           heldElsewhere?.(entity) === true
             ? undefined
-            : handlesOf(section.values[row] as Record<string, unknown>, fields),
+            : // Asset fields are references, so they always cross in the row objects.
+              handlesOf(section.values?.[row] as Record<string, unknown>, fields),
         );
       }
       for (const entity of section.absent)

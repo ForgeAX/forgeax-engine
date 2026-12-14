@@ -17,7 +17,6 @@ import type {
   PackDraftUpdate,
 } from '@forgeax/engine-pack/source';
 import { isScriptablePackAssetKind } from '@forgeax/engine-pack/source';
-import type { TextureViewControl } from '@forgeax/engine-preview';
 import { Camera, perspective } from '@forgeax/engine-render';
 import { Transform, worldDespawnScene, worldSceneEntityAddressOf } from '@forgeax/engine-scene';
 import type { ToolCallerIdentity } from '@forgeax/engine-tool-runtime';
@@ -30,6 +29,7 @@ import {
   materialGuidText,
   type SceneAsset,
 } from '@forgeax/engine-types';
+import type { TextureViewControl } from './texture-view.js';
 import type { App } from './types';
 
 function ensureFallbackCamera(world: World, aspect = 1): ReturnType<World['spawn']> | undefined {

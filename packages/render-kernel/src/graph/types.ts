@@ -301,6 +301,13 @@ export interface KernelGraphNativeUiPassDesc {
   readonly backdrop: KernelGraphTextureHandle;
   /** Imported, persistent dynamic texture used by the native UI document. */
   readonly output: KernelGraphTextureHandle;
+  /**
+   * Optional unblitted 3D scene color texture to upscale as Draw #0 inside the same swapchain
+   * RenderPass (`LoadOp::Clear`), eliminating a separate `standard-present-copy` pass.
+   */
+  readonly background?: KernelGraphTextureHandle | undefined;
+  /** Optional pre-encode hook / predicate evaluated right before emitting `CMD_RASTER_NATIVE_UI`. */
+  readonly when?: () => boolean;
 }
 
 export interface KernelGraphCopyBufferPassDesc<Frame> {
@@ -500,6 +507,12 @@ export interface KernelRenderFeature<Frame> {
   readonly after?: readonly string[];
   /** When explicitly `false`, this feature is skipped during graph compilation. */
   readonly enabled?: boolean;
+  /**
+   * When true on a `before-present` feature, the feature consumes an unblitted `targets.currentColor`
+   * directly into `targets.outputTarget` (e.g. TBDR fused 3D upscale + native UI), allowing the
+   * standard graph to omit a standalone `standard-present-copy` pass.
+   */
+  readonly consumesUnblittedSceneColor?: boolean | undefined;
   /** When true on a post/after-tonemap feature, requests an unjittered output-domain depth pass (`output-depth`). */
   readonly needsOutputDepth?: boolean | undefined;
   /**

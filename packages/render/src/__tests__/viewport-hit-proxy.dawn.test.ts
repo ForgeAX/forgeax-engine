@@ -1,36 +1,27 @@
-import type { RenderPipelineDescriptor } from '@forgeax/engine-rhi';
-import { createShaderModuleImmediate } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect, it, vi } from 'vitest';
 import {
   createViewportHitProxy,
   registerMaterialRasterSource,
   type ViewportHitDraw,
 } from '../assembly/viewport-hit-proxy';
-import { GpuBuffer } from '../gpu-resource';
 import { materialDepthStencil } from '../material-render-state';
 import { nativeDeviceFixture } from './native-device-fixture';
 
 it('reads the closest visible integer ID from resident indexed geometry', async () => {
-  const { device, native } = await nativeDeviceFixture();
+  const { native } = await nativeDeviceFixture();
   native.pushErrorScope('validation');
   const vertices = new Float32Array([-0.5, -0.5, 0.25, 0.5, -0.5, 0.25, 0, 0.5, 0.25]);
   const indices = new Uint32Array([0, 1, 2]);
-  const vertexBuffer = new GpuBuffer(
-    device,
-    device.createBuffer({ size: vertices.byteLength, usage: 0x20 | 0x08 }).unwrap(),
-  );
-  const indexBuffer = new GpuBuffer(
-    device,
-    device.createBuffer({ size: indices.byteLength, usage: 0x10 | 0x08 }).unwrap(),
-  );
+  const vertexBuffer = native.createBuffer({ size: vertices.byteLength, usage: 0x20 | 0x08 });
+  const indexBuffer = native.createBuffer({ size: indices.byteLength, usage: 0x10 | 0x08 });
   try {
-    device.queue.writeBuffer(vertexBuffer.handle, 0, vertices.buffer).unwrap();
-    device.queue.writeBuffer(indexBuffer.handle, 0, indices.buffer).unwrap();
-    const proxy = createViewportHitProxy(device, async (code) =>
-      createShaderModuleImmediate(device, { code }).unwrap(),
+    native.queue.writeBuffer(vertexBuffer, 0, vertices);
+    native.queue.writeBuffer(indexBuffer, 0, indices);
+    const proxy = createViewportHitProxy(native, async (code) =>
+      native.createShaderModule({ code }),
     );
     const track = vi.fn();
-    const layout = device.createPipelineLayout({ bindGroupLayouts: [] }).unwrap();
+    const layout = native.createPipelineLayout({ bindGroupLayouts: [] });
     const admitted = (lift: number, mask = false) => {
       const source = `
 override lift: f32 = 0.0;
@@ -42,11 +33,11 @@ override lift: f32 = 0.0;
   return vec4f(0.3);
 }
 `;
-      const module = createShaderModuleImmediate(device, {
+      const module = native.createShaderModule({
         label: 'hit-parity',
         code: source,
-      }).unwrap();
-      const descriptor: RenderPipelineDescriptor = {
+      });
+      const descriptor: GPURenderPipelineDescriptor = {
         label: 'hit-parity',
         layout,
         vertex: {
@@ -67,7 +58,7 @@ override lift: f32 = 0.0;
         },
         depthStencil: materialDepthStencil('depth32float', undefined),
       };
-      const pipeline = device.createRenderPipeline(descriptor).unwrap();
+      const pipeline = native.createRenderPipeline(descriptor);
       registerMaterialRasterSource(pipeline, {
         descriptor,
         fragmentSource: source,
@@ -85,8 +76,8 @@ override lift: f32 = 0.0;
       pipeline: admitted(0),
       state: undefined,
       bindings: [],
-      vertex: vertexBuffer.handle,
-      indices: { buffer: indexBuffer.handle, format: 'uint32' },
+      vertex: vertexBuffer,
+      indices: { buffer: indexBuffer, format: 'uint32' },
       first: 0,
       count: 3,
       baseVertex: 0,

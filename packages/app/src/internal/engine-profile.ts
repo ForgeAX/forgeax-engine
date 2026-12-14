@@ -1,20 +1,20 @@
 import { type AnimationPlaybackOptions, animationPlugin } from '@forgeax/engine-animation';
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import { type AudioBackend, audioBackendPlugin } from '@forgeax/engine-audio';
-import { createDebugDrawSource, type DebugDrawSource } from '@forgeax/engine-debug-draw';
 import {
   type ActionConfig,
-  INPUT_MAP_KEY,
   type InputBackend,
   inputBackendPlugin,
+  installInputMap,
   ownedInputBackendPlugin,
 } from '@forgeax/engine-input';
 import type { Plugin, PluginPrograms } from '@forgeax/engine-plugin';
 import { type Renderer, renderComponentsPlugin } from '@forgeax/engine-render';
+import { createDebugDrawSource, type DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import type { RendererHostAssembly } from '@forgeax/engine-render/internal/host-contract';
-import { waterScenePlugin } from '@forgeax/engine-runtime';
+import { animationVisibilityPlugin } from '@forgeax/engine-runtime';
+import { type PointerSurfaceSize, pointerTargetsPlugin } from '@forgeax/engine-runtime/picking';
 import { scenePlugin } from '@forgeax/engine-scene';
-import { statePlugin } from '@forgeax/engine-state';
 import type { AssetRuntimeAssembly } from '../asset-runtime-catalog';
 import { inputPlugin } from '../input-plugin';
 import {
@@ -23,6 +23,7 @@ import {
   renderFeatureHostPlugin,
 } from '../renderer-plugin';
 import { assembleRuntimePacks, type RuntimePackOptions } from '../runtime-packs.js';
+import type { AppWater } from '../types';
 
 declare module '@forgeax/engine-plugin' {
   interface EngineContextServices {
@@ -90,18 +91,12 @@ export function assetProfilePlugins(
   ];
 }
 
-function inputMapPlugin(configs: readonly ActionConfig[]): Plugin {
-  const deduped = new Map<string, ActionConfig>();
-  for (const config of configs) if (config.action.length > 0) deduped.set(config.action, config);
-  const inputMap = Object.freeze([...deduped.values()]);
+function inputMapPlugin(inputMap: readonly ActionConfig[]): Plugin {
   return {
     name: 'input-map',
     inject: ['world'],
     apply(ctx) {
-      ctx.effect(() => {
-        ctx.world.insertResource(INPUT_MAP_KEY, inputMap);
-        return () => ctx.world.removeResource(INPUT_MAP_KEY);
-      }, 'input/action-map');
+      ctx.effect(() => installInputMap(ctx.world, inputMap), 'input/action-map');
     },
   };
 }
@@ -146,7 +141,10 @@ export interface EngineProfileOptions extends Omit<EngineProfileBase, 'renderer'
   readonly input?: InputBackend | undefined;
   readonly inputDispose?: (() => void) | undefined;
   readonly inputMap?: readonly ActionConfig[] | undefined;
+  /** Extent that input positions are measured in; with `input`, publishes `PointerTargets`. */
+  readonly pointerSurfaceSize?: PointerSurfaceSize | undefined;
   readonly audio?: AudioBackend | undefined;
+  readonly water?: AppWater | undefined;
   /** Set when a render Worker steps this World's fluid simulations. */
   readonly waterFluidImpulses?: 'publish' | undefined;
 }
@@ -169,15 +167,24 @@ export function engineProfile(options: EngineProfileOptions): Plugin[] {
         ]),
     ...(options.audio === undefined ? [] : [audioBackendPlugin(options.audio)]),
     scenePlugin(),
-    waterScenePlugin(
-      options.waterFluidImpulses === undefined ? {} : { fluidImpulses: options.waterFluidImpulses },
-    ),
+    ...(options.water === undefined
+      ? []
+      : [
+          options.water.plugin(
+            options.waterFluidImpulses === undefined
+              ? {}
+              : { fluidImpulses: options.waterFluidImpulses },
+          ),
+        ]),
     animationPlugin(options.animation),
-    statePlugin(),
+    animationVisibilityPlugin(),
     ...(options.onDebugDrawReady === undefined || options.rendererDebugDrawHost === undefined
       ? []
       : [debugDrawPlugin(options.rendererDebugDrawHost, options.onDebugDrawReady)]),
     ...(options.input === undefined ? [] : [inputPlugin()]),
+    ...(options.input === undefined || options.pointerSurfaceSize === undefined
+      ? []
+      : [pointerTargetsPlugin(options.pointerSurfaceSize)]),
     ...(options.inputMap === undefined ? [] : [inputMapPlugin(options.inputMap)]),
     ...(options.extensions ?? []),
   ];

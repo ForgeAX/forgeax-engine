@@ -7,8 +7,8 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
-import { RhiError } from '@forgeax/engine-rhi';
 import { Transform } from '@forgeax/engine-scene';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { buildEngineShaderTemplateManifest } from '@forgeax/engine-vite-plugin-shader';
 import { assert, expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';

@@ -26,7 +26,6 @@ import {
   StagedMeshSourceError,
   sourceMaterialProgramDemand,
 } from '@forgeax/engine-render/internal';
-import { textureReadbackLayout } from '@forgeax/engine-rhi';
 import {
   type CaptureFrameOptions,
   createRhiDebugError,
@@ -39,6 +38,7 @@ import {
   type TaskExecutor,
   textureFormatBlock,
 } from '@forgeax/engine-types';
+import { textureReadbackLayout } from '@forgeax/engine-types/internal/rhi';
 import type { EngineStartupPlan } from '../configuration';
 import { ConfigurationRequests, staleConfiguration } from '../configuration-apply';
 import { type RhiCapture, toArtifact, uploadRhiTape } from '../internal/rhi-capture';

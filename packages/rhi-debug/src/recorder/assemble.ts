@@ -9,9 +9,8 @@ import {
 } from '../protocol/codec';
 import { createdHandles, handleAccess, resourceKindForEvent } from '../protocol/event-semantics';
 import type { BootstrapResource, Tape as V7Tape } from '../protocol/types';
-import type { DebugRhiInstance } from '../recorder';
 import type { HandleId, RhiCallEvent } from '../types';
-import type { RecordedFrame } from './core';
+import type { DebugGpuRecorder, RecordedFrame } from './core';
 
 /**
  * A streamable `.rhitape` container. Buffers are borrowed, never copied:
@@ -54,7 +53,7 @@ export function tapeArtifact(
   };
 }
 
-export function assembleTape(recorder: DebugRhiInstance): Result<EncodedTape, RhiDebugError> {
+export function assembleTape(recorder: DebugGpuRecorder): Result<EncodedTape, RhiDebugError> {
   const frame = recorder.readFrame();
   if (frame === undefined) {
     return debugFailure('capture-snapshot-failed', {

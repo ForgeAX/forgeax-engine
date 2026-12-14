@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { cos, sin } from '../../dmath';
 import { interpolate } from '../../nurbs';
+import { sweep } from '../build';
 import { measure } from '../measure';
-import { sweep } from '../sweep';
 import { tessellate } from '../tessellate';
 import type { Shape } from '../types';
 import { validate } from '../validate';

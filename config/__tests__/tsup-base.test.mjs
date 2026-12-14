@@ -41,10 +41,10 @@ test('successful split production removes obsolete chunks without deleting decla
   write(
     pkg,
     'tsup.config.ts',
-    `import { baseTsupConfig } from ${JSON.stringify(baseConfig)};
+    `import { baseTsupConfig, esmChunkCleanup } from ${JSON.stringify(baseConfig)};
 export default [
   { ...baseTsupConfig, entry: ['src/standalone.ts'] },
-  { ...baseTsupConfig, entry: ['src/first.ts', 'src/second.ts'], splitting: true }
+  { ...baseTsupConfig, entry: ['src/first.ts', 'src/second.ts'], splitting: true, plugins: esmChunkCleanup('host') }
 ];
 `,
   );
@@ -59,6 +59,8 @@ export default [
     );
   }
   const preserved = [
+    'host/chunk-12345678.mjs',
+    'host/chunk-12345678.mjs.map',
     'index.d.ts',
     'index.d.ts.map',
     '.tsbuildinfo',

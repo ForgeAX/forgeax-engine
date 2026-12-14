@@ -4,7 +4,7 @@
 // and the sheets are exact to the fit tolerance. Sheets are open, so they are not `finish()`ed:
 // `validate` would report their free boundary as edge-use issues.
 
-import { type LoopEdge, ShapeAssembler } from '../../src/brep/assembler';
+import { type LoopEdge, ShapeAssembler } from '../../src/brep/__tests__/helpers/assembler';
 import { surfacePoint } from '../../src/brep/surfaces';
 import type { Frame, Shape, Surface } from '../../src/brep/types';
 import { cross3, type P2, type P3 } from '../../src/brep/vec';

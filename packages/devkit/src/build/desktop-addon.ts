@@ -11,7 +11,7 @@ export async function desktopAddon(platform: NodeJS.Platform, arch: string) {
   const fileName = desktopRenderAddonFile(platform, arch);
   const root = findEngineWorkspaceRoot();
   if (root !== undefined) {
-    const owner = resolve(root, 'packages/rhi-wgpu-native');
+    const owner = resolve(root, 'packages/native-runtime');
     const addon = resolve(owner, 'native', fileName);
     if (existsSync(addon))
       return { fileName, module: resolve(owner, 'src/index.ts'), read: () => readFile(addon) };
@@ -25,7 +25,7 @@ export async function desktopAddon(platform: NodeJS.Platform, arch: string) {
     );
   return {
     fileName,
-    module: fileURLToPath(import.meta.resolve('@forgeax/engine-rhi-wgpu-native')),
+    module: fileURLToPath(import.meta.resolve('@forgeax/engine-native-runtime')),
     async read() {
       const binary = await readFile(resolve(authoring.root, relative));
       const digest = sha256(binary);

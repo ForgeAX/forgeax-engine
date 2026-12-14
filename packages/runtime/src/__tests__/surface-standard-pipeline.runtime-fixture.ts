@@ -25,7 +25,6 @@ import {
   type SurfaceDynamicInputFrame,
   type SurfaceDynamicInputMemberIdentity,
 } from '@forgeax/engine-render';
-import type { RhiDevice } from '@forgeax/engine-rhi';
 import type { EncodedTape, RecorderAttachment } from '@forgeax/engine-rhi-debug';
 import {
   GlobalTransform,
@@ -41,7 +40,7 @@ import {
   ParticleEffectPlayer,
   VFX_GPU_RUNTIME_RESOURCE_KEY,
 } from '@forgeax/engine-vfx';
-import { createVfxRuntimeHost, type VfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost, type VfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import {
   SURFACE_OPTICAL_BACKGROUND_GUID,
   SURFACE_OPTICAL_BACKGROUND_SOURCE_KEY,
@@ -76,6 +75,7 @@ import {
   type SurfaceMsaaEdgeResolveExpectation,
   surfaceRgbDistance,
 } from './surface-msaa-edge-oracle';
+import type { RhiDevice } from './test-rhi-types.fixture';
 import {
   captureVfxFrame,
   saveVfxFailureFrame,

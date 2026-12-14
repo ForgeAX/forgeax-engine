@@ -154,6 +154,10 @@
       "form": "built-in"
     },
     {
+      "name": "Orbit follow camera rig",
+      "form": "built-in"
+    },
+    {
       "name": "Offscreen RenderTarget",
       "form": "opt-in"
     },
@@ -694,14 +698,6 @@
       "form": "development"
     },
     {
-      "name": "Spec-aligned RHI",
-      "form": "built-in"
-    },
-    {
-      "name": "Opaque GPU handles",
-      "form": "built-in"
-    },
-    {
       "name": "RHI capability model",
       "form": "built-in"
     },
@@ -724,10 +720,6 @@
     {
       "name": "WebGL2 downlevel lane",
       "form": "opt-in"
-    },
-    {
-      "name": "RhiNull",
-      "form": "test-experimental"
     },
     {
       "name": "Native wgpu/Ray Query spike",
@@ -898,6 +890,10 @@
       "form": "built-in"
     },
     {
+      "name": "Timers and tweens",
+      "form": "built-in"
+    },
+    {
       "name": "Deferred commands",
       "form": "built-in"
     },
@@ -948,26 +944,6 @@
     {
       "name": "Static NavMesh and physical character navigation",
       "form": "opt-in"
-    },
-    {
-      "name": "Typed StateToken",
-      "form": "built-in"
-    },
-    {
-      "name": "Deferred state transition",
-      "form": "built-in"
-    },
-    {
-      "name": "State-scoped entities",
-      "form": "built-in"
-    },
-    {
-      "name": "OnEnter/OnExit hooks",
-      "form": "built-in"
-    },
-    {
-      "name": "`inState` condition",
-      "form": "built-in"
     },
     {
       "name": "App Host adapter",
@@ -1110,6 +1086,10 @@
       "form": "opt-in"
     },
     {
+      "name": "2D shape queries and joints",
+      "form": "built-in"
+    },
+    {
       "name": "3D Rapier backend",
       "form": "opt-in"
     },
@@ -1223,6 +1203,10 @@
     },
     {
       "name": "Replica atomic validation",
+      "form": "opt-in"
+    },
+    {
+      "name": "Replica presentation interpolation",
       "form": "opt-in"
     },
     {
@@ -1703,6 +1687,10 @@
     },
     {
       "name": "Tile-cell picking",
+      "form": "built-in"
+    },
+    {
+      "name": "Pointer targets",
       "form": "built-in"
     },
     {

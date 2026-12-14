@@ -1,8 +1,7 @@
 import { expect, it } from 'vitest';
-import { booleanSolids } from '../boolean.ts';
-import { box, cylinder } from '../build.ts';
+import { box, cylinder, IDENTITY_PLACEMENT, transformShape } from '../build.ts';
 import { measure } from '../measure.ts';
-import { IDENTITY_PLACEMENT, transformShape } from '../transform.ts';
+import { booleanSolids } from '../ops.ts';
 import { validate } from '../validate.ts';
 
 function boss(z: number, h: number) {

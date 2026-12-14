@@ -16,6 +16,13 @@ function topologyBucketForMode(mode: ViewportOutputMode): ViewportOutputTopology
     case 'screen-ao':
       return 'surface-with-ao';
     case 'lighting-only':
+    case 'indirect-gi':
+    case 'reflections':
+    case 'screen-probes':
+    case 'radiance-cache':
+    case 'radiance-cache-surface':
+    case 'radiance-cache-atlas':
+    case 'gi-history':
       return 'lighting-only';
     case 'overview':
       return 'overview';

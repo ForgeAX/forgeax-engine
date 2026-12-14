@@ -9,7 +9,7 @@ import {
   rustExtOffsetReport,
   rustExtProjectUv,
   rustExtRevolveSurface,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { type ArrayOptions, computeArrayPlacements } from './array';
 import { cos, sin } from './dmath';
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
@@ -22,7 +22,7 @@ import {
   edgeKey,
   NONE,
 } from './mesh';
-import type { EditMeshSoaViews, EditMeshStore } from './mesh-store';
+import type { EditMeshSoaViews, EditMeshStore } from './mesh-store-rust';
 import {
   createEditMeshStore,
   kernelErrorToModelingError,

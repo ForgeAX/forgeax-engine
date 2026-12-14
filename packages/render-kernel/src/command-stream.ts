@@ -835,8 +835,19 @@ export class FrameRecorder {
     this.cmds[this.wordCursor++] = tex >>> 0;
   }
 
-  /** Rasterize a retained native UI against the color produced so far. */
-  rasterNativeUi(backdrop: TextureOrTempId, output: number): void {
+  /**
+   * Rasterize a retained native UI against the color produced so far, optionally fusing an
+   * unblitted low-res 3D scene `background` as Draw #0 inside the same swapchain RenderPass.
+   */
+  rasterNativeUi(backdrop: TextureOrTempId, output: number, background?: TextureOrTempId): void {
+    if (background !== undefined) {
+      this.ensureWords(4);
+      this.cmds[this.wordCursor++] = cmdHeader(CMD_RASTER_NATIVE_UI, 4);
+      this.cmds[this.wordCursor++] = backdrop >>> 0;
+      this.cmds[this.wordCursor++] = output >>> 0;
+      this.cmds[this.wordCursor++] = background >>> 0;
+      return;
+    }
     this.ensureWords(3);
     this.cmds[this.wordCursor++] = cmdHeader(CMD_RASTER_NATIVE_UI, 3);
     this.cmds[this.wordCursor++] = backdrop >>> 0;

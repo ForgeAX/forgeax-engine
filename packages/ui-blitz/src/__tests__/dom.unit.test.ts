@@ -943,3 +943,23 @@ it('retires activeElement and input ownership immediately when ancestor becomes 
   expect(ui.document.activeElement).toBe(ui.document.body);
   expect(ui.input.ownsInput()).toBe(false);
 });
+
+it('supports W3C DOM Level 2 *AttributeNS methods including SVG xlink:href', async () => {
+  const ui = await create('<div id="s"></div>');
+  const host = required(ui.document.querySelector('#s'));
+  const svg = ui.document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const img = ui.document.createElementNS('http://www.w3.org/2000/svg', 'image');
+  svg.appendChild(img);
+  host.appendChild(svg);
+  img.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', 'data:image/png;base64,AA==');
+  expect(img.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe(true);
+  expect(img.getAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe(
+    'data:image/png;base64,AA==',
+  );
+  expect(img.getAttribute('xlink:href')).toBe('data:image/png;base64,AA==');
+  expect(img.getAttribute('href')).toBe('data:image/png;base64,AA==');
+  img.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+  expect(img.getAttribute('href')).toBeNull();
+  expect(img.getAttribute('xlink:href')).toBeNull();
+  expect(img.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')).toBe(false);
+});

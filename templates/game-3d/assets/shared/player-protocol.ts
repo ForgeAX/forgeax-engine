@@ -1,28 +1,26 @@
+import { defineGameChannel } from '@forgeax/engine/app';
 import type { EntityHandle } from '@forgeax/engine/ecs';
 
-/** Port channels between the player plugin (World) and the guide UI (presentation). */
-export const PLAYER_CONTROL_CHANNEL = 'game-3d/player-controls';
-export const CHECKPOINT_CHANNEL = 'game-3d/checkpoint';
-export const PLAYER_STATE_CHANNEL = 'game-3d/player-state';
-
-/** Engine -> UI snapshot: what the HUD shows about the player. */
+/** World -> UI: what the HUD shows. Posted only when a field changes. */
 export interface PlayerHudState {
   readonly height: number;
   readonly speed: number;
   readonly grounded: boolean;
   readonly running: boolean;
+  /** Checkpoint status line; empty until there is something to report. */
+  readonly checkpoint: string;
 }
 
-/** UI -> engine semantic touch intent. */
-export type PlayerControl =
-  | { readonly kind: 'move'; readonly horizontal: number; readonly vertical: number }
-  | { readonly kind: 'look'; readonly x: number; readonly y: number }
-  | { readonly kind: 'jump' }
-  | { readonly kind: 'transform' }
-  | { readonly kind: 'run'; readonly held: boolean }
-  | { readonly kind: 'reset' };
+/** UI -> World: what the HUD can ask for. */
+export type PlayerHudCommand = { readonly kind: 'save-checkpoint' };
 
-/** One frame of combined keyboard, mouse and touch intent. */
+/** The one channel between the player plugin (World) and the guide UI (presentation). */
+export const PlayerHud = defineGameChannel<PlayerHudState, PlayerHudCommand>('game-3d/hud', {
+  command: (value): value is PlayerHudCommand =>
+    typeof value === 'object' && value !== null && (value as { kind?: unknown }).kind === 'save-checkpoint',
+});
+
+/** One frame of combined keyboard, mouse, gamepad and touch intent. */
 export interface PlayerInput {
   readonly horizontal: number;
   readonly vertical: number;

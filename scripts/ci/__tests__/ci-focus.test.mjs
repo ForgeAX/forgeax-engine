@@ -583,9 +583,8 @@ test('pure CPU unit owners do not cook unused Engine profiles', () => {
   for (const selector of [
     '@forgeax/engine-content',
     'packages/content/src/__tests__/content.test.ts',
-    '@forgeax/engine-naga',
     '@forgeax/engine-shader-compiler',
-    'packages/naga/src/__tests__/compose-import-reachability.unit.test.ts',
+    'packages/shader-compiler/src/__tests__/compose-import-reachability.unit.test.ts',
     'packages/shader-compiler/src/__tests__/frozen.unit.test.ts',
   ]) {
     const plan = focusPlan('unit', selector);

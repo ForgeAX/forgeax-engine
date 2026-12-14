@@ -442,12 +442,19 @@ export async function captureDirectCubeEnvironment(
       copyFlippedHalfFace(px, cubeU16, face * faceU16Stride, size);
       accumulateFaceIrradiance(face, size, px, acc);
     }
-    if (Number.isFinite(sigma) && sigma > 0) {
-      blurCubemapBaseHalfFaces(cubeU16, size, sigma);
+    const useNativePrefilter = host.supportsNativeEnvPrefilter === true;
+    const blurSigma = Number.isFinite(sigma) && sigma > 0 ? sigma : 0;
+    if (blurSigma > 0 && !useNativePrefilter) {
+      blurCubemapBaseHalfFaces(cubeU16, size, blurSigma);
     }
     host.registerCubeRenderTargetFaces(camera.renderTarget, size, rawFaces);
     const cubeBytes = new Uint8Array(cubeU16.buffer, cubeU16.byteOffset, cubeU16.byteLength);
-    host.registerEnvironmentCubemap(camera.renderTarget.texture, size, cubeBytes);
+    host.registerEnvironmentCubemap(
+      camera.renderTarget.texture,
+      size,
+      cubeBytes,
+      useNativePrefilter ? blurSigma : 0,
+    );
     const sInv = acc.skyN > 0 ? 1 / acc.skyN : 0;
     const gInv = acc.gndN > 0 ? 1 / acc.gndN : sInv;
     registerDirectEnvironmentIrradiance(

@@ -68,3 +68,9 @@ export {
 } from './texture/generator.js';
 export type * from './ui-paint.js';
 export { WGSL_NUMERIC_LAYOUT } from './wgsl-numeric-layout.js';
+export type {
+  WorldAsset,
+  WorldAssetCell,
+  WorldAssetLayer,
+  WorldAssetWeight,
+} from './world-contracts.js';

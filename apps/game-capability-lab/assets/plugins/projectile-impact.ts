@@ -1,7 +1,6 @@
 import { defineSystem } from "@forgeax/engine-ecs";
 import { Disabled, FixedUpdate, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { CollidingEntities } from '@forgeax/engine-physics';
-import { inState } from '@forgeax/engine-state';
 import type { BarrierRouteHandle } from './barrier-route';
 import {
   Projectile,
@@ -11,7 +10,7 @@ import {
   type ProjectileAllegiance,
 } from './components/gameplay';
 import type { CounterattackHandle } from './counterattack';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 import { ScoringTarget } from './scoring-target';
 import { Transform } from '@forgeax/engine-scene';
 
@@ -85,7 +84,7 @@ function classifyContact(ctx: ProjectileImpactSystemContext, entity: EntityHandl
 export function installProjectileImpactSystem(ctx: ProjectileImpactSystemContext): void {
   const systemToken1 = defineSystem({
     name: 'game-projectile-impact',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     after: [...ctx.after],
     before: [...ctx.before],
     queries: [],

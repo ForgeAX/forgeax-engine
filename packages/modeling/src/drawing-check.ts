@@ -6,7 +6,7 @@ import {
   rustDrawingPerspectiveIoU,
   rustDrawingSilhouetteIoU,
   rustExtPlaneCutReport,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { maxOf, minOf } from './arrays';
 import { compareLines, outlineDeviation, spanDeviation } from './contour';
 import { atan2, hypot2 } from './dmath';
@@ -41,8 +41,8 @@ import {
 import type { Model } from './model';
 import { curvePoint } from './nurbs';
 import type { Point2 } from './primitives';
-import { SurfaceQuery } from './shrinkwrap';
-import type { FeatureLine } from './surface-quality';
+import { SurfaceQuery } from './shell';
+import type { FeatureLine } from './surface-analysis';
 import {
   fromView,
   ORTHO_VIEWS,

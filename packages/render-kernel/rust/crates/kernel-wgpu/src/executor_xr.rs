@@ -25,6 +25,13 @@ impl WgpuKernelExecutor {
                 "ExternalVulkan".to_owned(),
             ),
         };
+        #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+        let rhi_tape_recorder = Some(
+            forgeax_rhi_tape_recorder::RhiTapeRecorderController::install(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+            ),
+        );
         let scene_4bgl = Self::init_scene_4bgl(adapter.as_ref(), &device, &queue);
         let pipeline_cache = adapter
             .as_ref()
@@ -126,6 +133,10 @@ impl WgpuKernelExecutor {
             compiled_psos_this_frame: 0,
             mobile_post_trim_sync_frames: 0,
             frame_batch: FrameBatchState::default(),
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            rhi_tape_recorder,
+            #[cfg(all(feature = "rhi-debug", not(target_arch = "wasm32")))]
+            rhi_capture_scope_depth: 0,
         })
     }
 

@@ -13,9 +13,9 @@ export default defineConfig({
   external: [
     '@forgeax/engine-native-runtime',
     '@forgeax/engine-native-runtime/cabi',
+    '@forgeax/engine-rhi-debug',
     '@forgeax/engine-types',
-    '@forgeax/engine-rhi',
-    '@forgeax/engine-wgpu-wasm',
+    '@forgeax/engine-render-wasm',
     '@forgeax/engine-render-kernel/kernel-module-runtime',
     '@webgpu/types',
     'node:fs',

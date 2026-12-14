@@ -168,9 +168,13 @@ attachment-view mip size and format, draw/dispatch/drawIndirect counts, pipeline
 one-line-per-pass `summary.passLines`. `--label <regex>` adds `summary.resources[]`,
 the textures, buffers and views whose own or viewed-texture label matches. The summary
 and `rhi inspect` with the default `pipeline`/`bindings` fields read the tape only;
-`pixels`, `outputs`, `rhi read` and `rhi timing` need a replay device. Install the
-[optional upstream Dawn provider](../dawn-node/README.md) in the game to use
-these commands on an installed Engine.
+`pixels`, `outputs`, `rhi read` and `rhi timing` need a replay device. Install the optional upstream Dawn prebuild
+(`pnpm add -D --save-exact upstream-webgpu@npm:webgpu@0.6.2`) in the game to
+use these replay commands on an installed Engine; tapes that build hardware Ray
+Query acceleration structures (`BLAS` / `TLAS`) automatically route through
+`openNativeRhiReplaySession` (`@forgeax/engine-render-kernel/native`, backed by
+`forgeax-rhi-tape-replayer` when `@forgeax/engine-native-runtime` is built, or
+explicitly via `FORGEAX_RHI_REPLAY_PROVIDER=native`).
 `summarizePasses`, `summarizeResources` and `passLine` are the library forms.
 
 > [!WARNING]
@@ -233,6 +237,12 @@ a second container-sized copy:
   verifies the whole container and publishes it atomically. Transient 5xx
   answers are retried per chunk; failures report `stage: 'status' | 'chunk' |
   'commit'` with the server code.
+- `vitePluginRhiDebug` and `createRawTapeProvider` from
+  `@forgeax/engine-rhi-debug/vite` (Node-only Vite serve transport, symmetric
+  with `./browser`) mount `/__forgeax-debug/tape` (`POST` raw body plus
+  `/chunks` + `/commit` resumable windows), validate either a v7 `.rhitape`
+  container or an `FXKJ` WebGL2 kernel call journal on disk with full-file
+  SHA-256 verification, and atomically publish `<root>/.forgeax-debug/<runId>/frame.rhitape`.
 - `decodeTapeContainerIndex(prefix, byteLength)` validates the index without
   touching payloads, so a server or tool can verify blob ranges and digests
   while streaming a file.
@@ -417,9 +427,8 @@ discard an explicit bound size or dynamic offset.
 
 Replay retains immutable objects (pipelines, shaders, layouts, samplers, and
 resources no recorded event writes) across resets, so repeated reads on one
-session re-create only mutable state. Measured costs live in
-[`artifacts/replay-perf.json`](artifacts/replay-perf.json)
-(`node scripts/measure-replay.mjs`).
+session re-create only mutable state. Measure the costs with
+[`scripts/measure-replay.mjs`](scripts/measure-replay.mjs).
 
 ### Images, atlases and HDR texels
 
@@ -619,18 +628,33 @@ compute, missing stage, incomplete facts, no WebGPU, or capability mismatch.
 All error panels retain `.code`, `.detail`, `.expected`, and `.hint`, and never
 classify failures with `startsWith`, regex, or free-form message parsing.
 
-## Host and package boundaries
+## Host, capture path, and package boundaries
 
-| Boundary | Allowed responsibility |
+`wgpu` is the engine's sole RHI definition. `@forgeax/engine-rhi-debug` converges active capture paths into one v7 `.rhitape` contract:
+
+| Execution path | Capture mechanism & boundary |
 |:--|:--|
-| RHI debug core | Pure tape protocol, recorder, index, model, replay, and readback contracts. |
-| Browser host | DOM file input, WebGPU backend creation, and one `.rhitape` download/upload. |
-| Node host / DevKit | File reads and writes, operation discovery, and fresh backend provisioning. |
-| Dawn host | Native backend construction and pixel evidence. |
-| Viewer | Read-only model and local no-WebGPU structural fallback. |
+| Browser / Worker WebGPU & Node Dawn (`upstream-webgpu`) | `render-wasm` invokes `gpuDeviceObserver.deviceCreated(device)` before creating GPU resources; `attachGpuDeviceRecorder` intercepts `GPUDevice` / `GPUQueue` / `GPUCanvasContext` and emits v7 `.rhitape`. |
+| Native Rust (`NativeRenderKernel.captureRhiFrame` / Node-API & V8 Player / HWRT) | `forgeax-rhi-tape-recorder` (`wgpu::Device::set_trace`) captures direct Rust `kernel-wgpu` frames—including hardware Ray Query (`BLAS` / `TLAS` creation, `buildAccelerationStructures`, TLAS bind groups, and `destroy`)—into v7 `.rhitape` via the deadlock-free two-phase C-ABI (`kernel_arm_rhi_capture` / `kernel_take_rhi_capture`). Replayed through `forgeax rhi` (`rhi.summary`, `rhi.inspect`, `rhi.read`, `rhi.timing`) via `openNativeRhiReplaySession` (`@forgeax/engine-render-kernel/native` / `forgeax-rhi-tape-replayer`). |
+| WebGL2 (host also has WebGPU) | Headless WebGPU Twin mirrors the primary WebGL2 kernel's state and commands (disabled on Android) and records the twin's `GPUDevice` directly into v7 `.rhitape`. Covers pass orchestration, bindings, and WGSL logic (not driver-specific GL/Naga-to-GLSL quirks). |
+| WebGL2 (host has no WebGPU) | `createKernelJournalRecorder` captures a bounded `FXKJ` kernel call journal (64 MiB default budget), uploaded through `uploadTape` to `@forgeax/engine-rhi-debug/vite`; `forgeax rhi` re-executes the journal on Node Dawn (`upstream-webgpu`) to produce the final frame's v7 `.rhitape`. |
 
-The core stays free of DOM, Node filesystem APIs, PNG packages, and Viewer
-state. The Vite plugin is a serve-only transport for one raw tape artifact.
+| Subpath / Boundary | Allowed responsibility |
+|:--|:--|
+| `@forgeax/engine-rhi-debug` (root) | Cross-platform v7 tape protocol, `attachGpuDeviceRecorder`, `createKernelJournalRecorder`, index, `FrameModel`, replay, and readback contracts. |
+| `@forgeax/engine-rhi-debug/browser` | Resumable chunked browser upload (`uploadTape`) to the dev transport endpoint. |
+| `@forgeax/engine-rhi-debug/vite` | Node-only Vite serve plugin (`vitePluginRhiDebug`, `createRawTapeProvider`) validating and atomically persisting v7 `.rhitape` and `FXKJ` kernel journal uploads. |
+| Node host / DevKit | File reads/writes, `FXKJ` journal re-execution on `upstream-webgpu`, operation discovery, and fresh backend provisioning (`upstream-webgpu` Dawn or `openNativeRhiReplaySession` via `@forgeax/engine-render-kernel/native`). |
+| Viewer | Read-only `FrameModel` inspection and local no-WebGPU structural fallback. |
+
+### Native Rust `.rhitape` v7 capture (`NativeRenderKernel.captureRhiFrame`)
+
+- **Entrypoint & options** (`packages/render-kernel/src/desktop/core.ts`): `NativeRenderKernel.captureRhiFrame(options)` arms capture on the dedicated Rust `wgpu` render thread and resolves once the target frame(s) complete submission. Omit `outputPath` to receive `{ kind: 'bytes', digest, bytes }`, or pass `{ outputPath }` to stream `{ kind: 'rhi-tape', digest, path, bytes }` atomically from the native worker without copying raw tape bytes into JS. `maxResourceBytes` (default 64 MiB) and `byteBudget` (default 256 MiB) bound pre-capture resource snapshots; oversized live resources are listed in `unseededResources` (`omitted: true`) and start replay at zero.
+- **Two-phase C-ABI**: Shared across Node-API (`@forgeax/engine-render-kernel/native`) and standalone V8 Host (`@forgeax/engine-render-kernel/native-cabi`) via `kernel_arm_rhi_capture` and `kernel_take_rhi_capture` (`forgeax_kernel_arm_rhi_capture` / `forgeax_kernel_take_rhi_capture`), avoiding render-thread/JS deadlocks.
+- **Feature gating & zero WASM/release overhead**: `forgeax-rhi-tape-recorder` is gated with `#![cfg(not(target_arch = "wasm32"))]` (`+0` WASM bytes). `forgeax-render-kernel-wgpu/rhi-debug` (`dep:forgeax-rhi-tape-recorder` + `wgpu/trace`) is enabled in `forgeax-native-runtime`'s `default` dev/desktop feature set and omitted from `c-abi-only` static release builds for zero release overhead.
+- **Compiled verification**: Exercised end-to-end (including HWRT `BLAS`/`TLAS` capture and `forgeax rhi` `rhi.summary` / `rhi.inspect` / `rhi.read` / `rhi.timing` operations) in `packages/render-kernel/src/__tests__/native-rhi-capture.unit.test.ts` and `packages/devkit/src/__tests__/rhi-debug-native-capture.integration.test.ts`.
+
+The core root and `./browser` entries stay free of Node filesystem APIs, Vite, PNG packages, and Viewer state.
 
 ## Validation
 
@@ -707,12 +731,15 @@ decodes any row range without restating the binding offset. Rows past that windo
 `MAP_WRITE`) staging buffer cannot be a copy source, so reading one returns
 `readback-unsupported`; read the buffer it was copied from.
 
-`rhi.inspect` / `rhi.read` replay on Dawn by default. Dawn has no acceleration
-structures, so a tape that builds them returns `replay-backend-unavailable`
-(`detail.stage: 'provider'`) naming the native route: rerun with
-`FORGEAX_WEBGPU_NODE=wgpu-native` from an Engine contributor checkout where
-`@forgeax/engine-rhi-wgpu-native` is built, and replay uses its native wgpu device. Use `rhi.summary` / binding inspection to select
-the resource and work, then pass `--buffer '{...}'`. The same v7 tape remains the
+`rhi.inspect` / `rhi.read` / `rhi.timing` replay non-ray-tracing tapes on Dawn by
+default and automatically dispatch tapes that build hardware Ray Query acceleration
+structures (`BLAS` / `TLAS`)—or runs with `FORGEAX_RHI_REPLAY_PROVIDER=native`—through
+`openNativeRhiReplaySession` (`@forgeax/engine-render-kernel/native`, backed by
+`forgeax-rhi-tape-replayer` over `@forgeax/engine-native-runtime`; returning
+`replay-backend-unavailable` with `detail.stage: 'provider'` when the native runtime
+addon or a Ray-Query-capable native adapter is unavailable). Use `rhi.summary` /
+binding inspection to select the resource and work, then pass `--buffer '{...}'`.
+The same v7 tape remains the
 only capture artifact. See [ray-query verification](../../scripts/raytracing/README.md).
 
 ### Acceleration structures
@@ -842,22 +869,5 @@ Subview offsets, remaining ranges and explicit zero retain their meaning. Copy
 shorthand records the actual source size from the existing descriptor table,
 then forwards the explicit size. No additional resource registry is introduced.
 The owning buffer compatibility regression checks the recorded blob and event
-against the forwarded upload. See [CI compatibility](../../scripts/ci/README.md#pinned-webgpu-compatibility).
+against the forwarded upload. See [CI compatibility](../../scripts/ci/README.md#secondary-workflows).
 
-## Null adapter
-
-`@forgeax/engine-rhi-debug/null-adapter` is a headless `RhiDevice` with no GPU or DOM
-dependency, for structural tests of recording, replay and other device-taking code. Every
-`create*` mints a legal handle and a ledger entry, every `destroy*` fails on a double
-destroy, `submit` succeeds, and nothing is rasterised: it can assert command structure
-(draw counts, pass order, create/destroy pairing), never pixels or timing.
-
-```ts
-import { rhi } from '@forgeax/engine-rhi-debug/null-adapter';
-
-const adapter = (await rhi.requestAdapter()).unwrap();
-const device = (await adapter.requestDevice()).unwrap();
-```
-
-No renderer imports it. Ray query is absent by default; `new RhiNullAdapter({ rayQuery: limits })`
-admits it structurally.

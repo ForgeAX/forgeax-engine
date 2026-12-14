@@ -6,7 +6,7 @@ import {
   type EngineWorkspaceProvider,
   type EngineWorkspaceRuntime,
   snapshotEngineWorkspace,
-} from '@forgeax/engine-app';
+} from '@forgeax/engine-app/workspace';
 import type { Context } from '@forgeax/engine-plugin';
 import type { ToolApi, ToolExecutionContext } from '@forgeax/engine-tool-runtime';
 import type { createWorkspaceSelection } from './backend-lifetime.js';

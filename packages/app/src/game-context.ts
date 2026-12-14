@@ -6,7 +6,7 @@ import type { FileStore } from '@forgeax/engine-platform';
 // owns all non-ECS teardown through Fiber effects.
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
-import type { WebAudioEngine } from '@forgeax/engine-audio-webaudio';
+import type { WebAudioEngine } from '@forgeax/engine-audio/webaudio';
 import type { EntityHandle } from '@forgeax/engine-ecs';
 import type { Plugin } from '@forgeax/engine-plugin';
 import type { Renderer } from '@forgeax/engine-render';
@@ -145,6 +145,12 @@ export interface GameHost {
    * that only runs top-down games).
    */
   readonly setPointerLockAllowed?: (allowed: boolean) => void;
+  /**
+   * On-screen control writer of this presentation realm. UI code holds sticks and
+   * buttons here; the game reads them as input actions in whichever realm runs it.
+   * Absent in source-only realms and on hosts without a virtual-control input layer.
+   */
+  readonly virtualControls?: import('@forgeax/engine-input').VirtualControls;
   /**
    * Optional presentation fullscreen control (present on native desktop hosts).
    * Toggles borderless fullscreen on the active monitor and reports the current state.

@@ -888,14 +888,14 @@ describe('ShaderError 5 top-level surface fields (MVP-2.3)', () => {
   it('initFailed shape: lineNum / linePos are undefined (cold start path has no source location)', () => {
     const e = initFailed({
       message: 'wasm-pack init() rejected',
-      hint: 'rerun bash packages/wgpu-wasm/build.sh',
+      hint: 'rerun bash packages/render-wasm/build.sh',
       reason: 'fetch failed',
     });
     expect(e.code).toBe('compiler-init-failed');
     expect(e.lineNum).toBeUndefined();
     expect(e.linePos).toBeUndefined();
     expect(e.message).toBe('wasm-pack init() rejected');
-    expect(e.hint).toBe('rerun bash packages/wgpu-wasm/build.sh');
+    expect(e.hint).toBe('rerun bash packages/render-wasm/build.sh');
     if (e.detail?.code === 'compiler-init-failed') {
       expect(e.detail.reason).toBe('fetch failed');
     } else {

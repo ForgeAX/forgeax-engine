@@ -3,7 +3,7 @@
 // The exact stage is injected (`options.exact`), so this module never reaches the B-rep bundle.
 import type { MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { err, ok, type Result } from '@forgeax/engine-types';
-import { rustUvMeasureMesh } from '@forgeax/modeling-kernel';
+import { rustUvMeasureMesh } from '@forgeax/modeling-kernel/poly';
 import { minOf, pushAll } from './arrays';
 import {
   ASSET_OUTPUT_PROFILES,
@@ -29,9 +29,8 @@ import { type ExactStage, type Model, model } from './model';
 import type { Issue } from './report';
 import { sel } from './selectors';
 import { encodeSrgb } from './texture';
-import { defaultProtectMip, paddingTexels } from './uv';
+import { checkSize, defaultProtectMip, faceOwners, paddingTexels, texture } from './uv';
 import { uvOverlapPairs } from './uv-overlap';
-import { checkSize, faceOwners, texture } from './uv-textures';
 
 export type DeliveryErrorCode =
   | 'delivery-invalid-argument'

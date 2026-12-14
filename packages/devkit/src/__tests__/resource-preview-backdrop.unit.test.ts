@@ -114,6 +114,7 @@ async function assemble(
   };
   const modules = new Map<string, object>([
     ['app', appPreview],
+    ['app/workspace', appPreview],
     ['ecs', { Update: 'Update', defineSystem: (def: unknown) => def }],
     [
       'geometry',
@@ -129,7 +130,7 @@ async function assemble(
     ],
     ['render', render],
     [
-      'graphics-extras',
+      'assets-runtime',
       {
         VIDEO_SOURCE_PROVIDER_KEY: 'VideoSourceProvider',
         installDomVideoSourceProvider,
@@ -137,7 +138,7 @@ async function assemble(
     ],
     ['scene', { Transform: 'Transform' }],
     ['vfx', {}],
-    ['preview', {}],
+    ['app/texture-view', await import('@forgeax/engine-app/texture-view')],
   ]);
   const dependencies = {
     canvas: {},
@@ -153,7 +154,7 @@ async function assemble(
     },
   };
   const source = resourcePresentationSource.replaceAll(
-    /\bimport\('@forgeax\/engine\/([a-z-]+)'\)/g,
+    /\bimport\('@forgeax\/engine\/([a-z-]+(?:\/[a-z-]+)*)'\)/g,
     "importEngineModule('$1')",
   );
   const prepare = new Function(

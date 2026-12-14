@@ -1,5 +1,6 @@
 import { World } from '@forgeax/engine-ecs';
 import { createPlaneGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { halfFloat } from '@forgeax/engine-math';
 import {
   Camera,
@@ -9,18 +10,17 @@ import {
   MeshRenderer,
 } from '@forgeax/engine-render';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   replayDeviceRequest,
   summarizePasses,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import { expect, it } from 'vitest';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { createBarrelRendererFixture } from './barrel-distortion-gpu-fixture';
 import { completedReadyFrame } from './helpers/completed-ready-frame';
 import { testAssets } from './helpers/runtime-assets';

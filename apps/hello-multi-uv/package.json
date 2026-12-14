@@ -20,7 +20,9 @@
   "forgeax": {
     "smokeInvocation": "pnpm --filter @forgeax/hello-multi-uv smoke",
     "rhiDebug": {
-      "riskFamilies": ["programmable-pipelines"]
+      "riskFamilies": [
+        "programmable-pipelines"
+      ]
     },
     "metrics": {
       "bundle-size": {
@@ -59,10 +61,9 @@
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "vite": "8.3.5",
-    "@forgeax/engine-dawn-node": "workspace:*",
     "@webgpu/types": "^0.1.74",
-    "playwright": "^1.50.0"
+    "playwright": "^1.50.0",
+    "upstream-webgpu": "npm:webgpu@0.6.2"
   }
 }

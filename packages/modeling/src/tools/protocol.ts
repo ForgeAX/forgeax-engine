@@ -3,12 +3,10 @@ import type { MaterialAsset, MeshAsset, TextureAsset } from '@forgeax/engine-typ
 import type { SourceSite } from '../capture';
 import type { OverlayKind } from '../diagnostics';
 import type { Contour, ExplodedPart, ExplodeOptions, ResolvedDrawing } from '../drawing';
+import type { CoverageReference, ValidateOptions, WatertightOptions } from '../model-validation';
 import type { RepairReport } from '../ops';
-import type { FeatureLine, NamedSurface } from '../surface-quality';
+import type { FeatureLine, NamedSurface } from '../surface-analysis';
 import type { FacePick, SelectorSynthesis } from '../synthesize';
-import type { ValidateOptions } from '../validate';
-import type { WatertightOptions } from '../watertight';
-import type { CoverageReference } from '../watertight-coverage';
 
 /** A section view: cut at the plane, keep the side opposite `normal`, cap and hatch the cut. */
 export interface SectionRequest {

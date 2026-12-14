@@ -292,7 +292,6 @@ picking, so cast interaction rays from the mono Camera. Contract:
 | Replace pass topology | RenderPipeline.build |
 | Feature writes scene color/depth | createRenderFeatureTarget + staging.addGraphicsPass |
 | Compute produces vertex/index/indirect buffers for raster | staging.addComputePass + staging.addGraphicsPass, sharing prepared GPU buffer refs |
-| RHI backend / capability | `forgeax-engine-rhi` |
 | Frame capture/replay | forgeax-engine-rhi-debug |
 
 Pending readback tickets retain their requested format, mip extent, layer and device

@@ -9,8 +9,8 @@ vi.mock('vite', async (original) => ({
   ...(await original<typeof import('vite')>()),
   build: control.build,
 }));
-vi.mock('@forgeax/engine-host/backend', async (original) => {
-  const actual = await original<typeof import('@forgeax/engine-host/backend')>();
+vi.mock('@forgeax/engine-devkit/host/backend', async (original) => {
+  const actual = await original<typeof import('@forgeax/engine-devkit/host/backend')>();
   return {
     ...actual,
     createBackendHost: control.host.mockImplementation(

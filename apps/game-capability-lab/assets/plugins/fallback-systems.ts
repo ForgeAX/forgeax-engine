@@ -1,12 +1,10 @@
 import { defineSystem } from "@forgeax/engine-ecs";
-import { Time, Update, type EntityHandle, type World } from '@forgeax/engine-ecs';
-import { inState } from '@forgeax/engine-state';
+import { Update, type EntityHandle, type World } from '@forgeax/engine-ecs';
 import { Transform } from '@forgeax/engine-scene';
 import { GameplayInput, PlayerMotion } from './components/gameplay';
-import { GameState } from './gameplay-state';
+import { isPlaying } from './gameplay-state';
 import { ORBIT_INITIAL_PITCH, ORBIT_INITIAL_YAW, ORBIT_RADIUS, orbitPose } from './camera-orbit';
 import type { VideoTexturePanel } from './video-texture-panel';
-import type { WorldScoreTextHandle } from './world-score-text';
 
 type FallbackSystemsArgs = {
   readonly world: World;
@@ -15,7 +13,6 @@ type FallbackSystemsArgs = {
   readonly initX: number;
   readonly initZ: number;
   readonly getMode: () => 'topdown' | 'orbit' | 'fps' | 'pan';
-  readonly worldScoreText: WorldScoreTextHandle | undefined;
   readonly videoTexturePanel: VideoTexturePanel | undefined;
 };
 
@@ -24,7 +21,7 @@ export function installFallbackSystems(args: FallbackSystemsArgs): void {
   if (args.player !== undefined) return;
   const systemToken1 = defineSystem({
     name: 'game-camera-fallback',
-    runIf: inState(GameState, 'Play'),
+    runIf: isPlaying,
     queries: [],
     fn: () => {
       if (args.getMode() !== 'orbit') return;
@@ -39,12 +36,11 @@ export function installFallbackSystems(args: FallbackSystemsArgs): void {
   });
 args.world.addSystem(Update, systemToken1).unwrap();
   const systemToken2 = defineSystem({
-    name: 'game-world-score-text-fallback',
-    runIf: inState(GameState, 'Play'),
+    name: 'game-video-panel-fallback',
+    runIf: isPlaying,
     queries: [],
     after: [systemToken1],
     fn: () => {
-      args.worldScoreText?.step(args.world.getResource(Time).delta, args.camera);
       args.videoTexturePanel?.step(args.camera);
     },
   });

@@ -1,0 +1,72 @@
+import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { createWorldContext, World } from '@forgeax/engine-ecs';
+import { scenePlugin, Timer, Transform, Tween } from '@forgeax/engine-scene';
+import { describe, expect, it } from 'vitest';
+import { samplerContribution } from '../assets/asset-decoders';
+import { GlyphText } from '../components/glyph-text';
+import { renderComponentsPlugin } from '../plugin';
+
+describe('GlyphText in the render vocabulary', () => {
+  it('is leased by name with the render component plugin', async () => {
+    const world = new World();
+    const context = await createWorldContext(world, [renderComponentsPlugin()]);
+    expect(world.components.resolve('GlyphText')).toBe(GlyphText);
+    await context.fiber.dispose();
+    expect(world.components.resolve('GlyphText')).toBeUndefined();
+  });
+
+  // A label that fades is the reason the name must resolve: Tween names its component.
+  it('lets a Tween fade a label by naming GlyphText.color', async () => {
+    const assets = new AssetRegistry();
+    assets.installDecoder(samplerContribution.kind, samplerContribution.decoder);
+    const world = new World({ assets, time: { maxDeltaSeconds: 10 } });
+    await createWorldContext(world, [renderComponentsPlugin(), scenePlugin()]);
+    const atlas = assets
+      .create({
+        kind: 'texture',
+        format: 'rgba8unorm',
+        colorSpace: 'linear',
+        shape: { viewDimension: '2d', extent: { width: 1, height: 1 } },
+        mips: { kind: 'none' },
+        data: new Uint8Array([255, 255, 255, 255]),
+      })
+      .unwrap();
+    const font = assets
+      .create({
+        kind: 'font',
+        atlas,
+        sampler: assets.create({ kind: 'sampler' }).unwrap(),
+        glyphs: {},
+        common: {
+          lineHeight: 1,
+          base: 0,
+          distanceRange: 1,
+          pxRange: 1,
+          atlasWidth: 1,
+          atlasHeight: 1,
+        },
+      })
+      .unwrap();
+    const label = world
+      .spawn(
+        { component: Transform, data: {} },
+        { component: GlyphText, data: { fontHandle: font, text: '+50', color: [1, 0.5, 0, 1] } },
+        { component: Timer, data: { seconds: 1 } },
+        {
+          component: Tween,
+          data: {
+            component: 'GlyphText',
+            field: 'color',
+            from: [1, 0.5, 0, 1],
+            to: [1, 0.5, 0, 0],
+          },
+        },
+      )
+      .unwrap();
+    world.update(0.25).unwrap();
+    expect([...world.get(label, GlyphText).unwrap().color]).toEqual([1, 0.5, 0, 0.75]);
+    world.update(1).unwrap();
+    expect(world.get(label, GlyphText).unwrap().color[3]).toBe(0);
+    expect(world.get(label, GlyphText).unwrap().text).toBe('+50');
+  });
+});

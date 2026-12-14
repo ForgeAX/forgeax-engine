@@ -6,9 +6,9 @@ import {
   replayDeviceRequest,
   summarizeFrame,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 
 const CLUSTER_LIGHT_VIEW_SLOT = 30;
 

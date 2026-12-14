@@ -221,7 +221,7 @@ export function partitionFallbackTransparentOitDraws(
     premultipliedAlpha: d.premultipliedAlpha,
     depthWrite: d.depthWrite,
     transmission: d.transmission,
-    decal: d.decal,
+    decal: d.decal === true || d.customSurface !== undefined,
     alphaToCoverage: d.alphaToCoverage,
     skinned: d.skinned,
     supportsSkinnedOit: true,

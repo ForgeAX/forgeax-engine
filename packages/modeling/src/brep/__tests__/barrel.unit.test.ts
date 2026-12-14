@@ -14,7 +14,7 @@ import {
   tessellate,
   transformShape,
   tub,
-} from '../index';
+} from '..';
 
 describe('brep barrel', () => {
   it('exposes the public boolean entry', () => {

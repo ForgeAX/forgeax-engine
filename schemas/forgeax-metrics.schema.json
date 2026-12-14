@@ -94,7 +94,7 @@
         "expected": {
           "type": "integer",
           "minimum": 0,
-          "description": "Optional hand-pinned expected byte size of the compressed artifact (locked anchor referenced from AGENTS.md, e.g. wgpu-wasm 1.17 MB gzip). Independent of baseline.threshold which drives the runner's status check; expected is human/AI-grep documentation only."
+          "description": "Optional hand-pinned expected byte size of the compressed artifact (locked anchor referenced from AGENTS.md, e.g. render-wasm 1.17 MB gzip). Independent of baseline.threshold which drives the runner's status check; expected is human/AI-grep documentation only."
         }
       },
       "if": { "properties": { "enabled": { "const": true } }, "required": ["enabled"] },

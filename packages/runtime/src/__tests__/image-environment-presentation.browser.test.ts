@@ -17,7 +17,7 @@ import {
 } from '@forgeax/engine-render';
 import { registerPropagateTransforms, Transform } from '@forgeax/engine-scene';
 import type { EquirectAsset } from '@forgeax/engine-types';
-import { createVfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import { createVfxRuntimeHost } from '@forgeax/engine-vfx/render';
 import { expect, it } from 'vitest';
 import { page } from 'vitest/browser';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };

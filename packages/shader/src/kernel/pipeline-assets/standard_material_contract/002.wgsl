@@ -1,0 +1,1 @@
+Missing required vertex attribute @location(__FX_TPL_0__) for __FX_TPL_1__

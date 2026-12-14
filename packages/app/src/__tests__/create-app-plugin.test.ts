@@ -34,7 +34,6 @@ import physics3d from '@forgeax/engine-physics-rapier3d';
 import type { Context, Plugin } from '@forgeax/engine-plugin';
 import type { Renderer } from '@forgeax/engine-render';
 import { scenePlugin } from '@forgeax/engine-scene';
-import { statePlugin } from '@forgeax/engine-state';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { createAppFromAssemble as createApp } from '../app-assembly';
 import { inputPlugin } from '../input-plugin';
@@ -76,7 +75,7 @@ beforeAll(async () => {
 });
 
 describe('createApp plugin runner -- default set (AC-03)', () => {
-  it('the canvas default set is transform/animation/state/input', async () => {
+  it('the canvas default set is transform/animation/input', async () => {
     // The canvas form's default set, run directly against a World (no renderer
     // needed). INPUT_BACKEND_KEY is pre-inserted so inputPlugin registers its
     // scan system (mirrors createApp's app-layer input attach).
@@ -85,7 +84,6 @@ describe('createApp plugin runner -- default set (AC-03)', () => {
       inputBackendPlugin({ sample: () => ({}) } as never),
       scenePlugin(),
       animationPlugin(),
-      statePlugin(),
       inputPlugin(),
     ];
     const ctx = await createWorldContext(world, defaultSet);
@@ -94,7 +92,6 @@ describe('createApp plugin runner -- default set (AC-03)', () => {
       'input-backend',
       'scene',
       'animation',
-      'state',
       'input',
     ]);
 
@@ -102,7 +99,6 @@ describe('createApp plugin runner -- default set (AC-03)', () => {
     const names = systemNames(world);
     expect(names).toContain('propagateTransforms');
     expect(names).toContain('advanceAnimationPlayer');
-    expect(names).toContain('transitionStates');
     expect(names).toContain('input-frame-start-scan');
     expect(world.hasResource(INPUT_SNAPSHOT_RESOURCE_KEY)).toBe(true);
 
@@ -110,7 +106,6 @@ describe('createApp plugin runner -- default set (AC-03)', () => {
     const disposedNames = systemNames(world);
     expect(disposedNames).not.toContain('propagateTransforms');
     expect(disposedNames).not.toContain('advanceAnimationPlayer');
-    expect(disposedNames).not.toContain('transitionStates');
     expect(disposedNames).not.toContain('input-frame-start-scan');
     expect(world.hasResource(INPUT_SNAPSHOT_RESOURCE_KEY)).toBe(false);
   });

@@ -15,8 +15,8 @@ import { testPlatform } from './platform-fixture';
 
 import { World } from '@forgeax/engine-ecs';
 import type { Renderer } from '@forgeax/engine-render';
-import type { RhiError } from '@forgeax/engine-rhi/errors';
 import { ok } from '@forgeax/engine-types';
+import type { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { describe, expect, it, vi } from 'vitest';
 import { RendererContractFailureError } from '../../../render/src/errors/render';
 
@@ -258,7 +258,7 @@ import {
   audioBackendPlugin,
   audioPlugin,
 } from '@forgeax/engine-audio';
-import { createWebAudioBackend, WebAudioEngine } from '@forgeax/engine-audio-webaudio';
+import { createWebAudioBackend, WebAudioEngine } from '@forgeax/engine-audio/webaudio';
 
 function createTestBufferForApp(duration = 1, sampleRate = 48000): AudioBuffer {
   return {

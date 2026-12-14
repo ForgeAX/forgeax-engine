@@ -6,13 +6,13 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { buildNativeWgpu } from '../../../packages/wgpu-wasm/scripts/native-build.mjs';
+import { buildNativeWgpu } from '../../../packages/render-wasm/scripts/native-build.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const execute = promisify(execFile);
 
 test('the kernel module loader requires Host admission on native and adopts the Host namespace', async (t) => {
-  const directory = await mkdtemp(join(root, 'packages/wgpu-wasm/.native-loader-test-'));
+  const directory = await mkdtemp(join(root, 'packages/render-wasm/.native-loader-test-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const output = join(directory, 'output');
   await buildNativeWgpu({ out: output });
@@ -46,12 +46,14 @@ test('a native bundle of the kernel package excludes the packaged wgpu loader an
   assert.ok(inputs.some((path) => path.endsWith('/dist/kernel-module-native.mjs')));
   assert.ok(
     !inputs.some(
-      (path) => path.includes('/wgpu-wasm/') || path.endsWith('/kernel-module-packaged.mjs'),
+      (path) => path.includes('/render-wasm/') || path.endsWith('/kernel-module-packaged.mjs'),
     ),
   );
-  assert.doesNotMatch(native.outputFiles[0].text, /wgpu_wasm_bg\.wasm|wgpu_wasm\.js/);
+  assert.doesNotMatch(native.outputFiles[0].text, /render_wasm_bg\.wasm|render_wasm\.js/);
   const browser = await build(options);
   assert.ok(
-    Object.keys(browser.metafile.inputs).some((path) => path.endsWith('/wgpu-wasm/dist/index.mjs')),
+    Object.keys(browser.metafile.inputs).some((path) =>
+      path.endsWith('/render-wasm/dist/index.mjs'),
+    ),
   );
 });

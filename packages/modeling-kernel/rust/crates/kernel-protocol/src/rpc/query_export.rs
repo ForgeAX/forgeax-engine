@@ -6,14 +6,19 @@ use crate::wire::BinReader;
 use crate::ProtocolRuntime;
 use forgeax_modeling_kernel::error::{KernelError, KernelErrorCode};
 use forgeax_modeling_kernel::mesh::CornerChannelKind;
+#[cfg(feature = "rpc-mesh")]
+use forgeax_modeling_kernel::query::export_mesh::export_mesh_from_json;
 use forgeax_modeling_kernel::query::export_mesh::{
-    edge_kinds_from_json, encode_export_error_json, encode_export_packet, export_mesh_from_json,
+    edge_kinds_from_json, encode_export_error_json, encode_export_packet,
     export_mesh_with_surface_from_json,
 };
 use forgeax_modeling_kernel::query::quality_report::mesh_quality_report_json;
+#[cfg(feature = "rpc-mesh")]
+use forgeax_modeling_kernel::query::validate_core::face_thickness_exact;
 use forgeax_modeling_kernel::query::validate_core::{
-    face_thickness_exact, uv_overlap_pairs_exact, validate_mesh_core_json,
+    uv_overlap_pairs_exact, validate_mesh_core_json,
 };
+#[cfg(feature = "rpc-mesh")]
 use forgeax_modeling_kernel::query::visibility::{audit_visibility_json, seam_visibility_json};
 use forgeax_modeling_kernel::uv::fxem::{
     decode_fxem_with_names, encode_fxem_with_names_json, FxemNames,
@@ -155,6 +160,7 @@ pub fn dispatch(
                 Err(msg) => Ok(pack_rpc_reply(1, msg.into_bytes())),
             }
         }
+        #[cfg(feature = "rpc-mesh")]
         "audit_visibility" => {
             let mut r = BinReader::new(payload);
             let handle = r.read_u64()?;
@@ -171,6 +177,7 @@ pub fn dispatch(
                 Err(err_json) => Ok(pack_rpc_reply(1, err_json.into_bytes())),
             }
         }
+        #[cfg(feature = "rpc-mesh")]
         "seam_visibility" => {
             let mut r = BinReader::new(payload);
             let handle = r.read_u64()?;
@@ -187,6 +194,7 @@ pub fn dispatch(
                 Err(err_json) => Ok(pack_rpc_reply(1, err_json.into_bytes())),
             }
         }
+        #[cfg(feature = "rpc-mesh")]
         "export" => {
             let mut r = BinReader::new(payload);
             let handle = r.read_u64()?;
@@ -294,6 +302,7 @@ pub fn dispatch(
                 )),
             }
         }
+        #[cfg(feature = "rpc-mesh")]
         "face_thickness" => {
             let mut r = BinReader::new(payload);
             let handle = r.read_u64()?;

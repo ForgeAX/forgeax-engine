@@ -1024,7 +1024,7 @@ impl Scene4BglState {
         queue: &wgpu::Queue,
     ) {
         if self.forward_screen_sky_sh_buf.is_none() {
-            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            let buf = crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                 label: Some("kernel.forward-screen-shadow.sky-sh"),
                 size: SKY_SH_UNIFORM_BYTES as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1045,7 +1045,7 @@ impl Scene4BglState {
         }
         if self.forward_screen_skylight_buf.is_none() {
             self.forward_screen_skylight_buf =
-                Some(device.create_buffer(&wgpu::BufferDescriptor {
+                Some(crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.forward-screen-shadow.view-skylight"),
                     size: SKYLIGHT_UNIFORM_BYTES as u64,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1384,7 +1384,7 @@ impl Scene4BglState {
             if let Some(old) = self.visible_surface_rows_buf.take() {
                 retire_buffer(old, &mut deferred_buffers);
             }
-            self.visible_surface_rows_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            self.visible_surface_rows_buf = Some(crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                 label: Some("gpu-driven-view-visibleSurfaceRows"),
                 size: next_cap as u64,
                 usage: wgpu::BufferUsages::STORAGE
@@ -1414,7 +1414,7 @@ impl Scene4BglState {
                 retire_buffer(old, &mut deferred_buffers);
             }
             self.visible_surface_prev_obj_buf =
-                Some(device.create_buffer(&wgpu::BufferDescriptor {
+                Some(crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.visible-surface.prevObjects"),
                     size: next_cap as u64,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -1434,7 +1434,7 @@ impl Scene4BglState {
 
         if self.visible_surface_temporal_view_buf.is_none() {
             self.visible_surface_temporal_view_buf =
-                Some(device.create_buffer(&wgpu::BufferDescriptor {
+                Some(crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.visible-surface.temporalView"),
                     size: 144,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -1501,7 +1501,7 @@ impl Scene4BglState {
         }
         self.ensure_visible_surface_bgl_instances(device);
         if self.visible_surface_rows_buf.is_none() {
-            self.visible_surface_rows_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            self.visible_surface_rows_buf = Some(crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                 label: Some("gpu-driven-view-visibleSurfaceRows"),
                 size: 64,
                 usage: wgpu::BufferUsages::STORAGE
@@ -1513,7 +1513,7 @@ impl Scene4BglState {
         }
         if self.visible_surface_prev_obj_buf.is_none() {
             self.visible_surface_prev_obj_buf =
-                Some(device.create_buffer(&wgpu::BufferDescriptor {
+                Some(crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.visible-surface.prevObjects"),
                     size: 1024,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
@@ -1525,7 +1525,7 @@ impl Scene4BglState {
         }
         if self.visible_surface_temporal_view_buf.is_none() {
             self.visible_surface_temporal_view_buf =
-                Some(device.create_buffer(&wgpu::BufferDescriptor {
+                Some(crate::executor::create_traceable_buffer(device, &wgpu::BufferDescriptor {
                     label: Some("kernel.visible-surface.temporalView"),
                     size: 144,
                     usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,

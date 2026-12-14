@@ -18,8 +18,8 @@ import {
 } from '../../bench/perf-tiers';
 import { checkInvariants } from '../invariants';
 
-const REPORT = new URL('../../reports/perf-tiers.json', import.meta.url);
-const SUMMARY = new URL('../../reports/perf-tiers.md', import.meta.url);
+const REPORT = new URL('../../baselines/perf-tiers.json', import.meta.url);
+const SUMMARY = new URL('../../baselines/perf-tiers.md', import.meta.url);
 const RUNTIME_RUNS = 20;
 const OFFLINE_RUNS = 3;
 /** A case over its budget is measured again (a shared host loaded for a moment); the best p90 counts. */

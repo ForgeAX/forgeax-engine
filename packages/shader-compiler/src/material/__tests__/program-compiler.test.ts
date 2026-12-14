@@ -1,7 +1,7 @@
-import * as naga from '@forgeax/engine-naga';
 import { ok } from '@forgeax/engine-types';
 import { afterEach, expect, it, vi } from 'vitest';
 import * as compiler from '../../compile.js';
+import * as naga from '../../naga/index.js';
 import { createShaderProgramCompiler } from '../../program-compiler.js';
 
 const source = `#import test::color::{color}

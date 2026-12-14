@@ -1,4 +1,4 @@
-import type { DdcBrowserError, DdcCommitResult } from '@forgeax/engine-ddc';
+import type { DdcBrowserError, DdcCommitResult } from '@forgeax/engine-pack/ddc';
 import {
   type ErrorFields,
   hasErrorGuidance,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
-import { coverageRegions } from '../watertight-coverage';
+import { coverageRegions } from './helpers/coverage-regions';
 
 function normalize(groups: number[][]): number[][] {
   return groups

@@ -1,11 +1,12 @@
-import type { RenderBundle, Result, RhiRenderCommands } from '@forgeax/engine-rhi';
-import * as backend from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import type { Result } from '@forgeax/engine-types';
 import { expect, vi } from 'vitest';
+import * as backend from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { buildFrameModel } from '../../../rhi-debug/src/frame-model';
 import { decodeTape } from '../../../rhi-debug/src/protocol/codec';
 import { readbackTexturePixels } from '../../../rhi-debug/src/readback';
-import { attachRecorder } from '../../../rhi-debug/src/recorder/session';
 import { openReplay } from '../../../rhi-debug/src/replay/session';
+import type { RenderBundle, RhiRenderCommands } from './test-rhi-types.fixture';
 
 export const bundleStressCases = [
   'dynamic-lists',

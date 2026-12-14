@@ -193,7 +193,7 @@ test('Vitest retries only declared browser-runner instability markers', () => {
   assert.equal(
     isRetryableOutput(
       'vitest',
-      'Error: Failed to resolve import "@forgeax/engine-picking" from "apps/game-capability-lab/assets/plugins/gameplay-input.ts"',
+      'Error: Failed to resolve import "@forgeax/engine-runtime/picking" from "apps/game-capability-lab/assets/plugins/gameplay-input.ts"',
     ),
     false,
   );
@@ -377,7 +377,7 @@ test('Vitest retries only declared browser-runner instability markers', () => {
   assert.equal(
     isRetryableOutput(
       'vitest',
-      'packages/net-websocket/__tests__/endpoint-contract.browser.test.ts\n' +
+      'packages/net/src/websocket/__tests__/endpoint-contract.browser.test.ts\n' +
         '× browser WebSocket endpoint > Endpoint behavior contract > emits peer-disconnected event on close\n' +
         'Error: Timed out waiting for 1 peer-disconnected event(s)',
     ),
@@ -386,7 +386,7 @@ test('Vitest retries only declared browser-runner instability markers', () => {
   assert.equal(
     isRetryableOutput(
       'vitest',
-      'packages/net-websocket/__tests__/endpoint-contract.browser.test.ts\n' +
+      'packages/net/src/websocket/__tests__/endpoint-contract.browser.test.ts\n' +
         '× browser WebSocket endpoint > Endpoint behavior contract > sends to disconnected peer returns connection-closed\n' +
         'Error: Timed out waiting for 1 peer-disconnected event(s)',
     ),
@@ -395,7 +395,7 @@ test('Vitest retries only declared browser-runner instability markers', () => {
   assert.equal(
     isRetryableOutput(
       'vitest',
-      'packages/net-websocket/__tests__/endpoint-contract.browser.test.ts\n' +
+      'packages/net/src/websocket/__tests__/endpoint-contract.browser.test.ts\n' +
         '× browser WebSocket endpoint > Endpoint behavior contract > emits peer-disconnected event on close\n' +
         'Error: Timed out waiting for 1 peer-connected event(s)',
     ),
@@ -404,7 +404,7 @@ test('Vitest retries only declared browser-runner instability markers', () => {
   assert.equal(
     isRetryableOutput(
       'vitest',
-      'packages/net-websocket/__tests__/browser-endpoint.browser.test.ts\n' +
+      'packages/net/src/websocket/__tests__/browser-endpoint.browser.test.ts\n' +
         '× emits peer-disconnected event on close\n' +
         'Error: Timed out waiting for 1 peer-disconnected event(s)',
     ),
@@ -413,7 +413,7 @@ test('Vitest retries only declared browser-runner instability markers', () => {
   assert.equal(
     isRetryableOutput(
       'vitest',
-      'packages/net-websocket/__tests__/connector-contract.browser.test.ts\n' +
+      'packages/net/src/websocket/__tests__/connector-contract.browser.test.ts\n' +
         '× delivers ordered bytes and exposes a new PeerId after replacement\n' +
         'Error: Timed out waiting for listener peer-disconnected event',
     ),
@@ -422,7 +422,7 @@ test('Vitest retries only declared browser-runner instability markers', () => {
   assert.equal(
     isRetryableOutput(
       'vitest',
-      'packages/net-websocket/__tests__/connector-contract.browser.test.ts\n' +
+      'packages/net/src/websocket/__tests__/connector-contract.browser.test.ts\n' +
         '× delivers ordered bytes and exposes a new PeerId after replacement\n' +
         'Error: Timed out waiting for listener peer-connected event',
     ),
@@ -463,6 +463,25 @@ test('RHI-debug retries only bounded external capture instability markers', () =
     true,
   );
   assert.equal(isRetryableOutput('rhi-debug', 'AssertionError: paired captures differ'), false);
+});
+
+test('View integration retries only a device loss that follows a browser-reported GPU process exit', () => {
+  // Main run 48839753156, view-integration-1 (issue #6011).
+  const gpuProcessExit =
+    'pw:browser [pid=3784185][err] [3784185:3784185:1211/175829.808010:ERROR:content/browser/gpu/gpu_process_host.cc:1042] GPU process exited unexpectedly: exit_code=512';
+  const deviceLoss =
+    'AssertionError [ERR_ASSERTION]: Play 1 must have no retained startup failure: Error device-operation-failed: device-lost reason: Unknown; message: A valid external Instance reference no longer exists.';
+  assert.equal(isRetryableOutput('view-integration', `${gpuProcessExit}\n${deviceLoss}`), true);
+  assert.equal(isRetryableOutput('view-integration', deviceLoss), false);
+  assert.equal(isRetryableOutput('view-integration', gpuProcessExit), false);
+  assert.equal(isRetryableOutput('view-integration', `${deviceLoss}\n${gpuProcessExit}`), false);
+  assert.equal(
+    isRetryableOutput(
+      'view-integration',
+      `${gpuProcessExit}\nAssertionError: The real Play Renderer must complete 60 frames`,
+    ),
+    false,
+  );
 });
 
 test('RHI-debug retries only the cold MSAA optimizer navigation timeout', () => {

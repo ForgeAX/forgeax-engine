@@ -1,6 +1,8 @@
-import type { Buffer, RhiCommandEncoder, RhiDevice, Texture } from '@forgeax/engine-rhi';
+/// <reference types="@webgpu/types" />
+
 import { ok, type Result } from '@forgeax/engine-types';
 import { debugFailure, type RhiDebugError } from '../errors';
+import { projectWebGpuDescriptor } from '../internal/webgpu-dictionaries';
 import type { BootstrapResource, RhiCallEvent, Tape } from '../protocol/types';
 import { projectTextureExtent, textureBlockLayout } from '../texel-layout';
 import type { ResourceTable } from './resources';
@@ -28,27 +30,23 @@ interface TextureCopy {
 interface RestoredBuffer {
   readonly handleId: string;
   readonly size: number;
-  readonly pristine: Buffer;
+  readonly pristine: GPUBuffer;
 }
 
 interface RestoredTexture {
   readonly handleId: string;
   readonly bytes: number;
   readonly copies: readonly TextureCopy[];
-  readonly pristine: Texture;
+  readonly pristine: GPUTexture;
 }
 
-/** What steady replay restores between replays, for the benchmark report. */
 export interface SteadyRestoreSummary {
   readonly buffers: number;
   readonly textures: number;
-  /** Bytes copied on the GPU before each replay. */
   readonly bytes: number;
-  /** Mutable resources steady replay cannot restore (multisampled or mappable for reading). */
   readonly unrestored: readonly string[];
 }
 
-/** @internal Pristine capture-start copies of every mutable bootstrap resource. */
 export interface SteadySnapshot {
   readonly buffers: readonly RestoredBuffer[];
   readonly textures: readonly RestoredTexture[];
@@ -66,42 +64,34 @@ type TextureDesc = {
 
 type BufferDesc = { readonly size?: number; readonly usage?: number };
 
-/**
- * Why a tape cannot keep its resources across replays, or undefined when it
- * can. Destroyed bootstrap objects, mappable upload buffers and acceleration
- * structures would need re-creation, so those tapes reload every replay.
- */
 export function steadyBlocker(tape: Tape, retained: ReadonlySet<string>): string | undefined {
   const bootstrap = new Set(tape.bootstrap.map((resource) => resource.handleId));
   for (const event of tape.events) {
     if (!DESTROY_KINDS.has(event.kind)) continue;
     const handleId = (event as { handleId?: unknown }).handleId;
-    if (typeof handleId === 'string' && bootstrap.has(handleId))
+    if (typeof handleId === 'string' && bootstrap.has(handleId)) {
       return `event ${event.kind} destroys bootstrap resource ${handleId}`;
+    }
   }
   for (const resource of tape.bootstrap) {
     if (retained.has(resource.handleId)) continue;
-    if (resource.kind === 'acceleration-structure')
+    if (resource.kind === 'acceleration-structure') {
       return `bootstrap acceleration structure ${resource.handleId} is rebuilt per replay`;
+    }
     const usage = (resource.create as { desc?: BufferDesc }).desc?.usage ?? 0;
-    if (resource.kind === 'buffer' && usage & BUFFER_MAP_WRITE)
+    if (resource.kind === 'buffer' && usage & BUFFER_MAP_WRITE) {
       return `bootstrap buffer ${resource.handleId} is mappable for writing`;
+    }
   }
   return undefined;
 }
 
-/** Every bootstrap handle plus the immutable `retained` set; steady replay keeps all of them. */
 export function steadyRetainedHandles(tape: Tape, retained: ReadonlySet<string>): Set<string> {
   const kept = new Set(retained);
   for (const resource of tape.bootstrap) kept.add(resource.handleId);
   return kept;
 }
 
-/**
- * Add the copy usages steady replay needs to snapshot and restore a mutable
- * bootstrap buffer or texture. Mappable buffers and multisampled textures
- * cannot carry them and keep their recorded usage.
- */
 export function withSteadyCopyUsage(event: RhiCallEvent): RhiCallEvent {
   if (event.kind === 'createBuffer') {
     const usage = event.desc.usage;
@@ -119,12 +109,8 @@ export function withSteadyCopyUsage(event: RhiCallEvent): RhiCallEvent {
   return event;
 }
 
-/**
- * Copy the freshly seeded mutable bootstrap resources into pristine twins on
- * the GPU. Call right after a full prepare, before any recorded event runs.
- */
 export function snapshotSteadyState(
-  device: RhiDevice,
+  device: GPUDevice,
   table: ResourceTable,
   tape: Tape,
   retained: ReadonlySet<string>,
@@ -137,53 +123,60 @@ export function snapshotSteadyState(
     textures,
     summary: summarize(buffers, textures, unrestored),
   });
-  const encoder = device.createCommandEncoder({ label: 'rhi-debug:steady-snapshot' });
-  if (!encoder.ok) return steadyFailure(`snapshot encoder: ${encoder.error.code}`);
+  let encoder: GPUCommandEncoder;
+  try {
+    encoder = device.createCommandEncoder({ label: 'rhi-debug:steady-snapshot' });
+  } catch (cause) {
+    return steadyFailure(`snapshot encoder: ${String(cause)}`);
+  }
   for (const resource of tape.bootstrap) {
     if (retained.has(resource.handleId)) continue;
-    const added = snapshotResource(device, table, encoder.value, resource, {
+    const added = snapshotResource(device, table, encoder, resource, {
       buffers,
       textures,
       unrestored,
     });
     if (!added.ok) {
-      destroySteadySnapshot(device, snapshot());
+      destroySteadySnapshot(snapshot());
       return added;
     }
   }
-  const submitted = submit(device, encoder.value, 'snapshot');
+  const submitted = submit(device, encoder, 'snapshot');
   if (!submitted.ok) {
-    destroySteadySnapshot(device, snapshot());
+    destroySteadySnapshot(snapshot());
     return submitted;
   }
   return ok(snapshot());
 }
 
-/** Encode and submit GPU copies that put every mutable resource back to its capture-start bytes. */
 export function restoreSteadyState(
-  device: RhiDevice,
+  device: GPUDevice,
   table: ResourceTable,
   snapshot: SteadySnapshot,
 ): Result<void, RhiDebugError> {
   if (snapshot.buffers.length === 0 && snapshot.textures.length === 0) return ok(undefined);
-  const encoder = device.createCommandEncoder({ label: 'rhi-debug:steady-restore' });
-  if (!encoder.ok) return steadyFailure(`restore encoder: ${encoder.error.code}`);
+  let encoder: GPUCommandEncoder;
+  try {
+    encoder = device.createCommandEncoder({ label: 'rhi-debug:steady-restore' });
+  } catch (cause) {
+    return steadyFailure(`restore encoder: ${String(cause)}`);
+  }
   for (const restored of snapshot.buffers) {
     const live = table.get(restored.handleId)?.resource;
     if (live?.kind !== 'buffer') return steadyFailure(`buffer ${restored.handleId} was released`);
-    encoder.value.copyBufferToBuffer(restored.pristine, 0, live.value, 0, restored.size);
+    encoder.copyBufferToBuffer(restored.pristine, 0, live.value, 0, restored.size);
   }
   for (const restored of snapshot.textures) {
     const live = table.get(restored.handleId)?.resource;
     if (live?.kind !== 'texture') return steadyFailure(`texture ${restored.handleId} was released`);
-    copyTexture(encoder.value, restored.pristine, live.value, restored.copies);
+    copyTexture(encoder, restored.pristine, live.value, restored.copies);
   }
-  return submit(device, encoder.value, 'restore');
+  return submit(device, encoder, 'restore');
 }
 
-export function destroySteadySnapshot(device: RhiDevice, snapshot: SteadySnapshot): void {
-  for (const restored of snapshot.buffers) device.destroyBuffer(restored.pristine);
-  for (const restored of snapshot.textures) device.destroyTexture(restored.pristine);
+export function destroySteadySnapshot(snapshot: SteadySnapshot): void {
+  for (const restored of snapshot.buffers) restored.pristine.destroy();
+  for (const restored of snapshot.textures) restored.pristine.destroy();
 }
 
 interface SnapshotSink {
@@ -193,24 +186,26 @@ interface SnapshotSink {
 }
 
 function snapshotResource(
-  device: RhiDevice,
+  device: GPUDevice,
   table: ResourceTable,
-  encoder: RhiCommandEncoder,
+  encoder: GPUCommandEncoder,
   resource: BootstrapResource,
   sink: SnapshotSink,
 ): Result<void, RhiDebugError> {
   const live = table.get(resource.handleId)?.resource;
   if (resource.kind === 'buffer' && live?.kind === 'buffer') {
     const desc = (resource.create as { desc?: BufferDesc }).desc ?? {};
-    // A MAP_READ buffer can only be a copy destination; no GPU work reads it.
     if ((desc.usage ?? 0) & BUFFER_MAP_READ) return ok(undefined);
     const size = desc.size ?? 0;
     if (size === 0) return ok(undefined);
-    const pristine = device.createBuffer({ size, usage: BUFFER_COPY_SRC | BUFFER_COPY_DST });
-    if (!pristine.ok)
-      return steadyFailure(`pristine buffer ${resource.handleId}: ${pristine.error.code}`);
-    encoder.copyBufferToBuffer(live.value, 0, pristine.value, 0, size);
-    sink.buffers.push({ handleId: resource.handleId, size, pristine: pristine.value });
+    let pristine: GPUBuffer;
+    try {
+      pristine = device.createBuffer({ size, usage: BUFFER_COPY_SRC | BUFFER_COPY_DST });
+    } catch (cause) {
+      return steadyFailure(`pristine buffer ${resource.handleId}: ${String(cause)}`);
+    }
+    encoder.copyBufferToBuffer(live.value, 0, pristine, 0, size);
+    sink.buffers.push({ handleId: resource.handleId, size, pristine });
     return ok(undefined);
   }
   if (resource.kind === 'texture' && live?.kind === 'texture') {
@@ -220,25 +215,29 @@ function snapshotResource(
       sink.unrestored.push(resource.handleId);
       return ok(undefined);
     }
-    const pristine = device.createTexture({
-      ...desc,
-      usage: TEXTURE_COPY_SRC | TEXTURE_COPY_DST,
-      viewFormats: [],
-    } as never);
-    if (!pristine.ok)
-      return steadyFailure(`pristine texture ${resource.handleId}: ${pristine.error.code}`);
-    copyTexture(encoder, live.value, pristine.value, copies);
+    let pristine: GPUTexture;
+    try {
+      pristine = device.createTexture(
+        projectWebGpuDescriptor('texture', {
+          ...desc,
+          usage: TEXTURE_COPY_SRC | TEXTURE_COPY_DST,
+          viewFormats: [],
+        }),
+      );
+    } catch (cause) {
+      return steadyFailure(`pristine texture ${resource.handleId}: ${String(cause)}`);
+    }
+    copyTexture(encoder, live.value, pristine, copies);
     sink.textures.push({
       handleId: resource.handleId,
       bytes: textureBytes(desc, copies),
       copies,
-      pristine: pristine.value,
+      pristine,
     });
   }
   return ok(undefined);
 }
 
-/** Whole-subresource copies of every mip, all layers at once; undefined for unknown formats. */
 export function textureCopies(desc: TextureDesc): TextureCopy[] | undefined {
   const extent = projectTextureExtent(desc.size);
   const block = textureBlockLayout(desc.format as GPUTextureFormat | undefined);
@@ -262,38 +261,42 @@ function textureBytes(desc: TextureDesc, copies: readonly TextureCopy[]): number
   const block = textureBlockLayout(desc.format as GPUTextureFormat | undefined);
   if (block === undefined) return 0;
   let bytes = 0;
-  for (const copy of copies)
+  for (const copy of copies) {
     bytes +=
       (copy.width / block.blockWidth) *
       (copy.height / block.blockHeight) *
       block.bytesPerBlock *
       copy.depthOrArrayLayers;
+  }
   return bytes;
 }
 
 function copyTexture(
-  encoder: RhiCommandEncoder,
-  source: Texture,
-  destination: Texture,
+  encoder: GPUCommandEncoder,
+  source: GPUTexture,
+  destination: GPUTexture,
   copies: readonly TextureCopy[],
 ): void {
-  for (const copy of copies)
+  for (const copy of copies) {
     encoder.copyTextureToTexture(
-      { texture: source, mipLevel: copy.mipLevel, origin: { x: 0, y: 0, z: 0 } } as never,
-      { texture: destination, mipLevel: copy.mipLevel, origin: { x: 0, y: 0, z: 0 } } as never,
+      { texture: source, mipLevel: copy.mipLevel, origin: { x: 0, y: 0, z: 0 } },
+      { texture: destination, mipLevel: copy.mipLevel, origin: { x: 0, y: 0, z: 0 } },
       { width: copy.width, height: copy.height, depthOrArrayLayers: copy.depthOrArrayLayers },
     );
+  }
 }
 
 function submit(
-  device: RhiDevice,
-  encoder: RhiCommandEncoder,
+  device: GPUDevice,
+  encoder: GPUCommandEncoder,
   stage: string,
 ): Result<void, RhiDebugError> {
-  const finished = encoder.finish();
-  if (!finished.ok) return steadyFailure(`${stage} finish: ${finished.error.code}`);
-  const submitted = device.queue.submit([finished.value]);
-  return submitted.ok ? ok(undefined) : steadyFailure(`${stage} submit: ${submitted.error.code}`);
+  try {
+    device.queue.submit([encoder.finish()]);
+    return ok(undefined);
+  } catch (cause) {
+    return steadyFailure(`${stage} submit: ${String(cause)}`);
+  }
 }
 
 function summarize(

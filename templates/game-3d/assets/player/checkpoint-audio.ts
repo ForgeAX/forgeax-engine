@@ -29,5 +29,4 @@ function tone(notes: readonly number[], seconds: number): Uint8Array {
   return wav;
 }
 
-export const makeCheckpointChime = () => tone([392, 523.25, 659.25], 0.14);
 export const makeAmbientLoop = () => tone([130.81, 164.81, 196, 164.81], 0.9);

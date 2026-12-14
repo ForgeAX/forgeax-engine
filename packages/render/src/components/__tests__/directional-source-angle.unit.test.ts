@@ -4,7 +4,11 @@ import { World } from '@forgeax/engine-ecs';
 import { describe, expect, it } from 'vitest';
 import { DirectionalLight } from '../directional-light';
 import { validateDirectionalLightData } from '../light-helpers';
-import { sunSourceRadiusOf } from '../sun-source-radius';
+
+function sunSourceRadiusOf(sourceAngleDegrees: number): number {
+  if (!(sourceAngleDegrees > 0)) return 0;
+  return Math.sin(Math.min(0.5 * sourceAngleDegrees, 90) * (Math.PI / 180));
+}
 
 const read = (rel: string): string =>
   readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');

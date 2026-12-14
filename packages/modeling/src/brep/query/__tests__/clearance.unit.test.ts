@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { box, cylinder, sphere } from '../../build';
+import { clearanceBetween } from '../../query';
 import type { Frame } from '../../types';
-import { clearanceBetween } from '../clearance';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

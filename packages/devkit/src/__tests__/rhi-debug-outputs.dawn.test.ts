@@ -1,8 +1,12 @@
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { attachRecorder, buildFrameModel, decodeTape, tapeDigest } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import {
+  attachGpuDeviceRecorder,
+  buildFrameModel,
+  decodeTape,
+  tapeDigest,
+} from '@forgeax/engine-rhi-debug';
 import { describe, expect, it } from 'vitest';
 import { type RhiDebugOperationContext, runRhiDebugOperation } from '../rhi-debug/operations';
 
@@ -16,41 +20,38 @@ const DEPTH_ONLY = `
   return vec4f(p[i], 0.25, 1);
 }`;
 
+async function requestDawnDevice(): Promise<GPUDevice> {
+  const adapter = await navigator.gpu.requestAdapter();
+  if (adapter === null) throw new Error('Dawn requestAdapter returned null');
+  return adapter.requestDevice();
+}
+
 /** Records one depth-only draw into layer 1 of a 2-layer shadow array. */
 async function recordShadowLayer(): Promise<Uint8Array> {
-  const recorder = attachRecorder(webgpu).unwrap();
-  const device = (
-    await (await recorder.backend.rhi.requestAdapter()).unwrap().requestDevice()
-  ).unwrap();
-  const depth = device
-    .createTexture({
-      size: { width: 4, height: 4, depthOrArrayLayers: 2 },
-      format: 'depth32float',
-      textureBindingViewDimension: undefined,
-      usage: RENDER_ATTACHMENT | COPY_SRC,
-    })
-    .unwrap();
-  const view = device
-    .createTextureView(depth, {
-      dimension: '2d',
-      baseArrayLayer: 1,
-      arrayLayerCount: 1,
-      aspect: 'depth-only',
-    })
-    .unwrap();
-  const shader = (await recorder.backend.createShaderModule(device, { code: DEPTH_ONLY })).unwrap();
-  const pipeline = device
-    .createRenderPipeline({
-      layout: 'auto',
-      vertex: { module: shader, entryPoint: 'vs', buffers: [] },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
-    })
-    .unwrap();
+  const device = await requestDawnDevice();
+  const recorder = (await attachGpuDeviceRecorder(device)).unwrap();
+  const depth = device.createTexture({
+    size: { width: 4, height: 4, depthOrArrayLayers: 2 },
+    format: 'depth32float',
+    usage: RENDER_ATTACHMENT | COPY_SRC,
+  });
+  const view = depth.createView({
+    dimension: '2d',
+    baseArrayLayer: 1,
+    arrayLayerCount: 1,
+    aspect: 'depth-only',
+  });
+  const shader = device.createShaderModule({ code: DEPTH_ONLY });
+  const pipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shader, entryPoint: 'vs', buffers: [] },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'always' },
+  });
   try {
     await device.queue.onSubmittedWorkDone();
     const captured = recorder.captureFrame();
     (await recorder.frameBoundary()).unwrap();
-    const encoder = device.createCommandEncoder({}).unwrap();
+    const encoder = device.createCommandEncoder({});
     const pass = encoder.beginRenderPass({
       colorAttachments: [],
       depthStencilAttachment: {
@@ -63,13 +64,14 @@ async function recordShadowLayer(): Promise<Uint8Array> {
     pass.setPipeline(pipeline);
     pass.draw(3);
     pass.end();
-    device.queue.submit([encoder.finish().unwrap()]).unwrap();
+    device.queue.submit([encoder.finish()]);
     await device.queue.onSubmittedWorkDone();
     (await recorder.frameBoundary()).unwrap();
     return (await captured).unwrap().bytes;
   } finally {
-    device.destroyTexture(depth).unwrap();
+    depth.destroy();
     (await recorder.dispose()).unwrap();
+    device.destroy();
   }
 }
 
@@ -81,12 +83,11 @@ function dawnContext(bytes: Uint8Array): RhiDebugOperationContext {
     },
     readArtifact: async () => ({ ok: true, value: bytes }),
     createReplayBackend: async () => {
-      const adapter = (await webgpu.rhi.requestAdapter()).unwrap();
-      const device = (await adapter.requestDevice()).unwrap();
-      const release = () => device.nativeDevice().unwrap().destroy();
+      const device = await requestDawnDevice();
+      const release = () => device.destroy();
       return {
         ok: true,
-        value: { device, createShaderModule: webgpu.createShaderModule, release },
+        value: { device, release },
       };
     },
     writeFile: async (path, data) => {

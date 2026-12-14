@@ -1,6 +1,6 @@
 import type { RGB, Scene, SceneLine, SceneMarker } from '../brep-kit/index.ts';
-import { curvePoint } from '../../src/brep/curves.ts';
-import { classifyOnFace, faceTrim } from '../../src/brep/trim-face.ts';
+import { curvePoint } from '../../src/brep/surfaces.ts';
+import { classifyOnFace, faceTrim } from '../../src/brep/intersect.ts';
 import type { P3 } from '../../src/brep/vec.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import type { IntersectionBranch } from '../../src/brep/intersect.ts';

@@ -1,3 +1,4 @@
+import { PIPELINE_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Authoritative HDRP Screen SSAO & GTAO pipelines on KernelRenderGraph.
 // Consumes the single-authority WGSL from `@forgeax/engine-shader` (`hdrp-ssao.wgsl`),
 // shares the per-view HZB Depth Pyramid (`r32float`), runs Deferred GTAO/SSAO pre-lighting
@@ -100,19 +101,7 @@ function buildScreenSsaoFullDepthWgsl(): string {
   );
   const entryStart = withoutNormalData.indexOf('@fragment\nfn fs_ssao_full_normal(');
   const body = entryStart >= 0 ? withoutNormalData.slice(0, entryStart) : withoutNormalData;
-  return `${body}
-fn screenSsaoResolvedDepth(in: SsaoVsOut, surface: vec4f, valid: bool) -> f32 {
-  return screenSsaoFinish(in, surface, screenSsaoVisibility(in, surface, false), valid);
-}
-
-@fragment
-fn fs_ssao_full_depth(in: SsaoVsOut) -> @location(0) f32 {
-  let pixel = vec2i(in.position.xy);
-  let depth = textureLoad(hdr_depth, pixel, 0);
-  let surface = screenSsaoDepthData(pixel, depth);
-  return screenSsaoResolvedDepth(in, surface, depth > 0.0);
-}
-`;
+  return PIPELINE_WGSL_ASSETS['hdrp_ao/001'].replaceAll('__FX_TPL_0__', String(body));
 }
 
 /**

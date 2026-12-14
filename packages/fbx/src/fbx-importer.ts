@@ -20,6 +20,7 @@ import { type FbxRawNodes, parseScene } from './parse-scene.js';
 import { type FbxRawSkeletonDoc, parseSkeleton } from './parse-skeleton.js';
 import { type FbxRawSkinDoc, parseSkin } from './parse-skin.js';
 import { parseTextures } from './parse-texture.js';
+import { pruneFbxSkinJoints } from './prune-skin-joints.js';
 import { deriveFbxAnimatedBounds, deriveFbxShadowCapsules } from './skeleton-geometry.js';
 import { toAssetPack } from './to-asset-pack.js';
 import { initFbxWasm, parseFbx } from './wasm.js';
@@ -89,7 +90,7 @@ export const fbxImporter: Importer = {
     if (!read.ok) throwWithCause(`fbx-source-unreadable: ${ctx.source}`, read.error);
 
     await initFbxWasm();
-    const doc = JSON.parse(parseFbx(read.value)) as FbxRawDocument &
+    const doc = pruneFbxSkinJoints(JSON.parse(parseFbx(read.value))) as FbxRawDocument &
       FbxRawNodes &
       FbxRawSkeletonDoc &
       FbxRawSkinDoc &

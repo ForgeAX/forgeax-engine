@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { model, sel } from '../index';
+import { model, sel } from '..';
 
 /** Colors of every live face corner, as `r,g,b,a` strings. */
 function corners(m: ReturnType<typeof model>): string[] {

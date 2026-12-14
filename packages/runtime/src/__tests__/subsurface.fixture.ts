@@ -4,6 +4,7 @@ import {
   createSphereGeometry,
   packInterleavedVertexAttributes,
 } from '@forgeax/engine-geometry';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import { halfFloat } from '@forgeax/engine-math';
 import {
   Camera,
@@ -17,7 +18,6 @@ import {
   type Renderer,
 } from '@forgeax/engine-render';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import type { MaterialAsset, MeshAsset, TextureAsset } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { withFoliageMaterialModule } from '../../../../apps/hello/foliage-transmission/src/material-contract';

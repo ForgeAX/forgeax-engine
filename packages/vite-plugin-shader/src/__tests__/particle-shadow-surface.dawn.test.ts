@@ -10,7 +10,7 @@ it.each([
 ])('projects the particle stream through shared shadow views: storage=%s', async (storage) => {
   const engine = await loadEngineShaderEntries();
   const source = await readFile(
-    new URL('../../../vfx-render/src/shaders/mesh-shadow.wgsl', import.meta.url),
+    new URL('../../../vfx/src/shaders/mesh-shadow.wgsl', import.meta.url),
     'utf8',
   );
   const compiled = await compileShader(source, {

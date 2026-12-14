@@ -14,15 +14,25 @@ vello-gpu = ["dep:vello_gpu", "dep:vello_common"]
 # Enables cross-platform offline WGSL -> Vulkan SPIR-V 1.3 AOT `.spvpack` baking
 # (activates Naga `spv-out` via workspace feature unification with zero Vulkan runtime dep).
 aot-spv-bake = ["dep:naga"]
+# Enables offline cross-backend (SPIR-V + MSL + HLSL) Naga WGSL lowering validation.
+shader-backend-check = ["dep:naga", "naga/wgsl-in", "naga/spv-out", "naga/msl-out", "naga/hlsl-out"]
+# Enables zero-overhead idle / full-fidelity armed `.rhitape` v7 native frame capture.
+rhi-debug = ["dep:forgeax-rhi-tape-recorder", "wgpu/trace"]
 
 [[bin]]
 name = "forgeax-spvpack-bake"
 path = "src/bin/forgeax_spvpack_bake.rs"
 required-features = ["aot-spv-bake"]
 
+[[bin]]
+name = "forgeax-shader-backend-check"
+path = "src/bin/forgeax_shader_backend_check.rs"
+required-features = ["shader-backend-check"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 forgeax-render-kernel-core = { path = "../kernel-core" }
+forgeax-rhi-tape-recorder = { path = "../rhi-tape-recorder", optional = true }
 vello_gpu = { path = "../../../../ui-blitz/vendor/vello_gpu", version = "=0.3.0", default-features = false, features = ["wgpu", "text", "std"], optional = true }
 vello_common = { version = "=0.3.0", default-features = false, features = ["std"], optional = true }
 wgpu = { version = "=30.0.1", path = "../../../../../third_party/wgpu/wgpu", default-features = false, features = ["std", "wgsl"] }

@@ -3,7 +3,7 @@ import {
   createResourcePreviewReport,
   type PreviewArtifactManifest,
   validatePreviewArtifactManifest,
-} from '@forgeax/engine/preview';
+} from '@forgeax/engine/devkit/preview';
 import { defineFeature } from '../../lab/feature';
 
 type Entry = PreviewArtifactManifest['artifacts'][number];

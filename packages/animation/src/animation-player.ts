@@ -18,6 +18,12 @@ export const AnimationPlayer = defineComponent('AnimationPlayer', {
   speeds: { type: 'array<f32>' },
   // Empty = unmasked; otherwise one World-local mask handle per clip slot (0 = unmasked).
   masks: { type: 'array<shared<AnimationMask>>', transient: true },
+  // Rig-bound direct playback only. Empty = every slot on the base layer; otherwise
+  // one entry per slot, 0 = base, k = the rig definition's layers[k - 1].
+  layers: { type: 'array<u8>' },
+  // Empty = every slot follows `looping`; otherwise one entry per slot, 0 clamps at the
+  // clip's end (one-shot actions) and 1 loops.
+  loops: { type: 'array<u8>' },
   // The graph evaluator owns this compiled runtime binding; portable playback
   // controls and derived slots remain available to the simulation record.
   graph: { type: 'asset<animation-graph>' },

@@ -1,4 +1,9 @@
 import {
+  bindRuntimePackScope,
+  stripRuntimePackLifecycle,
+  visitPackArtifactDescriptors,
+} from '@forgeax/engine-pack/build';
+import {
   type DdcArtifact,
   type DdcEntry,
   type DdcEntryInput,
@@ -8,13 +13,8 @@ import {
   type DdcPublicationAttempt,
   DdcStoreError,
   ddcOutputDigest,
-} from '@forgeax/engine-ddc';
-import { canonicalDdcJson } from '@forgeax/engine-ddc/key';
-import {
-  bindRuntimePackScope,
-  stripRuntimePackLifecycle,
-  visitPackArtifactDescriptors,
-} from '@forgeax/engine-pack/build';
+} from '@forgeax/engine-pack/ddc';
+import { canonicalDdcJson } from '@forgeax/engine-pack/ddc/key';
 import { decodeMaterialProgramWire } from '@forgeax/engine-pack/runtime';
 import {
   type CatalogEntry,

@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { checkInvariants, invariantChecksEnabled } from '../invariants';
 import { EditMesh } from '../mesh';
-import { TsEditMeshStore } from '../mesh-store';
 import { RustEditMeshStore } from '../mesh-store-rust';
 import { model } from '../model';
 import { sel } from '../selectors';
+import { TsEditMeshStore } from './helpers/ts-edit-mesh-store';
 
 describe('EditMeshStore and zero-clone production run path', () => {
   it('exposes live zero-copy SoA views and tracks memoryGeneration on growth', () => {

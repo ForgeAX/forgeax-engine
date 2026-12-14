@@ -18,18 +18,6 @@ export {
   type WebGpuStubProfile,
 } from './execution/webgpu-stub';
 export { renderStartupCover, STARTUP_COVER_STYLES } from './startup-cover';
-export type {
-  PackDraftField,
-  PackDraftReply,
-  PackDraftRequest,
-  PackDraftSnapshot,
-} from './workspace';
-export type {
-  ScenePreviewLightingSettings,
-  ScenePreviewLightingState,
-  ScenePreviewLightingUpdate,
-  ScenePreviewLightingVector,
-} from './workspace-scene-preview';
 // App owns frame progress; callers supply native host facts.
 // Browser construction is the explicit @forgeax/engine/app/browser entry.
 
@@ -41,11 +29,6 @@ export type {
   Plugin,
 } from '@forgeax/engine-plugin';
 export { Context } from '@forgeax/engine-plugin';
-export type {
-  TextureViewControl,
-  TextureViewInfo,
-  TextureViewOptions,
-} from '@forgeax/engine-preview';
 export {
   createFullscreenRenderFeature,
   type FullscreenRenderFeatureOptions,
@@ -151,8 +134,10 @@ export {
   probeExecutionCapabilities,
   selectExecutionWorkers,
 } from './execution';
+export * from './game-channel';
 export * from './game-context';
 export * from './game-saves';
+export { createGameTest, type GameTest, type GameTestOptions } from './game-test';
 export { inputPlugin } from './input-plugin';
 export {
   createKernelDeviceRecorder,
@@ -202,20 +187,16 @@ export {
 } from './renderer-plugin';
 export * from './runtime-packs.js';
 export {
-  partitionScene,
-  type ScenePartition,
-  type ScenePartitionCell,
-  type ScenePartitionLayer,
-  type ScenePartitionOptions,
-  worldCellsOf,
-} from './streaming/scene-partition';
-export type { WorldBounds } from './streaming/world-index';
+  WorldObject,
+  type WorldObjectSnapshot,
+  type WorldObjectsStatus,
+  type WorldRegion,
+  type WorldStateSnapshot,
+} from './streaming/world-objects';
 export {
   createWorldStreaming,
-  type WorldCell,
   type WorldCellStatus,
-  type WorldLayer,
-  type WorldPartition,
+  type WorldObjectHost,
   type WorldStreaming,
   WorldStreamingError,
   type WorldStreamingErrorCode,
@@ -224,6 +205,8 @@ export {
 } from './streaming/world-streaming';
 export {
   StreamingAnchor,
+  type WorldStreamingPluginOptions,
+  type WorldStreamingService,
   WorldStreamingSet,
   worldStreamingPlugin,
 } from './streaming/world-streaming-plugin';
@@ -258,78 +241,3 @@ export type {
   SceneAdmission,
 } from './types';
 export { APP_PHASE_CATALOG } from './types';
-export type {
-  EngineWorkspaceAsset,
-  EngineWorkspaceAssetBinding,
-  EngineWorkspaceAssetInput,
-  EngineWorkspaceCameraInput,
-  EngineWorkspaceCameraResult,
-  EngineWorkspacePlay,
-  EngineWorkspacePresentation,
-  EngineWorkspacePreview,
-  EngineWorkspacePreviewDisplay,
-  EngineWorkspacePreviewDisplayOptions,
-  EngineWorkspacePreviewOverlay,
-  EngineWorkspaceProject,
-  EngineWorkspaceProjectDocument,
-  EngineWorkspaceProjectExpectation,
-  EngineWorkspaceProjectFailure,
-  EngineWorkspaceProjectHandle,
-  EngineWorkspaceProjectLifecycle,
-  EngineWorkspaceProjectPreparation,
-  EngineWorkspaceProjectReference,
-  EngineWorkspaceProjectSession,
-  EngineWorkspaceProjectSessionFactory,
-  EngineWorkspaceProjectStatus,
-  EngineWorkspaceProjectTargetIdentity,
-  EngineWorkspaceProvider,
-  EngineWorkspaceResourcePreviewOwner,
-  EngineWorkspaceRuntime,
-  EngineWorkspaceRuntimePackInput,
-  EngineWorkspaceTarget,
-} from './workspace';
-export {
-  captureEngineWorkspaceAssetBinding,
-  createEngineWorkspaceAppPreview,
-  createEngineWorkspaceAppTarget,
-  createEngineWorkspaceProvider,
-  createEngineWorkspaceRuntime,
-  ENGINE_WORKSPACE_API_VERSION,
-  ENGINE_WORKSPACE_COMMAND_TOPIC,
-  ENGINE_WORKSPACE_PREVIEWABLE_KINDS,
-  type EngineWorkspaceAppTargetOptions,
-  EngineWorkspaceError,
-  engineWorkspaceResultService,
-  loadEngineWorkspaceMaterialSlots,
-  projectEngineWorkspaceAssets,
-} from './workspace';
-export type {
-  EngineWorkspaceAssetFacts,
-  WorkspaceMaterialFacts,
-  WorkspaceMeshFacts,
-  WorkspaceTextureFacts,
-} from './workspace-asset-facts';
-export type {
-  EngineWorkspaceAssetReference,
-  EngineWorkspaceAssetReferences,
-} from './workspace-asset-references';
-export * from './workspace-browser';
-export type { WorkspaceCloudMaterialInspection } from './workspace-cloud-material';
-export type {
-  EngineWorkspaceAssistanceIntent,
-  EngineWorkspaceAssistanceRequest,
-  EngineWorkspaceAssistanceSnapshot,
-  WorkspaceDisplayPick,
-} from './workspace-editor-assistance';
-export * from './workspace-material-preview';
-export {
-  createWorkspaceMeshDisplay,
-  workspaceMeshDisplayPlugin,
-} from './workspace-preview-display';
-export type { EngineWorkspaceRuntimePackRequest } from './workspace-runtime-pack';
-export {
-  type EngineWorkspaceEntityInspection,
-  type EngineWorkspaceTargetTools,
-  engineWorkspaceTargetToolsPlugin,
-} from './workspace-target-tools';
-export * from './workspace-tools';

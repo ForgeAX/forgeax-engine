@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { box, cylinder } from '../build';
-import { splitEdgeAt } from '../edge-split';
 import type { Coedge, Shape } from '../types';
 import { validate } from '../validate';
+import { splitEdgeAt } from './helpers/edge-split';
 
 function must(r: { ok: true; value: Shape } | { ok: false; error: unknown }): Shape {
   if (!r.ok) throw new Error(JSON.stringify(r.error));

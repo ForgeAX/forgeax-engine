@@ -4,7 +4,7 @@
 // typecheck, fresh clones) can resolve @forgeax/engine-fbx without an emcc
 // toolchain.
 //
-// Like @forgeax/engine-wgpu-wasm and @forgeax/engine-codec, the fbx pkg/ carries
+// Like @forgeax/engine-render-wasm and @forgeax/engine-codec, the fbx pkg/ carries
 // TWO files emcc emits together — fbx-wasm.wasm + its self-loading fbx-wasm.mjs
 // glue (MODULARIZE + EXPORT_ES6). src/wasm.ts imports the .mjs glue at runtime,
 // so fetching only the .wasm would leave consumers without a loader. The release

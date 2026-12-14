@@ -1,4 +1,4 @@
-import type { EngineWorkspacePresentation } from '@forgeax/engine/app';
+import type { EngineWorkspacePresentation } from '@forgeax/engine/app/workspace';
 import type { Context } from '@forgeax/engine-plugin';
 export type PreviewOwner = { panelId: string; pageType: string };
 export type PreviewCameraFinish = { targetId: string; generation?: number };

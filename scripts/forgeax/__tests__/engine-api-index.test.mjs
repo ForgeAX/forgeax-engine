@@ -75,8 +75,8 @@ test('fails on a renamed export or member instead of rendering a stale name', ()
     /math quat has no member fromEulerAngles/,
   );
   assert.throws(
-    () => renderApiIndex({ domains: [apiDomain([['picking', ['screenToGround']]])] }),
-    /@forgeax\/engine\/picking has no export screenToGround/,
+    () => renderApiIndex({ domains: [apiDomain([['runtime/picking', ['screenToGround']]])] }),
+    /@forgeax\/engine\/runtime\/picking has no export screenToGround/,
   );
 });
 

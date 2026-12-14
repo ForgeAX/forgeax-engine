@@ -77,6 +77,16 @@ export interface PhysicsSceneQueries {
     maxDistance: number,
     filter?: QueryFilter,
   ): PhysicsQueryResult<QueryHit | undefined>;
+  /** Batched 3D shape casts sharing one shape and filter, executed in a single FXPQ stream call when FXP1 batchMode is active. */
+  castShapeBatch?(
+    shape: QueryShape,
+    queries: readonly {
+      readonly pose: QueryPose;
+      readonly direction: Vec3 | readonly [number, number, number];
+      readonly maxDistance: number;
+    }[],
+    filter?: QueryFilter,
+  ): PhysicsQueryResult<readonly (QueryHit | undefined)[]>;
   /** Entities whose colliders intersect `shape` at `pose`, each listed once, ascending. */
   overlapShape(
     shape: QueryShape,

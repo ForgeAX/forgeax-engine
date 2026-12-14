@@ -1,4 +1,27 @@
-import type { CBFile, CBFileFamily, CBViewItem } from './types';
+import type { CBFile, CBFileFamily, CBFolder, CBViewItem } from './types';
+
+/** Virtual folder path representing the top-level Libraries container. */
+export const LIBRARIES_ROOT_PATH = '@libraries';
+
+export function isEngineLibrary(specifier: string): boolean {
+  return specifier === '@forgeax/engine/content' || specifier.startsWith('@forgeax/engine/');
+}
+
+export function parentFolderPath(path: string, librarySpecifier?: string): string {
+  if (librarySpecifier) {
+    return path === librarySpecifier ? LIBRARIES_ROOT_PATH : dirOfPath(path);
+  }
+  return dirOfPath(path);
+}
+
+export function folderDepthOf(folder: Pick<CBFolder, 'path' | 'librarySpecifier'>): number {
+  if (folder.librarySpecifier) {
+    if (folder.path === folder.librarySpecifier) return 0;
+    const relative = folder.path.slice(folder.librarySpecifier.length + 1);
+    return relative ? relative.split('/').length : 0;
+  }
+  return folder.path.split('/').length - 1;
+}
 
 export const ALL_FILTER_FAMILIES = [
   'dir', 'scene', 'pack', 'meta', 'model', 'image', 'audio', 'font', 'ui', 'code', 'config', 'doc', 'data',
@@ -23,6 +46,9 @@ const ASSET_FILE_FAMILIES: Readonly<Record<string, CBFileFamily>> = {
   scene: 'scene',
   mesh: 'model',
   texture: 'image',
+  image: 'image',
+  'gpu-texture': 'image',
+  'texture-generator': 'image',
   equirect: 'image',
   'cube-texture': 'image',
   audio: 'audio',
@@ -31,8 +57,23 @@ const ASSET_FILE_FAMILIES: Readonly<Record<string, CBFileFamily>> = {
   plugin: 'code',
 };
 
+const TEXTURE_FILTER_KINDS: ReadonlySet<string> = new Set([
+  'texture',
+  'image',
+  'gpu-texture',
+  'texture-generator',
+]);
+
 export function assetFileFamilyOf(kind: string): CBFileFamily | undefined {
   return ASSET_FILE_FAMILIES[kind];
+}
+
+export function matchesAssetKindFilter(
+  assetKind: string,
+  activeKinds: ReadonlySet<string>,
+): boolean {
+  if (activeKinds.has(assetKind)) return true;
+  return activeKinds.has('texture') && TEXTURE_FILTER_KINDS.has(assetKind);
 }
 
 const SOURCE_TEXT_FAMILIES: ReadonlySet<CBFileFamily> = new Set([
@@ -103,9 +144,9 @@ export function isSourceViewableFileName(name: string): boolean {
 }
 
 export function fileSupportsDualPreview(
-  file: Pick<CBFile, 'family' | 'assets' | 'name'>,
+  file: Pick<CBFile, 'family' | 'assets' | 'name' | 'readOnly'>,
 ): boolean {
-  if (file.assets.length === 0) return false;
+  if (file.readOnly || file.assets.length === 0) return false;
   return SOURCE_TEXT_FAMILIES.has(file.family) || isSourceViewableFileName(file.name);
 }
 

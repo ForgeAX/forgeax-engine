@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
-import { HostAssemblyError } from '@forgeax/engine-host';
+import { HostAssemblyError } from '@forgeax/engine-devkit/host';
+import { describeResourcePreviewFailure } from '@forgeax/engine-devkit/preview';
 import { Context, createToolApiPlugin } from '@forgeax/engine-plugin';
-import { describeResourcePreviewFailure } from '@forgeax/engine-preview';
 import {
   createToolCommandRegistry,
   defineCommand,

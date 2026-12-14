@@ -12,6 +12,7 @@ import {
   materialReference,
   mix,
   normalView,
+  texture,
   uniform,
   uv,
   vec3,
@@ -540,5 +541,29 @@ describe('DirectNodeSurface persistent TSL->WGSL template disk cache', () => {
     const pExtraProp2 = prepareDirectNodeSurface(mExtraProp2, false);
     expect(pExtraProp2?.shaderKey).toBe(pExtraProp?.shaderKey);
     expect(getDirectNodeSurfaceTemplateCacheStats().hits).toBe(1);
+  });
+
+  it('reuses WeakRef-backed Fn closure templates while live and does not persist closure captures', () => {
+    clearDirectNodeSurfaceTemplateCache();
+    const sharedTex = new DataTexture(new Uint8Array(16), 2, 2);
+    const sharedBias = uniform(0.25);
+    const closedColor = Fn(() => texture(sharedTex, uv()).rgb.add(sharedBias));
+
+    const m1 = new MeshStandardNodeMaterial();
+    m1.colorNode = closedColor();
+    const p1 = prepareDirectNodeSurface(m1, false);
+    expect(p1).toBeDefined();
+    expect(p1?.textureBindings.some((tb) => tb.texture === sharedTex)).toBe(true);
+    expect(getDirectNodeSurfaceTemplateCacheStats().size).toBe(1);
+    expect(getDirectNodeSurfaceTemplateCacheStats().misses).toBe(1);
+
+    // Second material sharing the exact same Fn closure hits the in-memory WeakRef template.
+    const m2 = new MeshStandardNodeMaterial();
+    m2.colorNode = closedColor();
+    const p2 = prepareDirectNodeSurface(m2, false);
+    expect(p2?.shaderKey).toBe(p1?.shaderKey);
+    expect(p2?.textureBindings.some((tb) => tb.texture === sharedTex)).toBe(true);
+    expect(getDirectNodeSurfaceTemplateCacheStats().hits).toBe(1);
+    expect(getDirectNodeSurfaceTemplateCacheStats().diskStores).toBe(0);
   });
 });

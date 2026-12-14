@@ -409,11 +409,11 @@ describe('TSR & TAA GPU regression gates (A2, A3, A7)', () => {
       new Float32Array([-1, -1, 0.5, 1, -1, 0.5, 1, 1, 0.5, -1, -1, 0.5, 1, 1, 0.5, -1, 1, 0.5]),
     );
     const drawUbo = device.createBuffer({
-      size: 88 * 4,
+      size: 100 * 4,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
     const ident = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
-    const uboF32 = new Float32Array(88);
+    const uboF32 = new Float32Array(100);
     uboF32.set(ident, 0);
     uboF32.set(ident, 16);
     uboF32.set(ident, 32);

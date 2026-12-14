@@ -34,14 +34,14 @@
   },
   "dependencies": {
     "@exodus/bytes": "1.16.0",
-    "@forgeax/engine-audio-webaudio": "workspace:*",
+    "@forgeax/engine-audio": "workspace:*",
     "@forgeax/engine-input": "workspace:*",
     "@forgeax/engine-net": "workspace:*",
     "@forgeax/engine-pack": "workspace:*",
     "@forgeax/engine-platform": "workspace:*",
     "@forgeax/engine-types": "workspace:*",
     "@forgeax/engine-ui-blitz": "workspace:*",
-    "@forgeax/engine-wgpu-wasm": "workspace:*",
+    "@forgeax/engine-render-wasm": "workspace:*",
     "@noble/hashes": "^2.2.0",
     "core-js-pure": "3.50.0",
     "event-target-shim": "6.0.2"
@@ -50,8 +50,7 @@
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-geometry": "workspace:*",
-    "@forgeax/engine-import": "workspace:*",
-    "@forgeax/engine-net-websocket": "workspace:*"
+    "@forgeax/engine-import": "workspace:*"
   },
   "forgeax": {
     "metrics": {

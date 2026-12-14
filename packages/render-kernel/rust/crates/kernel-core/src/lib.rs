@@ -8,6 +8,7 @@ pub mod light_bvh;
 pub mod planner;
 pub mod pso;
 pub mod scene;
+pub mod slab;
 
 use crate::arena::FrameBumpArena;
 use crate::cull::{execute_cull, CullParams, CullRecord};
@@ -71,6 +72,7 @@ impl From<PlanError> for KernelCoreError {
 /// Complete backend-agnostic RenderKernel state machine.
 pub struct RenderKernelCore {
     pub scene: RetainedRenderScene,
+    pub slabs: slab::SceneSlabs,
     pub pso_table: PsoTable,
     pub rt_pool: TransientTexturePool,
     pub arena: FrameBumpArena,
@@ -99,6 +101,7 @@ impl RenderKernelCore {
     pub fn new() -> Self {
         Self {
             scene: RetainedRenderScene::new(),
+            slabs: slab::SceneSlabs::new(),
             pso_table: PsoTable::new(),
             rt_pool: TransientTexturePool::new(),
             arena: FrameBumpArena::with_capacity(16384, 4096, 16384, 65536),
@@ -290,6 +293,22 @@ impl RenderKernelCore {
 
     pub fn commit_scene_delta(&mut self, bytes: &[u8]) -> Result<u32, KernelCoreError> {
         Ok(self.scene.apply_scene_delta(bytes)?)
+    }
+
+    /// Propagates dirty local TRS hierarchy rows inside `self.slabs` into `self.scene`
+    /// (updating world transforms, world AABBs, and GPU dirty rows in one Rust pass).
+    pub fn propagate_slabs_and_sync(&mut self) -> u32 {
+        self.slabs.propagate_hierarchy_transforms(&mut self.scene)
+    }
+
+    /// Flushes directly-authored world transforms from `self.slabs.global_transforms` into `self.scene`.
+    pub fn flush_direct_slabs(&mut self) -> u32 {
+        self.slabs.flush_direct_global_transforms(&mut self.scene)
+    }
+
+    /// Computes skinning joints in Rust directly from `self.slabs.global_transforms` into `self.scene.skin_joints`.
+    pub fn compute_skinned_joints(&mut self, bindings: &[slab::SkinBoneBinding]) -> u32 {
+        self.slabs.compute_skinned_joints(bindings, &mut self.scene)
     }
 
     pub fn begin_frame(
@@ -841,6 +860,39 @@ mod tests {
         assert_eq!(ranges.len(), 1);
         assert_eq!(ranges[0].start_row, 0);
         assert_eq!(ranges[0].row_count, 1);
+
+        // Phase B slab contract: OP_SET_TRANSFORMS skips object_id=0 holes and unchanged 64-byte
+        // matrices without marking transform_dirty_rows!
+        scene.clear_dirty_rows();
+        let mut p3 = Vec::new();
+        push_u32(&mut p3, OP_SET_TRANSFORMS as u32);
+        push_u32(&mut p3, 2);
+        push_u32(&mut p3, 0); // free slab hole
+        push_u32(&mut p3, 30); // unchanged matrix [5, 0, 0, 1]
+        for _ in 0..2 {
+            for &v in &[
+                1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 5.0, 0.0, 0.0, 1.0,
+            ] {
+                push_f32(&mut p3, v);
+            }
+        }
+        let mut d3 = Vec::new();
+        push_u32(&mut d3, SCENE_DELTA_MAGIC);
+        push_u32(&mut d3, SCENE_DELTA_VERSION);
+        push_u32(&mut d3, 1);
+        push_u32(&mut d3, 3);
+        push_u32(&mut d3, 2);
+        push_u32(&mut d3, 0);
+        push_u32(&mut d3, 1);
+        push_u32(&mut d3, p3.len() as u32);
+        push_f64(&mut d3, 0.048);
+        push_f64(&mut d3, 0.016);
+        push_f64(&mut d3, 0.048);
+        push_u32(&mut d3, 0);
+        push_u32(&mut d3, 0);
+        d3.extend_from_slice(&p3);
+        assert_eq!(scene.apply_scene_delta(&d3).unwrap(), 3);
+        assert!(scene.transform_dirty_rows.is_empty());
 
         scene.clear_objects();
         assert_eq!(scene.object_count(), 0);
@@ -1844,5 +1896,296 @@ mod tests {
             vec![36, 24, 12],
             "PASS_TAG_FORWARD_OPAQUE must emit pre-mask (<2000), then opaque, then masked"
         );
+    }
+    #[test]
+    fn transparent_instanced_batches_sort_by_queue_and_count_post_cull_scene_draws_and_triangles() {
+        use crate::draw_list::{DRAW_FLAG_SORT_BY_QUEUE, SORT_BACK_TO_FRONT};
+        use crate::scene::{BATCH_INSTANCE_BIT, OBJ_FLAG_TRANSPARENT, OP_SET_INSTANCES};
+        let mut core = RenderKernelCore::new();
+        let mesh = core
+            .register_mesh(MeshMeta {
+                vertex_layout_id: 1,
+                index_count: 36,
+                vertex_count: 24,
+                is_uint32_index: false,
+                topology: 0,
+                submeshes: Vec::new(),
+            })
+            .unwrap();
+        let mat_trans = core
+            .register_material(MaterialMeta {
+                shader_program_id: 1,
+                layout_family_id: LAYOUT_FAMILY_SCENE_4BGL,
+                queue: 3000,
+                render_state_bits: 0x1,
+                variant_flags: 0,
+                param_bytes: Vec::new(),
+                param_dirty: false,
+                dynamic_tex_refs: Vec::new(),
+                bind_group_generation: 0,
+            })
+            .unwrap();
+        let mat_opaque = core
+            .register_material(MaterialMeta {
+                shader_program_id: 2,
+                layout_family_id: LAYOUT_FAMILY_SCENE_4BGL,
+                queue: 2000,
+                render_state_bits: 0,
+                variant_flags: 0,
+                param_bytes: Vec::new(),
+                param_dirty: false,
+                dynamic_tex_refs: Vec::new(),
+                bind_group_generation: 0,
+            })
+            .unwrap();
+
+        let mut payload = Vec::new();
+        push_u32(&mut payload, OP_UPSERT_OBJECTS as u32);
+        push_u32(&mut payload, 3);
+        let objs = [
+            (200u32, mat_trans, 3001u32, 0.0f32),
+            (201u32, mat_trans, 3000u32, 0.0f32),
+            (202u32, mat_opaque, 2000u32, 500.0f32), // far outside frustum -> culled
+        ];
+        for &(oid, mat_id, queue, offset_x) in &objs {
+            push_u32(&mut payload, oid);
+            push_u32(&mut payload, mesh);
+            push_u32(&mut payload, 1);
+            push_u32(&mut payload, mat_id);
+            push_u32(&mut payload, 1);
+            let flags = OBJ_FLAG_VISIBLE
+                | OBJ_FLAG_FRUSTUM_CULLED
+                | if queue >= 3000 { OBJ_FLAG_TRANSPARENT } else { 0 };
+            push_u32(&mut payload, flags);
+            push_u32(&mut payload, 0);
+            push_u32(&mut payload, queue << 16);
+            for &v in &[offset_x - 1.0, -1.0, -1.0, offset_x + 1.0, 1.0, 1.0] {
+                push_f32(&mut payload, v);
+            }
+        }
+        // Set 40 instances on oid 200 (queue 3001) and 60 instances on oid 201 (queue 3000)
+        for &(oid, cnt) in &[(200u32, 40u32), (201u32, 60u32)] {
+            let batch_bytes = 16 + (cnt as usize) * 64;
+            push_u32(&mut payload, OP_SET_INSTANCES as u32);
+            push_u32(&mut payload, batch_bytes as u32);
+            push_u32(&mut payload, oid);
+            push_u32(&mut payload, cnt);
+            push_f32(&mut payload, 0.0);
+            push_f32(&mut payload, 0.0);
+            for _ in 0..cnt {
+                for &v in &[1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0] {
+                    push_f32(&mut payload, v);
+                }
+            }
+        }
+
+        let mut delta = Vec::with_capacity(SCENE_DELTA_HEADER_BYTES + payload.len());
+        push_u32(&mut delta, SCENE_DELTA_MAGIC);
+        push_u32(&mut delta, SCENE_DELTA_VERSION);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 0);
+        push_u32(&mut delta, DELTA_FLAG_BASELINE);
+        push_u32(&mut delta, 3);
+        push_u32(&mut delta, payload.len() as u32);
+        delta.extend_from_slice(&[0u8; 32]);
+        delta.extend_from_slice(&payload);
+        core.commit_scene_delta(&delta).unwrap();
+
+        core.begin_frame(1, 320, 240).unwrap();
+        let identity_vp = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        let cull = core
+            .cull(&CullParams {
+                view_proj: identity_vp,
+                camera_pos: [0.0, 0.0, 5.0],
+                layer_mask: 1,
+                flags: 0,
+                lod_bias: 0.0,
+            })
+            .unwrap();
+        assert_eq!(cull.visible_rows_len, 2);
+
+        let mut cmds = Vec::new();
+        cmds.push(cmd_header(CMD_BEGIN_RENDER_PASS, 11));
+        cmds.push(1);
+        cmds.push(1);
+        cmds.extend_from_slice(&[crate::pso::SURFACE_SWAPCHAIN_HANDLE, 0, 0, 0, 0, 0, 0, 0]);
+        cmds.push(cmd_header(CMD_DRAW_RENDERERS, 11));
+        cmds.push(cull.cull_id);
+        cmds.push(
+            1u32 | ((SORT_BACK_TO_FRONT as u32) << 8) | ((DRAW_FLAG_SORT_BY_QUEUE as u32) << 16),
+        );
+        cmds.push((3999u32 << 16) | 2000);
+        cmds.push(1);
+        cmds.push(0);
+        cmds.push(256);
+        cmds.push(0);
+        cmds.push(0);
+        cmds.push(0);
+        cmds.push(1);
+        // Post-FX fullscreen blit should increment submitted_draw_count, NOT submitted_scene_draw_count or triangles.
+        cmds.push(cmd_header(crate::planner::CMD_DRAW_FULLSCREEN, 5));
+        cmds.extend_from_slice(&[1, 0, 0, 0]);
+        cmds.push(cmd_header(CMD_END_RENDER_PASS, 1));
+
+        let stats = core.submit_frame(&cmds).unwrap();
+        assert_eq!(stats.submitted_draw_count, 3);
+        assert_eq!(stats.submitted_scene_draw_count, 2);
+        assert_eq!(stats.submitted_triangle_count, 12 * (60 + 40));
+
+        let mut inst_counts = Vec::new();
+        let mut c = 0usize;
+        while c < core.resolved_phys_cmds.len() {
+            let hdr = core.resolved_phys_cmds[c];
+            let op = (hdr & 0xFFFF) as u16;
+            let len = (hdr >> 16) as usize;
+            if op == PHYS_DRAW_INDEXED {
+                assert_ne!(core.resolved_phys_cmds[c + 5] & BATCH_INSTANCE_BIT, 0);
+                inst_counts.push(core.resolved_phys_cmds[c + 2]);
+            }
+            c += len;
+        }
+        // Queue 3000 (60 instances) sorted strictly before queue 3001 (40 instances)
+        assert_eq!(inst_counts, vec![60, 40]);
+    }
+
+    #[test]
+    fn render_kernel_core_slabs_drive_hierarchy_skinning_cull_and_submit_end_to_end() {
+        use crate::draw_list::SORT_FRONT_TO_BACK;
+        use crate::planner::{
+            cmd_header, CMD_BEGIN_RENDER_PASS, CMD_DRAW_RENDERERS, CMD_END_RENDER_PASS,
+        };
+        use crate::scene::{
+            DELTA_FLAG_BASELINE, OBJ_FLAG_FRUSTUM_CULLED, OBJ_FLAG_VISIBLE, OP_UPSERT_OBJECTS,
+            SCENE_DELTA_HEADER_BYTES, SCENE_DELTA_MAGIC, SCENE_DELTA_VERSION, SubmeshRange,
+        };
+        use crate::slab::{INVALID_SLAB_SLOT, LocalTransformRow, MAT4_IDENTITY, SkinBoneBinding};
+
+        let mut core = RenderKernelCore::new();
+        let mesh = core
+            .register_mesh(MeshMeta {
+                vertex_layout_id: 0,
+                index_count: 6,
+                vertex_count: 4,
+                is_uint32_index: false,
+                topology: 0,
+                submeshes: vec![SubmeshRange {
+                    first_index: 0,
+                    index_count: 6,
+                    base_vertex: 0,
+                    first_vertex: 0,
+                    vertex_count: 4,
+                }],
+            })
+            .unwrap();
+        let mat = core
+            .register_material(MaterialMeta {
+                shader_program_id: 1,
+                layout_family_id: 0,
+                render_state_bits: 0,
+                variant_flags: 0,
+                queue: 2000,
+                param_bytes: Vec::new(),
+                param_dirty: false,
+                dynamic_tex_refs: Vec::new(),
+                bind_group_generation: 0,
+            })
+            .unwrap();
+
+        let push_u32 = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
+        let push_f32 = |buf: &mut Vec<u8>, v: f32| buf.extend_from_slice(&v.to_le_bytes());
+
+        let mut payload = Vec::new();
+        push_u32(&mut payload, OP_UPSERT_OBJECTS as u32);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, 501);
+        push_u32(&mut payload, mesh);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, mat);
+        push_u32(&mut payload, 1);
+        push_u32(&mut payload, OBJ_FLAG_VISIBLE | OBJ_FLAG_FRUSTUM_CULLED);
+        push_u32(&mut payload, 0);
+        push_u32(&mut payload, 2000u32 << 16);
+        for &v in &[-0.5f32, -0.5, -0.5, 0.5, 0.5, 0.5] {
+            push_f32(&mut payload, v);
+        }
+
+        let mut delta = Vec::with_capacity(SCENE_DELTA_HEADER_BYTES + payload.len());
+        push_u32(&mut delta, SCENE_DELTA_MAGIC);
+        push_u32(&mut delta, SCENE_DELTA_VERSION);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, 0);
+        push_u32(&mut delta, DELTA_FLAG_BASELINE);
+        push_u32(&mut delta, 1);
+        push_u32(&mut delta, payload.len() as u32);
+        delta.extend_from_slice(&[0u8; 32]);
+        delta.extend_from_slice(&payload);
+        core.commit_scene_delta(&delta).unwrap();
+
+        let root_slot = core.slabs.alloc_transform_slot(
+            LocalTransformRow {
+                position: [0.0, 0.0, 0.25],
+                ..Default::default()
+            },
+            INVALID_SLAB_SLOT,
+            0,
+        );
+        let mesh_slot = core.slabs.alloc_transform_slot(
+            LocalTransformRow {
+                position: [0.1, 0.2, 0.25],
+                ..Default::default()
+            },
+            root_slot,
+            501,
+        );
+        assert_eq!(core.propagate_slabs_and_sync(), 2);
+        assert_eq!(
+            core.compute_skinned_joints(&[SkinBoneBinding {
+                bone_transform_slot: mesh_slot,
+                root_inv_slot: INVALID_SLAB_SLOT,
+                dst_joint_index: 0,
+                _pad: 0,
+                inv_bind_matrix: MAT4_IDENTITY,
+            }]),
+            1
+        );
+        assert!((core.scene.skin_joints[0][14] - 0.5).abs() < 1e-5);
+
+        core.begin_frame(1, 320, 240).unwrap();
+        let cull = core
+            .cull(&CullParams {
+                view_proj: MAT4_IDENTITY,
+                camera_pos: [0.0, 0.0, 2.0],
+                layer_mask: 1,
+                flags: 0,
+                lod_bias: 0.0,
+            })
+            .unwrap();
+        assert_eq!(cull.visible_rows_len, 1);
+
+        let mut cmds = Vec::new();
+        cmds.push(cmd_header(CMD_BEGIN_RENDER_PASS, 11));
+        cmds.push(1);
+        cmds.push(1);
+        cmds.extend_from_slice(&[crate::pso::SURFACE_SWAPCHAIN_HANDLE, 0, 0, 0, 0, 0, 0, 0]);
+        cmds.push(cmd_header(CMD_DRAW_RENDERERS, 11));
+        cmds.push(cull.cull_id);
+        cmds.push(1u32 | ((SORT_FRONT_TO_BACK as u32) << 8));
+        cmds.push((2999u32 << 16) | 2000);
+        cmds.push(1);
+        cmds.push(0);
+        cmds.push(256);
+        cmds.push(0);
+        cmds.push(0);
+        cmds.push(0);
+        cmds.push(1);
+        cmds.push(cmd_header(CMD_END_RENDER_PASS, 1));
+
+        let stats = core.submit_frame(&cmds).unwrap();
+        assert_eq!(stats.submitted_scene_draw_count, 1);
+        assert_eq!(stats.submitted_triangle_count, 2);
     }
 }

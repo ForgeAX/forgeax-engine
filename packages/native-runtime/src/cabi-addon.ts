@@ -299,6 +299,18 @@ export interface CabiNativeAddonModule {
   extHasNative(name: string): boolean;
   extInvokeNative(name: string, method: string, payload: Uint8Array): Uint8Array;
   extUnregisterNative(name: string): boolean;
+  rhiReplayOpen(tapeBytes: Uint8Array): number;
+  rhiReplayInfoJson(session: number): string;
+  rhiReplayReadResources(session: number, requestJson: string): Uint8Array;
+  rhiReplayTimeFrame(session: number, optionsJson?: string): Uint8Array;
+  rhiReplayClose(session: number): void;
+  physicsCreateWorld(dim: number, configJson?: string): bigint;
+  physicsDisposeWorld(world: bigint | number): void;
+  physicsExecBatchFxp1(world: bigint | number, cmdBytes: Uint8Array): Uint8Array;
+  physicsQueryFxp1(world: bigint | number, queryBytes: Uint8Array): Uint8Array;
+  physicsSnapshot(world: bigint | number): Uint8Array;
+  physicsRestore(world: bigint | number, bytes: Uint8Array): boolean;
+  physicsCapabilitiesJson(world: bigint | number): string;
 }
 
 export interface CabiRenderKernelHandle {
@@ -343,6 +355,7 @@ export interface CabiRenderKernelHandle {
   destroyMaterial(id: number): void;
   setSkinJoints(slotOffset: number, jointMatrices: Float32Array): void;
   supportsScene4Bgl(): boolean;
+  supportsSplitVertexStreams?(): boolean;
   commitSceneDelta(bytes: Uint8Array): number;
   beginFrame(frameId: number, width: number, height: number): void;
   cull(
@@ -358,7 +371,7 @@ export interface CabiRenderKernelHandle {
     width: number,
     height: number,
     deltaBytes: Uint8Array | null,
-    cullsJson: string,
+    cullsPayload: Uint8Array | string,
     inputCmds: Uint32Array,
     uniformBytes: Uint8Array,
   ): number;
@@ -373,7 +386,12 @@ export interface CabiRenderKernelHandle {
   flush(): void;
   trimPoolTextures(): number;
   recoverDevice(): number;
+  armRhiCapture(optionsJson?: string): number;
+  takeRhiCapture(captureId: number): Uint8Array;
   stats(): Record<string, unknown>;
+  setPassLabels(labels: readonly string[]): void;
+  enablePassTiming(maxPasses?: number, maxFrames?: number): boolean;
+  takePassTimingJson(): string;
   dispose(): void;
 }
 
@@ -921,6 +939,10 @@ export function createCabiNativeAddon(
       return requireFn(host, 'kernelSupportsScene4bgl')(this[FORGEAX_NATIVE_HANDLE]);
     }
 
+    supportsSplitVertexStreams(): boolean {
+      return true;
+    }
+
     commitSceneDelta(bytes: Uint8Array): number {
       return requireFn(host, 'kernelCommitSceneDelta')(
         this[FORGEAX_NATIVE_HANDLE],
@@ -971,10 +993,41 @@ export function createCabiNativeAddon(
       width: number,
       height: number,
       deltaBytes: Uint8Array | null,
-      cullsJson: string,
+      cullsPayload: Uint8Array | string,
       inputCmds: Uint32Array,
       uniformBytes: Uint8Array,
     ): number {
+      let cullsBytes: Uint8Array;
+      if (typeof cullsPayload === 'string') {
+        const parsed =
+          cullsPayload.length === 0 || cullsPayload === '[]'
+            ? []
+            : (JSON.parse(cullsPayload) as Array<{
+                viewProj: ArrayLike<number>;
+                cameraPos: ArrayLike<number>;
+                layerMask?: number;
+                flags?: number;
+                lodBias?: number;
+              }>);
+        const buf = new ArrayBuffer(parsed.length * 88);
+        const f32 = new Float32Array(buf);
+        const u32 = new Uint32Array(buf);
+        for (let i = 0; i < parsed.length; i++) {
+          const c = parsed[i];
+          if (!c) continue;
+          const base = i * 22;
+          for (let j = 0; j < 16; j++) f32[base + j] = c.viewProj[j] ?? 0;
+          f32[base + 16] = c.cameraPos[0] ?? 0;
+          f32[base + 17] = c.cameraPos[1] ?? 0;
+          f32[base + 18] = c.cameraPos[2] ?? 0;
+          u32[base + 19] = (c.layerMask ?? 0xffff_ffff) >>> 0;
+          u32[base + 20] = (c.flags ?? 0) >>> 0;
+          f32[base + 21] = c.lodBias ?? 0;
+        }
+        cullsBytes = new Uint8Array(buf);
+      } else {
+        cullsBytes = viewAsBytes(cullsPayload);
+      }
       return Number(
         requireFn(host, 'kernelSubmitPipelinedFrameAsync')(
           this[FORGEAX_NATIVE_HANDLE],
@@ -982,7 +1035,7 @@ export function createCabiNativeAddon(
           width,
           height,
           viewAsBytes(deltaBytes),
-          cullsJson,
+          cullsBytes,
           viewAsBytes(inputCmds),
           viewAsBytes(uniformBytes),
         ),
@@ -1040,9 +1093,38 @@ export function createCabiNativeAddon(
       return Number(requireFn(host, 'kernelRecoverDevice')(this[FORGEAX_NATIVE_HANDLE]));
     }
 
+    armRhiCapture(optionsJson = '{}'): number {
+      return Number(
+        requireFn(host, 'kernelArmRhiCapture')(this[FORGEAX_NATIVE_HANDLE], optionsJson),
+      );
+    }
+
+    takeRhiCapture(captureId: number): Uint8Array {
+      return requireFn(host, 'kernelTakeRhiCapture')(
+        this[FORGEAX_NATIVE_HANDLE],
+        BigInt(Math.max(0, Math.trunc(captureId))),
+      );
+    }
+
     stats(): Record<string, unknown> {
       const raw = requireFn(host, 'kernelStatsJson')(this[FORGEAX_NATIVE_HANDLE]);
       return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+    }
+
+    setPassLabels(labels: readonly string[]): void {
+      host.kernelSetPassLabels?.(this[FORGEAX_NATIVE_HANDLE], JSON.stringify(labels));
+    }
+
+    enablePassTiming(maxPasses = 256, maxFrames = 4): boolean {
+      if (typeof host.kernelEnablePassTiming !== 'function') return false;
+      return Boolean(
+        host.kernelEnablePassTiming(this[FORGEAX_NATIVE_HANDLE], maxPasses, maxFrames),
+      );
+    }
+
+    takePassTimingJson(): string {
+      if (typeof host.kernelTakePassTimingJson !== 'function') return '';
+      return host.kernelTakePassTimingJson(this[FORGEAX_NATIVE_HANDLE]) ?? '';
     }
 
     dispose(): void {
@@ -1451,6 +1533,7 @@ export function createCabiNativeAddon(
     }
 
     private readonly singleIdScratch = new BigUint64Array(1);
+    private cachedPaintBackend: string | undefined;
 
     private decodeFloat64Bytes(raw: Uint8Array): Float64Array {
       if (raw.byteOffset % 8 === 0) {
@@ -2030,7 +2113,10 @@ export function createCabiNativeAddon(
     }
 
     paint_backend(): string {
-      return this.queryJson<string>('paint_backend');
+      if (this.cachedPaintBackend === undefined) {
+        this.cachedPaintBackend = this.queryJson<string>('paint_backend');
+      }
+      return this.cachedPaintBackend;
     }
 
     is_compositor_active(): boolean {
@@ -2235,6 +2321,54 @@ export function createCabiNativeAddon(
     },
     extUnregisterNative(name: string) {
       return requireFn(host, 'extUnregister')(name);
+    },
+    rhiReplayOpen(tapeBytes: Uint8Array) {
+      return Number(requireFn(host, 'rhiReplayOpen')(viewAsBytes(tapeBytes)));
+    },
+    rhiReplayInfoJson(session: number) {
+      return requireFn(host, 'rhiReplayInfoJson')(BigInt(session));
+    },
+    rhiReplayReadResources(session: number, requestJson: string) {
+      return requireFn(host, 'rhiReplayReadResources')(BigInt(session), requestJson);
+    },
+    rhiReplayTimeFrame(session: number, optionsJson = '{}') {
+      return requireFn(host, 'rhiReplayTimeFrame')(BigInt(session), optionsJson);
+    },
+    rhiReplayClose(session: number) {
+      requireFn(host, 'rhiReplayClose')(BigInt(session));
+    },
+    physicsCreateWorld(dim: number, configJson = '{}') {
+      return requireFn(host, 'physicsCreateWorld')(dim >>> 0, configJson);
+    },
+    physicsDisposeWorld(world: bigint | number) {
+      requireFn(host, 'physicsDisposeWorld')(typeof world === 'bigint' ? world : BigInt(world));
+    },
+    physicsExecBatchFxp1(world: bigint | number, cmdBytes: Uint8Array) {
+      return requireFn(host, 'physicsExecBatchFxp1')(
+        typeof world === 'bigint' ? world : BigInt(world),
+        viewAsBytes(cmdBytes),
+      );
+    },
+    physicsQueryFxp1(world: bigint | number, queryBytes: Uint8Array) {
+      return requireFn(host, 'physicsQueryFxp1')(
+        typeof world === 'bigint' ? world : BigInt(world),
+        viewAsBytes(queryBytes),
+      );
+    },
+    physicsSnapshot(world: bigint | number) {
+      return requireFn(host, 'physicsSnapshot')(typeof world === 'bigint' ? world : BigInt(world));
+    },
+    physicsRestore(world: bigint | number, bytes: Uint8Array) {
+      return requireFn(host, 'physicsRestore')(
+        typeof world === 'bigint' ? world : BigInt(world),
+        viewAsBytes(bytes),
+      );
+    },
+    physicsCapabilitiesJson(world: bigint | number) {
+      return requireFn(
+        host,
+        'physicsCapabilitiesJson',
+      )(typeof world === 'bigint' ? world : BigInt(world));
     },
   };
 }

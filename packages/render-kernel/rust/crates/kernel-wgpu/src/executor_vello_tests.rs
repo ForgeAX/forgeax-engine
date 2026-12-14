@@ -73,7 +73,7 @@ fn run_pass(
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test.ui") });
     let ran = exec
-        .encode_native_ui_pass(&mut encoder, tex_id, source)
+        .encode_native_ui_pass(&mut encoder, tex_id, source, None)
         .expect("encode_native_ui_pass");
     exec.queue.submit(std::iter::once(encoder.finish()));
     ran

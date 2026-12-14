@@ -1,4 +1,4 @@
-import type { HostAudioConsumer } from '@forgeax/engine-audio-webaudio';
+import type { HostAudioConsumer } from '@forgeax/engine-audio/webaudio';
 import { attachBrowserInputBackend, type InputBackend } from '@forgeax/engine-input';
 import {
   type DisplayFacts,
@@ -6,7 +6,7 @@ import {
   type PlatformRelease,
   releasePlatformResources,
 } from '@forgeax/engine-platform';
-import { createBrowserPlatform } from '@forgeax/engine-platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine-platform/browser';
 import { beginLoadTimeline, err, ok, type Result } from '@forgeax/engine-types';
 import {
   publishBrowserFrameCompleted,

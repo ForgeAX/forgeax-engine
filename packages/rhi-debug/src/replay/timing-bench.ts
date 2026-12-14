@@ -292,7 +292,7 @@ export function runJobs(
   restore: ReplayRestore,
   signal: AbortSignal | undefined,
 ): Promise<Result<TimedReplay[], RhiDebugError>> {
-  return restore.pipelineDepth > 0
+  return restore.pipelineDepth > 0 && host.replayTimedFrame === undefined
     ? replayPipelined(host, jobs, restore.pipelineDepth, signal)
     : sequential(host, jobs, signal);
 }
@@ -410,7 +410,7 @@ export function passBenchmarks(
     (pass, slot): PassBenchmark => ({
       passIndex: pass.passIndex,
       kind: pass.kind,
-      label: passLabel(host.context.tape, pass.beginEventIndex),
+      label: passLabel(host.context.tape, pass.beginEventIndex, host.index),
       workIndices: pass.workIndices,
       gpu: slotStats(base, slot),
       ...(ablated === undefined ? {} : { ablatedGpu: slotStats(ablated, slot) }),

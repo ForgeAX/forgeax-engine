@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { OpReport } from '../model';
 import { type IdentityCheck, SPIKE_CASES } from './boolean-cases';
 
-const REPORT = new URL('../../reports/boolean-spike.json', import.meta.url);
+const REPORT = new URL('../../baselines/boolean-spike.json', import.meta.url);
 
 interface CaseResult {
   readonly name: string;

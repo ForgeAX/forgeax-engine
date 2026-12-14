@@ -22,8 +22,280 @@ use forgeax_render_kernel_core::scene::RetainedRenderScene;
 /// High-bit tag stored in `NativeShader.max_vertex_stream_count` to select an explicit bitmask of
 /// mesh split vertex stream indices (bits 0..30) instead of a contiguous prefix count.
 /// Example: `SPLIT_STREAM_MASK_TAG_BIT | 0b101` binds mesh streams 0 and 2 while skipping stream 1.
+struct PreparedRenderPso {
+    shader_id: u32,
+    is_4bgl: bool,
+    is_depth_only: bool,
+    has_custom_mat_layout: bool,
+    custom_layout_idx: Option<usize>,
+    color_formats: Vec<wgpu::TextureFormat>,
+    depth_format: Option<wgpu::TextureFormat>,
+    pub(super) pso_label: String,
+    pub(super) layout: Option<wgpu::PipelineLayout>,
+    pub(super) vertex_module: wgpu::ShaderModule,
+    pub(super) vertex_entry: String,
+    pub(super) fragment_module: wgpu::ShaderModule,
+    pub(super) fragment_entry: Option<String>,
+    pub(super) color_targets: Vec<Option<wgpu::ColorTargetState>>,
+    pub(super) owned_attrs: Vec<Vec<wgpu::VertexAttribute>>,
+    pub(super) vb_specs: Vec<Option<(u64, wgpu::VertexStepMode)>>,
+    pub(super) primitive: wgpu::PrimitiveState,
+    pub(super) depth_stencil: Option<wgpu::DepthStencilState>,
+    pub(super) multisample: wgpu::MultisampleState,
+}
+
+impl PreparedRenderPso {
+    fn compile(
+        &self,
+        device: &wgpu::Device,
+        pso_cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::RenderPipeline {
+        let vb_layouts: Vec<Option<wgpu::VertexBufferLayout<'_>>> = self
+            .vb_specs
+            .iter()
+            .enumerate()
+            .map(|(idx, spec)| {
+                spec.map(|(array_stride, step_mode)| wgpu::VertexBufferLayout {
+                    array_stride,
+                    step_mode,
+                    attributes: &self.owned_attrs[idx],
+                })
+            })
+            .collect();
+        super::apple_autoreleasepool(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&self.pso_label),
+                layout: self.layout.as_ref(),
+                vertex: wgpu::VertexState {
+                    module: &self.vertex_module,
+                    entry_point: Some(&self.vertex_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &vb_layouts,
+                },
+                fragment: if self.is_depth_only {
+                    self.fragment_entry
+                        .as_deref()
+                        .map(|ep| wgpu::FragmentState {
+                            module: &self.fragment_module,
+                            entry_point: Some(ep),
+                            compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            targets: &[],
+                        })
+                } else {
+                    Some(wgpu::FragmentState {
+                        module: &self.fragment_module,
+                        entry_point: Some(self.fragment_entry.as_deref().unwrap_or("fs_main")),
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        targets: &self.color_targets,
+                    })
+                },
+                primitive: self.primitive,
+                depth_stencil: self.depth_stencil.clone(),
+                multisample: self.multisample,
+                multiview_mask: None,
+                cache: pso_cache,
+            })
+        })
+    }
+}
+
+type FullscreenPsoFormat = (u32, Vec<wgpu::TextureFormat>, Option<wgpu::TextureFormat>);
+
+struct PreparedFullscreenPso {
+    shader_key: u32,
+    target_samples: u32,
+    fmt_key: Option<FullscreenPsoFormat>,
+    label: String,
+    module: wgpu::ShaderModule,
+    layout: Option<wgpu::PipelineLayout>,
+    vertex_entry: String,
+    fragment_entry: String,
+    color_targets: Vec<Option<wgpu::ColorTargetState>>,
+    depth_stencil: Option<wgpu::DepthStencilState>,
+    multisample: wgpu::MultisampleState,
+}
+
+impl PreparedFullscreenPso {
+    fn compile(
+        &self,
+        device: &wgpu::Device,
+        pso_cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::RenderPipeline {
+        super::apple_autoreleasepool(|| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(&self.label),
+                layout: self.layout.as_ref(),
+                vertex: wgpu::VertexState {
+                    module: &self.module,
+                    entry_point: Some(&self.vertex_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &self.module,
+                    entry_point: Some(&self.fragment_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &self.color_targets,
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: self.depth_stencil.clone(),
+                multisample: self.multisample,
+                multiview_mask: None,
+                cache: pso_cache,
+            })
+        })
+    }
+}
+
+struct PreparedComputePso {
+    shader_key: u32,
+    label: String,
+    module: wgpu::ShaderModule,
+    layout: Option<wgpu::PipelineLayout>,
+    compute_entry: String,
+}
+
+impl PreparedComputePso {
+    fn compile(
+        &self,
+        device: &wgpu::Device,
+        pso_cache: Option<&wgpu::PipelineCache>,
+    ) -> wgpu::ComputePipeline {
+        super::apple_autoreleasepool(|| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(&self.label),
+                layout: self.layout.as_ref(),
+                module: &self.module,
+                entry_point: Some(&self.compute_entry),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: pso_cache,
+            })
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum AuxiliaryPrewarmRequest {
+    Fullscreen {
+        shader_id: u32,
+        samples: u32,
+        color_formats: Vec<wgpu::TextureFormat>,
+        depth_format: Option<wgpu::TextureFormat>,
+    },
+    Compute(u32),
+}
+
+enum PreparedAuxiliaryPso {
+    Fullscreen(PreparedFullscreenPso),
+    Compute(PreparedComputePso),
+}
+
+enum CompiledAuxiliaryPso {
+    Fullscreen(wgpu::RenderPipeline),
+    Compute(wgpu::ComputePipeline),
+}
+
+type RenderPsoCacheKey = (
+    [u32; 4],
+    u32,
+    Vec<wgpu::TextureFormat>,
+    Option<wgpu::TextureFormat>,
+);
+
+#[derive(Clone)]
+pub(super) struct RenderPrewarmRequest {
+    pub(super) words: [u32; 4],
+    pub(super) slot: u32,
+    pub(super) samples: u32,
+    pub(super) color_formats: Vec<wgpu::TextureFormat>,
+    pub(super) depth_format: Option<wgpu::TextureFormat>,
+}
+
+impl RenderPrewarmRequest {
+    fn ensure(self, executor: &mut WgpuKernelExecutor) {
+        let [w0, w1, w2, w3] = self.words;
+        executor.ensure_render_pipeline(
+            w0,
+            w1,
+            w2,
+            w3,
+            self.slot,
+            self.samples,
+            &self.color_formats,
+            self.depth_format,
+        );
+    }
+}
+
+struct PreparedRenderInstall {
+    slot_id: u32,
+    key: RenderPsoCacheKey,
+    use_fmt_override: bool,
+    pipeline: PreparedRenderPso,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parallel_compile_batch<T: Sync, P: Send>(
+    jobs: &[T],
+    compile: impl Fn(&T) -> P + Sync,
+) -> Vec<P> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8)
+        .min(jobs.len());
+    if workers <= 1 {
+        return jobs.iter().map(compile).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut output: Vec<_> = std::iter::repeat_with(|| None).take(jobs.len()).collect();
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut completed = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(index) else {
+                            break;
+                        };
+                        completed.push((index, compile(job)));
+                    }
+                    completed
+                })
+            })
+            .collect();
+        for thread in threads {
+            for (index, pipeline) in thread.join().expect("pipeline worker panicked") {
+                output[index] = Some(pipeline);
+            }
+        }
+    });
+    output
+        .into_iter()
+        .map(|pipeline| pipeline.expect("missing pipeline result"))
+        .collect()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn parallel_compile_batch<T, P>(jobs: &[T], compile: impl Fn(&T) -> P) -> Vec<P> {
+    jobs.iter().map(compile).collect()
+}
+
 pub const SPLIT_STREAM_MASK_TAG_BIT: u32 = 0x8000_0000;
 pub(crate) const MAX_SPLIT_VERTEX_STREAMS: usize = 16;
+
+/// Encodes `vertex_stream_mask` (taking precedence when present) or `max_vertex_stream_count`
+/// into the compact `Option<u32>` selector stored on `NativeShader.max_vertex_stream_count`.
+#[inline]
+pub fn encode_vertex_stream_mask_selector(
+    vertex_stream_mask: Option<u32>,
+    max_vertex_stream_count: Option<u32>,
+) -> Option<u32> {
+    vertex_stream_mask
+        .map(|mask| SPLIT_STREAM_MASK_TAG_BIT | (mask & 0x7FFF_FFFF))
+        .or(max_vertex_stream_count)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct SplitStreamBinding {
@@ -301,7 +573,9 @@ impl WgpuKernelExecutor {
         let idx = slot_id as usize;
         if sample_count > 1 {
             if idx < MAX_DENSE_SLOT {
-                self.pso_by_slot_msaa.get(idx).and_then(|entry| entry.as_ref())
+                self.pso_by_slot_msaa
+                    .get(idx)
+                    .and_then(|entry| entry.as_ref())
             } else {
                 self.pso_by_slot_msaa_overflow.get(&slot_id)
             }
@@ -423,7 +697,13 @@ impl WgpuKernelExecutor {
             .or_else(|| self.dynamic_textures.get(&handle))
     }
 
-    pub(super) fn resolve_pso_layout_kind(&self, w0: u32, w1: u32, w2: u32, w3: u32) -> PsoLayoutKind {
+    pub(super) fn resolve_pso_layout_kind(
+        &self,
+        w0: u32,
+        w1: u32,
+        w2: u32,
+        w3: u32,
+    ) -> PsoLayoutKind {
         if self.scene_4bgl.is_none() {
             return PsoLayoutKind::Custom;
         }
@@ -515,8 +795,7 @@ impl WgpuKernelExecutor {
             ) else {
                 return false;
             };
-            let stream_key =
-                split_selected_stream_layout_key(streams, &bindings[..binding_count]);
+            let stream_key = split_selected_stream_layout_key(streams, &bindings[..binding_count]);
             let variant_key = (
                 key,
                 target_samples,
@@ -589,7 +868,11 @@ impl WgpuKernelExecutor {
         pass_color_formats: &[wgpu::TextureFormat],
         pass_depth_format: Option<wgpu::TextureFormat>,
         streams: &[NativeMeshVertexStreamDesc],
-    ) -> Option<(&PsoEntry, [SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS], usize)> {
+    ) -> Option<(
+        &PsoEntry,
+        [SplitStreamBinding; MAX_SPLIT_VERTEX_STREAMS],
+        usize,
+    )> {
         let key = [w0, w1, w2, w3];
         let target_samples = if pass_sample_count > 1 { 4 } else { 1 };
         let shader_id = Self::shader_map_key(PsoKey::shader_program_id(key));
@@ -624,6 +907,27 @@ impl WgpuKernelExecutor {
         pass_color_formats: &[wgpu::TextureFormat],
         pass_depth_format: Option<wgpu::TextureFormat>,
     ) {
+        if let Some(job) = self.prepare_render_prewarm(
+            [w0, w1, w2, w3],
+            slot_id,
+            pass_sample_count,
+            pass_color_formats,
+            pass_depth_format,
+        ) {
+            let pipeline = job.pipeline.compile(&self.device, self.render_pso_cache());
+            self.install_render_prewarm(job, pipeline);
+        }
+    }
+
+    fn prepare_render_prewarm(
+        &mut self,
+        key: [u32; 4],
+        slot_id: u32,
+        pass_sample_count: u32,
+        pass_color_formats: &[wgpu::TextureFormat],
+        pass_depth_format: Option<wgpu::TextureFormat>,
+    ) -> Option<PreparedRenderInstall> {
+        let [w0, w1, w2, w3] = key;
         let target_samples = if pass_sample_count > 1 { 4 } else { 1 };
         if slot_id != 0 {
             if let Some(entry) = self.get_pso_slot(slot_id, target_samples) {
@@ -634,32 +938,36 @@ impl WgpuKernelExecutor {
                     || pass_depth_format.is_none()
                     || entry.depth_format == pass_depth_format;
                 if color_ok && depth_ok {
-                    return;
+                    return None;
                 }
             }
         }
-        let key = [w0, w1, w2, w3];
         let pass_tag = (w0 & 0xFF) as u8;
         let shader_id = Self::shader_map_key(PsoKey::shader_program_id(key));
         let default_color_fmt = self.swapchain_format();
 
         let use_fmt_override = {
             let Some(shader) = self.shaders.get(&shader_id) else {
-                return;
+                return None;
             };
             let is_depth_only = is_depth_only_render_pipeline(pass_tag, &shader.desc);
             let shader_default_formats =
                 shader_default_color_formats(&shader.desc, default_color_fmt);
             let need_color_override = !is_depth_only
-                && !pass_color_formats.is_empty()
-                && shader.desc.color_targets.is_empty()
+                && can_override_render_color_formats(&shader.desc, pass_color_formats)
                 && pass_color_formats != shader_default_formats.as_slice();
             let shader_default_depth = shader
                 .desc
                 .depth_stencil
                 .as_ref()
                 .map(|ds| parse_texture_format(&ds.format))
-                .or_else(|| shader.desc.depth_format.as_deref().map(parse_texture_format));
+                .or_else(|| {
+                    shader
+                        .desc
+                        .depth_format
+                        .as_deref()
+                        .map(parse_texture_format)
+                });
             let need_depth_override = pass_depth_format.is_some()
                 && shader_default_depth.is_some()
                 && pass_depth_format != shader_default_depth;
@@ -674,11 +982,11 @@ impl WgpuKernelExecutor {
                 pass_depth_format,
             );
             if self.pso_by_key_fmt.contains_key(&fmt_key) {
-                return;
+                return None;
             }
         } else {
             if slot_id != 0 && self.get_pso_slot(slot_id, target_samples).is_some() {
-                return;
+                return None;
             }
             let existing_entry = if target_samples > 1 {
                 self.pso_by_key_msaa.get(&key)
@@ -690,11 +998,11 @@ impl WgpuKernelExecutor {
                     let cloned = existing.clone();
                     self.set_pso_slot(slot_id, target_samples, cloned);
                 }
-                return;
+                return None;
             }
         }
 
-        let Some(entry) = self.compile_render_pipeline_entry(
+        let pipeline = self.prepare_render_pipeline_entry(
             w0,
             w1,
             w2,
@@ -704,19 +1012,36 @@ impl WgpuKernelExecutor {
             pass_color_formats,
             pass_depth_format,
             None,
-        ) else {
-            return;
+        )?;
+        let cache_key = if use_fmt_override {
+            (
+                key,
+                target_samples,
+                pass_color_formats.to_vec(),
+                pass_depth_format,
+            )
+        } else {
+            (key, target_samples, Vec::new(), None)
         };
-        if use_fmt_override {
-            self.pso_by_key_fmt.insert(
-                (
-                    key,
-                    target_samples,
-                    pass_color_formats.to_vec(),
-                    pass_depth_format,
-                ),
-                entry,
-            );
+        Some(PreparedRenderInstall {
+            slot_id,
+            key: cache_key,
+            use_fmt_override,
+            pipeline,
+        })
+    }
+
+    fn install_render_prewarm(
+        &mut self,
+        job: PreparedRenderInstall,
+        pipeline: wgpu::RenderPipeline,
+    ) {
+        let slot_id = job.slot_id;
+        let key = job.key.0;
+        let target_samples = job.key.1;
+        let entry = self.finish_render_pipeline(job.pipeline, pipeline);
+        if job.use_fmt_override {
+            self.pso_by_key_fmt.insert(job.key, entry);
         } else {
             if target_samples > 1 {
                 self.pso_by_key_msaa.insert(key, entry.clone());
@@ -727,6 +1052,52 @@ impl WgpuKernelExecutor {
                 self.set_pso_slot(slot_id, target_samples, entry);
             }
         }
+    }
+
+    fn render_pso_cache(&self) -> Option<&wgpu::PipelineCache> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.pipeline_cache.as_ref().map(|cache| cache.cache());
+        #[cfg(target_arch = "wasm32")]
+        return None;
+    }
+
+    pub(super) fn can_parallel_prewarm(&self, eager_reclaim: bool) -> bool {
+        !eager_reclaim && self.backend_name.eq_ignore_ascii_case("dx12")
+    }
+
+    pub(super) fn prewarm_render_batch(&mut self, requests: Vec<RenderPrewarmRequest>) -> u32 {
+        if requests.is_empty() {
+            return 0;
+        }
+        let before = self.compiled_psos_this_frame;
+        let mut jobs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut aliases = Vec::new();
+        for request in requests {
+            if let Some(job) = self.prepare_render_prewarm(
+                request.words,
+                request.slot,
+                request.samples,
+                &request.color_formats,
+                request.depth_format,
+            ) {
+                if seen.insert(job.key.clone()) {
+                    jobs.push(job);
+                } else if !job.use_fmt_override {
+                    aliases.push(request);
+                }
+            }
+        }
+        let device = &self.device;
+        let cache = self.render_pso_cache();
+        let outputs = parallel_compile_batch(&jobs, |job| job.pipeline.compile(device, cache));
+        for (job, pipeline) in jobs.into_iter().zip(outputs) {
+            self.install_render_prewarm(job, pipeline);
+        }
+        for request in aliases {
+            request.ensure(self);
+        }
+        self.compiled_psos_this_frame.saturating_sub(before)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -742,6 +1113,34 @@ impl WgpuKernelExecutor {
         pass_depth_format: Option<wgpu::TextureFormat>,
         vb_override: Option<&[NativeVertexBufferLayout]>,
     ) -> Option<PsoEntry> {
+        let job = self.prepare_render_pipeline_entry(
+            w0,
+            w1,
+            w2,
+            w3,
+            slot_id,
+            target_samples,
+            pass_color_formats,
+            pass_depth_format,
+            vb_override,
+        )?;
+        let pipeline = job.compile(&self.device, self.render_pso_cache());
+        Some(self.finish_render_pipeline(job, pipeline))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_render_pipeline_entry(
+        &mut self,
+        w0: u32,
+        w1: u32,
+        w2: u32,
+        w3: u32,
+        slot_id: u32,
+        target_samples: u32,
+        pass_color_formats: &[wgpu::TextureFormat],
+        pass_depth_format: Option<wgpu::TextureFormat>,
+        vb_override: Option<&[NativeVertexBufferLayout]>,
+    ) -> Option<PreparedRenderPso> {
         let key = [w0, w1, w2, w3];
         let pass_tag = (w0 & 0xFF) as u8;
         // The key word holds the whole handle; the shader map is keyed by `shader_map_key`.
@@ -765,8 +1164,7 @@ impl WgpuKernelExecutor {
             let shader_default_formats =
                 shader_default_color_formats(&shader.desc, default_color_fmt);
             let need_color_override = !is_depth_only
-                && !pass_color_formats.is_empty()
-                && shader.desc.color_targets.is_empty()
+                && can_override_render_color_formats(&shader.desc, pass_color_formats)
                 && pass_color_formats != shader_default_formats.as_slice();
             let custom_layout_opt = if matches!(
                 layout_kind,
@@ -855,7 +1253,8 @@ impl WgpuKernelExecutor {
                 .desc
                 .color_targets
                 .iter()
-                .map(|ct| {
+                .enumerate()
+                .map(|(index, ct)| {
                     let ct_blend = if let Some(ref custom) = ct.blend_state {
                         Some(parse_custom_blend_state(custom))
                     } else {
@@ -870,7 +1269,11 @@ impl WgpuKernelExecutor {
                         .map(wgpu::ColorWrites::from_bits_truncate)
                         .unwrap_or(wgpu::ColorWrites::ALL);
                     Some(wgpu::ColorTargetState {
-                        format: parse_texture_format(&ct.format),
+                        format: if need_color_override {
+                            pass_color_formats[index]
+                        } else {
+                            parse_texture_format(&ct.format)
+                        },
                         blend: ct_blend,
                         write_mask,
                     })
@@ -933,21 +1336,20 @@ impl WgpuKernelExecutor {
                     .collect()
             })
             .collect();
-        let vb_layouts: Vec<Option<wgpu::VertexBufferLayout<'_>>> = effective_vb_layouts
+        let vb_specs = effective_vb_layouts
             .iter()
-            .enumerate()
-            .map(|(idx, vb)| {
+            .map(|vb| {
                 if vb.array_stride == 0 && vb.attributes.is_empty() {
                     None
                 } else {
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: vb.array_stride,
-                        step_mode: match vb.step_mode.as_deref() {
-                            Some("instance") => wgpu::VertexStepMode::Instance,
-                            _ => wgpu::VertexStepMode::Vertex,
+                    Some((
+                        vb.array_stride,
+                        if vb.step_mode.as_deref() == Some("instance") {
+                            wgpu::VertexStepMode::Instance
+                        } else {
+                            wgpu::VertexStepMode::Vertex
                         },
-                        attributes: &owned_attrs[idx],
-                    })
+                    ))
                 }
             })
             .collect();
@@ -965,10 +1367,8 @@ impl WgpuKernelExecutor {
                 2 => Some(wgpu::Face::Front),
                 _ => None,
             });
-        let front_face = decode_render_state_front_face(
-            render_state_bits,
-            shader.desc.front_face.as_deref(),
-        );
+        let front_face =
+            decode_render_state_front_face(render_state_bits, shader.desc.front_face.as_deref());
         let depth_stencil = if let Some(ref ds) = shader.desc.depth_stencil {
             Some(wgpu::DepthStencilState {
                 format: pass_depth_format.unwrap_or_else(|| parse_texture_format(&ds.format)),
@@ -1057,92 +1457,28 @@ impl WgpuKernelExecutor {
             shader.desc.sample_count.max(1)
         };
 
-        let shader_module = shader.module.as_ref()?;
-        let fragment_module = shader.fragment_module.as_ref().unwrap_or(shader_module);
-        #[cfg(not(target_arch = "wasm32"))]
-        let pso_cache = self.pipeline_cache.as_ref().map(|c| c.cache());
-        #[cfg(target_arch = "wasm32")]
-        let pso_cache: Option<&wgpu::PipelineCache> = None;
-        let pso = super::apple_autoreleasepool(|| {
-            self.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(&pso_label),
-                    layout,
-                    vertex: wgpu::VertexState {
-                        module: shader_module,
-                        entry_point: Some(
-                            shader
-                                .desc
-                                .vertex_entry_point
-                                .as_deref()
-                                .unwrap_or("vs_main"),
-                        ),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &vb_layouts,
-                    },
-                    fragment: if is_depth_only {
-                        shader
-                            .desc
-                            .fragment_entry_point
-                            .as_deref()
-                            .map(|ep| wgpu::FragmentState {
-                                module: fragment_module,
-                                entry_point: Some(ep),
-                                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                                targets: &[],
-                            })
-                    } else {
-                        Some(wgpu::FragmentState {
-                            module: fragment_module,
-                            entry_point: Some(
-                                shader
-                                    .desc
-                                    .fragment_entry_point
-                                    .as_deref()
-                                    .unwrap_or("fs_main"),
-                            ),
-                            compilation_options: wgpu::PipelineCompilationOptions::default(),
-                            targets: &color_targets,
-                        })
-                    },
-                    primitive: wgpu::PrimitiveState {
-                        topology,
-                        front_face,
-                        cull_mode,
-                        ..Default::default()
-                    },
-                    depth_stencil,
-                    multisample: wgpu::MultisampleState {
-                        count: msaa_count,
-                        mask: !0,
-                        alpha_to_coverage_enabled: !is_depth_only
-                            && color_targets
-                                .first()
-                                .and_then(|t| t.as_ref())
-                                .is_some_and(|t| texture_format_has_alpha(t.format))
-                            && decode_render_state_alpha_to_coverage(
-                                render_state_bits,
-                                shader.desc.alpha_to_coverage,
-                                msaa_count,
-                            ),
-                    },
-                    multiview_mask: None,
-                    cache: pso_cache,
-                })
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(ref mut pc) = self.pipeline_cache {
-            pc.note_pipeline_compiled();
-        }
-        self.compiled_psos_this_frame = self.compiled_psos_this_frame.saturating_add(1);
-        if let Some(s) = self.shaders.get_mut(&shader_id) {
-            s.has_compiled_pso = true;
-        }
-        Some(PsoEntry {
-            pipeline: pso,
+        let vertex_module = shader.module.as_ref()?.clone();
+        let fragment_module = shader
+            .fragment_module
+            .as_ref()
+            .unwrap_or(&vertex_module)
+            .clone();
+        let alpha_to_coverage = !is_depth_only
+            && color_targets
+                .first()
+                .and_then(|t| t.as_ref())
+                .is_some_and(|t| texture_format_has_alpha(t.format))
+            && decode_render_state_alpha_to_coverage(
+                render_state_bits,
+                shader.desc.alpha_to_coverage,
+                msaa_count,
+            );
+        Some(PreparedRenderPso {
+            shader_id,
             is_4bgl,
+            is_depth_only,
             has_custom_mat_layout,
-            custom_mat_layout_idx: custom_layout_idx,
+            custom_layout_idx,
             color_formats: if is_depth_only {
                 Vec::new()
             } else if need_color_override {
@@ -1151,10 +1487,59 @@ impl WgpuKernelExecutor {
                 shader_default_formats
             },
             depth_format: compiled_depth_format,
+            pso_label,
+            layout: layout.cloned(),
+            vertex_module,
+            vertex_entry: shader
+                .desc
+                .vertex_entry_point
+                .as_deref()
+                .unwrap_or("vs_main")
+                .to_owned(),
+            fragment_module,
+            fragment_entry: shader.desc.fragment_entry_point.clone(),
+            color_targets,
+            owned_attrs,
+            vb_specs,
+            primitive: wgpu::PrimitiveState {
+                topology,
+                front_face,
+                cull_mode,
+                ..Default::default()
+            },
+            depth_stencil,
+            multisample: wgpu::MultisampleState {
+                count: msaa_count,
+                mask: !0,
+                alpha_to_coverage_enabled: alpha_to_coverage,
+            },
+        })
+    }
+
+    fn finish_render_pipeline(
+        &mut self,
+        job: PreparedRenderPso,
+        pipeline: wgpu::RenderPipeline,
+    ) -> PsoEntry {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(ref mut pc) = self.pipeline_cache {
+            pc.note_pipeline_compiled();
+        }
+        self.compiled_psos_this_frame = self.compiled_psos_this_frame.saturating_add(1);
+        if let Some(s) = self.shaders.get_mut(&job.shader_id) {
+            s.has_compiled_pso = true;
+        }
+        PsoEntry {
+            pipeline,
+            is_4bgl: job.is_4bgl,
+            has_custom_mat_layout: job.has_custom_mat_layout,
+            custom_mat_layout_idx: job.custom_layout_idx,
+            color_formats: job.color_formats,
+            depth_format: job.depth_format,
             last_used_frame: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
                 self.executed_frame_count,
             )),
-        })
+        }
     }
 
     pub(super) fn has_compiled_render_pipeline(
@@ -1290,19 +1675,25 @@ impl WgpuKernelExecutor {
                 mat.variant_flags,
             );
             let w = key.to_u32x4();
-            let split_info: Option<(u32, String)> = if !self.meshes.external_vb.contains_key(&mesh_id)
+            let split_info: Option<(u32, String)> = if !self
+                .meshes
+                .external_vb
+                .contains_key(&mesh_id)
             {
-                self.meshes.vertex_streams.get(&mesh_id).and_then(|streams| {
-                    let (bindings, binding_count) = compute_split_stream_bindings(
-                        &shader.desc.vertex_buffer_layouts,
-                        streams.len(),
-                        shader.max_vertex_stream_count,
-                    )?;
-                    Some((
-                        mesh_id,
-                        split_selected_stream_layout_key(streams, &bindings[..binding_count]),
-                    ))
-                })
+                self.meshes
+                    .vertex_streams
+                    .get(&mesh_id)
+                    .and_then(|streams| {
+                        let (bindings, binding_count) = compute_split_stream_bindings(
+                            &shader.desc.vertex_buffer_layouts,
+                            streams.len(),
+                            shader.max_vertex_stream_count,
+                        )?;
+                        Some((
+                            mesh_id,
+                            split_selected_stream_layout_key(streams, &bindings[..binding_count]),
+                        ))
+                    })
             } else {
                 None
             };
@@ -1341,6 +1732,8 @@ impl WgpuKernelExecutor {
         pending.sort_unstable_by_key(|&(shader_key, _, slot_id, _, _)| (shader_key, slot_id));
 
         let mut compiled = 0u32;
+        let parallel = self.can_parallel_prewarm(eager_reclaim);
+        let mut jobs = Vec::new();
         for idx in 0..pending.len() {
             let (shader_key, w, slot_id, is_transparent, split_mesh_id_opt) = pending[idx];
             let sig_opt = if is_transparent {
@@ -1363,6 +1756,15 @@ impl WgpuKernelExecutor {
                     *depth_format,
                     split_mesh_id,
                 );
+            } else if parallel {
+                jobs.push(RenderPrewarmRequest {
+                    words: w,
+                    slot: slot_id,
+                    samples: *sample_count,
+                    color_formats: color_formats.clone(),
+                    depth_format: *depth_format,
+                });
+                continue;
             } else {
                 self.ensure_render_pipeline(
                     w[0],
@@ -1389,6 +1791,7 @@ impl WgpuKernelExecutor {
                 }
             }
         }
+        compiled = compiled.saturating_add(self.prewarm_render_batch(jobs));
         self.last_prewarmed_resource_gen = self.pso_prewarm_resource_gen;
         self.last_prewarmed_object_count = obj_count;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1415,14 +1818,24 @@ impl WgpuKernelExecutor {
         target_samples: u32,
         pass_color_formats: &[wgpu::TextureFormat],
         pass_depth_format: Option<wgpu::TextureFormat>,
-    ) -> (bool, bool, Option<(u32, Vec<wgpu::TextureFormat>, Option<wgpu::TextureFormat>)>) {
+    ) -> (
+        bool,
+        bool,
+        Option<(u32, Vec<wgpu::TextureFormat>, Option<wgpu::TextureFormat>)>,
+    ) {
         let shader_color_formats = shader_default_color_formats(&shader.desc, default_color_fmt);
         let shader_depth_fmt = shader
             .desc
             .depth_stencil
             .as_ref()
             .map(|ds| parse_texture_format(&ds.format))
-            .or_else(|| shader.desc.depth_format.as_deref().map(parse_texture_format));
+            .or_else(|| {
+                shader
+                    .desc
+                    .depth_format
+                    .as_deref()
+                    .map(parse_texture_format)
+            });
         let need_color_override = !pass_color_formats.is_empty()
             && !shader.desc.no_color_targets
             && pass_color_formats != shader_color_formats.as_slice();
@@ -1478,12 +1891,30 @@ impl WgpuKernelExecutor {
         pass_color_formats: &[wgpu::TextureFormat],
         pass_depth_format: Option<wgpu::TextureFormat>,
     ) {
+        if let Some(job) = self.prepare_fullscreen_prewarm(
+            shader_id,
+            pass_sample_count,
+            pass_color_formats,
+            pass_depth_format,
+        ) {
+            let pipeline = job.compile(&self.device, self.render_pso_cache());
+            self.install_fullscreen_prewarm(job, pipeline);
+        }
+    }
+
+    fn prepare_fullscreen_prewarm(
+        &mut self,
+        shader_id: u32,
+        pass_sample_count: u32,
+        pass_color_formats: &[wgpu::TextureFormat],
+        pass_depth_format: Option<wgpu::TextureFormat>,
+    ) -> Option<PreparedFullscreenPso> {
         let key = Self::shader_map_key(shader_id);
         let target_samples = if pass_sample_count > 1 { 4 } else { 1 };
         let default_color_fmt = self.swapchain_format();
         let (need_color_override, need_depth_override, fmt_key) = {
             let Some(shader) = self.shaders.get(&key) else {
-                return;
+                return None;
             };
             let (nco, ndo, fk) = Self::fullscreen_fmt_override_key(
                 shader,
@@ -1500,15 +1931,15 @@ impl WgpuKernelExecutor {
                 shader.fullscreen_pipeline.is_some()
             };
             if already {
-                return;
+                return None;
             }
             (nco, ndo, fk)
         };
         if !self.ensure_shader_module(key) {
-            return;
+            return None;
         }
         let Some(shader) = self.shaders.get(&key) else {
-            return;
+            return None;
         };
         let fs_blend = shader
             .desc
@@ -1516,75 +1947,74 @@ impl WgpuKernelExecutor {
             .as_ref()
             .map(parse_custom_blend_state)
             .or_else(|| parse_blend_mode(shader.desc.blend_mode.as_deref()));
-        let color_targets: Vec<Option<wgpu::ColorTargetState>> =
-            if shader.desc.no_color_targets {
-                Vec::new()
-            } else if !shader.desc.color_targets.is_empty() {
-                shader
-                    .desc
-                    .color_targets
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ct)| {
-                        let ct_blend = if let Some(ref custom) = ct.blend_state {
-                            Some(parse_custom_blend_state(custom))
-                        } else {
-                            match ct.blend_mode.as_deref() {
-                                Some("none") => None,
-                                Some(mode) => parse_blend_mode(Some(mode)),
-                                None => fs_blend,
-                            }
-                        };
-                        let write_mask = ct
-                            .write_mask
-                            .map(wgpu::ColorWrites::from_bits_truncate)
-                            .unwrap_or(wgpu::ColorWrites::ALL);
-                        let format = if need_color_override {
-                            pass_color_formats
-                                .get(i)
-                                .copied()
-                                .unwrap_or_else(|| parse_texture_format(&ct.format))
-                        } else {
-                            parse_texture_format(&ct.format)
-                        };
-                        Some(wgpu::ColorTargetState {
-                            format,
-                            blend: ct_blend,
-                            write_mask,
-                        })
+        let color_targets: Vec<Option<wgpu::ColorTargetState>> = if shader.desc.no_color_targets {
+            Vec::new()
+        } else if !shader.desc.color_targets.is_empty() {
+            shader
+                .desc
+                .color_targets
+                .iter()
+                .enumerate()
+                .map(|(i, ct)| {
+                    let ct_blend = if let Some(ref custom) = ct.blend_state {
+                        Some(parse_custom_blend_state(custom))
+                    } else {
+                        match ct.blend_mode.as_deref() {
+                            Some("none") => None,
+                            Some(mode) => parse_blend_mode(Some(mode)),
+                            None => fs_blend,
+                        }
+                    };
+                    let write_mask = ct
+                        .write_mask
+                        .map(wgpu::ColorWrites::from_bits_truncate)
+                        .unwrap_or(wgpu::ColorWrites::ALL);
+                    let format = if need_color_override {
+                        pass_color_formats
+                            .get(i)
+                            .copied()
+                            .unwrap_or_else(|| parse_texture_format(&ct.format))
+                    } else {
+                        parse_texture_format(&ct.format)
+                    };
+                    Some(wgpu::ColorTargetState {
+                        format,
+                        blend: ct_blend,
+                        write_mask,
                     })
-                    .collect()
-            } else if need_color_override {
-                pass_color_formats
-                    .iter()
-                    .map(|&format| {
-                        Some(wgpu::ColorTargetState {
-                            format,
-                            blend: fs_blend,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })
+                })
+                .collect()
+        } else if need_color_override {
+            pass_color_formats
+                .iter()
+                .map(|&format| {
+                    Some(wgpu::ColorTargetState {
+                        format,
+                        blend: fs_blend,
+                        write_mask: wgpu::ColorWrites::ALL,
                     })
-                    .collect()
-            } else if shader.desc.color_formats.is_empty() {
-                vec![Some(wgpu::ColorTargetState {
-                    format: default_color_fmt,
-                    blend: fs_blend,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })]
-            } else {
-                shader
-                    .desc
-                    .color_formats
-                    .iter()
-                    .map(|fmt| {
-                        Some(wgpu::ColorTargetState {
-                            format: parse_texture_format(fmt),
-                            blend: fs_blend,
-                            write_mask: wgpu::ColorWrites::ALL,
-                        })
+                })
+                .collect()
+        } else if shader.desc.color_formats.is_empty() {
+            vec![Some(wgpu::ColorTargetState {
+                format: default_color_fmt,
+                blend: fs_blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })]
+        } else {
+            shader
+                .desc
+                .color_formats
+                .iter()
+                .map(|fmt| {
+                    Some(wgpu::ColorTargetState {
+                        format: parse_texture_format(fmt),
+                        blend: fs_blend,
+                        write_mask: wgpu::ColorWrites::ALL,
                     })
-                    .collect()
-            };
+                })
+                .collect()
+        };
         let depth_stencil = if let Some(ref ds) = shader.desc.depth_stencil {
             Some(wgpu::DepthStencilState {
                 format: if need_depth_override {
@@ -1629,63 +2059,57 @@ impl WgpuKernelExecutor {
             .as_deref()
             .map(|l| format!("{l}.fullscreen"))
             .unwrap_or_else(|| format!("kernel.fs.{shader_id}"));
-        let Some(shader_module) = shader.module.as_ref() else {
-            return;
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let pso_cache = self.pipeline_cache.as_ref().map(|c| c.cache());
-        #[cfg(target_arch = "wasm32")]
-        let pso_cache: Option<&wgpu::PipelineCache> = None;
-        let declared_layout = declared_pipeline_layout(
+        let module = shader.module.as_ref()?.clone();
+        let layout = declared_pipeline_layout(
             &self.device,
             &shader.desc,
             &label,
             wgpu::ShaderStages::VERTEX_FRAGMENT,
         );
-        let pso = super::apple_autoreleasepool(|| {
-            self.device
-                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(&label),
-                    layout: declared_layout.as_ref(),
-                    vertex: wgpu::VertexState {
-                        module: shader_module,
-                        entry_point: Some(
-                            shader
-                                .desc
-                                .vertex_entry_point
-                                .as_deref()
-                                .unwrap_or("vs_main"),
-                        ),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        buffers: &[],
-                    },
-                    fragment: Some(wgpu::FragmentState {
-                        module: shader_module,
-                        entry_point: Some(
-                            shader
-                                .desc
-                                .fragment_entry_point
-                                .as_deref()
-                                .unwrap_or("fs_main"),
-                        ),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
-                        targets: &color_targets,
-                    }),
-                    primitive: wgpu::PrimitiveState::default(),
-                    depth_stencil,
-                    multisample: wgpu::MultisampleState {
-                        count: if target_samples > 1 {
-                            target_samples
-                        } else {
-                            shader.desc.sample_count.max(1)
-                        },
-                        mask: !0,
-                        alpha_to_coverage_enabled: false,
-                    },
-                    multiview_mask: None,
-                    cache: pso_cache,
-                })
-        });
+        Some(PreparedFullscreenPso {
+            shader_key: key,
+            target_samples,
+            fmt_key,
+            label,
+            module,
+            layout,
+            vertex_entry: shader
+                .desc
+                .vertex_entry_point
+                .as_deref()
+                .unwrap_or("vs_main")
+                .to_owned(),
+            fragment_entry: shader
+                .desc
+                .fragment_entry_point
+                .as_deref()
+                .unwrap_or("fs_main")
+                .to_owned(),
+            color_targets,
+            depth_stencil,
+            multisample: wgpu::MultisampleState {
+                count: if target_samples > 1 {
+                    target_samples
+                } else {
+                    shader.desc.sample_count.max(1)
+                },
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+        })
+    }
+
+    fn install_fullscreen_prewarm(
+        &mut self,
+        job: PreparedFullscreenPso,
+        pipeline: wgpu::RenderPipeline,
+    ) {
+        let PreparedFullscreenPso {
+            shader_key: key,
+            target_samples,
+            fmt_key,
+            ..
+        } = job;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mut pc) = self.pipeline_cache {
             pc.note_pipeline_compiled();
@@ -1694,16 +2118,23 @@ impl WgpuKernelExecutor {
         if let Some(s) = self.shaders.get_mut(&key) {
             s.has_compiled_pso = true;
             if let Some(fk) = fmt_key {
-                s.fullscreen_pipelines_fmt.insert(fk, pso);
+                s.fullscreen_pipelines_fmt.insert(fk, pipeline);
             } else if target_samples > 1 {
-                s.fullscreen_pipeline_msaa = Some(pso);
+                s.fullscreen_pipeline_msaa = Some(pipeline);
             } else {
-                s.fullscreen_pipeline = Some(pso);
+                s.fullscreen_pipeline = Some(pipeline);
             }
         }
     }
 
     pub(super) fn ensure_compute_pipeline(&mut self, shader_id: u32) {
+        if let Some(job) = self.prepare_compute_prewarm(shader_id) {
+            let pipeline = job.compile(&self.device, self.render_pso_cache());
+            self.install_compute_prewarm(job, pipeline);
+        }
+    }
+
+    fn prepare_compute_prewarm(&mut self, shader_id: u32) -> Option<PreparedComputePso> {
         let key = Self::shader_map_key(shader_id);
         let needs = self
             .shaders
@@ -1711,50 +2142,47 @@ impl WgpuKernelExecutor {
             .map(|s| s.compute_pipeline.is_none())
             .unwrap_or(false);
         if !needs {
-            return;
+            return None;
         }
         if !self.ensure_shader_module(key) {
-            return;
+            return None;
         }
         let Some(shader) = self.shaders.get(&key) else {
-            return;
+            return None;
         };
-        let Some(shader_module) = shader.module.as_ref() else {
-            return;
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let pso_cache = self.pipeline_cache.as_ref().map(|c| c.cache());
-        #[cfg(target_arch = "wasm32")]
-        let pso_cache: Option<&wgpu::PipelineCache> = None;
+        let module = shader.module.as_ref()?.clone();
         let label = shader
             .desc
             .label
             .as_deref()
-            .map(|l| format!("{l}.compute"))
+            .map(|label| format!("{label}.compute"))
             .unwrap_or_else(|| format!("kernel.cs.{shader_id}"));
-        let declared_layout = declared_pipeline_layout(
+        let layout = declared_pipeline_layout(
             &self.device,
             &shader.desc,
             &label,
             wgpu::ShaderStages::COMPUTE,
         );
-        let pso = super::apple_autoreleasepool(|| {
-            self.device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(&label),
-                    layout: declared_layout.as_ref(),
-                    module: shader_module,
-                    entry_point: Some(
-                        shader
-                            .desc
-                            .compute_entry_point
-                            .as_deref()
-                            .unwrap_or("cs_main"),
-                    ),
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                    cache: pso_cache,
-                })
-        });
+        Some(PreparedComputePso {
+            shader_key: key,
+            label,
+            module,
+            layout,
+            compute_entry: shader
+                .desc
+                .compute_entry_point
+                .as_deref()
+                .unwrap_or("cs_main")
+                .to_owned(),
+        })
+    }
+
+    fn install_compute_prewarm(
+        &mut self,
+        job: PreparedComputePso,
+        pipeline: wgpu::ComputePipeline,
+    ) {
+        let key = job.shader_key;
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ref mut pc) = self.pipeline_cache {
             pc.note_pipeline_compiled();
@@ -1762,7 +2190,69 @@ impl WgpuKernelExecutor {
         self.compiled_psos_this_frame = self.compiled_psos_this_frame.saturating_add(1);
         if let Some(s) = self.shaders.get_mut(&key) {
             s.has_compiled_pso = true;
-            s.compute_pipeline = Some(pso);
+            s.compute_pipeline = Some(pipeline);
+        }
+    }
+
+    pub(super) fn prewarm_auxiliary_batch(&mut self, requests: Vec<AuxiliaryPrewarmRequest>) {
+        if requests.is_empty() {
+            return;
+        }
+        let mut seen_fullscreen = std::collections::HashSet::new();
+        let mut jobs = Vec::new();
+        for request in requests {
+            match request {
+                AuxiliaryPrewarmRequest::Fullscreen {
+                    shader_id,
+                    samples,
+                    color_formats,
+                    depth_format,
+                } => {
+                    if let Some(job) = self.prepare_fullscreen_prewarm(
+                        shader_id,
+                        samples,
+                        &color_formats,
+                        depth_format,
+                    ) {
+                        if seen_fullscreen.insert((
+                            job.shader_key,
+                            job.target_samples,
+                            job.fmt_key.clone(),
+                        )) {
+                            jobs.push(PreparedAuxiliaryPso::Fullscreen(job));
+                        }
+                    }
+                }
+                AuxiliaryPrewarmRequest::Compute(shader_id) => {
+                    if let Some(job) = self.prepare_compute_prewarm(shader_id) {
+                        jobs.push(PreparedAuxiliaryPso::Compute(job));
+                    }
+                }
+            }
+        }
+        let device = &self.device;
+        let cache = self.render_pso_cache();
+        let output = parallel_compile_batch(&jobs, |job| match job {
+            PreparedAuxiliaryPso::Fullscreen(job) => {
+                CompiledAuxiliaryPso::Fullscreen(job.compile(device, cache))
+            }
+            PreparedAuxiliaryPso::Compute(job) => {
+                CompiledAuxiliaryPso::Compute(job.compile(device, cache))
+            }
+        });
+        for (job, compiled) in jobs.into_iter().zip(output) {
+            match (job, compiled) {
+                (
+                    PreparedAuxiliaryPso::Fullscreen(job),
+                    CompiledAuxiliaryPso::Fullscreen(pipeline),
+                ) => {
+                    self.install_fullscreen_prewarm(job, pipeline);
+                }
+                (PreparedAuxiliaryPso::Compute(job), CompiledAuxiliaryPso::Compute(pipeline)) => {
+                    self.install_compute_prewarm(job, pipeline);
+                }
+                _ => unreachable!("pipeline job and result kind differ"),
+            }
         }
     }
 
@@ -1776,12 +2266,15 @@ impl WgpuKernelExecutor {
                 self.defer_or_destroy_buffer(old);
             }
             let cap = needed.next_power_of_two().max(4096);
-            self.frame_uniform_buffer = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kernel.frame-uniform-ring"),
-                size: cap,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
+            self.frame_uniform_buffer = Some(crate::executor::create_traceable_buffer(
+                &self.device,
+                &wgpu::BufferDescriptor {
+                    label: Some("kernel.frame-uniform-ring"),
+                    size: cap,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                },
+            ));
             self.frame_uniform_capacity = cap;
             self.invalidate_frame_bg_cache();
             if let Some(ref mut s4) = self.scene_4bgl {
@@ -1811,12 +2304,13 @@ impl WgpuKernelExecutor {
                 MipgenKind::Cube => ("kernel.mipgen.cube.shader", CUBE_MIPGEN_WGSL),
                 MipgenKind::Volume => ("kernel.mipgen.3d.shader", VOLUME_MIPGEN_WGSL),
             };
-            *module_slot = Some(self.device.create_shader_module(
-                wgpu::ShaderModuleDescriptor {
-                    label: Some(label),
-                    source: wgpu::ShaderSource::Wgsl(code.into()),
-                },
-            ));
+            *module_slot = Some(
+                self.device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(label),
+                        source: wgpu::ShaderSource::Wgsl(code.into()),
+                    }),
+            );
         }
         if self.mipgen_sampler.is_none() {
             self.mipgen_sampler = Some(self.device.create_sampler(&wgpu::SamplerDescriptor {
@@ -2011,6 +2505,18 @@ fn shader_default_color_formats(
     }
 }
 
+fn can_override_render_color_formats(
+    desc: &crate::types::NativeShaderProgramDesc,
+    pass_color_formats: &[wgpu::TextureFormat],
+) -> bool {
+    // A single color-disabled target carries a write mask for stencil/depth draws.
+    // Its attachment format still must match the pass, including direct LDR output.
+    !pass_color_formats.is_empty()
+        && (desc.color_targets.is_empty()
+            || (pass_color_formats.len() == 1
+                && matches!(desc.color_targets.as_slice(), [target] if target.write_mask == Some(0))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2044,6 +2550,53 @@ mod tests {
         assert_eq!(
             shader_default_color_formats(&desc, wgpu::TextureFormat::Bgra8Unorm),
             vec![wgpu::TextureFormat::Bgra8Unorm]
+        );
+    }
+
+    #[test]
+    fn vertex_stream_mask_selects_non_contiguous_streams_and_preserves_instance_slots() {
+        use crate::types::NativeVertexAttribute;
+        let selector = encode_vertex_stream_mask_selector(Some(0b1011), Some(2));
+        assert_eq!(selector, Some(SPLIT_STREAM_MASK_TAG_BIT | 0b1011));
+        let (indices, count) = select_split_stream_indices(5, selector);
+        assert_eq!(&indices[..count], &[0, 1, 3]);
+
+        // Shader declares vertex slots 0, 1, 3 and an instanced slot at slot 2 + trailing slot 4.
+        let mk_vb = |step: Option<&str>, loc: u32| NativeVertexBufferLayout {
+            array_stride: 16,
+            step_mode: step.map(str::to_owned),
+            attributes: vec![NativeVertexAttribute {
+                format: "float32x4".to_owned(),
+                offset: 0,
+                shader_location: loc,
+            }],
+        };
+        let shader_vbs = vec![
+            mk_vb(None, 0),
+            mk_vb(None, 2),
+            mk_vb(Some("instance"), 8),
+            mk_vb(None, 13),
+            mk_vb(Some("instance"), 9),
+        ];
+        let (bindings, b_count) =
+            compute_split_stream_bindings(&shader_vbs, 5, selector).expect("bindings");
+        assert_eq!(b_count, 3);
+        assert_eq!(
+            &bindings[..3],
+            &[
+                SplitStreamBinding {
+                    gpu_slot: 0,
+                    stream_index: 0
+                },
+                SplitStreamBinding {
+                    gpu_slot: 1,
+                    stream_index: 1
+                },
+                SplitStreamBinding {
+                    gpu_slot: 3,
+                    stream_index: 3
+                },
+            ]
         );
     }
 }

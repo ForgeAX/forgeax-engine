@@ -36,10 +36,10 @@ export default defineFeature({
   summary:
     'The private native wgpu owner builds against the maintained third_party/wgpu gitlink at an exact version instead of a crates.io range; the SDK source snapshot expands the same tree.',
   expect:
-    'Every wgpu/naga dependency in packages/rhi-wgpu-native/Cargo.toml is `=30.0.1` with a third_party/wgpu path, Cargo.lock resolves wgpu and naga to 30.0.1 from the path (no registry source), and the gitlink or expanded source reports workspace version 30.0.1.',
+    'Every wgpu/naga dependency in packages/render-kernel/rust/crates/wgpu-ray-query/Cargo.toml is `=30.0.1` with a third_party/wgpu path, Cargo.lock resolves wgpu and naga to 30.0.1 from the path (no registry source), and the gitlink or expanded source reports workspace version 30.0.1.',
   async run(checks) {
-    const manifest = await text('packages/rhi-wgpu-native/Cargo.toml');
-    checks.ok('rhi-wgpu-native Cargo.toml readable', manifest !== undefined);
+    const manifest = await text('packages/render-kernel/rust/crates/wgpu-ray-query/Cargo.toml');
+    checks.ok('wgpu-ray-query Cargo.toml readable', manifest !== undefined);
     if (manifest === undefined) return;
     const deps = manifest.split('\n').filter((line) => /^(wgpu|naga) = /.test(line));
     checks.ok('wgpu and naga dependencies declared', deps.length >= 2, deps.join(' | '));
@@ -50,11 +50,12 @@ export default defineFeature({
     );
     checks.ok(
       'every wgpu/naga dependency uses the third_party/wgpu path',
-      deps.length > 0 && deps.every((line) => line.includes('path = "../../third_party/wgpu/')),
+      deps.length > 0 &&
+        deps.every((line) => line.includes('path = "../../../../../third_party/wgpu/')),
       deps.join(' | '),
     );
 
-    const lock = await text('packages/rhi-wgpu-native/Cargo.lock');
+    const lock = await text('packages/render-kernel/rust/Cargo.lock');
     checks.ok('Cargo.lock readable', lock !== undefined);
     if (lock !== undefined) {
       checks.equal('Cargo.lock wgpu resolves to the path pin', lockVersion(lock, 'wgpu'), PIN);

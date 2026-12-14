@@ -133,7 +133,7 @@ describe('SpotLight shadow slot isolation (RC-E1)', () => {
   it('expands MAX_SHADOW_SLOTS to 36 and lays out atlases cleanly up to 36 slots within 4096px', () => {
     expect(MAX_SPOT_SHADOW_SLOTS).toBe(8);
     expect(MAX_SHADOW_SLOTS).toBe(36);
-    expect(VIEW_UNIFORM_BYTES).toBe(1920);
+    expect(VIEW_UNIFORM_BYTES).toBe(2048);
     expect(VIEW_UNIFORM_SLOT_STRIDE).toBe(2048);
     expect(VIEW_UNIFORM_SLOT_STRIDE % 256).toBe(0);
     expect(VIEW_UNIFORM_SLOT_STRIDE).toBeGreaterThanOrEqual(

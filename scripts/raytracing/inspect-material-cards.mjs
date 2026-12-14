@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { halfFloat } from '@forgeax/engine/math';
-import { create, globals } from '@forgeax/engine-dawn-node';
 import UPNG from 'upng-js';
+import { create, globals } from 'upstream-webgpu';
 import {
   buildFrameModel,
   decodeTape,

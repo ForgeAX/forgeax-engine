@@ -11,7 +11,7 @@ test('Host coordinator and Browser service do not share a dependency optimizer c
   const program = `
     import assert from 'node:assert/strict';
     import { createVitest } from 'vitest/node';
-    const owner = 'packages/audio-webaudio/src/__tests__/pcm-stream.browser.test.ts';
+    const owner = 'packages/audio/src/webaudio/__tests__/pcm-stream.browser.test.ts';
     process.argv = [process.execPath, process.cwd() + '/node_modules/vitest/vitest.mjs',
       'run', '--config', 'config/vitest.browser-host.config.ts', '--project=browser', owner];
     const ctx = await createVitest('test', { config: 'config/vitest.browser-host.config.ts', project: ['browser'], run: true, watch: false });
@@ -31,9 +31,9 @@ test('Host coordinator and Browser service do not share a dependency optimizer c
 });
 
 test('Host optimizer discovers the selected owner and preserves the complete roster for broad or foreign selectors', () => {
-  const owner = 'packages/audio-webaudio/src/__tests__/pcm-stream.browser.test.ts';
+  const owner = 'packages/audio/src/webaudio/__tests__/pcm-stream.browser.test.ts';
   const foreign = 'packages/runtime/src/__tests__/vfx-mesh-lighting.browser.test.ts';
-  const selections = [[owner], ['packages/audio-webaudio', owner], [foreign], []];
+  const selections = [[owner], ['packages/audio', owner], [foreign], []];
   const program = `
     import { createVitest } from 'vitest/node';
     import { relative, sep } from 'node:path';
@@ -77,13 +77,13 @@ test('actual Browser optimizers resolve runtime, guide, Parity and native Worker
     const cases = [
       ['packages/runtime/src/__tests__/vfx-mesh-lighting.browser.test.ts',
         'config/vitest.browser.config.ts', runtime],
-      ['packages/audio-webaudio/src/__tests__/source-pose.browser.test.ts',
+      ['packages/audio/src/webaudio/__tests__/source-pose.browser.test.ts',
         'config/vitest.browser.config.ts', [...runtime,
           ['packages/pack/package.json', 'acorn'],
           ['packages/water/package.json', 'clipper2-ts'],
           ['packages/geometry/package.json', 'earcut'],
         ]],
-      ['packages/audio-webaudio/src/__tests__/source-pose.browser.test.ts',
+      ['packages/audio/src/webaudio/__tests__/source-pose.browser.test.ts',
         'config/vitest.browser-host.config.ts', [
           ['packages/pack/package.json', 'acorn'],
           ['packages/water/package.json', 'clipper2-ts'],
@@ -261,8 +261,7 @@ test('closed Browser optimizer cache cleanup retires a late asynchronous publica
 
 test('Browser optimizer discovery uses explicit CLI files and conserves broad selection', () => {
   const owner = 'packages/runtime/src/__tests__/vfx-mesh-lighting.browser.test.ts';
-  const nativeOwner =
-    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
+  const nativeOwner = 'packages/rhi-debug/src/__tests__/e2e.browser.test.ts';
   const program = `
     import { createVitest } from 'vitest/node';
     import { relative, sep } from 'node:path';
@@ -292,14 +291,12 @@ test('Browser optimizer discovery uses explicit CLI files and conserves broad se
   assert.equal(result.status, 0, result.stderr);
   const [selected, mixed, all] = JSON.parse(result.stdout);
   assert.deepEqual(selected, [owner, nativeOwner].sort());
-  const complete = [...browserTestFiles(), nativeOwner].sort();
+  const complete = [...browserTestFiles()].sort();
   assert.deepEqual(mixed, complete, 'mixed selectors preserve full discovery');
   assert.deepEqual(all, complete, 'unfiltered discovery preserves the complete roster');
 });
 
 test('actual Vitest discovery matches every Engine browser owner and excludes external experiments', () => {
-  const target =
-    'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
   const discovery = spawnSync(
     process.execPath,
     [
@@ -317,7 +314,7 @@ test('actual Vitest discovery matches every Engine browser owner and excludes ex
   const files = JSON.parse(discovery.stdout).map(({ file }) =>
     relative(process.cwd(), file).split(sep).join('/'),
   );
-  assert.deepEqual(files.sort(), [...browserTestFiles(), target].sort());
+  assert.deepEqual(files.sort(), [...browserTestFiles()].sort());
 });
 
 test('actual Vitest discovery refuses a browser test in the floating harness', () => {
@@ -373,9 +370,8 @@ test('file-only discovery does not consume renderer input publications', () => {
     const files = JSON.parse(discovery.stdout).map(({ file }) =>
       relative(process.cwd(), file).split(sep).join('/'),
     );
-    const target =
-      'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
-    assert.deepEqual(files.sort(), [...browserTestFiles(), target].sort());
+
+    assert.deepEqual(files.sort(), [...browserTestFiles()].sort());
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

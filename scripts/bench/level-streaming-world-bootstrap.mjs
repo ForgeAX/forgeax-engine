@@ -1,7 +1,14 @@
 import { createWorldStreaming } from '../../packages/app/dist/index.mjs';
 import { runtimeAssets } from '../../packages/assets-runtime/dist/internal.mjs';
-import { defineSystem, FixedUpdate, Time, Update } from '../../packages/ecs/dist/index.mjs';
+import {
+  defineSystem,
+  FixedTime,
+  FixedUpdate,
+  Time,
+  Update,
+} from '../../packages/ecs/dist/index.mjs';
 import { createBoxGeometry, createCylinderGeometry } from '../../packages/geometry/dist/index.mjs';
+import { skinningPlugin } from '../../packages/geometry/dist/skinning/index.mjs';
 import { INPUT_SNAPSHOT_RESOURCE_KEY } from '../../packages/input/dist/index.mjs';
 import { quat, vec3 } from '../../packages/math/dist/index.mjs';
 import physics3d, { RapierPhysicsWorld3D } from '../../packages/physics-rapier3d/dist/index.mjs';
@@ -15,7 +22,6 @@ import {
   Skylight,
 } from '../../packages/render/dist/index.mjs';
 import { ChildOf, Transform } from '../../packages/scene/dist/index.mjs';
-import { skinningPlugin } from '../../packages/skinning/dist/index.mjs';
 import {
   cellAt,
   cellMeters,
@@ -138,51 +144,67 @@ function landscape(world, assets) {
   }
 }
 
-function* basinMetadata(manifest) {
+/**
+ * One collision Scene, one scenery proxy and the two detail Scenes that replace it, per cell.
+ * The basin's cell Scenes are published as they are, so this writes the world manifest for them
+ * by hand; it lists no assets because the drive sets no content budget.
+ */
+function basinWorld(manifest) {
+  const worldCells = [];
   for (const { id, collision, proxy, west, east } of manifest) {
     const { x, z } = cells[id];
-    const bounds = { minX: x, minZ: z, maxX: x + cellMeters, maxZ: z + cellMeters };
-    const visualBounds = {
-      minX: x - 48,
-      minZ: z - 48,
-      maxX: x + cellMeters + 48,
-      maxZ: z + cellMeters + 48,
-    };
-    yield { key: `${id}/collision`, scene: collision, bounds, role: 'collision' };
-    const group = String(id);
-    yield {
-      key: `${id}/proxy`,
-      scene: proxy,
-      bounds: visualBounds,
-      role: 'visual',
-      layer: 'scenery',
-      replacement: { group, role: 'proxy' },
-    };
-    for (const [key, scene] of [
-      ['west', west],
-      ['east', east],
-    ])
-      yield {
-        key: `${id}/${key}`,
-        scene,
-        bounds: visualBounds,
-        role: 'visual',
-        layer: 'scenery',
-        replacement: { group, role: 'detail' },
-      };
+    const bounds = [x, -1000, z, x + cellMeters, 2000, z + cellMeters];
+    const visualBounds = [x - 48, -1000, z - 48, x + cellMeters + 48, 2000, z + cellMeters + 48];
+    const proxyIndex = worldCells.length + 1;
+    const cell = (suffix, scene, layer, more) => ({
+      id: `${id}/${suffix}`,
+      scene,
+      bounds: layer === 0 ? bounds : visualBounds,
+      layer,
+      ...more,
+      assets: [],
+      entities: 0,
+    });
+    worldCells.push(
+      cell('collision', collision, 0),
+      cell('proxy', proxy, 1),
+      cell('west', west, 2, { replaces: proxyIndex }),
+      cell('east', east, 2, { replaces: proxyIndex }),
+    );
   }
+  const far = {
+    activeRadius: streamingRadius.visible,
+    preparedRadius: streamingRadius.prepare,
+    hysteresis: streamingRadius.retire - streamingRadius.prepare,
+  };
+  return {
+    kind: 'world',
+    version: 1,
+    cellSize: cellMeters,
+    layers: [
+      { name: 'collision', ...far },
+      { name: 'scenery', ...far },
+      { name: 'detail', activeRadius: 360, preparedRadius: 512, hysteresis: 64 },
+    ],
+    cells: worldCells,
+    assets: [],
+  };
 }
 
 function streamCells({ assets, physics, levels, manifest, notify }) {
-  const stream = createWorldStreaming(levels, {
-    grid: { cellSize: cellMeters, pageSize: 2, originX: -worldEdge, originZ: -worldEdge },
-    cells: basinMetadata(manifest),
-    buildUnitsPerStep: 24,
-    simultaneousPreparations: 2,
+  const stream = createWorldStreaming({
+    levels,
+    world: basinWorld(manifest),
+    maxPreparing: 2,
   }).unwrap();
   const visited = new Set();
   const retired = new Set();
   let active = new Set();
+  let started = 0;
+  let released = 0;
+  // Reports in which an accepted cell had no ground yet: queries see new colliders after a step.
+  const groundless = new Map();
+  const anchors = [];
   const origin = vec3.create();
   const down = vec3.create(0, -1, 0);
   const hasGround = (x, z) => {
@@ -192,23 +214,34 @@ function streamCells({ assets, physics, levels, manifest, notify }) {
     return physics.raycast(origin, down, 700) !== undefined;
   };
   const activeAt = (x, z) =>
-    stream.inspectCell(`${cellAt(x, z)}/collision`)?.collisionAccepted === true && hasGround(x, z);
+    stream.cell(`${cellAt(x, z)}/collision`)?.level?.collisionAccepted === true && hasGround(x, z);
   const observe = () => {
-    const snapshot = stream.inspect();
-    if (snapshot.failures.length > 0) throw snapshot.failures[0];
     const live = [];
     const next = new Set();
-    for (const { key, phase, target, failure } of snapshot.active) {
-      if (failure) throw failure;
-      if (!key.endsWith('/collision')) continue;
-      const id = Number(key.split('/')[0]);
-      live.push({ id, phase, target });
-      if (phase !== 'active') continue;
+    for (const { id } of cells) {
+      const status = stream.cell(`${id}/collision`);
+      if (status.failure) throw status.failure;
+      if (status.level === undefined || status.requested === 'unloaded') continue;
+      const phase =
+        status.level.current && status.level.phase === 'active' && status.level.collisionAccepted
+          ? 'active'
+          : status.requested;
       const { x, z } = cells[id];
-      if (!hasGround(x + cellMeters / 2, z + cellMeters / 2))
-        throw Error(`Missing collision in Cell ${id}`);
+      const grounded = phase === 'active' && hasGround(x + cellMeters / 2, z + cellMeters / 2);
+      if (phase === 'active' && !grounded) {
+        const misses = (groundless.get(id) ?? 0) + 1;
+        if (misses > 8) throw Error(`Missing collision in Cell ${id}`);
+        groundless.set(id, misses);
+      } else groundless.delete(id);
+      live.push({
+        id,
+        phase: grounded ? 'active' : phase === 'active' ? 'accepted' : phase,
+        target: status.goal,
+      });
+      if (!grounded) continue;
       next.add(id);
       if (!active.has(id)) {
+        started++;
         visited.add(id);
         retired.delete(id);
         notify({ kind: 'cell', id, phase: 'active', collision: true });
@@ -222,71 +255,37 @@ function streamCells({ assets, physics, levels, manifest, notify }) {
       const { x, z } = cells[id];
       if (hasGround(x + cellMeters / 2, z + cellMeters / 2))
         throw Error(`Retired Cell ${id} still collides`);
+      released++;
       retired.add(id);
       notify({ kind: 'cell', id, phase: 'retired', collision: false });
     }
     active = next;
+    const status = stream.inspect();
     return {
       live,
       visited: visited.size,
       retired: [...retired],
-      index: snapshot.index,
-      started: snapshot.started,
-      released: snapshot.retired,
-      residents: snapshot.active.length,
+      started,
+      released,
+      residents: status.live,
+      exchanges: status.exchanges,
+      exchangeRefusals: status.exchangeRefusals,
+      // Why the latest group exchange was refused and is being asked again; the drive reports it.
+      exchangeFailure: status.exchangeFailure,
       bytes: runtimeAssets(assets).inspect().bytes,
-      visual: snapshot.active.filter(({ key }) => !key.endsWith('/collision')),
     };
   };
   return {
-    update(x, z, heading, speed, destination) {
-      stream
-        .setSource('vehicle', {
-          x,
-          z,
-          prepareRadius: streamingRadius.prepare,
-          activeRadius: streamingRadius.visible,
-          detailRadius: 360,
-          hysteresis: streamingRadius.retire - streamingRadius.prepare,
-        })
-        .unwrap();
-      stream
-        .setSource('road-ahead', {
-          x: x + Math.sin(heading) * speed * 5,
-          z: z - Math.cos(heading) * speed * 5,
-          prepareRadius: 96,
-          activeRadius: 48,
-          roleFilter: 'collision',
-          priority: 2048,
-        })
-        .unwrap();
-      stream
-        .setSource(
-          'destination',
-          destination === undefined
-            ? undefined
-            : {
-                ...destination,
-                prepareRadius: 32,
-                activeRadius: 6,
-                roleFilter: 'collision',
-                priority: 4096,
-              },
-        )
-        .unwrap();
-      stream.step().unwrap();
+    /** The vehicle is always an anchor; a pending teleport destination is a second one. */
+    update(x, z, destination) {
+      anchors.length = 0;
+      anchors.push(x, groundHeight(x, z), z);
+      if (destination !== undefined)
+        anchors.push(destination.x, groundHeight(destination.x, destination.z), destination.z);
+      stream.update(anchors);
     },
     activeAt,
-    ready(destination) {
-      return (
-        stream.inspectEntry('destination', destination).state === 'ready' &&
-        activeAt(destination.x, destination.z)
-      );
-    },
-    tookOver(destination) {
-      return stream.inspectEntry('vehicle', destination).state === 'ready';
-    },
-    setLayer: (enabled) => stream.setLayer('scenery', enabled),
+    ready: (destination) => activeAt(destination.x, destination.z),
     snapshot: observe,
     dispose: () => stream.close(),
   };
@@ -389,11 +388,15 @@ export default function pineBasin(input) {
           let cruise = 0;
           let streaming = false;
           let destination;
-          let arrivalHold;
           let teleports = 0;
           let paused = false;
           const drivePlan = { speed: 0, heading: 0, nextX: 0, nextZ: 0 };
           let nextReport = 0;
+          let updateMs = 0;
+          // Engine Worker cadence since the last report: who paid for a long completed frame.
+          const cadence = { updates: 0, slowUpdates: 0, maxGapMs: 0, maxFixedSteps: 0 };
+          let lastUpdateAt = 0;
+          let lastTick = world.getResource(FixedTime).tick;
           let failed = false;
           let focused = false;
           place(x, z, yaw);
@@ -410,7 +413,6 @@ export default function pineBasin(input) {
             }
             if (data.kind === 'cruise') cruise = data.enabled ? 1 : 0;
             if (data.kind === 'cruise-direction') cruise = data.direction === -1 ? -1 : 0;
-            if (data.kind === 'scenery') stream.setLayer(data.enabled);
             if (data.kind === 'teleport') {
               cruise = 0;
               const requestedZ = bound(data.z);
@@ -425,7 +427,6 @@ export default function pineBasin(input) {
               x = destination.x;
               z = destination.z;
               yaw = Math.atan2(roadX(z - 8) - x, 8);
-              arrivalHold = destination;
               destination = undefined;
               teleports++;
               place(x, z, yaw);
@@ -438,6 +439,17 @@ export default function pineBasin(input) {
             fn: () => {
               if (failed) return;
               try {
+                const startedAt = performance.now();
+                const tick = world.getResource(FixedTime).tick;
+                if (lastUpdateAt !== 0) {
+                  const gap = startedAt - lastUpdateAt;
+                  cadence.updates++;
+                  if (gap > 50) cadence.slowUpdates++;
+                  cadence.maxGapMs = Math.max(cadence.maxGapMs, gap);
+                  cadence.maxFixedSteps = Math.max(cadence.maxFixedSteps, tick - lastTick);
+                }
+                lastUpdateAt = startedAt;
+                lastTick = tick;
                 const { keys, drive, steering } = readDrivingInput(world);
                 if (stopCruise(cruise, z, drive, steering)) cruise = 0;
                 const time = world.getResource(Time);
@@ -445,11 +457,9 @@ export default function pineBasin(input) {
                 wildlife.update(dt);
                 planDrive(drivePlan, x, z, yaw, dt, cruise, drive, steering, keys);
                 const { speed, heading, nextX, nextZ } = drivePlan;
-                if (streaming) {
-                  stream.update(x, z, heading, speed, destination ?? arrivalHold);
-                  if (arrivalHold !== undefined && stream.tookOver(arrivalHold))
-                    arrivalHold = undefined;
-                }
+                const u0 = performance.now();
+                if (streaming) stream.update(x, z, destination);
+                updateMs = Math.max(updateMs, performance.now() - u0);
                 paused = speed !== 0 && !stream.activeAt(nextX, nextZ);
                 const movedX = paused ? x : nextX;
                 const movedZ = paused ? z : nextZ;
@@ -463,6 +473,11 @@ export default function pineBasin(input) {
                 }
                 if (time.elapsed >= nextReport) {
                   nextReport = time.elapsed + 0.15;
+                  const t0 = performance.now();
+                  const wildlifeState = wildlife.inspect();
+                  const t1 = performance.now();
+                  const streamState = stream.snapshot();
+                  const t2 = performance.now();
                   notify({
                     kind: 'position',
                     x,
@@ -475,9 +490,15 @@ export default function pineBasin(input) {
                     paused,
                     teleportPending: destination !== undefined,
                     teleports,
-                    wildlife: wildlife.inspect(),
-                    ...stream.snapshot(),
+                    wildlife: wildlifeState,
+                    ...streamState,
+                    // What this report cost the frame it ran in; the drive reports it apart.
+                    reportMs: { wildlife: t1 - t0, stream: t2 - t1, update: updateMs },
+                    cadence: { ...cadence },
                   });
+                  updateMs = 0;
+                  cadence.updates = cadence.slowUpdates = 0;
+                  cadence.maxGapMs = cadence.maxFixedSteps = 0;
                 }
               } catch (error) {
                 onFailure(error);

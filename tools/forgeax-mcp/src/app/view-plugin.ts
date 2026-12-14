@@ -1,5 +1,5 @@
 import type { Plugin } from '@forgeax/engine-plugin';
-import type { FrontendPlatform } from '@forgeax/engine-host/platform';
+import type { FrontendPlatform } from '@forgeax/engine-devkit/host/platform';
 import { mountViewApplication } from '@forgeax/view/viewer/application';
 import { mcpPlatformPlugin, type McpViewPlatform } from './mcp-platform-plugin';
 import type { ViewFileClient, ViewFileDocumentOwner } from './file-open';

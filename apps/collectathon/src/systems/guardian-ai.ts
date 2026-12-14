@@ -5,7 +5,7 @@ import { PhysicsWorldResource } from '@forgeax/engine-physics';
 // chase, no nav-mesh / A*).
 //
 // IMPORTANT: the Guardian sub-machine is a PER-ENTITY COMPONENT mode (the
-// Guardian component's `mode` enum), NOT a global defineState. The global state
+// Guardian component's `mode` enum), independent of the game phase. The global state
 // machine is GameState (Title/Play/Win/Lose); each Guardian carries its own mode
 // so N Guardians run independent AI in one system via a switch on Guardian.mode.
 //

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { cylinder } from '../build.ts';
-import { faceTrim, inFaceUv } from '../trim-face.ts';
+import { faceTrim, inFaceUv } from '../intersect.ts';
 
 describe('planar cap winding for a circle-bounded disc', () => {
   const made = cylinder({ radius: 0.3, height: 3, label: 'cyl' });

@@ -1,10 +1,7 @@
-import {
-  getModelingKernelWasm,
-  type ModelingKernelWasmExports,
-} from '@forgeax/modeling-kernel-wasm';
 import type { RustEditMesh } from './edit-mesh';
-import { requireLoadedWasm } from './ffi-codec';
+import { requireFullBakeWasm, requireLoadedWasm } from './ffi-codec';
 import { err, KernelError, type KernelResult, ok, readKernelError } from './result';
+import { getModelingKernelWasm, type ModelingKernelWasmExports } from './wasm-state';
 
 export type WorleyModeName = 'f1' | 'edge' | 'cellId';
 export type SurfaceBlendModeName =
@@ -542,7 +539,7 @@ export function bakeMeshMaps(
   mesh: RustEditMesh,
   options: BakeMeshMapsOptions,
 ): KernelResult<BakedMeshMapSet> {
-  const w = requireWasm();
+  const w = requireFullBakeWasm('mk_mesh_bake_maps');
   if (w instanceof KernelError) return err(w);
   if (mesh.isDisposed) {
     return err(new KernelError('kernel-invalid-handle', 'mesh', 'RustEditMesh is disposed'));

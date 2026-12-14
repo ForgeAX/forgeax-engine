@@ -27,10 +27,10 @@ adding a new package surface.
 | 引导 app / 跑游戏循环 / 读输入快照 | `forgeax-engine-app` |
 | 定义组件 / 写查询与系统 / 关系 / 反射 | `forgeax-engine-ecs` |
 | `NetSession` / replication / protocol-v2 / reconnect / resync / ACK / `SessionId` vs `PeerId` | `@forgeax/engine-net`（见 `packages/net/README.md`） |
-| WebSocket endpoint / browser 或 Node connector / binary frame | `@forgeax/engine-net-websocket`（见 `packages/net-websocket/README.md`） |
+| WebSocket endpoint / browser 或 Node connector / binary frame | `@forgeax/engine-net/websocket`（见 `packages/net/src/websocket/README.md`） |
 | multiplayer Snake consumer / reconnect browser journey / visual falsifier evidence | `forgeax-visual` + `apps/multiplayer-snake/README.md` |
 | 场景身份 / hierarchy / Transform propagation / `scenePlugin` | `@forgeax/engine-scene`（见 `packages/scene/README.md`） |
-| Skin / joint binding / skeletal errors | `@forgeax/engine-skinning`（见 `packages/skinning/README.md`） |
+| Skin / joint binding / skeletal errors | `@forgeax/engine-geometry/skinning`（见 `packages/geometry/src/skinning/README.md`） |
 | Animation graph / player / property tracks / IK / skeletal retargeting | `@forgeax/engine-animation`（见 `packages/animation/README.md`） |
 | Spring bone secondary motion / authored physical rig / partial skeletal blend | `forgeax-engine-physics` → `packages/animation/README.md` Managed skeletal motion; use fixed animation and ordinary saved Pack configuration |
 | Render vocabulary / frame stages / Renderer construction | `@forgeax/engine/render` + `forgeax-engine-app`（物理 owner 为 `packages/render/`，见 `packages/render/README.md`） |
@@ -48,15 +48,16 @@ adding a new package surface.
 | Lakes, rivers, oceans, custom water, Single-Layer Water optics/foam/underwater, surface queries, buoyancy, local fluid, caustics, or GPU/CPU WaterMesh switching and seams | `forgeax-engine-water`; add `forgeax-engine-rhi-debug` for pass-level pixel anomalies |
 | Advanced shallow water / River Bake / World Ocean FFT patch | `forgeax-engine-water` + `forgeax-engine-material` → `packages/water/README.md#advanced-simulation-entry`; add `forgeax-engine-assets` for Bake publication and `forgeax-engine-render-pipeline` for producer work/resource lifetime |
 | inspector (JSON-RPC WS) / kubectl 式 CLI 子命令 | `forgeax-engine-cli` |
-| Saved Catmull-Rom paths / world-distance motion / camera rails / patrols / physics desired poses | `forgeax-engine-ecs` → `packages/path/README.md`; use `forgeax-engine-assets` for Pack/GUID delivery |
+| Saved Catmull-Rom paths / world-distance motion / camera rails / patrols / physics desired poses | `forgeax-engine-ecs` → `packages/navigation/src/path/README.md`; use `forgeax-engine-assets` for Pack/GUID delivery |
 | Graph/grid routes / static NavMesh baking and projection / local avoidance / physical character following / wall overlap or obstacle avoidance | `forgeax-engine-navigation`; add `forgeax-engine-physics` when a solid body must collide |
 | RigidBody / Collider / PhysicsWorld (rapier 2D/3D) | `forgeax-engine-physics` |
 | AudioSource / AudioListener / bus 拓扑 | `forgeax-engine-audio` |
 | immediate-mode 调试可视化：line / sphere / aabb / frustum / arrow / axes | `forgeax-engine-debug-draw` |
-| 拾取 ray/pick：屏幕→实体 `pick` / 顶点级 `pickVertex` / tile-cell `pickTile` / `PickError` | `@forgeax/engine-picking`（无独立 skill,见 `packages/picking/README.md`) |
-| 纯逻辑图形附属：字形布局/烘焙 `layoutGlyphText`/`bakeGlyphMesh` / 图块位编解码 `encodeTileBits`/`decodeTileBits` / 视频 `VideoPlayer`/`VideoElementProvider`/`videoLoader`/`probeVideoHighPerfUpload` | `@forgeax/engine-graphics-extras`（无独立 skill,见 `packages/graphics-extras/README.md`；系统入口 `tilemapChunkExtractSystem`/`glyphTextLayoutSystem` 仍在 runtime） |
-| 状态机 / defineState / setNextState / 状态 scoped 实体 / OnEnter/OnExit | `forgeax-engine-state` |
-| 底层后端（贡献者）：opaque handle / capability / 双实现 | `forgeax-engine-rhi` |
+| Tint or hit-flash one entity without a new material: `MeshRenderer.tint` (+ `Timer`/`Tween` for a flash) | `packages/render/README.md` → Per-entity tint |
+| Hover / click / touch on world entities: `Pickable` + `PointerTargets` (enter, leave, press, release, click per pointer) | `@forgeax/engine/runtime/picking`（无独立 skill,见 `packages/runtime/src/picking/README.md` → Pointer targets); cursor-lock gate in `forgeax-engine-app` |
+| 拾取 ray/pick：屏幕→实体 `pick` / 顶点级 `pickVertex` / tile-cell `pickTile` / `PickError` | `@forgeax/engine-runtime/picking`（无独立 skill,见 `packages/runtime/src/picking/README.md`) |
+| World-space labels: name tag / damage number / floating score (`GlyphText`, faded and moved by `Timer` + `Tween`) | `@forgeax/engine/render/authoring`（无独立 skill,见 `packages/render/README.md` → World labels); timers in `forgeax-engine-ecs` |
+| Glyph layout and mesh baking / tile cell encoding / video playback | `@forgeax/engine/font` / `@forgeax/engine/geometry` / `@forgeax/engine/assets-runtime` |
 | 明确错误 / 测试 / CI 出错 — 症状索引与 owner 路由 | `forgeax-engine-debug`；复杂渲染问题优先上面的 RHI Debug 路径 |
 | Every update after opening a PR / `CI-Repair-From` / passed-check reuse | `forgeax-engine-debug` → PR CI repair workflow; mandatory for all subsequent PR pushes |
 | Slow/flaky CI, instrumented cold producers, native Dawn placement, Browser work budgets, changed-source focused reruns or missing artifacts | `forgeax-engine-debug` → `scripts/ci/README.md`; retain complete owners and original deadlines |

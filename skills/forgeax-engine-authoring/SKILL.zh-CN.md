@@ -108,7 +108,7 @@ export const hud: Plugin.Object<Record<string, never>> = {
 
 | 需求 | 技能 |
 |:--|:--|
-| 帧循环、执行层级、输入、插件装配 | `forgeax-engine-app`、`forgeax-engine-ecs`、`forgeax-engine-state` |
+| 帧循环、执行层级、输入、插件装配 | `forgeax-engine-app`、`forgeax-engine-ecs` |
 | 场景、资源导入（glTF/FBX/纹理/音频/字体）、Pack、GUID 加载 | `forgeax-engine-assets` |
 | `.pack.ts` 中的程序化或可编辑硬表面网格建模 | `forgeax-engine-modeling` |
 | PBR 材质、纹理、自定义 WGSL 着色器 | `forgeax-engine-material`、`forgeax-engine-shader` |

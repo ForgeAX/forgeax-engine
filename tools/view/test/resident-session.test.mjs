@@ -4,7 +4,7 @@ import { connect } from 'node:net';
 
 import { WebSocket as NodeWebSocket } from 'ws';
 
-import { createHostTransport } from '@forgeax/engine-host/transport';
+import { createHostTransport } from '@forgeax/engine-devkit/host/transport';
 import { startViewHostServer } from '@forgeax/view-workspace-core/resident';
 
 function openSocket(url) {

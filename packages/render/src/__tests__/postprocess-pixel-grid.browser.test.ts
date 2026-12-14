@@ -1,22 +1,22 @@
-import type { BindGroupLayout, RhiDevice, ShaderModule } from '@forgeax/engine-rhi';
+import { expect, it } from 'vitest';
 import {
   createShaderModule as createWebGpuShader,
   requestAdapter as webgpuAdapter,
-} from '@forgeax/engine-rhi-debug/webgpu-adapter';
-import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
+} from '../../../../scripts/test/webgpu-test-harness';
 import common from '../../../shader/src/common.wgsl?raw';
 import fxaa from '../../../shader/src/fxaa.wgsl?raw';
 import outputEncoding from '../../../shader/src/output-encoding.wgsl?raw';
 import smaaBlend from '../../../shader/src/smaa-blend.wgsl?raw';
 import toneMapping from '../../../shader/src/tone-mapping.wgsl?raw';
 import tonemap from '../../../shader/src/tonemap.wgsl?raw';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 import {
   createShaderModule,
   disposeDevice as disposeWebGlDevice,
   ensureReady,
   requestAdapter as webglAdapter,
 } from './kernel-webgl2-rhi.fixture';
+import type { BindGroupLayout, RhiDevice, ShaderModule } from './test-rhi-types.fixture';
 
 async function open(kind: 'webgl' | 'webgpu') {
   const canvas = document.createElement('canvas');
@@ -69,7 +69,7 @@ function fixture(w: number, h: number, transpose = false): Uint8Array {
 }
 async function read(
   device: RhiDevice,
-  texture: import('@forgeax/engine-rhi').Texture,
+  texture: import('./test-rhi-types.fixture').Texture,
   w: number,
   h: number,
   mipLevel = 0,

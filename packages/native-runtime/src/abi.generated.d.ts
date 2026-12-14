@@ -1,6 +1,6 @@
 // AUTO-GENERATED from schema/native-abi.schema.json — DO NOT EDIT BY HAND.
 // Run `node packages/native-runtime/codegen/generate.mjs` to regenerate.
-// ABI_HASH: 0x525fe279cb5cf3b6
+// ABI_HASH: 0x4d4a8effa05d276a
 
 export interface ForgeaxNativeCAbiHost {
   readonly abiVersion: number;
@@ -128,7 +128,7 @@ export interface ForgeaxNativeCAbiHost {
     width: number,
     height: number,
     deltaBytes: Uint8Array,
-    cullsJson: string,
+    cullsBytes: Uint8Array,
     cmdBytes: Uint8Array,
     uniformBytes: Uint8Array,
   ) => bigint;
@@ -144,6 +144,20 @@ export interface ForgeaxNativeCAbiHost {
   readonly kernelTrimPoolTextures?: (kernel: bigint) => bigint;
   readonly kernelRecoverDevice?: (kernel: bigint) => bigint;
   readonly kernelStatsJson?: (kernel: bigint) => string;
+  readonly kernelSetPassLabels?: (kernel: bigint, labelsJson: string) => void;
+  readonly kernelEnablePassTiming?: (
+    kernel: bigint,
+    maxPasses: number,
+    maxFrames: number,
+  ) => boolean;
+  readonly kernelTakePassTimingJson?: (kernel: bigint) => string;
+  readonly kernelArmRhiCapture?: (kernel: bigint, optionsJson: string) => bigint;
+  readonly kernelTakeRhiCapture?: (kernel: bigint, captureId: bigint) => Uint8Array;
+  readonly rhiReplayOpen?: (tapeBytes: Uint8Array) => bigint;
+  readonly rhiReplayInfoJson?: (session: bigint) => string;
+  readonly rhiReplayReadResources?: (session: bigint, requestJson: string) => Uint8Array;
+  readonly rhiReplayTimeFrame?: (session: bigint, optionsJson: string) => Uint8Array;
+  readonly rhiReplayClose?: (session: bigint) => void;
   readonly canvas2dCreate: (width: number, height: number) => bigint;
   readonly canvas2dDispose: (canvas: bigint) => void;
   readonly canvas2dFlushCommands: (canvas: bigint, cmdBytes: Uint8Array) => bigint;
@@ -263,4 +277,11 @@ export interface ForgeaxNativeCAbiHost {
   ) => number;
   readonly xrUiLayerCreate?: (session: bigint, width: number, height: number) => bigint;
   readonly xrUiLayerDestroy?: (session: bigint, layer: bigint) => void;
+  readonly physicsCreateWorld: (dim: number, configJson: string) => bigint;
+  readonly physicsDisposeWorld: (world: bigint) => void;
+  readonly physicsExecBatchFxp1: (world: bigint, cmdBytes: Uint8Array) => Uint8Array;
+  readonly physicsQueryFxp1: (world: bigint, queryBytes: Uint8Array) => Uint8Array;
+  readonly physicsSnapshot: (world: bigint) => Uint8Array;
+  readonly physicsRestore: (world: bigint, bytes: Uint8Array) => boolean;
+  readonly physicsCapabilitiesJson: (world: bigint) => string;
 }

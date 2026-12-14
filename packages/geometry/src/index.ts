@@ -103,6 +103,7 @@ export { computeTangentVec4, writeNormalPlaneTangent } from './tangent';
 export { decodeTangentFrame32, encodeTangentFrame32 } from './tangent-frame32';
 export * from './teapot';
 export { createTerrainGrids } from './terrain-grid.js';
+export { decodeTileBits, encodeTileBits, tilesetContribution } from './tileset-decoder';
 export {
   buildMeshAttributeMapForUvSets,
   captureVertexLayoutProjection,

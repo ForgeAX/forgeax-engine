@@ -16,7 +16,7 @@ import { createRequire } from 'node:module';
 import { totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createHostWebSocketClient } from '@forgeax/engine-host/transport';
+import { createHostWebSocketClient } from '@forgeax/engine-devkit/host/transport';
 import {
   commandContribution,
   isToolCommandContract,

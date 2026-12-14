@@ -1,25 +1,101 @@
 import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   createRustEditMesh,
-  isModelingKernelExplicitlyInitialized,
   KERNEL_CORNER_CHANNELS,
   type KernelError,
   type RustEditMesh,
   rustMeshDecodeFxem,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
 import { encodeDenseSnapshotWithMaps } from './fxem';
 import { debugValidate, InvariantError, invariantChecksEnabled } from './invariants';
 import { type CornerChannelName, EditMesh, NONE, takeMeshState } from './mesh';
-import {
-  type CornerChannelView,
-  type EditMeshSoaViews,
-  type EditMeshStore,
-  type KernelPolicy,
-  type MeshSnapshotToken,
-  TsEditMeshStore,
-} from './mesh-store';
 import type { Domain, Selector } from './selectors';
+
+/** Execution backend policy shared by modeling sessions and operators. */
+export type KernelPolicy = 'auto' | 'rust' | 'ts';
+
+/** Opaque handle to a point-in-time mesh snapshot owned by an EditMeshStore. */
+export interface MeshSnapshotToken {
+  readonly id: number;
+}
+
+/** Zero-copy view of one per-corner attribute channel (uv0..uv7 / color). */
+export interface CornerChannelView {
+  readonly dim: number;
+  readonly values: Float32Array;
+  readonly set: Uint8Array;
+}
+
+/**
+ * Zero-copy SoA views over the editable half-edge mesh.
+ *
+ * Views stay valid until a topology mutator triggers backing reallocation
+ * (signaled by `memoryGeneration` advancing). Pure geometry loops may hoist
+ * `pos` once; topology loops must re-read `store.views()` after growth.
+ */
+export interface EditMeshSoaViews {
+  readonly memoryGeneration: number;
+  readonly vertexHighWater: number;
+  readonly halfHighWater: number;
+  readonly faceHighWater: number;
+  readonly tagWords: number;
+  readonly pos: Float64Array;
+  readonly vGen: Uint32Array;
+  readonly hVert: Int32Array;
+  readonly hNext: Int32Array;
+  readonly hPrev: Int32Array;
+  readonly hFace: Int32Array;
+  readonly eFlags: Uint8Array;
+  readonly fHalf: Int32Array;
+  readonly fLen: Int32Array;
+  readonly fGen: Uint32Array;
+  readonly fMaterial: Int32Array;
+  readonly fLabel: Int32Array;
+  readonly fRole: Int32Array;
+  readonly fFlags: Uint8Array;
+  readonly fTags: Uint32Array;
+}
+
+/**
+ * Unified storage abstraction for editable half-edge meshes.
+ *
+ * Both `TsEditMeshStore` (pure TS) and `RustEditMeshStore` (WASM/Native linear
+ * memory) implement this contract so retained TS operators can execute
+ * zero-copy directly against either backing without FXEM round-trips.
+ */
+export interface EditMeshStore {
+  readonly backend: 'rust' | 'ts';
+  readonly topologyStamp: number;
+  readonly shapeStamp: number;
+  readonly vertexCount: number;
+  readonly faceCount: number;
+  readonly edgeCount: number;
+
+  views(): EditMeshSoaViews;
+  channelViews(name: CornerChannelName): CornerChannelView | undefined;
+  bumpShapeStamp(): void;
+
+  addVertex(x: number, y: number, z: number): number;
+  removeVertex(v: number): void;
+  setPosition(v: number, x: number, y: number, z: number): void;
+  addFace(loop: readonly number[], material?: number): Result<number, ModelingError>;
+  removeFace(f: number): void;
+  findHalf(a: number, b: number): number;
+  ensureChannel(name: CornerChannelName): void;
+  deleteChannel(name: CornerChannelName): void;
+  setCorner(name: CornerChannelName, h: number, value: ArrayLike<number>): void;
+
+  internTag(name: string, create: boolean): number;
+  internLabel(name: string): number;
+  internRole(name: string): number;
+  internMaterial(name: string): number;
+
+  takeSnapshot(): MeshSnapshotToken;
+  restoreSnapshot(token: MeshSnapshotToken): void;
+  releaseSnapshot(token: MeshSnapshotToken): void;
+  dispose(): void;
+}
 
 const ALIVE = 0x80000000;
 
@@ -55,7 +131,7 @@ export function kernelErrorToModelingError(error: KernelError): ModelingError {
     'kernel-selection-cardinality': 'model-selection-cardinality',
     'kernel-work-budget': 'model-work-budget',
     'kernel-cancelled': 'model-cancelled',
-    'kernel-capability-unavailable': 'model-precondition',
+    'kernel-capability-unavailable': 'model-capability-unavailable',
     'kernel-internal': 'model-internal',
     'kernel-op-no-effect': 'model-op-no-effect',
   };
@@ -375,12 +451,8 @@ function tryBulkSyncTsToRust(source: EditMesh): RustEditMeshStore | undefined {
 
 /** Create an `EditMeshStore` honoring `policy` (`'auto' | 'rust' | 'ts'`). */
 export function createEditMeshStore(
-  policy: KernelPolicy = 'auto',
+  _policy: KernelPolicy = 'rust',
 ): Result<EditMeshStore, ModelingError> {
-  if (policy === 'ts') return ok(new TsEditMeshStore());
-  if (policy === 'auto' && !isModelingKernelExplicitlyInitialized()) {
-    return ok(new TsEditMeshStore());
-  }
   const mesh = createRustEditMesh();
   if (!mesh.ok) return err(kernelErrorToModelingError(mesh.error));
   return ok(new RustEditMeshStore(mesh.value));

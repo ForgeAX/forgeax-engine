@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { type Drawing, type DrawingItem, maskIoU, model, silhouetteIoU } from '../index';
+import { type Drawing, type DrawingItem, maskIoU, model, silhouetteIoU } from '..';
 
 const square = (h: number, du = 0): [number, number][] => [
   [-h + du, -h],

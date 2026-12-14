@@ -1,13 +1,9 @@
 export {
-  ensureModelingKernelWasm,
-  getModelingKernelWasm,
   initModelingKernelWasm,
   initModelingKernelWasmSync,
-  isModelingKernelExplicitlyInitialized,
   loadModelingKernel,
-  type ModelingKernelWasmExports,
   modelingKernelWasmUrl,
-} from '@forgeax/modeling-kernel-wasm';
+} from '@forgeax/modeling-kernel/wasm';
 export * from './analysis';
 export * from './bake-bvh';
 export * from './bake-jobs';
@@ -74,3 +70,14 @@ export * from './texture-ops';
 export * from './triangle-frames';
 export * from './uv-jobs';
 export * from './uv-trim-ops';
+export {
+  ensureModelingKernelWasm,
+  getLoadedModelingKernelTier,
+  getModelingKernelWasm,
+  isModelingKernelExplicitlyInitialized,
+  type ModelingKernelPolyWasmExports,
+  type ModelingKernelWasmExports,
+  type ModelingKernelWasmTier,
+  requireFullBakeWasm,
+  unloadModelingKernelWasm,
+} from './wasm-state';

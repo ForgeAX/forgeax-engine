@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { createServer } from 'node:net';
 import type { EndpointEvent, NetEndpoint, PeerId } from '@forgeax/engine-net';
-import { listenWebSocketEndpoint } from '@forgeax/engine-net-websocket/node';
+import { listenWebSocketEndpoint } from '@forgeax/engine-net/websocket/node';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createWechatSocketConnector,

@@ -113,6 +113,12 @@ function loadNodeNativeAddon(overridePath?: string): Result<NativeAddonModule, K
       process.dlopen(nativeMod as unknown as NodeModule, addonPath);
       mod = nativeMod.exports;
     }
+    if (
+      typeof (mod as unknown as { physicsCreateWorld?: unknown }).physicsCreateWorld === 'function'
+    ) {
+      const slot = globalThis as Record<PropertyKey, unknown>;
+      slot[Symbol.for('@forgeax/engine-physics.nativePhysicsHost')] ??= mod;
+    }
     cachedAddons.set(addonPath, mod);
     return ok(mod);
   } catch (error) {

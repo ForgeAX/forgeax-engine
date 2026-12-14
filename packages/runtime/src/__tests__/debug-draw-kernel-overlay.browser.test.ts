@@ -1,4 +1,3 @@
-import { createDebugDrawSource, type DebugDrawSource } from '@forgeax/engine-debug-draw';
 import { World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, createPlaneGeometry } from '@forgeax/engine-geometry';
 import { halfFloat } from '@forgeax/engine-math';
@@ -9,6 +8,7 @@ import {
   MeshFilter,
   MeshRenderer,
 } from '@forgeax/engine-render';
+import { createDebugDrawSource, type DebugDrawSource } from '@forgeax/engine-render/debug-draw';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect, it } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';

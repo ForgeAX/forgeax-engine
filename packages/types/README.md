@@ -421,7 +421,7 @@ is `'ParticleEffectAsset'`, so loading, shared ECS handles, and
 | Locate a package by GUID | Pack v2 catalog / `AssetRegistry` | catalog and package errors with `packageUrl` |
 | Load a ready payload | `loadVfxGpuEffect` | v3 artifact/fingerprint errors; older payloads are rejected |
 | Hand off author intent | `ParticleEffectPlayer` from `@forgeax/engine-vfx` | ECS `Result` and schema reflection |
-| Simulate and render | `createVfxRuntimeHost` from `@forgeax/engine-vfx-render` | RenderFeature capability/readiness errors and runtime diagnostics |
+| Simulate and render | `createVfxRuntimeHost` from `@forgeax/engine-vfx/render` | RenderFeature capability/readiness errors and runtime diagnostics |
 
 See [`packages/vfx/README.md`](../vfx/README.md) for the short consumer path and
 [`packages/pack/README.md`](../pack/README.md) for the Pack v2 envelope and
@@ -437,7 +437,7 @@ package owns runtime behavior:
 | Asset readiness | `AssetRegistry` | Resolve GUIDs and expose validated payloads before the World receives a shared handle. |
 | Clock | ECS `World` | `FixedUpdate` and `FixedTime` decide which particle ticks execute; Simulation does not privately replay dropped time. |
 | Live intent | `@forgeax/engine-vfx` | Produce bounded ordered fixed-tick intents; never own RHI resources. |
-| GPU state and output | `@forgeax/engine-vfx-render` | Persist simulation buffers and project directly into indirect billboard/mesh draws without readback. |
+| GPU state and output | `@forgeax/engine-vfx/render` | Persist simulation buffers and project directly into indirect billboard/mesh draws without readback. |
 | Compiler boundary | `@forgeax/engine-vfx-compiler` | Produce the asset-local program at build time; never become a runtime dependency. |
 | Rendering boundary | `@forgeax/engine-render` | Provide a kind-free compute/external-buffer/indirect RenderFeature seam. |
 
@@ -627,7 +627,6 @@ Full interface source (SSOT): [`src/material/asset.ts`](./src/material/asset.ts)
 
 ## Related packages
 
-- [`@forgeax/engine-rhi`](../rhi) -- pure interface package, consumes POD types exported by this package.
 - [`@forgeax/engine-rhi-debug/webgpu-adapter`](../rhi-debug) -- RHI Debug's WebGPU adapter for replay and GPU test fixtures.
 - [`@forgeax/engine-runtime`](../engine) -- async factory entry (M3 consumes this package indirectly via `@forgeax/engine-rhi-debug/webgpu-adapter` injection).
 
@@ -761,7 +760,7 @@ Player loading carries no Recast compiler dependency.
 
 ## Audio source publication
 
-`AudioClipAsset` is a closed buffered/streamed union: encoded `bytes` or a versioned PCM16 `stream` with HTTP locator. `ArtifactDescriptor.delivery: 'stream'` requests deferred body admission; loaders and decoders preserve the ordinary descriptor/GUID authority. Host streaming failures and counters follow [the audio contract](../audio-webaudio/README.md#long-audio-through-source-meta-and-guid).
+`AudioClipAsset` is a closed buffered/streamed union: encoded `bytes` or a versioned PCM16 `stream` with HTTP locator. `ArtifactDescriptor.delivery: 'stream'` requests deferred body admission; loaders and decoders preserve the ordinary descriptor/GUID authority. Host streaming failures and counters follow [the audio contract](../audio/src/webaudio/README.md#long-audio-through-source-meta-and-guid).
 
 ## Texture layout validation
 

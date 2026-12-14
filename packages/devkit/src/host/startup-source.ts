@@ -105,14 +105,6 @@ export function browserStartupDocument(
   return hostStartupDocument(title, labels, versions, startupUi, head).replace(
     '  </body>',
     `    <script>${hostStartupScript(startupScreen, 'undefined', labels, identity, startupUi)}</script>
-    <script>
-      (() => {
-        // This inert marker keeps generated pages inspectable by older hosts
-        // that only parse the fatal diagnostic hook.
-        const startupFailureText = 'ForgeAX game failed to start.\\n' + 'Unable to start the game.';
-        void startupFailureText;
-      })();
-    </script>
     <script type="module">
       ${startupEntrySource(identity, entry)}
     </script>

@@ -1,13 +1,13 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, posix, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import type { ExecutionWorker, ExecutionWorkersOptions } from '@forgeax/engine-app';
 import { PACK_PROGRAM_WORKER_SOURCE } from '@forgeax/engine-pack/runtime-browser';
-import { moduleResolve } from 'import-meta-resolve';
 import MagicString from 'magic-string';
 import ts from 'typescript';
 import { normalizePath, type Plugin, type Rollup, searchForWorkspaceRoot } from 'vite';
+import { browserDependencyScanEntries, runtimeDependencyEntries } from '../engine-binding.js';
 import {
   literalMarkerSpans,
   moduleSpecifierEdits,
@@ -84,47 +84,7 @@ export interface EngineCapabilityMeta {
   readonly reference?: string;
 }
 
-/** Browser entrypoints of the Engine closure; Node-only exports never enter Vite's scan. */
-export async function runtimeDependencyEntries(manifest: string): Promise<string[]> {
-  const seen = new Set<string>();
-  const entries: string[] = [];
-  const conditions = new Set(['browser', 'import', 'default']);
-  async function visit(path: string): Promise<void> {
-    if (seen.has(path)) return;
-    seen.add(path);
-    const {
-      name,
-      exports: packageExports,
-      dependencies = {},
-    } = JSON.parse(await readFile(path, 'utf8')) as {
-      readonly name: string;
-      readonly exports?: Readonly<Record<string, unknown>>;
-      readonly dependencies?: Readonly<Record<string, string>>;
-    };
-    const specifiers =
-      packageExports !== null && typeof packageExports === 'object' && './program' in packageExports
-        ? [name, `${name}/program`]
-        : [name];
-    for (const specifier of specifiers) {
-      try {
-        entries.push(
-          normalizePath(fileURLToPath(moduleResolve(specifier, pathToFileURL(path), conditions))),
-        );
-      } catch (cause) {
-        if ((cause as NodeJS.ErrnoException).code !== 'ERR_PACKAGE_PATH_NOT_EXPORTED') throw cause;
-      }
-    }
-    for (const dependency of Object.keys(dependencies))
-      if (dependency.startsWith('@forgeax/engine-'))
-        await visit(require.resolve(`${dependency}/package.json`, { paths: [dirname(path)] }));
-  }
-  await visit(manifest);
-  return entries;
-}
-
-export async function browserDependencyScanEntries(manifest: string): Promise<string[]> {
-  return ['**/*.html', 'execution-bootstrap.ts', ...(await runtimeDependencyEntries(manifest))];
-}
+export { browserDependencyScanEntries, runtimeDependencyEntries };
 
 const staticPackTaskUrlPrefix = 'virtual:forgeax/static-pack-task-url:';
 export const staticPackEntryUrlPrefix = 'forgeax-pack-task:///';

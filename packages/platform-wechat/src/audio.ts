@@ -3,7 +3,7 @@ import {
   type AudioBackend,
   createWebAudioBackend,
   WebAudioEngine,
-} from '@forgeax/engine-audio-webaudio';
+} from '@forgeax/engine-audio/webaudio';
 import {
   type Platform,
   type PlatformError,

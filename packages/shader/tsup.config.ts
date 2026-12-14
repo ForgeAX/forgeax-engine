@@ -20,5 +20,5 @@ export default defineConfig({
       }));
     },
   }],
-  external: ['@forgeax/engine-codec', '@forgeax/engine-rhi', '@forgeax/engine-types', '@webgpu/types'],
+  external: ['@forgeax/engine-codec', '@forgeax/engine-types', '@webgpu/types'],
 });

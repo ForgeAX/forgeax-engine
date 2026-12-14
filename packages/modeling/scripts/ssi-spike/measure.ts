@@ -15,7 +15,7 @@ import {
 } from '../../src/brep/__tests__/ssi/truth';
 import type { Patch } from '../../src/brep/__tests__/ssi/wrap';
 import { intersectFaces } from '../../src/brep/ssi';
-import type { SsiFace, SsiResult } from '../../src/brep/ssi/types';
+import type { SsiFace, SsiResult } from '../../src/brep/ssi';
 import type { Surface } from '../../src/brep/types';
 import type { Tuple3 } from '../../src/geom';
 

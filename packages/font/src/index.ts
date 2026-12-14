@@ -4,4 +4,6 @@
 // `./font-importer` subpaths. Keeping the main entry free of the CLI's
 // `node:buffer`/WASM graph prevents App bundles from pulling the producer
 // toolchain into the browser runtime.
+
+export * from './glyph-layout';
 export { fontContribution } from './runtime/font-decoder.js';

@@ -1,4 +1,5 @@
 import type { MaterialRenderProjection } from '@forgeax/engine-assets-runtime';
+import { VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-assets-runtime';
 import type { AssetReader } from '@forgeax/engine-assets-runtime/internal';
 import {
   runtimeAssetReference,
@@ -7,7 +8,6 @@ import {
   runtimeAssets,
 } from '@forgeax/engine-assets-runtime/internal';
 import { type EntityHandle, Time, type TimeResource, type World } from '@forgeax/engine-ecs';
-import { VIDEO_SOURCE_PROVIDER_KEY } from '@forgeax/engine-graphics-extras';
 import {
   type Asset,
   AssetError,

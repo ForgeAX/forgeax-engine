@@ -5,7 +5,6 @@ import { test } from 'node:test';
 
 const root = resolve(import.meta.dirname, '../../..');
 const consumerRoots = [
-  'packages/project/src',
   'packages/devkit/src',
   'packages/engine/src',
   'apps/preview',

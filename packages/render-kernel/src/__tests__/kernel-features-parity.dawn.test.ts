@@ -69,7 +69,7 @@ const BACKENDS: readonly {
   readonly label: string;
   readonly create: () => Promise<FeatureHarness | undefined>;
 }[] = [
-  { label: 'dawn-wgpu-wasm', create: createDawnHarness },
+  { label: 'dawn-render-wasm', create: createDawnHarness },
   { label: 'native-rust-wgpu', create: async () => createNativeHarness() },
 ];
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { encodePng } from '@forgeax/engine-image/png';
 import { halfFloat } from '@forgeax/engine/math';
-import { create, globals } from '@forgeax/engine-dawn-node';
+import { create, globals } from 'upstream-webgpu';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';

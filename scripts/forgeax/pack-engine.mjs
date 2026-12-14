@@ -147,7 +147,7 @@ const stagingRoot = await mkdtemp(resolve(tmpdir(), 'forgeax-engine-package-'));
 const stage = resolve(stagingRoot, 'authoring');
 const pnpmMetadataCache = resolve(stagingRoot, '.pnpm-metadata-cache');
 const packageArchives = resolve(stagingRoot, 'packages');
-const canonicalKitPackageRoot = resolve(root, 'packages/preview/assets/canonical-kit');
+const canonicalKitPackageRoot = resolve(root, 'packages/devkit/assets/canonical-kit');
 const canonicalKitRoot = resolve(stagingRoot, '.canonical-kit');
 
 try {
@@ -207,8 +207,8 @@ try {
       FORGEAX_CANONICAL_KIT_OUTPUT: canonicalKitRoot,
     },
   });
-  await run(process.execPath, ['packages/modeling-kernel-wasm/scripts/ensure-dist-wasm.mjs']);
-  await run(process.execPath, ['packages/render-kernel/scripts/ensure-wasm.mjs']);
+  await run(process.execPath, ['packages/modeling-kernel/scripts/ensure-dist-wasm.mjs']);
+  await run(process.execPath, ['packages/render-wasm/scripts/verify-current.mjs']);
   await run('node', [
     'scripts/ci/run-vitest-projects.mjs',
     'run',
@@ -217,7 +217,7 @@ try {
     'packages/fbx/src/__tests__/animation-fidelity.integration.test.ts',
     '--maxWorkers=1',
   ]);
-  await run('node', ['packages/preview/scripts/build-canonical-kit.mjs'], {
+  await run('node', ['packages/devkit/scripts/build-canonical-kit.mjs'], {
     env: { ...process.env, FORGEAX_SDK_BUILD: '1', FORGEAX_CANONICAL_KIT_OUTPUT: canonicalKitRoot },
   });
 

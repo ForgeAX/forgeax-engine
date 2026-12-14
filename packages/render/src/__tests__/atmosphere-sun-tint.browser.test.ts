@@ -1,7 +1,6 @@
 /// <reference types="@webgpu/types" />
 import { vec3 } from '@forgeax/engine-math';
 import { expect, it } from 'vitest';
-import { composeShader } from '../../../naga/src/index';
 import backgroundModule from '../../../shader/src/atmosphere-background.wgsl?raw';
 import coordinates from '../../../shader/src/atmosphere-coordinates.wgsl?raw';
 import lutsModule from '../../../shader/src/atmosphere-luts.wgsl?raw';
@@ -16,6 +15,7 @@ import cloud from '../../../shader/src/cloud.wgsl?raw';
 import common from '../../../shader/src/common.wgsl?raw';
 import fogModule from '../../../shader/src/fog.wgsl?raw';
 import shadowPcf from '../../../shader/src/shadow-pcf.wgsl?raw';
+import { composeShader } from '../../../shader-compiler/src/naga/index';
 import type { CameraSnapshot } from '../render-contract';
 import { earthAtmosphere } from './atmosphere-fixture';
 import { buildAtmosphereViewPayload } from './atmosphere-view-ubo.fixture';

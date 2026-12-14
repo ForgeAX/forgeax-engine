@@ -10,8 +10,6 @@ import {
 import { dawnOrdinaryWorkers } from '../scripts/lib/runner-resources.mjs';
 
 // Every exclusion is derived from the same roster used by local, PR and nightly.
-const R32FLOAT_CAPABILITY_GENERATION_TEST =
-  'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
 const RUNNING_DIRECT_LIGHT_PARTITION = process.env.FORGEAX_DAWN_PARTITION !== undefined;
 const RUNNING_DAWN_COMPACT = process.env.FORGEAX_DAWN_COMPACT === '1';
 const RUNNING_DAWN_ISOLATED = process.env.FORGEAX_DAWN_ISOLATED === '1';
@@ -50,7 +48,6 @@ export const dawnProject = defineProject({
       // (plan-tasks w32), so list it explicitly here and let it skipIf
       // navigator.gpu is absent under the per-package unit project.
       'packages/runtime/src/__tests__/equirect-bc6h.integration.test.ts',
-      R32FLOAT_CAPABILITY_GENERATION_TEST,
     ],
     exclude: [
       ...coreDeferredFiles(),

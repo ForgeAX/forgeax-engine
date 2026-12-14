@@ -1,5 +1,5 @@
 import type { WorkspaceState } from '@forgeax/view-workspace-core/contract';
-import type { EngineWorkspaceProjectExpectation } from '@forgeax/engine/app';
+import type { EngineWorkspaceProjectExpectation } from '@forgeax/engine/app/workspace';
 import type { ViewWorkspaceBroker } from '@forgeax/view-workspace-core/broker';
 import { realpath } from 'node:fs/promises';
 import { resolve } from 'node:path';

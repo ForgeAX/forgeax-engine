@@ -14,7 +14,7 @@ import { err, ok, type Result } from '@forgeax/engine-types';
 import { EngineConfigurationError, freezeConfiguration } from '../configuration-core';
 import type { AppError as AppErrorType } from '../errors';
 import type { RuntimePackOptions } from '../runtime-packs.js';
-import type { CanvasDrawingBufferSize } from '../types';
+import type { AppWater, CanvasDrawingBufferSize } from '../types';
 import { bootstrapError, validateExecutionBootstrapData } from './bootstrap-url';
 import { readRendererInspection } from './renderer-inspection';
 import type {
@@ -39,6 +39,8 @@ export interface PreparedExecutionBootstrap {
   readonly configureRenderer?: (renderer: Renderer) => void | Promise<void>;
   /** Plugins constructed in the realm that will own the World. */
   readonly plugins?: readonly Plugin[];
+  /** Water for this realm: `appWater` of `@forgeax/engine/water/app`. */
+  readonly water?: AppWater;
 }
 
 /** Realm-local Host bridge available to execution bootstrap plugins. */
@@ -199,6 +201,7 @@ export async function prepareBootstrapEntry(
       prepared === null ||
       (prepared.features !== undefined && !Array.isArray(prepared.features)) ||
       (prepared.plugins !== undefined && !Array.isArray(prepared.plugins)) ||
+      (prepared.water !== undefined && typeof prepared.water?.plugin !== 'function') ||
       (prepared.configureRenderer !== undefined &&
         typeof prepared.configureRenderer !== 'function') ||
       (prepared.ssrIdentity !== undefined && !isSsrAdmissionIdentity(prepared.ssrIdentity))
@@ -208,7 +211,7 @@ export async function prepareBootstrapEntry(
           'prepare',
           moduleUrl,
           new TypeError(
-            'execution bootstrap must return an object with feature and plugin arrays and a string-valued ssrIdentity',
+            'execution bootstrap must return an object with feature and plugin arrays, appWater as water and a string-valued ssrIdentity',
           ),
         ),
       );

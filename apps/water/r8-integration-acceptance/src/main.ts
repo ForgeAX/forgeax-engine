@@ -4,12 +4,30 @@ import { defineSystem } from '@forgeax/engine/ecs';
 import { InputFrameStartScan } from '@forgeax/engine/input';
 import { PhysicsSimulation, PhysicsSync, PhysicsWorldResource } from '@forgeax/engine/physics';
 import {
+  cookWaterAsset,
+  rotateWaterVector,
+  WATER_BUOYANCY_RESOURCE,
   WATER_SYSTEM_RESOURCE,
+  WATER_VISUAL_CONTACTS_RESOURCE,
+  type WaterAdvancedSimulation,
+  type WaterBuoyancyState,
+  type WaterCapabilitySelection,
+  type WaterOceanPatch,
+  WaterQueryFlags,
+  type WaterSystem,
+  type WaterVisualContactState,
+  waterAdvancedOutputNames,
+  waterOceanPatchOutputNames,
+} from '@forgeax/engine/water';
+import {
   WaterBuoyancy,
   WaterBuoyancyCompletion,
   WaterContactProbes,
   WaterSceneReconcile,
-} from '@forgeax/engine/runtime';
+  waterSceneSnapshot,
+  waterSceneZoneSnapshot,
+} from '@forgeax/engine/water/scene';
+import { inspectWaterRenderCapabilities } from '@forgeax/engine/water/render';
 import type {
   MaterialValue,
   ParticleEffectAsset,
@@ -23,6 +41,7 @@ import {
   bodyEvidence,
   completedCpuWaterMesh,
   configurationCapabilityReport,
+  inspectDeviceFacts,
   configurationEvidence,
   configurationRendererFacts,
   configurationZoneSettings,
@@ -70,7 +89,6 @@ import {
   DEFAULT_STANDARD_PROFILE,
   DirectionalLight,
   type FrameReceipt,
-  inspectWaterRenderCapabilities,
   MeshFilter,
   MeshRenderer,
   perspective,
@@ -84,14 +102,6 @@ import {
   Visibility,
   VisibilityStateValue,
 } from '@forgeax/engine/render';
-import { inspectRhiDeviceFacts } from '@forgeax/engine/rhi';
-import {
-  WATER_BUOYANCY_RESOURCE,
-  WATER_VISUAL_CONTACTS_RESOURCE,
-  type WaterBuoyancyState,
-  waterSceneSnapshot,
-  waterSceneZoneSnapshot,
-} from '@forgeax/engine/runtime';
 import {
   readPresentationWorldMatrix,
   sceneEntity,
@@ -104,19 +114,7 @@ import {
   worldResolveSceneEntity,
 } from '@forgeax/engine/scene';
 import { ParticleEffectPlayer } from '@forgeax/engine/vfx';
-import { createVfxRuntimeHost } from '@forgeax/engine/vfx-render';
-import {
-  cookWaterAsset,
-  rotateWaterVector,
-  type WaterAdvancedSimulation,
-  type WaterCapabilitySelection,
-  type WaterOceanPatch,
-  WaterQueryFlags,
-  type WaterSystem,
-  type WaterVisualContactState,
-  waterAdvancedOutputNames,
-  waterOceanPatchOutputNames,
-} from '@forgeax/engine/water';
+import { createVfxRuntimeHost } from '@forgeax/engine/vfx/render';
 import {
   type RuntimeFormField,
   type RuntimeFormFields,
@@ -149,6 +147,7 @@ import {
   type WaterQualityPreset,
 } from './quality-presets';
 import { DEFAULT_SHIP_HANDLING, readShipHelmInput, stepShipHelm } from './ship-handling';
+import { appWater } from '@forgeax/engine/water/app';
 import './style.css';
 
 type Vector = [number, number, number];
@@ -265,6 +264,7 @@ async function main() {
     await createApp(
       canvas,
       {
+        water: appWater,
         // R8 retains at most four complete source flights and rejects larger
         // readback rosters before GPU allocation.
         featureTextureReadbackBudgetBytes: 64 * 1024 * 1024 * 4,
@@ -1035,7 +1035,7 @@ async function main() {
       ]),
       settings,
       async.execution,
-      inspectRhiDeviceFacts(inspection.capabilities, inspection.limits ?? {}),
+      inspectDeviceFacts(inspection.capabilities, inspection.limits ?? {}),
       renderer,
       physicsFacts(),
       element<HTMLInputElement>('local-water-enabled').checked,
@@ -1212,7 +1212,7 @@ async function main() {
     };
     if (acceptUnchangedQualityPreset() === undefined) return;
     const current = app.renderer.inspect();
-    const facts = inspectRhiDeviceFacts(current.capabilities, current.limits ?? {});
+    const facts = inspectDeviceFacts(current.capabilities, current.limits ?? {});
     const admitConfigurationMode = () => {
       const prerequisite = unavailableModes[mode];
       if (prerequisite) {

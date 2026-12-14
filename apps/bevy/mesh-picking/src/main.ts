@@ -1,7 +1,7 @@
 // apps/bevy/mesh-picking - reproduction of Bevy's `mesh_picking` example.
 //
 // Bevy source: "click to select/highlight 3D shapes via AABB raycasting."
-// forgeax mapping: `pick()` from @forgeax/engine-picking does AABB-level raycasting.
+// forgeax mapping: `pick()` from @forgeax/engine-runtime/picking does AABB-level raycasting.
 // Key insight: built-in HANDLE_CUBE lacks AABB → use createBoxGeometry which auto-computes it.
 //
 // Scene: 4 shapes (box, sphere, capsule, torus) in a row, click to highlight.
@@ -16,7 +16,7 @@ import { Materials } from '@forgeax/engine-render';
 import { PointLight } from '@forgeax/engine-render';
 
 import { createBoxGeometry, createSphereGeometry, createCapsuleGeometry, createTorusGeometry } from '@forgeax/engine-geometry';
-import { pick } from '@forgeax/engine-picking';
+import { pick } from '@forgeax/engine-runtime/picking';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#app');

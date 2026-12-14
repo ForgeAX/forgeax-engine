@@ -2,12 +2,12 @@
 // Run from the repo root: `npx tsx examples/brep-offset-solids/solids.ts <outDir>`.
 
 import { revolve } from '../../src/brep/build.ts';
-import { draftedPrism } from '../../src/brep/draft.ts';
-import { pipeElbow } from '../../src/brep/elbow.ts';
-import { filletBox, filletCylinder, filletPrism } from '../../src/brep/fillet.ts';
-import { housing } from '../../src/brep/housing.ts';
-import { revolveShell } from '../../src/brep/shell.ts';
-import { tub } from '../../src/brep/tub.ts';
+import { draftedPrism } from '../../src/brep/build.ts';
+import { pipeElbow } from '../../src/brep/build.ts';
+import { filletBox, filletCylinder, filletPrism } from '../../src/brep/ops.ts';
+import { housing } from '../../src/brep/build.ts';
+import { revolveShell } from '../../src/brep/ops.ts';
+import { tub } from '../../src/brep/build.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import type { P2 } from '../../src/brep/vec.ts';
 import { contactSheet, renderShape, type SheetCell } from '../brep-kit/index.ts';

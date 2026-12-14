@@ -288,7 +288,7 @@ and writes require its synchronous `prepare` contract.
 | Terrain | [Terrain](../terrain/README.md#runtime-editing-and-adoption) derives canonical sections and handles height ranges; Render and Physics retain exact accepted versions |
 | Animation / Skeleton / Skin | [Animation](../animation/README.md) adopts at sampling boundaries; binding and playback time remain instance state |
 | Audio / Video | Native playback owners consume admitted source versions; playback intent and cursor remain instance state |
-| VFX | [VFX](../vfx/README.md) validates effect content; [VFX Render](../vfx-render/README.md) owns GPU replacement and ordered tick intents |
+| VFX | [VFX](../vfx/README.md) validates effect content; [VFX Render](../vfx/src/render/README.md) owns GPU replacement and ordered tick intents |
 | Scene / Plugin | Definitions affect later instantiation or activation; changes do not broadcast over running entities or native Fibers |
 | Navigation | [Navigation](../navigation/README.md) admits bounded topology and owns query workspaces; the producer owns bake freshness |
 
@@ -315,9 +315,16 @@ reads and prevents late cache refill. `invalidate`, `invalidateAll` and Catalog
 reconciliation affect source reads; accepted runtime content changes through
 explicit reload. `trimReadCache` drops disposable completed reads.
 
-Rendering scene loads can overlap reads of the scene's direct references under
-the existing read limit. Catalog admission and complete-closure promotion still
-fence the decoded work.
+Every load admits and reads the references of one asset together, for any
+root kind. `maxConcurrentReads` (default 8) bounds the reads in flight and,
+for each load, the on-demand productions that load has in flight. A production
+may itself load through the same registry: that load has its own limit and
+never waits for its caller. A row that two paths reach is admitted once and
+both wait for that admission. A failed closure reports its
+first failed reference in declared order; siblings already started finish their
+own read. Complete-closure promotion still fences the decoded work, so no
+member of a failed closure becomes Ready. Rendering scene loads additionally
+start their known Packs before admission.
 
 Publication reference checks index each shared output table once per check,
 including deferred references. The index is discarded when the check returns;
@@ -414,11 +421,8 @@ completion are distinct facts.
 
 The focused contracts are exercised by
 [owned asset content](src/__tests__/asset-records.unit.test.ts),
-[Catalog wire loading](src/__tests__/catalog-wire.integration.test.ts),
-[source reload](src/__tests__/asset-registry-recook.integration.test.ts), and
-[render publication](../render/src/publication/__tests__/publication.integration.test.ts).
-Performance evidence and remaining acceptance belong to the
-[managed asset measurements](../render/bench/managed-assets/README.md).
+[Catalog wire loading](src/__tests__/catalog-wire.integration.test.ts) and
+[source reload](src/__tests__/asset-registry-recook.integration.test.ts).
 
 ## Runtime content
 
@@ -482,6 +486,13 @@ is an explicit detached dependency read. Custom field updates prepare the comple
 candidate and therefore pay for complete validation and capture; domain range
 operations remain the path for large binary content. Retiring the decoder lease
 prevents new custom writes while accepted content and fixed snapshots stay readable.
+
+The water kinds are built-in kinds whose payload validator belongs to the water package.
+The Registry admits their content through `validate(value): Result<P, AssetError>` of the
+installed water decoder, on `create`, `update`, `replace` and source adoption. Without that
+decoder a water write fails with `asset-invalid-value` naming the kind; accepted content stays
+readable. `waterScenePlugin` and `installWaterRenderWorld` from `@forgeax/engine/water/scene`
+hold the lease.
 
 Material source inheritance is expanded during preparation. Runtime consumers
 read complete material content without revisiting the Catalog parent chain.
@@ -677,6 +688,10 @@ inspection surface; no per-frame export or logging is installed.
 | `verifiedReuse`, `coalescedReads`, `residentHits` | Verified extracted reuse, joined entry/Bundle reads and resident entry reads |
 | `evictions`, `rereads` | Resident Bundle release by trim/budget and a released entry read after an earlier full fetch |
 
+A re-read asks for one entry with `cache: 'no-store'`. A browser passes the requests for one URL
+through its HTTP cache one at a time, so entries of one Bundle would otherwise arrive one round
+trip after another.
+
 The snapshot keeps at most 128 per-Bundle URL/digest rows; aggregate totals
 remain exact and `omittedDetailUpdates` reports missing detail. The snapshot
 copies counters and never retains response bodies or decoded assets. Its
@@ -757,3 +772,82 @@ Multiple roots with the same exact accepted outputs can use one complete proof,
 including separately decoded wire envelopes. Changed rows rerun the full checker,
 and failure or disposal drops the derived caches. Acquisition/copying and cache
 misses remain real measured work; this is not native or streaming-budget proof.
+
+## Video playback
+
+| Symbol | Kind | Notes |
+|:--|:--|:--|
+| `VideoPlayer` | component | `defineComponent('VideoPlayer', ...)`; clip / playing / loop / `currentTime` (field-level `transient: true`, per-frame playback head derived from the `HTMLVideoElement`, excluded from scene collect/serialization) |
+| `VIDEO_SOURCE_PROVIDER_KEY` | const | World Resource key for the host bridge |
+| `VideoSourceProvider` | interface | `getSource(entity, clip)` returns an `HTMLVideoElement` or decoded `VideoFrame`; the provider retains the source lifetime |
+| `videoContribution` | const | Runtime-owned Video decoder contribution; resolves a URL descriptor or an imported clip's streamed artifact URL |
+| `installDomVideoSourceProvider(world, options?)` | function | DOM-realm provider: one muted inline `<video>` per (renderable, clip) from the VideoAsset URL, driven by that entity's `VideoPlayer` (`playing`/`loop`; absent means playing and looped); `release(entity)` / `dispose()`; refuses a Worker or DOM-less realm with `video-dom-unavailable` |
+| `installWorkerVideoSourceProvider(world, endpoint)` | function | Engine Worker provider: announces each (renderable, clip) consumer to the page over `createVideoFrameEndpoint(port)`, follows `VideoPlayer`, keeps the newest transferred `VideoFrame`; `status(entity, clip)` / `resume()` / `release(entity)` / `dispose()`; refuses a realm without `VideoFrame` with `video-frame-unsupported` |
+| `createVideoFrameHost(port, options?)` | function | Page half of the Worker bridge: one muted inline `<video>` per Worker consumer, paced by `requestVideoFrameCallback` (rAF fallback), one frame in flight per consumer, `resume()` on a user gesture; App wires it for you |
+| `videoImporter` (`@forgeax/engine/assets-runtime/video-importer`) | importer | Build-time `.mp4`/`.m4v`/`.webm`/`.ogv` producer registered by DevKit; emits one `video` asset whose container is a `delivery: 'stream'` `source` artifact |
+| `probeVideoHighPerfUpload(device)` | function | Zero-copy probe; reads only `caps.externalTexture` (RHI owns the media-realm and `importExternalTexture` detection) |
+
+`videoContribution` accepts a non-empty browser-resolvable URL descriptor without
+normalizing it: root-relative (`/cutscene.webm`), path-relative
+(`cutscene.webm`), and absolute `http:` / `https:` URLs are preserved exactly.
+The policy rejects whitespace, C0/DEL control characters, protocol-relative
+URLs, non-string values, empty values, and every other URL scheme. Relative
+values are checked with a sentinel `https:` origin only for browser URL
+grammar; that origin is never published or fetched.
+
+An imported clip carries `{ kind: 'video', mediaType }` and one streamed
+`source` artifact. The decoder asks the artifact reader to `locate` that
+artifact and returns `{ kind: 'video', url }` without reading the body, so the
+material and provider see the same shape as a runtime URL descriptor. The
+browser element downloads the body itself with `Range: bytes=N-` requests,
+which the DevKit artifact server answers with `206`.
+
+```ts
+import { installDomVideoSourceProvider, VideoPlayer } from '@forgeax/engine/assets-runtime';
+
+const provider = installDomVideoSourceProvider(world).unwrap();
+const clip = (await assets.load(BILLBOARD_VIDEO_GUID, 'video')).unwrap();
+world.spawn(
+  { component: MeshFilter, data: { mesh: quad } },
+  { component: MeshRenderer, data: { materials: [videoMaterial] } }, // emissive = clip
+  { component: VideoPlayer, data: { clip, playing: true, loop: true } },
+);
+// later: provider.dispose();
+```
+
+The Engine Worker realm has no `HTMLVideoElement`, so App bridges page video
+into it by default. `startEngineWorker` opens a dedicated `MessageChannel`: the
+page end runs `createVideoFrameHost`, the Worker end installs
+`installWorkerVideoSourceProvider` on every World. Game code is the same as in
+a DOM realm minus the install call, which the Worker refuses with
+`video-dom-unavailable`:
+
+```ts
+// Engine Worker: the provider is already installed; read it for status.
+const provider = world.getResource(VIDEO_SOURCE_PROVIDER_KEY) as WorkerVideoSourceProvider;
+const status = provider.status(screen, clip); // Result<{ hasFrame, received, dropped } | undefined>
+if (!status.ok && status.error.code === 'video-autoplay-blocked') provider.resume();
+```
+
+The page plays one muted inline `<video>` per (renderable, clip) and follows
+the Worker's `VideoPlayer.playing` / `loop`. Each presented frame
+(`requestVideoFrameCallback`, rAF where that is missing) is captured as a
+WebCodecs `VideoFrame` (`createImageBitmap` where `VideoFrame` is missing on the
+page) and transferred. Only one frame is in flight per consumer: until the
+Worker acknowledges it, newer presentations just mark the consumer dirty, so a
+slow Worker samples the newest frame and nothing queues. The Worker keeps the
+bound frame and at most one newer frame, closing each exactly once (replaced,
+released, despawned, World disposed or Worker terminated).
+
+Page failures arrive as `status` errors with `code`, `expected` and `hint`:
+`video-autoplay-blocked` (the page retries on the next pointer, key or touch
+gesture, or call `provider.resume()`), `video-load-failed`,
+`video-frame-capture-failed` (usually a cross-origin clip without CORS) and
+`video-frame-unsupported`. Without `MessageChannel` or `document` (tests, SSR)
+App opens no bridge and the Worker keeps no provider.
+
+A `VideoPlayer` frame bound to a material parameter declared `texture_external`
+is imported zero-copy every frame when the probe is true; ordinary 2D slots and
+devices with `caps.externalTexture === false` copy the frame instead. Arbitrary
+caller video or GPU textures use the Renderer's `importTexture` external-source
+entry (`packages/render/README.md` §External textures), not this component.

@@ -52,7 +52,7 @@ async function createNativeFixture(): Promise<BackendFixture | undefined> {
 }
 
 const BACKENDS = [
-  { label: 'dawn-wgpu-wasm', create: createDawnFixture },
+  { label: 'dawn-render-wasm', create: createDawnFixture },
   { label: 'native-rust-wgpu', create: createNativeFixture },
 ] as const;
 

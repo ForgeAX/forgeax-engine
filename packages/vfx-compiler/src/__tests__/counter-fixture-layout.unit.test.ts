@@ -151,7 +151,7 @@ describe('real Dawn fixture counter bindings', () => {
 
   it('matches the production resource owner allocation', () => {
     const path = fileURLToPath(
-      new URL('../../../vfx-render/src/feature/plan-declarations.ts', import.meta.url),
+      new URL('../../../vfx/src/render/feature/plan-declarations.ts', import.meta.url),
     );
     const source = readFileSync(path, 'utf8');
     const allocation = /export const COUNTERS_BYTES = (\d+);/.exec(source)?.[1];

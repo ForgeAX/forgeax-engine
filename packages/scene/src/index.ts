@@ -1,4 +1,27 @@
 export { sceneAssetContribution } from './assets/scene-decoder';
+export {
+  validateWorldAsset,
+  type WorldAssetInvalid,
+  worldAssetContribution,
+} from './assets/world-decoder';
+export type {
+  HorizontalMove,
+  OrbitAngles,
+  OrbitClearance,
+  OrbitFollow,
+  OrbitFollowTuning,
+  PointerLookLimits,
+} from './camera-rig';
+export {
+  cameraRelativeMove,
+  createOrbitFollow,
+  facingYaw,
+  followAmount,
+  integratePointerLook,
+  orbitClearDistance,
+  orbitPosition,
+  stepOrbitFollow,
+} from './camera-rig';
 export { collectSubtree } from './collect-subtree';
 export { ChildOf, Children } from './components/children';
 export { Cloth, Flesh } from './components/deformation';
@@ -9,6 +32,17 @@ export {
   mobilityKindFromU32,
 } from './components/mobility';
 export { MorphWeights, Name } from './components/name';
+export {
+  Timer,
+  TimerClock,
+  TimerFinish,
+  TimerMode,
+  Tween,
+  TweenEase,
+  TweenMode,
+  timerFinished,
+  timerFraction,
+} from './components/timer';
 export { GlobalTransform, Transform, TransformTreeChanged } from './components/transform';
 export {
   WaterBodyInstance,
@@ -18,6 +52,7 @@ export {
   WaterExclusionVolume,
   WaterFluidImpulseStream,
   WaterFluidSimulation,
+  WaterInfoOutputGenerations,
   WaterPontoonSet,
   WaterShallowCollider,
   WaterTerrainProvider,
@@ -90,3 +125,4 @@ export {
   TransformFixedSet,
   TransformSet,
 } from './systems/propagate-transforms';
+export { TimerFixedSet, TimerSet } from './systems/timers';

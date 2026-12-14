@@ -4,10 +4,9 @@ import {
   type RustFfDomainOutcome,
   type RustFfErrorPayload,
   type RustFfSurfaceOptions,
-  rustFfAppendSurface,
   rustFfSplitAlong,
   rustFreeformAppendSurfaceMesh,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import { resolveBlends, type SurfaceBlend, type SurfaceCorner } from './blend';
 import type { ComputeOptions } from './compute/job';
 import {
@@ -17,17 +16,16 @@ import {
   modelingError,
   modelingFailure,
 } from './errors';
-import { decodeSnapshot, encodeDenseSnapshotWithMaps } from './fxem';
 import { buildLayout, layoutPatches } from './layout';
-import { type CornerChannelName, type EditMesh, NONE, takeMeshState } from './mesh';
+import { type CornerChannelName, NONE } from './mesh';
 import { kernelErrorToModelingError, type RustEditMeshStore } from './mesh-store-rust';
+import type { DeclaredSeam } from './model-op-types';
 import type { DeclaredLayout } from './model-validation';
 import type { NurbsCurve, NurbsSurface } from './nurbs';
 import type { Attribution, OpDiagnostic, RoleCounts } from './ops';
 import type { Point2 } from './primitives';
 import type { RegionInput } from './region2d';
-import type { NamedSurface, PatchTransition, SurfaceSeam } from './surface-quality';
-import type { DeclaredSeam } from './surface-seams';
+import type { NamedSurface, PatchTransition, SurfaceSeam } from './surface-analysis';
 import type { OrthoView } from './views';
 
 /**
@@ -290,38 +288,6 @@ export function appendSurfaceOnRustStore(
   );
   if (!res.ok) return res;
   store.syncNamesFromRust(res.value.names);
-  recordSurfaceOutputs(res.value, diagnostics, io);
-  return ok(res.value.counts);
-}
-
-/**
- * Tessellate NURBS patches into the editable mesh (design 13): adaptive isoparm grids
- * per patch within the chord and angle tolerances; trims and imprints cut cells in the
- * normalized parameter domain; vertices on shared boundaries coincide and weld, so adjacent
- * patches join watertight.
- */
-export function appendSurface(
-  mesh: EditMesh,
-  options: SurfaceOptions,
-  attribution: Attribution,
-  tolerance: number,
-  compute: ComputeOptions,
-  diagnostics: OpDiagnostic[],
-  io: SurfaceAppendIo = {},
-): Result<RoleCounts, ModelingError> {
-  if (!Array.isArray(options.patches) || options.patches.length === 0) {
-    return invalidArgument('patches has at least one patch', {});
-  }
-  const cap = checkRegionCapability(options.patches, compute);
-  if (!cap.ok) return cap;
-  const inputFxem = encodeDenseSnapshotWithMaps(mesh).bytes;
-  const res = unwrapFf(
-    rustFfAppendSurface(inputFxem, buildAppendOptions(options, attribution, tolerance, io)),
-  );
-  if (!res.ok) return res;
-  const decoded = decodeSnapshot(res.value.fxem);
-  if (!decoded.ok) return decoded;
-  takeMeshState(mesh, decoded.value);
   recordSurfaceOutputs(res.value, diagnostics, io);
   return ok(res.value.counts);
 }

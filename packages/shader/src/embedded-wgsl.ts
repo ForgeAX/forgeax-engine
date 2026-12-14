@@ -12,6 +12,8 @@ import bloomPrefilter from './bloom-prefilter.wgsl?raw';
 import bloomVertical from './bloom-vertical.wgsl?raw';
 import brdfSource from './brdf.wgsl?raw';
 import capsuleShadow from './capsule-shadow.wgsl?raw';
+// --- Wave E Authoritative Material & Surface WGSL Raw Sources ---
+import clippingSource from './clipping.wgsl?raw';
 import cloudCompose from './cloud/compose.wgsl?raw';
 import cloudCoordinates from './cloud/coordinates.wgsl?raw';
 import cloudDepthMinMax from './cloud/depth-minmax.wgsl?raw';
@@ -49,6 +51,10 @@ import lightingAttenuationSource from './lighting-attenuation.wgsl?raw';
 import iesProfile from './lighting-ies-profile.wgsl?raw';
 import lightFunctionProjection from './lighting-light-function.wgsl?raw';
 import spotModifiers from './lighting-spot-modifiers.wgsl?raw';
+import physicalAnisotropySource from './material/physical/anisotropy.wgsl?raw';
+import physicalClearcoatSource from './material/physical/clearcoat.wgsl?raw';
+import physicalIridescenceSource from './material/physical/iridescence.wgsl?raw';
+import physicalSheenSource from './material/physical/sheen.wgsl?raw';
 import morphGeometryComputeSource from './morph-geometry-compute.wgsl?raw';
 import oitSource from './oit.wgsl?raw';
 import oitCompositeSource from './oit-composite.wgsl?raw';
@@ -70,12 +76,15 @@ import smaaWeights from './smaa-weights.wgsl?raw';
 import specularAa from './specular-aa.wgsl?raw';
 import standardDisplacement from './standard-displacement.wgsl?raw';
 import standardGBufferSource from './standard-gbuffer.wgsl?raw';
+import standardGbufferOutputSource from './standard-gbuffer-output.wgsl?raw';
 import standardLightingSource from './standard-lighting.wgsl?raw';
 import stereoComposite from './stereo-composite.wgsl?raw';
 import stereoEyeBlit from './stereo-eye-blit.wgsl?raw';
 import surfaceV1Source from './surface_v1.wgsl?raw';
+import tangentFrame32Source from './tangent-frame32.wgsl?raw';
 import tbnSource from './tbn.wgsl?raw';
 import textureCoordinates from './texture-coordinates.wgsl?raw';
+import thinTranslucentSource from './thin-translucent.wgsl?raw';
 import volumeCompositeSource from './volume/volume-composite.wgsl?raw';
 import volumeInjectSource from './volume/volume-inject.wgsl?raw';
 import volumeIntegrateSource from './volume/volume-integrate.wgsl?raw';
@@ -988,3 +997,192 @@ export const SINGLE_LAYER_WATER_GBUFFER_KERNEL_WGSL = [
     'fn encodeCompactBaseColor(',
   ),
 ].join('\n');
+
+// --- Wave E Authoritative Material & Surface WGSL ---
+
+export interface SurfaceV1PreambleSwitches {
+  readonly eye?: boolean | undefined;
+  readonly hair?: boolean | undefined;
+  readonly thinTranslucent?: boolean | undefined;
+  readonly subsurface?: boolean | undefined;
+}
+
+/** Single-authority 32-bit packed tangent frame decoder (`TangentFrame32`, `decodeTangentFrame32`). */
+export const TANGENT_FRAME32_WGSL = withoutImportPath(tangentFrame32Source);
+
+/** Single-authority TBN normal/bump decoding and Gram-Schmidt basis helpers from `tbn.wgsl`. */
+export const TBN_FULL_WGSL = withoutImportPath(tbnSource);
+
+/** Single-authority per-slot UV linear transform and scrolled offset helpers from `texture-coordinates.wgsl`. */
+export const TEXTURE_COORDINATES_WGSL = withoutImportPath(textureCoordinates);
+
+/**
+ * Single-authority 6-plane view & local material clipping helpers derived from `clipping.wgsl`.
+ * Exposes binding-free `clippedByPlanes`, `applyLocalClipping`, `applyViewClipping`,
+ * `viewClippingRejected`, `ViewClippingCap`, and `viewClippingCap` accepting explicit 6-plane arrays.
+ */
+export const CLIPPING_WGSL = [
+  shaderSection(clippingSource, 'fn clippedByPlanes(', 'fn viewClippingRejected('),
+  /* wgsl */ `fn viewClippingRejected(positionWS: vec3<f32>, shadow: bool, planes: array<vec4<f32>, 6>, control: vec4<f32>) -> bool {
+  return (!shadow || control.z > 0.5) && clippedByPlanes(positionWS, planes, control);
+}
+
+fn applyViewClipping(positionWS: vec3<f32>, shadow: bool, planes: array<vec4<f32>, 6>, control: vec4<f32>) {
+  applyLocalClipping(positionWS, shadow, planes, control);
+}
+`,
+  shaderSection(clippingSource, 'struct ViewClippingCap {', 'fn viewClippingCap('),
+  /* wgsl */ `fn viewClippingCap(
+  positionWS: vec3<f32>,
+  frontFacing: bool,
+  towardCamera: vec3<f32>,
+  planes: array<vec4<f32>, 6>,
+  control: vec4<f32>,
+) -> ViewClippingCap {
+  var cap = ViewClippingCap(false, positionWS, vec3<f32>(0.0));
+  let count = min(u32(max(control.x, 0.0)), 6u);
+  if (frontFacing || control.w < 0.5 || count == 0u) { return cap; }
+  let intersection = control.y > 0.5;
+  var reach = select(3.4e38, -3.4e38, intersection);
+  var normal = vec3<f32>(0.0);
+  for (var index = 0u; index < count; index++) {
+    let plane = planes[index];
+    let side = dot(plane.xyz, positionWS) + plane.w;
+    let rate = dot(plane.xyz, towardCamera);
+    if (side < 0.0) { continue; }
+    if (rate >= 0.0) {
+      if (intersection) { return cap; }
+      continue;
+    }
+    let travel = -side / rate;
+    if (select((travel < reach), (travel > reach), intersection)) {
+      reach = travel;
+      normal = plane.xyz;
+    }
+  }
+  if (dot(normal, normal) == 0.0) { return cap; }
+  cap.capped = true;
+  cap.positionWS = positionWS + towardCamera * reach + normal * max(1e-5, 1e-6 * length(positionWS));
+  cap.normalWS = -normal;
+  return cap;
+}`,
+].join('\n');
+
+/** Single-authority UE 5.8.1 ClearCoatBxDF direct & IBL attenuation helpers from `material/physical/clearcoat.wgsl`. */
+export const PHYSICAL_CLEARCOAT_WGSL = [
+  withoutImportPath(physicalClearcoatSource),
+  /* wgsl */ `fn evaluateClearcoatEnvironment(
+  baseRadiance: vec3<f32>,
+  coatRadiance: vec3<f32>,
+  dfg: vec2<f32>,
+  clearcoatFactor: f32,
+) -> vec3<f32> {
+  return evaluateClearcoatIblLayer(baseRadiance, coatRadiance, dfg, clearcoatFactor);
+}`,
+].join('\n');
+
+/** Single-authority KHR Charlie sheen lobe (`CLOTH_SHADING_MODEL` off) from `material/physical/sheen.wgsl`. */
+export const PHYSICAL_SHEEN_WGSL = preprocessWgslDefines(
+  withoutImportPath(physicalSheenSource),
+  new Set(),
+);
+
+/** Single-authority UE `ClothBxDF` inverse-GGX fuzz lobe (`CLOTH_SHADING_MODEL` on) from `material/physical/sheen.wgsl`. */
+export const PHYSICAL_CLOTH_WGSL = preprocessWgslDefines(
+  withoutImportPath(physicalSheenSource),
+  new Set(['CLOTH_SHADING_MODEL']),
+);
+
+/** Single-authority dual-basis anisotropic GGX & bent reflection normal helpers from `material/physical/anisotropy.wgsl`. */
+export const PHYSICAL_ANISOTROPY_WGSL = withoutImportPath(physicalAnisotropySource);
+
+/** Single-authority thin-film Airy iridescence Fresnel from `material/physical/iridescence.wgsl`. */
+export const PHYSICAL_IRIDESCENCE_WGSL = withoutImportPath(physicalIridescenceSource);
+
+/** Single-authority 2-pass thin-translucent transmission & radiance blend helpers from `thin-translucent.wgsl`. */
+export const THIN_TRANSLUCENT_WGSL = withoutImportPath(thinTranslucentSource);
+
+const BRDF_DIRECT_LOBES_WGSL = shaderSection(
+  brdfSource,
+  'struct DirectLobes {',
+  'fn standardOpaqueSpecularFromView(',
+);
+
+const BRDF_FRESNEL_SCHLICK_WGSL = shaderSection(
+  brdfSource,
+  'fn specularF90(',
+  'fn approximateDirectDfg(',
+);
+
+/** Single-authority UE Marschner R/TT/TRT hair fiber scattering from `brdf.wgsl`. */
+export const HAIR_SHADING_WGSL = [
+  BRDF_DIRECT_LOBES_WGSL,
+  preprocessWgslDefines(
+    brdfSource.slice(brdfSource.indexOf('#ifdef HAIR_SHADING_MODEL')),
+    new Set(['HAIR_SHADING_MODEL']),
+  ),
+].join('\n');
+
+/** Single-authority cornea reflection + iris caustic eye shading model from `brdf.wgsl`. */
+export const EYE_SHADING_WGSL = [
+  BRDF_FRESNEL_SCHLICK_WGSL,
+  BRDF_DIRECT_LOBES_WGSL,
+  preprocessWgslDefines(
+    shaderSection(brdfSource, '#ifdef EYE_SHADING_MODEL', '#ifdef HAIR_SHADING_MODEL'),
+    new Set(['EYE_SHADING_MODEL']),
+  ),
+].join('\n');
+
+/** Single-authority wrap + back-scatter subsurface transmission (`PREINTEGRATED_SKIN` off) from `brdf.wgsl`. */
+export const SUBSURFACE_SHADING_WGSL = preprocessWgslDefines(
+  shaderSection(brdfSource, 'struct SubsurfaceMaterial {', 'struct DirectLobes {'),
+  new Set(),
+);
+
+/** Single-authority 297-entry preintegrated skin transfer LUT + subsurface transmission from `brdf.wgsl`. */
+export const PREINTEGRATED_SKIN_WGSL = preprocessWgslDefines(
+  shaderSection(brdfSource, 'struct SubsurfaceMaterial {', 'struct DirectLobes {'),
+  new Set(['PREINTEGRATED_SKIN_SHADING_MODEL']),
+);
+
+/** Single-authority UE 5.8.1 `SphereMaxNoH` / `sunDiscSpecularTerms` directional disc specular from `brdf.wgsl`. */
+export const BRDF_SUN_DISC_WGSL = [
+  shaderSection(brdfSource, 'fn halfVectorTerms(', 'const DIRECT_MIN_ROUGHNESS'),
+  shaderSection(brdfSource, 'fn sphereMaxNoH(', 'fn standardDielectricF0('),
+].join('\n');
+
+/**
+ * Single-authority Full & Compact GBuffer encoders (`GBufferOutput`, `CompactGBufferOutput`,
+ * `encodeStandardSubsurfaceRadius`, `compactSubsurfaceCustomData`, `encodeStandardGBuffer`,
+ * `encodeCompactStandardGBuffer`) from `standard-gbuffer-output.wgsl`.
+ */
+export const STANDARD_GBUFFER_OUTPUT_WGSL = preprocessWgslDefines(
+  withoutImportPath(standardGbufferOutputSource),
+  new Set(),
+);
+
+/** Builds the complete `surface_v1.wgsl` preamble (`SurfaceInput`, `SurfaceData`, `SurfaceVertexInput`, `SurfaceLighting`, helpers) for active shading switches. */
+export function buildSurfaceV1PreambleWgsl(switches: SurfaceV1PreambleSwitches = {}): string {
+  const defines = new Set<string>();
+  if (switches.eye) defines.add('EYE_SHADING_MODEL');
+  if (switches.hair) defines.add('HAIR_SHADING_MODEL');
+  if (switches.thinTranslucent) defines.add('THIN_TRANSLUCENT');
+  if (switches.subsurface) defines.add('SUBSURFACE_SHADING_MODEL');
+  return preprocessWgslDefines(withoutImportPath(surfaceV1Source), defines);
+}
+
+/**
+ * Single-authority `ENV_BRDF_LUT` and `DIRECT_DFG_LUT` texture lookup helpers composed from
+ * `ibl-sampling.wgsl` and `brdf.wgsl` (designed to pair cleanly with `APPROXIMATE_DIRECT_DFG_WGSL`).
+ */
+export const STANDARD_ENV_BRDF_LUT_WGSL = [
+  preprocessWgslDefines(
+    shaderSection(iblSamplingSource, 'fn environmentDfg(', 'fn environmentScattering('),
+    new Set(['ENV_BRDF_LUT']),
+  ),
+  preprocessWgslDefines(
+    shaderSection(brdfSource, 'fn sampleDirectDfg(', 'fn directMultiScatter('),
+    new Set(['DIRECT_DFG_LUT_AVAILABLE']),
+  ),
+].join('\n');
+// --- End Wave E Authoritative Material & Surface WGSL ---

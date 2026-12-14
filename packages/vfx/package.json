@@ -22,6 +22,10 @@
     "./internal": {
       "types": "./dist/internal.d.ts",
       "import": "./dist/internal.mjs"
+    },
+    "./render": {
+      "types": "./dist/render/index.d.ts",
+      "import": "./dist/render/index.mjs"
     }
   },
   "main": "./dist/index.mjs",
@@ -41,7 +45,11 @@
     "@forgeax/engine-assets-runtime": "workspace:*",
     "@forgeax/engine-ecs": "workspace:*",
     "@forgeax/engine-plugin": "workspace:*",
-    "@forgeax/engine-types": "workspace:*"
+    "@forgeax/engine-types": "workspace:*",
+    "@forgeax/engine-math": "workspace:*",
+    "@forgeax/engine-render": "workspace:*",
+    "@forgeax/engine-render-kernel": "workspace:*",
+    "@forgeax/engine-scene": "workspace:*"
   },
   "forgeax": {
     "metrics": {
@@ -66,6 +74,72 @@
         "enabled": false,
         "reason": "not a spike package"
       }
+    },
+    "materialPrograms": {
+      "billboard.wgsl": {
+        "bindings": "view-and-scene-depth",
+        "sceneDepth": "before-pass",
+        "forwardFog": "height-vertex/1"
+      },
+      "billboard-inputs.wgsl": {
+        "bindings": "view-and-scene-depth",
+        "sceneDepth": "before-pass",
+        "forwardFog": "height-vertex/1"
+      },
+      "billboard-water-sphere.wgsl": {
+        "bindings": "render-standard-material-and-scene-depth",
+        "sceneDepth": "before-pass",
+        "forwardFog": "height-vertex/1"
+      },
+      "mesh.wgsl": {
+        "bindings": "render-material",
+        "forwardFog": "height-vertex/1"
+      },
+      "mesh-inputs.wgsl": {
+        "bindings": "render-material",
+        "forwardFog": "height-vertex/1"
+      },
+      "mesh-unlit.wgsl": {
+        "bindings": "render-material",
+        "forwardFog": "height-vertex/1"
+      },
+      "mesh-inputs-unlit.wgsl": {
+        "bindings": "render-material",
+        "forwardFog": "height-vertex/1"
+      },
+      "mesh-shadow.wgsl": {
+        "bindings": "view-only"
+      },
+      "ribbon.wgsl": {
+        "bindings": "view-only",
+        "forwardFog": "height-vertex/1"
+      },
+      "ribbon-inputs.wgsl": {
+        "bindings": "view-only",
+        "forwardFog": "height-vertex/1"
+      },
+      "trail.wgsl": {
+        "bindings": "view-only",
+        "forwardFog": "height-vertex/1"
+      },
+      "trail-inputs.wgsl": {
+        "bindings": "view-only",
+        "forwardFog": "height-vertex/1"
+      },
+      "beam.wgsl": {
+        "bindings": "view-only",
+        "forwardFog": "height-vertex/1"
+      },
+      "beam-inputs.wgsl": {
+        "bindings": "view-only",
+        "forwardFog": "height-vertex/1"
+      }
     }
+  },
+  "devDependencies": {
+    "@forgeax/engine-render-wasm": "workspace:*",
+    "@forgeax/engine-rhi-debug": "workspace:*",
+    "@forgeax/engine-vfx-compiler": "workspace:*",
+    "@webgpu/types": "^0.1.74"
   }
 }

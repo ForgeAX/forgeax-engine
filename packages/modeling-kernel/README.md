@@ -7,8 +7,9 @@ Engine-agnostic Rust procedural geometry, editable mesh modeling, exact B-Rep/NU
 - `rust/Cargo.toml` — Rust workspace owning:
   - `crates/kernel-core` (`forgeax-modeling-kernel`) — pure geometry/modeling kernel with composable feature profiles.
   - `crates/kernel-protocol` (`forgeax-modeling-kernel-protocol`) — unified `ProtocolRuntime` owning all retained generational handle arenas (`sessions`, `meshes`, `nurbs_locators`, `brep_shapes`, `tri_bvhs`, `part_sets`, `bake_sessions`), platform-independent `FXM1` binary command batch, `FXP1` deterministic parallel batch executor, procedural PBR texture RPC (`surface.generate_pbr`), and all 24 transport-neutral domain RPC modules (`rpc/*`).
+  - `crates/kernel-wasm` (`forgeax-modeling-kernel-wasm`) — zero-copy C-ABI WebAssembly carrier (`pnpm --filter @forgeax/modeling-kernel build:wasm`).
   - `crates/kernel-native-ext` (`forgeax_modeling_ext`) — `forgeax_ext_abi.h` (`"forgeax.modeling"`) dynamic/static carrier for `packages/native-runtime`'s `NativeExtensionRegistry`.
-- `src/` — TypeScript bindings, Zero-Node native extension auto-detection (`native-host.ts`), unified `ModelingProtocolClient` / `invokeModelingRpc` / `invokeModelingRpcRaw` / `decodeFmexRenderMesh` / `generateProceduralPbrSurface` (`protocol.ts`), FFI codec, and zero-copy WASM SoA `RustEditMesh` wrappers over `@forgeax/modeling-kernel-wasm`.
+- `src/` — TypeScript bindings, Zero-Node native extension auto-detection (`native-host.ts`), unified `ModelingProtocolClient` / `invokeModelingRpc` / `invokeModelingRpcRaw` / `decodeFmexRenderMesh` / `generateProceduralPbrSurface` (`protocol.ts`), FFI codec, and zero-copy WASM SoA `RustEditMesh` wrappers (`./geometry`, `.`, and `./wasm` subpaths).
 - `scripts/build-native-ext.mjs` — builds `libforgeax_modeling_ext.{dylib,so,dll}` (`pnpm --filter @forgeax/modeling-kernel build:native -- --profile runtime-poly --strip`).
 
 ## Rust Feature Profiles (`crates/kernel-core` & `crates/kernel-protocol`)

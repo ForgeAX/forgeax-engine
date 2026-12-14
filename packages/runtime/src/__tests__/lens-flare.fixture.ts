@@ -15,7 +15,6 @@ import {
   TONEMAP_ACES_FILMIC,
 } from '@forgeax/engine-render';
 import {
-  type attachRecorder,
   buildFrameModel,
   decodeTape,
   type EncodedTape,
@@ -27,11 +26,12 @@ import {
   replayDeviceRequest,
   workOutputs,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { propagateTransforms, Transform } from '@forgeax/engine-scene';
 import { expect } from 'vitest';
 import { drawReadyFrame } from '../../../../scripts/test/ready-render-frame.mjs';
 import testQuality from '../../../../scripts/test/render-quality.json' with { type: 'json' };
+import type { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
+import * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 import { compactTape } from './compact-tape.fixture';
 import { testAssets } from './helpers/runtime-assets';
 import { renderValue } from './standard-gbuffer-replay.fixture';

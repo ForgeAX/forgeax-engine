@@ -1,3 +1,7 @@
+import {
+  bindFallbackCustomSurfaceResources,
+  resolveEffectiveCustomSurfaceVariantFlags,
+} from './standard-fallback-custom-surface.js';
 // Internal pass-builder helpers for Standard 3D PBR RenderPipeline.
 // Holds shadow/sky/depth/forward/opaque/transparent/transmission/bloom/tonemap/FXAA/overlay
 // pass builders and draw encoders shared with standard-graph.ts.
@@ -71,6 +75,7 @@ import {
   type UniformSliceRef,
 } from './standard-fallback-depth-passes.js';
 import { SKIN_UNIFORM_TASK_BYTE_LENGTH } from './standard-fallback-uniforms.js';
+import { depthFormatHasStencil } from './standard-graph-present-passes.js';
 
 export {
   encodeFallbackDepthDraws,
@@ -78,6 +83,11 @@ export {
   type PreparedFallbackDepthBatch,
   prepareFallbackDepthDraws,
 } from './standard-fallback-depth-passes.js';
+export {
+  addDepthResolvePass,
+  addPresentBlitPass,
+  depthFormatHasStencil,
+} from './standard-graph-present-passes.js';
 
 import type {
   KernelStandardCustomDraw,
@@ -106,6 +116,7 @@ export interface KernelStandardGraphTopology {
   readonly hasExternalOutputTarget?: boolean | undefined;
   readonly directTargetOutput?: boolean | undefined;
   readonly directOutputMergedPass?: boolean | undefined;
+  readonly directNeedsPresentBlit?: boolean | undefined;
   readonly outputColorFormats?: readonly GPUTextureFormat[] | undefined;
   readonly hasExternalDepthTarget?: boolean | undefined;
   readonly hasBackgroundTexture?: boolean | undefined;
@@ -340,7 +351,45 @@ function encodeCustomDraws(
   }
 }
 
-const FALLBACK_UBO_FLOATS = 44; // 176 bytes = 1 mat4 + 7 vec4
+const FALLBACK_UBO_FLOATS = 64; // 256 bytes = 1 mat4 + 12 vec4
+
+function resolveFallbackDrawSheen(draw: KernelUniformFallbackDraw): number {
+  if (draw.sheen !== undefined) return draw.sheen;
+  const sc = draw.sheenColor;
+  return sc !== undefined && (sc[0] > 0 || sc[1] > 0 || sc[2] > 0) ? 1.0 : 0.0;
+}
+
+function packUniformDrawPhysicalTail(out: Float32Array, draw: KernelUniformFallbackDraw): void {
+  const sc = draw.sheenColor;
+  out[44] = draw.clearcoat ?? 0.0;
+  out[45] = draw.clearcoatRoughness ?? 0.0;
+  out[46] = draw.sheenRoughness ?? 1.0;
+  out[47] = draw.ior ?? 1.5;
+  out[48] = sc?.[0] ?? 0.0;
+  out[49] = sc?.[1] ?? 0.0;
+  out[50] = sc?.[2] ?? 0.0;
+  out[51] = resolveFallbackDrawSheen(draw);
+  packUniformDrawAnisoIridescenceClip(out, draw);
+}
+
+function packUniformDrawAnisoIridescenceClip(
+  out: Float32Array,
+  draw: KernelUniformFallbackDraw,
+): void {
+  out[52] = draw.anisotropy ?? 0.0;
+  out[53] = draw.anisotropyRotation ?? 0.0;
+  out[54] = draw.iridescence ?? 0.0;
+  out[55] = draw.bumpScale ?? 0.0;
+  out[56] = draw.iridescenceIor ?? 1.3;
+  out[57] = draw.iridescenceThicknessMin ?? 100.0;
+  out[58] = draw.iridescenceThicknessMax ?? 400.0;
+  out[59] = 0.0;
+  const mcp = draw.clippingPlane ?? draw.clippingPlanes?.[0];
+  out[60] = mcp?.[0] ?? 0.0;
+  out[61] = mcp?.[1] ?? 0.0;
+  out[62] = mcp?.[2] ?? 0.0;
+  out[63] = mcp?.[3] ?? 0.0;
+}
 
 function packUniformDrawScratch(
   out: Float32Array,
@@ -377,6 +426,7 @@ function packUniformDrawScratch(
   u32[1] = Math.round(specInt * 1000);
   u32[2] = 0;
   u32[3] = 0;
+  packUniformDrawPhysicalTail(out, draw);
 }
 
 function fallbackDrawDepthCompareBits(draw: KernelUniformFallbackDraw): number {
@@ -487,10 +537,13 @@ function selectFallbackShader(
   draw: KernelUniformFallbackDraw,
   variantFlags: number,
 ): ShaderProgramId {
-  if (draw.depthBiasShaderId !== undefined && draw.depthBiasShaderId !== 0) {
+  if (
+    draw.customSurface !== undefined ||
+    (draw.depthBiasShaderId !== undefined && draw.depthBiasShaderId !== 0)
+  ) {
     return frame.getFallbackBiasedShader !== undefined
-      ? frame.getFallbackBiasedShader(draw, variantFlags)
-      : draw.depthBiasShaderId;
+      ? frame.getFallbackBiasedShader(draw, variantFlags, frame.forwardScreenRoute === 'route-b')
+      : (draw.depthBiasShaderId ?? (0 as ShaderProgramId));
   }
   const kind = resolveFallbackPbrVariantKind(draw, frame.forwardScreenRoute === 'route-b');
   if (frame.getUniformPbrShader !== undefined) {
@@ -827,16 +880,18 @@ function bindFallbackDrawResources(
   if (frame.fallbackClusterTexId !== undefined) {
     builder.bindDynamicTexture(13, frame.fallbackClusterTexId);
   }
+  const effFlags = resolveEffectiveCustomSurfaceVariantFlags(draw.customSurface, variantFlags);
   bindFallbackOptionalSsrAndAo(
     res,
     builder,
     whiteTex,
-    variantFlags,
+    effFlags,
     forwardHzb,
     forwardSsaoMask,
     ssrHistoryRead,
   );
-  bindFallbackWaveDResources(frame, res, builder, spotShadowDepth, variantFlags);
+  bindFallbackWaveDResources(frame, res, builder, spotShadowDepth, effFlags);
+  bindFallbackCustomSurfaceResources(frame, res, builder, draw);
   return builder.finish();
 }
 
@@ -902,9 +957,25 @@ interface PreparedFallbackBatch {
   readonly variantFlags: number;
 }
 
+function hasWaveEFallbackPhysicalExtras(draw: KernelUniformFallbackDraw): boolean {
+  return (
+    draw.alphaHash === true ||
+    draw.hasBumpMap === true ||
+    draw.clippingPlane !== undefined ||
+    (draw.clippingPlanes?.length ?? 0) > 0 ||
+    (draw.clearcoat ?? 0) > 0 ||
+    (draw.sheen ?? 0) > 0 ||
+    draw.sheenColor !== undefined ||
+    (draw.iridescence ?? 0) > 0 ||
+    Math.abs(draw.anisotropy ?? 0) > 0
+  );
+}
+
 function isFallbackDrawInstancingEligible(draw: KernelUniformFallbackDraw): boolean {
   return (
     draw.skinned !== true &&
+    !hasWaveEFallbackPhysicalExtras(draw) &&
+    draw.customSurface === undefined &&
     (draw.depthBiasShaderId === undefined || draw.depthBiasShaderId === 0) &&
     (draw.primitiveTopology === undefined || draw.primitiveTopology === 'triangle-list')
   );
@@ -949,6 +1020,7 @@ function sameFallbackDrawRenderState(
     a.premultipliedAlpha === b.premultipliedAlpha &&
     a.mirroredFrontFace === b.mirroredFrontFace &&
     a.masked === b.masked &&
+    a.alphaHash === b.alphaHash &&
     a.alphaCutoff === b.alphaCutoff &&
     a.doubleSided === b.doubleSided &&
     a.cullMode === b.cullMode &&
@@ -958,7 +1030,7 @@ function sameFallbackDrawRenderState(
   );
 }
 
-function sameFallbackDrawMaterialParams(
+function sameFallbackDrawCoreParams(
   a: KernelUniformFallbackDraw,
   b: KernelUniformFallbackDraw,
 ): boolean {
@@ -980,6 +1052,36 @@ function sameFallbackDrawMaterialParams(
     a.receiveShadow === b.receiveShadow &&
     a.lightingChannels === b.lightingChannels
   );
+}
+
+function sameFallbackDrawPhysicalParams(
+  a: KernelUniformFallbackDraw,
+  b: KernelUniformFallbackDraw,
+): boolean {
+  return (
+    a.hasBumpMap === b.hasBumpMap &&
+    a.bumpScale === b.bumpScale &&
+    a.clearcoat === b.clearcoat &&
+    a.clearcoatRoughness === b.clearcoatRoughness &&
+    a.sheen === b.sheen &&
+    a.sheenRoughness === b.sheenRoughness &&
+    a.ior === b.ior &&
+    a.iridescence === b.iridescence &&
+    a.iridescenceIor === b.iridescenceIor &&
+    a.iridescenceThicknessMin === b.iridescenceThicknessMin &&
+    a.iridescenceThicknessMax === b.iridescenceThicknessMax &&
+    a.anisotropy === b.anisotropy &&
+    a.anisotropyRotation === b.anisotropyRotation &&
+    sameOptionalArray(a.sheenColor, b.sheenColor, 3) &&
+    sameOptionalArray(a.clippingPlane, b.clippingPlane, 4)
+  );
+}
+
+function sameFallbackDrawMaterialParams(
+  a: KernelUniformFallbackDraw,
+  b: KernelUniformFallbackDraw,
+): boolean {
+  return sameFallbackDrawCoreParams(a, b) && sameFallbackDrawPhysicalParams(a, b);
 }
 
 function sameFallbackDrawMaterialBindings(
@@ -1371,7 +1473,33 @@ function tryEmitDirectRowIndirectOpaqueRange(
   );
 }
 
-function emitOpaqueRangeWithOverride(
+function isUnprepassedMaskedCustomQueue(entry: { readonly queue: number }): boolean {
+  const full = entry as KernelStandardPipelineFrame['customShadowQueues'][number];
+  return full.masked === true && full.depthPrepassShaderId === undefined;
+}
+
+function hasUnprepassedMaskedInRange(
+  frame: KernelStandardPipelineFrame,
+  minQ: number,
+  maxQ: number,
+): boolean {
+  const queues = frame.customShadowQueues;
+  for (let i = 0; i < queues.length; i++) {
+    const e = queues[i];
+    if (
+      e !== undefined &&
+      e.masked === true &&
+      e.depthPrepassShaderId === undefined &&
+      e.queue >= minQ &&
+      e.queue <= maxQ
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function emitOpaqueRangeWithOverrideDirect(
   pass: KernelGraphRasterEncoder,
   frame: KernelStandardPipelineFrame,
   minQ: number,
@@ -1412,32 +1540,144 @@ function emitOpaqueRangeWithOverride(
   });
 }
 
+function appendUniqueCustomQueues(
+  dst: { readonly queue: number }[],
+  seen: Set<number>,
+  list: readonly { readonly queue: number }[] | undefined,
+): void {
+  if (list === undefined) return;
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (e !== undefined && !seen.has(e.queue)) {
+      seen.add(e.queue);
+      dst.push(e);
+    }
+  }
+}
+
+function emitOpaqueRangeWithOverride(
+  pass: KernelGraphRasterEncoder,
+  frame: KernelStandardPipelineFrame,
+  minQ: number,
+  maxQ: number,
+  layerMask: number,
+  baseDrawFlags: number,
+  extraBindings: BindingSetId | 0,
+  overrideShader: ShaderProgramId | undefined,
+): void {
+  if (minQ > maxQ) return;
+  if (
+    (baseDrawFlags & DRAW_FLAG_SEEDED_DEPTH) !== 0 &&
+    hasUnprepassedMaskedInRange(frame, minQ, maxQ)
+  ) {
+    forEachUnexcludedQueueRange(
+      minQ,
+      maxQ,
+      frame.customShadowQueues,
+      isUnprepassedMaskedCustomQueue,
+      (qMin, qMax) => {
+        emitOpaqueRangeWithOverrideDirect(
+          pass,
+          frame,
+          qMin,
+          qMax,
+          layerMask,
+          baseDrawFlags,
+          extraBindings,
+          overrideShader,
+        );
+      },
+    );
+    const unseededFlags = baseDrawFlags & ~DRAW_FLAG_SEEDED_DEPTH;
+    const queues = frame.customShadowQueues;
+    for (let i = 0; i < queues.length; i++) {
+      const e = queues[i];
+      if (
+        e === undefined ||
+        e.masked !== true ||
+        e.depthPrepassShaderId !== undefined ||
+        e.queue < minQ ||
+        e.queue > maxQ
+      ) {
+        continue;
+      }
+      emitOpaqueRangeWithOverrideDirect(
+        pass,
+        frame,
+        e.queue,
+        e.queue,
+        layerMask,
+        unseededFlags,
+        extraBindings,
+        overrideShader,
+      );
+    }
+    return;
+  }
+  emitOpaqueRangeWithOverrideDirect(
+    pass,
+    frame,
+    minQ,
+    maxQ,
+    layerMask,
+    baseDrawFlags,
+    extraBindings,
+    overrideShader,
+  );
+}
+
 function collectCombinedCustomOpaqueQueues(
   frame: KernelStandardPipelineFrame,
 ): readonly { readonly queue: number }[] {
   const gbufQueues = frame.customGBufferQueues;
-  if (gbufQueues === undefined || gbufQueues.length === 0) {
+  const defQueues = frame.customDeferredGbufferQueues;
+  const fssQueues = frame.customScreenShadowQueues;
+  if (
+    (gbufQueues === undefined || gbufQueues.length === 0) &&
+    defQueues.length === 0 &&
+    (fssQueues === undefined || fssQueues.length === 0)
+  ) {
     return frame.customShadowQueues;
-  }
-  if (frame.customShadowQueues.length === 0) {
-    return gbufQueues;
   }
   const seen = new Set<number>();
   const combined: { readonly queue: number }[] = [];
-  for (let i = 0; i < frame.customShadowQueues.length; i++) {
-    const e = frame.customShadowQueues[i];
-    if (e !== undefined && !seen.has(e.queue)) {
+  appendUniqueCustomQueues(combined, seen, frame.customShadowQueues);
+  appendUniqueCustomQueues(combined, seen, gbufQueues);
+  appendUniqueCustomQueues(combined, seen, defQueues);
+  appendUniqueCustomQueues(combined, seen, fssQueues);
+  return combined;
+}
+
+interface ScreenShadowCustomQueueEntry {
+  readonly queue: number;
+  readonly screenShadowShaderId?: ShaderProgramId | undefined;
+}
+
+function appendScreenShadowCustomQueues(
+  dst: ScreenShadowCustomQueueEntry[],
+  seen: Set<number>,
+  list: readonly ScreenShadowCustomQueueEntry[] | undefined,
+): void {
+  if (list === undefined) return;
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
+    if (e === undefined || seen.has(e.queue)) continue;
+    const sh = e.screenShadowShaderId;
+    if (sh !== undefined && sh !== 0) {
       seen.add(e.queue);
-      combined.push(e);
+      dst.push({ queue: e.queue, screenShadowShaderId: sh });
     }
   }
-  for (let i = 0; i < gbufQueues.length; i++) {
-    const e = gbufQueues[i];
-    if (e !== undefined && !seen.has(e.queue)) {
-      seen.add(e.queue);
-      combined.push(e);
-    }
-  }
+}
+
+function collectCustomScreenShadowQueues(
+  frame: KernelStandardPipelineFrame,
+): readonly ScreenShadowCustomQueueEntry[] {
+  const seen = new Set<number>();
+  const combined: ScreenShadowCustomQueueEntry[] = [];
+  appendScreenShadowCustomQueues(combined, seen, frame.customShadowQueues);
+  appendScreenShadowCustomQueues(combined, seen, frame.customDeferredGbufferQueues);
+  appendScreenShadowCustomQueues(combined, seen, frame.customScreenShadowQueues);
   return combined;
 }
 
@@ -1675,6 +1915,7 @@ function tryEncodeSpecializedOpaque4BglDraws(
   const ezpmmOpaqueShader = resolveEzpmmOpaqueShader(frame, seeded, overrideShader, qMin, qMax);
   if (
     ezpmmOpaqueShader === undefined &&
+    !(seeded && hasUnprepassedMaskedInRange(frame, qMin, qMax)) &&
     frame.geometryLane === 'automatic' &&
     !frame.occlusionCandidates &&
     frame.encodeDirectRowIndirectDraws?.(pass, {
@@ -1741,6 +1982,22 @@ function maybeEmitTransparentCustomShadowQueues(
   });
 }
 
+function resolveForwardSceneDrawFlags(
+  frame: KernelStandardPipelineFrame,
+  transparent: boolean,
+  seeded: boolean,
+  seededFlag: number,
+): number {
+  if (transparent || seeded || !frame.occlusionCandidates) {
+    return DRAW_FLAG_INSTANCING | seededFlag;
+  }
+  return (
+    DRAW_FLAG_INSTANCING |
+    DRAW_FLAG_OCCLUSION_CANDIDATES |
+    (frame.occlusionIndirect?.() === true ? DRAW_FLAG_OCCLUSION_INDIRECT : 0)
+  );
+}
+
 function encodeScene4BglDraws(
   pass: KernelGraphRasterEncoder,
   frame: KernelStandardPipelineFrame,
@@ -1774,12 +2031,7 @@ function encodeScene4BglDraws(
   const qMax = explicitQueueRange?.[1] ?? (transparent ? 5000 : 2500);
   const seeded = !transparent && frame.seededDepth === true;
   const seededFlag = seeded ? DRAW_FLAG_SEEDED_DEPTH : 0;
-  const baseDrawFlags =
-    (!transparent && !seeded && frame.occlusionCandidates
-      ? DRAW_FLAG_INSTANCING |
-        DRAW_FLAG_OCCLUSION_CANDIDATES |
-        (frame.occlusionIndirect?.() === true ? DRAW_FLAG_OCCLUSION_INDIRECT : 0)
-      : DRAW_FLAG_INSTANCING) | seededFlag;
+  const baseDrawFlags = resolveForwardSceneDrawFlags(frame, transparent, seeded, seededFlag);
   if (
     !transparent &&
     tryEncodeSpecializedOpaque4BglDraws(
@@ -1807,6 +2059,19 @@ function encodeScene4BglDraws(
     extraBindings,
     overrideField,
   );
+  if (!transparent && seeded && hasUnprepassedMaskedInRange(frame, qMin, qMax)) {
+    emitOpaqueRangeWithOverride(
+      pass,
+      frame,
+      qMin,
+      qMax,
+      layerMask,
+      baseDrawFlags,
+      extraBindings,
+      overrideField.overrideShader,
+    );
+    return;
+  }
   pass.drawRenderers({
     cullId: frame.mainCullId,
     passTag: transparent ? PASS_TAG_FORWARD_TRANSPARENT : PASS_TAG_FORWARD_OPAQUE,
@@ -2418,9 +2683,13 @@ export function addUnifiedDepthPrepass(
         : usePositionOnly
           ? frame.shaders.depthPositionOnly
           : frame.shaders.depthPrepass;
-      const hasCustomNonSkinnedPrepass = (entry: { readonly queue: number }) => {
+      // Custom queues with a dedicated depth-prepass shader are drawn in the custom loop below;
+      // custom masked/discard-capable queues WITHOUT a dedicated depth-prepass shader (e.g. foliage
+      // cutout materials with custom shadow/surface shaders) MUST be skipped by position-only/opaque
+      // prepass so alpha=0 cutout texels never pre-write depth and leave black halos in the color pass.
+      const excludeFromDefaultPrepass = (entry: { readonly queue: number }) => {
         const full = entry as KernelStandardPipelineFrame['customShadowQueues'][number];
-        return full.depthPrepassShaderId !== undefined;
+        return full.depthPrepassShaderId !== undefined || full.masked === true;
       };
       const rigidDrawFlags = resolveUnifiedPrepassDrawFlags(frame, occlusionEnabled);
       emitUnifiedDepthPrepassRigidUnfogged(
@@ -2428,14 +2697,14 @@ export function addUnifiedDepthPrepass(
         frame,
         mask,
         opaquePrepassShader,
-        hasCustomNonSkinnedPrepass,
+        excludeFromDefaultPrepass,
         rigidDrawFlags,
       );
       forEachUnexcludedQueueRange(
         2348,
         2449,
         frame.customShadowQueues,
-        hasCustomNonSkinnedPrepass,
+        excludeFromDefaultPrepass,
         (qMin, qMax) => {
           pass.drawRenderers({
             cullId: frame.mainCullId,
@@ -2508,7 +2777,7 @@ export function addUnifiedDepthPrepass(
         2491,
         2500,
         frame.customShadowQueues,
-        hasCustomNonSkinnedPrepass,
+        excludeFromDefaultPrepass,
         (qMin, qMax) => {
           pass.drawRenderers({
             cullId: frame.mainCullId,
@@ -2528,7 +2797,7 @@ export function addUnifiedDepthPrepass(
         },
       );
       if (frame.skinnedObjectCount > 0) {
-        emitUnifiedDepthPrepassSkinned(pass, frame, mask, hasClipping, hasCustomNonSkinnedPrepass);
+        emitUnifiedDepthPrepassSkinned(pass, frame, mask, hasClipping, excludeFromDefaultPrepass);
       }
     },
   });
@@ -2986,14 +3255,15 @@ export function addForwardScreenShadowOpaquePass(
       encodeCustomDraws(pass, frame.customOpaqueDraws, customBindings, true);
       const mask = frame.camera.cullMask ?? 0xffff_ffff;
       const drawFlags = DRAW_FLAG_INSTANCING | DRAW_FLAG_SEEDED_DEPTH;
+      const screenShadowQueues = collectCustomScreenShadowQueues(frame);
       const hasCustomScreenShadow = (entry: { readonly queue: number }) => {
-        const full = entry as KernelStandardPipelineFrame['customShadowQueues'][number];
-        return full.screenShadowShaderId !== undefined;
+        const full = entry as ScreenShadowCustomQueueEntry;
+        return full.screenShadowShaderId !== undefined && full.screenShadowShaderId !== 0;
       };
       forEachUnexcludedQueueRange(
         0,
         2449,
-        frame.customShadowQueues,
+        screenShadowQueues,
         hasCustomScreenShadow,
         (qMin, qMax) => {
           emitForwardScreenShadowQueueRange(
@@ -3020,10 +3290,10 @@ export function addForwardScreenShadowOpaquePass(
         SORT_MATERIAL_PSO,
         frame.shaders.forwardScreenShadowReceiver,
       );
-      for (let q = 0; q < frame.customShadowQueues.length; q++) {
-        const entry = frame.customShadowQueues[q];
+      for (let q = 0; q < screenShadowQueues.length; q++) {
+        const entry = screenShadowQueues[q];
         if (entry === undefined || entry.queue > 2500) continue;
-        if (entry.screenShadowShaderId === undefined) continue;
+        if (entry.screenShadowShaderId === undefined || entry.screenShadowShaderId === 0) continue;
         emitForwardScreenShadowQueueRange(
           pass,
           frame,
@@ -3039,7 +3309,7 @@ export function addForwardScreenShadowOpaquePass(
       forEachUnexcludedQueueRange(
         2491,
         2500,
-        frame.customShadowQueues,
+        screenShadowQueues,
         hasCustomScreenShadow,
         (qMin, qMax) => {
           emitForwardScreenShadowQueueRange(
@@ -3058,7 +3328,7 @@ export function addForwardScreenShadowOpaquePass(
         forEachUnexcludedQueueRange(
           SKINNED_OPAQUE_QUEUE_MIN,
           SKINNED_OPAQUE_QUEUE_MAX,
-          frame.customShadowQueues,
+          screenShadowQueues,
           hasCustomScreenShadow,
           (qMin, qMax) => {
             emitForwardScreenShadowQueueRange(
@@ -3119,6 +3389,9 @@ export function addDirectMergedScenePass(
   if (allocated.pointShadowDepth !== undefined) reads.push(allocated.pointShadowDepth);
   const lightFnAtlas = allocated.targets.extras['light-function-atlas'];
   if (lightFnAtlas !== undefined) reads.push(lightFnAtlas);
+  const directImportedColor =
+    topology.directTargetOutput === true && !allocated.directUsesTransientSceneColor;
+  const depthHasStencil = depthFormatHasStencil(allocated.mainDepth.format);
   return builder.addRasterPass('standard-forward-direct', {
     when: (frame) => !frame.compositeOnly,
     reads,
@@ -3127,8 +3400,12 @@ export function addDirectMergedScenePass(
       return {
         target,
         ...(resolveTarget !== undefined ? { resolveTarget } : {}),
-        arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer,
-        mipLevel: (frame: KernelStandardPipelineFrame) => frame.outputColorMipLevel,
+        ...(directImportedColor
+          ? {
+              arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer,
+              mipLevel: (frame: KernelStandardPipelineFrame) => frame.outputColorMipLevel,
+            }
+          : {}),
         loadOp: 'clear',
         storeOp: resolveTarget !== undefined ? 'discard' : 'store',
         clearColor: (frame) => frame.clearColor,
@@ -3139,9 +3416,13 @@ export function addDirectMergedScenePass(
       loadOp: 'clear',
       storeOp: 'discard',
       clearDepth: 0.0,
-      stencilLoadOp: 'clear',
-      stencilStoreOp: 'discard',
-      clearStencil: 0,
+      ...(depthHasStencil
+        ? {
+            stencilLoadOp: 'clear' as const,
+            stencilStoreOp: 'discard' as const,
+            clearStencil: 0,
+          }
+        : {}),
     },
     prepare(frame, res) {
       bgSet = 0;
@@ -3650,108 +3931,6 @@ export function addTransmissionScenePasses(
   );
 }
 
-/**
- * Resolves multisampled (or copies single-sample) Reverse-Z depth into a 1x depth attachment
- * (`fs_resolve_depth` colorless with zero dummy color target, OR paired `fs_resolve_surface`
- * resolving matching `sourceTemporal` sample into `dstTemporal`).
- */
-const FORWARD_SCREEN_DEPTH_RESOLVE_LABEL = 'forward-screen-depth-resolve';
-
-export function addDepthResolvePass(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  sourceDepth: KernelGraphTextureHandle,
-  dstDepth: KernelGraphTextureHandle,
-  passName = FORWARD_SCREEN_DEPTH_RESOLVE_LABEL,
-  isMsaa = true,
-  options?: {
-    readonly sourceTemporal?: KernelGraphTextureHandle | undefined;
-    readonly dstTemporal?: KernelGraphTextureHandle | undefined;
-    readonly compositeOnly?: boolean | undefined;
-  },
-): Result<void, KernelError> {
-  const depthView = builder.view(sourceDepth, { aspect: 'depth-only' });
-  const srcTemporal = isMsaa ? options?.sourceTemporal : undefined;
-  const dstTemporal = srcTemporal !== undefined ? options?.dstTemporal : undefined;
-  const pairedTemporal = srcTemporal !== undefined && dstTemporal !== undefined;
-  const dstHasStencil = depthFormatHasStencil(dstDepth.format);
-  let bg = 0;
-  return builder.addRasterPass(passName, {
-    ...(options?.compositeOnly === true ? { when: () => false } : {}),
-    reads: pairedTemporal ? [depthView, srcTemporal] : [depthView],
-    colorAttachments: pairedTemporal
-      ? [
-          {
-            target: dstTemporal,
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearColor: [0, 0, -1, 1],
-          },
-        ]
-      : [],
-    depthAttachment: {
-      target: dstDepth,
-      loadOp: 'clear',
-      storeOp: 'store',
-      clearDepth: 0.0,
-      ...(dstHasStencil
-        ? { stencilLoadOp: 'clear' as const, stencilStoreOp: 'store' as const, clearStencil: 0 }
-        : {}),
-    },
-    prepare(_frame, res) {
-      const b = res.beginBindingSet();
-      res.bindTexture(b, 0, depthView);
-      if (pairedTemporal) {
-        res.bindTexture(b, 1, srcTemporal);
-      }
-      bg = b.finish();
-    },
-    encode(pass, frame) {
-      const shader = pairedTemporal
-        ? (frame.shaders.depthResolveMsaaSurface ?? frame.shaders.depthResolveMsaa)
-        : isMsaa
-          ? frame.shaders.depthResolveMsaa
-          : (frame.shaders.depthCopyColorless ?? frame.shaders.shadowTileExtract);
-      pass.drawFullscreen(shader, bg as BindingSetId);
-    },
-  });
-}
-
-export function addPresentBlitPass(
-  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
-  srcLdr: KernelGraphTextureHandle,
-  dstOutput: KernelGraphTextureHandle,
-  passName = 'standard-present-copy',
-): Result<void, KernelError> {
-  let bg = 0;
-  return builder.addRasterPass(passName, {
-    when: (frame) => !frame.compositeOnly,
-    reads: [srcLdr],
-    colorAttachments: [
-      {
-        target: dstOutput,
-        arrayLayer: (frame: KernelStandardPipelineFrame) => frame.outputColorLayer,
-        mipLevel: (frame: KernelStandardPipelineFrame) => frame.outputColorMipLevel,
-        loadOp: 'clear',
-        storeOp: 'store',
-        clearColor: [0, 0, 0, 1],
-      },
-    ],
-    prepare(frame, res) {
-      const b = res.beginBindingSet();
-      res.bindTexture(b, 0, srcLdr);
-      b.bindSampler(1, frame.postSampler);
-      bg = b.finish();
-    },
-    encode(pass, frame) {
-      pass.drawFullscreen(frame.shaders.presentBlitOutput, bg as BindingSetId);
-    },
-  });
-}
-
-export function depthFormatHasStencil(format: GPUTextureFormat): boolean {
-  return format === 'depth24plus-stencil8' || format === 'depth32float-stencil8';
-}
-
 export function addDebugAndUiOverlayPasses(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -3820,6 +3999,7 @@ export function addGBufferPass(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   gbuf: StandardGBufferTargets,
   compact = false,
+  depthAlreadySeeded = false,
 ): Result<void, KernelError> {
   const attachId = compact ? 4 : 3;
   const depthHasStencil = depthFormatHasStencil(gbuf.depth.format);
@@ -3848,7 +4028,7 @@ export function addGBufferPass(
         ? frame.shaders.gbufferCompactSkinned
         : frame.shaders.gbufferSkinned;
       const drawFlags =
-        frame.seededDepth === true
+        depthAlreadySeeded || frame.seededDepth === true
           ? DRAW_FLAG_INSTANCING | DRAW_FLAG_SEEDED_DEPTH
           : DRAW_FLAG_INSTANCING;
       const customQueues = frame.customGBufferQueues ?? [];

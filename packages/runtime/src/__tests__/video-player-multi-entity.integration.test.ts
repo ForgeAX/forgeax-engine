@@ -1,6 +1,5 @@
-import { AssetRegistry } from '@forgeax/engine-assets-runtime';
+import { AssetRegistry, VideoPlayer } from '@forgeax/engine-assets-runtime';
 import { World } from '@forgeax/engine-ecs';
-import { VideoPlayer } from '@forgeax/engine-graphics-extras';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const owners: AssetRegistry[] = [];

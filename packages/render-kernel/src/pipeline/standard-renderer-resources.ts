@@ -16,6 +16,7 @@ import type {
   KernelBindGroupLayoutEntry,
   KernelBlendMode,
   KernelCustomMaterialBinding,
+  KernelCustomMaterialLayoutEntry,
   KernelMaterialDesc,
   KernelShaderProgramDesc,
   RenderKernelExecutionTarget,
@@ -228,6 +229,8 @@ export interface CachedMeshRecord {
 export interface CachedMaterialRecord {
   materialId: MaterialId;
   skinnedMaterialId?: MaterialId | undefined;
+  skinnedQueue?: number | undefined;
+  skinnedHasCustomShadow?: boolean | undefined;
   clipCapMaterialId?: MaterialId | undefined;
   clipCapSkinnedMaterialId?: MaterialId | undefined;
   input: KernelStandardMaterialInput;
@@ -249,10 +252,12 @@ export interface CachedMaterialRecord {
   occlusionTexId?: TextureId | undefined;
   samplerId?: SamplerId | undefined;
   customBindingTexIds?: readonly (TextureId | undefined)[] | undefined;
+  uniformFallbackSurface?: import('./types.js').KernelUniformFallbackSurfaceSpec | undefined;
 }
 
 export interface CachedCustomShaderRecord {
-  shaderId: ShaderProgramId;
+  readonly shaderId: ShaderProgramId;
+  compiledShaderId?: ShaderProgramId | undefined;
   readonly skinned: boolean;
   code: string;
   options: KernelStandardCustomShaderOptions;
@@ -881,7 +886,8 @@ function defineLazyShaderMap<T extends Record<string, () => ShaderProgramId>>(
   return Object.freeze(target) as { readonly [K in keyof T]: ShaderProgramId };
 }
 
-function resolveDeferredTemporalTargetFormat(hdr: GPUTextureFormat): GPUTextureFormat {
+/** Format of the scene-temporal target the G-buffer pass writes when a consumer asks for it. */
+export function resolveDeferredTemporalTargetFormat(hdr: GPUTextureFormat): GPUTextureFormat {
   return hdr === 'rgba8unorm' ? 'rgba8unorm' : 'rgba16float';
 }
 
@@ -2654,6 +2660,11 @@ function computeMaterialSeededEqualBits(
   depthWrite: boolean,
   masked: boolean,
 ): number {
+  // Custom vertex/surface shaders without a matching custom depth-prepass shader (e.g. wind-swaying
+  // foliage) either skip prepass or write un-displaced depth; never force depthCompare=Equal on them.
+  if (input.customShaderKey !== undefined && input.customDepthPrepassShaderKey === undefined) {
+    return 0;
+  }
   return !transparent &&
     depthWrite &&
     (masked || input.alphaHash === true || (input.clippingPlanes?.length ?? 0) > 0)
@@ -2712,14 +2723,17 @@ export type StandardResources = ReturnType<typeof standardPrograms> & {
   readonly neutralAutoExposureCandidateBuf: BufferId;
 };
 
+export function hasMaterialAlphaDiscard(input: KernelStandardMaterialInput): boolean {
+  return input.alphaMode === 'mask' || (input.alphaCutoff ?? 0) > 0 || input.alphaHash === true;
+}
+
 function isPureOpaqueStandardMaterial(input: KernelStandardMaterialInput): boolean {
   return (
     input.preserveFragmentDiscard !== true &&
     input.transparent !== true &&
     input.alphaMode !== 'blend' &&
-    input.alphaMode !== 'mask' &&
+    !hasMaterialAlphaDiscard(input) &&
     input.additive !== true &&
-    input.alphaHash !== true &&
     input.alphaToCoverage !== true &&
     (input.clippingPlanes?.length ?? 0) === 0
   );
@@ -2749,15 +2763,48 @@ export function resolveMaterialShaderProgram(
   return { shaderProgramId: skinned ? shaders.skinnedPbr : shaders.pbr, skinned };
 }
 
+function resolveOneCustomSamplerId(
+  b: Extract<KernelStandardMaterialCustomBinding, { readonly kind: 'sampler' }>,
+  samplers: ReadonlyMap<KernelResourceKey, SamplerId>,
+  defaultMaterialSampler?: SamplerId,
+): SamplerId | undefined {
+  if (b.samplerId !== undefined) return b.samplerId;
+  const fromMap = b.samplerKey === undefined ? undefined : samplers.get(b.samplerKey);
+  return fromMap ?? defaultMaterialSampler;
+}
+
+function isCustomFilteringSamplerLayoutKind(
+  kind: KernelCustomMaterialLayoutEntry['kind'],
+): boolean {
+  return kind === 'sampler-filtering' || kind === 'sampler-non-filtering';
+}
+
+function appendDefaultCustomLayoutSamplers(
+  out: KernelCustomMaterialBinding[],
+  customLayout: readonly KernelCustomMaterialLayoutEntry[] | undefined,
+  defaultMaterialSampler: SamplerId | undefined,
+): void {
+  if (customLayout === undefined || defaultMaterialSampler === undefined) return;
+  for (let i = 0; i < customLayout.length; i++) {
+    const entry = customLayout[i];
+    if (entry === undefined || !isCustomFilteringSamplerLayoutKind(entry.kind)) continue;
+    if (!out.some((b) => b.binding === entry.binding)) {
+      out.push({ binding: entry.binding, kind: 'sampler', samplerId: defaultMaterialSampler });
+    }
+  }
+}
+
 export function resolveCustomMaterialBindings(
   bindings: readonly KernelStandardMaterialCustomBinding[] | undefined,
   textures: ReadonlyMap<KernelResourceKey, TextureId>,
   samplers: ReadonlyMap<KernelResourceKey, SamplerId>,
+  defaultMaterialSampler?: SamplerId,
+  customLayout?: readonly KernelCustomMaterialLayoutEntry[],
 ): readonly KernelCustomMaterialBinding[] | undefined {
-  if (bindings === undefined || bindings.length === 0) return undefined;
   const out: KernelCustomMaterialBinding[] = [];
-  for (let i = 0; i < bindings.length; i++) {
-    const b = bindings[i] as KernelStandardMaterialCustomBinding;
+  const list = bindings ?? [];
+  for (let i = 0; i < list.length; i++) {
+    const b = list[i] as KernelStandardMaterialCustomBinding;
     if (b.kind === 'texture') {
       const textureId =
         b.textureId ?? (b.textureKey === undefined ? undefined : textures.get(b.textureKey));
@@ -2774,8 +2821,7 @@ export function resolveCustomMaterialBindings(
         ...(b.externalId === undefined ? {} : { externalId: b.externalId }),
       });
     } else if (b.kind === 'sampler') {
-      const samplerId =
-        b.samplerId ?? (b.samplerKey === undefined ? undefined : samplers.get(b.samplerKey));
+      const samplerId = resolveOneCustomSamplerId(b, samplers, defaultMaterialSampler);
       out.push({
         binding: b.binding,
         kind: 'sampler',
@@ -2791,7 +2837,8 @@ export function resolveCustomMaterialBindings(
       });
     }
   }
-  return out;
+  appendDefaultCustomLayoutSamplers(out, customLayout, defaultMaterialSampler);
+  return out.length > 0 ? out : undefined;
 }
 
 export function customBindingEntryEqual(
@@ -2835,12 +2882,11 @@ export function customBindingsEqual(
   return true;
 }
 
-function materialCanDiscard(
-  masked: boolean,
-  alphaHashed: boolean,
+export function materialCanDiscard(
+  input: KernelStandardMaterialInput,
   customCode: string | undefined,
 ): boolean {
-  if (masked || alphaHashed) return true;
+  if (hasMaterialAlphaDiscard(input)) return true;
   return (
     customCode !== undefined &&
     !customCode.includes('// @forgeax:opaque-no-discard') &&
@@ -2894,6 +2940,63 @@ export function resolveTransparentMaterialQueue(
   return OIT_RIGID_STRAIGHT_QUEUE;
 }
 
+function buildScene4BglMaterialDesc(
+  shaderProgramId: ShaderProgramId,
+  renderStateBits: number,
+  queue: number,
+  texIds: {
+    readonly baseColor: TextureId | undefined;
+    readonly normal: TextureId | undefined;
+    readonly mr: TextureId | undefined;
+    readonly emissive: TextureId | undefined;
+    readonly occ: TextureId | undefined;
+  },
+  samplerId: SamplerId | undefined,
+  customBindings: ReturnType<typeof resolveCustomMaterialBindings>,
+  label: string | undefined,
+): KernelMaterialDesc {
+  return {
+    shaderProgramId,
+    layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
+    renderStateBits,
+    queue,
+    ...(texIds.baseColor === undefined ? {} : { baseColorTextureId: texIds.baseColor }),
+    ...(texIds.normal === undefined ? {} : { normalTextureId: texIds.normal }),
+    ...(texIds.mr === undefined ? {} : { metallicRoughnessTextureId: texIds.mr }),
+    ...(texIds.emissive === undefined ? {} : { emissiveTextureId: texIds.emissive }),
+    ...(texIds.occ === undefined ? {} : { occlusionTextureId: texIds.occ }),
+    ...(samplerId === undefined ? {} : { samplerId }),
+    ...(customBindings === undefined ? {} : { customBindings }),
+    ...(label === undefined ? {} : { label }),
+  };
+}
+
+function resolveMaterialDescSamplerId(
+  samplerId: SamplerId | undefined,
+  defaultMaterialSampler: SamplerId | undefined,
+): SamplerId | undefined {
+  return samplerId ?? defaultMaterialSampler;
+}
+
+function resolveCustomMaterialLayout(
+  input: KernelStandardMaterialInput,
+  customShaders: ReadonlyMap<
+    KernelResourceKey,
+    {
+      readonly options?: KernelStandardCustomShaderOptions | undefined;
+    }
+  >,
+): readonly KernelCustomMaterialLayoutEntry[] | undefined {
+  if (input.customShaderKey !== undefined) {
+    const layout = customShaders.get(input.customShaderKey)?.options?.customMaterialLayout;
+    if (layout !== undefined) return layout;
+  }
+  if (input.customDeferredGbufferShaderKey !== undefined) {
+    return customShaders.get(input.customDeferredGbufferShaderKey)?.options?.customMaterialLayout;
+  }
+  return undefined;
+}
+
 export function resolveNewMaterialSetup(
   input: KernelStandardMaterialInput,
   customShaders: ReadonlyMap<
@@ -2902,12 +3005,14 @@ export function resolveNewMaterialSetup(
       readonly shaderId: ShaderProgramId;
       readonly skinned: boolean;
       readonly code?: string | undefined;
+      readonly options?: KernelStandardCustomShaderOptions | undefined;
     }
   >,
   textures: ReadonlyMap<KernelResourceKey, TextureId>,
   samplers: ReadonlyMap<KernelResourceKey, SamplerId>,
   shaders: MaterialPrograms,
   allowNoDiscardOpaque = false,
+  defaultMaterialSampler?: SamplerId,
 ): {
   readonly transparent: boolean;
   readonly masked: boolean;
@@ -2921,6 +3026,9 @@ export function resolveNewMaterialSetup(
   readonly emissiveTexId: TextureId | undefined;
   readonly occlusionTexId: TextureId | undefined;
   readonly samplerId: SamplerId | undefined;
+  readonly uniformFallbackSurface?:
+    | import('./types.js').KernelUniformFallbackSurfaceSpec
+    | undefined;
   readonly desc: KernelMaterialDesc;
 } {
   const additive = input.additive === true;
@@ -2930,7 +3038,7 @@ export function resolveNewMaterialSetup(
   const unlit = input.unlit === true;
   const custom =
     input.customShaderKey === undefined ? undefined : customShaders.get(input.customShaderKey);
-  const canDiscard = materialCanDiscard(masked, alphaHashed, custom?.code);
+  const canDiscard = materialCanDiscard(input, custom?.code);
   const { shaderProgramId, skinned } = resolveMaterialShaderProgram(
     input,
     custom,
@@ -2951,21 +3059,29 @@ export function resolveNewMaterialSetup(
   const emissiveTexId = lookupOptionalTexture(textures, input.emissiveTextureKey);
   const occTexId = lookupOptionalTexture(textures, input.occlusionTextureKey);
   const samplerId = input.samplerKey === undefined ? undefined : samplers.get(input.samplerKey);
-  const customBindings = resolveCustomMaterialBindings(input.customBindings, textures, samplers);
-  const desc: KernelMaterialDesc = {
+  const descSamplerId = resolveMaterialDescSamplerId(samplerId, defaultMaterialSampler);
+  const customBindings = resolveCustomMaterialBindings(
+    input.customBindings,
+    textures,
+    samplers,
+    defaultMaterialSampler,
+    resolveCustomMaterialLayout(input, customShaders),
+  );
+  const desc = buildScene4BglMaterialDesc(
     shaderProgramId,
-    layoutFamilyId: LAYOUT_FAMILY_SCENE_4BGL,
     renderStateBits,
     queue,
-    ...(baseColorTexId === undefined ? {} : { baseColorTextureId: baseColorTexId }),
-    ...(normalTexId === undefined ? {} : { normalTextureId: normalTexId }),
-    ...(mrTexId === undefined ? {} : { metallicRoughnessTextureId: mrTexId }),
-    ...(emissiveTexId === undefined ? {} : { emissiveTextureId: emissiveTexId }),
-    ...(occTexId === undefined ? {} : { occlusionTextureId: occTexId }),
-    ...(samplerId === undefined ? {} : { samplerId }),
-    ...(customBindings === undefined ? {} : { customBindings }),
-    ...(input.label === undefined ? {} : { label: input.label }),
-  };
+    {
+      baseColor: baseColorTexId,
+      normal: normalTexId,
+      mr: mrTexId,
+      emissive: emissiveTexId,
+      occ: occTexId,
+    },
+    descSamplerId,
+    customBindings,
+    input.label,
+  );
   return {
     transparent,
     masked,
@@ -2979,6 +3095,7 @@ export function resolveNewMaterialSetup(
     emissiveTexId,
     occlusionTexId: occTexId,
     samplerId,
+    uniformFallbackSurface: custom?.options?.uniformFallbackSurface,
     desc,
   };
 }

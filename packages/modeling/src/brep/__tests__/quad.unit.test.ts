@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import type { EditMesh } from '../../mesh';
-import { booleanSolids } from '../boolean';
 import {
   box,
   cone,
@@ -11,7 +10,8 @@ import {
   sphere,
   tessellate,
   torus,
-} from '../index';
+} from '..';
+import { booleanSolids } from '../ops';
 import type { Shape } from '../types';
 
 type Built = { ok: true; value: Shape } | { ok: false; error: unknown };

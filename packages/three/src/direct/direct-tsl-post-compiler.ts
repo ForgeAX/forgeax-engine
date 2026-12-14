@@ -26,6 +26,9 @@ import {
 import {
   type CompiledWgslFullscreenPass,
   compileFullscreenFragmentWithWgslBuilder,
+  foldConstantScreenDerivativesInWgsl,
+  resolveFlattenedDepthVarNames,
+  restoreStandardZInWgsl,
   type WgslFlatBinding,
 } from './direct-tsl-wgsl-host';
 
@@ -61,6 +64,7 @@ export type TslPostPassPlan =
   | {
       readonly kind: 'wgsl-builder';
       readonly name: string;
+      readonly debugLabel?: string | undefined;
       readonly scale: number;
       readonly format: 'hdr' | 'ldr' | 'output';
       readonly wgsl: string;
@@ -75,6 +79,7 @@ export type TslPostPassPlan =
   | {
       readonly kind: 'scene-pass';
       readonly name: string;
+      readonly debugLabel?: string | undefined;
       readonly scale: number;
       readonly format: 'hdr';
       readonly scene: Object3D;
@@ -86,6 +91,7 @@ export type TslPostPassPlan =
   | {
       readonly kind: 'builtin-fxaa';
       readonly name: string;
+      readonly debugLabel?: string | undefined;
       readonly scale: number;
       readonly format: 'hdr' | 'ldr' | 'output';
       readonly wgsl: string;
@@ -96,6 +102,7 @@ export type TslPostPassPlan =
   | {
       readonly kind: 'builtin-smaa';
       readonly name: string;
+      readonly debugLabel?: string | undefined;
       readonly scale: number;
       readonly format: 'hdr' | 'ldr' | 'output';
       readonly input: TslPostTextureSource;
@@ -105,6 +112,7 @@ export type TslPostPassPlan =
   | {
       readonly kind: 'builtin-mrt-remap';
       readonly name: string;
+      readonly debugLabel?: string | undefined;
       readonly scale: number;
       readonly format: 'ldr';
       readonly channelKey: string;
@@ -116,6 +124,7 @@ export type TslPostPassPlan =
   | {
       readonly kind: 'builtin-gtao';
       readonly name: string;
+      readonly debugLabel?: string | undefined;
       readonly scale: number;
       readonly format: 'hdr';
       readonly radius?: number | undefined;
@@ -127,6 +136,7 @@ export type TslPostPassPlan =
   | {
       readonly kind: 'builtin-bloom';
       readonly name: string;
+      readonly debugLabel?: string | undefined;
       readonly scale: number;
       readonly format: 'hdr' | 'output';
       readonly input: TslPostTextureSource;
@@ -139,6 +149,10 @@ export interface DirectTslPostGraphPlan {
   readonly key: string;
   readonly primaryScene: Object3D;
   readonly primaryCamera: Camera;
+  /** Explicit MSAA sample count from `primaryPass.options.samples` (Three.js PassNode parity). */
+  readonly primarySampleCount?: 1 | 4 | undefined;
+  /** Live reference to `primaryPass.options` so runtime `scenePass.options.samples` toggles apply immediately. */
+  readonly primaryPassOptions?: { readonly samples?: number | undefined } | undefined;
   readonly outputColorTransform: boolean;
   readonly usesGBuffer?: boolean | undefined;
   readonly gbufferNormalMode?: 'view' | 'view-packed' | 'world' | undefined;
@@ -155,10 +169,12 @@ interface PostNodeLike {
   readonly isFXAANode?: boolean;
   readonly isBloomNode?: boolean;
   readonly isShaderCallNodeInternal?: boolean;
+  readonly name?: string;
   readonly constructor?: { readonly type?: string; readonly name?: string };
   readonly textureName?: string;
   readonly scene?: Object3D;
   readonly camera?: Camera;
+  readonly options?: { readonly samples?: number | undefined } | undefined;
   readonly layers?: unknown;
   readonly passNode?: unknown;
   readonly textureNode?: unknown;
@@ -195,7 +211,10 @@ interface PostNodeLike {
   readonly nodes?: readonly unknown[];
   readonly params?: unknown;
   readonly rawInputs?: unknown;
-  readonly shaderNode?: { readonly jsFunc?: (...args: unknown[]) => unknown };
+  readonly shaderNode?: {
+    readonly jsFunc?: (...args: unknown[]) => unknown;
+    readonly layout?: { readonly name?: string } | null;
+  };
   readonly jsFunc?: (...args: unknown[]) => unknown;
   readonly resolutionScale?: number;
   /** @internal */
@@ -524,16 +543,96 @@ function ensureAoPass(aoNode: PostNodeLike, state: PassCompilerState): TslPostTe
   return { kind: 'rtt', passIndex: idx };
 }
 
+function sanitizeDebugTag(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+}
+
+const GENERIC_POST_NODE_TYPES = new Set([
+  'Node',
+  'TempNode',
+  'VarNode',
+  'ConvertNode',
+  'OperatorNode',
+  'MathNode',
+  'SplitNode',
+  'JoinNode',
+  'RTTNode',
+  'ShaderCallNodeInternal',
+  'ShaderNode',
+  'TextureNode',
+  'Object',
+]);
+
+function explicitPostTag(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.trim().length === 0) return undefined;
+  return sanitizeDebugTag(value) || undefined;
+}
+
+function extractNodeSemanticTag(root: unknown, depth = 0): string | undefined {
+  if (depth > 4 || root === null || typeof root !== 'object') return undefined;
+  const n = root as PostNodeLike;
+  const namedTag =
+    explicitPostTag(n.name) ??
+    explicitPostTag(n.renderTarget?.texture?.name) ??
+    explicitPostTag(n.shaderNode?.layout?.name);
+  if (namedTag !== undefined) return namedTag;
+  const fnName = n.shaderNode?.jsFunc?.name ?? n.jsFunc?.name;
+  if (fnName !== 'anonymous' && fnName !== 'jsFunc') {
+    const tag = explicitPostTag(fnName);
+    if (tag !== undefined) return tag;
+  }
+  const ctorName = n.constructor?.type ?? n.constructor?.name ?? '';
+  if (!GENERIC_POST_NODE_TYPES.has(ctorName)) {
+    const tag = explicitPostTag(ctorName);
+    if (tag !== undefined) return tag;
+  }
+  for (const child of [n.node, n.colorNode, n.inputNode, n.textureNode, n.aNode]) {
+    if (child !== undefined && child !== root) {
+      const found = extractNodeSemanticTag(child, depth + 1);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function formatScaleSuffix(scale: number): string {
+  if (!Number.isFinite(scale) || scale <= 0 || Math.abs(scale - 1) < 1e-3) return '';
+  return `@${Number(scale.toFixed(2))}x`;
+}
+
+function resolveTslPostDebugLabel(
+  node: unknown,
+  fallback: string,
+  scale: number,
+  prefix?: string,
+): string {
+  const semantic = extractNodeSemanticTag(node);
+  const base =
+    prefix !== undefined
+      ? semantic !== undefined && semantic !== prefix
+        ? `${prefix}:${semantic}`
+        : prefix
+      : (semantic ?? fallback);
+  return `${base}${formatScaleSuffix(scale)}`;
+}
+
 function ensureRttPass(rttNode: PostNodeLike, state: PassCompilerState): TslPostTextureSource {
   const existing = state.compiledPassIndex.get(rttNode);
   if (existing !== undefined) return { kind: 'rtt', passIndex: existing };
+  const scale = readNodeScale(rttNode);
+  const debugLabel = resolveTslPostDebugLabel(rttNode, 'rtt', scale);
   const passIndex = compilePassNode(
     rttNode.node,
     `tsl-post-rtt-${state.passes.length}`,
-    readNodeScale(rttNode),
+    scale,
     rttNode.renderTarget?.texture?.type === UnsignedByteType ? 'ldr' : 'hdr',
     false,
     state,
+    debugLabel,
   );
   state.compiledPassIndex.set(rttNode, passIndex);
   return { kind: 'rtt', passIndex };
@@ -604,25 +703,28 @@ function ensureSecondaryScenePass(
         msaaDepth: false,
       });
       const resolved = resolveTextureBindingsForCompiled(compiled, state);
+      const wgslFixed = restoreMainSceneDepthWgsl(compiled.wgsl, resolved.textureBindings);
+      const compiledOut: CompiledWgslSceneDraw =
+        wgslFixed === compiled.wgsl ? compiled : { ...compiled, wgsl: wgslFixed };
       let compiledMsaa: CompiledWgslSceneDraw | undefined;
       let textureBindingsMsaa: readonly TslPostTextureBinding[] | undefined;
       if (resolved.usesDepth) {
         anyUsesDepth = true;
-        compiledMsaa = compileSceneMeshWithWgslBuilder(mesh, {
+        const rawMsaa = compileSceneMeshWithWgslBuilder(mesh, {
           scene,
           camera,
           msaaDepth: true,
         });
-        textureBindingsMsaa = resolveTextureBindingsForCompiled(
-          compiledMsaa,
-          state,
-        ).textureBindings;
+        textureBindingsMsaa = resolveTextureBindingsForCompiled(rawMsaa, state).textureBindings;
+        const msaaWgslFixed = restoreMainSceneDepthWgsl(rawMsaa.wgsl, textureBindingsMsaa);
+        compiledMsaa =
+          msaaWgslFixed === rawMsaa.wgsl ? rawMsaa : { ...rawMsaa, wgsl: msaaWgslFixed };
       }
       for (let k = 0; k < resolved.textureBindings.length; k++) {
         allInputs.push((resolved.textureBindings[k] as TslPostTextureBinding).source);
       }
       draws.push({
-        compiled,
+        compiled: compiledOut,
         ...(compiledMsaa === undefined ? {} : { compiledMsaa }),
         textureBindings: resolved.textureBindings,
         ...(textureBindingsMsaa === undefined ? {} : { textureBindingsMsaa }),
@@ -643,10 +745,15 @@ function ensureSecondaryScenePass(
     return recordSecondaryPassDrop(state, passNode, 'output');
   }
   const idx = state.passes.length;
+  const scale = readNodeScale(passNode);
+  const sceneName =
+    typeof scene.name === 'string' && scene.name.trim() ? sanitizeDebugTag(scene.name) : '';
+  const debugLabel = `${sceneName ? `scene-pass:${sceneName}` : 'scene-pass'}${formatScaleSuffix(scale)}`;
   state.passes.push({
     kind: 'scene-pass',
     name: `tsl-post-scene-${idx}`,
-    scale: readNodeScale(passNode),
+    debugLabel,
+    scale,
     format: 'hdr',
     scene,
     camera,
@@ -879,10 +986,10 @@ function buildMrtRemapWgsl(
     ? msaaDepth
       ? `  let d_dims = max(vec2<i32>(textureDimensions(t_depth)), vec2<i32>(1));
   let d_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), d_dims - vec2<i32>(1));
-  let depth = textureLoad(t_depth, d_px, 0);`
+  let depth = 1.0 - textureLoad(t_depth, d_px, 0);`
       : `  let d_dims = max(vec2<i32>(textureDimensions(t_depth, 0)), vec2<i32>(1));
   let d_px = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0), d_dims - vec2<i32>(1));
-  let depth = textureLoad(t_depth, d_px, 0);`
+  let depth = 1.0 - textureLoad(t_depth, d_px, 0);`
     : '';
   const c0 = formatMrtChannelWgsl(channels[0]);
   const c1 = formatMrtChannelWgsl(channels[1]);
@@ -947,6 +1054,7 @@ function ensureCustomMrtRemapPass(
   state.passes.push({
     kind: 'builtin-mrt-remap',
     name: `tsl-post-mrt-remap-${slotName}`,
+    debugLabel: sanitizeDebugTag(slotName) || 'mrt-remap',
     scale: 1,
     format: 'ldr',
     channelKey,
@@ -1144,6 +1252,21 @@ function ensureSmaaUpstream(
   return { kind: 'rtt', passIndex };
 }
 
+function restoreMainSceneDepthWgsl(
+  wgsl: string,
+  textureBindings: readonly TslPostTextureBinding[],
+): string {
+  const sanitized = foldConstantScreenDerivativesInWgsl(wgsl);
+  const depthBindings = new Set<number>();
+  for (let i = 0; i < textureBindings.length; i++) {
+    const tb = textureBindings[i] as TslPostTextureBinding;
+    if (tb.source.kind === 'scene-depth') depthBindings.add(tb.flatBinding);
+  }
+  if (depthBindings.size === 0) return sanitized;
+  const depthVars = resolveFlattenedDepthVarNames(sanitized, depthBindings);
+  return restoreStandardZInWgsl(sanitized, { depthValueVars: depthVars });
+}
+
 function resolveTextureBindingsForCompiled(
   compiled: {
     readonly updateBeforeNodes: readonly unknown[];
@@ -1190,13 +1313,15 @@ function compileSmaaOrFxaaPass(
     ) {
       input = { kind: 'scene-color' };
     } else {
+      const innerScale = readNodeScale(inner);
       const innerIdx = compilePassNode(
         inner.isRTTNode === true ? inner.node : inner,
         `tsl-post-pre-aa-${state.passes.length}`,
-        readNodeScale(inner),
+        innerScale,
         applyOutputTransform ? 'ldr' : 'hdr',
         applyOutputTransform,
         state,
+        resolveTslPostDebugLabel(inner, 'pre-aa', innerScale, 'pre-aa'),
       );
       input = { kind: 'rtt', passIndex: innerIdx };
     }
@@ -1234,6 +1359,7 @@ function compilePassNode(
   format: 'hdr' | 'ldr' | 'output',
   applyOutputTransform: boolean,
   state: PassCompilerState,
+  debugLabel?: string,
 ): number {
   if (rootNode !== null && typeof rootNode === 'object') {
     const asNode = rootNode as PostNodeLike;
@@ -1282,15 +1408,23 @@ function compilePassNode(
     textureBindingsMsaa = resolveTextureBindingsForCompiled(compiledMsaa, state).textureBindings;
   }
 
+  const wgsl = restoreMainSceneDepthWgsl(compiled.wgsl, resolved.textureBindings);
+  const wgslMsaa =
+    compiledMsaa !== undefined && textureBindingsMsaa !== undefined
+      ? restoreMainSceneDepthWgsl(compiledMsaa.wgsl, textureBindingsMsaa)
+      : undefined;
+
   const inputs = resolved.textureBindings.map((tb) => tb.source);
   const idx = state.passes.length;
+  const resolvedDebugLabel = debugLabel ?? resolveTslPostDebugLabel(rootNode, name, scale);
   state.passes.push({
     kind: 'wgsl-builder',
     name,
+    debugLabel: resolvedDebugLabel,
     scale,
     format,
-    wgsl: compiled.wgsl,
-    ...(compiledMsaa === undefined ? {} : { wgslMsaa: compiledMsaa.wgsl }),
+    wgsl,
+    ...(wgslMsaa === undefined ? {} : { wgslMsaa }),
     compiled,
     ...(compiledMsaa === undefined ? {} : { compiledMsaa }),
     textureBindings: resolved.textureBindings,
@@ -1348,7 +1482,15 @@ export function compileDirectTslPostGraph(
   }
 
   try {
-    compilePassNode(outputNode, 'tsl-post-output', 1, 'output', outputColorTransform, state);
+    compilePassNode(
+      outputNode,
+      'tsl-post-output',
+      1,
+      'output',
+      outputColorTransform,
+      state,
+      resolveTslPostDebugLabel(outputNode, 'final-output', 1, 'final-output'),
+    );
   } catch (err: unknown) {
     const reason = err instanceof Error ? err.message : String(err);
     ledger?.record({
@@ -1371,6 +1513,9 @@ export function compileDirectTslPostGraph(
             : src.kind,
       )
       .join(',');
+  const rawPrimarySamples = primaryPass.options?.samples;
+  const primarySampleCount: 1 | 4 | undefined =
+    typeof rawPrimarySamples === 'number' ? (rawPrimarySamples > 1 ? 4 : 1) : undefined;
   const key = `oct:${outputColorTransform ? 1 : 0}|tm:${state.toneMapping ?? 'auto'}|${state.usesGBuffer ? `gbuf:${state.gbufferNormalMode}|` : ''}${state.passes
     .map((p) =>
       p.kind === 'scene-pass'
@@ -1386,6 +1531,8 @@ export function compileDirectTslPostGraph(
     key,
     primaryScene: primaryPass.scene,
     primaryCamera: primaryPass.camera,
+    ...(primarySampleCount === undefined ? {} : { primarySampleCount }),
+    ...(primaryPass.options === undefined ? {} : { primaryPassOptions: primaryPass.options }),
     outputColorTransform,
     ...(state.usesGBuffer ? { usesGBuffer: true, gbufferNormalMode: state.gbufferNormalMode } : {}),
     passes: state.passes,

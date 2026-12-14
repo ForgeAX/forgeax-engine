@@ -23,6 +23,7 @@ export {
   type EnsureKernelModuleReadyOptions,
   ensureKernelModuleReady,
 } from './kernel-module.js';
+export * from './native-slab.js';
 export * from './pipeline/bloom-kernels.js';
 export * from './pipeline/cluster-lighting.js';
 export * from './pipeline/csm-math.js';
@@ -30,6 +31,7 @@ export * from './pipeline/deferred-visible-surface.js';
 export * from './pipeline/depth-pyramid.js';
 export { linearizeReverseZDepth } from './pipeline/depth-pyramid.js';
 export {
+  computeEnvPmremMipCount,
   float32ToHalf,
   halfToFloat32,
   type PrefilteredEnvCubemapResult,
@@ -59,6 +61,8 @@ export * from './pipeline/features/projected-decal-feature.js';
 export * from './pipeline/features/scene-velocity-feature.js';
 export * from './pipeline/features/smaa-feature.js';
 export * from './pipeline/features/smaa-lut.js';
+export * from './pipeline/features/ssgi-feature.js';
+export * from './pipeline/features/ssgi-shaders.js';
 export * from './pipeline/features/stereo-composite-feature.js';
 export * from './pipeline/features/subsurface-scatter-feature.js';
 export * from './pipeline/features/taa-feature.js';
@@ -123,13 +127,29 @@ export {
   WGSL_KERNEL_UNIFORM_PBR,
 } from './pipeline/shaders.js';
 export * from './pipeline/shadow-cache.js';
-export { kernelLightWalkOpen } from './pipeline/shared-shaders.js';
+export {
+  KERNEL_REVERSE_Z_LINEAR_DEPTH_WGSL,
+  KernelViewUniform,
+  kernelLightWalkOpen,
+} from './pipeline/shared-shaders.js';
 export * from './pipeline/standard-graph.js';
+export * from './pipeline/standard-material-contract.js';
+export * from './pipeline/standard-material-shader.js';
 export { KernelStandardSceneRenderer } from './pipeline/standard-renderer.js';
+export { needsForwardInDeferred } from './pipeline/standard-renderer-passes.js';
 export type * from './pipeline/types.js';
 export * from './pso-key.js';
+export * from './rhi-capabilities/index.js';
 export * from './scene-delta.js';
-export { KernelSceneMatrixPages, type KernelSceneMatrixSlot } from './scene-objects.js';
+export {
+  KERNEL_TRANSFORM_SLAB_CHUNK_SLOTS,
+  KernelSceneMatrixPages,
+  type KernelSceneMatrixSlot,
+  KernelTransformSlab,
+  type KernelTransformSlabSlot,
+} from './scene-objects.js';
+export * from './srp/index.js';
+export * from './surface-contract.js';
 export {
   decodeKernelJournal,
   isKernelJournal,

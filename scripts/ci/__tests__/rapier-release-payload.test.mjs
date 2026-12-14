@@ -162,7 +162,7 @@ test('Rapier release publication stays on main and preserves all runtime gates',
   assert.equal(job.permissions.contents, 'write');
   const core = workflow.jobs['core-build'].steps;
   const stance = core.findIndex((step) => step.name === 'Workflow stance preflight');
-  const native = core.findIndex((step) => step.name === 'Prepare current wgpu-wasm');
+  const native = core.findIndex((step) => step.name === 'Prepare current render-wasm');
   assert.ok(stance >= 0 && stance < native, 'reject source policy drift before native preparation');
   assert.equal(core[stance].run, 'node apps/hello/triangle/scripts/ac-08-grep-gate.mjs');
 
@@ -204,7 +204,7 @@ test('native publication satisfies the unchanged engineering stance gate', (t) =
   const observer = join(root, 'observe-source-reads.mjs');
   const output = join(root, 'source-reads.json');
   const subjects = [
-    resolve('packages/ddc/src/canonical-json.ts'),
+    resolve('packages/pack/src/ddc/canonical-json.ts'),
     resolve('packages/runtime/src/index.ts'),
   ];
   writeFileSync(

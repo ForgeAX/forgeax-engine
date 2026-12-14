@@ -1,6 +1,6 @@
 import type { AnimationPlaybackOptions } from '@forgeax/engine-animation';
 import { validateAssetBudgetBytes } from '@forgeax/engine-assets-runtime';
-import type { HostAudioConsumerOptions } from '@forgeax/engine-audio-webaudio';
+import type { HostAudioConsumerOptions } from '@forgeax/engine-audio/webaudio';
 import type { TimePolicy } from '@forgeax/engine-ecs';
 import { type PhysicsOptions, validateSolverIterations } from '@forgeax/engine-physics';
 import type {

@@ -29,7 +29,7 @@ ForgeAX 显式分配的向量、矩阵、四元数、颜色和拾取数学。用
 | `quat.rotateAxis(out, q, axis, angleRadians)` | `=> Quat` | 绕世界 axis 按弧度增量旋转 q 并重新归一化；用于逐帧自转或动画，类似 Bevy `Transform::rotate_y` / `rotate_axis`。左乘增量使用世界轴顺序；反复手动 multiply 而不归一化会偏离单位四元数 |
 | `quat.right/up/forward(out, q)` | `=> Vec3` | 以世界空间表示本地基向量：right=q·+X、up=q·+Y、forward=q·−Z。匹配 mat4 的对应方法及 Bevy `Transform::local_x` / `local_y` / `forward`。用于沿本地朝向移动或瞄准，替代手动 `transformVec3(out, q, [0,0,-1])`；单位四元数输入得到单位向量 |
 | `color.srgbToLinear/linearToSrgb/fromHex/toHex` | out 参数或值 | 色彩空间转换 |
-| `easing.cubicInOut / smoothstep / smootherstep / elasticInOut(t)` | `=> number` | 标量时间重映射，输入钳制到 [0,1]；前三者缓入缓出，elasticInOut 保留弹性过冲，类似 Bevy `EaseFunction`。用于动画、UI、相机过渡，避免手写多项式；easing 为可扩展命名空间 |
+| `easing.linear / quadIn / quadOut / quadInOut / cubicIn / cubicOut / cubicInOut / sineInOut / expoOut / backOut / bounceOut / smoothstep / smootherstep / elasticInOut(t)` | `=> number` | 标量时间重映射，输入钳制到 [0,1]；`*In` 起步慢，`*Out` 收尾慢，backOut 与 elasticInOut 有过冲，类似 Bevy `EaseFunction`。Scene 的 `Tween` 可在 `Timer` 上把其中之一应用到组件字段。用于动画、UI、相机过渡，避免手写多项式；easing 为可扩展命名空间 |
 | `screenToRay(out, sx, sy, vpW, vpH, view, proj)` | `=> Ray` | 屏幕坐标转世界射线 |
 | `worldToScreen(out, worldPos, viewProj, canvasW, canvasH)` | `=> { onScreen, behind }` | 世界坐标转屏幕像素，与 screenToRay 对偶 |
 | `rayAabbIntersects(ray, aabb)` | `=> RayAabbResult` | 射线与包围盒求交 |
@@ -97,7 +97,7 @@ if (r.onScreen && !r.behind) {
 ```
 
 ```ts
-import { pickVertexOnEntity, pickVertex } from '@forgeax/engine-picking';
+import { pickVertexOnEntity, pickVertex } from '@forgeax/engine-runtime/picking';
 
 // propagateTransforms must have run for this frame (D-9 precondition).
 propagateTransforms(world);
@@ -173,7 +173,7 @@ const vp = mat4.computeViewProj(mat4.create(), eye, target, up, fovY, aspect, ne
 **错误：** 复用 PickError；唯一抛出错误为 `camera-component-missing`。缺失、空或退化顶点作为可恢复的未命中返回 undefined 或空数组，不中断批量查询。
 
 ```ts
-import { pickVertexOnEntity, pickVertex, type VertexHit } from '@forgeax/engine-picking';
+import { pickVertexOnEntity, pickVertex, type VertexHit } from '@forgeax/engine-runtime/picking';
 
 const hit = pickVertexOnEntity(world, cameraEntity, sx, sy, w, h, entity);
 if (hit) {

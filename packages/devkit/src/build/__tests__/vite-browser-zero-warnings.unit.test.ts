@@ -30,6 +30,13 @@ describe('Vite browser client boundary & Rapier WASM URL hygiene', () => {
       browserConditions,
     );
     expect(portableProgram.pathname).toMatch(/\/shader-compiler\/dist\/program\.mjs$/);
+
+    const portableNaga = moduleResolve(
+      '@forgeax/engine-shader-compiler/naga',
+      runtimePkg,
+      browserConditions,
+    );
+    expect(portableNaga.pathname).toMatch(/\/shader-compiler\/dist\/naga\/index\.mjs$/);
   });
 
   it('produces zero missing rapier_wasm*_bg.wasm URL warnings when bundling Rapier payloads with Vite', async () => {

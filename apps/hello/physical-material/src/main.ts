@@ -1,11 +1,11 @@
-import { createBrowserPlatform } from '@forgeax/engine/platform-browser';
+import { createBrowserPlatform } from '@forgeax/engine/platform/browser';
 import { createApp } from '@forgeax/engine-app';
 import { configureRuntimeAssetCatalog, createRuntimeAssetImportTransport, runtimeBinding } from '@forgeax/apps-shared/asset-runtime-config';
 import { type EntityHandle, World } from '@forgeax/engine-ecs';
 import { createBoxGeometry, packInterleavedVertexAttributes } from '@forgeax/engine-geometry';
 import { Camera, DirectionalLight, MeshFilter, MeshRenderer, Materials, Skylight, perspective, type FrameReceipt, type RenderFeature, type RenderFrameInput } from '@forgeax/engine-render';
 import { Transform } from '@forgeax/engine-scene';
-import { Skin, skinningPlugin } from '@forgeax/engine-skinning';
+import { Skin, skinningPlugin } from '@forgeax/engine-geometry/skinning';
 import {
   createKernelCompatRenderer,
   EngineEnvironmentError,

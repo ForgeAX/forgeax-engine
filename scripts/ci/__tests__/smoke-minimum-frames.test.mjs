@@ -916,6 +916,116 @@ test('a cold owner budget does not lengthen a stalled GPU completion', async (t)
   await rejected;
 });
 
+test("a renderer's first frame finishes first-use driver work inside the owner budget", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { promise: completed, resolve } = Promise.withResolvers();
+  const receipt = { presentation: 'ready', frameId: 1, completed };
+  let settled = false;
+  const result = completeReadyFrame(() => receipt, { timeoutMs: 90_000 }).then((frame) => {
+    settled = true;
+    return frame;
+  });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(40_000);
+  await new Promise(setImmediate);
+  assert.equal(settled, false);
+  resolve({ ok: true });
+  assert.equal(await result, receipt);
+});
+
+test("a renderer's stalled first frame fails at the owner deadline", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  let failure;
+  const result = completeReadyFrame(
+    async () => ({ presentation: 'ready', frameId: 1, completed: new Promise(() => {}) }),
+    { timeoutMs: 90_000 },
+  ).catch((error) => {
+    failure = error;
+  });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(89_999);
+  await new Promise(setImmediate);
+  assert.equal(failure, undefined);
+  t.mock.timers.tick(1);
+  await result;
+  assert.match(
+    String(failure),
+    /Renderer scene presentation did not become ready.*gpu-completion.*"frameId":1/,
+  );
+});
+
+test('a later frame keeps the fifteen-second GPU fence', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const result = completeReadyFrame(
+    async () => ({ presentation: 'ready', frameId: 2, completed: new Promise(() => {}) }),
+    { timeoutMs: 90_000 },
+  );
+  const rejected = assert.rejects(
+    result,
+    /Renderer scene presentation did not become ready.*gpu-completion.*"frameId":2/,
+  );
+  await new Promise(setImmediate);
+  t.mock.timers.tick(15_000);
+  await rejected;
+  assert.equal(Date.now(), 15_000);
+});
+
+test("a renderer's pending first frame finishes first-use driver work inside the owner budget", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const { promise: completed, resolve } = Promise.withResolvers();
+  const ready = { presentation: 'ready', frameId: 2, completed: Promise.resolve({ ok: true }) };
+  let draws = 0;
+  let settled = false;
+  const result = completeReadyFrame(
+    () =>
+      ++draws === 1
+        ? {
+            presentation: 'pending',
+            frameId: 1,
+            presentationPendingReason: {
+              code: 'feature-pipeline-preparation',
+              pass: 'volumetric-fog',
+            },
+            preparationCompleted: Promise.resolve({ ok: true }),
+            completed,
+          }
+        : ready,
+    { timeoutMs: 90_000 },
+  ).then((frame) => {
+    settled = true;
+    return frame;
+  });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(40_000);
+  await new Promise(setImmediate);
+  assert.equal(settled, false);
+  resolve({ ok: true });
+  assert.equal(await result, ready);
+  assert.equal(draws, 2);
+});
+
+test('a later pending frame keeps the fifteen-second GPU fence', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
+  const result = completeReadyFrame(
+    async () => ({
+      presentation: 'pending',
+      frameId: 2,
+      presentationPendingReason: { code: 'feature-pipeline-preparation', pass: 'volumetric-fog' },
+      preparationCompleted: Promise.resolve({ ok: true }),
+      completed: new Promise(() => {}),
+    }),
+    { timeoutMs: 90_000 },
+  );
+  const rejected = assert.rejects(
+    result,
+    /Renderer scene presentation did not become ready.*gpu-completion.*"presentation":"pending","frameId":2/,
+  );
+  await new Promise(setImmediate);
+  t.mock.timers.tick(15_000);
+  await rejected;
+  assert.equal(Date.now(), 15_000);
+});
+
 test('physical completion consumers retain their own fifteen-second bound', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 });
   const result = completeReadyFrame(

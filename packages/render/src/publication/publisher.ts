@@ -1,4 +1,5 @@
 import type { AssetRegistry, MaterialRenderProjection } from '@forgeax/engine-assets-runtime';
+import { VIDEO_SOURCE_PROVIDER_KEY, videoSourceExtent } from '@forgeax/engine-assets-runtime';
 import {
   type AssetChange,
   AssetClosure,
@@ -8,9 +9,7 @@ import {
 } from '@forgeax/engine-assets-runtime/internal';
 import { type EntityHandle, Time, type World } from '@forgeax/engine-ecs';
 import { createWorldReplicaSource, type WorldReplicaDelta } from '@forgeax/engine-ecs/replica';
-import { VIDEO_SOURCE_PROVIDER_KEY, videoSourceExtent } from '@forgeax/engine-graphics-extras';
 import type { MaterialCookRasterContext } from '@forgeax/engine-pack/material-cook';
-import type { RhiCaps } from '@forgeax/engine-rhi';
 import { readPresentationWorldMatrix } from '@forgeax/engine-scene';
 import {
   collectPresentationTransformSpans,
@@ -24,6 +23,7 @@ import {
   ok,
   type Result,
 } from '@forgeax/engine-types';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { planarCaptureDemanded } from '../capture/planar-material';
 import {
   DEFAULT_LIGHT_FUNCTION_ATLAS_SETTINGS,
@@ -55,7 +55,10 @@ import type {
   RenderFeatureExtractContext,
   RenderFeatureSubmission,
 } from '../features/types';
-import type { SourceMaterialProgramDemand } from '../material-program-selection';
+import {
+  isMissingMaterialProgram,
+  type SourceMaterialProgramDemand,
+} from '../material-program-selection';
 import { MaterialResource, materialResource } from '../material-resource';
 import { materialSourceReferences } from '../material-source';
 import { extendedLightingSampledTextureCapacityAvailable } from '../prepare/extended-lighting/resources';
@@ -517,6 +520,7 @@ export function createRenderPublisher(
     { readonly handle: number; readonly revision: number; readonly value: Asset }
   >();
   const dependencies = new PublishedAssetConsumers();
+  const failedEntityMaterials = new Map<number, ReadonlySet<number>>();
   const pending = new Set<number>();
   const canvasPublication = new CanvasFramePublisher();
   const canvasConsumers = new Map<number, readonly CanvasTextureSource[]>();
@@ -644,6 +648,8 @@ export function createRenderPublisher(
     private readonly programs = new Map<string, RenderPublication['programs'][number]>();
     private readonly programMaterials = new Set<MaterialSnapshot>();
     private readonly nextDependencies = new Map<number, readonly number[]>();
+    private readonly nextFailedEntityMaterials = new Map<number, Set<number>>();
+    private extractedEntities: ReadonlySet<number> = new Set();
     private readonly nextAssetVersions = new Map<
       string,
       { readonly handle: number; readonly revision: number; readonly value: Asset }
@@ -823,6 +829,38 @@ export function createRenderPublisher(
       }
     }
 
+    private requeueInvalidatedFailedEntities(extracted: Set<number>): void {
+      if (failedEntityMaterials.size === 0) return;
+      if (this.invalidated.size === 0 && changedMaterialSources.size === 0) return;
+      for (const [failedEntity, handles] of failedEntityMaterials) {
+        if (this.removed.has(failedEntity) || !isRenderableMember(world, failedEntity)) continue;
+        if (!this.hasInvalidatedMaterialHandle(handles)) continue;
+        this.changed.add(failedEntity);
+        extracted.add(failedEntity);
+      }
+    }
+
+    private hasInvalidatedMaterialHandle(handles: ReadonlySet<number>): boolean {
+      for (const h of handles) {
+        if (this.invalidated.has(h) || changedMaterialSources.has(h)) return true;
+      }
+      return false;
+    }
+
+    private captureFailedMaterialSlots(
+      slots: ReturnType<typeof extractSource>['failedMaterialSlots'],
+    ): void {
+      if (slots === undefined) return;
+      for (const failedSlot of slots) {
+        let set = this.nextFailedEntityMaterials.get(failedSlot.entity);
+        if (set === undefined) {
+          set = new Set<number>();
+          this.nextFailedEntityMaterials.set(failedSlot.entity, set);
+        }
+        set.add(failedSlot.materialHandle);
+      }
+    }
+
     prepare(
       sampleTimeSeconds: number,
       temporalReset: boolean,
@@ -843,6 +881,8 @@ export function createRenderPublisher(
           'source',
         );
       for (const handle of changedMaterialSources) dependencies.collect(handle, extracted);
+      this.requeueInvalidatedFailedEntities(extracted);
+      this.extractedEntities = extracted;
       changedMaterialSources.clear();
       if (acceptedWaterMeshOwners.size !== 0)
         for (const handle of this.invalidated)
@@ -860,6 +900,7 @@ export function createRenderPublisher(
         ...(waterMeshViewFacts === undefined ? {} : { waterMeshViewFacts }),
         environmentGate,
       });
+      this.captureFailedMaterialSlots(frame.failedMaterialSlots);
       const waterRefresh = frame.waterMeshOwnerRefreshes?.find((refresh) => refresh.worldId === 0);
       const captureWaterOwnerRefresh = () => {
         if (waterRefresh !== undefined) {
@@ -923,6 +964,7 @@ export function createRenderPublisher(
         dispatch: _dispatch,
         visibilitySnapshot: _visibility,
         hiddenEntityReports: _hidden,
+        failedMaterialSlots: _failedMaterialSlots,
         ...extractedMetadata
       } = frame;
       const metadata = retainStatistics(extractedMetadata, acceptedMetadata);
@@ -1815,35 +1857,49 @@ export function createRenderPublisher(
       for (const [handle, value] of assetRows) {
         if (value.kind !== 'material' || value.domain === 'decal') continue;
         const material = runtimeAssets(world.assets).resolveAsset(handle).unwrap();
-        const projection = receivingMaterialProjections.project(
-          material.kind === 'material'
-            ? assets.getMaterialProjectionForPayload(material)
-            : undefined,
-          capabilities === undefined
-            ? undefined
-            : renderMaterialContext(capabilities, limits).materialContext,
-        );
+        let rawProjection: ReturnType<AssetRegistry['getMaterialProjectionForPayload']>;
+        let missingProjection = false;
+        if (material.kind === 'material') {
+          try {
+            rawProjection = assets.getMaterialProjectionForPayload(material);
+          } catch (error) {
+            if (!isMissingMaterialProgram(error)) throw error;
+            missingProjection = true;
+          }
+        }
+        const projection = missingProjection
+          ? undefined
+          : receivingMaterialProjections.project(
+              rawProjection,
+              capabilities === undefined
+                ? undefined
+                : renderMaterialContext(capabilities, limits).materialContext,
+            );
         materialProjections.set(handle, projection);
         if (projection !== undefined) {
           for (const pass of projection.passes)
             for (const program of pass.programs) this.publishProgram(program.specializationKey);
-        } else if (value.domain !== 'light-function') {
-          this.publishPrograms([
-            resolveMaterialSnapshot(
-              handle,
-              worldRenderResources(world),
-              assets,
-              undefined,
-              undefined,
-              capabilities === undefined
-                ? undefined
-                : renderMaterialContext(capabilities, limits).materialContext,
-              undefined,
-              false,
-              'mesh',
-              materialProgramDemand,
-            ),
-          ]);
+        } else if (!missingProjection && value.domain !== 'light-function') {
+          try {
+            this.publishPrograms([
+              resolveMaterialSnapshot(
+                handle,
+                worldRenderResources(world),
+                assets,
+                undefined,
+                undefined,
+                capabilities === undefined
+                  ? undefined
+                  : renderMaterialContext(capabilities, limits).materialContext,
+                undefined,
+                false,
+                'mesh',
+                materialProgramDemand,
+              ),
+            ]);
+          } catch (error) {
+            if (!isMissingMaterialProgram(error)) throw error;
+          }
         }
       }
       return materialProjections;
@@ -1958,8 +2014,18 @@ export function createRenderPublisher(
         members.add(entity);
         dependencies.set(entity, handles);
       }
+      for (const entity of this.extractedEntities) {
+        failedEntityMaterials.delete(entity);
+        pending.delete(entity);
+      }
+      for (const entity of this.removed) {
+        failedEntityMaterials.delete(entity);
+        pending.delete(entity);
+      }
+      for (const [entity, handles] of this.nextFailedEntityMaterials) {
+        if (!this.removed.has(entity)) failedEntityMaterials.set(entity, handles);
+      }
       for (const entity of this.matrixRows.keys()) pending.delete(entity);
-      for (const entity of this.removed) pending.delete(entity);
     }
 
     private acceptanceFailure(cause: unknown): AggregateError {
@@ -2275,6 +2341,7 @@ export function createRenderPublisher(
       releaseTransforms();
       members.clear();
       dependencies.clear();
+      failedEntityMaterials.clear();
       assetObserver.dispose();
       assetClosure.clear();
       replicaAssets.clear();

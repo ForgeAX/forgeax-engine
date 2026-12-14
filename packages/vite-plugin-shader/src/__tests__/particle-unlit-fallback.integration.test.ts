@@ -22,8 +22,8 @@ describe('unlit particle fallback shader', () => {
       ...engineImports,
       'forgeax_material::standard_surface': read('../../../shader/src/standard-surface.wgsl'),
     };
-    const source = read(`../../../vfx-render/src/shaders/${name}-unlit.wgsl`);
-    const lit = read(`../../../vfx-render/src/shaders/${name}.wgsl`);
+    const source = read(`../../../vfx/src/shaders/${name}-unlit.wgsl`);
+    const lit = read(`../../../vfx/src/shaders/${name}.wgsl`);
     for (const atmosphere of [false, true]) {
       const defines = {
         STORAGE_BUFFER_AVAILABLE: true,

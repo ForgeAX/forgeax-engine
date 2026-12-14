@@ -160,6 +160,7 @@ readiness 属于 Host。before-consume 在 load 前注册全部 importer/cooker�
 | 序列化/cook output kind | 已注册 AssetOutputProducerRegistry producer |
 | 重建 | Vite/CLI producer lifecycle |
 | runtime load | 已有 Catalog+assets.load，content 用 assets.read(handle) |
+已加载的 SceneAsset 即预制体：`assets.instantiate(scene, world)` 生成一个实例并返回其根，`world.set(root, Transform, ...)` 放置它，`worldDespawnScene(world, root)` 回收它（[Scene README](../../packages/scene/README.md#spawning-authored-prefabs-during-play)）。
 | 启动后 admit/generate | App runtimePacks/Import RuntimePackProducer，见 [runtime contract](../../packages/import/README.md#runtime-pack-production-and-durable-content) |
 | 准备 JS/TS | preparePackProgram 解析封存 JS，不执行/转换；devkit/plugin-build prepareRuntimePackProgram 转 TS 保留 source |
 | 保留继承 | resolvePackParameterInheritance 后 prepareRuntimePackAnchor，effective values 转 default，instance 同 anchor+稀疏值 |

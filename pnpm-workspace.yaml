@@ -12,8 +12,10 @@ packages:
   - "apps/learn-render/*/*/*"
   - "tools/view"
   - "tools/forgeax-mcp"
+  - "tools/ui-bench"
   - "tools/view/packages/*"
   - "templates/empty"
+  - "templates/game-2d"
   - "templates/game-3d"
 
 allowBuilds:

@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 const appRoot = resolve(import.meta.dirname, '..');
 const repoRoot = resolve(appRoot, '../..');
 const appRustRoot = resolve(appRoot, 'src-tauri');
-const nativeRoot = resolve(repoRoot, 'packages/rhi-wgpu-native');
+const nativeRoot = resolve(repoRoot, 'packages/render-kernel/rust/crates/wgpu-ray-query');
 
 function filesUnder(root) {
   const files = [];
@@ -40,7 +40,7 @@ if (reportedVersion !== version || appSchema.properties.wgpuVersion.const !== ve
   throw new Error('native report version differs from the pinned wgpu source');
 
 const required = [
-  ['Cargo.toml', 'path = "../../third_party/wgpu/wgpu"'],
+  ['Cargo.toml', 'path = "../../../../../third_party/wgpu/wgpu"'],
   ['Cargo.toml', 'target_os = "macos"'],
   ['Cargo.toml', 'features = ["metal"]'],
   ['Cargo.toml', 'target_os = "windows"'],

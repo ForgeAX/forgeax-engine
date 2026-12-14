@@ -11,13 +11,8 @@
 
 /// <reference types="@webgpu/types" />
 
-import type {
-  BlasDescriptor,
-  RenderPassColorAttachment,
-  RenderPassDepthStencilAttachment,
-  TlasDescriptor,
-} from '@forgeax/engine-rhi';
 import type { recordReplayCapabilities } from './capabilities';
+import type { BlasDescriptor, TlasDescriptor } from './ray-query';
 
 /**
  * Unique identifier for a recorded RHI handle within a tape.
@@ -54,7 +49,7 @@ export interface RhiCapsRecorded extends ReturnType<typeof recordReplayCapabilit
 // RhiCallEvent — closed union (compound RHI operations use existing events)
 // ============================================================================
 
-// -- RhiDevice create* calls (each creates a resource, producing a HandleId) --
+// -- GPUDevice create* calls (each creates a resource, producing a HandleId) --
 
 export interface RhiCallEventCreateBuffer {
   readonly kind: 'createBuffer';
@@ -183,9 +178,9 @@ export interface RhiCallEventBeginRenderPass {
     readonly label?: string | undefined;
     /** Opaque attachments live only in the parallel HandleId fields. */
     readonly colorAttachments: Iterable<
-      Omit<RenderPassColorAttachment, 'view' | 'resolveTarget'> | null | undefined
+      Omit<GPURenderPassColorAttachment, 'view' | 'resolveTarget'> | null | undefined
     >;
-    readonly depthStencilAttachment?: Omit<RenderPassDepthStencilAttachment, 'view'> | undefined;
+    readonly depthStencilAttachment?: Omit<GPURenderPassDepthStencilAttachment, 'view'> | undefined;
     /** The opaque query set is represented by the parallel handle id below. */
     readonly timestampWrites?: Omit<GPURenderPassTimestampWrites, 'querySet'> | undefined;
     readonly maxDrawCount?: number | undefined;

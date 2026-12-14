@@ -185,30 +185,22 @@ export class DirectCompatibilityLedger {
   }
 }
 
-const UNSUPPORTED_MAT_MAPS = [
-  'displacementMap',
-  'gradientMap',
-  'specularColorMap',
-  'clearcoatNormalMap',
-  'sheenColorMap',
-  'transmissionMap',
-  'thicknessMap',
-  'iridescenceMap',
-  'anisotropyMap',
-] as const;
+const UNSUPPORTED_MAT_MAPS: readonly string[] = [] as const;
 
-const UNSUPPORTED_MAT_SCALARS = ['iridescence'] as const;
+const UNSUPPORTED_MAT_SCALARS = ['dispersion'] as const;
 
-const UNHANDLED_NODE_SLOTS = [
-  'vertexNode',
-  'backdropNode',
-  'backdropAlphaNode',
-  'envNode',
-  'receivedShadowNode',
-  'sheenNode',
-  'iridescenceNode',
-  'transmissionNode',
-] as const;
+const UNHANDLED_NODE_SLOTS = ['geometryNode'] as const;
+
+export function isWgslShaderMaterial(rec: Readonly<Record<string, unknown>>): boolean {
+  if (rec.isShaderMaterial !== true && rec.isRawShaderMaterial !== true) return false;
+  const userData = rec.userData as Readonly<Record<string, unknown>> | null | undefined;
+  if (userData != null && typeof userData === 'object' && userData.forgeaxWgsl != null) {
+    return true;
+  }
+  const vs = typeof rec.vertexShader === 'string' ? rec.vertexShader : '';
+  const fs = typeof rec.fragmentShader === 'string' ? rec.fragmentShader : '';
+  return /@fragment\b/.test(fs) || /@vertex\b/.test(vs);
+}
 
 function auditMaterialMapsAndScalars(
   rec: Record<string, unknown>,
@@ -265,7 +257,10 @@ export function auditDirectMaterialCold(material: object, ledger: DirectCompatib
       owner,
     });
   }
-  if (rec.isShaderMaterial === true || rec.isRawShaderMaterial === true) {
+  if (
+    (rec.isShaderMaterial === true || rec.isRawShaderMaterial === true) &&
+    !isWgslShaderMaterial(rec)
+  ) {
     ledger.record({
       severity: 'dropped',
       subsystem: 'glsl',

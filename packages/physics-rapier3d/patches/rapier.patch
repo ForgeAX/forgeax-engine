@@ -3758,7 +3758,7 @@ index 68e496f..1c4f625 100644
  
                  if !intersect_before
 diff --git a/src/dynamics/ccd/sweeps.rs b/src/dynamics/ccd/sweeps.rs
-index 3f576af..9c29145 100644
+index 3f576af..13b2a20 100644
 --- a/src/dynamics/ccd/sweeps.rs
 +++ b/src/dynamics/ccd/sweeps.rs
 @@ -101,7 +101,6 @@ pub(crate) fn shape_never_ccd_swept(shape: &dyn Shape) -> bool {
@@ -3943,6 +3943,50 @@ index 3f576af..9c29145 100644
                      handle_candidate(ch2, co2);
                  }
              }
+@@ -684,7 +696,7 @@ pub(super) fn map_bodies_parallel<T: Send>(
+     // Below a few dozen bodies the rayon fan-out (pool wake + join) costs more
+     // than the sweeps themselves.
+     let map_with = |hooks: &(dyn PhysicsHooks + Sync)| {
+-        if handles.len() >= 64 {
++        if handles.len() >= 64 && crate::utils::in_parallel_pool() {
+             use rayon::prelude::*;
+             return handles.par_iter().map(|h| f(*h, hooks)).collect();
+         }
+diff --git a/src/dynamics/integration_parameters.rs b/src/dynamics/integration_parameters.rs
+index 8aa20eb..cec44a3 100644
+--- a/src/dynamics/integration_parameters.rs
++++ b/src/dynamics/integration_parameters.rs
+@@ -325,6 +325,10 @@ pub struct IntegrationParameters {
+     /// of each substep instead of restarting from zero (default: `false`). This
+     /// noticeably improves convergence of stiff joint assemblies. Multibody joints are unaffected.
+     pub warmstart_joints: bool,
++    /// Runtime switch enabling 4-lane/8-lane SIMD joint constraint batching (`true` by default;
++    /// set to `false` under `simdMode = "scalar"` to force 1-lane scalar joint builders).
++    #[cfg_attr(feature = "serde-serialize", serde(default = "default_true_simd_constraints"))]
++    pub simd_constraints: bool,
+     /// The type of friction constraints used in the simulation.
+     #[cfg(feature = "dim3")]
+     pub friction_model: FrictionModel,
+@@ -403,6 +407,11 @@ impl IntegrationParameters {
+     }
+ }
+ 
++#[cfg(feature = "serde-serialize")]
++fn default_true_simd_constraints() -> bool {
++    true
++}
++
+ impl Default for IntegrationParameters {
+     fn default() -> Self {
+         Self {
+@@ -427,6 +436,7 @@ impl Default for IntegrationParameters {
+             normalized_contact_recycle_distance: 0.05,
+             friction_in_bias_pass: false,
+             warmstart_joints: false,
++            simd_constraints: true,
+             length_unit: 1.0,
+             #[cfg(feature = "alloc")]
+             soft_bodies: Default::default(),
 diff --git a/src/dynamics/island_manager/manager.rs b/src/dynamics/island_manager/manager.rs
 index c80e1b4..6170580 100644
 --- a/src/dynamics/island_manager/manager.rs
@@ -4401,7 +4445,7 @@ index 2a0f5e0..fcf55c2 100644
      collider.set_position(Pose::IDENTITY);
      collider.set_enabled(true);
 diff --git a/src/dynamics/soft_body/soft_body_set/soft_body_set_step_sync.rs b/src/dynamics/soft_body/soft_body_set/soft_body_set_step_sync.rs
-index a748de9..d6c7789 100644
+index a748de9..b555c08 100644
 --- a/src/dynamics/soft_body/soft_body_set/soft_body_set_step_sync.rs
 +++ b/src/dynamics/soft_body/soft_body_set/soft_body_set_step_sync.rs
 @@ -173,7 +173,9 @@ impl SoftBodySet {
@@ -4415,6 +4459,88 @@ index a748de9..d6c7789 100644
                          Some(shape) => co.replace_deformed_shape(shape),
                          None => co.set_enabled(false),
                      }
+@@ -236,16 +238,18 @@ impl SoftBodySet {
+         let sync = |(sb, inactive): &mut (&mut SoftBody, bool)| {
+             sync_soft_body(sb, *inactive, params, last_pass_dt)
+         };
+-        #[cfg(feature = "parallel")]
+-        {
+-            use rayon::prelude::*;
+-            soft_bodies
+-                .par_iter_mut()
+-                .map(sync)
+-                .collect_into_vec(&mut outcomes);
++        if crate::utils::in_parallel_pool() {
++            #[cfg(feature = "parallel")]
++            {
++                use rayon::prelude::*;
++                soft_bodies
++                    .par_iter_mut()
++                    .map(sync)
++                    .collect_into_vec(&mut outcomes);
++            }
++        } else {
++            outcomes.extend(soft_bodies.iter_mut().map(sync));
+         }
+-        #[cfg(not(feature = "parallel"))]
+-        outcomes.extend(soft_bodies.iter_mut().map(sync));
+ 
+         for (((sb, _), outcome), handle) in soft_bodies.iter_mut().zip(outcomes).zip(handles) {
+             let Some(margin) = outcome.margin else {
+@@ -470,17 +474,20 @@ impl SoftBodySet {
+     /// Refreshes every mesh's vertex cache from the particles, before a narrow-phase update
+     /// (see `SoftCollisionMesh::cached_vertex`); in parallel under the `parallel` feature.
+     pub(crate) fn refresh_vertex_caches(&mut self) {
+-        #[cfg(feature = "parallel")]
+-        {
+-            use rayon::prelude::*;
+-            let mut bodies: Vec<&mut SoftBody> = self.bodies.iter_mut().map(|(_, sb)| sb).collect();
+-            bodies
+-                .par_iter_mut()
+-                .for_each(|sb| sb.refresh_vertex_caches());
+-        }
+-        #[cfg(not(feature = "parallel"))]
+-        for (_, sb) in self.bodies.iter_mut() {
+-            sb.refresh_vertex_caches();
++        if crate::utils::in_parallel_pool() {
++            #[cfg(feature = "parallel")]
++            {
++                use rayon::prelude::*;
++                let mut bodies: Vec<&mut SoftBody> =
++                    self.bodies.iter_mut().map(|(_, sb)| sb).collect();
++                bodies
++                    .par_iter_mut()
++                    .for_each(|sb| sb.refresh_vertex_caches());
++            }
++        } else {
++            for (_, sb) in self.bodies.iter_mut() {
++                sb.refresh_vertex_caches();
++            }
+         }
+     }
+ 
+diff --git a/src/dynamics/soft_body/soft_body_settings.rs b/src/dynamics/soft_body/soft_body_settings.rs
+index b394efa..65efb50 100644
+--- a/src/dynamics/soft_body/soft_body_settings.rs
++++ b/src/dynamics/soft_body/soft_body_settings.rs
+@@ -28,6 +28,9 @@ pub struct SoftBodiesSettings {
+     /// contact softness natural frequencies for the soft-body contacts (default: `4.0`); they run
+     /// stiffer because a contact's effective mass is a few particles' worth, not the whole body's.
+     pub contact_stiffening: Real,
++    /// Solve distance and dihedral constraints four at a time with 128-bit SIMD on single-worker
++    /// islands (default: `true`; set `false` to force the one-by-one scalar path).
++    pub simd_quads: bool,
+     /// Tuning of the FEM soft-body solver (see
+     /// [`SoftBodySolver::Fem`](crate::dynamics::SoftBodySolver::Fem)); only read by the soft
+     /// bodies that select it.
+@@ -42,6 +45,7 @@ impl Default for SoftBodiesSettings {
+             resweep_strain: 0.75,
+             max_extra_substeps: 4,
+             contact_stiffening: 4.0,
++            simd_quads: true,
+             #[cfg(feature = "fem")]
+             fem: SoftFemParameters::default(),
+         }
 diff --git a/src/dynamics/solver/contact_constraint/contact_with_coulomb_friction.rs b/src/dynamics/solver/contact_constraint/contact_with_coulomb_friction.rs
 index 322d1b7..590bc1c 100644
 --- a/src/dynamics/solver/contact_constraint/contact_with_coulomb_friction.rs
@@ -4543,14 +4669,14 @@ index a14ec28..a8e925f 100644
  #[cfg(feature = "fem")]
  pub(crate) mod soft_fem;
 diff --git a/src/dynamics/solver/soft_constraint/soft_constraints_set/mod.rs b/src/dynamics/solver/soft_constraint/soft_constraints_set/mod.rs
-index c05c663..c3bd9d9 100644
+index c05c663..1fa32eb 100644
 --- a/src/dynamics/solver/soft_constraint/soft_constraints_set/mod.rs
 +++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/mod.rs
 @@ -4,6 +4,8 @@
  
  mod soft_constraint_plasticity;
  mod soft_constraint_prepare;
-+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +mod soft_constraint_quads;
  mod soft_constraint_rigid_coupling;
  mod soft_constraint_solve;
@@ -4559,24 +4685,262 @@ index c05c663..c3bd9d9 100644
  };
  
  pub(crate) use self::soft_constraint_plasticity::*;
-+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +pub(crate) use self::soft_constraint_quads::*;
  #[cfg(feature = "fem")]
  pub(crate) use self::soft_constraint_prepare::soft_fem_amplification_cap;
  pub(crate) use self::soft_constraint_rigid_coupling::*;
 diff --git a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_quads.rs b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_quads.rs
 new file mode 100644
-index 0000000..59f343c
+index 0000000..0997636
 --- /dev/null
 +++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_quads.rs
-@@ -0,0 +1,538 @@
-+//! Distance and dihedral constraints of one color solved four at a time (SIMD WebAssembly, one
-+//! worker). Same arithmetic, in the same order, as `SoftScalarConstraint`, so the result is
-+//! bit-identical to the one-by-one path. The scalar array stays the record that assembly fills
-+//! and write-back reads: impulses and last values are copied back once before the write-back.
+@@ -0,0 +1,767 @@
++//! Distance and dihedral constraints of one color solved four at a time (128-bit SIMD across
++//! WebAssembly `simd128`, AArch64 NEON, and x86_64 SSE2, one worker). Same arithmetic, in the same
++//! order, as `SoftScalarConstraint`, so the result is bit-identical to the one-by-one path. The
++//! scalar array stays the record that assembly fills and write-back reads: impulses and last
++//! values are copied back once before the write-back.
 +
-+use core::arch::wasm32::*;
 +use core::ops::Range;
++
++#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++mod simd4 {
++    pub use core::arch::wasm32::{
++        f32x4, f32x4_abs, f32x4_add, f32x4_div, f32x4_eq, f32x4_gt, f32x4_lt, f32x4_mul,
++        f32x4_neg, f32x4_pmax, f32x4_pmin, f32x4_splat, f32x4_sqrt, f32x4_sub, i32x4_bitmask,
++        i32x4_shuffle, v128, v128_and, v128_bitselect, v128_load, v128_or, v128_store,
++    };
++
++    #[inline(always)]
++    pub fn transpose4(r0: v128, r1: v128, r2: v128, r3: v128) -> (v128, v128, v128, v128) {
++        let t0 = i32x4_shuffle::<0, 4, 1, 5>(r0, r1);
++        let t1 = i32x4_shuffle::<2, 6, 3, 7>(r0, r1);
++        let t2 = i32x4_shuffle::<0, 4, 1, 5>(r2, r3);
++        let t3 = i32x4_shuffle::<2, 6, 3, 7>(r2, r3);
++        (
++            i32x4_shuffle::<0, 1, 4, 5>(t0, t2),
++            i32x4_shuffle::<2, 3, 6, 7>(t0, t2),
++            i32x4_shuffle::<0, 1, 4, 5>(t1, t3),
++            i32x4_shuffle::<2, 3, 6, 7>(t1, t3),
++        )
++    }
++}
++
++#[cfg(target_arch = "aarch64")]
++mod simd4 {
++    use core::arch::aarch64::*;
++
++    #[allow(non_camel_case_types)]
++    pub type v128 = float32x4_t;
++
++    #[inline(always)]
++    pub fn f32x4(a: f32, b: f32, c: f32, d: f32) -> v128 {
++        let arr = [a, b, c, d];
++        unsafe { vld1q_f32(arr.as_ptr()) }
++    }
++    #[inline(always)]
++    pub fn f32x4_splat(x: f32) -> v128 {
++        unsafe { vdupq_n_f32(x) }
++    }
++    #[inline(always)]
++    pub unsafe fn v128_load(p: *const v128) -> v128 {
++        unsafe { vld1q_f32(p as *const f32) }
++    }
++    #[inline(always)]
++    pub unsafe fn v128_store(p: *mut v128, v: v128) {
++        unsafe { vst1q_f32(p as *mut f32, v) }
++    }
++    #[inline(always)]
++    pub fn f32x4_add(a: v128, b: v128) -> v128 {
++        unsafe { vaddq_f32(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_sub(a: v128, b: v128) -> v128 {
++        unsafe { vsubq_f32(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_mul(a: v128, b: v128) -> v128 {
++        unsafe { vmulq_f32(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_div(a: v128, b: v128) -> v128 {
++        unsafe { vdivq_f32(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_sqrt(a: v128) -> v128 {
++        unsafe { vsqrtq_f32(a) }
++    }
++    #[inline(always)]
++    pub fn f32x4_neg(a: v128) -> v128 {
++        unsafe { vnegq_f32(a) }
++    }
++    #[inline(always)]
++    pub fn f32x4_abs(a: v128) -> v128 {
++        unsafe { vabsq_f32(a) }
++    }
++    #[inline(always)]
++    pub fn f32x4_pmin(a: v128, b: v128) -> v128 {
++        unsafe { vbslq_f32(vcltq_f32(b, a), b, a) }
++    }
++    #[inline(always)]
++    pub fn f32x4_pmax(a: v128, b: v128) -> v128 {
++        unsafe { vbslq_f32(vcltq_f32(a, b), b, a) }
++    }
++    #[inline(always)]
++    pub fn f32x4_lt(a: v128, b: v128) -> v128 {
++        unsafe { vreinterpretq_f32_u32(vcltq_f32(a, b)) }
++    }
++    #[inline(always)]
++    pub fn f32x4_gt(a: v128, b: v128) -> v128 {
++        unsafe { vreinterpretq_f32_u32(vcgtq_f32(a, b)) }
++    }
++    #[inline(always)]
++    pub fn f32x4_eq(a: v128, b: v128) -> v128 {
++        unsafe { vreinterpretq_f32_u32(vceqq_f32(a, b)) }
++    }
++    #[inline(always)]
++    pub fn v128_or(a: v128, b: v128) -> v128 {
++        unsafe { vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(a), vreinterpretq_u32_f32(b))) }
++    }
++    #[inline(always)]
++    pub fn v128_and(a: v128, b: v128) -> v128 {
++        unsafe { vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a), vreinterpretq_u32_f32(b))) }
++    }
++    #[inline(always)]
++    pub fn v128_bitselect(a: v128, b: v128, m: v128) -> v128 {
++        unsafe { vbslq_f32(vreinterpretq_u32_f32(m), a, b) }
++    }
++    #[inline(always)]
++    pub fn i32x4_bitmask(a: v128) -> u8 {
++        const WEIGHTS: [u32; 4] = [1, 2, 4, 8];
++        unsafe {
++            let shifted = vshrq_n_u32::<31>(vreinterpretq_u32_f32(a));
++            vaddvq_u32(vmulq_u32(shifted, vld1q_u32(WEIGHTS.as_ptr()))) as u8
++        }
++    }
++    #[inline(always)]
++    pub fn transpose4(r0: v128, r1: v128, r2: v128, r3: v128) -> (v128, v128, v128, v128) {
++        unsafe {
++            let t0 = vzip1q_f32(r0, r1);
++            let t1 = vzip2q_f32(r0, r1);
++            let t2 = vzip1q_f32(r2, r3);
++            let t3 = vzip2q_f32(r2, r3);
++            (
++                vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))),
++                vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t0), vreinterpretq_f64_f32(t2))),
++                vreinterpretq_f32_f64(vzip1q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))),
++                vreinterpretq_f32_f64(vzip2q_f64(vreinterpretq_f64_f32(t1), vreinterpretq_f64_f32(t3))),
++            )
++        }
++    }
++}
++
++#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
++mod simd4 {
++    use core::arch::x86_64::*;
++
++    #[allow(non_camel_case_types)]
++    pub type v128 = __m128;
++
++    #[inline(always)]
++    pub fn f32x4(a: f32, b: f32, c: f32, d: f32) -> v128 {
++        unsafe { _mm_setr_ps(a, b, c, d) }
++    }
++    #[inline(always)]
++    pub fn f32x4_splat(x: f32) -> v128 {
++        unsafe { _mm_set1_ps(x) }
++    }
++    #[inline(always)]
++    pub unsafe fn v128_load(p: *const v128) -> v128 {
++        unsafe { _mm_loadu_ps(p as *const f32) }
++    }
++    #[inline(always)]
++    pub unsafe fn v128_store(p: *mut v128, v: v128) {
++        unsafe { _mm_storeu_ps(p as *mut f32, v) }
++    }
++    #[inline(always)]
++    pub fn f32x4_add(a: v128, b: v128) -> v128 {
++        unsafe { _mm_add_ps(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_sub(a: v128, b: v128) -> v128 {
++        unsafe { _mm_sub_ps(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_mul(a: v128, b: v128) -> v128 {
++        unsafe { _mm_mul_ps(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_div(a: v128, b: v128) -> v128 {
++        unsafe { _mm_div_ps(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_sqrt(a: v128) -> v128 {
++        unsafe { _mm_sqrt_ps(a) }
++    }
++    #[inline(always)]
++    pub fn f32x4_neg(a: v128) -> v128 {
++        unsafe { _mm_xor_ps(a, _mm_set1_ps(-0.0)) }
++    }
++    #[inline(always)]
++    pub fn f32x4_abs(a: v128) -> v128 {
++        unsafe { _mm_andnot_ps(_mm_set1_ps(-0.0), a) }
++    }
++    #[inline(always)]
++    pub fn f32x4_pmin(a: v128, b: v128) -> v128 {
++        unsafe { _mm_min_ps(b, a) }
++    }
++    #[inline(always)]
++    pub fn f32x4_pmax(a: v128, b: v128) -> v128 {
++        unsafe { _mm_max_ps(b, a) }
++    }
++    #[inline(always)]
++    pub fn f32x4_lt(a: v128, b: v128) -> v128 {
++        unsafe { _mm_cmplt_ps(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_gt(a: v128, b: v128) -> v128 {
++        unsafe { _mm_cmpgt_ps(a, b) }
++    }
++    #[inline(always)]
++    pub fn f32x4_eq(a: v128, b: v128) -> v128 {
++        unsafe { _mm_cmpeq_ps(a, b) }
++    }
++    #[inline(always)]
++    pub fn v128_or(a: v128, b: v128) -> v128 {
++        unsafe { _mm_or_ps(a, b) }
++    }
++    #[inline(always)]
++    pub fn v128_and(a: v128, b: v128) -> v128 {
++        unsafe { _mm_and_ps(a, b) }
++    }
++    #[inline(always)]
++    pub fn v128_bitselect(a: v128, b: v128, m: v128) -> v128 {
++        unsafe { _mm_or_ps(_mm_and_ps(m, a), _mm_andnot_ps(m, b)) }
++    }
++    #[inline(always)]
++    pub fn i32x4_bitmask(a: v128) -> u8 {
++        unsafe { _mm_movemask_ps(a) as u8 }
++    }
++    #[inline(always)]
++    pub fn transpose4(r0: v128, r1: v128, r2: v128, r3: v128) -> (v128, v128, v128, v128) {
++        unsafe {
++            let t0 = _mm_unpacklo_ps(r0, r1);
++            let t1 = _mm_unpackhi_ps(r0, r1);
++            let t2 = _mm_unpacklo_ps(r2, r3);
++            let t3 = _mm_unpackhi_ps(r2, r3);
++            (
++                _mm_movelh_ps(t0, t2),
++                _mm_movehl_ps(t2, t0),
++                _mm_movelh_ps(t1, t3),
++                _mm_movehl_ps(t3, t1),
++            )
++        }
++    }
++}
++
++use self::simd4::*;
 +
 +use super::super::soft_element_constraint::{DIHEDRAL_ACOS, SoftScalarConstraint, SoftScalarConstraintKind};
 +use super::*;
@@ -4643,16 +5007,7 @@ index 0000000..59f343c
 +
 +#[inline(always)]
 +fn transpose(r0: v128, r1: v128, r2: v128, r3: v128) -> (v128, v128, v128, v128) {
-+    let t0 = i32x4_shuffle::<0, 4, 1, 5>(r0, r1);
-+    let t1 = i32x4_shuffle::<2, 6, 3, 7>(r0, r1);
-+    let t2 = i32x4_shuffle::<0, 4, 1, 5>(r2, r3);
-+    let t3 = i32x4_shuffle::<2, 6, 3, 7>(r2, r3);
-+    (
-+        i32x4_shuffle::<0, 1, 4, 5>(t0, t2),
-+        i32x4_shuffle::<2, 3, 6, 7>(t0, t2),
-+        i32x4_shuffle::<0, 1, 4, 5>(t1, t3),
-+        i32x4_shuffle::<2, 3, 6, 7>(t1, t3),
-+    )
++    transpose4(r0, r1, r2, r3)
 +}
 +
 +/// Four constraints of one kind and one color, all of their particles holding a solver slot.
@@ -5109,16 +5464,16 @@ index 0000000..59f343c
 +    }
 +}
 diff --git a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_solve.rs b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_solve.rs
-index a01ba9d..23da4aa 100644
+index a01ba9d..886191d 100644
 --- a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_solve.rs
 +++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraint_solve.rs
 @@ -338,6 +338,9 @@ impl SoftConstraintsSet {
              };
              for i in constraints {
                  if self.strained[i] {
-+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +                    self.resweep_scalar(i, bodies);
-+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++                    #[cfg(not(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2")))))]
                      self.scalar_constraints[i].solve(bodies);
                  }
              }
@@ -5156,7 +5511,7 @@ index c3730e3..e402a2c 100644
                              awake.plastic_flow.store(true, Ordering::Relaxed);
                          }
 diff --git a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraints_set.rs b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraints_set.rs
-index d3b5681..7e25598 100644
+index d3b5681..b4e2b99 100644
 --- a/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraints_set.rs
 +++ b/src/dynamics/solver/soft_constraint/soft_constraints_set/soft_constraints_set.rs
 @@ -163,6 +163,19 @@ pub(crate) struct SoftConstraintsSet {
@@ -5166,19 +5521,45 @@ index d3b5681..7e25598 100644
 +    /// The distance and dihedral constraints of each color grouped by four (SIMD WebAssembly only;
 +    /// see `soft_constraint_quads`), the constraints left to the one-by-one path, each scalar
 +    /// constraint's quad lane (`u32::MAX`: none) and the per-color ranges.
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    pub quads: Vec<SoftScalarQuad>,
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    pub quad_rest: Vec<u32>,
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    pub quad_of: Vec<u32>,
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    pub quad_ranges: Vec<SoftQuadRange>,
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    pub quad_layout: SoftQuadLayout,
      pub shape_constraints: Vec<SoftShapeConstraint>,
      pub volume_constraints: Vec<SoftVolumeConstraint>,
      pub volume_grads: Vec<Vector>,
+diff --git a/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly.rs b/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly.rs
+index dd13647..cc6d0b5 100644
+--- a/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly.rs
++++ b/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly.rs
+@@ -72,13 +72,15 @@ impl SoftConstraintsSet {
+             out.clear();
+             this.assemble_body_contacts(ai, &ctx, out);
+         };
+-        #[cfg(feature = "parallel")]
+-        {
+-            use rayon::prelude::*;
+-            per_body.par_iter_mut().enumerate().for_each(assemble_body);
++        if crate::utils::in_parallel_pool() {
++            #[cfg(feature = "parallel")]
++            {
++                use rayon::prelude::*;
++                per_body.par_iter_mut().enumerate().for_each(assemble_body);
++            }
++        } else {
++            per_body.iter_mut().enumerate().for_each(assemble_body);
+         }
+-        #[cfg(not(feature = "parallel"))]
+-        per_body.iter_mut().enumerate().for_each(assemble_body);
+ 
+         for (ai, body) in per_body.iter().enumerate() {
+             // A frozen body has no particle to substep for; its request would only land on a
 diff --git a/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly_body_contacts.rs b/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly_body_contacts.rs
 index 55d0c4a..456a888 100644
 --- a/src/dynamics/solver/soft_constraint/soft_contact_assembly/soft_contact_assembly_body_contacts.rs
@@ -5293,14 +5674,14 @@ index 488544b..2d8859f 100644
          peak_impulse: 0.0,
          impulse_bounds: [-Real::MAX, Real::MAX],
 diff --git a/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs b/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs
-index 5b7896d..17cfacf 100644
+index 5b7896d..be1e347 100644
 --- a/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs
 +++ b/src/dynamics/solver/soft_constraint/soft_element_constraint_assembly.rs
 @@ -11,6 +11,8 @@ use core::ops::Range;
  use core::sync::atomic::AtomicBool;
  
  use super::soft_constraints_set::AwakeCluster;
-+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++#[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +use super::soft_constraints_set::{SoftQuadLane, SoftScalarQuad};
  use super::soft_constraints_set::{
      AwakeSoftBody, SoftColorRange, SoftConstraintsSet, SoftGroupLayout, SoftShapeConstraint,
@@ -5311,12 +5692,12 @@ index 5b7896d..17cfacf 100644
      shape_constraints: *mut SoftShapeConstraint,
 +    /// The quads kept from the previous step and each scalar constraint's lane in them; null when
 +    /// every constraint is assembled afresh.
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    quads: *mut SoftScalarQuad,
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    quad_of: *const u32,
 +    /// Set when a kept lane or record turns out to belong to another element.
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    stale: *const core::cell::Cell<bool>,
  }
  
@@ -5328,7 +5709,7 @@ index 5b7896d..17cfacf 100644
 -        unsafe { self.slots.scalar_constraints.add(*slot).write(constraint) };
 +        unsafe {
 +            let at = self.slots.scalar_constraints.add(*slot);
-+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +            if !self.slots.quad_of.is_null() {
 +                // Quads are kept: this record must be the one the layout was built with.
 +                let old = &*at;
@@ -5347,7 +5728,7 @@ index 5b7896d..17cfacf 100644
      }
  
 +    /// The kept quad lane of the next constraint of `color`, if it has one.
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    #[inline]
 +    fn kept_lane(&self, color: u8) -> Option<SoftQuadLane> {
 +        if self.slots.quad_of.is_null() {
@@ -5364,7 +5745,7 @@ index 5b7896d..17cfacf 100644
 +    }
 +
 +    /// Passes over the next constraint of `color`, whose kept lane was refreshed (`ok`) or not.
-+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++    #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +    #[inline]
 +    fn keep_constraint(&mut self, color: u8, ok: bool) {
 +        if !ok {
@@ -5381,7 +5762,7 @@ index 5b7896d..17cfacf 100644
      ) {
          self.awake.clear();
          self.slots.clear();
-+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +        {
 +            self.quad_layout.kept = false;
 +        }
@@ -5395,20 +5776,20 @@ index 5b7896d..17cfacf 100644
 +        // While the layout is the one the quads were built for, they are kept: the constraints
 +        // solved through them take their elements' state lane by lane and their records are left
 +        // alone. A lane that turns out to belong to another element makes the fill start over.
-+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +        let mut keep_quads = self.quads_fit(slot_base, &workspace.offsets, cursor);
-+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +        let stale = core::cell::Cell::new(false);
 +        loop {
          unsafe {
-+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +            if keep_quads {
 +                // The records of last step (plain old data, within the capacity checked above).
 +                self.scalar_constraints.set_len(cursor);
 +            } else {
 +                reset_buffer_reusing(&mut self.scalar_constraints, cursor);
 +            }
-+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++            #[cfg(not(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2")))))]
              reset_buffer_reusing(&mut self.scalar_constraints, cursor);
              reset_buffer_reusing(&mut self.elastic_constraints, elastic_cursor);
              self.strained.clear();
@@ -5416,20 +5797,45 @@ index 5b7896d..17cfacf 100644
                  scalar_constraints: self.scalar_constraints.as_mut_ptr(),
                  elastic_constraints: self.elastic_constraints.as_mut_ptr(),
                  shape_constraints: self.shape_constraints.as_mut_ptr(),
-+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +                quads: self.quads.as_mut_ptr(),
-+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +                quad_of: if keep_quads { self.quad_of.as_ptr() } else { core::ptr::null() },
-+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +                stale: &stale,
              };
              let this = &*self;
              let workspace = &workspace;
-@@ -385,6 +466,16 @@ impl SoftConstraintsSet {
-             #[cfg(not(feature = "parallel"))]
-             (0..num_awake).for_each(fill);
+@@ -307,7 +388,7 @@ impl SoftConstraintsSet {
+                 // SAFETY: read-only access during assembly.
+                 let num_elements = element_count(unsafe { &*this.awake[ai].ptr });
+                 #[cfg(feature = "parallel")]
+-                if num_elements >= 2 * FILL_CHUNK && rayon::current_num_threads() > 1 {
++                if num_elements >= 2 * FILL_CHUNK && crate::utils::in_parallel_pool() {
+                     // A large body fills its elements in chunks across threads: each chunk counts
+                     // its constraints per color, takes cursors from the prefix sums (slot order
+                     // stays the element order, as serially), then fills them.
+@@ -377,14 +458,26 @@ impl SoftConstraintsSet {
+                     this.awake[ai].shape_constraints.end
+                 );
+             };
+-            #[cfg(feature = "parallel")]
+-            {
+-                use rayon::prelude::*;
+-                (0..num_awake).into_par_iter().for_each(fill);
++            if crate::utils::in_parallel_pool() {
++                #[cfg(feature = "parallel")]
++                {
++                    use rayon::prelude::*;
++                    (0..num_awake).into_par_iter().for_each(fill);
++                }
++            } else {
++                (0..num_awake).for_each(fill);
+             }
+-            #[cfg(not(feature = "parallel"))]
+-            (0..num_awake).for_each(fill);
          }
-+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +        if keep_quads && stale.get() {
 +            keep_quads = false;
 +            self.scalar_constraints.clear();
@@ -5437,12 +5843,12 @@ index 5b7896d..17cfacf 100644
 +        }
 +        break;
 +        }
-+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +        self.set_quad_layout(slot_base, &workspace.offsets, keep_quads);
          self.element_constraint_workspace = workspace;
  
          // Every parallel color must be particle-disjoint: two constraints of a color sharing a solver
-@@ -653,6 +744,9 @@ impl SoftConstraintsSet {
+@@ -653,6 +746,9 @@ impl SoftConstraintsSet {
                  inv_lhs: 0.0,
                  cfm_gain: 0.0,
                  rhs: 0.0,
@@ -5452,11 +5858,11 @@ index 5b7896d..17cfacf 100644
                  impulse,
                  peak_impulse: 0.0,
                  impulse_bounds: [-Real::MAX, Real::MAX],
-@@ -673,6 +767,22 @@ impl SoftConstraintsSet {
+@@ -673,6 +769,22 @@ impl SoftConstraintsSet {
                  (None, SoftBodyEdgeKind::Structural) => (edge_erp, edge_cfm),
                  (None, SoftBodyEdgeKind::Bend) => (bend_erp, bend_cfm),
              };
-+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +            if let Some(lane) = out.kept_lane(e.color) {
 +                let ids = [slots[e.vertices[0] as usize], slots[e.vertices[1] as usize]];
 +                let im = [im_of(e.vertices[0]), im_of(e.vertices[1])];
@@ -5475,11 +5881,11 @@ index 5b7896d..17cfacf 100644
              let mut constraint = base_constraint(
                  SoftScalarConstraintKind::Distance,
                  SoftScalarConstraintWriteback::Edge,
-@@ -699,6 +809,27 @@ impl SoftConstraintsSet {
+@@ -699,6 +811,27 @@ impl SoftConstraintsSet {
              .skip(dihedrals.start)
              .filter(|_| element_constraints)
          {
-+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +            if let Some(lane) = out.kept_lane(d.color) {
 +                let ids: [u32; 4] = core::array::from_fn(|k| slots[d.vertices[k] as usize]);
 +                let im: [Real; 4] = core::array::from_fn(|k| im_of(d.vertices[k]));
@@ -5504,7 +5910,7 @@ index 5b7896d..17cfacf 100644
                  SoftScalarConstraintKind::Dihedral,
                  SoftScalarConstraintWriteback::Dihedral,
 diff --git a/src/dynamics/solver/solver_contact_graph.rs b/src/dynamics/solver/solver_contact_graph.rs
-index 0ea603c..520943f 100644
+index 0ea603c..0aaa1e4 100644
 --- a/src/dynamics/solver/solver_contact_graph.rs
 +++ b/src/dynamics/solver/solver_contact_graph.rs
 @@ -124,7 +124,6 @@ impl SolverContactGraph {
@@ -5515,57 +5921,101 @@ index 0ea603c..520943f 100644
      pub(crate) fn clear(&mut self) {
          if self.buckets.is_empty() {
              self.buckets.resize_with(NUM_BUCKETS + 1, Vec::new);
-@@ -137,6 +136,7 @@ impl SolverContactGraph {
-     /// Inserts a solver-active manifold into its color bucket and returns its
-     /// [`GraphPos`] back-reference (to be stored on the manifold).
-     #[inline]
-+    #[cfg(any(not(feature = "parallel"), test))]
-     pub(crate) fn insert(&mut self, color: u8, contact: ContactRef) -> GraphPos {
-         let bucket = bucket_id(color);
-         let arr = &mut self.buckets[bucket as usize];
-@@ -148,6 +148,7 @@ impl SolverContactGraph {
-     /// Inserts a solver-active manifold involving a multibody link into the
-     /// generic list and returns its [`GraphPos`] back-reference.
-     #[inline]
-+    #[cfg(any(not(feature = "parallel"), test))]
-     pub(crate) fn insert_generic(&mut self, contact: ContactRef) -> GraphPos {
-         let arr = &mut self.buckets[GENERIC_BUCKET as usize];
-         let local = arr.len() as u32;
 diff --git a/src/dynamics/solver/staged_island_solver/init.rs b/src/dynamics/solver/staged_island_solver/init.rs
-index 710c186..695ff52 100644
+index 710c186..14472f8 100644
 --- a/src/dynamics/solver/staged_island_solver/init.rs
 +++ b/src/dynamics/solver/staged_island_solver/init.rs
-@@ -126,6 +126,10 @@ impl StagedIslandSolver {
+@@ -126,6 +126,11 @@ impl StagedIslandSolver {
          // Soft-body constraints: assembled every step from the awake soft bodies' elements (the warm
          // start impulses persist on the elements themselves). Their particles take the solver
          // slots after the island's rigid bodies, group-major.
-+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++        #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +        {
-+            self.soft_constraints.quad_layout.single_worker = num_workers == 1;
++            self.soft_constraints.quad_layout.single_worker =
++                num_workers == 1 && base_params.soft_bodies.simd_quads;
 +        }
          {
              let groups = &self.groups;
              let group_of_slot = |slot: u32| -> usize {
-@@ -172,6 +176,14 @@ impl StagedIslandSolver {
+@@ -172,6 +177,18 @@ impl StagedIslandSolver {
                  base_params.dt,
                  |gi| groups[gi].dt,
              );
-+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +            {
-+                let num_bodies = vs.solver_bodies.len();
-+                self.soft_constraints.build_quads(num_bodies);
++                if num_workers == 1 && base_params.soft_bodies.simd_quads {
++                    let num_bodies = vs.solver_bodies.len();
++                    self.soft_constraints.build_quads(num_bodies);
++                } else {
++                    self.soft_constraints.clear_quads();
++                }
 +            }
 +        } else {
-+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +            self.soft_constraints.clear_quads();
          }
  
          // FEM soft bodies: their systems are updated once the particle slots exist (the
+@@ -279,6 +296,7 @@ impl StagedIslandSolver {
+             islands.active_set_epoch,
+             joint_assembly_epoch,
+             base_params.warmstart_joints,
++            base_params.simd_constraints,
+             island_bodies,
+             bodies,
+             multibodies,
+@@ -659,21 +677,27 @@ impl StagedIslandSolver {
+         // inline. Non-parallel/wasm build: `num_workers == 1`, worker 0 runs inline and
+         // `StageSync` advances every stage immediately (no spawning/stealing/spinning).
+         #[cfg(feature = "parallel")]
+-        rayon::in_place_scope(|scope| {
+-            for worker_id in 1..num_workers {
+-                scope.spawn(move |_| {
+-                    // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
+-                    unsafe {
+-                        run_worker(ctx_ref, worker_id);
+-                    }
+-                });
+-            }
++        if num_workers > 1 && crate::utils::in_parallel_pool() {
++            rayon::in_place_scope(|scope| {
++                for worker_id in 1..num_workers {
++                    scope.spawn(move |_| {
++                        // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
++                        unsafe {
++                            run_worker(ctx_ref, worker_id);
++                        }
++                    });
++                }
+ 
+-            // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
++                // SAFETY: see `SharedCtx` and the per-stage comments in `run_worker`.
++                unsafe {
++                    run_worker(ctx_ref, 0);
++                }
++            });
++        } else {
+             unsafe {
+                 run_worker(ctx_ref, 0);
+             }
+-        });
++        }
+ 
+         #[cfg(not(feature = "parallel"))]
+         {
 diff --git a/src/dynamics/solver/staged_island_solver/joints.rs b/src/dynamics/solver/staged_island_solver/joints.rs
-index 2ff3fc6..0cd5fad 100644
+index 2ff3fc6..3cd70c0 100644
 --- a/src/dynamics/solver/staged_island_solver/joints.rs
 +++ b/src/dynamics/solver/staged_island_solver/joints.rs
-@@ -54,33 +54,45 @@ impl StagedIslandSolver {
+@@ -30,6 +30,7 @@ impl StagedIslandSolver {
+         active_set_epoch: u32,
+         joint_assembly_epoch: u32,
+         warmstart_joints: bool,
++        simd_constraints: bool,
+         island_bodies: &[RigidBodyHandle],
+         bodies: &RigidBodySet,
+         multibodies: &MultibodyJointSet,
+@@ -54,33 +55,58 @@ impl StagedIslandSolver {
              && self.staged_joint_colors_still_free(impulse_joints, contact_color_masks);
  
          if reusable {
@@ -5589,16 +6039,12 @@ index 2ff3fc6..0cd5fad 100644
 -                        .par_iter_mut()
 -                        .with_min_len(16)
 -                        .for_each(|builder| builder.update_warmstart_seeds(impulse_joints));
--                }
--                #[cfg(not(feature = "parallel"))]
--                {
--                    for builder in &mut joints.velocity_constraints_builder {
 +            // Reuse topology/coloring, but resolve current center-of-mass frames
 +            // during real joint assembly. Asset adoption needs no joint fan-out.
 +            // When warm-starting is on, only the written-back impulse seeds go stale.
 +            let joints = &mut self.joint_constraints;
 +            #[cfg(feature = "parallel")]
-+            {
++            if crate::utils::in_parallel_pool() {
 +                use rayon::prelude::*;
 +                joints
 +                    .velocity_constraints_builder
@@ -5620,6 +6066,22 @@ index 2ff3fc6..0cd5fad 100644
 +                            builder.update_warmstart_seeds(impulse_joints);
 +                        }
 +                    });
++            } else {
++                for builder in &mut joints.velocity_constraints_builder {
++                    builder.refresh_body_frames(impulse_joints, bodies);
++                    if warmstart_joints {
++                        builder.update_warmstart_seeds(impulse_joints);
++                    }
+                 }
+-                #[cfg(not(feature = "parallel"))]
+-                {
+-                    for builder in &mut joints.velocity_constraints_builder {
++                for builder in &mut joints.simd_velocity_constraints_builder {
++                    builder.refresh_body_frames(impulse_joints, bodies);
++                    if warmstart_joints {
++                        builder.update_warmstart_seeds(impulse_joints);
++                    }
++                }
 +            }
 +            #[cfg(not(feature = "parallel"))]
 +            {
@@ -5636,11 +6098,74 @@ index 2ff3fc6..0cd5fad 100644
                          builder.update_warmstart_seeds(impulse_joints);
                      }
                  }
+@@ -168,7 +194,7 @@ impl StagedIslandSolver {
+                         continue;
+                     }
+                     // Color 128 is the "couldn't color" bucket: always serial.
+-                    if color_bit < 128 && subset.len() >= min_color_joints {
++                    if simd_constraints && color_bit < 128 && subset.len() >= min_color_joints {
+                         parallel_by_group[gi].push((color_bit, subset.clone()));
+                     } else {
+                         scalar_by_group[gi].extend_from_slice(subset);
+@@ -302,10 +328,11 @@ impl StagedIslandSolver {
+                 bodies,
+                 impulse_joints,
+                 contact_color_masks,
++                simd_constraints,
+             );
+         }
+ 
+-        self.staged_joints_valid = true;
++        self.staged_joints_valid = simd_constraints;
+         // Without SIMD the parallel colors hold scalar builders whose joint
+         // indices aren't retained, so their masks can't be re-validated: keep
+         // rebuilding every step (niche configuration).
+@@ -329,6 +356,7 @@ impl StagedIslandSolver {
+         bodies: &RigidBodySet,
+         impulse_joints: &mut [JointGraphEdge],
+         contact_color_masks: &[u128],
++        simd_constraints: bool,
+     ) {
+         let joints = &mut self.joint_constraints;
+         self.joint_colors.group_interactions(
+@@ -356,7 +384,7 @@ impl StagedIslandSolver {
+             let color = self.joint_colors.group(color_id);
+             let color_bit = self.joint_colors.group_color(color_id);
+             // Color 128 is the "couldn't color" bucket: always serial overflow.
+-            let parallel = color_bit < 128 && color.len() >= min_color_joints;
++            let parallel = simd_constraints && color_bit < 128 && color.len() >= min_color_joints;
+             if !parallel {
+                 self.joint_overflow_workspace.extend_from_slice(color);
+                 continue;
+@@ -441,7 +469,7 @@ impl StagedIslandSolver {
+                 debug_assert_eq!(row_cursor, self.joint_chunk_rows[chunk_id].end);
+             };
+             #[cfg(feature = "parallel")]
+-            {
++            if crate::utils::in_parallel_pool() {
+                 use rayon::prelude::*;
+                 joints
+                     .simd_velocity_constraints_builder
+@@ -449,6 +477,14 @@ impl StagedIslandSolver {
+                     .with_min_len(16)
+                     .enumerate()
+                     .for_each(|(chunk_id, builder)| gen_chunk(chunk_id, builder));
++            } else {
++                for (chunk_id, builder) in joints
++                    .simd_velocity_constraints_builder
++                    .iter_mut()
++                    .enumerate()
++                {
++                    gen_chunk(chunk_id, builder);
++                }
+             }
+             #[cfg(not(feature = "parallel"))]
+             for (chunk_id, builder) in joints
 diff --git a/src/dynamics/solver/staged_island_solver/solve.rs b/src/dynamics/solver/staged_island_solver/solve.rs
-index 955f79b..390e6cd 100644
+index 955f79b..0aaf0a2 100644
 --- a/src/dynamics/solver/staged_island_solver/solve.rs
 +++ b/src/dynamics/solver/staged_island_solver/solve.rs
-@@ -403,28 +403,53 @@ unsafe fn solve_soft_constraints(
+@@ -403,28 +403,54 @@ unsafe fn solve_soft_constraints(
      let soft_ref = unsafe { &*ctx.soft_constraints };
      let sg = soft_ref.groups[group_index].clone();
      let min_strain = ctx.base_params.soft_bodies.resweep_strain;
@@ -5656,13 +6181,13 @@ index 955f79b..390e6cd 100644
 -            worker_id,
 -        ) {
 +        // One worker: the whole color in one claim, so it can be solved four constraints at a time.
-+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-+        let batch = if sync.num_workers == 1 {
++        #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
++        let batch = if sync.num_workers == 1 && ctx.base_params.soft_bodies.simd_quads {
 +            virt.end.max(1)
 +        } else {
 +            stage_batch(virt.end, sync.num_workers)
 +        };
-+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++        #[cfg(not(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2")))))]
 +        let batch = stage_batch(virt.end, sync.num_workers);
 +        while let Some(claimed) = sync.claim(stage, &virt, batch, worker_id) {
              // SAFETY: rows of a same color touch pairwise-disjoint particles.
@@ -5671,16 +6196,17 @@ index 955f79b..390e6cd 100644
              let claimed_len = claimed.len();
 -            for idx in claimed {
 -                soft.solve_color_constraint(
-+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++            #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +            let quads = sync.num_workers == 1
++                && ctx.base_params.soft_bodies.simd_quads
 +                && claimed == virt
 +                && soft.quad_ranges.len() == soft.color_ranges.len();
-+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++            #[cfg(not(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2")))))]
 +            let quads = false;
-+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
++            #[cfg(not(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2")))))]
 +            let _ = color_index;
 +            if quads {
-+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
++                #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
 +                soft.solve_color_quads(
 +                    color_index,
                      color_range,
@@ -5705,15 +6231,15 @@ index 955f79b..390e6cd 100644
              done += claimed_len;
          }
 diff --git a/src/dynamics/solver/staged_island_solver/worker.rs b/src/dynamics/solver/staged_island_solver/worker.rs
-index f38c2e5..05615d5 100644
+index f38c2e5..516d86e 100644
 --- a/src/dynamics/solver/staged_island_solver/worker.rs
 +++ b/src/dynamics/solver/staged_island_solver/worker.rs
 @@ -886,6 +886,11 @@ pub(super) unsafe fn run_worker(ctx: &SharedCtx, worker_id: usize) {
       * range covers the constraints then the bodies); worker 0 also writes back the per-body state.
       */
      if has_soft {
-+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-+        if sync.num_workers == 1 {
++        #[cfg(all(feature = "dim3", feature = "f32", any(all(target_arch = "wasm32", target_feature = "simd128"), target_arch = "aarch64", all(target_arch = "x86_64", target_feature = "sse2"))))]
++        if sync.num_workers == 1 && ctx.base_params.soft_bodies.simd_quads {
 +            // SAFETY: the only worker, between stages.
 +            unsafe { &mut *ctx.soft_constraints }.flush_quads();
 +        }
@@ -5721,7 +6247,7 @@ index f38c2e5..05615d5 100644
          let num_constraints = soft.num_element_constraints();
          let all_units = 0..num_constraints + soft.awake.len();
 diff --git a/src/geometry/broad_phase_bvh/mod.rs b/src/geometry/broad_phase_bvh/mod.rs
-index 85c2f09..75b4d02 100644
+index 85c2f09..2d2b411 100644
 --- a/src/geometry/broad_phase_bvh/mod.rs
 +++ b/src/geometry/broad_phase_bvh/mod.rs
 @@ -1,7 +1,7 @@
@@ -5743,7 +6269,32 @@ index 85c2f09..75b4d02 100644
      pub(crate) tree: Bvh,
      #[cfg_attr(feature = "serde-serialize", serde(skip))]
      workspace: BvhWorkspace,
-@@ -168,6 +171,90 @@ fn serialize_pairs<S: serde::Serializer>(
+@@ -43,7 +46,6 @@ pub struct BroadPhaseBvh {
+     /// Workspace buffer holding the leaf pairs reported by the tree traversal. Only the
+     /// sequential traversal needs it (it reports through a closure); the parallel one
+     /// returns its own vector.
+-    #[cfg(not(feature = "parallel"))]
+     #[cfg_attr(feature = "serde-serialize", serde(skip))]
+     candidates_workspace: Vec<(u32, u32)>,
+     /// Workspace: per-collider "was updated this step" bit (collider arena index), so the
+@@ -128,10 +130,12 @@ pub(crate) fn run_bvh_optimize(tree: &mut Bvh, workspace: &mut BvhWorkspace) {
+     // Flag-preserving refit: the change-detection flags were already resolved by
+     // the partial refit that ran before this step's pair traversal, and the next
+     // step's traversal must see them untouched.
+-    #[cfg(feature = "parallel")]
+-    tree.refit_without_resolve_parallel(workspace);
+-    #[cfg(not(feature = "parallel"))]
+-    tree.refit_without_resolve(workspace);
++    if crate::utils::in_parallel_pool() {
++        #[cfg(feature = "parallel")]
++        tree.refit_without_resolve_parallel(workspace);
++    } else {
++        tree.refit_without_resolve(workspace);
++    }
+ }
+ 
+ /// A pending (quality-only) BVH optimization pass, extracted from the broad-phase so
+@@ -168,6 +172,90 @@ fn serialize_pairs<S: serde::Serializer>(
  }
  
  impl BroadPhaseBvh {
@@ -5835,7 +6386,7 @@ index 85c2f09..75b4d02 100644
      // Fraction of the length unit each tree leaf is fattened by (movement within the skin
      // leaves tree and pairs untouched; pairs appear up to `2 * factor` early). 0.04 keeps
 diff --git a/src/geometry/broad_phase_bvh/update.rs b/src/geometry/broad_phase_bvh/update.rs
-index e3a198b..705dbfc 100644
+index e3a198b..f9fa558 100644
 --- a/src/geometry/broad_phase_bvh/update.rs
 +++ b/src/geometry/broad_phase_bvh/update.rs
 @@ -8,8 +8,10 @@ use crate::dynamics::{IntegrationParameters, RigidBodySet, RigidBodyType};
@@ -5902,22 +6453,93 @@ index e3a198b..705dbfc 100644
              // A non-finite AABB would corrupt the tree (NaN breaks the partitioning
              // invariants); skip it and let the pipeline's end-of-step quarantine handle it.
              if !(aabb.mins.is_finite() && aabb.maxs.is_finite()) {
-@@ -313,12 +327,12 @@ impl BroadPhaseBvh {
+@@ -123,18 +137,20 @@ impl BroadPhaseBvh {
+             Some((*modified, aabb, change_detection_skin))
+         };
+ 
+-        #[cfg(feature = "parallel")]
+-        {
+-            // TODO(PERF): avoid the systematic Vec<Vec<_>> allocation?
+-            use rayon::prelude::*;
+-            let precomputed: Vec<Vec<_>> = modified_colliders
+-                .par_chunks(1024)
+-                .map(|chunk| chunk.iter().filter_map(compute_update).collect())
+-                .collect();
+-            update_workspace.extend(precomputed.into_iter().flatten());
++        let is_parallel_pool = crate::utils::in_parallel_pool();
++        if is_parallel_pool {
++            #[cfg(feature = "parallel")]
++            {
++                use rayon::prelude::*;
++                let precomputed: Vec<Vec<_>> = modified_colliders
++                    .par_chunks(1024)
++                    .map(|chunk| chunk.iter().filter_map(compute_update).collect())
++                    .collect();
++                update_workspace.extend(precomputed.into_iter().flatten());
++            }
++        } else {
++            update_workspace.extend(modified_colliders.iter().filter_map(compute_update));
+         }
+-        #[cfg(not(feature = "parallel"))]
+-        update_workspace.extend(modified_colliders.iter().filter_map(compute_update));
+ 
+         // Small change volumes relocate moved leaves via SAH re-insertion (O(log n) per leaf):
+         // tree quality maintains itself and the periodic O(tree) optimizer never runs — what keeps
+@@ -146,7 +162,7 @@ impl BroadPhaseBvh {
+         // In-place leaf updates apply in parallel; the change-flag bookkeeping
+         // below stays sequential (it's a cheap push per *changed* leaf).
+         #[cfg(feature = "parallel")]
+-        let parallel_leaf_updates = !use_reinsert;
++        let parallel_leaf_updates = is_parallel_pool && !use_reinsert;
+         #[cfg(feature = "parallel")]
+         if parallel_leaf_updates {
+             self.update_batch_workspace.clear();
+@@ -290,10 +306,12 @@ impl BroadPhaseBvh {
+         let full_refit =
+             must_full_refit || (run_optimizer && !defer_optimize) || partial_refit_too_expensive;
+         if full_refit {
+-            #[cfg(feature = "parallel")]
+-            self.tree.refit_parallel(&mut self.workspace);
+-            #[cfg(not(feature = "parallel"))]
+-            self.tree.refit(&mut self.workspace);
++            if is_parallel_pool {
++                #[cfg(feature = "parallel")]
++                self.tree.refit_parallel(&mut self.workspace);
++            } else {
++                self.tree.refit(&mut self.workspace);
++            }
+         } else {
+             self.tree
+                 .refit_partial(&self.prev_updated_leaves, &self.curr_updated_leaves);
+@@ -312,16 +330,17 @@ impl BroadPhaseBvh {
+         // with an integer compare) cannot run concurrently, and its map writes are part of
          // the serialized broad-phase state: keeping it would make the two builds' snapshots
          // differ even on an identical simulation.
-         #[cfg(feature = "parallel")]
+-        #[cfg(feature = "parallel")]
 -        let candidates = self
-+        let mut candidates = self
-             .tree
-             .traverse_bvtt_single_tree_parallel::<{ Self::CHANGE_DETECTION_ENABLED }>();
- 
-         #[cfg(not(feature = "parallel"))]
+-            .tree
+-            .traverse_bvtt_single_tree_parallel::<{ Self::CHANGE_DETECTION_ENABLED }>();
+-
+-        #[cfg(not(feature = "parallel"))]
 -        let candidates = {
-+        let mut candidates = {
-             // Reused across steps: the sequential walk reports through a closure, so
-             // collecting it into the same shape the parallel walk returns costs nothing
-             // beyond the (amortized) buffer.
-@@ -332,13 +346,56 @@ impl BroadPhaseBvh {
+-            // Reused across steps: the sequential walk reports through a closure, so
+-            // collecting it into the same shape the parallel walk returns costs nothing
+-            // beyond the (amortized) buffer.
++        let mut candidates = if is_parallel_pool {
++            #[cfg(feature = "parallel")]
++            {
++                self.tree
++                    .traverse_bvtt_single_tree_parallel::<{ Self::CHANGE_DETECTION_ENABLED }>()
++            }
++            #[cfg(not(feature = "parallel"))]
++            {
++                Vec::new()
++            }
++        } else {
+             let mut candidates = core::mem::take(&mut self.candidates_workspace);
+             candidates.clear();
+             self.tree
+@@ -332,13 +351,56 @@ impl BroadPhaseBvh {
              candidates
          };
  
@@ -5975,7 +6597,7 @@ index e3a198b..705dbfc 100644
                      if co1 > co2 {
                          core::mem::swap(&mut handle1, &mut handle2);
                          core::mem::swap(&mut collider1, &mut collider2);
-@@ -356,10 +413,6 @@ impl BroadPhaseBvh {
+@@ -356,10 +418,6 @@ impl BroadPhaseBvh {
                          }
                      }
  
@@ -5986,7 +6608,7 @@ index e3a198b..705dbfc 100644
                      // Never create a pair the narrow phase's `ActiveCollisionTypes` or
                      // collision-groups filters would drop anyway (keeps big static environments
                      // and dense group-filtered scenes from flooding the contact graph); later
-@@ -398,6 +451,18 @@ impl BroadPhaseBvh {
+@@ -398,21 +456,38 @@ impl BroadPhaseBvh {
                      Some((handle1, handle2))
                  };
  
@@ -6005,7 +6627,47 @@ index e3a198b..705dbfc 100644
              // rayon's ordered collect keeps the new pairs in traversal order, so the pair
              // set, adjacency lists and emitted events stay deterministic — and identical to
              // the sequential filter below.
-@@ -484,6 +549,17 @@ impl BroadPhaseBvh {
+             // TODO(perf): avoid systematic `Vec` allocation.
+-            #[cfg(feature = "parallel")]
+-            let new_pairs: Vec<(ColliderHandle, ColliderHandle)> = {
+-                use rayon::prelude::*;
+-                candidates
+-                    .par_chunks(512)
+-                    .flat_map_iter(|chunk| chunk.iter().filter_map(filter_new))
+-                    .collect()
++            let new_pairs: Vec<(ColliderHandle, ColliderHandle)> = if is_parallel_pool {
++                #[cfg(feature = "parallel")]
++                {
++                    use rayon::prelude::*;
++                    candidates
++                        .par_chunks(512)
++                        .flat_map_iter(|chunk| chunk.iter().filter_map(filter_new))
++                        .collect()
++                }
++                #[cfg(not(feature = "parallel"))]
++                {
++                    Vec::new()
++                }
++            } else {
++                candidates.iter().filter_map(filter_new).collect()
+             };
+-            #[cfg(not(feature = "parallel"))]
+-            let new_pairs: Vec<(ColliderHandle, ColliderHandle)> =
+-                candidates.iter().filter_map(filter_new).collect();
+ 
+             for (handle1, handle2) in new_pairs {
+                 let prev = self.pairs.insert((handle1, handle2), self.frame_index);
+@@ -429,8 +504,7 @@ impl BroadPhaseBvh {
+             }
+         }
+ 
+-        #[cfg(not(feature = "parallel"))]
+-        {
++        if !is_parallel_pool {
+             self.candidates_workspace = candidates;
+         }
+ 
+@@ -484,6 +558,17 @@ impl BroadPhaseBvh {
              self.updated_mask[handle.into_raw_parts().0 as usize] = true;
          }
  
@@ -6023,7 +6685,7 @@ index e3a198b..705dbfc 100644
          {
              let tree = &self.tree;
              let pair_adjacency = &self.pair_adjacency;
-@@ -520,6 +596,18 @@ impl BroadPhaseBvh {
+@@ -520,6 +605,18 @@ impl BroadPhaseBvh {
                              (*handle, *other)
                          };
  
@@ -6042,7 +6704,50 @@ index e3a198b..705dbfc 100644
                          let Some(node0) = node_self else {
                              out.push((h0, h1, false));
                              continue;
-@@ -568,6 +656,18 @@ impl BroadPhaseBvh {
+@@ -541,25 +638,23 @@ impl BroadPhaseBvh {
+ 
+             // rayon's ordered `par_extend` appends the chunks in order, so the flattened
+             // result matches the sequential scan below element for element.
+-            #[cfg(feature = "parallel")]
+-            {
+-                use rayon::prelude::*;
+-                let mut stale_pairs = core::mem::take(&mut self.stale_pairs);
+-                stale_pairs.par_extend(self.updated_colliders.par_chunks(256).flat_map_iter(
+-                    |chunk| {
+-                        // TODO(perf): avoid these Vec allocations?
+-                        let mut out = Vec::new();
+-                        for handle in chunk {
+-                            scan(handle, &mut out);
+-                        }
+-                        out
+-                    },
+-                ));
+-                self.stale_pairs = stale_pairs;
+-            }
+-
+-            #[cfg(not(feature = "parallel"))]
+-            {
++            if is_parallel_pool {
++                #[cfg(feature = "parallel")]
++                {
++                    use rayon::prelude::*;
++                    let mut stale_pairs = core::mem::take(&mut self.stale_pairs);
++                    stale_pairs.par_extend(self.updated_colliders.par_chunks(256).flat_map_iter(
++                        |chunk| {
++                            let mut out = Vec::new();
++                            for handle in chunk {
++                                scan(handle, &mut out);
++                            }
++                            out
++                        },
++                    ));
++                    self.stale_pairs = stale_pairs;
++                }
++            } else {
+                 let mut stale_pairs = core::mem::take(&mut self.stale_pairs);
+                 for handle in &self.updated_colliders {
+                     scan(handle, &mut stale_pairs);
+@@ -568,6 +663,18 @@ impl BroadPhaseBvh {
              }
          }
  
@@ -6724,7 +7429,7 @@ index 23f50ce..fccf791 100644
  #[cfg(all(feature = "dim3", feature = "alloc"))]
  mod manifold_reduction;
 diff --git a/src/geometry/narrow_phase/contacts.rs b/src/geometry/narrow_phase/contacts.rs
-index 65d72b0..bf23b5e 100644
+index 65d72b0..6b0eb73 100644
 --- a/src/geometry/narrow_phase/contacts.rs
 +++ b/src/geometry/narrow_phase/contacts.rs
 @@ -9,7 +9,7 @@ use super::pair_update::{
@@ -6817,6 +7522,15 @@ index 65d72b0..bf23b5e 100644
          }
  
          #[cfg(not(feature = "parallel"))]
+@@ -240,7 +255,7 @@ impl NarrowPhase {
+ 
+             const BLOCK: usize = 64;
+             #[allow(unused_mut)]
+-            let (mut dirty, mut force_full_rebuild) = if update_candidates.len() > BLOCK {
++            let (mut dirty, mut force_full_rebuild) = if update_candidates.len() > BLOCK && crate::utils::in_parallel_pool() {
+                 let cursor = core::sync::atomic::AtomicUsize::new(0);
+                 let candidates = &update_candidates[..];
+                 let per_thread = rayon::broadcast(|_| {
 @@ -278,7 +293,7 @@ impl NarrowPhase {
              // The reduce order is scheduler-dependent: sort so the fully-updated
              // edge list is deterministic.
@@ -6836,7 +7550,7 @@ index 65d72b0..bf23b5e 100644
                  // A composite pair rebuilt its manifolds: invalidate the graph so
                  // the next maintenance pass rebuilds it from scratch (see
 diff --git a/src/geometry/narrow_phase/intersections.rs b/src/geometry/narrow_phase/intersections.rs
-index eb7ec59..978ce9a 100644
+index eb7ec59..0941884 100644
 --- a/src/geometry/narrow_phase/intersections.rs
 +++ b/src/geometry/narrow_phase/intersections.rs
 @@ -4,7 +4,7 @@
@@ -6912,7 +7626,28 @@ index eb7ec59..978ce9a 100644
                      hooks,
                  )
                  .map(|started| (*id, started))
-@@ -186,7 +202,7 @@ impl NarrowPhase {
+@@ -156,7 +172,19 @@ impl NarrowPhase {
+             .collect();
+ 
+         #[cfg(feature = "parallel")]
+-        let deferred_events: Vec<(u32, bool)> = {
++        let deferred_events: Vec<(u32, bool)> = if !crate::utils::in_parallel_pool() {
++            update_candidates
++                .iter()
++                .filter_map(|id| {
++                    process_pair(
++                        &mut self.intersection_graph.graph.edges[*id as usize],
++                        *id,
++                        hooks,
++                    )
++                    .map(|started| (*id, started))
++                })
++                .collect()
++        } else {
+             let edges_ptr = SyncPtr(self.intersection_graph.graph.edges.as_mut_ptr());
+ 
+             #[cfg(feature = "unsync-callbacks")]
+@@ -186,7 +214,7 @@ impl NarrowPhase {
                      // SAFETY: `update_candidates` is deduplicated, so each edge is accessed
                      //         by exactly one iteration.
                      let edge = unsafe { &mut *edges_ptr.add(*id as usize) };
@@ -6921,7 +7656,7 @@ index eb7ec59..978ce9a 100644
                  })
                  .collect();
  
-@@ -195,7 +211,7 @@ impl NarrowPhase {
+@@ -195,7 +223,7 @@ impl NarrowPhase {
                  if is_hooked(*id) {
                      // SAFETY: as above; the workers have joined.
                      let edge = unsafe { &mut *edges_ptr.add(*id as usize) };
@@ -7211,8 +7946,34 @@ index a97a1ba..c23e203 100644
          let d = (proj.point - p).length();
          if !inside && d > reach.unwrap_or(0.0) {
              continue;
+diff --git a/src/geometry/narrow_phase/soft_contacts/soft_contacts_driver.rs b/src/geometry/narrow_phase/soft_contacts/soft_contacts_driver.rs
+index 405d393..ca59e72 100644
+--- a/src/geometry/narrow_phase/soft_contacts/soft_contacts_driver.rs
++++ b/src/geometry/narrow_phase/soft_contacts/soft_contacts_driver.rs
+@@ -77,13 +77,15 @@ impl NarrowPhase {
+             };
+             update_self(payload, sb, mesh, *collider, co, ctx);
+         };
+-        #[cfg(feature = "parallel")]
+-        {
+-            use rayon::prelude::*;
+-            jobs.par_iter_mut().for_each(run);
++        if crate::utils::in_parallel_pool() {
++            #[cfg(feature = "parallel")]
++            {
++                use rayon::prelude::*;
++                jobs.par_iter_mut().for_each(run);
++            }
++        } else {
++            jobs.iter_mut().for_each(run);
+         }
+-        #[cfg(not(feature = "parallel"))]
+-        jobs.iter_mut().for_each(run);
+         for (collider, _, payload) in jobs {
+             self.soft_self.insert(collider, payload);
+         }
 diff --git a/src/geometry/narrow_phase/soft_contacts/soft_contacts_edge_pass.rs b/src/geometry/narrow_phase/soft_contacts/soft_contacts_edge_pass.rs
-index cfcc59b..100f36f 100644
+index cfcc59b..1b64c65 100644
 --- a/src/geometry/narrow_phase/soft_contacts/soft_contacts_edge_pass.rs
 +++ b/src/geometry/narrow_phase/soft_contacts/soft_contacts_edge_pass.rs
 @@ -49,7 +49,10 @@ pub(crate) fn detect_edges(
@@ -7227,6 +7988,15 @@ index cfcc59b..100f36f 100644
          return false;
      };
      let skins = surface_co.contact_skin() + other_co.contact_skin();
+@@ -125,7 +128,7 @@ pub(crate) fn detect_edges(
+     };
+     let n_e = mesh.indices().len();
+     #[cfg(feature = "parallel")]
+-    if n_e >= 2 * PARALLEL_CHUNK && rayon::current_num_threads() > 1 {
++    if n_e >= 2 * PARALLEL_CHUNK && crate::utils::in_parallel_pool() {
+         use rayon::prelude::*;
+         let chunks: Vec<Vec<SoftEdgeCandidate>> = (0..n_e.div_ceil(PARALLEL_CHUNK))
+             .into_par_iter()
 diff --git a/src/geometry/narrow_phase/soft_contacts/soft_contacts_pairs.rs b/src/geometry/narrow_phase/soft_contacts/soft_contacts_pairs.rs
 index dbd6ae3..46a89b2 100644
 --- a/src/geometry/narrow_phase/soft_contacts/soft_contacts_pairs.rs
@@ -7243,7 +8013,7 @@ index dbd6ae3..46a89b2 100644
      if !shape.is_convex() {
          return;
 diff --git a/src/geometry/narrow_phase/soft_contacts/soft_contacts_vertex_pass.rs b/src/geometry/narrow_phase/soft_contacts/soft_contacts_vertex_pass.rs
-index b96059b..e06e24c 100644
+index b96059b..3c3f2c8 100644
 --- a/src/geometry/narrow_phase/soft_contacts/soft_contacts_vertex_pass.rs
 +++ b/src/geometry/narrow_phase/soft_contacts/soft_contacts_vertex_pass.rs
 @@ -107,14 +107,18 @@ pub(crate) fn detect_vertex_pass(
@@ -7284,6 +8054,15 @@ index b96059b..e06e24c 100644
          vb,
          vb_mesh,
          vb_co,
+@@ -369,7 +374,7 @@ pub(crate) fn detect_vertex_pass(
+     };
+     let n_v = vb_mesh.vertex_count();
+     #[cfg(feature = "parallel")]
+-    if n_v >= 2 * PARALLEL_CHUNK && rayon::current_num_threads() > 1 {
++    if n_v >= 2 * PARALLEL_CHUNK && crate::utils::in_parallel_pool() {
+         use rayon::prelude::*;
+         let chunks: Vec<(Vec<SoftVertexHits>, Vec<SoftVertexCandidate>)> = (0..n_v
+             .div_ceil(PARALLEL_CHUNK))
 diff --git a/src/geometry/narrow_phase/soft_contacts/soft_contacts_volume.rs b/src/geometry/narrow_phase/soft_contacts/soft_contacts_volume.rs
 index b8465db..b1f0422 100644
 --- a/src/geometry/narrow_phase/soft_contacts/soft_contacts_volume.rs
@@ -7305,7 +8084,7 @@ index b8465db..b1f0422 100644
              any = true;
          }
 diff --git a/src/geometry/narrow_phase/soft_contacts/soft_self_contacts.rs b/src/geometry/narrow_phase/soft_contacts/soft_self_contacts.rs
-index cae0bd4..36340e9 100644
+index cae0bd4..17eebb5 100644
 --- a/src/geometry/narrow_phase/soft_contacts/soft_self_contacts.rs
 +++ b/src/geometry/narrow_phase/soft_contacts/soft_self_contacts.rs
 @@ -138,16 +138,19 @@ fn detect_self_tangles(
@@ -7331,8 +8110,17 @@ index cae0bd4..36340e9 100644
      let Some(shape_vertices) = shape_vertices else {
          return;
      };
+@@ -159,7 +162,7 @@ fn detect_self_tangles(
+     // keep the sequential order, so the records (and the cap) are the same.
+     let mut sink = TangleSink::default();
+     #[cfg(feature = "parallel")]
+-    let parallel = num_elements >= 4096 && rayon::current_num_threads() > 1;
++    let parallel = num_elements >= 4096 && crate::utils::in_parallel_pool();
+     #[cfg(not(feature = "parallel"))]
+     let parallel = false;
+     if parallel {
 diff --git a/src/geometry/narrow_phase/solver_graph.rs b/src/geometry/narrow_phase/solver_graph.rs
-index a97a86a..2dd2d95 100644
+index a97a86a..0882d44 100644
 --- a/src/geometry/narrow_phase/solver_graph.rs
 +++ b/src/geometry/narrow_phase/solver_graph.rs
 @@ -49,83 +49,82 @@ impl NarrowPhase {
@@ -7479,7 +8267,7 @@ index a97a86a..2dd2d95 100644
      pub(crate) fn maintain_solver_contact_graph(
          &mut self,
          islands: &IslandManager,
-@@ -133,32 +132,31 @@ impl NarrowPhase {
+@@ -133,35 +132,35 @@ impl NarrowPhase {
          colliders: &ColliderSet,
          multibody_joints: &MultibodyJointSet,
      ) {
@@ -7528,9 +8316,14 @@ index a97a86a..2dd2d95 100644
 +            #[cfg(feature = "parallel")]
 +            let num_edges = solve_pairs.len();
  
++            let run_parallel_graph = crate::utils::in_parallel_pool();
              #[cfg(feature = "parallel")]
-             {
-@@ -178,7 +176,8 @@ impl NarrowPhase {
+-            {
++            if run_parallel_graph {
+                 use crate::dynamics::solver::solver_contact_graph::NUM_BUCKETS_WITH_GENERIC;
+                 use rayon::prelude::*;
+ 
+@@ -178,7 +177,8 @@ impl NarrowPhase {
                      .into_par_iter()
                      .map(|c| {
                          let mut counts = alloc::vec![0u32; NUM_BUCKETS_WITH_GENERIC];
@@ -7540,7 +8333,7 @@ index a97a86a..2dd2d95 100644
                              let hint = hints.get(edge).copied().unwrap_or(0);
                              // SAFETY: each edge read by exactly one chunk.
                              unsafe {
-@@ -226,7 +225,8 @@ impl NarrowPhase {
+@@ -226,7 +226,8 @@ impl NarrowPhase {
                      .into_par_iter()
                      .enumerate()
                      .for_each(|(c, mut cursors)| {
@@ -7550,9 +8343,13 @@ index a97a86a..2dd2d95 100644
                              let hint = hints.get(edge).copied().unwrap_or(0);
                              // SAFETY: each edge (and thus each manifold and each
                              //         precomputed bucket range) is written by exactly
-@@ -273,7 +273,7 @@ impl NarrowPhase {
-             #[cfg(not(feature = "parallel"))]
-             {
+@@ -270,10 +271,9 @@ impl NarrowPhase {
+                     });
+             }
+ 
+-            #[cfg(not(feature = "parallel"))]
+-            {
++            if !run_parallel_graph {
                  graph.clear();
 -                for edge in 0..num_edges as u32 {
 +                for &edge in &solve_pairs {
@@ -7619,11 +8416,7 @@ index a97a86a..2dd2d95 100644
          hint: u16,
          edge: u32,
          has_multibodies: bool,
-@@ -575,10 +550,11 @@ impl NarrowPhase {
-     /// buckets just cleared, prior positions ignored (insert-only); else diff against current.
-     /// Safety: `edges_ptr` = the contact graph's edge array, no other live borrow (single-threaded).
-     #[allow(clippy::too_many_arguments)]
-+    #[cfg(not(feature = "parallel"))]
+@@ -578,7 +553,7 @@ impl NarrowPhase {
      unsafe fn reconcile_pair(
          graph: &mut SolverContactGraph,
          edges_ptr: *mut crate::data::graph::Edge<ContactPair>,
@@ -7632,7 +8425,7 @@ index a97a86a..2dd2d95 100644
          hint: u16,
          edge: u32,
          full: bool,
-@@ -698,19 +674,6 @@ impl NarrowPhase {
+@@ -698,19 +673,6 @@ impl NarrowPhase {
          }
      }
  
@@ -7652,7 +8445,7 @@ index a97a86a..2dd2d95 100644
      /// Debug-only shadow validator: recomputes the exact solver-active manifold set and
      /// asserts the persistent graph holds precisely that set in the right buckets —
      /// proves the incremental maintenance stays exact.
-@@ -719,10 +682,11 @@ impl NarrowPhase {
+@@ -719,10 +681,11 @@ impl NarrowPhase {
          &self,
          full_rebuild: bool,
          multibody_joints: &MultibodyJointSet,
@@ -8332,7 +9125,7 @@ index da85cb5..22a30a5 100644
                  && local_aabb.mins.is_finite()
                  && local_aabb.maxs.is_finite()
 diff --git a/src/pipeline/physics_pipeline/solve.rs b/src/pipeline/physics_pipeline/solve.rs
-index 7ba3202..be40f23 100644
+index 7ba3202..1283023 100644
 --- a/src/pipeline/physics_pipeline/solve.rs
 +++ b/src/pipeline/physics_pipeline/solve.rs
 @@ -68,14 +68,37 @@ impl PhysicsPipeline {
@@ -8373,6 +9166,15 @@ index 7ba3202..be40f23 100644
  
          // Run the update's deferred (quality-only) tree optimization on another thread
          // while the narrow phase and solver don't need the tree;
+@@ -88,7 +111,7 @@ impl PhysicsPipeline {
+             // queue behind the `recv` waiting for it: deadlock. Hand those to the join
+             // point instead, which runs them inline.
+             #[cfg(feature = "parallel")]
+-            if rayon::current_num_threads() > 1 {
++            if crate::utils::in_parallel_pool() {
+                 let (tx, rx) = std::sync::mpsc::channel();
+                 let mut task = task;
+                 rayon::spawn(move || {
 @@ -109,6 +132,8 @@ impl PhysicsPipeline {
          self.counters.cd.broad_phase_time.pause();
          self.counters.cd.narrow_phase_time.resume();
@@ -8398,6 +9200,26 @@ index 7ba3202..be40f23 100644
              hooks,
              events,
          );
+@@ -238,8 +265,8 @@ impl PhysicsPipeline {
+             }
+         };
+         self.sleep_observations.clear();
+-        #[cfg(not(feature = "parallel"))]
+-        {
++        let run_parallel_solve = crate::utils::in_parallel_pool();
++        if !run_parallel_solve {
+             let dt = integration_parameters.dt;
+             let length_unit = integration_parameters.length_unit;
+             let soft_bodies: &SoftBodySet = soft_bodies;
+@@ -257,7 +284,7 @@ impl PhysicsPipeline {
+             }
+         }
+         #[cfg(feature = "parallel")]
+-        {
++        if run_parallel_solve {
+             use rayon::prelude::*;
+             let dt = integration_parameters.dt;
+             let length_unit = integration_parameters.length_unit;
 @@ -348,6 +375,7 @@ impl PhysicsPipeline {
          // step's changed contacts. The assemblies consume the buckets directly — nothing
          // is collected, selected or sorted per step.
@@ -8406,8 +9228,21 @@ index 7ba3202..be40f23 100644
          if !self.joint_selection_primed {
              impulse_joints.invalidate_selection_memo();
              self.joint_selection_primed = true;
+@@ -379,7 +407,11 @@ impl PhysicsPipeline {
+         // `num_threads` = 1 and it runs inline, skipping all cross-worker coordination.
+         if let Some(island_id) = islands.awake_island {
+             #[cfg(feature = "parallel")]
+-            let num_threads = rayon::current_num_threads();
++            let num_threads = if crate::utils::in_parallel_pool() {
++                rayon::current_num_threads()
++            } else {
++                1
++            };
+             #[cfg(not(feature = "parallel"))]
+             let num_threads = 1;
+ 
 diff --git a/src/pipeline/physics_pipeline/substep.rs b/src/pipeline/physics_pipeline/substep.rs
-index 913cc7a..a489382 100644
+index 913cc7a..7c846d4 100644
 --- a/src/pipeline/physics_pipeline/substep.rs
 +++ b/src/pipeline/physics_pipeline/substep.rs
 @@ -103,16 +103,19 @@ impl PhysicsPipeline {
@@ -8433,6 +9268,17 @@ index 913cc7a..a489382 100644
                      .compute_aabb(&next_pose)
                      .loosened(co.contact_skin() + prediction / 2.0);
                  aabb.merge(&next_aabb);
+@@ -120,8 +123,8 @@ impl PhysicsPipeline {
+             aabb
+         };
+ 
+-        #[cfg(not(feature = "parallel"))]
+-        {
++        let run_parallel_substep = crate::utils::in_parallel_pool();
++        if !run_parallel_substep {
+             for handle in islands.active_bodies() {
+                 let rb = bodies.index_mut_internal(handle);
+                 // Non-finite pose: leave the body at its last valid state for
 @@ -137,11 +140,12 @@ impl PhysicsPipeline {
                  // its colliders to its fresh pose and refreshes their AABBs instead.
                  if !rb.is_soft_frame() {
@@ -8447,6 +9293,15 @@ index 913cc7a..a489382 100644
                              if aabb.mins.is_finite() && aabb.maxs.is_finite() {
                                  self.end_step_collider_aabbs.push((*co_handle, aabb));
                              } else {
+@@ -158,7 +162,7 @@ impl PhysicsPipeline {
+         }
+ 
+         #[cfg(feature = "parallel")]
+-        {
++        if run_parallel_substep {
+             use rayon::prelude::*;
+ 
+             self.active_body_handles.clear();
 @@ -198,12 +202,13 @@ impl PhysicsPipeline {
                          // Cluster proxies' colliders: see the serial branch.
                          if !rb.is_soft_frame() {
@@ -9043,3 +9898,28 @@ index 5c72707..d38cbcf 100644
                          .is_ok_and(|hit| hit.intersecting)
                      {
                          return Some((co_handle, co));
+diff --git a/src/utils/mod.rs b/src/utils/mod.rs
+index 7e57e63..eeb8b67 100644
+--- a/src/utils/mod.rs
++++ b/src/utils/mod.rs
+@@ -182,6 +182,20 @@ where
+     return map.remove(key);
+ }
+ 
++/// True only when executing inside an installed `rayon::ThreadPool` with >1 worker threads.
++/// Never initializes Rayon's global thread pool.
++#[inline(always)]
++pub(crate) fn in_parallel_pool() -> bool {
++    #[cfg(feature = "parallel")]
++    {
++        rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
++    }
++    #[cfg(not(feature = "parallel"))]
++    {
++        false
++    }
++}
++
+ /// A raw pointer to an array of `T` that can be shared across threads.
+ ///
+ /// Safety: this is only sound if each element is accessed by at most one

@@ -10,7 +10,6 @@ import type {
 import { readRenderArrayView, routeWorldError } from '@forgeax/engine-ecs/projection';
 import { worldRead } from '@forgeax/engine-ecs/world-read';
 import { type Mat4, mat4, type Vec3, vec3 } from '@forgeax/engine-math';
-import { RhiError } from '@forgeax/engine-rhi';
 import {
   GlobalTransform,
   Transform,
@@ -27,6 +26,7 @@ import type {
   TextureAsset,
   WaterBodyAsset,
 } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
 import { packedPointShadowMatrices } from '../capture/cube-views';
 import { type ExtractedCloudLayer, extractStandardCloudLayer } from '../cloud/extract';
 import { selectCloudLightingEnvironment } from '../cloud/lighting/environment';

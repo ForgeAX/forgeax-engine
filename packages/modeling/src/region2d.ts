@@ -1,16 +1,21 @@
 import { ok, type Result } from '@forgeax/engine-types';
-import { tsBackend } from './compute/boolean-ts';
+import {
+  decodeRegion,
+  encodeRegion,
+  type Region2,
+  type Shape2,
+  tsBackend,
+} from './compute/boolean-ts';
 import {
   type ComputeJobResult,
   type ComputeOptions,
   type RegionJobParams,
   runComputeJob,
 } from './compute/job';
-import { decodeRegion, encodeRegion, type Region2, type Shape2 } from './compute/region-ts';
 import { cos, sin } from './dmath';
 import { invalidArgument, type ModelingError } from './errors';
+import { orient2d } from './geom';
 import { signedArea } from './polygon2d';
-import { orient2d } from './predicates';
 import type { Point2 } from './primitives';
 
 /** A region, one shape, or one counter-clockwise outline. */

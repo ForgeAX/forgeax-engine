@@ -24,7 +24,7 @@ import {
   createVfxRuntimeHost,
   observeStagePlan,
   validatedStagePlan,
-} from '@forgeax/engine-vfx-render';
+} from '@forgeax/engine-vfx/render';
 import { forgeaxBundlerAdapter } from 'virtual:forgeax/bundler';
 import { BOSS_ATTACK_TARGET, createBossScene, type BossSceneMaterials } from './scene';
 

@@ -40,7 +40,7 @@ it('keeps target material source opaque and receipt readback data explicit', () 
     'webgpu' | 'wgpu-native' | 'wgpu-webgl2' | 'null'
   >();
   expectTypeOf<FrameDomainObservation['metadata']['format']>().toEqualTypeOf<
-    import('@forgeax/engine-rhi').TextureFormat
+    import('@forgeax/engine-types').TextureFormat
   >();
   expectTypeOf<NonNullable<FrameReceiptObservation['observations']>>().toEqualTypeOf<
     readonly FrameDomainObservation[]

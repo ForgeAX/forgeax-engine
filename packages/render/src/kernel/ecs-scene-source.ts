@@ -1,3 +1,4 @@
+import { extractWorldSubsurfaceProfiles, type SubsurfaceProfileEntry } from './ecs-subsystems-sync';
 // Incremental, zero-O(N)-allocation ECS SceneSource for KernelStandardSceneRenderer.
 // Uses `@forgeax/engine-ecs` chunk-filtered change queries (`changed`) and `getStructureEpoch()`
 // to publish only spawned, despawned, metadata-changed, or moved entities as FXK1 SceneDeltas
@@ -23,6 +24,7 @@ import type {
   KernelStandardSceneRenderer,
   KernelStandardTextureInput,
   MorphGeometryKernelFeatureHandle,
+  RenderKernelExecutionTarget,
   Result,
   TextureId,
 } from '@forgeax/engine-render-kernel';
@@ -42,9 +44,9 @@ import { SpriteInstances } from '../components/sprite-instances';
 import { SpriteRegionOverride } from '../components/sprite-region-override';
 import { Visibility } from '../components/visibility';
 import { MaterialDomainMismatchError } from '../errors/render';
+import { renderMaterialContext } from '../extract/material-context';
 import { resolveVisibility, type VisibilitySnapshot } from '../extract/visibility';
 import { getTransparentSortConfig } from '../systems/transparent-sort-config';
-import type { WaterFluidBed } from '../water/fluid-kernel-feature';
 import {
   type ActiveMediumSurfaceArtifact,
   EcsAssetSync,
@@ -62,18 +64,26 @@ import {
   type ExtractWorldToKernelOptions,
   extractWorldViewToKernel,
   isIdentityMat4At,
+  type KernelObjectTint,
+  kernelObjectTint,
   writePoseMatrixAt,
 } from './ecs-extract';
 import { EcsGpuTextureSync } from './ecs-gpu-texture-sync';
 import { EcsGpuVertexSync, type GpuVertexBufferResolver } from './ecs-gpu-vertex-sync';
 import { EcsLodSync, type EcsLodSyncStats } from './ecs-lod-sync';
+import {
+  buildSlotSpecializationDiagnosticError,
+  getReplicaMaterialSlotResolver,
+  MaterialSlotDiagnosticTracker,
+} from './ecs-material-admission';
 import { EcsMorphSync } from './ecs-morph-sync';
 import { EcsPointsSync } from './ecs-points-sync';
 import { EcsSkinSync } from './ecs-skin-sync';
 import { EcsTerrainSync } from './ecs-terrain-sync';
-import { EcsWaterSync } from './ecs-water-sync';
 import { EntitySlotTable } from './entity-slot-table';
 import { KernelObjectIdRanges, objectIdRangeClass } from './kernel-object-id-ranges';
+import { resolveKernelCapabilities } from './kernel-render-capabilities';
+import type { KernelWater } from './kernel-water';
 import { MaterialUseIndex } from './material-use-index';
 
 export interface EcsSceneSourceSkinBinding {
@@ -113,6 +123,7 @@ export interface EcsSceneSourceSyncOptions {
    * composes already drawn views: it has no camera of its own to select for.
    */
   readonly keepMeshLevels?: boolean | undefined;
+  readonly preViewTranslation?: readonly [number, number, number] | undefined;
 }
 
 export interface EcsCapsuleShadowFrameState {
@@ -256,6 +267,19 @@ interface TrackedInstanceRange {
  * Steady-state frames touch only chunk-filtered changed entities and reuse flat TypedArray buffers
  * for packed transform publication (zero per-entity JS heap allocations).
  */
+/**
+ * The material program domain of the renderer's device, from the same kernel capabilities the
+ * publisher selects programs with. The HDR format does not enter it.
+ */
+function deviceMaterialContext(renderer: KernelStandardSceneRenderer) {
+  // Like the constructor, tolerate the renderer-less sources that unit tests build.
+  const kernel = (renderer as { readonly kernel?: RenderKernelExecutionTarget } | undefined)
+    ?.kernel;
+  if (kernel === undefined) return undefined;
+  const caps = resolveKernelCapabilities(kernel, renderer, 'rgba16float');
+  return renderMaterialContext(caps.rhiCaps, caps.deviceLimits).materialContext;
+}
+
 export class EcsSceneSource {
   readonly source: KernelSceneSource;
   private readonly resolveSkin: EcsSceneSourceOptions['resolveSkin'];
@@ -265,7 +289,7 @@ export class EcsSceneSource {
   private readonly derivedGeometrySync: EcsDerivedGeometrySync;
   private readonly pointsSync: EcsPointsSync;
   private readonly terrainSync: EcsTerrainSync;
-  private readonly waterSync: EcsWaterSync;
+  private water: Pick<KernelWater, 'hasSurfaces' | 'syncDraws' | 'clear'> | undefined;
   private readonly gpuTextureSync: EcsGpuTextureSync | undefined;
   private readonly externalTextureSync: EcsExternalTextureSync;
   private readonly objectIds = new KernelObjectIdRanges(1, OBJECT_ID_LIMIT);
@@ -275,15 +299,23 @@ export class EcsSceneSource {
   private readonly gpuVertexSync = new EcsGpuVertexSync();
   private readonly deformationSync = new EcsDeformationSync();
 
+  /** Skin palette sync state, for inspection and diagnostics. */
+  get skinning(): EcsSkinSync {
+    return this.skinSync;
+  }
+
   /** Cloth and flesh pose sync state, for inspection and diagnostics. */
   get deformation(): EcsDeformationSync {
     return this.deformationSync;
   }
   private compiled: CompiledWorldQueries | undefined;
   private lastStructureEpoch = -1;
+  private lastSubsystemStructureEpoch = -1;
   private readonly trackedSubmeshCounts = new Map<EntityHandle, number>();
   /** Material slots of every entity this source currently renders. */
   readonly materialUse = new MaterialUseIndex();
+  private readonly entityMeshKey = new Map<EntityHandle, number>();
+  private readonly meshUseEntities = new Map<number, Set<EntityHandle>>();
   private readonly despawnedScratch: EntityHandle[] = [];
   private readonly meshIdRanges = new Map<EntityHandle, number>();
   private readonly trackedSpriteTransformMeta = new Map<
@@ -309,6 +341,8 @@ export class EcsSceneSource {
   private activeExcludedEntities: ReadonlySet<EntityHandle> | undefined;
   private readonly trackedInstanceRanges = new Map<EntityHandle, TrackedInstanceRange>();
   private defaultMaterialRegistered = false;
+  private readonly slotDiagnostics = new MaterialSlotDiagnosticTracker();
+  private materialErrorListener: ((error: unknown) => void) | undefined;
   /** Entities that published a row this frame, and the plain meshes whose transform path is direct. */
   private readonly slots = new EntitySlotTable();
   private readonly upsertScratch: KernelStandardRenderObjectInput[] = [];
@@ -378,7 +412,12 @@ export class EcsSceneSource {
             unregisterExternalTexture: (key) => renderer.unregisterExternalTexture(key),
           },
     );
-    this.assetSync = new EcsAssetSync(source, this.gpuTextureSync, this.externalTextureSync);
+    this.assetSync = new EcsAssetSync(
+      source,
+      this.gpuTextureSync,
+      this.externalTextureSync,
+      deviceMaterialContext(renderer),
+    );
     this.derivedGeometrySync = new EcsDerivedGeometrySync(source, this.assetSync);
     this.pointsSync = new EcsPointsSync(source, this.assetSync, () => rendererCaps?.height ?? 600);
     this.terrainSync = new EcsTerrainSync(
@@ -396,20 +435,6 @@ export class EcsSceneSource {
           },
       rendererCaps?.supportsScene4Bgl,
     );
-    const kernelLimits = (
-      kernelObj as
-        | { readonly deviceLimits?: { readonly maxStorageBuffersPerShaderStage?: number } }
-        | undefined
-    )?.deviceLimits;
-    this.waterSync = new EcsWaterSync(source, {
-      supportsScene4Bgl: rendererCaps?.supportsScene4Bgl,
-      assets: kernelAssets,
-      maxStorageBuffersPerShaderStage: kernelLimits?.maxStorageBuffersPerShaderStage,
-      ensureOpaqueDepthTexture: (w, h) => {
-        const res = renderer.ensureOpaqueDepthSnapshotTexture?.(w, h);
-        return res?.ok ? res.value : undefined;
-      },
-    });
   }
 
   static create(
@@ -454,7 +479,7 @@ export class EcsSceneSource {
   }
 
   get hasTransmissiveMaterials(): boolean {
-    if (this.waterSync.hasActiveWater) return true;
+    if (this.water?.hasSurfaces === true) return true;
     for (const matKey of this.materialUse.materials()) {
       if (this.assetSync.isTransmissiveMaterial(matKey)) return true;
     }
@@ -524,6 +549,19 @@ export class EcsSceneSource {
     return this.source.supportsForwardExtras;
   }
 
+  get supportsScene4Bgl(): boolean {
+    return this.source.supportsScene4Bgl;
+  }
+
+  setMaterialErrorListener(listener: ((error: unknown) => void) | undefined): void {
+    this.materialErrorListener = listener;
+  }
+
+  private emitMaterialAdmissionError(world: World, error: unknown): void {
+    this.materialErrorListener?.(error);
+    routeWorldError(world, error, { systemName: 'KernelRenderHost.material-admission' });
+  }
+
   registerCustomShader(
     key: KernelResourceKey,
     code: string,
@@ -585,6 +623,79 @@ export class EcsSceneSource {
    * Synchronizes only dirty/spawned/despawned ECS renderables into the shared Rust `RenderKernel`.
    * Does not trigger presentation; compose with `renderer.renderCompositeFrame(...)` or another host.
    */
+  private lastPreViewTranslation: readonly [number, number, number] = [0, 0, 0];
+
+  private updatePreViewTranslationState(next?: readonly [number, number, number]): {
+    readonly pvt: readonly [number, number, number];
+    readonly pvtChanged: boolean;
+  } {
+    const pvt = next ?? [0, 0, 0];
+    const prev = this.lastPreViewTranslation;
+    const pvtChanged = pvt[0] !== prev[0] || pvt[1] !== prev[1] || pvt[2] !== prev[2];
+    this.lastPreViewTranslation = [pvt[0], pvt[1], pvt[2]];
+    return { pvt, pvtChanged };
+  }
+
+  private applyPreViewTranslationToScratch(pvt: readonly [number, number, number]): void {
+    if (pvt[0] === 0 && pvt[1] === 0 && pvt[2] === 0) return;
+    for (let i = 0; i < this.upsertScratch.length; i++) {
+      const u = this.upsertScratch[i];
+      if (u?.worldMatrix !== undefined) {
+        const m = new Float32Array(u.worldMatrix);
+        m[12] = (m[12] ?? 0) + pvt[0];
+        m[13] = (m[13] ?? 0) + pvt[1];
+        m[14] = (m[14] ?? 0) + pvt[2];
+        this.upsertScratch[i] = { ...u, worldMatrix: m };
+      }
+    }
+    for (let i = 0; i < this.dirtyCount; i++) {
+      const base = i * 16;
+      this.dirtyMatrices[base + 12] = (this.dirtyMatrices[base + 12] ?? 0) + pvt[0];
+      this.dirtyMatrices[base + 13] = (this.dirtyMatrices[base + 13] ?? 0) + pvt[1];
+      this.dirtyMatrices[base + 14] = (this.dirtyMatrices[base + 14] ?? 0) + pvt[2];
+    }
+  }
+
+  private syncOptionalGeometrySubsystems(
+    world: World,
+    queries: CompiledWorldQueries,
+    fullScan: boolean,
+    options?: EcsSceneSourceSyncOptions,
+  ) {
+    const currentStructEpoch = world.getStructureEpoch();
+    const subsystemStructChanged =
+      fullScan || currentStructEpoch !== this.lastSubsystemStructureEpoch;
+    this.lastSubsystemStructureEpoch = currentStructEpoch;
+
+    const newlySkinned =
+      subsystemStructChanged || this.skinSync.activeCount > 0
+        ? this.skinSync.sync(world, this.source)
+        : undefined;
+    const capsuleChanged =
+      subsystemStructChanged ||
+      this.lastCapsuleShadowState.requested > 0 ||
+      this.capsuleSuppressedEntities.size > 0
+        ? this.syncCapsuleShadowState(
+            world,
+            queries.capsuleShadow,
+            options?.hasDirectionalShadow === true,
+            options?.forwardPrepassDisabled === true,
+          )
+        : undefined;
+    const morphChanged = this.autoSyncAssets
+      ? this.morphSync.sync(world, this.source, this.assetSync, options?.forceCpuMorph === true)
+      : undefined;
+    const gpuVertexChanged =
+      this.autoSyncAssets && (subsystemStructChanged || this.gpuVertexSync.activeCount > 0)
+        ? this.gpuVertexSync.sync(world, this.source, this.assetSync)
+        : undefined;
+    const deformChanged =
+      this.autoSyncAssets && (subsystemStructChanged || this.deformationSync.activeCount > 0)
+        ? this.deformationSync.sync(world, this.assetSync)
+        : undefined;
+    return { newlySkinned, capsuleChanged, morphChanged, gpuVertexChanged, deformChanged };
+  }
+
   sync(
     world: World,
     options?: EcsSceneSourceSyncOptions,
@@ -604,6 +715,8 @@ export class EcsSceneSource {
       sortCfg.yzAlpha,
       true,
     );
+    const { pvt, pvtChanged } = this.updatePreViewTranslationState(options?.preViewTranslation);
+
     const fullScan = this.ensureQueriesForWorld(world);
     const queries = this.compiled;
     if (queries === undefined) {
@@ -617,23 +730,9 @@ export class EcsSceneSource {
 
     this.activeVisibility = resolveVisibility(world);
     this.activeExcludedEntities = options?.excludedEntities;
-    const newlySkinned = this.skinSync.sync(world, this.source);
-    const capsuleChanged = this.syncCapsuleShadowState(
-      world,
-      queries.capsuleShadow,
-      options?.hasDirectionalShadow === true,
-      options?.forwardPrepassDisabled === true,
-    );
-    const morphChanged = this.autoSyncAssets
-      ? this.morphSync.sync(world, this.source, this.assetSync, options?.forceCpuMorph === true)
-      : undefined;
-    const gpuVertexChanged = this.autoSyncAssets
-      ? this.gpuVertexSync.sync(world, this.source, this.assetSync)
-      : undefined;
-    const deformChanged = this.autoSyncAssets
-      ? this.deformationSync.sync(world, this.assetSync)
-      : undefined;
-    if (fullScan) {
+    const { newlySkinned, capsuleChanged, morphChanged, gpuVertexChanged, deformChanged } =
+      this.syncOptionalGeometrySubsystems(world, queries, fullScan, options);
+    if (fullScan || pvtChanged) {
       this.syncFullInitial(world, queries);
     } else {
       this.syncIncrementalDelta(world, queries);
@@ -649,7 +748,7 @@ export class EcsSceneSource {
       deformChanged,
     );
     if (this.autoSyncAssets) {
-      this.republishReplacedAssets(world, queries);
+      this.republishReplacedAssets(world, queries, options?.elapsedSeconds);
       this.syncDerivedGeometry(world, options?.elapsedSeconds ?? 0);
       if (options?.keepMeshLevels !== true)
         this.lodSync.syncFrame(
@@ -661,6 +760,7 @@ export class EcsSceneSource {
         );
     }
 
+    this.applyPreViewTranslationToScratch(pvt);
     const res = this.source.syncIncremental({
       upserts: this.upsertScratch.length > 0 ? this.upsertScratch : undefined,
       removedEntityIds: this.removedScratch.length > 0 ? this.removedScratch : undefined,
@@ -695,23 +795,39 @@ export class EcsSceneSource {
     return res;
   }
 
-  /** Re-publishes every entity whose mesh or material asset was replaced since the last sync. */
-  private republishReplacedAssets(world: World, queries: CompiledWorldQueries): void {
-    const replacedMeshKeys = this.assetSync.syncTrackedRevisions(world);
+  /** Re-publishes every entity whose mesh or material asset was replaced since the last sync (O(K), zero full-world scan). */
+  private republishReplacedAssets(
+    world: World,
+    queries: CompiledWorldQueries,
+    elapsedSeconds?: number,
+  ): void {
+    const replacedMeshKeys = this.assetSync.syncTrackedRevisions(world, elapsedSeconds);
     const replacedMatKeys = this.assetSync.consumeReplacedMaterialKeys();
     const meshes = replacedMeshKeys !== undefined && replacedMeshKeys.size > 0;
     const materials = replacedMatKeys !== undefined && replacedMatKeys.size > 0;
     if (!meshes && !materials) return;
-    queries.all.forEach((row) => {
-      const meshMatch = replacedMeshKeys?.has(Number(row.get(MeshFilter).assetHandle)) === true;
-      const matMatch =
-        replacedMatKeys !== undefined &&
-        row.get(MeshRenderer).materials.some((m) => replacedMatKeys.has(Number(m)));
-      if (meshMatch || matMatch) this.visitUpsertRow(world, row);
-    });
+
+    const affected = new Set<EntityHandle>();
+    if (meshes && replacedMeshKeys !== undefined) {
+      for (const mk of replacedMeshKeys) {
+        const users = this.meshUseEntities.get(mk);
+        if (users !== undefined) {
+          for (const e of users) affected.add(e);
+        }
+      }
+    }
+    if (materials && replacedMatKeys !== undefined) {
+      for (const matk of replacedMatKeys) {
+        for (const e of this.materialUse.usersOfAnySlot(matk)) affected.add(e);
+      }
+    }
+    for (const entity of affected) {
+      const row = queries.all.at(entity);
+      if (row !== undefined) this.visitUpsertRow(world, row);
+    }
   }
 
-  /** Upserts again every row whose skin, capsule shadow, morph, gpu vertex, or deformed mesh changed this frame. */
+  /** Upserts again every row whose skin, capsule shadow, morph, gpu vertex, or deformed mesh changed this frame (O(K), zero full-world scan). */
   private upsertChangedGeometry(
     world: World,
     queries: CompiledWorldQueries,
@@ -721,26 +837,60 @@ export class EcsSceneSource {
     gpuVertexChanged: ReadonlySet<EntityHandle> | undefined,
     deformChanged: ReadonlySet<EntityHandle> | undefined,
   ): void {
-    if (
-      !newlySkinned?.size &&
-      !capsuleChanged?.size &&
-      !morphChanged?.size &&
-      !gpuVertexChanged?.size &&
-      !deformChanged?.size
-    ) {
-      return;
-    }
-    queries.all.forEach((row) => {
-      if (
-        newlySkinned?.has(row.entity) ||
-        capsuleChanged?.has(row.entity) ||
-        morphChanged?.has(row.entity) ||
-        gpuVertexChanged?.has(row.entity) ||
-        deformChanged?.has(row.entity)
-      ) {
-        this.visitUpsertRow(world, row);
+    const sets = [newlySkinned, capsuleChanged, morphChanged, gpuVertexChanged, deformChanged];
+    let any = false;
+    for (let i = 0; i < sets.length; i += 1) {
+      const set = sets[i];
+      if (set && set.size > 0) {
+        any = true;
+        break;
       }
-    });
+    }
+    if (!any) return;
+
+    const visited = new Set<EntityHandle>();
+    for (let i = 0; i < sets.length; i += 1) {
+      const set = sets[i];
+      if (!set || set.size === 0) continue;
+      for (const entity of set) {
+        if (visited.has(entity)) continue;
+        visited.add(entity);
+        const row = queries.all.at(entity);
+        if (row !== undefined) this.visitUpsertRow(world, row);
+      }
+    }
+  }
+
+  private trackMeshUse(entity: EntityHandle, meshKey: number): void {
+    const prev = this.entityMeshKey.get(entity);
+    if (prev === meshKey) return;
+    if (prev !== undefined) {
+      const prevSet = this.meshUseEntities.get(prev);
+      if (prevSet !== undefined) {
+        prevSet.delete(entity);
+        if (prevSet.size === 0) this.meshUseEntities.delete(prev);
+      }
+    }
+    this.entityMeshKey.set(entity, meshKey);
+    if (meshKey > 0) {
+      let set = this.meshUseEntities.get(meshKey);
+      if (set === undefined) {
+        set = new Set();
+        this.meshUseEntities.set(meshKey, set);
+      }
+      set.add(entity);
+    }
+  }
+
+  private untrackMeshUse(entity: EntityHandle): void {
+    const prev = this.entityMeshKey.get(entity);
+    if (prev === undefined) return;
+    this.entityMeshKey.delete(entity);
+    const prevSet = this.meshUseEntities.get(prev);
+    if (prevSet !== undefined) {
+      prevSet.delete(entity);
+      if (prevSet.size === 0) this.meshUseEntities.delete(prev);
+    }
   }
 
   private syncDerivedGeometry(world: World, elapsedSeconds: number): void {
@@ -748,7 +898,7 @@ export class EcsSceneSource {
     for (const obj of derived.upserts) this.upsertScratch.push(obj);
     for (const id of derived.removedIds) this.removedScratch.push(id);
     this.terrainSync.sync(world, this.upsertScratch, this.removedScratch);
-    this.waterSync.sync(world, elapsedSeconds, this.upsertScratch, this.removedScratch);
+    this.water?.syncDraws(world, elapsedSeconds, this.upsertScratch, this.removedScratch);
   }
 
   consumeUnresolvedVideoErrorCount(): number {
@@ -761,56 +911,19 @@ export class EcsSceneSource {
     );
   }
 
-  /** Lets water bodies sample the fluid simulation fields the host runs for them. */
-  setWaterFluidFields(provider: EcsWaterSync['fluidField']): void {
-    this.waterSync.fluidField = provider;
-  }
-
-  /** The waves a water body entity's surface was last drawn with. */
-  waterBodyWaves(bodyEntity: number): ReturnType<EcsWaterSync['bodyWaves']> {
-    return this.waterSync.bodyWaves(bodyEntity);
-  }
-
-  /** Lets water bodies read the bed of their Zone's WaterInfo capture. */
-  setWaterZoneBed(provider: EcsWaterSync['zoneBed']): void {
-    this.waterSync.zoneBed = provider;
-  }
-
-  /** Lets water bodies read the full published WaterInfo capture of their Zone. */
-  setWaterZoneInfo(provider: EcsWaterSync['zoneWaterInfo']): void {
-    this.waterSync.zoneWaterInfo = provider;
-  }
-
-  /** Ensures and binds the current-resolution opaque scene depth snapshot for SLW refraction. */
-  syncWaterOpaqueDepth(width: number, height: number): void {
-    if (this.waterSync.hasActiveWater) this.waterSync.syncOpaqueDepthTexture(width, height);
-  }
-
-  /** Lets water bodies whose material names the World ocean patch output sample its field. */
-  setWaterOceanField(provider: EcsWaterSync['oceanField']): void {
-    this.waterSync.oceanField = provider;
-  }
-
-  /** The terrain bed under a water body entity, as the shallow fluid solver reads it. */
-  waterFluidBed(
-    renderer: KernelStandardSceneRenderer,
-    bodyEntity: number,
-  ): WaterFluidBed | undefined {
-    const baked = this.waterSync.bathymetry(bodyEntity);
-    if (baked === undefined) return undefined;
-    if ('captured' in baked) return baked.captured;
-    const key = baked.bathy.textureKey;
-    const texture = renderer.getTextureId(this.source.scopeKey(key)) ?? renderer.getTextureId(key);
-    if (texture === undefined) return undefined;
-    const { minX, minZ, invSpanX, invSpanZ } = baked.bathy;
-    return { texture, minX, minZ, invSpanX, invSpanZ, levelY: baked.levelY };
+  /** The water whose surface draws join this source's derived geometry. */
+  setWater(water: Pick<KernelWater, 'hasSurfaces' | 'syncDraws' | 'clear'> | undefined): void {
+    this.water = water;
   }
 
   dispose(): void {
     this.compiled = undefined;
     this.lastStructureEpoch = -1;
+    this.lastSubsystemStructureEpoch = -1;
     this.trackedSubmeshCounts.clear();
     this.materialUse.clear();
+    this.entityMeshKey.clear();
+    this.meshUseEntities.clear();
     this.meshIdRanges.clear();
     this.objectIds.clear();
     this.trackedSpriteTransformMeta.clear();
@@ -825,8 +938,9 @@ export class EcsSceneSource {
     this.derivedGeometrySync.clear();
     this.pointsSync.clear();
     this.terrainSync.clear();
-    this.waterSync.clear();
+    this.water?.clear();
     this.lodSync.clear();
+    this.slotDiagnostics.clear();
     this.assetSync.clear();
     this.skinSync.clear();
     this.morphSync.clear(this.source, this.assetSync);
@@ -849,6 +963,8 @@ export class EcsSceneSource {
     this.lodSync.removeAll(this.removedScratch);
     this.trackedSubmeshCounts.clear();
     this.materialUse.clear();
+    this.entityMeshKey.clear();
+    this.meshUseEntities.clear();
     this.objectIds.clear();
     this.trackedSpriteTransformMeta.clear();
     this.trackedInstanceRanges.clear();
@@ -1096,7 +1212,7 @@ export class EcsSceneSource {
   }
 
   get hasActiveWater(): boolean {
-    return this.waterSync.hasActiveWater;
+    return this.water?.hasSurfaces === true;
   }
 
   get singleLayerMediumMaterialCount(): number {
@@ -1220,7 +1336,10 @@ export class EcsSceneSource {
     for (const entity of this.materialUse.entities()) {
       if (allQuery.at(entity) === undefined) this.despawnedScratch.push(entity);
     }
-    for (const entity of this.despawnedScratch) this.materialUse.remove(entity);
+    for (const entity of this.despawnedScratch) {
+      this.materialUse.remove(entity);
+      this.untrackMeshUse(entity);
+    }
     this.despawnedScratch.length = 0;
     for (const entity of this.trackedSubmeshCounts.keys()) {
       if (allQuery.at(entity) === undefined) {
@@ -1246,7 +1365,9 @@ export class EcsSceneSource {
   }
 
   private removeTrackedEntity(entity: EntityHandle): void {
+    this.slotDiagnostics.forgetEntity(entity as number);
     this.materialUse.remove(entity);
+    this.untrackMeshUse(entity);
     this.releaseTrackedRenderObjects(entity);
   }
 
@@ -1258,12 +1379,13 @@ export class EcsSceneSource {
     matHandles: readonly (import('@forgeax/engine-types').AssetHandle | undefined)[],
     worldMatrix: Float32Array,
     instances: { readonly transforms: Float32Array } | undefined,
-    hasSkin: boolean,
+    skin: EcsSceneSourceSkinBinding | undefined,
     castShadow: boolean,
     receiveShadow: boolean,
     frustumCulled: boolean,
     layerMask: number,
     lightingChannels: number,
+    tint: KernelObjectTint | undefined,
   ): boolean {
     const instTransforms =
       instances !== undefined && instances.transforms.length >= 16
@@ -1271,7 +1393,6 @@ export class EcsSceneSource {
         : undefined;
     const hasLodChain =
       this.autoSyncAssets &&
-      !hasSkin &&
       effectiveMeshKey === meshKey &&
       this.assetSync.getMeshLodChain(meshKey) !== undefined;
     if (hasLodChain) {
@@ -1284,9 +1405,12 @@ export class EcsSceneSource {
         instTransforms,
         castShadow,
         receiveShadow,
-        frustumCulled,
+        // Bind-pose bounds cannot bound a skinned pose, as for regular skinned draws.
+        frustumCulled && skin === undefined,
         layerMask,
         lightingChannels,
+        skin,
+        tint,
       );
       return true;
     }
@@ -1305,6 +1429,7 @@ export class EcsSceneSource {
         frustumCulled,
         layerMask,
         lightingChannels,
+        tint,
       );
       return true;
     }
@@ -1340,6 +1465,7 @@ export class EcsSceneSource {
     const renderer = row.get(MeshRenderer);
     const matHandles = renderer.materials;
     this.materialUse.set(entity, matHandles);
+    this.trackMeshUse(entity, meshKey);
     if (this.autoSyncAssets) {
       this.assetSync.ensureMesh(world, filter.assetHandle);
     }
@@ -1351,10 +1477,11 @@ export class EcsSceneSource {
     const layerMask = renderer.renderLayers >>> 0 || 1;
     const lightingChannels =
       renderer.lightingChannels === undefined ? 0xffff_ffff : renderer.lightingChannels >>> 0;
+    const tint = kernelObjectTint(renderer.tint);
     const skin =
       this.resolveSkin?.(entity, world) ??
       (this.skinSync.hasActiveSkin(entity)
-        ? { skinKey: entity, skinInLocalSpace: false }
+        ? { skinKey: this.skinSync.skinKeyOf(entity), skinInLocalSpace: false }
         : undefined);
     const spriteInst = row.get(SpriteInstances);
     const layerComp = row.get(Layer);
@@ -1376,6 +1503,7 @@ export class EcsSceneSource {
         renderer.frustumCulled !== false,
         layerMask,
         lightingChannels,
+        tint,
       );
       this.slots.mark(entity);
       return;
@@ -1398,12 +1526,13 @@ export class EcsSceneSource {
         matHandles,
         worldMatrix,
         row.get(Instances),
-        skin !== undefined,
+        skin,
         castShadow,
         receiveShadow,
         renderer.frustumCulled !== false,
         layerMask,
         lightingChannels,
+        tint,
       )
     ) {
       this.slots.mark(entity);
@@ -1427,8 +1556,40 @@ export class EcsSceneSource {
       regionOverride,
       layerValue,
       lightingChannels,
+      tint,
     );
     this.slots.mark(entity);
+  }
+
+  /**
+   * Uploads what one MeshRenderer entity draws with (its mesh, LOD chain, materials and their
+   * textures) through the owners its first drawn row uses, without emitting a row. A Level
+   * prepares its Disabled members this way, so activation selects resident resources.
+   */
+  prepareEntityResources(world: World, entity: EntityHandle): boolean {
+    if (!this.autoSyncAssets) return false;
+    const filter = world.get(entity, MeshFilter);
+    const renderer = world.get(entity, MeshRenderer);
+    if (!filter.ok || !renderer.ok) return false;
+    const meshHandle = filter.value.assetHandle;
+    const meshKey = Number(meshHandle);
+    if (meshKey <= 0) return false;
+    this.assetSync.ensureMesh(world, meshHandle);
+    this.assetSync.resolveMeshLodChain(world, meshKey);
+    const materials = renderer.value.materials;
+    this.assetSync.resolveUv1MeshKey(world, meshHandle, materials[0]);
+    const region = world.hasComponent(entity, SpriteRegionOverride)
+      ? world.get(entity, SpriteRegionOverride)
+      : undefined;
+    this.resolveSubmeshMaterials(
+      world,
+      entity,
+      meshKey,
+      materials,
+      region?.ok === true ? region.value.region : undefined,
+      true,
+    );
+    return true;
   }
 
   getCapsuleShadowState(): EcsCapsuleShadowFrameState {
@@ -1611,12 +1772,120 @@ export class EcsSceneSource {
     return changed;
   }
 
+  private resolveReplicaDeferredSlot(
+    world: World,
+    reportedEntity: number,
+    slotIdx: number,
+    replicaSlot: import('./ecs-material-admission').ReplicaMaterialSlotStatus | undefined,
+    preparing: boolean,
+  ): boolean {
+    if (replicaSlot?.unresolvedSourceHandle === undefined) return false;
+    if (!preparing && replicaSlot.refused?.code === 'material-specialization-not-cooked') {
+      const srcHandle = replicaSlot.refused.sourceHandle;
+      if (this.slotDiagnostics.shouldEmit(reportedEntity, slotIdx, srcHandle, 0, 'refused')) {
+        const devCtx = this.assetSync.getDeviceContext();
+        const diag = buildSlotSpecializationDiagnosticError(
+          {
+            revision: 0,
+            error: Object.assign(
+              new Error(
+                `Material ${replicaSlot.refused.guid ?? srcHandle} specialization is not cooked`,
+              ),
+              { code: 'material-specialization-not-cooked' },
+            ),
+            materialGuid: replicaSlot.refused.guid,
+            context: devCtx,
+          },
+          {
+            entity: reportedEntity,
+            slot: slotIdx,
+            materialHandle: srcHandle,
+            materialGuid: replicaSlot.refused.guid,
+            context: devCtx,
+          },
+        );
+        this.emitMaterialAdmissionError(world, diag);
+      }
+    }
+    return true;
+  }
+
+  private resolveAdmittedSubmeshSlot(
+    world: World,
+    reportedEntity: number,
+    slotIdx: number,
+    subIdx: number,
+    meshKey: number,
+    fallbackHandle: import('@forgeax/engine-types').AssetHandle | undefined,
+    rawKey: number,
+    reportedMatHandle: number,
+    regionOverride: ArrayLike<number> | undefined,
+    preparing: boolean,
+    isSkinned: boolean,
+  ):
+    | { readonly subIdx: number; readonly matKey: KernelResourceKey; readonly rawMatKey: number }
+    | undefined {
+    if (this.autoSyncAssets && fallbackHandle !== undefined) {
+      this.assetSync.ensureMaterial(world, fallbackHandle);
+    }
+    if (this.assetSync.isLightFunctionMaterial(rawKey)) {
+      if (!preparing) {
+        this.emitMaterialAdmissionError(
+          world,
+          new MaterialDomainMismatchError({
+            entity: reportedEntity as EntityHandle,
+            materialHandle: reportedMatHandle,
+            consumer: 'MeshRenderer',
+            expectedDomains: ['surface'],
+            actualDomain: 'light-function',
+          }),
+        );
+      }
+      return undefined;
+    }
+    const slotFailure = this.assetSync.getMaterialSlotFailure(world, rawKey, meshKey, isSkinned);
+    if (slotFailure !== undefined) {
+      if (!preparing) {
+        const extraSig = `${slotFailure.context?.geometry ?? 'mesh'}:${this.assetSync.meshHasVertexColors(meshKey) ? 1 : 0}`;
+        if (
+          this.slotDiagnostics.shouldEmit(
+            reportedEntity,
+            slotIdx,
+            rawKey,
+            slotFailure.revision,
+            extraSig,
+          )
+        ) {
+          this.emitMaterialAdmissionError(
+            world,
+            buildSlotSpecializationDiagnosticError(slotFailure, {
+              entity: reportedEntity,
+              slot: slotIdx,
+              materialHandle: reportedMatHandle,
+              context: slotFailure.context,
+            }),
+          );
+        }
+      }
+      return undefined;
+    }
+    if (this.assetSync.isMissingMaterialAsset(rawKey)) return undefined;
+    if (!preparing) this.slotDiagnostics.clearSlot(reportedEntity, slotIdx);
+    const overridden =
+      regionOverride !== undefined
+        ? this.assetSync.ensureSpriteRegionMaterial(rawKey, regionOverride)
+        : this.assetSync.ensureMeshCompatibleMaterial(rawKey, meshKey);
+    return { subIdx, matKey: overridden ?? rawKey, rawMatKey: rawKey };
+  }
+
   private resolveSubmeshMaterials(
     world: World,
     entity: EntityHandle,
     meshKey: number,
     matHandles: readonly (import('@forgeax/engine-types').AssetHandle | undefined)[],
     regionOverride?: ArrayLike<number> | undefined,
+    preparing = false,
+    hasActiveSkin = false,
   ): readonly {
     readonly subIdx: number;
     readonly matKey: KernelResourceKey;
@@ -1630,6 +1899,8 @@ export class EcsSceneSource {
       this.assetSync.getMeshSubmeshCount(meshKey),
       meshDefaults?.length ?? 0,
     );
+    const replicaResolver = getReplicaMaterialSlotResolver(world);
+    const isSkinned = hasActiveSkin || this.skinSync.hasActiveSkin(entity);
     const resolved: {
       readonly subIdx: number;
       readonly matKey: KernelResourceKey;
@@ -1637,34 +1908,35 @@ export class EcsSceneSource {
     }[] = [];
     for (let subIdx = 0; subIdx < subCount; subIdx++) {
       const slotIdx = subMeta?.[subIdx]?.materialSlot ?? subIdx;
+      const replicaSlot = replicaResolver?.(entity as number, slotIdx);
+      const reportedEntity = replicaSlot?.sourceEntity ?? (entity as number);
       const explicitHandle = matHandles[slotIdx];
       const explicitKey = explicitHandle === undefined ? 0 : Number(explicitHandle);
+      if (
+        explicitKey === 0 &&
+        this.resolveReplicaDeferredSlot(world, reportedEntity, slotIdx, replicaSlot, preparing)
+      ) {
+        continue;
+      }
       const fallbackHandle = explicitKey > 0 ? explicitHandle : meshDefaults?.[subIdx];
       const rawKey = fallbackHandle === undefined ? 0 : Number(fallbackHandle);
       if (rawKey > 0 && Number.isFinite(rawKey)) {
-        if (this.autoSyncAssets && fallbackHandle !== undefined) {
-          this.assetSync.ensureMaterial(world, fallbackHandle);
-        }
-        if (this.assetSync.isLightFunctionMaterial(rawKey)) {
-          routeWorldError(
-            world,
-            new MaterialDomainMismatchError({
-              entity,
-              materialHandle: rawKey,
-              consumer: 'MeshRenderer',
-              expectedDomains: ['surface'],
-              actualDomain: 'light-function',
-            }),
-            { systemName: 'KernelRenderHost.material-admission' },
-          );
-          continue;
-        }
-        const overridden =
-          regionOverride !== undefined
-            ? this.assetSync.ensureSpriteRegionMaterial(rawKey, regionOverride)
-            : this.assetSync.ensureTopologyMaterial(rawKey, meshKey);
-        resolved.push({ subIdx, matKey: overridden ?? rawKey, rawMatKey: rawKey });
-      } else {
+        const entry = this.resolveAdmittedSubmeshSlot(
+          world,
+          reportedEntity,
+          slotIdx,
+          subIdx,
+          meshKey,
+          fallbackHandle,
+          rawKey,
+          replicaSlot?.resolveSourceHandle?.(rawKey) ?? rawKey,
+          regionOverride,
+          preparing,
+          isSkinned,
+        );
+        if (entry !== undefined) resolved.push(entry);
+      } else if (!preparing) {
+        this.slotDiagnostics.clearSlot(reportedEntity, slotIdx);
         this.ensureDefaultMaterial();
         resolved.push({ subIdx, matKey: DEFAULT_KERNEL_MATERIAL_KEY, rawMatKey: 0 });
       }
@@ -1684,9 +1956,19 @@ export class EcsSceneSource {
     frustumCulled: boolean,
     layerMask: number,
     lightingChannels: number,
+    skin: EcsSceneSourceSkinBinding | undefined,
+    tint: KernelObjectTint | undefined,
   ): void {
     this.releaseTrackedRenderObjects(entity);
-    const resolved = this.resolveSubmeshMaterials(world, entity, meshKey, matHandles);
+    const resolved = this.resolveSubmeshMaterials(
+      world,
+      entity,
+      meshKey,
+      matHandles,
+      undefined,
+      false,
+      skin !== undefined,
+    );
     if (resolved.length === 0) return;
     this.lodSync.upsertEntity(
       {
@@ -1700,6 +1982,8 @@ export class EcsSceneSource {
         frustumCulled,
         layerMask,
         lightingChannels,
+        skin,
+        tint,
       },
       this.removedScratch,
     );
@@ -1720,6 +2004,7 @@ export class EcsSceneSource {
     regionOverride: ArrayLike<number> | undefined,
     layerValue: number,
     lightingChannels: number,
+    tint: KernelObjectTint | undefined,
   ): void {
     const prevCount = this.trackedSubmeshCounts.get(entity) ?? 0;
     const skinFields =
@@ -1736,6 +2021,8 @@ export class EcsSceneSource {
       meshKey,
       matHandles,
       regionOverride,
+      false,
+      skin !== undefined,
     );
     const firstRawKey = resolved[0]?.rawMatKey ?? 0;
     const spritePivot = firstRawKey > 0 ? this.assetSync.getSpritePivot(firstRawKey) : undefined;
@@ -1855,7 +2142,7 @@ export class EcsSceneSource {
       const nonSurfaceMesh = this.assetSync.isNonSurfaceMeshTopology(meshKey);
       this.upsertScratch.push({
         entityId: baseId + entry.slotOffset,
-        meshKey: effectiveMeshKey,
+        meshKey: this.assetSync.resolveDrawMeshKey(meshKey, effectiveMeshKey, entry.rawMatKey),
         submeshIndex: entry.subIdx,
         materialKey: entry.matKey,
         worldMatrix,
@@ -1872,6 +2159,7 @@ export class EcsSceneSource {
         frustumCulled,
         layerMask,
         lightingChannels,
+        tint,
         renderOrder: encodeLayerRenderOrder(layerValue),
         ...skinFields,
       });
@@ -1890,6 +2178,7 @@ export class EcsSceneSource {
     frustumCulled: boolean,
     layerMask: number,
     lightingChannels: number,
+    tint: KernelObjectTint | undefined,
   ): void {
     this.releaseTrackedRenderObjects(entity);
     const tCount = Math.floor(transforms.length / 16);
@@ -1934,6 +2223,7 @@ export class EcsSceneSource {
         frustumCulled,
         layerMask,
         lightingChannels,
+        tint,
         renderOrder: encodeLayerRenderOrder(layerValue),
       });
     }
@@ -1969,6 +2259,7 @@ export class EcsSceneSource {
     frustumCulled: boolean,
     layerMask: number,
     lightingChannels: number,
+    tint: KernelObjectTint | undefined,
   ): void {
     this.releaseTrackedRenderObjects(entity);
     const instanceCount = Math.floor(transforms.length / 16);
@@ -1992,10 +2283,11 @@ export class EcsSceneSource {
         const entry = validMats[m] as {
           readonly subIdx: number;
           readonly matKey: KernelResourceKey;
+          readonly rawMatKey: number;
         };
         this.upsertScratch.push({
           entityId: baseId + cursor,
-          meshKey: renderMeshKey,
+          meshKey: this.assetSync.resolveDrawMeshKey(meshKey, renderMeshKey, entry.rawMatKey),
           submeshIndex: entry.subIdx,
           materialKey: entry.matKey,
           worldMatrix: mat,
@@ -2005,6 +2297,7 @@ export class EcsSceneSource {
           frustumCulled,
           layerMask,
           lightingChannels,
+          tint,
         });
         cursor += 1;
       }
@@ -2099,6 +2392,10 @@ export class EcsSceneSource {
     this.dirtyCount += subCount;
     this.slots.markTransform(entity);
     if (spriteMeta === undefined) this.slots.rememberPlain(entity, baseId, subCount);
+  }
+
+  extractSubsurfaceProfiles(world: World): readonly SubsurfaceProfileEntry[] {
+    return extractWorldSubsurfaceProfiles(world);
   }
 }
 

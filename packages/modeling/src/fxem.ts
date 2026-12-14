@@ -100,22 +100,6 @@ export function encodeSnapshotWithMaps(source: EditMesh): {
   };
 }
 
-/** Publish source-face IDs in the same canonical face order as the encoded surface. */
-export function encodeSnapshotWithFaceSources(
-  mesh: EditMesh,
-  source: ArrayLike<number>,
-  sourceCount = Infinity,
-) {
-  const { bytes, faceMap } = encodeSnapshotWithMaps(mesh);
-  const face = new Int32Array(mesh.faceCount).fill(-1);
-  for (let f = 0; f < faceMap.length; f++) {
-    const target = faceMap[f] as number;
-    const id = source[f] as number;
-    if (target >= 0 && id >= 0 && id < sourceCount) face[target] = id;
-  }
-  return { bytes, face };
-}
-
 /**
  * Fast non-canonical snapshot encoding for read-only analysis jobs. When `source`
  * already has dense vertex/edge/face slots (no free-list holes), serializes its

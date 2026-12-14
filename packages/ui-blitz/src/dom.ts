@@ -3,7 +3,9 @@ import {
   parseHtmlAuthoring,
   UI_AUTHORING_PROFILE,
 } from '@forgeax/engine-ui/authoring';
-import { UiClassList, UiStyleDeclaration } from './dom-style-classlist.js';
+import { parseStyleDeclarations, UiClassList, UiStyleDeclaration } from './dom-style-classlist.js';
+
+export { parseStyleDeclarations } from './dom-style-classlist.js';
 
 export { UiClassList, UiStyleDeclaration };
 
@@ -719,6 +721,16 @@ export class BlitzDocument {
     this.nativeCanvas = nativeCanvas;
     this.root = this.wrap(core.root()) as UiDocumentNode;
   }
+  private hasVirtualCommentsFlag = false;
+  get hasVirtualComments(): boolean {
+    return this.hasVirtualCommentsFlag;
+  }
+  markVirtualCommentCreated(): void {
+    this.hasVirtualCommentsFlag = true;
+  }
+  getExistingWrapper(id: bigint): UiNode | undefined {
+    return this.nodes.get(id)?.deref();
+  }
   registerCanvas(el: UiElement): void {
     if (this.disposed || this.canvasRefByEl.has(el)) return;
     const ref = new WeakRef(el);
@@ -816,11 +828,17 @@ export class BlitzDocument {
               id,
               knownTag ?? this.read('localName', (core) => core.tag_name(id)),
             )
-          : type === 11
-            ? (knownShadowHost !== undefined ? !knownShadowHost : this.core.shadow_host(id) === 0n)
-              ? new UiFragment(this, id)
-              : new UiShadowRoot(this, id)
-            : new UiNode(this, id);
+          : type === 8
+            ? new UiComment(this, '', id)
+            : type === 11
+              ? (
+                  knownShadowHost !== undefined
+                    ? !knownShadowHost
+                    : this.core.shadow_host(id) === 0n
+                )
+                ? new UiFragment(this, id)
+                : new UiShadowRoot(this, id)
+              : new UiNode(this, id);
     node.primeNodeType(type);
     this.nodes.set(id, new WeakRef(node));
     this.nodeFinalizer?.register(node, id);
@@ -1031,6 +1049,7 @@ export class UiNode {
   private textCache: string | undefined;
   private textCacheEpoch = -1;
   protected knownLeafText = false;
+  protected commentSlots: Map<bigint, UiComment[]> | undefined;
   private cachedParentId: bigint | undefined;
   private cachedParentEpoch = -1;
   private cachedIsConnected = false;
@@ -1093,11 +1112,13 @@ export class UiNode {
   get nodeName(): string {
     return this.nodeType === 1
       ? (this as unknown as UiElement).tagName
-      : this.nodeType === 9
-        ? '#document'
-        : this.nodeType === 11
-          ? '#document-fragment'
-          : '#text';
+      : this.nodeType === 8
+        ? '#comment'
+        : this.nodeType === 9
+          ? '#document'
+          : this.nodeType === 11
+            ? '#document-fragment'
+            : '#text';
   }
   get parentNode(): UiNode | null {
     const epoch = this.realm.topologyEpoch;
@@ -1116,10 +1137,32 @@ export class UiNode {
     return parent?.nodeType === 1 ? (parent as UiElement) : null;
   }
   get childNodes(): UiNode[] {
-    return Array.from(
-      this.read('childNodes', (core) => core.children(this.coreId)),
-      (id) => this.realm.wrap(id),
-    );
+    const rustIds = this.read('childNodes', (core) => core.children(this.coreId));
+    const slots = this.commentSlots;
+    if (!slots?.size) {
+      return Array.from(rustIds, (id) => this.realm.wrap(id));
+    }
+    const out: UiNode[] = [];
+    for (let i = 0; i < rustIds.length; i++) {
+      const id = rustIds[i];
+      if (id === undefined) continue;
+      const before = slots.get(id);
+      if (before) {
+        for (let j = 0; j < before.length; j++) {
+          const comment = before[j];
+          if (comment) out.push(comment);
+        }
+      }
+      out.push(this.realm.wrap(id));
+    }
+    const trailing = slots.get(0n);
+    if (trailing) {
+      for (let j = 0; j < trailing.length; j++) {
+        const comment = trailing[j];
+        if (comment) out.push(comment);
+      }
+    }
+    return out;
   }
   get children(): UiElement[] {
     return this.childNodes.filter((node): node is UiElement => node.nodeType === 1);
@@ -1217,12 +1260,17 @@ export class UiNode {
   }
   set textContent(value: string | null) {
     const nextText = value ?? '';
-    if (this.textCacheEpoch === this.realm.textMutationEpoch && this.textCache === nextText) {
+    if (
+      !this.hasVirtualComments() &&
+      this.textCacheEpoch === this.realm.textMutationEpoch &&
+      this.textCache === nextText
+    ) {
       return;
     }
     this.checkPortableTextContent(nextText);
     const nodeType = this.nodeType;
     const isContainer = nodeType === 1 || nodeType === 11;
+    this.clearVirtualComments();
     if (nodeType === 3 || (isContainer && this.knownLeafText && nextText !== '')) {
       this.realm.read('textContent', (core) => core.set_text_content(this.coreId, nextText));
       this.finishLeafTextContentUpdate(nextText);
@@ -1284,7 +1332,217 @@ export class UiNode {
   cloneNode(deep = false): UiNode {
     const id = this.read('cloneNode', (core) => core.clone_node(this.coreId, deep));
     this.realm.markDetachedDirty();
-    return this.realm.wrap(id);
+    const cloned = this.realm.wrap(id);
+    if (deep && this.realm.hasVirtualComments) {
+      this.cloneVirtualCommentsInto(cloned);
+    }
+    return cloned;
+  }
+  /** Package-internal: Returns whether this node holds JS-virtual comment anchors. */
+  hasVirtualComments(): boolean {
+    return Boolean(this.commentSlots && this.commentSlots.size > 0);
+  }
+  protected hasSubtreeVirtualComments(): boolean {
+    if (this.hasVirtualComments()) return true;
+    const rustIds = this.read('innerHTML', (core) => core.children(this.coreId));
+    for (let i = 0; i < rustIds.length; i++) {
+      const id = rustIds[i];
+      if (id === undefined) continue;
+      const child = this.realm.getExistingWrapper(id);
+      if (child?.hasSubtreeVirtualComments()) return true;
+    }
+    return false;
+  }
+  protected serializeInnerHtmlWithComments(): string {
+    const out: string[] = [];
+    for (const child of this.childNodes) {
+      if (child.nodeType === UiNode.COMMENT_NODE) {
+        out.push(`<!--${child.textContent ?? ''}-->`);
+      } else if (child.nodeType === UiNode.TEXT_NODE) {
+        out.push(escapeHtmlText(child.textContent ?? ''));
+      } else if (child instanceof UiElement) {
+        out.push(child.outerHTML);
+      }
+    }
+    return out.join('');
+  }
+  /** Package-internal: Detaches all direct JS-virtual comments without calling Rust. */
+  protected clearVirtualComments(): void {
+    if (!this.commentSlots?.size) return;
+    for (const list of this.commentSlots.values()) {
+      for (const comment of list) {
+        comment.setCommentParent(null);
+        comment.setCachedParentId(0n, false);
+      }
+    }
+    this.commentSlots.clear();
+    this.realm.bumpConnectEpoch();
+  }
+  /** Package-internal: Detaches a single JS-virtual comment from this parent without calling Rust. */
+  detachVirtualComment(comment: UiComment): void {
+    const slots = this.commentSlots;
+    if (!slots) return;
+    for (const [key, list] of slots) {
+      const idx = list.indexOf(comment);
+      if (idx !== -1) {
+        list.splice(idx, 1);
+        if (list.length === 0) slots.delete(key);
+        break;
+      }
+    }
+    comment.setCommentParent(null);
+    comment.setCachedParentId(0n, false);
+  }
+  private findVirtualCommentSlot(comment: UiComment): { anchorKey: bigint; index: number } | null {
+    const slots = this.commentSlots;
+    if (!slots) return null;
+    for (const [anchorKey, list] of slots) {
+      const index = list.indexOf(comment);
+      if (index !== -1) return { anchorKey, index };
+    }
+    return null;
+  }
+  private findNextRustSiblingId(rustChildId: bigint, operation: string): bigint {
+    const siblings = this.read(operation, (core) => core.children(this.coreId));
+    const idx = siblings.indexOf(rustChildId);
+    if (idx === -1) return 0n;
+    return siblings[idx + 1] ?? 0n;
+  }
+  private applyRustChildCommentMigration(
+    rustChildId: bigint,
+    nextRustId: bigint,
+    moving: UiComment[],
+  ): void {
+    const slots = this.commentSlots;
+    if (!slots) return;
+    slots.delete(rustChildId);
+    const existing = slots.get(nextRustId);
+    slots.set(nextRustId, existing ? [...moving, ...existing] : moving);
+  }
+  private revertRustChildCommentMigration(
+    rustChildId: bigint,
+    nextRustId: bigint,
+    moving: UiComment[],
+  ): void {
+    const slots = this.commentSlots;
+    if (!slots) return;
+    slots.set(rustChildId, moving);
+    const current = slots.get(nextRustId);
+    if (!current) return;
+    const remainder = current.slice(moving.length);
+    if (remainder.length > 0) slots.set(nextRustId, remainder);
+    else slots.delete(nextRustId);
+  }
+  private resolveInsertSlot(before: UiNode | null): { slotKey: bigint; splitIndex: number } {
+    const slots = this.commentSlots;
+    if (before === null) {
+      return { slotKey: 0n, splitIndex: slots?.get(0n)?.length ?? 0 };
+    }
+    if (before.coreId !== 0n) {
+      return { slotKey: before.coreId, splitIndex: slots?.get(before.coreId)?.length ?? 0 };
+    }
+    const found = this.findVirtualCommentSlot(before as UiComment);
+    if (!found) throw new UiDomError('insertBefore', 'NotFoundError');
+    return { slotKey: found.anchorKey, splitIndex: found.index };
+  }
+  private commitRustInsertBeforeSlot(
+    rustNodeId: bigint,
+    slotKey: bigint,
+    splitIndex: number,
+  ): void {
+    const slots = this.commentSlots;
+    if (!slots || splitIndex <= 0) return;
+    const list = slots.get(slotKey);
+    if (!list) return;
+    const preceding = list.slice(0, splitIndex);
+    const remaining = list.slice(splitIndex);
+    if (remaining.length > 0) slots.set(slotKey, remaining);
+    else slots.delete(slotKey);
+    const existing = slots.get(rustNodeId);
+    slots.set(rustNodeId, existing ? [...preceding, ...existing] : preceding);
+  }
+  private cloneVirtualCommentsInto(target: UiNode): void {
+    const oldChildren = this.read('cloneNode', (core) => core.children(this.coreId));
+    const newChildren = this.read('cloneNode', (core) => core.children(target.coreId));
+    const count = Math.min(oldChildren.length, newChildren.length);
+    const slots = this.commentSlots;
+    if (slots?.size) {
+      const targetSlots = new Map<bigint, UiComment[]>();
+      for (let i = 0; i < count; i++) {
+        const oldId = oldChildren[i];
+        const newId = newChildren[i];
+        if (oldId === undefined || newId === undefined) continue;
+        const list = slots.get(oldId);
+        if (list?.length) {
+          targetSlots.set(
+            newId,
+            list.map((c) => {
+              const clonedComment = new UiComment(this.realm, c.data);
+              clonedComment.setCommentParent(target);
+              return clonedComment;
+            }),
+          );
+        }
+      }
+      const trailing = slots.get(0n);
+      if (trailing?.length) {
+        targetSlots.set(
+          0n,
+          trailing.map((c) => {
+            const clonedComment = new UiComment(this.realm, c.data);
+            clonedComment.setCommentParent(target);
+            return clonedComment;
+          }),
+        );
+      }
+      if (targetSlots.size > 0) target.commentSlots = targetSlots;
+    }
+    for (let i = 0; i < count; i++) {
+      const oldId = oldChildren[i];
+      const newId = newChildren[i];
+      if (oldId === undefined || newId === undefined) continue;
+      const oldChild = this.realm.getExistingWrapper(oldId);
+      if (oldChild) {
+        oldChild.cloneVirtualCommentsInto(this.realm.wrap(newId));
+      }
+    }
+  }
+  private insertVirtualComment(comment: UiComment, before: UiNode | null): void {
+    if (comment === before && comment.parentNode === this) return;
+    if (before !== null && before.parentNode !== this) {
+      throw new UiDomError('insertBefore', 'NotFoundError');
+    }
+    const oldParent = comment.parentNode;
+    const wasConnected = Boolean(oldParent?.isConnected);
+    const parentConnected = this.isConnected;
+    if (oldParent) oldParent.detachVirtualComment(comment);
+    let slots = this.commentSlots;
+    if (!slots) {
+      slots = new Map<bigint, UiComment[]>();
+      this.commentSlots = slots;
+    }
+    if (before === null || before.coreId !== 0n) {
+      const key = before ? before.coreId : 0n;
+      const list = slots.get(key);
+      if (list) list.push(comment);
+      else slots.set(key, [comment]);
+    } else {
+      const found = this.findVirtualCommentSlot(before as UiComment);
+      if (!found) throw new UiDomError('insertBefore', 'NotFoundError');
+      const list = slots.get(found.anchorKey);
+      if (list) list.splice(found.index, 0, comment);
+      else slots.set(found.anchorKey, [comment]);
+    }
+    comment.setCommentParent(this);
+    this.realm.bumpConnectEpoch();
+    comment.setCachedParentId(0n, parentConnected);
+    oldParent?.invalidateLeafTextState();
+    this.invalidateLeafTextState();
+    oldParent?.clearAncestorTextCaches();
+    this.clearAncestorTextCaches();
+    if (parentConnected || wasConnected) {
+      this.realm.bumpLayoutMutationEpoch();
+    }
   }
   appendChild<T extends UiNode>(node: T): T {
     return this.insertBefore(node, null);
@@ -1332,6 +1590,42 @@ export class UiNode {
     if (touchedDocument) this.realm.customElements.reconcile();
   }
 
+  private insertRustChild(node: UiNode, before: UiNode | null, oldParent: UiNode | null): void {
+    let beforeId = before?.coreId ?? 0n;
+    let savedOldSlot: { key: bigint; nextId: bigint; list: UiComment[] } | null = null;
+    if (oldParent?.hasVirtualComments()) {
+      const list = oldParent.commentSlots?.get(node.coreId);
+      if (list && list.length > 0) {
+        savedOldSlot = {
+          key: node.coreId,
+          nextId: oldParent.findNextRustSiblingId(node.coreId, 'insertBefore'),
+          list,
+        };
+        oldParent.applyRustChildCommentMigration(savedOldSlot.key, savedOldSlot.nextId, list);
+      }
+    }
+    try {
+      let splitSlot: { slotKey: bigint; splitIndex: number } | null = null;
+      if (this.hasVirtualComments()) {
+        splitSlot = this.resolveInsertSlot(before);
+        beforeId = splitSlot.slotKey;
+      }
+      this.read('insertBefore', (core) => core.insert(this.coreId, node.coreId, beforeId));
+      if (splitSlot) {
+        this.commitRustInsertBeforeSlot(node.coreId, splitSlot.slotKey, splitSlot.splitIndex);
+      }
+    } catch (err) {
+      if (savedOldSlot && oldParent) {
+        oldParent.revertRustChildCommentMigration(
+          savedOldSlot.key,
+          savedOldSlot.nextId,
+          savedOldSlot.list,
+        );
+      }
+      throw err;
+    }
+  }
+
   insertBefore<T extends UiNode>(node: T, before: UiNode | null): T {
     if (node.realm !== this.realm || (before && before.realm !== this.realm)) {
       throw new UiDomError(
@@ -1344,12 +1638,20 @@ export class UiNode {
       for (const child of node.childNodes) this.insertBefore(child, before);
       return node;
     }
+    if (node instanceof UiComment && node.coreId === 0n) {
+      this.insertVirtualComment(node, before);
+      return node;
+    }
+    if (node === before && node.parentNode === this) {
+      return node;
+    }
+    if (before !== null && before.parentNode !== this) {
+      throw new UiDomError('insertBefore', 'NotFoundError');
+    }
     const oldParent = node.parentNode;
     const wasConnected = Boolean(oldParent?.isConnected);
     const parentConnected = this.isConnected;
-    this.read('insertBefore', (core) =>
-      core.insert(this.coreId, node.coreId, before?.coreId ?? 0n),
-    );
+    this.insertRustChild(node, before, oldParent);
     this.realm.bumpConnectEpoch();
     node.setCachedParentId(this.coreId, parentConnected);
     this.applyPostInsertInvalidations(node, oldParent, wasConnected, parentConnected);
@@ -1385,7 +1687,17 @@ export class UiNode {
     const prevParent = this.parentNode;
     const wasConnected = Boolean(prevParent?.isConnected);
     const isElement = this.nodeType === UiNode.ELEMENT_NODE;
+    let nextRustId: bigint | undefined;
+    const movingComments = prevParent?.hasVirtualComments()
+      ? prevParent.commentSlots?.get(this.coreId)
+      : undefined;
+    if (movingComments && movingComments.length > 0 && prevParent) {
+      nextRustId = prevParent.findNextRustSiblingId(this.coreId, 'remove');
+    }
     this.read('remove', (core) => core.remove(this.coreId));
+    if (movingComments && nextRustId !== undefined && prevParent) {
+      prevParent.applyRustChildCommentMigration(this.coreId, nextRustId, movingComments);
+    }
     this.realm.bumpConnectEpoch();
     this.setCachedParentId(0n, false);
     prevParent?.invalidateLeafTextState();
@@ -1687,6 +1999,96 @@ export class UiFontFaceSet extends EventTarget {
   }
 }
 
+const HTML_VOID_ELEMENTS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr',
+]);
+
+function escapeHtmlText(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+}
+
+export class UiComment extends UiNode {
+  private commentData: string;
+  private commentParent: UiNode | null = null;
+
+  constructor(realm: BlitzDocument, data = '', coreId = 0n) {
+    super(realm, coreId);
+    this.commentData = String(data);
+    this.primeNodeType(UiNode.COMMENT_NODE);
+    if (coreId === 0n) {
+      realm.markVirtualCommentCreated();
+    }
+  }
+  /** Package-internal: Updates the JS-only parent link for a virtual comment node. */
+  setCommentParent(parent: UiNode | null): void {
+    this.commentParent = parent;
+  }
+  get data(): string {
+    return this.coreId === 0n ? this.commentData : super.textContent;
+  }
+  set data(value: string) {
+    this.textContent = value ?? '';
+  }
+  get length(): number {
+    return this.data.length;
+  }
+  override get parentNode(): UiNode | null {
+    return this.coreId === 0n ? this.commentParent : super.parentNode;
+  }
+  override get childNodes(): UiNode[] {
+    return this.coreId === 0n ? [] : super.childNodes;
+  }
+  override get textContent(): string {
+    return this.coreId === 0n ? this.commentData : super.textContent;
+  }
+  override set textContent(value: string | null) {
+    if (this.coreId === 0n) {
+      this.commentData = value === null || value === undefined ? '' : String(value);
+      return;
+    }
+    super.textContent = value;
+  }
+  override cloneNode(_deep = false): UiComment {
+    if (this.coreId === 0n) {
+      return new UiComment(this.realm, this.commentData);
+    }
+    return super.cloneNode(false) as UiComment;
+  }
+  override remove(): void {
+    if (this.coreId !== 0n) {
+      super.remove();
+      return;
+    }
+    const prevParent = this.commentParent;
+    if (!prevParent) return;
+    const wasConnected = Boolean(prevParent.isConnected);
+    prevParent.detachVirtualComment(this);
+    this.realm.bumpConnectEpoch();
+    prevParent.invalidateLeafTextState();
+    prevParent.clearAncestorTextCaches();
+    if (wasConnected) {
+      this.realm.bumpLayoutMutationEpoch();
+    }
+  }
+}
+
 class UiDocumentNode extends UiNode {
   private readonly adoptedStyles = new AdoptedStyleSheets();
   readonly fonts = new UiFontFaceSet();
@@ -1775,6 +2177,9 @@ class UiDocumentNode extends UiNode {
     node.setCachedParentId(0n, false);
     return node;
   }
+  createComment(data = ''): UiComment {
+    return new UiComment(this.realm, String(data));
+  }
   createDocumentFragment(): UiFragment {
     const id = this.read('createDocumentFragment', (core) => core.create_fragment());
     this.realm.markGcDetachedDirty();
@@ -1805,10 +2210,14 @@ function lookupById(scope: UiNode, id: string): UiElement | null {
 
 class UiFragment extends UiNode {
   get innerHTML(): string {
+    if (this.realm.hasVirtualComments && this.hasSubtreeVirtualComments()) {
+      return this.serializeInnerHtmlWithComments();
+    }
     return this.read('innerHTML', (core) => core.inner_html(this.coreId));
   }
   set innerHTML(html: string) {
     if (this.realm.portableCheck) checkHtml(String(html), 'innerHTML');
+    this.clearVirtualComments();
     this.read('innerHTML', (core) => core.set_inner_html(this.coreId, String(html)));
     this.invalidateLeafTextState();
     this.bumpSubtreeStructEpoch();
@@ -2149,67 +2558,6 @@ export function validateClassToken(token: string): void {
       throw new UiDomError('classList', 'InvalidCharacterError');
     }
   }
-}
-
-export function parseStyleDeclarations(
-  cssText: string,
-): Array<{ readonly name: string; readonly important: boolean }> {
-  if (!cssText) return [];
-  const out: Array<{ readonly name: string; readonly important: boolean }> = [];
-  const len = cssText.length;
-  let i = 0;
-  let quote = 0;
-  let parenDepth = 0;
-  let declStart = 0;
-
-  const pushDecl = (end: number) => {
-    let s = declStart;
-    while (s < end && cssText.charCodeAt(s) <= 32) s++;
-    let e = end;
-    while (e > s && cssText.charCodeAt(e - 1) <= 32) e--;
-    if (s >= e) return;
-    const colon = cssText.indexOf(':', s);
-    if (colon === -1 || colon >= e) return;
-    let nameEnd = colon;
-    while (nameEnd > s && cssText.charCodeAt(nameEnd - 1) <= 32) nameEnd--;
-    const rawName = cssText.slice(s, nameEnd);
-    if (!rawName) return;
-    const name = rawName.startsWith('--') ? rawName : rawName.toLowerCase();
-    const valPart = cssText.slice(colon + 1, e);
-    const important = /!\s*important$/i.test(valPart);
-    out.push({ name, important });
-  };
-
-  while (i < len) {
-    const c = cssText.charCodeAt(i);
-    if (quote !== 0) {
-      if (c === 92 /* \ */) {
-        i += 2;
-        continue;
-      }
-      if (c === quote) quote = 0;
-      i++;
-      continue;
-    }
-    if (c === 47 /* / */ && i + 1 < len && cssText.charCodeAt(i + 1) === 42 /* * */) {
-      const close = cssText.indexOf('*/', i + 2);
-      i = close === -1 ? len : close + 2;
-      continue;
-    }
-    if (c === 34 /* " */ || c === 39 /* ' */) {
-      quote = c;
-    } else if (c === 40 /* ( */) {
-      parenDepth++;
-    } else if (c === 41 /* ) */ && parenDepth > 0) {
-      parenDepth--;
-    } else if (c === 59 /* ; */ && parenDepth === 0) {
-      pushDecl(i);
-      declStart = i + 1;
-    }
-    i++;
-  }
-  pushDecl(len);
-  return out;
 }
 
 function classListContains(classAttr: string, token: string): boolean {
@@ -2681,6 +3029,45 @@ export class UiElement extends UiNode {
   hasAttribute(name: string): boolean {
     return this.getAttribute(name) !== null;
   }
+  private static readonly XLINK_NS = 'http://www.w3.org/1999/xlink';
+
+  getAttributeNS(namespace: string | null, localName: string): string | null {
+    if (namespace === UiElement.XLINK_NS && localName === 'href') {
+      return this.getAttribute('xlink:href') ?? this.getAttribute('href');
+    }
+    return this.getAttribute(localName);
+  }
+  setAttributeNS(namespace: string | null, qualifiedName: string, value: string): void {
+    const colon = qualifiedName.indexOf(':');
+    const localName = colon >= 0 ? qualifiedName.slice(colon + 1) : qualifiedName;
+    // Preserve `xlink:href` / `href` compatibility on SVG `<image>` / `<use>` elements.
+    if (namespace === UiElement.XLINK_NS && localName === 'href') {
+      this.setAttribute('href', value);
+      this.setAttribute('xlink:href', value);
+      return;
+    }
+    if (localName === 'href' && colon >= 0) {
+      this.setAttribute('href', value);
+    }
+    this.setAttribute(qualifiedName, value);
+  }
+  removeAttributeNS(namespace: string | null, localName: string): void {
+    if (namespace === UiElement.XLINK_NS && localName === 'href') {
+      this.removeAttribute('xlink:href');
+      this.removeAttribute('href');
+      return;
+    }
+    this.removeAttribute(localName);
+  }
+  hasAttributeNS(namespace: string | null, localName: string): boolean {
+    if (namespace === UiElement.XLINK_NS && localName === 'href') {
+      return this.hasAttribute('xlink:href') || this.hasAttribute('href');
+    }
+    return this.hasAttribute(localName);
+  }
+  hasAttributes(): boolean {
+    return this.getAttributeNames().length > 0;
+  }
   toggleAttribute(name: string, force?: boolean): boolean {
     const has = this.hasAttribute(name);
     const next = force ?? !has;
@@ -2700,6 +3087,9 @@ export class UiElement extends UiNode {
     return null;
   }
   get innerHTML(): string {
+    if (this.realm.hasVirtualComments && this.hasSubtreeVirtualComments()) {
+      return this.serializeInnerHtmlWithComments();
+    }
     return this.read('innerHTML', (core) => core.inner_html(this.coreId));
   }
   set innerHTML(html: string) {
@@ -2707,6 +3097,7 @@ export class UiElement extends UiNode {
       if (this.localName === 'style') checkCss(String(html), 'innerHTML');
       else checkHtml(String(html), 'innerHTML', this.localName);
     }
+    this.clearVirtualComments();
     this.read('innerHTML', (core) => core.set_inner_html(this.coreId, String(html)));
     this.invalidateLeafTextState();
     this.bumpSubtreeStructEpoch();
@@ -2714,6 +3105,32 @@ export class UiElement extends UiNode {
     this.realm.bumpTextMutationEpoch();
     this.realm.markDetachedDirty();
     this.realm.reconcileFocus();
+  }
+  get outerHTML(): string {
+    if (this.realm.hasVirtualComments && this.hasSubtreeVirtualComments()) {
+      const attrs = this.getAttributeNames()
+        .map((name) => {
+          const val = this.getAttribute(name);
+          return val === null ? '' : ` ${name}="${escapeHtmlAttr(val)}"`;
+        })
+        .join('');
+      const tag = this.localName;
+      if (HTML_VOID_ELEMENTS.has(tag)) return `<${tag}${attrs}>`;
+      return `<${tag}${attrs}>${this.innerHTML}</${tag}>`;
+    }
+    const tmp = this.realm.root.createElement('div');
+    const clone = this.cloneNode(true);
+    tmp.appendChild(clone);
+    const out = tmp.innerHTML;
+    clone.remove();
+    tmp.remove();
+    return out;
+  }
+  set outerHTML(html: string) {
+    const parent = this.parentNode;
+    if (!parent) return;
+    this.insertAdjacentHTML('beforebegin', String(html));
+    this.remove();
   }
   insertAdjacentHTML(position: InsertPosition, html: string): void {
     const tmp = this.realm.root.createElement('div');

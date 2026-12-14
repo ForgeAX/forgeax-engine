@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { type JoinBranch, joinBranches } from '../stitch';
+import { type JoinBranch, joinBranches } from '../../__tests__/helpers/stitch';
 
 const P = (x: number, y = 0, z = 0) => [x, y, z] as const;
 

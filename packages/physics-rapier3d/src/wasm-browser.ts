@@ -7,6 +7,7 @@
 //   if ('code' in rapier) { /* handle PhysicsError */ }
 //   const world = new rapier.World({ x: 0, y: -9.81, z: 0 });
 
+import { getFxp1Rapier3DModule, shouldUseNativeFxp1Backend } from '@forgeax/engine-physics/rapier';
 import { PhysicsError } from '@forgeax/engine-types';
 
 /**
@@ -18,6 +19,7 @@ export type Rapier3DModule = any;
 
 /** Loading promise — ensures concurrent callers share one init. */
 let loadingPromise: Promise<Rapier3DModule | PhysicsError> | null = null;
+let nativeLoadingPromise: Promise<Rapier3DModule> | null = null;
 
 // A function returning i32x4.splat(0). Probe the actual WASM runtime rather
 // than assuming that a browser, device family, or native Host supports SIMD.
@@ -47,6 +49,10 @@ function supportsSimd(): boolean {
  *          code 'wasm-load-failed' if dynamic import or init() rejects.
  */
 export function loadRapier3D(): Promise<Rapier3DModule | PhysicsError> {
+  if (shouldUseNativeFxp1Backend()) {
+    nativeLoadingPromise ??= Promise.resolve(getFxp1Rapier3DModule());
+    return nativeLoadingPromise;
+  }
   if (loadingPromise !== null) return loadingPromise;
 
   loadingPromise = _doLoad();

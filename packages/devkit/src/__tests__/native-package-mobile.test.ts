@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { nativeGameSource, nativeWasmPackages } from '../build/native-game-source.js';
 import { planMobileNativePackage, stageMobileNativeBundle } from '../native-package-mobile.js';
 import type { PackageOptions, ProjectFacts } from '../types.js';
 
@@ -126,6 +127,22 @@ describe('mobile native package planning & Zero-WASM staging', () => {
       expect(onDisk.bundleId).toBe('com.forgeax.sample');
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('omits rapier*.wasm from desktop and player native builds while preserving WeChat WXWebAssembly', () => {
+    const wechatPkgs = nativeWasmPackages(['2', '3'], 'wechat');
+    expect(wechatPkgs.map((p) => p.wasm[1])).toContain('wasm/rapier2d.wasm');
+    expect(wechatPkgs.map((p) => p.wasm[1])).toContain('wasm/rapier3d.wasm');
+
+    for (const target of ['desktop', 'player'] as const) {
+      const pkgs = nativeWasmPackages(['2', '3'], target);
+      expect(pkgs.some((p) => p.wasm[1].includes('rapier'))).toBe(false);
+      const source = nativeGameSource(target, ['2', '3'], sampleFacts as ProjectFacts);
+      expect(source).not.toContain("wasmHost('rapier2d')");
+      expect(source).not.toContain("wasmHost('rapier3d')");
+      expect(source).toContain('initializeNativeRapier2D()');
+      expect(source).toContain('initializeNativeRapier3D()');
     }
   });
 });

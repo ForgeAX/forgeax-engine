@@ -314,13 +314,19 @@ function extractCameraClippingFields(
   clipData: Parameters<typeof extractClippingPlanes>[0],
 ): Pick<
   KernelStandardCameraInput,
-  'clippingPlane' | 'clippingPlane1' | 'clipIntersection' | 'clipCaps' | 'clipShadows'
+  | 'clippingPlane'
+  | 'clippingPlane1'
+  | 'clippingPlanes'
+  | 'clipIntersection'
+  | 'clipCaps'
+  | 'clipShadows'
 > {
   const clip = extractClippingPlanes(clipData);
   if (clip === undefined || clip.planes.length === 0) return {};
   return {
     ...(clip.planes[0] === undefined ? {} : { clippingPlane: clip.planes[0] }),
     ...(clip.planes[1] === undefined ? {} : { clippingPlane1: clip.planes[1] }),
+    clippingPlanes: clip.planes,
     ...(clip.intersection ? { clipIntersection: true } : {}),
     ...(clip.caps ? { clipCaps: true } : {}),
     ...(clip.clipShadows === false ? { clipShadows: false } : {}),
@@ -1173,6 +1179,27 @@ function extractFog(world: World): KernelStandardFogInput | undefined {
   return out;
 }
 
+export type KernelObjectTint = readonly [number, number, number, number];
+
+/** The shader reads a tint only while its alpha is positive, so a zero alpha stays just above it. */
+const MIN_TINT_ALPHA = 1 / 1024;
+
+/**
+ * `MeshRenderer.tint` as the kernel object tint. The neutral tint is `undefined`, so an
+ * untinted object keeps the shared empty parameter row. Negative and non-finite channels are 0.
+ */
+export function kernelObjectTint(
+  tint: ArrayLike<number> | undefined,
+): KernelObjectTint | undefined {
+  if (tint === undefined || tint.length < 4) return undefined;
+  const r = tint[0] as number;
+  const g = tint[1] as number;
+  const b = tint[2] as number;
+  const a = tint[3] as number;
+  if (r === 1 && g === 1 && b === 1 && a === 1) return undefined;
+  return [r > 0 ? r : 0, g > 0 ? g : 0, b > 0 ? b : 0, a > MIN_TINT_ALPHA ? a : MIN_TINT_ALPHA];
+}
+
 function extractRenderObjects(world: World): readonly KernelStandardRenderObjectInput[] {
   const objects: KernelStandardRenderObjectInput[] = [];
   const q = world.query({
@@ -1195,6 +1222,7 @@ function extractRenderObjects(world: World): readonly KernelStandardRenderObject
     const castShadow = shadowPart === undefined ? true : shadowPart.cast !== false;
     const receiveShadow = shadowPart === undefined ? true : shadowPart.receive !== false;
     const layerMask = renderer.renderLayers >>> 0 || 1;
+    const tint = kernelObjectTint(renderer.tint);
     for (let subIdx = 0; subIdx < matHandles.length; subIdx++) {
       const matKey = Number(matHandles[subIdx]);
       if (matKey === 0) continue;
@@ -1209,6 +1237,7 @@ function extractRenderObjects(world: World): readonly KernelStandardRenderObject
         receiveShadow,
         frustumCulled: renderer.frustumCulled !== false,
         layerMask,
+        tint,
       });
     }
   });
@@ -1225,6 +1254,69 @@ export type ExtractedKernelWorldView = Omit<KernelStandardFrameInput, 'objects'>
  * Extracts only the O(1) camera/environment/fog and O(lights) light list from an ECS `World`,
  * without scanning renderable scene entities (used alongside incremental `EcsSceneSource`).
  */
+const TRANSLATED_WORLD_ACTIVATION_METERS = 16_384;
+
+function translatePlaneByPreView(
+  p: readonly [number, number, number, number],
+  pvt: readonly [number, number, number],
+): readonly [number, number, number, number] {
+  // World point x becomes x_tw = x + pvt => x = x_tw - pvt, so n·(x_tw - pvt) + d = n·x_tw + (d - n·pvt)
+  return [p[0], p[1], p[2], p[3] - (p[0] * pvt[0] + p[1] * pvt[1] + p[2] * pvt[2])];
+}
+
+function applyTranslatedWorldToExtractedView(
+  camera: KernelStandardCameraInput,
+  lights: readonly KernelStandardLightInput[],
+): {
+  readonly camera: KernelStandardCameraInput;
+  readonly lights: readonly KernelStandardLightInput[];
+} {
+  const cx = camera.position[0] ?? 0;
+  const cy = camera.position[1] ?? 0;
+  const cz = camera.position[2] ?? 0;
+  if (
+    Math.hypot(cx, cy, cz) <= TRANSLATED_WORLD_ACTIVATION_METERS ||
+    camera.view === undefined ||
+    camera.proj === undefined
+  ) {
+    return { camera, lights };
+  }
+  const pvt: readonly [number, number, number] = [-cx, -cy, -cz];
+  const translatedView = new Float32Array(camera.view);
+  translatedView[12] = 0;
+  translatedView[13] = 0;
+  translatedView[14] = 0;
+  const translatedViewProj = kernelMat4Multiply(camera.proj, translatedView, new Float32Array(16));
+  const translatedCamera: KernelStandardCameraInput = {
+    ...camera,
+    position: [0, 0, 0],
+    view: translatedView,
+    viewProj: translatedViewProj,
+    preViewTranslation: pvt,
+    ...(camera.clippingPlane !== undefined
+      ? { clippingPlane: translatePlaneByPreView(camera.clippingPlane, pvt) }
+      : {}),
+    ...(camera.clippingPlane1 !== undefined
+      ? { clippingPlane1: translatePlaneByPreView(camera.clippingPlane1, pvt) }
+      : {}),
+    ...(camera.clippingPlanes !== undefined
+      ? { clippingPlanes: camera.clippingPlanes.map((p) => translatePlaneByPreView(p, pvt)) }
+      : {}),
+  };
+  const translatedLights = lights.map((l) => {
+    if (l.position === undefined) return l;
+    return {
+      ...l,
+      position: [
+        (l.position[0] ?? 0) + pvt[0],
+        (l.position[1] ?? 0) + pvt[1],
+        (l.position[2] ?? 0) + pvt[2],
+      ] as const,
+    };
+  });
+  return { camera: translatedCamera, lights: translatedLights };
+}
+
 export function extractWorldViewToKernel(
   world: World,
   options: ExtractWorldToKernelOptions,
@@ -1242,10 +1334,12 @@ export function extractWorldViewToKernel(
     options.contactShadows === undefined
       ? baseCamera
       : { ...baseCamera, contactShadows: options.contactShadows };
-  const { lights, lightEntities, lightFunctionCandidates, lightModifiers } = extractLights(
-    world,
-    camera.position,
+  const rawExtractedLights = extractLights(world, camera.position);
+  const { camera: finalCamera, lights } = applyTranslatedWorldToExtractedView(
+    camera,
+    rawExtractedLights.lights,
   );
+  const { lightEntities, lightFunctionCandidates, lightModifiers } = rawExtractedLights;
   const rawSkylight = extractSkylight(world);
   const skylight: KernelStandardSkylightInput = rawSkylight ?? {
     skyColor: [0, 0, 0],
@@ -1256,7 +1350,7 @@ export function extractWorldViewToKernel(
   return {
     width,
     height,
-    camera,
+    camera: finalCamera,
     ...(skylight === undefined ? {} : { skylight }),
     ...(fog === undefined ? {} : { fog }),
     ...(options.skybox === undefined ? {} : { skybox: options.skybox }),
@@ -1281,6 +1375,18 @@ export function extractWorldToKernelFrame(
 ): KernelStandardFrameInput {
   return {
     ...extractWorldViewToKernel(world, options),
-    objects: extractRenderObjects(world),
+    objects: (() => {
+      const objs = extractRenderObjects(world);
+      const v = extractWorldViewToKernel(world, options);
+      const pvt = v.camera.preViewTranslation;
+      if (pvt === undefined) return objs;
+      return objs.map((o) => {
+        const m = new Float32Array(o.worldMatrix);
+        m[12] = (m[12] ?? 0) + pvt[0];
+        m[13] = (m[13] ?? 0) + pvt[1];
+        m[14] = (m[14] ?? 0) + pvt[2];
+        return { ...o, worldMatrix: m };
+      });
+    })(),
   };
 }

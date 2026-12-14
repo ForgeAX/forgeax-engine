@@ -31,7 +31,7 @@ import { standardSurfaceResourceDefines } from './material-schemas.js';
 //   forbidden — aligned with the instance-based style of
 //   `Engine.create({ rhi })`.
 // - Physical isolation — this file does **not** import @forgeax/engine-shader-compiler /
-//   @forgeax/engine-naga / @forgeax/engine-wgpu-wasm (guarded by the AC-06 triple-grep gate;
+//   @forgeax/engine-shader-compiler/naga / @forgeax/engine-render-wasm (guarded by the AC-06 triple-grep gate;
 //   feat-20260511-naga-rhi-wgpu-merge M4 replaced the legacy single-shim ban
 //   with the merged ban list).
 // - Result model — `loadManifest()` / `get()` always go through Result.ok /
@@ -41,7 +41,11 @@ import { standardSurfaceResourceDefines } from './material-schemas.js';
 //   `Result<ShaderModule, RhiError | ShaderError>` (AGENTS.md "RHI / Shader /
 //   error-model contract").
 
-import { type Result, RhiError, type ShaderModule } from '@forgeax/engine-rhi';
+import type { Result } from '@forgeax/engine-types';
+import { RhiError } from '@forgeax/engine-types/internal/rhi';
+
+export type ShaderModule = GPUShaderModule;
+
 import type {
   ImmutableParamSchemaProjection,
   ManifestEntry,
@@ -268,12 +272,12 @@ const admittedManifestCleanup = new FinalizationRegistry<{
 
 /**
  * Device dependency-injection interface — ShaderRegistry does not directly
- * depend on `@forgeax/engine-rhi-webgpu` (physical isolation); the caller (engine or
+ * depend on `the WebGPU device owner` (physical isolation); the caller (engine or
  * tests) supplies a device-like object that implements
  * `createShaderModule(desc) → Result<ShaderModule, RhiError>`.
  *
  * Difference from the top-level async `createShaderModule(device, desc)` in
- * `@forgeax/engine-rhi-webgpu`:
+ * `the WebGPU device owner`:
  * - This interface is synchronous — so `registry.get()` can return a cached
  *   module synchronously.
  * - The caller is responsible for wrapping the async real path into a sync one

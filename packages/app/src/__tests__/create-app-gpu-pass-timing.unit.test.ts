@@ -84,4 +84,4 @@ describe('app GPU pass timing forwarding', () => {
   });
 });
 
-vi.mock('@forgeax/engine-platform-browser', () => import('./platform-fixture'));
+vi.mock('@forgeax/engine-platform/browser', () => import('./platform-fixture'));

@@ -13,17 +13,17 @@ can each be deleted as a whole; then remove their GUID references as the table b
 | `assets/game.pack.ts`, `physics.pack.json` | Engine root: composes physics and the scene. `forge.json#roots.engine` holds the GUID of its `plugin/engine` output. Keep. | — |
 | `assets/world/` | Scene instance: scene data + player + camera plugins, referenced by GUID. | Remove a feature's GUID line from its children list when you delete that feature. |
 | `assets/scene.pack.ts` | Authored scene: ground, obstacles, sun (`DirectionalLight`), analytic `Atmosphere` sky, `Skylight` ambient, camera, player with static colliders. | Edit freely; removing an obstacle means removing its collider too. |
-| `assets/player/` | Input sampling, fixed-step `moveAndSlide` movement, walk animation, the `game-3d.player` read projection, HUD state sent to the UI. Provides the `game3dPlayer` service. | Delete it; also remove its GUID from `world.pack.ts`. |
+| `assets/player/` | Input sampling, fixed-step `stepCharacterMotor` movement (gravity and jump tuning is the `CharacterMotor` component on the player in `scene.pack.ts`), walk animation, jump / land / save sound cues over the Engine Content starter sounds (`player-sounds.ts`), the `game-3d.player` read projection, HUD state sent to the UI. Provides the `game3dPlayer` service. | Delete it; also remove its GUID from `world.pack.ts`. |
 | `assets/player/character.pack.ts`, `shared/player-rig.ts` | Procedural skinned character: mesh, skeleton, skin, walk clip. The robot is a placeholder. | Reshape the mesh and materials into your game's hero; the skeleton and walk clip can stay. |
-| `assets/camera/` | Pointer-lock third-person camera in the three.js style: an `eye` and a `look` point, each eased toward its goal, written with `setTransformLookAt`; snaps after `game3dPlayer.teleport`. Change the camera by changing how those two points move. | Delete it; also remove its GUID from `world.pack.ts`. |
+| `assets/camera/` | Pointer-lock third-person camera in the three.js style: an `eye` and a `look` point, each eased toward its goal, written with `setTransformLookAt`; snaps after `game3dPlayer.teleport`. The orbit, wall clearance and easing are the camera rig functions of `@forgeax/engine/scene`; this folder holds the tuning and the physics ray. Change the camera by changing how those two points move. | Delete it; also remove its GUID from `world.pack.ts`. |
 | `assets/materials.pack.ts`, `shaders/` | GPU-generated paving texture with mipmaps and an anisotropic sampler; rusted iron uses an import-first Surface shader. | Delete each shader with its generator or material. |
 | `assets/geometry.pack.ts` | Primitive meshes for the ground and rusted iron sphere directly ahead of the player, with matching static colliders. The character has multiple submeshes. | Remove unused meshes and their scene entities. |
-| `assets/ui/` | One UiAsset (`guide.ui.html/css`). Engine→UI: `player-hud.ts` shows state posted over `GameHost.port`. Touch: `player-controls.ts` posts virtual stick/button intent, HUD hidden on touch. The screen-centre crosshair is off by default; set `crosshair: true` in the `plugin/host` config of `ui.pack.ts` to show it while the pointer is locked. `forge.json#roots.frontend` holds the GUID of its `plugin/host` output. | Delete it; also remove `roots.frontend` from `forge.json`. |
-| `assets/shared/` | What features share without importing each other: package ids and GUID helpers, port channel names and message types (`player-protocol.ts`), the `game3dPlayer` service type (input, look angles, `teleport` / `onTeleport`), the player rig and third-person math. | Shrink as features go. |
+| `assets/ui/` | One UiAsset (`guide.ui.html/css`). World→UI: `player-hud.ts` subscribes to the `PlayerHud` game channel for state and sends the save-checkpoint command back. The checkpoint itself is the `CheckpointSave` format in `player/checkpoint.ts`. Touch: `player-controls.ts` writes the virtual stick, look drag and buttons through `GameHost.virtualControls`, HUD hidden on touch. The screen-centre crosshair is off by default; set `crosshair: true` in the `plugin/host` config of `ui.pack.ts` to show it while the pointer is locked. `forge.json#roots.frontend` holds the GUID of its `plugin/host` output. | Delete it; also remove `roots.frontend` from `forge.json`. |
+| `assets/shared/` | What features share without importing each other: package ids and GUID helpers, the `PlayerHud` game channel with its state and command types (`player-protocol.ts`), the `game3dPlayer` service type (input, look angles, `teleport` / `onTeleport`), the player rig and third-person tuning. | Shrink as features go. |
 | `scripts/` | `playthrough.mjs` (`project play` journey; PlayContext API in `skills/forgeax-engine-authoring/references/api/play.md`). | Edit for your game. |
 
 Feature folders import only `shared/` and their own files, so each one can be deleted on its
-own and the project still typechecks. Features talk through port messages and named services;
+own and the project still typechecks. Features talk through the game channel and named services;
 the root packs reference feature plugins by GUID. After deleting, remove the GUID references
 listed above, then run `project check` and the adapted playthrough.
 
@@ -33,7 +33,7 @@ listed above, then run `project check` and the adapted playthrough.
 |:--|:--|
 | Remove the demo obstacle | Delete the complete `iron-sphere` entry and its `sphere-reflection` probe. The entry owns the mesh, rigid body and collider together. |
 | Replace the floor | Replace the complete `ground` entry. Add collision to the surfaces the player should stand on. |
-| Hide a mesh and keep collision | Add `Visibility: { state: VisibilityStateValue.hidden }` to the entity's components. Import `Visibility` and `VisibilityStateValue` from `@forgeax/engine/render` and add `Visibility` to `sceneComponents`. Keep the transform scale appropriate for the collider. |
+| Hide a mesh and keep collision | Add `Visibility: { state: VisibilityStateValue.hidden }` to the entity's components. Import `VisibilityStateValue` from `@forgeax/engine/render`. Keep the transform scale appropriate for the collider. |
 
 Check that the new scene is visible, the replacement floor supports the player, and the space
 cleared by a removed obstacle is traversable.
@@ -132,7 +132,7 @@ tap **Transform**. Jump is available in robot mode.
 | `assets/player/convoy-surfaces.ts` | Authored material slots and explicit categorical finish IDs |
 | `assets/player/convoy-finish.ts` | Cooked paint, roughness and clearcoat masks with delivery mips |
 | `assets/player/player.ts` | Reversible animation clock, separate body/wheel masks, movement and read projection |
-| `assets/player/player-input.ts` | Keyboard and touch transformation edges through the existing semantic control channel |
+| `assets/player/player-input.ts` | The action map (keyboard, gamepad and on-screen controls) and its per-frame sample; jump and transform edges wait for their consumer |
 
 ### Assembly constraints
 

@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { flip } from '../tools/flip';
 import {
   type ColorImage,
   deltaE2000,
@@ -12,6 +11,7 @@ import {
   srgbToLab,
   ssim,
 } from '../tools/image-metrics';
+import { flip } from './helpers/flip';
 
 /**
  * Verification metrics against published reference values (implemented from the

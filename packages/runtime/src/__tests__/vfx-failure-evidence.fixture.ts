@@ -15,14 +15,14 @@ import {
   summarizeFrame,
   tapeDigest,
 } from '@forgeax/engine-rhi-debug';
-import type * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { GlobalTransform, Transform } from '@forgeax/engine-scene';
 import {
   ParticleEffectPlayer,
   VFX_GPU_RUNTIME_RESOURCE_KEY,
   type VfxGpuEffectAsset,
 } from '@forgeax/engine-vfx';
-import type { VfxRuntimeHost } from '@forgeax/engine-vfx-render';
+import type { VfxRuntimeHost } from '@forgeax/engine-vfx/render';
+import type * as webgpu from '../../../../scripts/test/webgpu-test-harness';
 
 type Observation = NonNullable<FrameReceiptObservation['observations']>[number];
 export type EvidenceWriter = (name: string, bytes: Uint8Array) => void | Promise<void>;

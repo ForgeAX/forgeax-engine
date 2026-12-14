@@ -213,6 +213,9 @@ export async function verifyMultiCamera(
           // The deferred SSR path admits cold async compute pipelines. Let its
           // preparation use the existing complete-ready-frame owner budget.
           ...(journey === 'deferred-ssao-ssr' ? { timeoutMs: 90_000 } : {}),
+          // On the CI software driver a ready warm-up frame after the first one
+          // (26 or 27) has needed more than the default 15 s for its submitted work.
+          stageTimeoutMs: 45_000,
           onCompleted: async (receipt) => {
             await recycling;
             if (receipt.presentation === 'ready' && capturedAttempt !== undefined)

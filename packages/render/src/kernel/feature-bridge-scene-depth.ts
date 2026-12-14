@@ -1,3 +1,4 @@
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Scene-depth capture manager for RenderFeature `{ kind: 'scene-depth' }` declarations.
 // Extracts visible world meshes directly from the ECS World and renders a dedicated Reverse-Z
 // depth-only raster pass from the feature's explicit simulation camera before feature compute passes.
@@ -30,19 +31,7 @@ const GPU_TEX_RENDER_ATTACHMENT = 0x10;
 
 const SCENE_DEPTH_RESOLUTION = 64;
 
-const FEATURE_SCENE_DEPTH_WGSL = /* wgsl */ `
-struct SceneDepthUniforms {
-  viewProj: mat4x4<f32>,
-  model: mat4x4<f32>,
-};
-
-@group(0) @binding(0) var<uniform> u: SceneDepthUniforms;
-
-@vertex
-fn vs_main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
-  return u.viewProj * (u.model * vec4<f32>(position, 1.0));
-}
-`;
+const FEATURE_SCENE_DEPTH_WGSL = RENDER_WGSL_ASSETS['kernel__feature_bridge_scene_depth/001'];
 
 export interface CachedDepthMeshBuffers {
   readonly vertexBuf: BufferId;

@@ -216,7 +216,7 @@ flowchart TD
 The engine-side recovery entry points are [`forgeax-engine-material`](../../../skills/forgeax-engine-material/SKILL.md),
 [`forgeax-engine-shader`](../../../skills/forgeax-engine-shader/SKILL.md),
 [`forgeax-engine-render-pipeline`](../../../skills/forgeax-engine-render-pipeline/SKILL.md),
-and [`forgeax-engine-rhi`](../../../skills/forgeax-engine-rhi/SKILL.md).
+and [`forgeax-engine-rhi-debug`](../../../skills/forgeax-engine-rhi-debug/SKILL.md).
 
 ## M5 vertex-color parity lane
 

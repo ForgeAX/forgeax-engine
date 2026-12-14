@@ -42,7 +42,7 @@ export function formatHud(progress: GameProgress): HudView {
 
 /**
  * Build the HUD sync system bound to the resolved #hud spans. Per frame: read
- * GameProgress (guarded -- no-op before OnEnter inserts it), derive the view
+ * GameProgress (guarded -- no-op before the run starts), derive the view
  * strings, and write them to the DOM. This system NEVER writes GameProgress
  * (AC-18 one-way derive) -- the elapsed timer write is the separate timer-tick
  * system (createTimerSystem).

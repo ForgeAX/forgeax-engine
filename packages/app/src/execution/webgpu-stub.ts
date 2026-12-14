@@ -1,4 +1,4 @@
-import { createWebGpuFlags } from '@forgeax/engine-rhi/webgpu-dictionaries';
+import { createWebGpuFlags } from '@forgeax/engine-types/internal/rhi';
 /// <reference types="@webgpu/types" />
 // WebGPU stub — a no-op browser `GPU` that reports a captured adapter profile.
 //

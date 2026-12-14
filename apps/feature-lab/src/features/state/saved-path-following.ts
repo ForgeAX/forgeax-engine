@@ -1,5 +1,5 @@
 import { createWorldContext, World } from '@forgeax/engine/ecs';
-import { Path, PathFollower, pathPlugin } from '@forgeax/engine/path';
+import { Path, PathFollower, pathPlugin } from '@forgeax/engine/navigation/path';
 import { GlobalTransform } from '@forgeax/engine/scene';
 import { defineFeature } from '../../lab/feature';
 

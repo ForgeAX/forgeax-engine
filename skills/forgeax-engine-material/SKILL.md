@@ -374,7 +374,7 @@ renderable that also carries `VideoPlayer` (`playing`, `loop`). Import the clip
 with `forgeax asset add assets/clip.mp4` (`.mp4`/`.m4v`/`.webm`/`.ogv`; the
 container is streamed, never inlined) or create `{ kind: 'video', url }` at
 runtime. In a DOM realm call `installDomVideoSourceProvider(world)` from
-`@forgeax/engine/graphics-extras`; it creates the muted inline `<video>` and
+`@forgeax/engine/assets-runtime`; it creates the muted inline `<video>` and
 follows `VideoPlayer`. In the default Engine Worker App already installed
 `installWorkerVideoSourceProvider`: the page owns the `<video>` (the Three
 `VideoTexture` element) and transfers each new frame as a `VideoFrame`, one in

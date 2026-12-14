@@ -1,4 +1,4 @@
-import { createVideoFrameHost } from '@forgeax/engine-graphics-extras';
+import { createVideoFrameHost } from '@forgeax/engine-assets-runtime';
 import { addLoadWork, err, loadProgressScope, ok, type Result } from '@forgeax/engine-types';
 import { type AppError as AppErrorType, makeAppError } from '../errors';
 import { validateExecutionBootstrapData } from './bootstrap-url';

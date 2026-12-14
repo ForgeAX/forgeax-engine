@@ -1,10 +1,10 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { dirname, relative, resolve, sep } from 'node:path';
-import {
-  createAssetRuntimeAssembly,
-  type EngineWorkspacePreview,
-  type EngineWorkspaceProvider,
-} from '@forgeax/engine-app';
+import { createAssetRuntimeAssembly } from '@forgeax/engine-app';
+import type {
+  EngineWorkspacePreview,
+  EngineWorkspaceProvider,
+} from '@forgeax/engine-app/workspace';
 import {
   AssetRegistry,
   type CatalogSource,

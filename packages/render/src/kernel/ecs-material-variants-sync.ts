@@ -1,3 +1,4 @@
+import { RENDER_WGSL_ASSETS } from '@forgeax/engine-shader';
 // Built-in 4-BGL custom surface shader variants for ECS material features that
 // extend standard PBR / unlit shading without modifying the core render-kernel:
 //   - Triplanar world/object-space projection (albedo + normal)
@@ -241,11 +242,7 @@ const LIGHT_FUNCTION_SPHERICAL_PREVIEW_FS_WGSL = /* wgsl */ `
   alpha = clamp(_mv_lf_alpha * u_mat.albedo.a * in.tint.a, 0.0, 1.0);
 `;
 
-const VIEW_NORMAL_HELPERS_WGSL = /* wgsl */ `
-fn _mv_srgb_to_linear_ch(c: f32) -> f32 {
-  return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045);
-}
-`;
+const VIEW_NORMAL_HELPERS_WGSL = RENDER_WGSL_ASSETS['kernel__ecs_material_variants_sync/001'];
 
 const VIEW_NORMAL_FS_WGSL = /* wgsl */ `
   let _mv_vn_raw = (u_view.view_mat * vec4<f32>(geom_n, 0.0)).xyz;
@@ -354,103 +351,7 @@ ${kernelLightWalkOpen('_dt_i', '_dt_lt', 'in.world_pos')}
   emissive = emissive + _dt_direct + _dt_amb;
 `;
 
-const PARALLAX_HELPERS_WGSL = /* wgsl */ `
-fn _px_uv_linear(uv: vec2<f32>, sc: vec2<f32>, rot: vec2<f32>) -> vec2<f32> {
-  let scaled = uv * sc;
-  return vec2<f32>(scaled.x * rot.x - scaled.y * rot.y, scaled.x * rot.y + scaled.y * rot.x);
-}
-fn _px_height(
-  tex: texture_2d<f32>,
-  smp: sampler,
-  uv: vec2<f32>,
-  dx: vec2<f32>,
-  dy: vec2<f32>,
-  scale: f32,
-  bias: f32,
-) -> f32 {
-  return textureSampleGrad(tex, smp, uv, dx, dy).r * scale + bias;
-}
-fn _px_march_offset(
-  tex: texture_2d<f32>,
-  smp: sampler,
-  scale: f32,
-  bias: f32,
-  offset: vec2<f32>,
-  sc: vec2<f32>,
-  rot: vec2<f32>,
-  source_uv: vec2<f32>,
-  source_dx: vec2<f32>,
-  source_dy: vec2<f32>,
-  pos_dx: vec3<f32>,
-  pos_dy: vec3<f32>,
-  normal: vec3<f32>,
-  tangent: vec4<f32>,
-  view_dir: vec3<f32>,
-  wc0: vec3<f32>,
-  wc1: vec3<f32>,
-  wc2: vec3<f32>,
-) -> vec2<f32> {
-  let n0 = normalize(normal);
-  let t0 = normalize(tangent.xyz - dot(tangent.xyz, n0) * n0);
-  let b0 = cross(n0, t0) * tangent.w;
-  let screen_to_plane = mat2x2<f32>(
-    vec2<f32>(dot(t0, pos_dx), dot(b0, pos_dx)),
-    vec2<f32>(dot(t0, pos_dy), dot(b0, pos_dy)),
-  );
-  let det = determinant(screen_to_plane);
-  let view_n = dot(view_dir, n0);
-  if (!(abs(det) > 1e-20) || !(dot(tangent.xyz, tangent.xyz) > 1e-20)) {
-    return vec2<f32>(0.0);
-  }
-  let plane_to_screen = mat2x2<f32>(
-    vec2<f32>(screen_to_plane[1].y, -screen_to_plane[0].y),
-    vec2<f32>(-screen_to_plane[1].x, screen_to_plane[0].x),
-  ) * (1.0 / det);
-  let grazing = select(-1.0, 1.0, view_n >= 0.0) * max(abs(view_n), 0.02);
-  let normal_scale = length(vec3<f32>(dot(n0, wc0), dot(n0, wc1), dot(n0, wc2)));
-  let plane_per_h = vec2<f32>(dot(view_dir, t0), dot(view_dir, b0)) / grazing * normal_scale;
-  let screen_per_h = plane_to_screen * plane_per_h;
-  let uv_dx = _px_uv_linear(source_dx, sc, rot);
-  let uv_dy = _px_uv_linear(source_dy, sc, rot);
-  let uv_per_h = mat2x2<f32>(uv_dx, uv_dy) * screen_per_h;
-  let low = min(bias, scale + bias);
-  let high = max(bias, scale + bias);
-  let relief_px = length(screen_per_h) * (high - low);
-  let fade = clamp(relief_px - 1.0, 0.0, 1.0);
-  if (!(fade > 0.0) || !(abs(sc.x * sc.y) > 1e-20)) {
-    return vec2<f32>(0.0);
-  }
-  let uv = _px_uv_linear(source_uv, sc, rot) + offset;
-  let side = select(-1.0, 1.0, view_n >= 0.0);
-  let start = select(low, high, view_n >= 0.0);
-  let end = select(high, low, view_n >= 0.0);
-  let steps = u32(clamp(ceil(relief_px), 4.0, 32.0));
-  var outside = start;
-  var inside = end;
-  for (var i = 0u; i <= steps; i = i + 1u) {
-    let d = mix(start, end, f32(i) / f32(steps));
-    if (side * (d - _px_height(tex, smp, uv + uv_per_h * d, uv_dx, uv_dy, scale, bias)) <= 0.0) {
-      inside = d;
-      break;
-    }
-    outside = d;
-  }
-  for (var i = 0u; i < 5u; i = i + 1u) {
-    let d = 0.5 * (outside + inside);
-    if (side * (d - _px_height(tex, smp, uv + uv_per_h * d, uv_dx, uv_dy, scale, bias)) <= 0.0) {
-      inside = d;
-    } else {
-      outside = d;
-    }
-  }
-  let slot_off = uv_per_h * inside * fade;
-  let unrot = vec2<f32>(
-    slot_off.x * rot.x + slot_off.y * rot.y,
-    slot_off.y * rot.x - slot_off.x * rot.y,
-  ) / max(dot(rot, rot), 1e-12);
-  return unrot / sc;
-}
-`;
+const PARALLAX_HELPERS_WGSL = RENDER_WGSL_ASSETS['kernel__ecs_material_variants_sync/002'];
 
 const PARALLAX_FS_WGSL = /* wgsl */ `
   let _px_ortho_v = normalize(vec3<f32>(u_view.view_mat[0].z, u_view.view_mat[1].z, u_view.view_mat[2].z));
@@ -489,9 +390,428 @@ const PARALLAX_FS_WGSL = /* wgsl */ `
   }
 `;
 
+export const MATERIAL_VARIANT_FEATURE_BITS = {
+  triplanar: 1 << 0,
+  objectNormal: 1 << 1,
+  diffuseTransmission: 1 << 2,
+  parallax: 1 << 3,
+  vertexDisplacement: 1 << 4,
+  matcap: 1 << 5,
+  viewNormal: 1 << 6,
+  lightFunctionPreview: 1 << 7,
+  lightFunctionSphericalPreview: 1 << 8,
+  stencil: 1 << 9,
+  depthBias: 1 << 10,
+} as const;
+
+interface ParallaxCoordMeta {
+  readonly scale: number;
+  readonly bias: number;
+  readonly ox: number;
+  readonly oy: number;
+  readonly sx: number;
+  readonly sy: number;
+  readonly rot: number;
+}
+
+function readDisplacementCoordMeta(
+  values: Readonly<Record<string, MaterialValue | null | undefined>>,
+  defaultScale: number,
+  requireSameBaseUv: boolean,
+): ParallaxCoordMeta | undefined {
+  const scale = readScalar(values.displacementScale, defaultScale);
+  if (requireSameBaseUv && Math.abs(scale) <= 1e-8) return undefined;
+  const bias = readScalar(values.displacementBias, 0);
+  const dispVal = values.displacementTexture as
+    | {
+        readonly coordinates?: {
+          readonly set?: number;
+          readonly transform?: {
+            readonly offset?: readonly [number, number];
+            readonly scale?: readonly [number, number];
+            readonly rotation?: number;
+          };
+        };
+      }
+    | undefined;
+  if (requireSameBaseUv) {
+    const baseVal = values.baseColorTexture as
+      | { readonly coordinates?: { readonly set?: number } }
+      | undefined;
+    if ((dispVal?.coordinates?.set ?? 0) !== (baseVal?.coordinates?.set ?? 0)) {
+      return undefined;
+    }
+  }
+  const xf = dispVal?.coordinates?.transform;
+  return {
+    scale,
+    bias,
+    ox: xf?.offset?.[0] ?? 0,
+    oy: xf?.offset?.[1] ?? 0,
+    sx: xf?.scale?.[0] ?? 1,
+    sy: xf?.scale?.[1] ?? 1,
+    rot: xf?.rotation ?? 0,
+  };
+}
+
+function detectSkinnedMaterialAsset(asset: MaterialAsset): boolean {
+  const passes = 'passes' in asset ? asset.passes : undefined;
+  const modName = passes?.[0]?.program?.module ?? '';
+  return modName.includes('skin');
+}
+
+export function computeMaterialVariantFeatureBits(asset: MaterialAsset, isUnlit: boolean): number {
+  const values = asset.values ?? {};
+  let bits = 0;
+  if (extractMaterialStencilMeta(asset) !== undefined) {
+    bits |= MATERIAL_VARIANT_FEATURE_BITS.stencil;
+  } else if (extractMaterialDepthBiasDesc(asset) !== undefined) {
+    bits |= MATERIAL_VARIANT_FEATURE_BITS.depthBias;
+  }
+  if (isUnlit) {
+    const shading = readScalar(values.shading, 0);
+    if (shading === 2) bits |= MATERIAL_VARIANT_FEATURE_BITS.matcap;
+    else if (shading === 1 || shading === 3) bits |= MATERIAL_VARIANT_FEATURE_BITS.viewNormal;
+    else if (shading === 4) bits |= MATERIAL_VARIANT_FEATURE_BITS.lightFunctionPreview;
+    else if (shading === 5) bits |= MATERIAL_VARIANT_FEATURE_BITS.lightFunctionSphericalPreview;
+    return bits;
+  }
+  if (readScalar(values.triplanarSpace, 0) >= 0.5) {
+    bits |= MATERIAL_VARIANT_FEATURE_BITS.triplanar;
+  }
+  if (readScalar(values.normalMapSpace, 0) >= 0.5 && values.normalTexture !== undefined) {
+    bits |= MATERIAL_VARIANT_FEATURE_BITS.objectNormal;
+  }
+  if (values.diffuseTransmission !== undefined) {
+    bits |= MATERIAL_VARIANT_FEATURE_BITS.diffuseTransmission;
+  }
+  const dispMode = readScalar(values.displacementMode, 0);
+  if (dispMode === 1 && values.displacementTexture !== undefined) {
+    if (readDisplacementCoordMeta(values, 0, true) !== undefined) {
+      bits |= MATERIAL_VARIANT_FEATURE_BITS.parallax;
+    }
+  } else if (dispMode === 0 && values.displacementTexture !== undefined) {
+    bits |= MATERIAL_VARIANT_FEATURE_BITS.vertexDisplacement;
+  }
+  return bits;
+}
+
+function shiftExtraSlotWgsl(wgsl: string, baseSlot: number): string {
+  if (baseSlot === 0) return wgsl;
+  return wgsl.replace(/u_mat\.extra\[(\d+)\]/g, (_m, rawIdx: string) => {
+    return `u_mat.extra[${Number(rawIdx) + baseSlot}]`;
+  });
+}
+
+function buildObjectNormalInlineFsWgsl(): string {
+  return /* wgsl */ `
+  let _on_m = s_objects[in.obj_meta.w].world;
+  let _on_c0 = _on_m[0].xyz;
+  let _on_c1 = _on_m[1].xyz;
+  let _on_c2 = _on_m[2].xyz;
+  let _on_os = n_sample_raw * 2.0 - vec3<f32>(1.0);
+  let _on_ws = cross(_on_c1, _on_c2) * _on_os.x + cross(_on_c2, _on_c0) * _on_os.y + cross(_on_c0, _on_c1) * _on_os.z;
+  let _on_len = length(_on_ws);
+  let _on_n = select(geom_n, _on_ws / _on_len, _on_len > 1e-6);
+  n = select(-_on_n, _on_n, is_front);
+`;
+}
+
+function countSetBits(mask: number): number {
+  let n = mask >>> 0;
+  let c = 0;
+  while (n !== 0) {
+    n &= n - 1;
+    c += 1;
+  }
+  return c;
+}
+
+interface ComposedVariantPlan {
+  readonly featureBits: number;
+  readonly isUnlit: boolean;
+  readonly isSkinned: boolean;
+  readonly extraVec4Count: number;
+  readonly extraParams: Float32Array;
+  readonly extraVaryings: readonly {
+    readonly name: string;
+    readonly type: string;
+    readonly interpolate?: string;
+  }[];
+  readonly vsExtraVaryingsWgsl: string;
+  readonly helperWgsl: string;
+  readonly vsDeformWgsl: string | undefined;
+  readonly fsSurfaceWgsl: string;
+  readonly hasVertexDisp: boolean;
+  readonly depthStencil: KernelDepthStencilDesc | undefined;
+  readonly depthStateSig: string;
+}
+
+function appendVertexDispPlan(
+  values: Readonly<Record<string, MaterialValue | null | undefined>>,
+  params: number[],
+  helpers: string[],
+  fsChunks: string[],
+): string {
+  const base = params.length >> 2;
+  const meta = readDisplacementCoordMeta(values, 1, false);
+  const hasExplicitOcc = values.occlusionTexture !== undefined ? 1 : 0;
+  params.push(
+    meta?.scale ?? 1,
+    meta?.bias ?? 0,
+    hasExplicitOcc,
+    0,
+    meta?.ox ?? 0,
+    meta?.oy ?? 0,
+    meta?.sx ?? 1,
+    meta?.sy ?? 1,
+    Math.cos(meta?.rot ?? 0),
+    Math.sin(meta?.rot ?? 0),
+    0,
+    0,
+  );
+  helpers.push(VERTEX_DISPLACEMENT_WGSL);
+  fsChunks.push(shiftExtraSlotWgsl(VERTEX_DISP_FS_WGSL, base));
+  return shiftExtraSlotWgsl(VERTEX_DISP_VS_DEFORM_WGSL, base);
+}
+
+function appendParallaxPlan(
+  values: Readonly<Record<string, MaterialValue | null | undefined>>,
+  params: number[],
+  varyings: { readonly name: string; readonly type: string; readonly interpolate?: string }[],
+  vsLines: string[],
+  helpers: string[],
+  fsChunks: string[],
+): void {
+  const meta = readDisplacementCoordMeta(values, 0, true);
+  if (meta === undefined) return;
+  const base = params.length >> 2;
+  const hasExplicitOcc = values.occlusionTexture !== undefined ? 1 : 0;
+  params.push(
+    meta.scale,
+    meta.bias,
+    meta.ox,
+    meta.oy,
+    Math.cos(meta.rot),
+    Math.sin(meta.rot),
+    meta.sx,
+    meta.sy,
+    hasExplicitOcc,
+    0,
+    0,
+    0,
+  );
+  varyings.push(
+    { name: 'wc0', type: 'vec3<f32>', interpolate: 'flat' },
+    { name: 'wc1', type: 'vec3<f32>', interpolate: 'flat' },
+    { name: 'wc2', type: 'vec3<f32>', interpolate: 'flat' },
+  );
+  vsLines.push('  out.wc0 = c0;', '  out.wc1 = c1;', '  out.wc2 = c2;');
+  helpers.push(PARALLAX_HELPERS_WGSL);
+  fsChunks.push(shiftExtraSlotWgsl(PARALLAX_FS_WGSL, base));
+}
+
+function appendPbrModifierChunks(
+  bits: number,
+  values: Readonly<Record<string, MaterialValue | null | undefined>>,
+  params: number[],
+  varyings: { readonly name: string; readonly type: string; readonly interpolate?: string }[],
+  vsLines: string[],
+  fsChunks: string[],
+): void {
+  if ((bits & MATERIAL_VARIANT_FEATURE_BITS.triplanar) !== 0) {
+    const base = params.length >> 2;
+    params.push(
+      readScalar(values.triplanarSpace, 0),
+      readScalar(values.triplanarScale, 1),
+      readScalar(values.triplanarSharpness, 1),
+      values.normalTexture !== undefined ? 1 : 0,
+    );
+    varyings.push({ name: 'local_n', type: 'vec3<f32>' });
+    vsLines.push('  out.local_n = normal;');
+    fsChunks.push(shiftExtraSlotWgsl(TRIPLANAR_FS_WGSL, base));
+  }
+  if ((bits & MATERIAL_VARIANT_FEATURE_BITS.objectNormal) !== 0) {
+    fsChunks.push(buildObjectNormalInlineFsWgsl());
+  }
+  if ((bits & MATERIAL_VARIANT_FEATURE_BITS.diffuseTransmission) !== 0) {
+    const base = params.length >> 2;
+    const color = readColor3(values.diffuseTransmissionColor, [1, 1, 1]);
+    params.push(
+      color[0],
+      color[1],
+      color[2],
+      readScalar(values.diffuseTransmission, 0),
+      values.diffuseTransmissionTexture !== undefined ? 1 : 0,
+      0,
+      0,
+      0,
+    );
+    fsChunks.push(shiftExtraSlotWgsl(DIFFUSE_TRANSMISSION_FS_WGSL, base));
+  }
+}
+
+function appendUnlitModifierChunks(
+  bits: number,
+  values: Readonly<Record<string, MaterialValue | null | undefined>>,
+  params: number[],
+  helpers: string[],
+  fsChunks: string[],
+): boolean {
+  if ((bits & MATERIAL_VARIANT_FEATURE_BITS.matcap) !== 0) {
+    fsChunks.push(MATCAP_FS_WGSL);
+    return true;
+  }
+  if ((bits & MATERIAL_VARIANT_FEATURE_BITS.viewNormal) !== 0) {
+    const base = params.length >> 2;
+    params.push(readScalar(values.shading, 1), 0, 0, 0);
+    helpers.push(VIEW_NORMAL_HELPERS_WGSL);
+    fsChunks.push(shiftExtraSlotWgsl(VIEW_NORMAL_FS_WGSL, base));
+    return true;
+  }
+  if ((bits & MATERIAL_VARIANT_FEATURE_BITS.lightFunctionPreview) !== 0) {
+    fsChunks.push(LIGHT_FUNCTION_PREVIEW_FS_WGSL);
+    return false;
+  }
+  if ((bits & MATERIAL_VARIANT_FEATURE_BITS.lightFunctionSphericalPreview) !== 0) {
+    fsChunks.push(LIGHT_FUNCTION_SPHERICAL_PREVIEW_FS_WGSL);
+    return false;
+  }
+  return true;
+}
+
+function resolveVariantDepthState(asset: MaterialAsset): {
+  readonly depthStencil: KernelDepthStencilDesc | undefined;
+  readonly depthStateSig: string;
+} {
+  const stencilMeta = extractMaterialStencilMeta(asset);
+  if (stencilMeta !== undefined) {
+    const ds = stencilMeta.depthStencil;
+    const f = ds.stencilFront;
+    return {
+      depthStencil: ds,
+      depthStateSig: `st:${ds.depthWriteEnabled ? 1 : 0}:${ds.depthCompare}:${f?.compare}:${f?.failOp}:${f?.depthFailOp}:${f?.passOp}:${ds.stencilReadMask}:${ds.stencilWriteMask}`,
+    };
+  }
+  const depthBias = extractMaterialDepthBiasDesc(asset);
+  if (depthBias !== undefined) {
+    return {
+      depthStencil: depthBias,
+      depthStateSig: `db:${depthBias.depthWriteEnabled ? 1 : 0}:${depthBias.depthCompare}:${depthBias.depthBias ?? 0}:${depthBias.depthBiasSlopeScale ?? 0}:${depthBias.depthBiasClamp ?? 0}`,
+    };
+  }
+  return { depthStencil: undefined, depthStateSig: '' };
+}
+
+function buildComposedVariantPlan(
+  asset: MaterialAsset,
+  isUnlit: boolean,
+  featureBits: number,
+): ComposedVariantPlan {
+  const values = asset.values ?? {};
+  const isSkinned = detectSkinnedMaterialAsset(asset);
+  const params: number[] = [];
+  const varyings: {
+    readonly name: string;
+    readonly type: string;
+    readonly interpolate?: string;
+  }[] = [];
+  const vsLines: string[] = [];
+  const helpers: string[] = [];
+  const fsChunks: string[] = [];
+  let vsDeformWgsl: string | undefined;
+  const hasVertexDisp = (featureBits & MATERIAL_VARIANT_FEATURE_BITS.vertexDisplacement) !== 0;
+  if (hasVertexDisp) {
+    vsDeformWgsl = appendVertexDispPlan(values, params, helpers, fsChunks);
+  }
+  if ((featureBits & MATERIAL_VARIANT_FEATURE_BITS.parallax) !== 0) {
+    appendParallaxPlan(values, params, varyings, vsLines, helpers, fsChunks);
+  }
+  let effectiveUnlit = isUnlit;
+  if (isUnlit) {
+    effectiveUnlit = appendUnlitModifierChunks(featureBits, values, params, helpers, fsChunks);
+  } else {
+    appendPbrModifierChunks(featureBits, values, params, varyings, vsLines, fsChunks);
+  }
+  const { depthStencil, depthStateSig } = resolveVariantDepthState(asset);
+  return {
+    featureBits,
+    isUnlit: effectiveUnlit,
+    isSkinned,
+    extraVec4Count: params.length >> 2,
+    extraParams: new Float32Array(params),
+    extraVaryings: varyings,
+    vsExtraVaryingsWgsl: vsLines.join('\n'),
+    helperWgsl: helpers.join('\n'),
+    vsDeformWgsl,
+    fsSurfaceWgsl: fsChunks.join('\n'),
+    hasVertexDisp,
+    depthStencil,
+    depthStateSig,
+  };
+}
+
+const WAVE_E_TIER1_ONLY_MAP_KEYS = [
+  'diffuseTransmissionColorTexture',
+  'clearcoatTexture',
+  'clearcoatRoughnessTexture',
+  'clearcoatNormalTexture',
+  'sheenColorTexture',
+  'sheenRoughnessTexture',
+  'iridescenceTexture',
+  'iridescenceThicknessTexture',
+  'anisotropyTexture',
+  'specularTexture',
+  'specularColorTexture',
+  'transmissionTexture',
+  'thicknessTexture',
+  'scatterMaskTexture',
+  'lightMap',
+] as const;
+
+function hasWaveETier1ShadingOrMaps(asset: MaterialAsset): boolean {
+  const explicit = (asset as { readonly shadingModel?: unknown }).shadingModel;
+  if (
+    typeof explicit === 'string' &&
+    explicit.length > 0 &&
+    explicit !== 'default-lit' &&
+    explicit !== 'standard'
+  ) {
+    return true;
+  }
+  const sw = (asset as { readonly staticSwitches?: Record<string, unknown> }).staticSwitches;
+  if (sw?.twoSidedFoliage === true || sw?.clearcoat === true || sw?.cloth === true) {
+    return true;
+  }
+  const values = asset.values ?? {};
+  for (const k of WAVE_E_TIER1_ONLY_MAP_KEYS) {
+    if (values[k] !== undefined) return true;
+  }
+  return false;
+}
+
+function delegatedWaveETier1VariantMask(asset: MaterialAsset): number {
+  let mask = 0;
+  const tier1 = hasWaveETier1ShadingOrMaps(asset);
+  const values = asset.values ?? {};
+  const dtTex = values.diffuseTransmissionTexture as
+    | { readonly coordinates?: { readonly set?: number; readonly transform?: unknown } }
+    | undefined;
+  const dtNeedsTier1 =
+    tier1 ||
+    (values.occlusionTexture !== undefined && values.diffuseTransmissionTexture !== undefined) ||
+    (dtTex?.coordinates?.set ?? 0) > 0 ||
+    dtTex?.coordinates?.transform !== undefined;
+  if (dtNeedsTier1) mask |= MATERIAL_VARIANT_FEATURE_BITS.diffuseTransmission;
+  if (tier1) mask |= MATERIAL_VARIANT_FEATURE_BITS.vertexDisplacement;
+  return mask;
+}
+
 /**
  * Compiles and caches built-in 4-BGL custom shader variants for standard/unlit
- * material features (triplanar, object-space normal, matcap, view normal, diffuse transmission).
+ * material features using composable modifier `featureBits` (triplanar, parallax,
+ * object-space normal, matcap, view-normal, diffuse transmission, vertex displacement,
+ * stencil, and depth bias).
  */
 export class EcsMaterialVariantsSync {
   private readonly registered = new Set<string>();
@@ -501,35 +821,260 @@ export class EcsMaterialVariantsSync {
     asset: MaterialAsset,
     isUnlit: boolean,
   ): CustomSurfaceResolution | undefined {
-    const stencilMeta = extractMaterialStencilMeta(asset);
-    if (stencilMeta !== undefined) {
-      return this.resolveStencilVariant(source, isUnlit, stencilMeta);
+    let featureBits = computeMaterialVariantFeatureBits(asset, isUnlit);
+    if (
+      !isUnlit &&
+      (source as { readonly supportsScene4Bgl?: boolean }).supportsScene4Bgl !== false
+    ) {
+      featureBits &= ~delegatedWaveETier1VariantMask(asset);
     }
-    const depthBiasDesc = extractMaterialDepthBiasDesc(asset);
-    if (depthBiasDesc !== undefined) {
-      return this.resolveDepthBiasVariant(source, isUnlit, depthBiasDesc);
-    }
+    if (featureBits === 0) return undefined;
     const values = asset.values ?? {};
+    // Fast-path single-bit legacy keys for 100% key stability when only 1 modifier bit is active.
+    if (countSetBits(featureBits) === 1) {
+      return this.resolveSingleFeatureBit(source, asset, values, isUnlit, featureBits);
+    }
+    return this.resolveComposedFeatureBits(source, asset, isUnlit, featureBits);
+  }
+
+  private resolveSingleFeatureBit(
+    source: KernelSceneSource,
+    asset: MaterialAsset,
+    values: Readonly<Record<string, MaterialValue | null | undefined>>,
+    isUnlit: boolean,
+    bit: number,
+  ): CustomSurfaceResolution | undefined {
+    if (bit === MATERIAL_VARIANT_FEATURE_BITS.stencil) {
+      const meta = extractMaterialStencilMeta(asset);
+      return meta === undefined ? undefined : this.resolveStencilVariant(source, isUnlit, meta);
+    }
+    if (bit === MATERIAL_VARIANT_FEATURE_BITS.depthBias) {
+      const ds = extractMaterialDepthBiasDesc(asset);
+      return ds === undefined ? undefined : this.resolveDepthBiasVariant(source, isUnlit, ds);
+    }
     if (isUnlit) {
       return this.resolveUnlitVariant(source, values);
     }
-    const triplanarSpace = readScalar(values.triplanarSpace, 0);
-    if (triplanarSpace >= 0.5) {
-      return this.resolveTriplanar(source, values, triplanarSpace);
+    if (bit === MATERIAL_VARIANT_FEATURE_BITS.triplanar) {
+      return this.resolveTriplanar(source, values, readScalar(values.triplanarSpace, 0));
     }
-    if (readScalar(values.normalMapSpace, 0) >= 0.5 && values.normalTexture !== undefined) {
+    if (bit === MATERIAL_VARIANT_FEATURE_BITS.objectNormal) {
       return this.resolveObjectNormal(source);
     }
-    if (values.diffuseTransmission !== undefined) {
+    if (bit === MATERIAL_VARIANT_FEATURE_BITS.diffuseTransmission) {
       return this.resolveDiffuseTransmission(source, values);
     }
-    if (readScalar(values.displacementMode, 0) === 1 && values.displacementTexture !== undefined) {
+    if (bit === MATERIAL_VARIANT_FEATURE_BITS.parallax) {
       return this.resolveParallax(source, asset, values);
     }
-    if (readScalar(values.displacementMode, 0) === 0 && values.displacementTexture !== undefined) {
+    if (bit === MATERIAL_VARIANT_FEATURE_BITS.vertexDisplacement) {
       return this.resolveVertexDisplacement(source, asset, values);
     }
     return undefined;
+  }
+
+  private resolveComposedFeatureBits(
+    source: KernelSceneSource,
+    asset: MaterialAsset,
+    isUnlit: boolean,
+    featureBits: number,
+  ): CustomSurfaceResolution | undefined {
+    const plan = buildComposedVariantPlan(asset, isUnlit, featureBits);
+    const baseSig = `ecs.variant:composed:0x${featureBits.toString(16)}:${plan.isUnlit ? 'u' : 'p'}:${plan.isSkinned ? 1 : 0}:${plan.depthStateSig}`;
+    const colorKey = baseSig;
+    const fsEntry = plan.hasVertexDisp ? 'fs_opaque' : 'fs_main';
+    if (!this.registered.has(colorKey)) {
+      const wgsl = buildKernel4BglCustomSurfaceWgsl({
+        skinned: plan.isSkinned,
+        extraVec4Count: plan.extraVec4Count,
+        unlit: plan.isUnlit,
+        ...(plan.hasVertexDisp
+          ? {
+              extraGroup1BindingsWgsl: VERTEX_DISP_EXTRA_BINDINGS_WGSL,
+              fragmentEntryPoint: 'fs_opaque',
+            }
+          : {}),
+        ...(plan.extraVaryings.length > 0 ? { extraVaryings: plan.extraVaryings } : {}),
+        ...(plan.vsExtraVaryingsWgsl.length > 0
+          ? { vsExtraVaryingsWgsl: plan.vsExtraVaryingsWgsl }
+          : {}),
+        ...(plan.helperWgsl.length > 0 ? { helperWgsl: plan.helperWgsl } : {}),
+        ...(plan.vsDeformWgsl !== undefined ? { vsDeformWgsl: plan.vsDeformWgsl } : {}),
+        fsSurfaceWgsl: plan.fsSurfaceWgsl,
+      });
+      const res = source.registerCustomShader(colorKey, wgsl, {
+        vertexEntryPoint: 'vs_main',
+        fragmentEntryPoint: fsEntry,
+        ...(plan.isSkinned ? { skinned: true } : {}),
+        ...(plan.depthStencil !== undefined ? { depthStencil: plan.depthStencil } : {}),
+        ...(plan.hasVertexDisp ? { customMaterialLayout: VERTEX_DISP_LAYOUT } : {}),
+      });
+      if (!res.ok) return undefined;
+      this.registered.add(colorKey);
+    }
+    const companions = plan.hasVertexDisp
+      ? this.registerComposedDispCompanions(source, baseSig, plan)
+      : undefined;
+    if (plan.hasVertexDisp && companions === undefined) return undefined;
+    return {
+      customShaderKey: colorKey,
+      ...(companions ?? {}),
+      ...(plan.isSkinned ? { skinned: true } : {}),
+      ...(plan.hasVertexDisp
+        ? {
+            customTextureParams: [{ binding: 7, name: 'displacementTexture' }],
+            customSamplerParams: [{ binding: 8, name: 'displacementTexture' }],
+          }
+        : {}),
+      extraParams: plan.extraParams,
+    };
+  }
+
+  private registerComposedDepthOnly(
+    source: KernelSceneSource,
+    key: string,
+    wgsl: string,
+    isSkinned: boolean,
+    isPrepass: boolean,
+  ): boolean {
+    if (this.registered.has(key)) return true;
+    const res = source.registerCustomShader(key, wgsl, {
+      vertexEntryPoint: isPrepass ? 'vs_depth_masked' : 'vs_shadow',
+      fragmentEntryPoint: isPrepass ? 'fs_depth_masked' : 'fs_shadow',
+      ...(isSkinned ? { skinned: true } : {}),
+      colorFormats: [],
+      customMaterialLayout: VERTEX_DISP_LAYOUT,
+      depthStencil: isPrepass
+        ? { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' }
+        : {
+            format: 'depth32float',
+            depthWriteEnabled: true,
+            depthCompare: 'less-equal',
+            depthBias: 0,
+            depthBiasSlopeScale: 0,
+            depthBiasClamp: 0,
+          },
+    });
+    if (res.ok) this.registered.add(key);
+    return res.ok;
+  }
+
+  private registerComposedSurfaceCompanion(
+    source: KernelSceneSource,
+    key: string,
+    wgsl: string,
+    isSkinned: boolean,
+    isFss: boolean,
+  ): boolean {
+    if (this.registered.has(key)) return true;
+    const res = source.registerCustomShader(
+      key,
+      wgsl,
+      isFss
+        ? {
+            vertexEntryPoint: 'vs_scene_index',
+            fragmentEntryPoint: FORWARD_SHADOW_COLOR_ENTRY,
+            layoutFamilyId: LAYOUT_FAMILY_FORWARD_SCREEN_SHADOW,
+            customMaterialLayout: VERTEX_DISP_LAYOUT,
+            depthStencil: {
+              format: 'depth32float',
+              depthWriteEnabled: false,
+              depthCompare: 'greater-equal',
+            },
+          }
+        : {
+            vertexEntryPoint: 'vs_main',
+            fragmentEntryPoint: 'fs_gbuffer',
+            ...(isSkinned ? { skinned: true } : {}),
+            colorFormats: ['rgba16float', 'rg32uint', 'r32uint', 'r32uint', 'r32uint', 'rg32uint'],
+            customMaterialLayout: VERTEX_DISP_LAYOUT,
+          },
+    );
+    if (res.ok) this.registered.add(key);
+    return res.ok;
+  }
+
+  private registerComposedDispCompanions(
+    source: KernelSceneSource,
+    baseSig: string,
+    plan: ComposedVariantPlan,
+  ):
+    | {
+        readonly customShadowShaderKey: KernelResourceKey;
+        readonly customDepthPrepassShaderKey?: KernelResourceKey;
+        readonly customScreenShadowShaderKey?: KernelResourceKey;
+        readonly customDeferredGbufferShaderKey: KernelResourceKey;
+      }
+    | undefined {
+    const depthOpts = {
+      skinned: plan.isSkinned,
+      extraVec4Count: plan.extraVec4Count,
+      extraGroup1BindingsWgsl: VERTEX_DISP_EXTRA_BINDINGS_WGSL,
+      helperWgsl: VERTEX_DISPLACEMENT_WGSL,
+      ...(plan.vsDeformWgsl !== undefined ? { vsDeformWgsl: plan.vsDeformWgsl } : {}),
+    };
+    const shadowKey = `${baseSig}:shadow`;
+    if (
+      !this.registerComposedDepthOnly(
+        source,
+        shadowKey,
+        buildKernel4BglCustomShadowCasterWgsl(depthOpts),
+        plan.isSkinned,
+        false,
+      )
+    ) {
+      return undefined;
+    }
+    const prepassKey = `${baseSig}:prepass`;
+    const hasPrepass = this.registerComposedDepthOnly(
+      source,
+      prepassKey,
+      buildForwardDepthPrepassCustomWgsl(depthOpts),
+      plan.isSkinned,
+      true,
+    );
+    const surfOpts = {
+      ...depthOpts,
+      ...(plan.extraVaryings.length > 0 ? { extraVaryings: plan.extraVaryings } : {}),
+      ...(plan.vsExtraVaryingsWgsl.length > 0
+        ? { vsExtraVaryingsWgsl: plan.vsExtraVaryingsWgsl }
+        : {}),
+      ...(plan.helperWgsl.length > 0 ? { helperWgsl: plan.helperWgsl } : {}),
+      fsSurfaceWgsl: plan.fsSurfaceWgsl,
+    };
+    let fssKey: string | undefined;
+    if (!plan.isSkinned && plan.extraVaryings.length === 0) {
+      const candidate = `${baseSig}:fss`;
+      if (
+        this.registerComposedSurfaceCompanion(
+          source,
+          candidate,
+          buildForwardScreenShadowReceiverWgsl(surfOpts),
+          false,
+          true,
+        )
+      ) {
+        fssKey = candidate;
+      }
+    }
+    const gbufKey = `${baseSig}:gbuf`;
+    if (
+      !this.registerComposedSurfaceCompanion(
+        source,
+        gbufKey,
+        buildKernel4BglCustomDeferredGbufferWgsl(surfOpts),
+        plan.isSkinned,
+        false,
+      )
+    ) {
+      return undefined;
+    }
+    return {
+      customShadowShaderKey: shadowKey,
+      ...(hasPrepass ? { customDepthPrepassShaderKey: prepassKey } : {}),
+      ...(fssKey !== undefined ? { customScreenShadowShaderKey: fssKey } : {}),
+      customDeferredGbufferShaderKey: gbufKey,
+    };
   }
 
   private resolveStencilVariant(

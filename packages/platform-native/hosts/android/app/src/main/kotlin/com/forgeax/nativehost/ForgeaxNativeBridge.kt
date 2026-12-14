@@ -168,6 +168,7 @@ class AndroidHttpBridgePlugin : ForgeaxBridgePlugin {
                     put("status", status)
                     put("statusText", conn.responseMessage ?: "")
                     put("bodyBase64", android.util.Base64.encodeToString(bodyBytes, android.util.Base64.NO_WRAP))
+                    put("url", conn.url.toString())
                 }
                 conn.disconnect()
                 callback(true, res.toString(), null, null)

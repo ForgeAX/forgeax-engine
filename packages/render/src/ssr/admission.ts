@@ -1,4 +1,5 @@
 import type { CameraSnapshot } from '../render-contract';
+
 /**
  * Consumer-only SSR M0 admission.
  *
@@ -7,13 +8,13 @@ import type { CameraSnapshot } from '../render-contract';
  * producer. A complete receipt set is the only route to an admitted result.
  */
 
+import { err, ok, type Result } from '@forgeax/engine-types';
 import {
   R32FLOAT_MIP_SAMPLED_RENDER_PROFILE,
   R32FLOAT_RENDER_PROBE_STAGES,
   type RhiTextureFormatCapabilityReceipt,
   validateR32FloatReceipt,
-} from '@forgeax/engine-rhi';
-import { err, ok, type Result } from '@forgeax/engine-types';
+} from '@forgeax/engine-types/internal/rhi';
 import type { ScreenSpaceReflectionData } from '../components/screen-space-reflection';
 import { definedProps } from '../gpu-resource';
 import type { ReflectionFallbackReceipt } from '../inspection-types';

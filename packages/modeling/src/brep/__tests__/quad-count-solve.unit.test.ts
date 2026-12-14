@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { buildSweepShowcase } from '../../../examples/sweep/showcase';
-import { filletPrism } from '../fillet';
-import { quadrangulate } from '../index';
+import { quadrangulate } from '..';
 import { measure } from '../measure';
+import { filletPrism } from '../ops';
 import type { Shape } from '../types';
 
 function must<T>(r: { ok: true; value: T } | { ok: false; error: unknown }): T {

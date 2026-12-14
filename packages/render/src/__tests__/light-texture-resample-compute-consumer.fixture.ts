@@ -1,4 +1,3 @@
-import type { Buffer, RhiDevice, Texture } from '@forgeax/engine-rhi';
 import {
   GPU_BUFFER_USAGE_COPY_DST,
   GPU_BUFFER_USAGE_COPY_SRC,
@@ -7,6 +6,7 @@ import {
 } from '../gpu-usage';
 import { COOKIE_MIP_LEVEL_COUNT } from '../prepare/extended-lighting/resources';
 import type { LightTextureResampleShaderFactory } from './light-texture-resample-runner.fixture';
+import type { Buffer, RhiDevice, Texture } from './test-rhi-types.fixture';
 
 const SAMPLES_BYTE_LENGTH = COOKIE_MIP_LEVEL_COUNT * 16;
 

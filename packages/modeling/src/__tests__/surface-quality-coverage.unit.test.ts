@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Tuple3 } from '../geom';
-import type { HighlightOptions } from '../highlight-lines';
 import { type NurbsCurve, type NurbsSurface, nurbs } from '../nurbs';
+import type { HighlightOptions } from '../surface-analysis';
 import {
   checkSurfaceQuality,
   type FeatureLine,
@@ -11,7 +11,7 @@ import {
   type SurfaceQualityInput,
   type SurfaceQualityOptions,
   type SurfaceQualityReport,
-} from '../surface-quality';
+} from '../surface-analysis';
 import { halves, panel } from './fixtures/crowned-panel';
 import { expectConserved, expectFalsifiable } from './fixtures/falsifiable';
 

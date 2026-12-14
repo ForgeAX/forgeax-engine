@@ -530,7 +530,7 @@ describe('Stream BCD Core Shaders: VS->PS, Detail Fixes, DirectOutput, WebGL2 Li
   it('compiles every new and updated WGSL shader through real Dawn Tint with zero errors', async () => {
     let device: GPUDevice | undefined;
     try {
-      const dawn = await import('@forgeax/engine-dawn-node');
+      const dawn = await import('upstream-webgpu');
       const gpu = dawn.create([]);
       const adapter = await gpu.requestAdapter();
       if (adapter) {
@@ -707,4 +707,30 @@ describe('Stream BCD Core Shaders: VS->PS, Detail Fixes, DirectOutput, WebGL2 Li
       device.destroy();
     }
   }, 60_000);
+
+  it('omits apply_transparent_aerial and discard guards on opaque custom 4-BGL surface shaders while keeping them for transparent/masked shaders', () => {
+    const opaqueNoDiscardWgsl = shaders.buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      fsSurfaceWgsl: 'base = vec3<f32>(0.5, 0.5, 0.5);',
+      opaqueNoDiscard: true,
+      noTransparentAerial: true,
+    });
+    expect(opaqueNoDiscardWgsl).not.toContain('apply_transparent_aerial');
+    expect(opaqueNoDiscardWgsl).not.toContain('alphaHashThreshold');
+    expect(opaqueNoDiscardWgsl).not.toContain('discard;');
+
+    const opaqueMaskedWgsl = shaders.buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      fsSurfaceWgsl: 'base = vec3<f32>(0.5, 0.5, 0.5);',
+      noTransparentAerial: true,
+    });
+    expect(opaqueMaskedWgsl).not.toContain('apply_transparent_aerial');
+    expect(opaqueMaskedWgsl).toContain('discard;');
+
+    const transparentWgsl = shaders.buildKernel4BglCustomSurfaceWgsl({
+      skinned: false,
+      fsSurfaceWgsl: 'base = vec3<f32>(0.5, 0.5, 0.5);',
+    });
+    expect(transparentWgsl).toContain('apply_transparent_aerial(');
+  });
 });

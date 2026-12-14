@@ -7,9 +7,9 @@ import {
   circularPattern,
   linearPattern,
   mirrorPair,
-} from '../../src/brep/pattern.ts';
+} from '../../src/brep/build.ts';
 import { tessellate } from '../../src/brep/tessellate.ts';
-import { transformShape } from '../../src/brep/transform.ts';
+import { transformShape } from '../../src/brep/build.ts';
 import type { Shape } from '../../src/brep/types.ts';
 import { validate } from '../../src/brep/validate.ts';
 import type { P3 } from '../../src/brep/vec.ts';

@@ -38,7 +38,9 @@
       }
     },
     "rhiDebug": {
-      "riskFamilies": ["lighting-shadows"]
+      "riskFamilies": [
+        "lighting-shadows"
+      ]
     }
   },
   "dependencies": {
@@ -58,7 +60,6 @@
     "@forgeax/engine-rhi-debug": "workspace:*",
     "@forgeax/engine-shader-compiler": "workspace:*",
     "@forgeax/engine-vite-plugin-pack": "workspace:*",
-    "@forgeax/engine-vite-plugin-rhi-debug": "workspace:*",
     "@forgeax/engine-vite-plugin-shader": "workspace:*",
     "@webgpu/types": "^0.1.74",
     "playwright": "^1.50.0",

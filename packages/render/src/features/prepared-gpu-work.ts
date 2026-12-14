@@ -1,4 +1,3 @@
-import { type Buffer, PipelineRecipeState } from '@forgeax/engine-rhi';
 import {
   type BindGroupLayoutDescriptor,
   isDeepFrozenJson,
@@ -6,6 +5,7 @@ import {
   type ShaderEntryPointReads,
   ShaderSource,
 } from '@forgeax/engine-types';
+import { PipelineRecipeState } from '@forgeax/engine-types/internal/rhi';
 import type { RenderError } from '../errors/render';
 import type {
   RenderFeaturePassDeclaration,
@@ -27,7 +27,7 @@ export interface RenderFeatureGpuBufferRef {
 
 export interface RenderFeatureResolvedGpuBuffer {
   readonly name?: string;
-  readonly buffer: Buffer;
+  readonly buffer: GPUBuffer;
   readonly size: number;
   readonly physicalUsage: number;
 }

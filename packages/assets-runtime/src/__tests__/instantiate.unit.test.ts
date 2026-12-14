@@ -2,6 +2,7 @@
 
 import { type ComponentSchema, defineComponent, World } from '@forgeax/engine-ecs';
 import { componentSchema } from '@forgeax/engine-ecs/internal';
+import { SkinJointPathUnresolvedError } from '@forgeax/engine-geometry/skinning';
 import {
   ChildOf,
   Children,
@@ -12,7 +13,6 @@ import {
   worldRemoveSceneOverride,
   worldSetSceneOverride,
 } from '@forgeax/engine-scene';
-import { SkinJointPathUnresolvedError } from '@forgeax/engine-skinning';
 import { type Asset, type AssetRef, err, type SceneAsset } from '@forgeax/engine-types';
 import { describe, expect, it, vi } from 'vitest';
 import { AssetRegistry } from '../asset-registry';

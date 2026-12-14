@@ -1,15 +1,15 @@
-import type { Buffer, RhiRenderPipelineOps, Texture } from '@forgeax/engine-rhi';
 import {
-  attachRecorder,
   buildFrameModel,
   decodeTape,
   openReplay,
   readbackTexturePixels,
   requestReplayBackend,
 } from '@forgeax/engine-rhi-debug';
-import * as webgpu from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../../scripts/test/byte-equality.mjs';
+import * as webgpu from '../../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../../scripts/test/webgpu-test-harness';
+import type { Buffer, RhiRenderPipelineOps, Texture } from '../../__tests__/test-rhi-types.fixture';
 import { cloudKernelVertex, loadCloudKernel } from './cloud-mode0-kernels.fixture';
 
 // Exact binary16 inputs and an independent meter-space wind displacement oracle.
@@ -76,7 +76,8 @@ struct CloudHistoryProbeParams { lanes:array<vec4f,11> }
         vertex: { module, entryPoint: 'vs_main', buffers: [] },
         fragment: { module, entryPoint: 'fs_main', targets: [{ format: 'rgba16float' }] },
       })
-      .unwrap() as import('@forgeax/engine-rhi').RenderPipeline & RhiRenderPipelineOps;
+      .unwrap() as import('../../__tests__/test-rhi-types.fixture').RenderPipeline &
+      RhiRenderPipelineOps;
     const group1 = device
       .createBindGroup({
         layout: pipeline.getBindGroupLayout(0),

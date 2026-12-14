@@ -3,7 +3,7 @@
 // `KernelRenderHost` without writing synthetic `MeshFilter` / `MeshRenderer` components.
 
 import type { World } from '@forgeax/engine-ecs';
-import { buildGlyphMeshAsset, layoutGlyphText } from '@forgeax/engine-graphics-extras';
+import { buildGlyphMeshAsset, layoutGlyphText } from '@forgeax/engine-font';
 import {
   buildKernel4BglCustomSurfaceWgsl,
   type KernelResourceKey,

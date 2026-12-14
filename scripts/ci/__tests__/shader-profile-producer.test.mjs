@@ -323,7 +323,7 @@ test('profile CLI reuses transferred bytes and rebuilds missing, stale or corrup
     }
     write('package.json', '{"type":"module"}');
     write('packages/compiler/package.json', '{"name":"@fixture/compiler"}');
-    write('packages/vfx-render/package.json', '{"name":"@forgeax/engine-vfx-render"}');
+    write('packages/vfx/package.json', '{"name":"@forgeax/engine-vfx"}');
     write(
       'packages/vite-plugin-shader/package.json',
       JSON.stringify({
@@ -508,7 +508,7 @@ test('profile CLI reuses transferred bytes and rebuilds missing, stale or corrup
       () => rmSync(cachedShader),
       () => writeFileSync(cachedShader, '{"cached":null}'),
       () => write('packages/compiler/dist/index.js', 'cache compiler changed'),
-      () => write('packages/wgpu-wasm/pkg/compiler.wasm', 'cache compiler binary changed'),
+      () => write('packages/render-wasm/pkg/compiler.wasm', 'cache compiler binary changed'),
       () =>
         write(
           'packages/shader/src/surface.wgsl',

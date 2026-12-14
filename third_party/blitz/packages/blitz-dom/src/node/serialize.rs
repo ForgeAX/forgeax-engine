@@ -296,30 +296,62 @@ impl Node {
     }
 
     pub fn write_outer_html(&self, writer: &mut String) {
-        self.write_outer_html_in_style(writer, SerializeOpts::html(OutputStyle::Normal), 0);
+        self.write_outer_html_in_style(
+            writer,
+            SerializeOpts::html(OutputStyle::Normal),
+            0,
+            false,
+            None,
+        );
     }
 
     pub fn write_outer_html_pretty(&self, writer: &mut String) {
-        self.write_outer_html_in_style(writer, SerializeOpts::html(OutputStyle::Pretty), 0);
+        self.write_outer_html_in_style(
+            writer,
+            SerializeOpts::html(OutputStyle::Pretty),
+            0,
+            false,
+            None,
+        );
     }
 
     /// Serializes this `<svg>` subtree as a standalone SVG document for usvg, with
     /// `currentColor` resolved against each element's computed `color` and external CSS
     /// SVG styling (`fill`, `stroke`, `stroke-width`, etc.) cascaded from Stylo.
-    #[cfg(feature = "svg")]
+    #[cfg(all(test, feature = "svg"))]
     pub(crate) fn svg_source(&self) -> String {
+        self.svg_source_with_node_ids().0
+    }
+
+    /// Serializes this `<svg>` subtree for `usvg` while binding rendered SVG nodes
+    /// back to their originating DOM [`NodeId`]s: author `id` attributes are kept
+    /// intact (recorded in the returned map so `url(#...)` / `<use>` references never
+    /// break), and unnamed interactive/graphical elements receive a synthetic
+    /// `__blitz_nid_<id>` tag.
+    #[cfg(feature = "svg")]
+    pub(crate) fn svg_source_with_node_ids(
+        &self,
+    ) -> (String, std::collections::HashMap<String, blitz_traits::node_id::NodeId>) {
         let mut output = String::new();
+        let mut id_map = std::collections::HashMap::new();
         let opts = SerializeOpts {
             style: OutputStyle::Normal,
             resolve_current_color: true,
             declare_xlink_ns: true,
             resolve_svg_styles: true,
         };
-        self.write_outer_html_in_style(&mut output, opts, 0);
-        output
+        self.write_outer_html_in_style(&mut output, opts, 0, false, Some(&mut id_map));
+        (output, id_map)
     }
 
-    fn write_outer_html_in_style(&self, writer: &mut String, opts: SerializeOpts, nesting: usize) {
+    fn write_outer_html_in_style(
+        &self,
+        writer: &mut String,
+        opts: SerializeOpts,
+        nesting: usize,
+        in_svg_defs: bool,
+        mut svg_id_map: Option<&mut std::collections::HashMap<String, blitz_traits::node_id::NodeId>>,
+    ) {
         const INDENT: &str = "  ";
         let style = opts.style;
         let has_children = !self.children.is_empty();
@@ -416,7 +448,16 @@ impl Node {
                 let computed_svg_style = String::new();
 
                 let mut wrote_style_attr = false;
+                let mut has_author_id = false;
                 for attr in data.attrs() {
+                    if attr.name.ns == ns!() && attr.name.local.as_str() == "id" && !attr.value.is_empty() {
+                        has_author_id = true;
+                        if nesting > 0 && !in_svg_defs {
+                            if let Some(map) = svg_id_map.as_deref_mut() {
+                                map.entry(attr.value.clone()).or_insert(self.id);
+                            }
+                        }
+                    }
                     writer.push(' ');
                     write_attr_name(&attr.name, writer);
                     writer.push_str("=\"");
@@ -456,6 +497,34 @@ impl Node {
                     }
                     writer.push('"');
                 }
+                #[cfg(feature = "svg")]
+                if nesting > 0
+                    && !in_svg_defs
+                    && !has_author_id
+                    && svg_id_map.is_some()
+                    && matches!(
+                        data.name.local.as_ref(),
+                        "path"
+                            | "rect"
+                            | "circle"
+                            | "ellipse"
+                            | "line"
+                            | "polyline"
+                            | "polygon"
+                            | "image"
+                            | "text"
+                            | "use"
+                            | "g"
+                            | "a"
+                    )
+                {
+                    let _ = write!(
+                        writer,
+                        " id=\"{}{}\"",
+                        crate::node::svg::SYNTHETIC_SVG_NODE_ID_PREFIX,
+                        self.id.as_u64()
+                    );
+                }
                 if !computed_svg_style.is_empty() && !wrote_style_attr {
                     writer.push_str(" style=\"");
                     encode_quoted_attribute_to_string(&computed_svg_style, writer);
@@ -470,8 +539,31 @@ impl Node {
                 }
 
                 if has_children {
+                    let child_in_svg_defs = in_svg_defs
+                        || (svg_id_map.is_some()
+                            && matches!(
+                                data.name.local.as_ref(),
+                                "defs"
+                                    | "clipPath"
+                                    | "clippath"
+                                    | "mask"
+                                    | "pattern"
+                                    | "marker"
+                                    | "symbol"
+                                    | "filter"
+                                    | "linearGradient"
+                                    | "lineargradient"
+                                    | "radialGradient"
+                                    | "radialgradient"
+                            ));
                     for &child_id in &self.children {
-                        self.tree()[child_id].write_outer_html_in_style(writer, opts, nesting + 1);
+                        self.tree()[child_id].write_outer_html_in_style(
+                            writer,
+                            opts,
+                            nesting + 1,
+                            child_in_svg_defs,
+                            svg_id_map.as_deref_mut(),
+                        );
                     }
 
                     if matches!(style, OutputStyle::Pretty) {

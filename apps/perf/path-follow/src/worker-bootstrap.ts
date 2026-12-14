@@ -8,7 +8,7 @@ import { createPrimitiveMesh } from '@forgeax/engine-geometry';
 import { FixedTime } from '@forgeax/engine-ecs';
 import { quat } from '@forgeax/engine-math';
 import { AssetGuid } from '@forgeax/engine-pack/guid';
-import { DesiredPathPose, Path, PathFollower, pathPlugin } from '@forgeax/engine-path';
+import { DesiredPathPose, Path, PathFollower, pathPlugin } from '@forgeax/engine-navigation/path';
 import { Camera, Materials, MeshFilter, MeshRenderer, perspective } from '@forgeax/engine-render';
 import { GlobalTransform, Name, Transform, worldInstantiateSceneFlat } from '@forgeax/engine-scene';
 

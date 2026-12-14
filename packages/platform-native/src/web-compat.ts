@@ -94,6 +94,12 @@ export {
   type TextDecoderLike,
 } from './web-host/text-decoder.js';
 export {
+  type CompiledUiOriginRule,
+  compileUiOriginAllowlist,
+  isAllowedExternalUiUrl,
+  MAX_EXTERNAL_UI_RESOURCE_BYTES,
+} from './web-host/ui-origin-policy.js';
+export {
   createVfsOkResponse,
   createVfsRangeResponse,
   decodeBase64ToBytes,

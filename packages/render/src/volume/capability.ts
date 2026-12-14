@@ -1,6 +1,6 @@
 import { Entity, type EntityHandle, type World } from '@forgeax/engine-ecs';
-import type { RhiCaps } from '@forgeax/engine-rhi';
 import { Transform } from '@forgeax/engine-scene';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { DirectionalLight } from '../components/directional-light';
 import { PointLight } from '../components/point-light';
 import { SpotLight } from '../components/spot-light';

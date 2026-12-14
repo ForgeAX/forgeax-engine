@@ -5,8 +5,17 @@ import { pathToFileURL } from 'node:url';
 import * as ts from 'typescript';
 import { checkRuntimeArtifactResources } from './runtime-artifact-resources.mjs';
 import {
+  checkModelingKernelManifestBoundary,
+  findGeometryWasmReferenceLine,
+  findPolyFullWasmReferenceLine,
   isBuildTool,
+  isForbiddenGeometryRootKernelImport,
+  isForbiddenModelingKernelImport,
+  isGeometryPackageFile,
+  isGeometryWasmIsolatedFile,
+  isModelingKernelFile,
   isPackToolSpecifier,
+  isPolyWasmIsolatedFile,
   MIXED_TOOL_DEPENDENCIES,
   sourceAuthority,
   TOOL_OWNERS,
@@ -265,6 +274,18 @@ function inspectImports(node, scope, authority, mode, file, add) {
         'runtime-tool-resource',
         `Tool resource import ${specifier} must be consumed by its owning producer.`,
       );
+    if (specifier && isModelingKernelFile(file) && isForbiddenModelingKernelImport(specifier))
+      add(
+        imported,
+        'modeling-kernel-engine-import',
+        `@forgeax/modeling-kernel must remain engine-agnostic and cannot import ${specifier}.`,
+      );
+    if (specifier && isGeometryPackageFile(file) && isForbiddenGeometryRootKernelImport(specifier))
+      add(
+        imported,
+        'geometry-modeling-kernel-root-import',
+        `@forgeax/engine-geometry must import from @forgeax/modeling-kernel/geometry instead of ${specifier}.`,
+      );
   }
 }
 
@@ -372,6 +393,32 @@ export function analyzeRuntimeSource(
     ts.forEachChild(node, visit);
   }
   visit(parsed);
+  if (isGeometryWasmIsolatedFile(file)) {
+    const wasmLine = findGeometryWasmReferenceLine(source);
+    if (wasmLine !== undefined) {
+      findings.push({
+        file,
+        line: wasmLine,
+        column: 1,
+        code: 'geometry-wasm-reference',
+        message:
+          'Pure geometry modules and dist outputs must contain zero references to modeling_kernel.wasm or @forgeax/modeling-kernel/wasm.',
+      });
+    }
+  }
+  if (isPolyWasmIsolatedFile(file)) {
+    const fullWasmLine = findPolyFullWasmReferenceLine(source);
+    if (fullWasmLine !== undefined) {
+      findings.push({
+        file,
+        line: fullWasmLine,
+        column: 1,
+        code: 'poly-wasm-full-reference',
+        message:
+          '@forgeax/modeling-kernel/wasm/poly sources and dist outputs must never reference full modeling_kernel.wasm or @forgeax/modeling-kernel/wasm.',
+      });
+    }
+  }
   const seen = new Set();
   return findings.filter((finding) => {
     const key = `${finding.line}:${finding.code}`;
@@ -781,7 +828,12 @@ function missingExportTargets(files, manifest, packageRoot) {
 }
 
 async function checkPackage(root, directory, manifest, mode) {
-  const violations = [];
+  const violations = [
+    ...checkModelingKernelManifestBoundary(
+      relative(resolve(root, 'packages'), directory).replaceAll('\\', '/'),
+      manifest,
+    ),
+  ];
   const name = relative(resolve(root, 'packages'), directory).replaceAll('\\', '/');
   if (mode === 'source' && !TOOL_OWNERS.has(name) && name !== 'engine') {
     for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies'])

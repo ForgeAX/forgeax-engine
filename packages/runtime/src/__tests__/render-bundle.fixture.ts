@@ -1,13 +1,14 @@
-import type { Result, RhiRenderCommands } from '@forgeax/engine-rhi';
-import * as backend from '@forgeax/engine-rhi-debug/webgpu-adapter';
+import type { Result } from '@forgeax/engine-types';
 import { expect } from 'vitest';
 import { equalBytes } from '../../../../scripts/test/byte-equality.mjs';
+import * as backend from '../../../../scripts/test/webgpu-test-harness';
+import { attachRecorder } from '../../../../scripts/test/webgpu-test-harness';
 import { buildFrameModel } from '../../../rhi-debug/src/frame-model';
 import { decodeTape } from '../../../rhi-debug/src/protocol/codec';
 import { readbackTexturePixels } from '../../../rhi-debug/src/readback';
-import { attachRecorder } from '../../../rhi-debug/src/recorder/session';
 import { openReplay } from '../../../rhi-debug/src/replay/session';
 import { inspectReplayWorks } from './replay-inspections.fixture';
+import type { RhiRenderCommands } from './test-rhi-types.fixture';
 
 function value<T>(result: Result<T, { readonly code: string; readonly hint: string }>): T {
   if (!result.ok) throw new Error(`${result.error.code}: ${result.error.hint}`);

@@ -578,6 +578,52 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
     );
   });
 
+  it('tracks fused low-res 3D background reads and emits 4-word CMD_RASTER_NATIVE_UI', () => {
+    const builder = new KernelRenderGraphBuilder<undefined>();
+    const format = { format: 'rgba8unorm' } as const;
+    const lowResScene = builder.createTexture('low-res-3d', format).unwrap();
+    const swapchain = builder.importTexture('swapchain', format, () => 0 as never).unwrap();
+    const ui = builder.importTexture('ui', format, () => 1 as never).unwrap();
+    expect(
+      builder.addNativeUiPass('bad-bg-alias', {
+        backdrop: swapchain,
+        output: ui,
+        background: swapchain,
+      }).ok,
+    ).toBe(false);
+    builder
+      .addRasterPass('draw-3d', {
+        colorAttachments: [{ target: lowResScene, loadOp: 'clear' }],
+        encode() {},
+      })
+      .unwrap();
+    let synced = false;
+    builder
+      .addNativeUiPass('fused-ui', {
+        backdrop: swapchain,
+        output: ui,
+        background: lowResScene,
+        when: () => {
+          synced = true;
+          return true;
+        },
+      })
+      .unwrap();
+    const compiled = builder.compile({ surfaceSize: { width: 128, height: 128 } }).unwrap();
+    const { dependencies } = compiled.inspect();
+    expect(dependencies).toEqual(
+      expect.arrayContaining([
+        { kind: 'RAW', resource: 'low-res-3d', fromPass: 'draw-3d', toPass: 'fused-ui' },
+      ]),
+    );
+    const rec = new FrameRecorder();
+    const uiSpy = vi.spyOn(rec, 'rasterNativeUi');
+    compiled.record(rec, undefined);
+    expect(synced).toBe(true);
+    expect(uiSpy).toHaveBeenCalledTimes(1);
+    expect(uiSpy.mock.calls[0]?.[2]).toBeDefined();
+  });
+
   const runNative = isNativeRenderKernelAvailable() ? it : it.skip;
   runNative(
     'executes a 5-pass Shadow + 2-MRT + MipGen + Custom KernelRenderFeature + Readback pipeline on Native wgpu (Metal/DX12/Vulkan) and matches Dawn WebGPU pixels',
@@ -654,7 +700,7 @@ describe('KernelRenderGraph (declarative cross-backend RenderGraph + custom Rend
       let wasmKernel: WasmWgpuRenderKernel | undefined;
       try {
         if (typeof navigator === 'undefined' || !('gpu' in navigator) || !navigator.gpu) {
-          const dawn = await import('@forgeax/engine-dawn-node');
+          const dawn = await import('upstream-webgpu');
           Object.defineProperty(globalThis, 'navigator', {
             value: { gpu: dawn.create([]) },
             configurable: true,

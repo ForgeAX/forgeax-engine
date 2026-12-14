@@ -2,9 +2,9 @@
 // joined by endpoint pairing (joinBranches, eps 1e-6). These pins record the measured closure and the
 // measured transition-torus open ends. A change to the marcher or to the model seams must move them.
 import { expect, it } from 'vitest';
-import { curvePoint as cp } from '../../../src/brep/curves.ts';
+import { curvePoint as cp } from '../../../src/brep/surfaces.ts';
 import { type IntersectionBranch, intersectSurfaces } from '../../../src/brep/intersect.ts';
-import { joinBranches } from '../../../src/brep/query/stitch.ts';
+import { joinBranches } from '../../../src/brep/__tests__/helpers/stitch';
 import { makeFrame, surfacePoint } from '../../../src/brep/surfaces.ts';
 import type { Surface } from '../../../src/brep/types.ts';
 import { surfaceDomain } from '../../../src/nurbs.ts';

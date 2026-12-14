@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { runValidatorRegression, VALIDATOR_CASES } from './validator-cases';
 
-const REPORT = new URL('../../reports/validator-regression.json', import.meta.url);
+const REPORT = new URL('../../baselines/validator-regression.json', import.meta.url);
 
 // 34 builds (C-011 among them) and their validations take a few seconds under a full run.
 describe('validator regression set (design 15)', { timeout: 60_000 }, () => {

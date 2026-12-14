@@ -1,4 +1,3 @@
-import { createShaderModule, requestAdapter } from '@forgeax/engine-rhi-debug/webgpu-adapter';
 import { expect, it } from 'vitest';
 import { commands } from 'vitest/browser';
 import { controlsWorkflowRasterCase } from '../../../ui-blitz/src/__tests__/controls-workflow-gpu-fixture.js';
@@ -25,10 +24,10 @@ const wasm: UiWasmHost = {
 for (const backend of ['webgpu', 'webgl2'] as const)
   it(`renders the composite inventory and settings workflow on ${backend}`, async () => {
     const canvases: HTMLCanvasElement[] = [];
-    const webglDevices: import('@forgeax/engine-rhi').RhiDevice[] = [];
+    const webglDevices: import('./test-rhi-types.fixture').RhiDevice[] = [];
     const createDevice = async () => {
       if (backend === 'webgpu')
-        return (await (await requestAdapter()).unwrap().requestDevice()).unwrap();
+        return required(await navigator.gpu.requestAdapter()).requestDevice();
       const canvas = document.createElement('canvas');
       document.body.append(canvas);
       canvases.push(canvas);
@@ -36,7 +35,7 @@ for (const backend of ['webgpu', 'webgl2'] as const)
         await (await webgl.requestAdapter(undefined, canvas)).unwrap().requestDevice()
       ).unwrap();
       webglDevices.push(device);
-      return device;
+      return webgl.asGpuDevice(device);
     };
     if (backend === 'webgl2') await webgl.ensureReady();
     const testPath = required(expect.getState().testPath).replaceAll('\\', '/');
@@ -51,12 +50,7 @@ for (const backend of ['webgpu', 'webgl2'] as const)
         font,
         fontFamily: 'Inventory Fixture',
         cases: [controlsWorkflowRasterCase],
-        createShaderModule: async (device, code) =>
-          (
-            await (backend === 'webgpu' ? createShaderModule : webgl.createShaderModule)(device, {
-              code,
-            })
-          ).unwrap(),
+        createShaderModule: async (device, code) => device.createShaderModule({ code }),
         save: async (name, width, expected, actual) => {
           for (const [kind, rgba] of [
             ['cpu', expected],

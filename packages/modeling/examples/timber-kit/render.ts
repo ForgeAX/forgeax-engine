@@ -1,3 +1,6 @@
+import { type LatticePattern, latticePattern } from '../../src/__tests__/helpers/recipe-lattice.ts';
+import { tileRows } from '../../src/__tests__/helpers/recipe-tile-rows.ts';
+import { type TimberJointKind, timberJoint } from '../../src/__tests__/helpers/recipe-timber-joint.ts';
 // Timber recipes at their defaults, drawn with the brep-kit software rasterizer: flat-shaded
 // faces, crease and boundary edges, one contact sheet. The recipes build with Y up; the kit
 // draws Z up, so a model point (x, y, z) is shown at (x, -z, y).
@@ -13,14 +16,9 @@ import {
   type DougongPuzuo,
   juzheRoof,
   type JuzheKind,
-  type LatticePattern,
-  latticePattern,
   type RecipePart,
-  tileRows,
-  type TimberJointKind,
-  timberJoint,
 } from '../../src/recipes/index.ts';
-import { JUZHE_RATIO, juzhePurlins } from '../../src/recipes/juzhe-roof.ts';
+import { JUZHE_RATIO, juzhePurlins } from '../../src/recipes/dougong.ts';
 import type { ViewSpec } from '../brep-kit/camera.ts';
 import { type RGB, toPng } from '../brep-kit/image.ts';
 import { contactSheet, type Image, type SheetCell } from '../brep-kit/index.ts';

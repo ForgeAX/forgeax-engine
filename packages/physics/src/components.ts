@@ -213,6 +213,30 @@ export const CharacterController = defineComponent('CharacterController', {
   grounded: { type: 'bool', default: false, transient: true },
 });
 
+/**
+ * Tuning and engine-written state of `stepCharacterMotor`. Spawn it beside
+ * `CharacterController` on the kinematic character entity.
+ *
+ * | Field | Type | Default | Description |
+ * |:--|:--|:--|:--|
+ * | `gravity` | `f32` | `9.81` | Downward acceleration (m/s^2) |
+ * | `jumpSpeed` | `f32` | `5` | Upward speed given by a jump (m/s) |
+ * | `coyoteSeconds` | `f32` | `0.1` | How long after leaving ground a jump is still accepted (0 = off) |
+ * | `verticalVelocity` | `f32` | `0` | Engine-written: current vertical speed (m/s) |
+ * | `airSeconds` | `f32` | `0` | Engine-written: time since ground was lost; a jump spends the window |
+ * | `velocityX/Y/Z` | `f32` | `0` | Engine-written: velocity the last step resolved to (m/s) |
+ */
+export const CharacterMotor = defineComponent('CharacterMotor', {
+  gravity: { type: 'f32', default: 9.81 },
+  jumpSpeed: { type: 'f32', default: 5 },
+  coyoteSeconds: { type: 'f32', default: 0.1 },
+  verticalVelocity: { type: 'f32', default: 0, transient: true },
+  airSeconds: { type: 'f32', default: 0, transient: true },
+  velocityX: { type: 'f32', default: 0, transient: true },
+  velocityY: { type: 'f32', default: 0, transient: true },
+  velocityZ: { type: 'f32', default: 0, transient: true },
+});
+
 /** Read-side row of {@link CharacterController}; both Rapier adapters apply the same tuning. */
 export type CharacterControllerData = ShapeOf<SchemaOf<typeof CharacterController>>;
 
@@ -229,14 +253,10 @@ export function readCharacterController(
 /**
  * ECS Component: set of entities currently colliding with the holder entity.
  *
- * Maintained by the physics tick systems — entities are added on collision
- * start (`CollisionEvent.started`) and removed on collision stop
- * (`CollisionEvent.stopped`). AI users query this component to know whose
- * colliders overlap right now without consuming per-frame events.
- *
- * This is the `'continued'` equivalent — no repeated per-frame events,
- * one component query per frame exposes the full active contact set
- * (plan-strategy D-3: CollidingEntities set-query mode).
+ * Maintained by the physics tick systems: an entity is added when contact starts
+ * and removed when it stops. Query this component to know whose colliders overlap
+ * right now. To react once when that changes, read `PhysicsWorld.collisionEvents`,
+ * which reports the same pair changes as started/stopped records.
  */
 export const CollidingEntities = defineComponent(
   'CollidingEntities',
@@ -273,6 +293,7 @@ export type DeformableData = ShapeOf<SchemaOf<typeof Deformable>>;
 const PHYSICS_COMPONENTS: readonly Component[] = [
   TransformInterpolation,
   CharacterController,
+  CharacterMotor,
   Collider,
   CollidingEntities,
   Deformable,

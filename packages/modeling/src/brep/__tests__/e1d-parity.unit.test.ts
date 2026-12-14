@@ -3,9 +3,9 @@
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { model } from '../../model';
-import { booleanSolids } from '../boolean';
 import { box, cylinder } from '../build';
 import { measure } from '../measure';
+import { booleanSolids } from '../ops';
 import type { Frame, Shape } from '../types';
 
 const LOG = '/tmp/v2-bb-e1d-parity.log';

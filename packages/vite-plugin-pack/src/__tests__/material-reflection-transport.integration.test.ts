@@ -18,8 +18,8 @@ const native = vi.hoisted(() => {
   process.env.FORGEAX_SHADER_COMPILE_WORKERS = '1';
   return { legacy: true, workers };
 });
-vi.mock('@forgeax/engine-naga', async (original) => {
-  const actual = await original<typeof import('@forgeax/engine-naga')>();
+vi.mock('@forgeax/engine-shader-compiler/naga', async (original) => {
+  const actual = await original<typeof import('@forgeax/engine-shader-compiler/naga')>();
   return {
     ...actual,
     async getCompilerFingerprint() {

@@ -1,6 +1,6 @@
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import * as scene from '@forgeax/engine-scene';
 import { Transform } from '@forgeax/engine-scene';
-import { Skin } from '@forgeax/engine-skinning';
 import { expect, it, vi } from 'vitest';
 import { MeshFilter, MeshRenderer } from '../components';
 import { renderPublicationTransfers } from '../publication/record';

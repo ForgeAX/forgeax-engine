@@ -1,6 +1,6 @@
 import type { Materials } from '@forgeax/engine-render';
 import { err, ok, type Result, type TextureAsset } from '@forgeax/engine-types';
-import { isModelingKernelExplicitlyInitialized } from '@forgeax/modeling-kernel';
+import { isModelingKernelExplicitlyInitialized } from '@forgeax/modeling-kernel/poly';
 import { sin } from './dmath';
 import type { ModelingError } from './errors';
 import { kernelErrorToModelingError } from './mesh-store-rust';

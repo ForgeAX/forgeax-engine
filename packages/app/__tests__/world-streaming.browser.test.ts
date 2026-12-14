@@ -14,7 +14,8 @@ declare module 'vitest/browser' {
     openWorldStreamingFixture(): Promise<{
       origin: string;
       catalog: string;
-      cellGuids: string[];
+      world: string;
+      cellIds: Record<'detail-0' | 'detail-1' | 'proxy' | 'far', string>;
       cellOrigins: number[][];
       scope: { scopeId: string; generation: number };
     }>;
@@ -25,9 +26,9 @@ declare module 'vitest/browser' {
   }
 }
 
-// Holds one detail cell of the fixture and not two; the test checks that against the weights the
-// Levels report.
-const DETAIL_CONTENT_BYTE_BUDGET = 50_000;
+// Holds two cells of the fixture and not three; the test checks that against the weights in the
+// cooked manifest.
+const CONTENT_BYTE_BUDGET = 42_000;
 
 async function picture(canvas: HTMLCanvasElement) {
   const screenshot = await page.elementLocator(canvas).screenshot({ base64: true });
@@ -56,13 +57,14 @@ function changedPixels(before: Uint8ClampedArray, after: Uint8ClampedArray) {
 }
 
 it.each(['local', 'Engine Worker', 'split Worker'] as const)(
-  'streams a partition around a moving anchor with %s execution',
+  'streams a cooked world around a moving anchor with %s execution',
   async (tier) => {
     const fixture = await commands.openWorldStreamingFixture();
     const input = {
-      cellGuids: fixture.cellGuids,
+      world: fixture.world,
+      cellIds: fixture.cellIds,
       cellOrigins: fixture.cellOrigins,
-      detailContentByteBudget: DETAIL_CONTENT_BYTE_BUDGET,
+      contentByteBudget: CONTENT_BYTE_BUDGET,
       // So that an unloaded cell gives back the device memory of assets nothing else uses.
       releaseCache: true,
     };
@@ -181,9 +183,14 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
         };
         const memory: Record<string, number> = {};
 
-        // No anchor: nothing is requested and frames keep completing.
+        // The plugin fetched the cooked manifest by its GUID. No anchor: nothing else is requested
+        // and frames keep completing.
+        await expect
+          .poll(async () => (await request('inspect')).streaming, { timeout: 30_000 })
+          .toMatchObject({ cells: 4 });
         memory.idle = await deviceBytes();
         const idle = await request('inspect');
+        expect(idle.streaming.manifest).toBeUndefined();
         expect(idle.streaming).toMatchObject({ cells: 4, live: 0, active: 0, prepared: 0 });
         expect(idle.hits).toEqual({ 'detail-0': false, 'detail-1': false, proxy: false, far: false });
         const baseline = await picture(canvas);
@@ -193,6 +200,7 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
         let status = await settle({ proxy: 'active' });
         expect(status.cells['detail-0']?.requested).toBe('unloaded');
         expect(status.hits).toMatchObject({ proxy: true, 'detail-0': false, 'detail-1': false });
+        expect(status.bodies).toBe(0);
         await expect
           .poll(async () => changedPixels(baseline, await picture(canvas)))
           .toBeGreaterThan(24);
@@ -213,17 +221,28 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
         expect(status.cells['detail-0']?.phase).not.toBe('active');
         expect(status.cells['detail-1']?.phase).not.toBe('active');
         expect(status.hits.proxy).toBe(true);
-        expect(status.streaming.exchanges + status.streaming.overlapExchanges).toBe(0);
+        expect(status.streaming.exchanges + status.streaming.exchangeRefusals).toBe(0);
         expect(changedPixels(proxyPicture, await picture(canvas))).toBeLessThan(16);
         await commands.releaseWorldStreamingDownloads(fixture.origin);
 
-        status = await settle({ 'detail-0': 'active', 'detail-1': 'active', proxy: 'prepared' });
+        status = await settle({ 'detail-0': 'active', 'detail-1': 'active' });
+        expect(status.cells.proxy?.phase).not.toBe('active');
         expect(status.streaming.exchangeFailure).toBeUndefined();
         expect(status.streaming.exchanges).toBe(1);
-        expect(status.streaming.overlapExchanges).toBe(0);
+        expect(status.streaming.exchangeRefusals).toBe(0);
         expect(status.hits).toMatchObject({ 'detail-0': true, 'detail-1': true, proxy: false });
         expect(status.holes).toBe(0);
         expect(status.overlaps).toBe(0);
+        // The crate is placed once its cell is active, and stands on that cell's collision.
+        await expect
+          .poll(async () => {
+            const now = await request('inspect');
+            return { objects: now.cells['detail-0']?.objects, bodies: now.bodies };
+          })
+          .toEqual({ objects: true, bodies: 1 });
+        status = await request('inspect');
+        expect(status.streaming.objects).toEqual({ live: 1, waiting: 0, destroyed: 0 });
+        expect(status.ready).toMatchObject({ 'detail-0': true, 'detail-1': true });
         await expect
           .poll(async () => changedPixels(proxyPicture, await picture(canvas)))
           .toBeGreaterThan(24);
@@ -238,32 +257,43 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
         expect(status.cells['detail-0']).toMatchObject({ phase: 'active', goal: 'active' });
         expect(status.streaming.exchanges).toBe(1);
 
-        // Both detail cells must be shown, so both stay although together they exceed the budget.
+        // Both detail cells are shown and fill the budget; the proxy they replaced was only kept
+        // prepared, does not fit beside them and is unloaded.
         const weights = [
           status.cells['detail-0']?.contentBytes ?? 0,
           status.cells['detail-1']?.contentBytes ?? 0,
+          status.cells.proxy?.contentBytes ?? 0,
         ] as const;
-        expect(weights[0]).toBeGreaterThan(0);
+        expect(Math.min(...weights)).toBeGreaterThan(0);
         expect(
-          DETAIL_CONTENT_BYTE_BUDGET >= weights[0] &&
-            DETAIL_CONTENT_BYTE_BUDGET < weights[0] + weights[1],
-          `budget ${DETAIL_CONTENT_BYTE_BUDGET} against detail weights ${weights.join(' + ')}`,
+          CONTENT_BYTE_BUDGET >= weights[0] + weights[1] &&
+            CONTENT_BYTE_BUDGET >= weights[2] + weights[0] &&
+            CONTENT_BYTE_BUDGET < weights[0] + weights[1] + weights[2],
+          `budget ${CONTENT_BYTE_BUDGET} against manifest weights ${weights.join(' + ')}`,
         ).toBe(true);
-        expect(status.streaming.budgets).toEqual([
-          {
-            layer: 'detail',
-            budget: DETAIL_CONTENT_BYTE_BUDGET,
-            contentBytes: weights[0] + weights[1],
-            overBudget: true,
-          },
-        ]);
-        expect(status.streaming.evictions).toBe(0);
+        await expect
+          .poll(async () => (await request('inspect')).cells.proxy, { timeout: 60_000 })
+          .toMatchObject({ requested: 'unloaded', busy: false, evicted: true });
+        status = await request('inspect');
+        expect(status.streaming.budget).toEqual({
+          limit: CONTENT_BYTE_BUDGET,
+          contentBytes: weights[0] + weights[1],
+          overBudget: false,
+        });
+        expect(status.streaming.evictions).toBe(1);
+        expect(status.holes).toBe(0);
         memory.bothDetail = await deviceBytes();
 
-        // Inside the prepared radius only: the proxy takes over at one boundary, then the budget
-        // keeps the nearer detail cell prepared and unloads the other.
+        // Inside the prepared radius only: the proxy is loaded again and takes over at one
+        // boundary, then the budget keeps the nearer detail cell prepared and unloads the other.
         await request('anchor', -30);
         status = await settle({ proxy: 'active', 'detail-0': 'prepared' });
+        // The crate left with its cell's visibility, before the proxy took over, and is kept as a
+        // record until that cell is active again.
+        expect(status.bodies).toBe(0);
+        expect(status.cells['detail-0']?.objects).toBeUndefined();
+        expect(status.streaming.objects).toEqual({ live: 0, waiting: 1, destroyed: 0 });
+        expect(status.ready['detail-0']).toBe(false);
         await expect
           .poll(async () => (await request('inspect')).cells['detail-1']?.requested, {
             timeout: 60_000,
@@ -273,9 +303,9 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
         expect(status.cells['detail-1']).toMatchObject({ evicted: true, goal: 'unloaded' });
         expect(status.cells['detail-1']?.failure).toBeUndefined();
         expect(status.cells['detail-0']).toMatchObject({ evicted: false, phase: 'prepared' });
-        expect(status.streaming).toMatchObject({ evictions: 1, failed: 0, exchanges: 2 });
-        expect(status.streaming.budgets[0]).toMatchObject({
-          contentBytes: weights[0],
+        expect(status.streaming).toMatchObject({ evictions: 2, failed: 0, exchanges: 2 });
+        expect(status.streaming.budget).toMatchObject({
+          contentBytes: weights[2] + weights[0],
           overBudget: false,
         });
         expect(status.holes).toBe(0);
@@ -287,7 +317,7 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
         status = await request('inspect');
         // A cell that does not fit is not loaded again.
         expect(status.cells['detail-1']).toMatchObject({ requested: 'unloaded', busy: false });
-        expect(status.streaming.evictions).toBe(1);
+        expect(status.streaming.evictions).toBe(2);
         memory.afterEviction = await deviceBytes();
 
         // Leaving detail range: the remaining detail cell unloads.
@@ -298,17 +328,15 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
             timeout: 60_000,
           })
           .toBe('unloaded');
-        // Each detail cell has assets of its own, so the eviction gave device memory back and
-        // the unload of the other one gives back more. The two amounts are not compared: on a
-        // Linux split Worker one cell has been seen to hold one texture's bytes less.
-        expect(memory.afterEviction, JSON.stringify(memory)).toBeLessThan(memory.bothDetail ?? 0);
+        // Each cell has assets of its own. With one detail cell evicted the proxy and the other
+        // detail cell were loaded; unloading that one gives its device memory back.
         await expect
           .poll(deviceBytes, { timeout: 30_000, message: JSON.stringify(memory) })
           .toBeLessThan(memory.afterEviction ?? 0);
         memory.afterSecondUnload = await deviceBytes();
         status = await request('inspect');
         expect(status.streaming.exchanges).toBe(2);
-        expect(status.streaming.overlapExchanges).toBe(0);
+        expect(status.streaming.exchangeRefusals).toBe(0);
         expect(status.holes).toBe(0);
         expect(status.overlaps).toBe(0);
         await expect
@@ -355,12 +383,14 @@ it.each(['local', 'Engine Worker', 'split Worker'] as const)(
   240_000,
 );
 
-it('falls back to overlap when the render Worker refuses an exchange as obsolete', async () => {
+it('asks again after the render Worker refuses an exchange as obsolete', async () => {
     const fixture = await commands.openWorldStreamingFixture();
     const input = {
-      cellGuids: fixture.cellGuids,
+      world: fixture.world,
+      cellIds: fixture.cellIds,
       cellOrigins: fixture.cellOrigins,
-      detailContentByteBudget: DETAIL_CONTENT_BYTE_BUDGET,
+      // Room for every cell: this test is about the exchange alone.
+      contentByteBudget: 1 << 30,
     };
     const channel = new MessageChannel();
     let nextId = 0;
@@ -472,14 +502,15 @@ it('falls back to overlap when the render Worker refuses an exchange as obsolete
           'detail-1': 'active',
           proxy: 'prepared',
         });
-        expect(status.streaming.exchangeFailure).toContain(
-          'The current Renderer Views require Level preparation',
-        );
+        expect(status.streaming.evictions).toBe(0);
         // The refused boundary restored the proxy, the detail cells were prepared again for the
-        // new views and shown by overlap, and the proxy was then hidden: hiding needs no views.
-        expect(status.streaming.overlapExchanges).toBe(1);
+        // new views, and the same exchange then replaced the proxy at one boundary.
+        expect(status.streaming.exchangeRefusals).toBeGreaterThanOrEqual(1);
+        expect(status.streaming.exchanges).toBe(1);
+        expect(status.streaming.exchangeFailure).toBeUndefined();
         expect(status.streaming.failed).toBe(0);
         expect(status.holes).toBe(0);
+        expect(status.overlaps).toBe(0);
         expect(status.hits).toMatchObject({ 'detail-0': true, 'detail-1': true, proxy: false });
         expect(errors).toEqual([]);
       } finally {

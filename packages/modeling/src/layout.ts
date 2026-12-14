@@ -7,18 +7,15 @@ import {
   rustFfCheckLayout,
   rustFfLayoutPatches,
   rustFfResolveLayout,
-} from '@forgeax/modeling-kernel';
+} from '@forgeax/modeling-kernel/poly';
 import type { SurfaceBlend, SurfaceCorner } from './blend';
 import { type ModelingError, type ModelingErrorCode, modelingError } from './errors';
 import type { Tuple3 } from './geom';
 import { kernelErrorToModelingError } from './mesh-store-rust';
-import type { NurbsSurface } from './nurbs';
-import type { FitSurfaceOptions } from './nurbs-fit';
-import type { MatchLevel } from './nurbs-match';
-import type { PatchSide } from './nurbs-surface';
+import type { FitSurfaceOptions, MatchLevel, NurbsSurface, PatchSide } from './nurbs';
 import type { Issue } from './report';
 import type { SurfacePatch } from './surface';
-import type { FeatureLine } from './surface-quality';
+import type { FeatureLine } from './surface-analysis';
 
 /**
  * Patch layout: the plan of a surface before it is built, as

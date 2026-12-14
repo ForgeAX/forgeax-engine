@@ -32,7 +32,7 @@ export async function projectionManifest() {
  */
 export async function runProjection({ appRoot, mode, grid = 0, gridLane, timeLanes, frames, timeFrames = false, size = { width, height } }) {
   const { width: targetWidth, height: targetHeight } = size;
-  const { create, globals } = await import('@forgeax/engine-dawn-node');
+  const { create, globals } = await import('upstream-webgpu');
   Object.assign(globalThis, globals);
   if (!globalThis.navigator) Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
   const gpu = create([]);

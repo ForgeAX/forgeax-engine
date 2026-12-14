@@ -1,4 +1,4 @@
-import type { BindGroup, RhiDevice, Texture, TextureView } from '@forgeax/engine-rhi';
+import type { BindGroup, RhiDevice, Texture, TextureView } from './test-rhi-types.fixture';
 import {
   createTsrProgram,
   createTsrRasterProgram,

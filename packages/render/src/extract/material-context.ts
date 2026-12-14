@@ -2,7 +2,7 @@ import {
   type MaterialCookRasterContext,
   materialProgramContextKey,
 } from '@forgeax/engine-pack/material-cook';
-import type { RhiCaps } from '@forgeax/engine-rhi';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import { atmosphereAvailable } from '../environment/capability';
 import { EXTENDED_LIGHTING_REQUIRED_SAMPLED_TEXTURES } from '../prepare/extended-lighting/resources';
 

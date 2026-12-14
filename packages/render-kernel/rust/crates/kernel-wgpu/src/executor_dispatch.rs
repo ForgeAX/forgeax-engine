@@ -206,6 +206,9 @@ impl WgpuKernelExecutor {
     }
 
     pub fn begin_frame_batch(&mut self) {
+        if self.frame_batch.depth == 0 {
+            self.begin_rhi_capture_frame_scope();
+        }
         self.frame_batch.depth = self.frame_batch.depth.saturating_add(1);
     }
 
@@ -339,10 +342,15 @@ impl WgpuKernelExecutor {
                 }
             }
         }
+        self.end_rhi_capture_frame_scope();
     }
 
     pub fn abort_frame_batch(&mut self) {
+        let had_batch = self.frame_batch.depth > 0;
         self.frame_batch.depth = 0;
+        if had_batch {
+            self.end_rhi_capture_frame_scope();
+        }
         self.frame_batch.compiled_psos = 0;
         self.frame_batch.surface_unavailable_seen = false;
         self.frame_batch.has_hzb_commit = false;
@@ -366,7 +374,120 @@ impl WgpuKernelExecutor {
         self.hzb_two_phase_pending = None;
     }
 
+    /// Lazily acquires the swapchain drawable right before the first pass/command that touches
+    /// `SURFACE_SWAPCHAIN_HANDLE` (Swapchain Late Acquire), so shadow/forward/offscreen passes can
+    /// record without blocking on `[CAMetalLayer nextDrawable]` / `vkAcquireNextImageKHR`.
+    fn acquire_swapchain_frame_if_needed(
+        &mut self,
+        external_swapchain_view: Option<&wgpu::TextureView>,
+        swapchain_frame: &mut Option<(wgpu::SurfaceTexture, wgpu::TextureView)>,
+        swapchain_acquire_attempted: &mut bool,
+        swapchain_unavailable: &mut bool,
+        acquire_ns: &mut u64,
+    ) -> Result<(), NativeKernelError> {
+        if external_swapchain_view.is_some()
+            || *swapchain_acquire_attempted
+            || *swapchain_unavailable
+        {
+            return Ok(());
+        }
+        *swapchain_acquire_attempted = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let t_acquire = std::time::Instant::now();
+        let acquired = if let Some(s) = self.surface.as_ref() {
+            if s.config.width == 0 || s.config.height == 0 {
+                *swapchain_unavailable = true;
+                None
+            } else {
+                match s.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(f)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+                    wgpu::CurrentSurfaceTexture::Timeout
+                    | wgpu::CurrentSurfaceTexture::Occluded => {
+                        *swapchain_unavailable = true;
+                        None
+                    }
+                    wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                        self.poll_device_sync();
+                        let reconfig_res = {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let _scope_guard = self.shader_compiler.lock_error_scope();
+                            Self::configure_surface_checked(&self.device, &s.surface, &s.config)
+                        };
+                        if reconfig_res.is_err() {
+                            self.surface_suspended = true;
+                            *swapchain_unavailable = true;
+                            None
+                        } else {
+                            match s.surface.get_current_texture() {
+                                wgpu::CurrentSurfaceTexture::Success(f)
+                                | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+                                wgpu::CurrentSurfaceTexture::Timeout
+                                | wgpu::CurrentSurfaceTexture::Occluded => {
+                                    *swapchain_unavailable = true;
+                                    None
+                                }
+                                wgpu::CurrentSurfaceTexture::Lost
+                                | wgpu::CurrentSurfaceTexture::Outdated => {
+                                    self.surface_suspended = true;
+                                    *swapchain_unavailable = true;
+                                    None
+                                }
+                                other => {
+                                    return Err(NativeKernelError::SurfaceError(format!(
+                                        "swapchain re-acquire failed: {other:?}"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(NativeKernelError::SurfaceError(format!(
+                            "swapchain acquire failed: {other:?}"
+                        )));
+                    }
+                }
+            }
+        } else {
+            *swapchain_unavailable = true;
+            None
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            *acquire_ns = acquire_ns.saturating_add(t_acquire.elapsed().as_nanos() as u64);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = acquire_ns;
+        }
+        if let Some(frame) = acquired {
+            let view = frame
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            *swapchain_frame = Some((frame, view));
+        }
+        Ok(())
+    }
+
     pub fn execute_physical_stream_with_targets(
+        &mut self,
+        phys_cmds: &[u32],
+        uniform_data: &[u8],
+        external_swapchain_view: Option<&wgpu::TextureView>,
+        external_depth_view: Option<&wgpu::TextureView>,
+    ) -> Result<u32, NativeKernelError> {
+        self.begin_rhi_capture_frame_scope();
+        let result = self.execute_physical_stream_with_targets_inner(
+            phys_cmds,
+            uniform_data,
+            external_swapchain_view,
+            external_depth_view,
+        );
+        self.end_rhi_capture_frame_scope();
+        result
+    }
+
+    fn execute_physical_stream_with_targets_inner(
         &mut self,
         phys_cmds: &[u32],
         uniform_data: &[u8],
@@ -406,106 +527,33 @@ impl WgpuKernelExecutor {
         self.compiled_psos_this_frame = 0;
         self.prewarm_stream_pipelines(phys_cmds)?;
 
+        // Fast non-blocking structural availability check at frame top; actual `get_current_texture()`
+        // is deferred to the first pass/command targeting `SURFACE_SWAPCHAIN_HANDLE` (Late Acquire).
         let mut swapchain_unavailable = false;
-        let swapchain_frame: Option<(wgpu::SurfaceTexture, wgpu::TextureView)> =
-            if stream_uses_swapchain(phys_cmds) && external_swapchain_view.is_none() {
-                let s = match self.surface.as_ref() {
-                    Some(s) => Some(s),
-                    None if self.surface_suspended => {
-                        // Surface is detached during OS background/suspend; skip presentation
-                        // cleanly while still running any persistent offscreen/shadow/mipgen work.
-                        swapchain_unavailable = true;
-                        None
-                    }
-                    None => {
-                        return Err(NativeKernelError::SurfaceError(
-                            "command stream targets SURFACE_SWAPCHAIN_HANDLE but no surface is attached"
-                                .to_owned(),
-                        ));
-                    }
-                };
-                if let Some(s) = s {
-                    if s.config.width == 0 || s.config.height == 0 {
-                        // Window is minimized; skip presentation while preserving persistent work.
-                        swapchain_unavailable = true;
-                        None
-                    } else {
-                        let acquired = match s.surface.get_current_texture() {
-                            wgpu::CurrentSurfaceTexture::Success(f) => Some(f),
-                            wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
-                            wgpu::CurrentSurfaceTexture::Timeout
-                            | wgpu::CurrentSurfaceTexture::Occluded => {
-                                swapchain_unavailable = true;
-                                None
-                            }
-                            wgpu::CurrentSurfaceTexture::Lost
-                            | wgpu::CurrentSurfaceTexture::Outdated => {
-                                self.poll_device_sync();
-                                let reconfig_res = {
-                                    #[cfg(not(target_arch = "wasm32"))]
-                                    let _scope_guard = self.shader_compiler.lock_error_scope();
-                                    Self::configure_surface_checked(
-                                        &self.device,
-                                        &s.surface,
-                                        &s.config,
-                                    )
-                                };
-                                if reconfig_res.is_err() {
-                                    // Mobile OS destroyed the surface in flight before detach completed;
-                                    // suspend presentation cleanly until the host re-attaches on resume.
-                                    self.surface_suspended = true;
-                                    swapchain_unavailable = true;
-                                    None
-                                } else {
-                                    match s.surface.get_current_texture() {
-                                        wgpu::CurrentSurfaceTexture::Success(f)
-                                        | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
-                                        wgpu::CurrentSurfaceTexture::Timeout
-                                        | wgpu::CurrentSurfaceTexture::Occluded => {
-                                            swapchain_unavailable = true;
-                                            None
-                                        }
-                                        wgpu::CurrentSurfaceTexture::Lost
-                                        | wgpu::CurrentSurfaceTexture::Outdated => {
-                                            // Mobile OS destroyed the surface in flight before detach completed;
-                                            // suspend presentation cleanly until the host re-attaches on resume.
-                                            self.surface_suspended = true;
-                                            swapchain_unavailable = true;
-                                            None
-                                        }
-                                        other => {
-                                            return Err(NativeKernelError::SurfaceError(format!(
-                                                "swapchain re-acquire failed: {other:?}"
-                                            )));
-                                        }
-                                    }
-                                }
-                            }
-                            other => {
-                                return Err(NativeKernelError::SurfaceError(format!(
-                                    "swapchain acquire failed: {other:?}"
-                                )));
-                            }
-                        };
-                        acquired.map(|frame| {
-                            let view = frame
-                                .texture
-                                .create_view(&wgpu::TextureViewDescriptor::default());
-                            (frame, view)
-                        })
-                    }
-                } else {
-                    None
+        if stream_uses_swapchain(phys_cmds) && external_swapchain_view.is_none() {
+            match self.surface.as_ref() {
+                Some(s) if s.config.width == 0 || s.config.height == 0 => {
+                    swapchain_unavailable = true;
                 }
-            } else {
-                None
-            };
+                Some(_) => {}
+                None if self.surface_suspended => {
+                    swapchain_unavailable = true;
+                }
+                None => {
+                    return Err(NativeKernelError::SurfaceError(
+                        "command stream targets SURFACE_SWAPCHAIN_HANDLE but no surface is attached"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
         if swapchain_unavailable && !stream_has_persistent_side_effects(phys_cmds) {
             self.frame_uploads.flush_via_queue(&self.queue);
             return Ok(0);
         }
-        let swapchain_view = external_swapchain_view
-            .or_else(|| swapchain_frame.as_ref().map(|(_, v)| v));
+        let mut swapchain_frame: Option<(wgpu::SurfaceTexture, wgpu::TextureView)> = None;
+        let mut swapchain_acquire_attempted = false;
+        let mut acquire_ns = 0u64;
 
         if !in_batch {
             let _ = self.pre_reclaim_resizing_pool_textures(phys_cmds);
@@ -896,6 +944,17 @@ impl WgpuKernelExecutor {
 
                     cursor += word_len;
 
+                    if pass_targets_swapchain {
+                        self.acquire_swapchain_frame_if_needed(
+                            external_swapchain_view,
+                            &mut swapchain_frame,
+                            &mut swapchain_acquire_attempted,
+                            &mut swapchain_unavailable,
+                            &mut acquire_ns,
+                        )?;
+                    }
+                    let swapchain_view = external_swapchain_view
+                        .or_else(|| swapchain_frame.as_ref().map(|(_, v)| v));
                     if pass_targets_swapchain && swapchain_view.is_none() {
                         // Swapchain drawable was unavailable (Occluded/Timeout/minimized/suspended):
                         // skip only the swapchain-targeting pass while preserving persistent passes.
@@ -2104,10 +2163,21 @@ impl WgpuKernelExecutor {
                 }
                 #[cfg(feature = "vello-gpu")]
                 PHYS_RASTER_NATIVE_UI => {
-                    if word_len != 3 {
+                    if word_len != 3 && word_len != 4 {
                         return Err(NativeKernelError::MalformedPhysicalStream("native UI pass".into()));
                     }
                     let handle = phys_cmds[cursor + 1];
+                    if handle == SURFACE_SWAPCHAIN_HANDLE {
+                        self.acquire_swapchain_frame_if_needed(
+                            external_swapchain_view,
+                            &mut swapchain_frame,
+                            &mut swapchain_acquire_attempted,
+                            &mut swapchain_unavailable,
+                            &mut acquire_ns,
+                        )?;
+                    }
+                    let swapchain_view = external_swapchain_view
+                        .or_else(|| swapchain_frame.as_ref().map(|(_, v)| v));
                     if handle == SURFACE_SWAPCHAIN_HANDLE && swapchain_view.is_none() {
                         cursor += word_len;
                         continue;
@@ -2117,7 +2187,22 @@ impl WgpuKernelExecutor {
                     } else {
                         self.resolve_tex(handle).map(|tex| tex.texture.clone())
                     };
-                    if self.encode_native_ui_pass(&mut encoder, phys_cmds[cursor + 2], source)? {
+                    let bg_view = if word_len == 4 {
+                        let bg_h = phys_cmds[cursor + 3];
+                        if bg_h != 0 {
+                            self.resolve_tex(bg_h).map(|tex| tex.view.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if self.encode_native_ui_pass(
+                        &mut encoder,
+                        phys_cmds[cursor + 2],
+                        source,
+                        bg_view.as_ref(),
+                    )? {
                         ops_in_encoder = ops_in_encoder.saturating_add(32);
                     }
                 }
@@ -2180,6 +2265,15 @@ impl WgpuKernelExecutor {
                         } else {
                             (0, 0)
                         };
+                        if dst_h == SURFACE_SWAPCHAIN_HANDLE {
+                            self.acquire_swapchain_frame_if_needed(
+                                external_swapchain_view,
+                                &mut swapchain_frame,
+                                &mut swapchain_acquire_attempted,
+                                &mut swapchain_unavailable,
+                                &mut acquire_ns,
+                            )?;
+                        }
                         let dst_tex: Option<&wgpu::Texture> = if dst_h == SURFACE_SWAPCHAIN_HANDLE {
                             swapchain_frame.as_ref().map(|(f, _)| &f.texture)
                         } else {
@@ -2747,12 +2841,18 @@ impl WgpuKernelExecutor {
         }
         self.pending_staging_bytes = 0;
         #[cfg(not(target_arch = "wasm32"))]
+        let t_hal_encode_start = std::time::Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        let pre_hal_ns = t_hal_encode_start.duration_since(t_frame_start).as_nanos() as u64;
+        let cmd_buf = apple_autoreleasepool(|| encoder.finish());
+        #[cfg(not(target_arch = "wasm32"))]
         let t_submit_start = std::time::Instant::now();
         #[cfg(not(target_arch = "wasm32"))]
-        let pre_submit_ns = t_submit_start.duration_since(t_frame_start).as_nanos() as u64;
-        let submission_index = apple_autoreleasepool(|| {
-            self.queue.submit(std::iter::once(encoder.finish()))
-        });
+        let hal_encode_ns = t_submit_start
+            .duration_since(t_hal_encode_start)
+            .as_nanos() as u64;
+        let submission_index =
+            apple_autoreleasepool(|| self.queue.submit(std::iter::once(cmd_buf)));
         if let Some(ref mut hzb) = self.hzb_occlusion {
             hzb.commit_submitted_frame();
         }
@@ -2783,12 +2883,20 @@ impl WgpuKernelExecutor {
                 pc.maybe_flush_async();
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let t_present_start = std::time::Instant::now();
         let did_present = if let Some((frame, _view)) = swapchain_frame {
             self.queue.present(frame);
             self.surface_presents += 1;
             true
         } else {
             false
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let present_ns = if did_present {
+            t_present_start.elapsed().as_nanos() as u64
+        } else {
+            0
         };
         #[cfg(not(target_arch = "wasm32"))]
         let mut gpu_wait_ns = 0u64;
@@ -2837,22 +2945,32 @@ impl WgpuKernelExecutor {
             #[cfg(not(feature = "vello-gpu"))]
             let vello_ui_ns = 0u64;
             self.last_exec_breakdown = FrameExecBreakdown {
-                encode_ns: pre_submit_ns.saturating_sub(vello_ui_ns),
+                encode_ns: pre_hal_ns
+                    .saturating_sub(vello_ui_ns)
+                    .saturating_sub(acquire_ns),
                 vello_ui_ns,
+                acquire_ns,
+                hal_encode_ns,
                 submit_ns,
+                present_ns,
                 gpu_wait_ns,
+                gpu_in_flight_count: self.in_flight_submissions.len() as u32,
                 pass_count: executed_passes,
                 draw_count,
             };
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = submission_index;
+            let _ = (submission_index, acquire_ns);
             self.last_exec_breakdown = FrameExecBreakdown {
                 encode_ns: 0,
                 vello_ui_ns: 0,
+                acquire_ns: 0,
+                hal_encode_ns: 0,
                 submit_ns: 0,
+                present_ns: 0,
                 gpu_wait_ns: 0,
+                gpu_in_flight_count: 0,
                 pass_count: executed_passes,
                 draw_count,
             };

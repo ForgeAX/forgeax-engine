@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
+import type { TextureViewInfo } from '@forgeax/engine-app/texture-view';
 import {
   createEngineWorkspaceProvider,
   ENGINE_WORKSPACE_COMMAND_TOPIC,
@@ -18,11 +19,10 @@ import {
   type MaterialPreviewMesh,
   type MaterialPreviewState,
   type ScenePreviewLightingState,
-  type TextureViewInfo,
-} from '@forgeax/engine-app';
+} from '@forgeax/engine-app/workspace';
 import { createCatalogSource } from '@forgeax/engine-assets-runtime';
-import { type BackendHost, createBackendHost } from '@forgeax/engine-host/backend';
-import type { HostCallerIdentity } from '@forgeax/engine-host/transport';
+import { type BackendHost, createBackendHost } from '@forgeax/engine-devkit/host/backend';
+import type { HostCallerIdentity } from '@forgeax/engine-devkit/host/transport';
 import { encodePackData } from '@forgeax/engine-pack/runtime';
 import { PACK_DRAFT_CHANGED_TOPIC, type PackDraftReply } from '@forgeax/engine-pack/source';
 import { createScriptablePackMetadataCache } from '@forgeax/engine-pack/source-node';
@@ -1649,7 +1649,7 @@ export function createDevKitWorkspaceProvider(
                     get: (signal?: AbortSignal) =>
                       sendPreview<ScenePreviewLightingState>('preview.lighting.get', {}, signal),
                     set: (
-                      lighting: import('@forgeax/engine-app').ScenePreviewLightingUpdate,
+                      lighting: import('@forgeax/engine-app/workspace').ScenePreviewLightingUpdate,
                       signal?: AbortSignal,
                     ) =>
                       sendPreview<ScenePreviewLightingState>(

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { revolve } from '../build';
 import { measure } from '../measure';
-import { revolveShell } from '../shell';
+import { revolveShell } from '../ops';
 import { tessellate } from '../tessellate';
 import type { Shape } from '../types';
 import type { P2 } from '../vec';

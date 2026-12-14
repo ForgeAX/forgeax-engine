@@ -37,8 +37,6 @@ const compatibilitySceneBrowserFile =
 const compatibilitySceneBrowserConfig = 'config/vitest.webgpu-scene.config.ts';
 const entityVisibilityBrowserTest =
   'apps/hello/entity-visibility/src/__tests__/visibility.browser.test.ts';
-const r32floatCapabilityGenerationTest =
-  'packages/rhi-debug/src/webgpu-adapter/__tests__/r32float-capability-generation.integration.test.ts';
 const advancedLightingBrowserFiles = new Set([
   'apps/learn-render/5.advanced-lighting/6.hdr/src/__tests__/onerror-gate.browser.test.ts',
   'apps/learn-render/5.advanced-lighting/7.bloom/src/__tests__/onerror-gate.browser.test.ts',
@@ -166,6 +164,8 @@ const browserProcessIsolatedFiles = new Set([
   iblSpecularBrowserFile,
   transmissionBrowserFile,
   topologyBrowserFile,
+  // A native PCM loop owns its browser audio clock until playback and cleanup finish.
+  'packages/audio/src/webaudio/__tests__/pcm-stream.browser.test.ts',
   // Module-mock and deliberate device-loss isolation.
   thinWrapperThrowBrowserFile,
   'packages/runtime/src/__tests__/backend-selection.browser.test.ts',
@@ -347,7 +347,8 @@ function estimatedBrowserFileSeconds(file) {
   // Full native/reference/replay journeys. These are scheduling estimates;
   // unknown-file weights grouped them into a 300 s timeout in run 39384469626.
   // All nine WaterMesh cases completed in 223.2 s before their paired child timed out.
-  if (file === 'packages/runtime/src/__tests__/water-mesh-visibility.browser.test.ts') return 225;
+  if (file === 'packages/water/src/scene/__tests__/water-mesh-visibility.browser.test.ts')
+    return 225;
   if (file === compatibilitySceneBrowserFile) return 90;
   const appSeconds = appNativeBrowserFileSeconds.get(file);
   if (appSeconds !== undefined) return appSeconds;
@@ -466,8 +467,7 @@ export function browserTestFiles(directory = rootDir, relativeDirectory = '') {
         excludedDirectories.has(entry.name) ||
         relativePath === 'docs/reports' ||
         relativePath.startsWith('docs/reports/') ||
-        relativePath === 'packages/wgpu-wasm/target' ||
-        relativePath === 'packages/dawn-node/.native-build' ||
+        relativePath === 'packages/render-wasm/target' ||
         relativePath === '.worktrees' ||
         relativePath === '.claude/worktrees' ||
         relativePath.startsWith('.claude/worktrees/')
@@ -489,7 +489,7 @@ export function browserTestFiles(directory = rootDir, relativeDirectory = '') {
 }
 
 export function browserExecutionFiles() {
-  return [...browserTestFiles(), r32floatCapabilityGenerationTest];
+  return [...browserTestFiles()];
 }
 
 function chunk(values, size, fileWeight) {

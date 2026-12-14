@@ -2,6 +2,7 @@
 
 import type { AssetRegistry } from '@forgeax/engine-assets-runtime';
 import type { EntityHandle, World } from '@forgeax/engine-ecs';
+import { Skin } from '@forgeax/engine-geometry/skinning';
 import {
   ANTIALIAS_MSAA,
   Atmosphere,
@@ -37,11 +38,10 @@ import {
 } from '@forgeax/engine-render';
 import { projectDirectionalShadowInspectionSource } from '@forgeax/engine-render/internal';
 import type { KernelRenderHost } from '@forgeax/engine-render/kernel';
-import type { RhiCaps } from '@forgeax/engine-rhi';
 import { Transform } from '@forgeax/engine-scene';
 import { materialShaderTemplateOffersPointShadows } from '@forgeax/engine-shader';
-import { Skin } from '@forgeax/engine-skinning';
 import { type MaterialAsset, ok } from '@forgeax/engine-types';
+import type { RhiCaps } from '@forgeax/engine-types/internal/rhi';
 import type {
   KernelDeviceCaps,
   KernelFrameTimingData,
@@ -2383,6 +2383,7 @@ export function createCompatInspection(params: {
     }),
     dynamicGeometry: params.dynamicGeometryInspection,
     deformation: params.host.ecsSource.deformation.inspect(),
+    skinning: params.host.ecsSource.skinning.inspect(),
     textureGeneration: params.textureGeneration.inspect(params.world),
     ssrDependencies,
     ssr: buildSsrCompatInspection({

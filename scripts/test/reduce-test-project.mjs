@@ -12,11 +12,23 @@ export function withoutEngineContentLibrary(manifest) {
   };
 }
 
+/** A project whose sources import the library's ids loads its assets and must keep it mounted. */
+async function importsEngineContent(root) {
+  const assets = resolve(root, 'assets');
+  for (const entry of await readdir(assets, { recursive: true, withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
+    const source = await readFile(resolve(entry.parentPath, entry.name), 'utf8');
+    if (source.includes('@forgeax/engine/content')) return true;
+  }
+  return false;
+}
+
 // Call only on a disposable project copy. Keep identities, entities, materials,
 // emitters and topology; these probes observe behavior, not tessellation quality.
 // Quality/capacity owners can override the relevant values at the call site.
 export async function reduceTestProject(root, { omitEngineContent = false, ...overrides } = {}) {
-  if (omitEngineContent) {
+  // `omitEngineContent` applies to self-contained fixtures only.
+  if (omitEngineContent && !(await importsEngineContent(root))) {
     const path = resolve(root, 'forge.json');
     const manifest = JSON.parse(await readFile(path, 'utf8'));
     const reduced = withoutEngineContentLibrary(manifest);

@@ -91,6 +91,7 @@ import {
   addStandardOutputV2Phase,
   ensureSharedPostSceneColorHalf,
   finishRemainingPostAndBlit,
+  hasFusedBeforePresentFeature,
 } from './standard-output-v2-passes.js';
 import {
   addStandardTypedShadowPasses,
@@ -342,6 +343,13 @@ function allocateDirectMsaaTargets(
   return ok(handles);
 }
 
+function resolveStandardDepthFormat(topology: KernelStandardGraphTopology): GPUTextureFormat {
+  if (topology.supportsScene4Bgl && topology.supportsDepth32FloatStencil8 === true) {
+    return 'depth32float-stencil8';
+  }
+  return topology.hasStencil === true ? 'depth24plus-stencil8' : 'depth32float';
+}
+
 function allocateStandardDepthTargets(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -354,12 +362,7 @@ function allocateStandardDepthTargets(
   },
   KernelError
 > {
-  const depthFmt: GPUTextureFormat =
-    topology.supportsDepth32FloatStencil8 === true
-      ? 'depth32float-stencil8'
-      : topology.hasStencil === true || topology.directOutputMergedPass === true
-        ? 'depth24plus-stencil8'
-        : 'depth32float';
+  const depthFmt = resolveStandardDepthFormat(topology);
   const scaleDesc = resolveInternalSceneSizeDesc(topology);
   if (sampleCount === 4) {
     const msaaDepth = builder.createTexture('standard-scene-depth', {
@@ -1047,7 +1050,10 @@ function allocateDirectSceneColorTargets(
     'after-transparent',
     'scene',
   ]);
-  if (directRes.value.length === 1 && hasSceneStageFeatures) {
+  if (
+    directRes.value.length === 1 &&
+    (hasSceneStageFeatures || topology.directNeedsPresentBlit === true)
+  ) {
     const transientFmt = topology.outputColorFormats?.[0] ?? topology.hdrFormat;
     const transientRes = builder.createTexture('standard-direct-scene-color', {
       format: transientFmt,
@@ -1577,11 +1583,12 @@ function addDeferredHzbAndAoPasses(
   effectiveDgbuf: DeferredGBufferTargets,
   scaledW: number,
   scaledH: number,
+  ssgiActive: boolean,
   deps?: KernelStandardPipelineRuntimeDeps,
 ): Result<KernelDepthPyramidGraphOutput | undefined, KernelError> {
-  // Build ONE shared per-view conservative HZB Depth Pyramid for Deferred AO (SSAO/GTAO) & Deferred SSR.
+  // Deferred AO, SSGI and SSR share the existing per-view depth pyramid.
   let sharedHzb: KernelDepthPyramidGraphOutput | undefined;
-  if (topology.deferredAo === true || topology.deferredSsr === true) {
+  if (topology.deferredAo === true || topology.deferredSsr === true || ssgiActive) {
     const hzbRes = ensureSharedViewHzb(
       builder,
       topology,
@@ -1597,6 +1604,7 @@ function addDeferredHzbAndAoPasses(
   // Deferred AO: consumes GBuffer `normalPacked` + `temporal` + `mainDepth` + shared `hzb`.
   // Supports both compute (WebGPU/Native) and non-compute raster (WebGL2) paths.
   if (
+    !ssgiActive &&
     effectiveDgbuf.screenAo !== undefined &&
     sharedHzb !== undefined &&
     deps?.hdrpAoShaders !== undefined
@@ -2108,6 +2116,7 @@ function addDeferredGeometryLane(
     effectiveDgbuf,
     scaledW,
     scaledH,
+    hasActiveSsgi(features),
     deps,
   );
   if (!hzbAoRes.ok) return hzbAoRes;
@@ -2404,7 +2413,12 @@ function addForwardOpaqueAndLegacyAoSubphase(
       if (!retest.ok) return retest;
     }
     if (allocated.gbuffer !== undefined && topology.forwardInlineSsr !== true) {
-      const gbufRes = addGBufferPass(builder, allocated.gbuffer, topology.compactGbuffer === true);
+      const gbufRes = addGBufferPass(
+        builder,
+        allocated.gbuffer,
+        topology.compactGbuffer === true,
+        !splitUnfoggedOpaque,
+      );
       if (!gbufRes.ok) return gbufRes;
     }
   }
@@ -3066,7 +3080,10 @@ function runBeforePostAndMotionBlur(
   }
   const isPreMotionBlur = (f: KernelRenderFeature<KernelStandardPipelineFrame>) =>
     f.stage === 'before-post' &&
-    (f.name === 'kernel.gtao' || f.name === 'kernel.taa' || f.name === 'kernel.tsr');
+    (f.name === 'kernel.gtao' ||
+      f.name === 'kernel.ssgi' ||
+      f.name === 'kernel.taa' ||
+      f.name === 'kernel.tsr');
   const preMbFeatures = beforePostPool.filter(isPreMotionBlur);
   const postMbFeatures = beforePostPool.filter(
     (f) => f.stage === 'before-post' && !isPreMotionBlur(f),
@@ -3115,6 +3132,42 @@ function buildPostGlareOrBloomInputs(
   return ok(bloomTopMip);
 }
 
+function buildDirectPostAndPresentPhase(
+  builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
+  topology: KernelStandardGraphTopology,
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+  allocated: StandardGraphTargets,
+  outputStages: readonly KernelRenderFeatureStage[],
+): Result<void, KernelError> {
+  if (
+    allocated.targets.currentColor.id !== allocated.outputTarget.id &&
+    !hasFusedBeforePresentFeature(features, topology)
+  ) {
+    const blit = addPresentBlitPass(
+      builder,
+      allocated.targets.currentColor,
+      allocated.outputTarget,
+    );
+    if (!blit.ok) return blit;
+    allocated.targets.setCurrentColor(allocated.outputTarget);
+  }
+  if (topology.hasDebugLines) {
+    const debugDepthRes = resolveDebugOverlayDepth(builder, topology, allocated);
+    if (!debugDepthRes.ok) return debugDepthRes;
+    const dbg = addDebugAndUiOverlayPasses(
+      builder,
+      { ...topology, hasUiOverlay: false },
+      allocated.outputTarget,
+      debugDepthRes.value,
+      allocated.outputTarget,
+    );
+    if (!dbg.ok) return dbg;
+  }
+  const afterPost = runFeatureStages(builder, features, allocated.targets, outputStages);
+  if (!afterPost.ok) return afterPost;
+  return addDirectReadbackPasses(builder, topology, allocated.outputTarget);
+}
+
 function buildStandardPostAndPresentPhase(
   builder: KernelRenderGraphBuilderLike<KernelStandardPipelineFrame>,
   topology: KernelStandardGraphTopology,
@@ -3125,30 +3178,7 @@ function buildStandardPostAndPresentPhase(
     ? ['after-post']
     : ['after-post', 'before-present'];
   if (topology.directTargetOutput === true) {
-    if (allocated.targets.currentColor.id !== allocated.outputTarget.id) {
-      const blit = addPresentBlitPass(
-        builder,
-        allocated.targets.currentColor,
-        allocated.outputTarget,
-      );
-      if (!blit.ok) return blit;
-      allocated.targets.setCurrentColor(allocated.outputTarget);
-    }
-    if (topology.hasDebugLines) {
-      const debugDepthRes = resolveDebugOverlayDepth(builder, topology, allocated);
-      if (!debugDepthRes.ok) return debugDepthRes;
-      const dbg = addDebugAndUiOverlayPasses(
-        builder,
-        { ...topology, hasUiOverlay: false },
-        allocated.outputTarget,
-        debugDepthRes.value,
-        allocated.outputTarget,
-      );
-      if (!dbg.ok) return dbg;
-    }
-    const afterPost = runFeatureStages(builder, features, allocated.targets, outputStages);
-    if (!afterPost.ok) return afterPost;
-    return addDirectReadbackPasses(builder, topology, allocated.outputTarget);
+    return buildDirectPostAndPresentPhase(builder, topology, features, allocated, outputStages);
   }
 
   const prePostRes = runBeforePostAndMotionBlur(builder, topology, features, allocated);
@@ -3185,7 +3215,7 @@ function buildStandardPostAndPresentPhase(
       'after-tonemap',
     ]);
     if (!postStages.ok) return postStages;
-    const blitRes = finishRemainingPostAndBlit(builder, topology, allocated);
+    const blitRes = finishRemainingPostAndBlit(builder, topology, allocated, features);
     if (!blitRes.ok) return blitRes;
   } else {
     const v2Res = addStandardOutputV2Phase(
@@ -3219,7 +3249,7 @@ function buildStandardPostAndPresentPhase(
       ]);
       if (!postStages.ok) return postStages;
     }
-    const blitRes = finishRemainingPostAndBlit(builder, topology, allocated);
+    const blitRes = finishRemainingPostAndBlit(builder, topology, allocated, features);
     if (!blitRes.ok) return blitRes;
   }
 
@@ -3236,6 +3266,12 @@ function buildStandardPostAndPresentPhase(
   );
 }
 
+function hasActiveSsgi(
+  features: readonly KernelRenderFeature<KernelStandardPipelineFrame>[],
+): boolean {
+  return features.some((feature) => feature.enabled !== false && feature.name === 'kernel.ssgi');
+}
+
 /**
  * Constructs a declarative Standard 3D PBR `KernelRenderPipeline` for the given immutable topology.
  * Compiles once per `(width, height, topology)` via `KernelGraphCache` and executes identically on
@@ -3247,7 +3283,10 @@ export function createKernelStandardPipeline(
 ): KernelRenderPipeline<KernelStandardPipelineFrame> {
   return {
     name: 'forgeax::kernel-standard',
-    build(builder, features) {
+    build(builder, requestedFeatures) {
+      const features = hasActiveSsgi(requestedFeatures)
+        ? requestedFeatures.filter((feature) => feature.name !== 'kernel.gtao')
+        : requestedFeatures;
       const allocRes = allocateStandardTargets(builder, topology, features, deps);
       if (!allocRes.ok) return allocRes;
       const p1 = buildStandardShadowAndSkyPhase(builder, topology, features, allocRes.value);

@@ -10,7 +10,7 @@ import type { MeshLodLevel } from '@forgeax/engine-types';
 import { CAMERA_PROJECTION_ORTHOGRAPHIC, Camera } from '../components/camera';
 import { lodDraws, sphereProjectedHeight } from '../scene/visibility/lod-selector';
 import type { EcsAssetSync } from './ecs-asset-sync';
-import { writePoseMatrixAt } from './ecs-extract';
+import { type KernelObjectTint, writePoseMatrixAt } from './ecs-extract';
 import type { KernelObjectIdRanges } from './kernel-object-id-ranges';
 
 export interface MeshLodChainLevel {
@@ -52,6 +52,15 @@ export interface TrackedLodEntityInput {
   readonly frustumCulled: boolean;
   readonly layerMask: number;
   readonly lightingChannels: number;
+  /** Skin binding every level shares; LOD levels skin with the same joints. */
+  readonly skin?: LodSkinBinding | undefined;
+  readonly tint: KernelObjectTint | undefined;
+}
+
+export interface LodSkinBinding {
+  readonly skinKey?: KernelResourceKey | undefined;
+  readonly skinSlot?: number | undefined;
+  readonly skinInLocalSpace?: boolean | undefined;
 }
 
 interface LodCameraParams {
@@ -83,6 +92,8 @@ interface TrackedLodRecord {
   readonly frustumCulled: boolean;
   readonly layerMask: number;
   readonly lightingChannels: number;
+  readonly skin: LodSkinBinding | undefined;
+  readonly tint: KernelObjectTint | undefined;
   /** Two slots per instance row (primary + optional crossfade partner). */
   readonly slots: ActiveSlotState[];
   worldDirty: boolean;
@@ -282,6 +293,8 @@ export class EcsLodSync {
       frustumCulled: input.frustumCulled,
       layerMask: input.layerMask,
       lightingChannels: input.lightingChannels,
+      skin: input.skin,
+      tint: input.tint,
       slots,
       worldDirty: true,
     });
@@ -387,7 +400,8 @@ export class EcsLodSync {
       const draws = lodDraws({
         levels: chain.levels,
         projectedHeight: height,
-        hysteresis: chain.hysteresis,
+        // Skinned programs have no screen-door coverage: switch at the threshold.
+        hysteresis: rec.skin === undefined ? chain.hysteresis : 0,
         ready,
       });
       for (let slotOffset = 0; slotOffset < 2; slotOffset++) {
@@ -469,6 +483,8 @@ export class EcsLodSync {
         frustumCulled: rec.frustumCulled,
         layerMask: rec.layerMask,
         lightingChannels: rec.lightingChannels,
+        ...rec.skin,
+        tint: rec.tint,
         ...(fade !== 0 ? { lodFade: fade } : {}),
       });
     }
